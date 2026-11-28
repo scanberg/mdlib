@@ -3698,8 +3698,14 @@ struct CapsuleV {
     nointerpolation float4 c0    : COLORA;  // the ends' colours, finished (finish_color)
     nointerpolation float4 c1    : COLORB;
     nointerpolation uint2  raw   : RAW;     // and as they are (packed), for the blend between them
-    nointerpolation float4 d0    : DPREVA;  // the ends' moves (prev_offset)
-    nointerpolation float4 d1    : DPREVB;
+    // Its motion (capsule_fs) as a sphere's (SphereV): a point p where it was is d0 + C3 (p - pa) - k d1, k along
+    // the whole (capsule_param), without the view's matrices per fragment
+    nointerpolation float4 d0    : DPREVA;  // pa where it was: in the previous raster's clip space, the first end's move taken off
+    nointerpolation float4 d1    : DPREVB;  // the second end's move less the first's (prev_offset)
+    nointerpolation float4 cx    : CPX;     // cv_prev's first three columns
+    nointerpolation float4 cy    : CPY;
+    nointerpolation float4 cz    : CPZ;
+    nointerpolation float2 jit   : JIT;     // the jitter (pixels), as SphereV's
 };
 
 // The box around a capsule: drawn indexed (md_render.c holds the 36 indices,
@@ -3728,6 +3734,8 @@ CapsuleV capsule_vs(uint vid : SV_VertexID, uint iid : SV_InstanceID,
     o.raw   = uint2(0u);
     o.d0    = float4(0.0);
     o.d1    = float4(0.0);
+    o.cx = o.cy = o.cz = float4(0.0);
+    o.jit   = float2(0.0);
 
     uint  vk  = md_draw_vertex(vid, base_vertex);
     Elem  el  = decode_work(a.batches, v.batch_count, list_entry(a, base_instance + md_draw_instance(iid, base_instance)));
@@ -3762,8 +3770,13 @@ CapsuleV capsule_vs(uint vid : SV_VertexID, uint iid : SV_InstanceID,
     o.raw = uint2(r0, r1);
     o.c0  = finish_color(unpack_rgba8(r0).rgb, ds, b.tint, b.unlit != 0u);
     o.c1  = finish_color(unpack_rgba8(r1).rgb, ds, b.tint, b.unlit != 0u);
-    o.d0  = prev_offset(v, mulp(T, l0) - mulp(Tp, l0 - load_vel(b, p0) * v.dt));
-    o.d1  = prev_offset(v, mulp(T, l1) - mulp(Tp, l1 - load_vel(b, p1) * v.dt));
+    float4 m0 = prev_offset(v, mulp(T, l0) - mulp(Tp, l0 - load_vel(b, p0) * v.dt));
+    float4 m1 = prev_offset(v, mulp(T, l1) - mulp(Tp, l1 - load_vel(b, p1) * v.dt));
+    Mat cp = M(v, cv_prev);
+    o.d0  = mul4(cp, float4(g.a, 1.0)) - m0;
+    o.d1  = m1 - m0;
+    o.cx = cp.c0; o.cy = cp.c1; o.cz = cp.c2;
+    o.jit = to_pixels(v, mul4(M(v, proj), float4(g.a, 1.0))) - to_pixels(v, mul4(M(v, proj_cur), float4(g.a, 1.0)));
     return o;
 }
 
@@ -3829,7 +3842,9 @@ ShadedOut capsule_fs(CapsuleV i) {
     o.id     = i.idv;
     o.n      = oct_encode(n);
     o.color  = c;
-    o.motion = motion_of(v, p, lerp(i.d0, i.d1, k));
+    float3 dp   = p - i.pa.xyz;
+    float4 prev = i.d0 + i.cx * dp.x + i.cy * dp.y + i.cz * dp.z - i.d1 * k;
+    o.motion = (i.pos.xy - i.jit) - to_pixels(v, prev);
     o.depth  = capsule_depth(clip_depth(v, p));
     return o;
 }
