@@ -14,7 +14,9 @@ typedef struct gpu_compose_args_t {
     md_gpu_float4        ip0, ip1, ip2, ip3;
     md_gpu_float4        light, dir_radiance, sky, ground, misc;
     md_gpu_float4        pa, pb, pc;
-    md_gpu_addr_t        layers, lin, ao, sh;
+    md_gpu_addr_t        layers;
+    md_gpu_sampled_tex_t lin;           /* the linear depth's levels (md_compose.lin) */
+    md_gpu_addr_t        ao, sh;
     uint32_t             count, stride, width, height;
     uint32_t             level, dir, src, use_ao;
     uint32_t             use_sh;
@@ -44,8 +46,10 @@ typedef struct gpu_compose_args_t {
     md_gpu_sampled_tex_t motion;
     float                jit_delta[2];
     uint32_t             hist_valid, pattern, radius, still, seed, _tp1;
+    md_gpu_storage_tex_t lin_out;       /* ao_linear: the level it makes */
+    uint32_t             _lp0, _lp1;
 } gpu_compose_args_t;
-_Static_assert(sizeof(gpu_compose_args_t) == 864, "Args mirror");
+_Static_assert(sizeof(gpu_compose_args_t) == 880, "Args mirror");
 
 enum { AO_LEVELS = 6, VOL_STRIDE = 37, SLICE_STRIDE = 14, BLOCK = 8 };   /* md_compose.slang's */
 
@@ -57,6 +61,11 @@ struct md_compose {
        null pointer or handle there let lavapipe crash (a load hoisted out of
        a loop that does not run) */
     md_gpu_texture_t none_field, none_transfer, none_color;
+    /* The linear depth's levels 0..AO_LEVELS - 1, the mips of one texture: the estimators' scattered reads of them
+       through the texture path cost the GTX 1060 0.6 of those through a buffer (md_gpu_bench). Made again for another
+       size. */
+    md_gpu_texture_t lin;
+    uint32_t         lin_w, lin_h;
 };
 
 md_compose_ctx_t md_compose_create(md_gpu_device_t device) {
@@ -105,6 +114,7 @@ bool md_compose_debug_kernel_info(md_compose_ctx_t c, uint32_t i, const char** n
 
 void md_compose_destroy(md_compose_ctx_t c) {
     if (!c) return;
+    if (c->lin)        md_gpu_texture_destroy(c->lin);
     if (c->k_linear)   md_gpu_kernel_destroy(c->k_linear);
     if (c->k_estimate) md_gpu_kernel_destroy(c->k_estimate);
     if (c->k_quality)  md_gpu_kernel_destroy(c->k_quality);
@@ -461,12 +471,20 @@ bool md_compose(md_gpu_stream_t s, md_compose_ctx_t c, md_render_view_t view, co
     ok = a.vols != 0 && a.slices != 0;
     if (ok && (use_ao || use_sh)) {
         /* the linear depth's levels, then the shadows' and the occlusion's planes */
-        size_t lin = 0;
-        for (uint32_t l = 0; l < AO_LEVELS; ++l) lin += (size_t)level_dim(W, l) * level_dim(H, l);
-        a.lin = md_gpu_temp_alloc(scope, MD_GPU_MEM_DEVICE, lin * sizeof(float)).gpu;
-        ok = a.lin != 0;
+        if (!c->lin || c->lin_w != W || c->lin_h != H) {
+            if (c->lin) md_gpu_texture_destroy(c->lin);
+            const md_gpu_texture_desc_t ld = { .type = MD_GPU_TEX_2D, .format = MD_GPU_FORMAT_R32_FLOAT,
+                                               .usage = MD_GPU_TEX_STORAGE | MD_GPU_TEX_SAMPLED, .width = W, .height = H,
+                                               .mip_levels = AO_LEVELS, .label = "md_compose.lin" };
+            c->lin   = md_gpu_texture_create(s, &ld);
+            c->lin_w = c->lin ? W : 0;
+            c->lin_h = c->lin ? H : 0;
+        }
+        ok = c->lin != NULL;
+        if (ok) a.lin = md_gpu_texture_sampled(c->lin);
         for (uint32_t l = 0; ok && l < AO_LEVELS; ++l) {
-            a.level = l;
+            a.level   = l;
+            a.lin_out = md_gpu_texture_storage(c->lin, l);
             ok = launch(s, c->k_linear, level_dim(W, l), level_dim(H, l), &a);
         }
         /* each visibility's history: the plane written last, and the other */

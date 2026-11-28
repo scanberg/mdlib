@@ -24,7 +24,7 @@ struct Args {
     float4 pc;                  // P23, P33, a pixel's size in view space at linear depth 1 (or at any:
                                 // orthographic), the occlusion's intensity
     uint*   layers;             // md_render_targets_t.layers: colour, normal, depth planes
-    float*  lin;                // the linear depth's levels 0..AO_LEVELS - 1, one after another
+    DescriptorHandle<Texture2D<float>> lin;   // the linear depth's levels 0..AO_LEVELS - 1, as mips
     float2* ao;                 // two planes of the half resolution (level 1): (visibility, linear depth);
                                 // the estimators write plane 0, the blur goes through plane 1 back to it
     float2* sh;                 // compose: the shadows' two planes (the estimators' ao, shadow_estimate's)
@@ -74,6 +74,9 @@ struct Args {
     uint   still;               // vis_temporal: the raster of the previous frame's (its motion is stale: none)
     uint   seed;                // the estimators: the offsets within the pattern's strata (stratum_jitter)
     uint   _tp1;
+    DescriptorHandle<RWTexture2D<float>> lin_out;   // ao_linear: level a.level of lin
+    uint   _lp0;
+    uint   _lp1;
 };
 MD_SHADER_ARGS(Args);
 
@@ -88,16 +91,10 @@ static const float Z_MAX     = 0.5e9;   // at or beyond: nothing
 
 uint2 level_size(Args a, uint l) { return uint2(max(a.width >> l, 1u), max(a.height >> l, 1u)); }
 
-uint level_offset(Args a, uint l) {
-    uint o = 0u;
-    for (uint k = 0u; k < l; ++k) { uint2 s = level_size(a, k); o += s.x * s.y; }
-    return o;
-}
-
 float lin_at(Args a, uint l, int2 q) {
     uint2 s = level_size(a, l);
     uint2 c = uint2(clamp(q, int2(0), int2(s) - 1));
-    return a.lin[level_offset(a, l) + c.y * s.x + c.x];
+    return a.lin.Load(int3(int2(c), int(l)));
 }
 
 float2 ndc_of(Args a, float2 px) {
@@ -177,7 +174,7 @@ void ao_linear(uint3 tid : SV_DispatchThreadID) {
     } else {
         z = lin_at(a, a.level - 1u, pick(int2(tid.xy)));
     }
-    a.lin[level_offset(a, a.level) + tid.y * s.x + tid.x] = z;
+    a.lin_out[tid.xy] = z;
 }
 
 static const uint BAYER[16] = { 0, 8, 2, 10, 12, 4, 14, 6, 3, 11, 1, 9, 15, 7, 13, 5 };
@@ -1367,7 +1364,7 @@ void compose_body<let RICH : bool>(uint3 tid) {
         top = dot(unproject(a, ndc, dop) - O, D);
     } else if (cov > 0.0) {
         float3 N  = normal_at(a, q);
-        float  zl = (a.use_ao | a.use_sh) != 0u ? a.lin[tid.y * a.width + tid.x] : 0.0;
+        float  zl = (a.use_ao | a.use_sh) != 0u ? a.lin.Load(int3(int2(tid.xy), 0)) : 0.0;
         float2 vs = (a.use_ao | a.use_sh) != 0u ? vis_at(a, q, zl, N) : float2(1.0);
         float  ao = vs.x;
         float  sh = vs.y;
