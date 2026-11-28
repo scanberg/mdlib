@@ -283,6 +283,8 @@ static const uint C_STICMDP    = 130;  // the state list's polygons: 130..134
 static const uint C_HWSG1      = 136;  // the boxes of the hardware spline parts' pieces (hw2g), phase 1
 static const uint C_HWSG2      = 137;  // and phase 2
 static const uint C_GRID_ORD   = 140;  // spline_order's grid: 140..142
+static const uint C_CMDM       = 144;  // md_gpu_draw_cmd_t, the compute raster's merge [phase - 1]: 144..151
+static const uint C_GRID_RES   = 152;  // the resolve's grid when only the compute raster needs it: 152..154; its width (md_render.c): 155
 static const uint C_ZRANGE     = 316;  // phase 1's visible clusters' view depths (spl_order): ~nearest (max), farthest (max)
 static const uint SPLINE_BUCKETS = 256u;   // at most (spl_order)
 static const uint C_BKT        = 320;  // phase 1's spline boxes by depth (spline_bucket): counts, 320..575
@@ -3266,6 +3268,11 @@ void finalize(uint3 tid : SV_DispatchThreadID) {
     uint ns = phase == 1u ? c[C_SMALL1] : c[C_SMALL2];
     uint* gs = c + C_GRID_SMALL + (phase - 1u) * 4u;
     gs[0] = min((ns + 63u) / 64u, 65535u); gs[1] = 1u; gs[2] = 1u;
+    // The compute raster's merge, drawn when this phase has small elements; the resolve for their pixels, when either
+    // phase has (both nothing when the frame has none: a frame of large spheres)
+    uint* mc = c + C_CMDM + (phase - 1u) * 4u;
+    mc[0] = 3u; mc[1] = ns > 0u ? 1u : 0u; mc[2] = 0u; mc[3] = 0u;
+    c[C_GRID_RES] = c[C_SMALL1] + (phase == 1u ? 0u : c[C_SMALL2]) > 0u ? c[C_GRID_RES + 3u] : 0u;
     if (phase == 1u) {
         uint no = c[C_OCC];
         uint* go = c + C_GRID_OCC;
@@ -3423,8 +3430,10 @@ MergeOut merge_fs(FullV i) {
     Args a = MD_ARGS;
     uint2 px = uint2(i.pos.xy);
     if (!in_target(a, px)) discard;
-    uint64_t val = a.lists->vis64[px.y * a.width + px.x];
+    uint64_t* pv = a.lists->vis64 + (px.y * a.width + px.x);
+    uint64_t val = *pv;
     if (val == 0ull) discard;
+    *pv = 0ull;     // taken: the buffer is zero for the next raster without a clear
     MergeOut o;
     o.n      = float2(0.0);
     o.color  = float4(0.0);
@@ -3440,8 +3449,10 @@ float merge_depth_fs(FullV i) : SV_Depth {
     Args a = MD_ARGS;
     uint2 px = uint2(i.pos.xy);
     if (!in_target(a, px)) discard;
-    uint64_t val = a.lists->vis64[px.y * a.width + px.x];
+    uint64_t* pv = a.lists->vis64 + (px.y * a.width + px.x);
+    uint64_t val = *pv;
     if (val == 0ull) discard;
+    *pv = 0ull;     // as merge_fs
     return asfloat(uint(val >> 32));
 }
 

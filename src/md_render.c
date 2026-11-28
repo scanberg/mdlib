@@ -237,6 +237,8 @@ enum {
     C_STICMDP = 130,  /* the state list's polygons: 130..134 */
     C_HWSG1 = 136, C_HWSG2 = 137,   /* boxes of the hardware spline parts' pieces (hw2g): phase 1 and 2 */
     C_GRID_ORD = 140,               /* spline_order's grid: 140..142 */
+    C_CMDM = 144,                   /* md_gpu_draw_cmd_t, the compute raster's merge [phase - 1]: 144..151 */
+    C_GRID_RES = 152,               /* the resolve's grid when only the compute raster needs it: 152..154; its width: 155 */
     C_ZRANGE = 316,                 /* phase 1's visible clusters' view depths, for the order: 316, 317 */
     C_BKT = 320, C_BKO = 576,       /* phase 1's spline boxes' depth buckets: counts and starts, 256 each */
     C_TILES = 832,                  /* the resolve's tiles with spline, with polygon pixels: 832, 833 */
@@ -1556,7 +1558,13 @@ static bool ensure_lists(md_gpu_stream_t s, md_render_view_t v, const uint64_t w
         v->box_idx = md_gpu_malloc(s, MD_GPU_MEM_DEVICE, sizeof(box)).gpu;
         if (!v->box_idx || !md_gpu_upload(s, v->box_idx, box, sizeof(box))) return false;
     }
-    if (compute && !gpu_realloc(s, &v->vis64, &v->vis64_cap, (size_t)v->width * v->height * 8u)) return false;
+    /* The compute raster's pixels: zero but where it drew, which the merge (merge_fs) zeroes again as it takes them.
+       Cleared whole only when made. */
+    if (compute) {
+        const md_gpu_addr_t old = v->vis64;
+        if (!gpu_realloc(s, &v->vis64, &v->vis64_cap, (size_t)v->width * v->height * 8u)) return false;
+        if (v->vis64 != old && !md_gpu_memset(s, v->vis64, 0, v->vis64_cap)) return false;
+    }
     l.counters = v->counters;
     l.vis64    = v->vis64;
     return md_gpu_upload(s, v->lists_buf, &l, sizeof(l));
@@ -1674,7 +1682,7 @@ static bool run_raster(md_gpu_stream_t s, md_render_view_t v, uint32_t phase, bo
     ds.depth_write   = true;
     if (compute) {
         md_gpu_set_draw_state(s, &ds);
-        md_gpu_draw(s, d ? r->merge_depth : r->merge, 3, 1, &a, sizeof(a));
+        md_gpu_draw_indirect(s, d ? r->merge_depth : r->merge, CTR(v, C_CMDM + (phase - 1) * 4), 1, &a, sizeof(a));
     }
     for (uint32_t k = 0; k < HW_KINDS; ++k) {
         if (!has_kind[k]) continue;
@@ -1750,9 +1758,13 @@ static const char* run_resolve(md_gpu_stream_t s, md_render_view_t v, const md_r
     a.shaded = md_gpu_texture_sampled(v->t.color);
     a.mode   = rastered ? 0u : 1u;
     const char* last = NULL;
-    if (!rastered || compute || tri || spl || poly) {
+    if (!rastered || tri || spl || poly) {
         md_gpu_grid_t g = md_gpu_grid_for(v->r->k_resolve, v->width, v->height, 1);
         if (!md_gpu_launch(s, v->r->k_resolve, g, &a, sizeof(a))) return NULL;
+        last = "resolve";
+    } else if (compute) {
+        /* only for what the compute raster drew: no groups when it drew nothing (finalize) */
+        if (!md_gpu_launch_indirect(s, v->r->k_resolve, CTR(v, C_GRID_RES), &a, sizeof(a))) return NULL;
         last = "resolve";
     }
     if (spl || poly) {
@@ -2151,7 +2163,12 @@ bool md_render_view_draw(md_gpu_stream_t s, md_render_view_t v, const md_render_
             }
             if (w < C_COUNT) md_gpu_memset(s, CTR(v, w), 0, (C_COUNT - w) * 4u);
         }
-        if (compute) md_gpu_memset(s, v->vis64, 0, (size_t)v->width * v->height * 8u);
+        if (compute) {
+            /* The resolve's grid, its width kept apart for finalize to give or take */
+            const md_gpu_grid_t g = md_gpu_grid_for(v->r->k_resolve, v->width, v->height, 1);
+            const uint32_t grid[4] = { g.x, g.y, g.z, g.x };
+            md_gpu_upload(s, CTR(v, C_GRID_RES), grid, sizeof(grid));
+        }
         PASS_DONE("setup");
 
         /* Cluster bounds: refitted when the geometry changed, else only their
