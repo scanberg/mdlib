@@ -101,7 +101,10 @@ def check_descriptor_sets(spv, bindless_space):
         if op == 71 and n >= 4 and words[i + 2] == 34:      # OpDecorate <id> DescriptorSet <set>
             sets.add(words[i + 3])
         i += n
-    wrong = sorted(x for x in sets if x != int(bindless_space))
+    # md_gpu's own: the argument struct's uniform buffer (md_gpu.slang's MD_SHADER_ARGS, md_gpu_vulkan.c's
+    # MD_VK_ARGS_SET)
+    ARGS_SET = 1
+    wrong = sorted(x for x in sets if x != int(bindless_space) and x != ARGS_SET)
     if not wrong:
         return None
     return (f"descriptors in set {', '.join(map(str, wrong))}, not the bindless set {bindless_space}; "

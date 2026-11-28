@@ -313,6 +313,8 @@ def check_entry(src_name, entry, raster, spv, msl):
     if not raster and local is None:
         return [f"{src_name}:{entry}: no LocalSize in the SPIR-V; is [numthreads] missing?"], None, 0
     root_args = msl_root_arg_struct(msl, structs)
+    rm = re.search(r'(\w+)\s+constant\s*\*\s*\w+\s*\[\[buffer\(\d+\)\]\]', msl)
+    root_struct = rm.group(1) if rm else None
     if not targets:
         if not raster:            # a vertex or fragment stage may take no arguments
             problems.append(f"{src_name}:{entry}: no argument struct found in the generated MSL")
@@ -328,6 +330,10 @@ def check_entry(src_name, entry, raster, spv, msl):
         if fields is None:
             problems.append(f"{src_name}:{entry}: {base} has a member type this check does "
                             f"not model; verify its layout by hand")
+            continue
+        if s_off is None and (mname == root_struct or base == 'MdGpuRoot'):
+            # the root, a pointer to the argument struct: on Vulkan MD_ARGS reads the struct's uniform buffer
+            # (md_gpu.slang), and an entry point that does not write through the root has none in its SPIR-V
             continue
         if s_off is None:
             problems.append(f"{src_name}:{entry}: {base} has no SPIR-V member offsets "

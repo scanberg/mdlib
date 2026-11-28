@@ -84,6 +84,11 @@ written on one and read on another needs no queue-family ownership transfer.
    cmake/CompileGpuShaders.cmake, and this table in sync with the comment in
    src/shaders/md_gpu.slang. */
 #define MD_VK_BINDLESS_SPACE         0u
+/* The argument struct's own set (md_gpu.slang's MD_SHADER_ARGS: md_args_ub): one uniform buffer, pushed with each
+   launch and draw (VK_KHR_push_descriptor), over the struct where it lies. MD_ARGS reads it, so a kernel's
+   arguments come through the uniform path (NVIDIA's constant banks) rather than as loads through the root pointer,
+   which the root keeps for MD_ARGS_PTR and MD_ARGS_AT. */
+#define MD_VK_ARGS_SET               1u
 #define MD_VK_BINDING_SAMPLER        0u   /* VK_DESCRIPTOR_TYPE_SAMPLER       */
 #define MD_VK_BINDING_SAMPLED_IMAGE  2u   /* VK_DESCRIPTOR_TYPE_SAMPLED_IMAGE */
 #define MD_VK_BINDING_STORAGE_IMAGE  3u   /* VK_DESCRIPTOR_TYPE_STORAGE_IMAGE */
@@ -514,6 +519,8 @@ typedef struct md_gpu_device {
     VkDescriptorSet       desc_set;
     VkPipelineLayout      pipeline_layout;         /* compute: push constant for COMPUTE           */
     VkPipelineLayout      raster_layout;           /* draws: push constant for VERTEX | FRAGMENT   */
+    VkDescriptorSetLayout args_layout;             /* MD_VK_ARGS_SET: the argument struct's uniform buffer, pushed */
+    uint32_t              args_align;              /* where an argument struct may lie for it: minUniformBufferOffsetAlignment */
 
     /* A 1x1x1 placeholder. Freed descriptor slots are pointed at it so that no
        descriptor ever references a destroyed view. */
@@ -1230,8 +1237,10 @@ static bool md_vk_probe_device(VkPhysicalDevice pd, struct md_allocator_i* alloc
         MD_VK_MISSING(v);
     }
 
-    /* No device extensions are required: everything md_gpu uses is core 1.3. */
+    /* One device extension is required, VK_KHR_push_descriptor (core in 1.4): the argument struct's uniform buffer
+       is pushed with each launch and draw (MD_VK_ARGS_SET). Everything else md_gpu uses is core 1.3. */
     (void)alloc;
+    MD_VK_REQUIRE(md_vk_device_ext_available(pd, VK_KHR_PUSH_DESCRIPTOR_EXTENSION_NAME), VK_KHR_PUSH_DESCRIPTOR_EXTENSION_NAME);
 
     /* The 1.2 / 1.3 feature structs may only be chained on devices of that version. */
     VkPhysicalDeviceVulkan13Features f13 = {VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_VULKAN_1_3_FEATURES};
@@ -1712,6 +1721,7 @@ md_gpu_device_t md_gpu_device_create(const md_gpu_device_desc_t* desc) {
        present through a graphics queue. */
     const char* dev_exts[8];
     uint32_t    dev_ext_count = 0;
+    dev_exts[dev_ext_count++] = VK_KHR_PUSH_DESCRIPTOR_EXTENSION_NAME;     /* required (md_vk_probe_device) */
     /* Float atomics, exactly as the probe found them. */
     if (caps.float_atomics) {
         dev_exts[dev_ext_count++] = VK_EXT_SHADER_ATOMIC_FLOAT_EXTENSION_NAME;
@@ -2058,10 +2068,28 @@ static bool md_vk_create_bindless(md_gpu_device_t dev) {
     dai.pSetLayouts        = &dev->set_layout;
     if (!md_vk_check(vkAllocateDescriptorSets(dev->device, &dai, &dev->desc_set), "vkAllocateDescriptorSets")) return false;
 
+    /* The argument struct's set: a uniform buffer, pushed */
+    VkDescriptorSetLayoutBinding ab = {0};
+    ab.binding         = 0;
+    ab.descriptorType  = VK_DESCRIPTOR_TYPE_UNIFORM_BUFFER;
+    ab.descriptorCount = 1;
+    ab.stageFlags      = VK_SHADER_STAGE_ALL;
+    VkDescriptorSetLayoutCreateInfo alci = {VK_STRUCTURE_TYPE_DESCRIPTOR_SET_LAYOUT_CREATE_INFO};
+    alci.flags        = VK_DESCRIPTOR_SET_LAYOUT_CREATE_PUSH_DESCRIPTOR_BIT_KHR;
+    alci.bindingCount = 1;
+    alci.pBindings    = &ab;
+    if (!md_vk_check(vkCreateDescriptorSetLayout(dev->device, &alci, NULL, &dev->args_layout), "vkCreateDescriptorSetLayout (arguments)")) return false;
+    {
+        const uint64_t ua = dev->props.limits.minUniformBufferOffsetAlignment;
+        dev->args_align = (uint32_t)(ua > MD_VK_ARG_ALIGN ? ua : MD_VK_ARG_ALIGN);
+    }
+    const VkDescriptorSetLayout sets[2] = {dev->set_layout, dev->args_layout};
+    MD_STATIC_ASSERT(MD_VK_BINDLESS_SPACE == 0 && MD_VK_ARGS_SET == 1, "the pipeline layouts' sets: the bindless one, then the arguments'");
+
     VkPushConstantRange pcr = {VK_SHADER_STAGE_COMPUTE_BIT, 0, 8};
     VkPipelineLayoutCreateInfo plci = {VK_STRUCTURE_TYPE_PIPELINE_LAYOUT_CREATE_INFO};
-    plci.setLayoutCount         = 1;
-    plci.pSetLayouts            = &dev->set_layout;
+    plci.setLayoutCount         = 2;
+    plci.pSetLayouts            = sets;
     plci.pushConstantRangeCount = 1;
     plci.pPushConstantRanges    = &pcr;
     if (!md_vk_check(vkCreatePipelineLayout(dev->device, &plci, NULL, &dev->pipeline_layout), "vkCreatePipelineLayout")) return false;
@@ -4108,17 +4136,58 @@ static void md_vk_dispatch_label_end(md_gpu_device_t dev, VkCommandBuffer cmd) {
    of the caller's struct in the stream's arena, or (the _at forms) of a block
    the caller placed. */
 
+/* An argument struct where a launch or a draw reads it: its address (the root pointer) and, for its uniform buffer
+   (MD_VK_ARGS_SET), its buffer, offset there (args_align-aligned) and size; size 0: none. */
+typedef struct md_vk_args_t {
+    uint64_t addr;
+    VkBuffer buffer;
+    uint64_t offset;
+    uint32_t size;
+} md_vk_args_t;
+
+/* `size` bytes of the stream's arena at an offset of `align` within its page */
+static bool md_vk_arena_alloc_aligned(md_gpu_stream_t s, size_t size, uint32_t align, uint64_t* out_addr, void** out_host,
+                                      VkBuffer* out_buffer, uint64_t* out_offset) {
+    uint64_t addr, off;
+    void* host;
+    VkBuffer buf;
+    const uint64_t pad = align > MD_VK_ARG_ALIGN ? align - MD_VK_ARG_ALIGN : 0;
+    if (!md_vk_arena_alloc(s, size + pad, &addr, &host, &buf, &off)) return false;
+    const uint64_t d = MD_ALIGN_TO(off, align) - off;
+    *out_addr = addr + d;
+    if (out_host) *out_host = (uint8_t*)host + d;
+    *out_buffer = buf;
+    *out_offset = off + d;
+    return true;
+}
+
+static void md_vk_push_args(VkCommandBuffer cmd, VkPipelineBindPoint bp, VkPipelineLayout layout, const md_vk_args_t* a) {
+    if (!a->size) return;
+    VkDescriptorBufferInfo bi = {a->buffer, a->offset, a->size};
+    VkWriteDescriptorSet   w  = {VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET};
+    w.dstBinding      = 0;
+    w.descriptorCount = 1;
+    w.descriptorType  = VK_DESCRIPTOR_TYPE_UNIFORM_BUFFER;
+    w.pBufferInfo     = &bi;
+    vkCmdPushDescriptorSetKHR(cmd, bp, layout, MD_VK_ARGS_SET, 1, &w);
+}
+
 static bool md_vk_args_copy(md_gpu_stream_t s, uint32_t expected, const void* args, size_t args_size,
-                            uint64_t* out_addr, const char* what, const char* name) {
-    *out_addr = 0;
+                            md_vk_args_t* out, const char* what, const char* name) {
+    md_memset(out, 0, sizeof(*out));
     if (expected != 0 && args_size != expected) {
         return md_gpu_fail("%s: '%s' expects a %u-byte argument struct but %zu bytes were passed", what, name, expected, args_size);
     }
     if (args_size == 0) return true;
     if (!args) return md_gpu_fail("%s: '%s': null args with non-zero size", what, name);
+    if (args_size > s->device->props.limits.maxUniformBufferRange) {
+        return md_gpu_fail("%s: '%s': a %zu-byte argument struct, more than the device's uniform buffers hold (%u)", what, name,
+                           args_size, s->device->props.limits.maxUniformBufferRange);
+    }
     void* host;
-    if (!md_vk_arena_alloc(s, args_size, out_addr, &host, NULL, NULL)) return false;
+    if (!md_vk_arena_alloc_aligned(s, args_size, s->device->args_align, &out->addr, &host, &out->buffer, &out->offset)) return false;
     md_memcpy(host, args, args_size);
+    out->size = (uint32_t)args_size;
     return true;
 }
 
@@ -4130,14 +4199,50 @@ static uint64_t md_vk_args_align(uint32_t size) {
     return a < 4 ? 4 : (a > 16 ? 16 : a);
 }
 
-static bool md_vk_args_at(md_gpu_stream_t s, uint32_t expected, md_gpu_addr_t args, const char* what) {
+/* By address: its uniform buffer over it where it lies at args_align within its buffer; elsewhere a launch takes a
+   copy of it (copy_ok: md_vk_args_place), a draw, inside a render pass, cannot. */
+static bool md_vk_args_at(md_gpu_stream_t s, uint32_t expected, md_gpu_addr_t args, bool copy_ok, md_vk_args_t* out,
+                          md_vk_span_t* out_span, const char* what) {
+    md_memset(out, 0, sizeof(*out));
     if (!args) return md_gpu_fail("%s: null argument address", what);
     const uint64_t align = md_vk_args_align(expected);
     if (args % align != 0) {
         return md_gpu_fail("%s: argument address 0x%llx is not %llu-byte aligned, as its %u-byte struct is",
                           what, (unsigned long long)args, (unsigned long long)align, expected);
     }
-    return md_vk_resolve(s->device, args, expected ? expected : 1, NULL, what);
+    md_vk_span_t sp;
+    if (!md_vk_resolve(s->device, args, expected ? expected : 1, &sp, what)) return false;
+    out->addr = args;
+    if (!expected) return true;
+    if (sp.offset % s->device->args_align != 0 && !copy_ok) {
+        return md_gpu_fail("%s: argument address 0x%llx is not where a uniform buffer can start: draws by address want their "
+                           "arguments %u-byte aligned in their allocation (the device's minUniformBufferOffsetAlignment)",
+                           what, (unsigned long long)args, s->device->args_align);
+    }
+    out->buffer = sp.buffer;
+    out->offset = sp.offset;
+    out->size   = expected;
+    if (out_span) *out_span = sp;
+    return true;
+}
+
+/* A launch's arguments by address that its uniform buffer cannot start at: copied, on the GPU and in the stream's
+   order (after everything before it, the dispatch after the copy), to the arena, where it can. */
+static bool md_vk_args_place(md_gpu_stream_t s, md_vk_args_t* a) {
+    if (!a->size || a->offset % s->device->args_align == 0) return true;
+    VkBuffer dst;
+    uint64_t dst_off, dst_addr;
+    if (!md_vk_arena_alloc_aligned(s, a->size, s->device->args_align, &dst_addr, NULL, &dst, &dst_off)) return false;
+    s->force_barrier = true;
+    VkCommandBuffer cmd = md_vk_begin_op(s, MD_GPU_STAGE_TRANSFER);
+    if (!cmd) return false;
+    VkBufferCopy c = {a->offset, dst_off, a->size};
+    vkCmdCopyBuffer(cmd, a->buffer, dst, 1, &c);
+    md_vk_end_op(s, MD_GPU_STAGE_TRANSFER, "arguments");
+    s->force_barrier = true;
+    a->buffer = dst;
+    a->offset = dst_off;
+    return true;
 }
 
 /* ---- Launches ------------------------------------------------------------------ */
@@ -4162,9 +4267,10 @@ static bool md_vk_grid_check(md_gpu_stream_t s, md_gpu_kernel_t k, md_gpu_grid_t
 }
 
 /* Record one dispatch: direct over `grid`, or indirect from `indirect`. */
-static bool md_vk_dispatch(md_gpu_stream_t s, md_gpu_kernel_t k, uint64_t args_addr, md_gpu_grid_t grid,
+static bool md_vk_dispatch(md_gpu_stream_t s, md_gpu_kernel_t k, const md_vk_args_t* args, md_gpu_grid_t grid,
                            const md_vk_span_t* indirect) {
     md_gpu_device_t dev = s->device;
+    const uint64_t args_addr = args->addr;
     VkCommandBuffer cmd = md_vk_begin_op(s, indirect ? (MD_GPU_STAGE_COMPUTE | MD_GPU_STAGE_INDIRECT) : MD_GPU_STAGE_COMPUTE);
     if (!cmd) return false;
     /* Every kernel shares one pipeline layout, so the set stays bound across
@@ -4178,6 +4284,7 @@ static bool md_vk_dispatch(md_gpu_stream_t s, md_gpu_kernel_t k, uint64_t args_a
         s->compute_set_bound = true;
     }
     vkCmdPushConstants(cmd, dev->pipeline_layout, VK_SHADER_STAGE_COMPUTE_BIT, 0, 8, &args_addr);
+    md_vk_push_args(cmd, VK_PIPELINE_BIND_POINT_COMPUTE, dev->pipeline_layout, args);
     md_vk_dispatch_label_begin(dev, cmd, k);
     if (indirect) vkCmdDispatchIndirect(cmd, indirect->buffer, indirect->offset);
     else          vkCmdDispatch(cmd, grid.x, grid.y, grid.z);
@@ -4197,9 +4304,9 @@ bool md_gpu_launch(md_gpu_stream_t s, md_gpu_kernel_t k, md_gpu_grid_t grid, con
     if (!s || !k) return md_gpu_fail("%s: null stream or kernel", what);
     if (grid.x == 0 || grid.y == 0 || grid.z == 0) return true;   /* empty launch */
     if (!md_vk_launch_check(s, k, what) || !md_vk_grid_check(s, k, grid)) return false;
-    uint64_t a;
+    md_vk_args_t a;
     if (!md_vk_args_copy(s, k->args_size, args, args_size, &a, what, k->label)) return false;
-    return md_vk_dispatch(s, k, a, grid, NULL);
+    return md_vk_dispatch(s, k, &a, grid, NULL);
 }
 
 bool md_gpu_launch_at(md_gpu_stream_t s, md_gpu_kernel_t k, md_gpu_grid_t grid, md_gpu_addr_t args) {
@@ -4207,8 +4314,9 @@ bool md_gpu_launch_at(md_gpu_stream_t s, md_gpu_kernel_t k, md_gpu_grid_t grid, 
     if (!s || !k) return md_gpu_fail("%s: null stream or kernel", what);
     if (grid.x == 0 || grid.y == 0 || grid.z == 0) return true;
     if (!md_vk_launch_check(s, k, what) || !md_vk_grid_check(s, k, grid)) return false;
-    if (!md_vk_args_at(s, k->args_size, args, what)) return false;
-    return md_vk_dispatch(s, k, args, grid, NULL);
+    md_vk_args_t a;
+    if (!md_vk_args_at(s, k->args_size, args, true, &a, NULL, what) || !md_vk_args_place(s, &a)) return false;
+    return md_vk_dispatch(s, k, &a, grid, NULL);
 }
 
 bool md_gpu_launch_indirect(md_gpu_stream_t s, md_gpu_kernel_t k, md_gpu_addr_t grid, const void* args, size_t args_size) {
@@ -4217,9 +4325,9 @@ bool md_gpu_launch_indirect(md_gpu_stream_t s, md_gpu_kernel_t k, md_gpu_addr_t 
     if (!md_vk_launch_check(s, k, what)) return false;
     md_vk_span_t b;
     if (!md_vk_resolve_grid(s, grid, &b, what)) return false;
-    uint64_t a;
+    md_vk_args_t a;
     if (!md_vk_args_copy(s, k->args_size, args, args_size, &a, what, k->label)) return false;
-    return md_vk_dispatch(s, k, a, md_gpu_grid(0, 0, 0), &b);
+    return md_vk_dispatch(s, k, &a, md_gpu_grid(0, 0, 0), &b);
 }
 
 bool md_gpu_launch_indirect_at(md_gpu_stream_t s, md_gpu_kernel_t k, md_gpu_addr_t grid, md_gpu_addr_t args) {
@@ -4228,8 +4336,9 @@ bool md_gpu_launch_indirect_at(md_gpu_stream_t s, md_gpu_kernel_t k, md_gpu_addr
     if (!md_vk_launch_check(s, k, what)) return false;
     md_vk_span_t b;
     if (!md_vk_resolve_grid(s, grid, &b, what)) return false;
-    if (!md_vk_args_at(s, k->args_size, args, what)) return false;
-    return md_vk_dispatch(s, k, args, md_gpu_grid(0, 0, 0), &b);
+    md_vk_args_t a;
+    if (!md_vk_args_at(s, k->args_size, args, true, &a, NULL, what) || !md_vk_args_place(s, &a)) return false;
+    return md_vk_dispatch(s, k, &a, md_gpu_grid(0, 0, 0), &b);
 }
 
 /* Mirrors Args in src/shaders/gpu/md_gpu_make_grid.slang. */
@@ -4954,12 +5063,13 @@ static bool md_vk_draw(md_gpu_stream_t s, md_gpu_pipeline_t p, const md_vk_draw_
         if (!md_vk_resolve(s->device, d->cmds, (uint64_t)d->count * stride, &cb, what)) return false;
     }
 
-    uint64_t args_addr = d->args_at;
+    md_vk_args_t args;
     if (d->by_address) {
-        if (!md_vk_args_at(s, p->args_size, d->args_at, what)) return false;
-    } else if (!md_vk_args_copy(s, p->args_size, d->args, d->args_size, &args_addr, what, p->label)) {
+        if (!md_vk_args_at(s, p->args_size, d->args_at, false, &args, NULL, what)) return false;
+    } else if (!md_vk_args_copy(s, p->args_size, d->args, d->args_size, &args, what, p->label)) {
         return false;
     }
+    const uint64_t args_addr = args.addr;
 
     VkCommandBuffer cmd = s->open;
     if (s->bound_pipeline != p) {
@@ -4967,6 +5077,7 @@ static bool md_vk_draw(md_gpu_stream_t s, md_gpu_pipeline_t p, const md_vk_draw_
         s->bound_pipeline = p;
     }
     vkCmdPushConstants(cmd, s->device->raster_layout, VK_SHADER_STAGE_VERTEX_BIT | VK_SHADER_STAGE_FRAGMENT_BIT, 0, 8, &args_addr);
+    md_vk_push_args(cmd, VK_PIPELINE_BIND_POINT_GRAPHICS, s->device->raster_layout, &args);
     if (indexed) vkCmdBindIndexBuffer(cmd, ib.buffer, ib.offset, d->index_type == MD_GPU_INDEX_U16 ? VK_INDEX_TYPE_UINT16 : VK_INDEX_TYPE_UINT32);
 
     switch (d->kind) {
@@ -5726,6 +5837,7 @@ void md_gpu_device_destroy(md_gpu_device_t dev) {
         if (dev->raster_layout)   vkDestroyPipelineLayout(dev->device, dev->raster_layout, NULL);
         if (dev->desc_pool)       vkDestroyDescriptorPool(dev->device, dev->desc_pool, NULL);
         if (dev->set_layout)      vkDestroyDescriptorSetLayout(dev->device, dev->set_layout, NULL);
+        if (dev->args_layout)     vkDestroyDescriptorSetLayout(dev->device, dev->args_layout, NULL);
         if (dev->tex_free)        md_free(alloc, dev->tex_free, (dev->tex_slot_count - 1) * sizeof(uint32_t));
         for (uint32_t i = 0; i < dev->queue_count; ++i) md_mutex_destroy(&dev->queues[i].mutex);
         md_mutex_destroy(&dev->device_mutex);

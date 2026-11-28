@@ -386,8 +386,8 @@ typedef struct md_gpu_device_info_t {
 
     /* ---- Capabilities beyond the floor -----------------------------------
        The floor is what every device md_gpu creates has: Vulkan 1.3 with
-       buffer device addresses, descriptor indexing and timeline semaphores
-       (Pascal, Intel Gen9, RDNA, ...), or Metal 3 (Apple silicon, recent Intel
+       buffer device addresses, descriptor indexing, timeline semaphores and
+       VK_KHR_push_descriptor (Pascal, Intel Gen9, RDNA, ...), or Metal 3 (Apple silicon, recent Intel
        and AMD Macs). What lies above it is reported here, and enabled
        wherever the device has it; a kernel that uses what its device lacks
        fails to create. Each says only that the operation exists, not that it
@@ -1097,7 +1097,12 @@ bool md_gpu_launch_indirect(md_gpu_stream_t stream, md_gpu_kernel_t kernel, md_g
    must lie in md_gpu memory (malloc or temp), be aligned as the struct is in
    C (the largest power of two dividing its size, up to 16 -- so record i of
    an array of them always is), have at least the kernel's args_size bytes
-   behind it, and stay allocated until the launch has completed. */
+   behind it, and stay allocated until the launch has completed.
+
+   Vulkan: MD_ARGS reads the struct as a uniform buffer over it (md_gpu.slang),
+   which starts only at the device's minUniformBufferOffsetAlignment (256
+   bytes at most) within its allocation; a launch's `args` elsewhere is copied
+   there on the GPU first, in the stream's order. */
 bool md_gpu_launch_at(md_gpu_stream_t stream, md_gpu_kernel_t kernel, md_gpu_grid_t grid, md_gpu_addr_t args);
 bool md_gpu_launch_indirect_at(md_gpu_stream_t stream, md_gpu_kernel_t kernel, md_gpu_addr_t grid, md_gpu_addr_t args);
 
@@ -1473,7 +1478,10 @@ bool md_gpu_draw_indexed_indirect(md_gpu_stream_t stream, md_gpu_pipeline_t pipe
                                   const void* args, size_t args_size);
 
 /* The argument struct by address, as md_gpu_launch_at: not copied, read when
-   the draw runs, with the same requirements on `args`.
+   the draw runs, with the same requirements on `args`. Vulkan: a draw, inside
+   a render pass, cannot copy it, so `args` is to lie at a multiple of 256
+   bytes within its allocation (md_gpu_malloc's start is one) for MD_ARGS; a
+   draw whose arguments do not fails.
 
    `args` may also be the base of an array of records, one per draw of an
    indirect call: a culling kernel writes command i with first_instance = i,

@@ -152,15 +152,26 @@ export T getDescriptorFromHandle<T>(DescriptorHandle<T> handle) where T : IOpaqu
 // Place once at file scope, after defining the struct. Every entry point in
 // the file -- kernel, vertex or fragment -- reads the same root, which is how
 // a draw's vertex and fragment stages share one argument struct.
+//
+// On Vulkan the struct is also a uniform buffer (md_args_ub, set 1, pushed by
+// md_gpu with each launch and draw over the struct where it lies), and MD_ARGS
+// reads it: the uniform path (NVIDIA's constant banks) rather than loads
+// through the root pointer, which Slang makes of every member a kernel reads,
+// at its top, and the driver keeps (md_gpu_bench; md_post's present spent 0.45
+// ms of a 2248x1152 frame in them on a GTX 1060). Its layout is the pointer's
+// (ScalarDataLayout: the scalar, natural one). Metal reads through the root,
+// which it binds in its constant address space.
 #define MD_SHADER_ARGS(T)                                    \
     struct MdGpuRoot { T* args; };                           \
-    [[vk::push_constant]] ConstantBuffer<MdGpuRoot> md_root
+    [[vk::push_constant]] ConstantBuffer<MdGpuRoot> md_root; \
+    [[vk::binding(0, 1)]] ConstantBuffer<T, ScalarDataLayout> md_args_ub; \
+    T md_args_value() { __target_switch { case spirv: return md_args_ub; default: return *md_root.args; } }
 
 // The previous name, kept until callers have moved.
 #define MD_KERNEL_ARGS(T) MD_SHADER_ARGS(T)
 
 // The argument struct, by value. Load it once into a local.
-#define MD_ARGS (*md_root.args)
+#define MD_ARGS (md_args_value())
 
 // The argument struct, by pointer, when you want to write through it.
 #define MD_ARGS_PTR (md_root.args)
