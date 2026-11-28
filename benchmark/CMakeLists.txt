@@ -119,6 +119,22 @@ target_link_libraries(md_render_bench PRIVATE mdlib)
 add_dependencies(md_render_bench md_bench_rev)
 target_include_directories(md_render_bench PRIVATE ${CMAKE_CURRENT_BINARY_DIR})
 
+# md_gpu_bench: what md_gpu's ways of reaching data cost on the GPU, kernel against kernel (see bench_gpu.c)
+if (MD_ENABLE_GPU)
+  add_executable(md_gpu_bench bench_gpu.c)
+  target_compile_definitions(md_gpu_bench PRIVATE ${MD_DEFINES})
+  target_compile_options(md_gpu_bench PRIVATE ${MD_FLAGS} $<$<CONFIG:Debug>:${MD_FLAGS_DEB}> $<$<CONFIG:Release>:${MD_FLAGS_REL}>)
+  target_link_options(md_gpu_bench PRIVATE ${MD_LINK_FLAGS} $<$<CONFIG:Debug>:${MD_LINK_FLAGS_DEB}> $<$<CONFIG:Release>:${MD_LINK_FLAGS_REL}>)
+  target_link_libraries(md_gpu_bench PRIVATE mdlib)
+  target_include_directories(md_gpu_bench PRIVATE ${CMAKE_CURRENT_BINARY_DIR})
+  compile_gpu_shaders(bench_gpu_shaders.inl
+    TARGET    md_gpu_bench
+    NAMESPACE md_shader
+    SOURCE    ${CMAKE_CURRENT_SOURCE_DIR}/shaders/bench_gpu.slang
+    ENTRIES   heavy_ptr_buf heavy_args_buf heavy_push_buf heavy_ptr_tex heavy_push_tex light_ptr light_args light_push light_none img_store img_load img_copy
+  )
+endif()
+
 # md_render_snap: a structure through md_render_mol and md_render, written as PNG images (headless; see
 # render_snap.c): for looking at what the renderer draws on real data.
 add_executable(md_render_snap render_snap.c render_scene.h)
