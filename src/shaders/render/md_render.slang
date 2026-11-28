@@ -3212,7 +3212,7 @@ void finalize(uint3 tid : SV_DispatchThreadID) {
         uint* sc = c + C_STCMD;
         sc[0] = 6u; sc[1] = c[C_ST]; sc[2] = 0u; sc[3] = 0u;
         uint* si = c + C_STICMD;                // capsules: indexed, 36 indices over 8 corners
-        si[0] = 36u; si[1] = c[C_ST + 1u]; si[2] = 0u; si[3] = 0u; si[4] = 0u;
+        si[0] = 6u; si[1] = c[C_ST + 1u]; si[2] = 0u; si[3] = 0u; si[4] = 0u;
         uint* ss = c + C_STICMDS;               // spline parts: the same boxes
         ss[0] = 36u; ss[1] = c[C_STS]; ss[2] = 0u; ss[3] = 0u; ss[4] = 0u;
         uint* sp = c + C_STICMDP;               // polygons: boxes too
@@ -3236,7 +3236,7 @@ void finalize(uint3 tid : SV_DispatchThreadID) {
     cmd[2] = 0u;
     cmd[3] = phase == 1u ? 0u : c[C_HW1];
     uint* icmd = c + C_ICMD + (phase - 1u) * 5u;    // capsules: indexed, 36 indices over 8 corners
-    icmd[0] = 36u;
+    icmd[0] = 6u;
     icmd[1] = phase == 1u ? c[C_HW1 + 1u] : c[C_HW2 + 1u];
     icmd[2] = 0u;
     icmd[3] = 0u;
@@ -3262,7 +3262,7 @@ void finalize(uint3 tid : SV_DispatchThreadID) {
     uint* r0 = c + C_TRCMD;
     r0[0] = 6u;  r0[1] = c[C_TR];      r0[2] = 0u; r0[3] = 0u;
     uint* r1 = c + C_TRCMD + 4u;
-    r1[0] = 36u; r1[1] = c[C_TR + 1u]; r1[2] = 0u; r1[3] = 0u; r1[4] = 0u;
+    r1[0] = 6u; r1[1] = c[C_TR + 1u]; r1[2] = 0u; r1[3] = 0u; r1[4] = 0u;
     uint* r4 = c + C_TRCMD + 12u;
     r4[0] = 3u;  r4[1] = c[C_TR + 2u]; r4[2] = 0u; r4[3] = 0u;
     uint ns = phase == 1u ? c[C_SMALL1] : c[C_SMALL2];
@@ -3742,7 +3742,7 @@ CapsuleV capsule_vs(uint vid : SV_VertexID, uint iid : SV_InstanceID,
     uint2 ent = elem_id(a.batches, el);
     Geo   g   = element_geo(v, a.batches[el.slot], el.inst, el.e, fade_again(a.batches[el.slot], a.list));   // the state lists' fade here
     if (!g.ok) return o;
-    float4 corner = capsule_box_corner(v, g, vk);
+    float4 corner = capsule_quad_corner(v, g, vk);
     Batch  b = a.batches[el.slot];
     float2 dp = float2(0.0);
     if ((b.flags & F_DASHED) != 0u) dp = dash_pattern(b, length(g.b - g.a), length(load_transform(b.transforms, el.inst).c0.xyz));
@@ -3778,6 +3778,171 @@ CapsuleV capsule_vs(uint vid : SV_VertexID, uint iid : SV_InstanceID,
     o.cx = cp.c0; o.cy = cp.c1; o.cz = cp.c2;
     o.jit = to_pixels(v, mul4(M(v, proj), float4(g.a, 1.0))) - to_pixels(v, mul4(M(v, proj_cur), float4(g.a, 1.0)));
     return o;
+}
+
+// A capsule's proxy: one quad in the image plane bounding its image, as viamd
+// master's bond.vert (md_gl), at the depth of its point nearest the image
+// plane, so that every depth the fragments write is farther (SV_DepthLessEqual).
+// The long sides are the two planes through the eye tangent to the capsule
+// (parallel to its axis: the exact outline of its body), the short sides are
+// perpendicular to their bisector and tangent to the end spheres' outlines; a
+// rectangle where that trapezoid would be larger (the eye near the axis), or
+// there are no tangent planes, and the box of the part behind the near plane
+// for a capsule crossing it. Corner c: (c & 1: along, c & 2: across). A box
+// around the capsule (capsule_box_corner, which splines keep) covers up to 40%
+// more of the screen, in more triangles: on the GTX 1060 a licorice close-up of
+// 6ncl rasterised its capsules in 3.75 ms, viamd master's in 2.15.
+
+// The support of the image (plane z = -1) of the sphere (c, r) along the unit n
+// of the image plane, as (min, max)
+float2 sphere_support(float3 c, float r, float2 n) {
+    float m = dot(n, c.xy);
+    float k = c.z * c.z - r * r;
+    float h = r * sqrt(max(k + m * m, 0.0));
+    float s = -c.z * m;
+    return float2(s - h, s + h) / k;
+}
+
+// The same of the part of the box [lo, hi] behind the near plane (at -near)
+float2 box_support(float3 lo, float3 hi, float near, float2 n) {
+    float m  = dot(n, 0.5 * (lo.xy + hi.xy));
+    float e  = dot(abs(n), 0.5 * (hi.xy - lo.xy));
+    float d0 = near;
+    float d1 = max(-lo.z, near);
+    return float2(min((m - e) / d0, (m - e) / d1), max((m + e) / d0, (m + e) / d1));
+}
+
+static const float QUAD_SUBPIXEL_MARGIN = 1.0 / 32.0;
+
+float4 capsule_quad_corner(ViewData v, Geo g, uint corner) {
+    float3 pa = g.a;
+    float3 pb = g.b;
+    float  r  = g.r * 1.002;                // see sphere_vs: not just touching
+    float3 d  = pb - pa;
+    float  d2 = dot(d, d);
+    Mat    P  = M(v, proj);
+    float  near = -v.near_z;
+
+    float z_front = max(pa.z, pb.z) + r;
+    float z_back  = min(pa.z, pb.z) - r;
+    if (z_back >= -near) return CULLED;     // wholly in front of the near plane
+    float z_quad = min(z_front, -near);
+
+    // the sides moved out by a fraction of a pixel (of the image plane z = -1, or
+    // of the view plane in orthographic projection) against rounding and snapping
+    float2 px = 2.0 / (v.viewport.xy * float2(P.c0.x, P.c1.y));
+    float  margin = QUAD_SUBPIXEL_MARGIN * max(abs(px.x), abs(px.y));
+
+    bool hi = (corner & 1u) != 0u;
+    bool up = (corner & 2u) != 0u;
+    float2 gd, gp;
+    float  s, t;
+    float3 view_pos;
+
+    if (v.ortho != 0u) {
+        // the image is the stadium of the segment and the radius
+        float2 ab  = pb.xy - pa.xy;
+        float  len = length(ab);
+        gd = len > 1.0e-6 * r ? ab / len : float2(1.0, 0.0);
+        gp = float2(-gd.y, gd.x);
+        float sa = dot(pa.xy, gd), sb = dot(pb.xy, gd);
+        float ta = dot(pa.xy, gp), tb = dot(pb.xy, gp);
+        s = hi ? max(sa, sb) + r + margin : min(sa, sb) - r - margin;
+        t = up ? max(ta, tb) + r + margin : min(ta, tb) - r - margin;
+        view_pos = float3(s * gd + t * gp, z_quad);
+    } else {
+        // a capsule crossing the near plane: the box of its part behind it
+        bool crossing = z_front > -near;
+        float3 box_lo = float3(0.0), box_hi = float3(0.0);
+        if (crossing) {
+            float  zc = -near + r;
+            float3 ca = pa, cb = pb;
+            if (ca.z > zc) ca = lerp(ca, cb, (ca.z - zc) / (ca.z - cb.z));
+            if (cb.z > zc) cb = lerp(cb, ca, (cb.z - zc) / (cb.z - ca.z));
+            box_lo = min(ca, cb) - r;
+            box_hi = max(ca, cb) + r;
+        }
+
+        bool   trapezoid = false;
+        float2 n_lo = float2(0.0), n_up = float2(0.0);
+        float  c_lo = 0.0, c_up = 0.0;
+        if (d2 > 1.0e-12 * r * r) {
+            float3 ax = d * rsqrt(d2);
+            float3 w  = pa - ax * dot(pa, ax);  // from the eye to the axis' nearest point
+            float  h2 = dot(w, w);
+            if (h2 > r * r * 1.0001) {
+                // the planes through the eye at r from the axis and parallel to it
+                float  h  = sqrt(h2);
+                float3 e1 = w / h;
+                float3 e2 = cross(ax, e1);
+                float3 N0 = (r * e1 + sqrt(h2 - r * r) * e2) / h;
+                float3 N1 = (r * e1 - sqrt(h2 - r * r) * e2) / h;
+                float  l0 = length(N0.xy), l1 = length(N1.xy);
+                if (l0 > 1.0e-4 && l1 > 1.0e-4) {
+                    float2 n0 = N0.xy / l0, n1 = N1.xy / l1;
+                    float2 bis = n0 + n1;           // the wedge opens along it, away from its apex
+                    gd = dot(bis, bis) > 1.0e-8 ? normalize(bis) : float2(-n0.y, n0.x);
+                    gp = float2(-gd.y, gd.x);
+                    float g0 = dot(n0, gp), g1 = dot(n1, gp);
+                    if (abs(g0) > 1.0e-4 && abs(g1) > 1.0e-4 && g0 * g1 < 0.0) {
+                        trapezoid = true;
+                        n_lo = g0 > 0.0 ? n0 : n1;
+                        n_up = g0 > 0.0 ? n1 : n0;
+                        c_lo = (g0 > 0.0 ? N0.z / l0 : N1.z / l1) - margin;
+                        c_up = (g0 > 0.0 ? N1.z / l1 : N0.z / l0) - margin;
+                    }
+                }
+            }
+        }
+        if (!trapezoid) {
+            // a rectangle along the image of the axis (of the image plane for the box)
+            float2 ab   = crossing ? float2(0.0) : pb.xy / -pb.z - pa.xy / -pa.z;
+            float  len2 = dot(ab, ab);
+            gd = len2 > 1.0e-12 ? ab * rsqrt(len2) : float2(1.0, 0.0);
+            gp = float2(-gd.y, gd.x);
+        }
+        // the short sides tangent to the end spheres, or to the box
+        float2 sg, st;
+        if (crossing) {
+            sg = box_support(box_lo, box_hi, near, gd);
+            st = box_support(box_lo, box_hi, near, gp);
+        } else {
+            float2 sa = sphere_support(pa, r, gd), sb = sphere_support(pb, r, gd);
+            float2 ta = sphere_support(pa, r, gp), tb = sphere_support(pb, r, gp);
+            sg = float2(min(sa.x, sb.x), max(sa.y, sb.y));
+            st = float2(min(ta.x, tb.x), max(ta.y, tb.y));
+        }
+        float s_lo = sg.x - margin, s_hi = sg.y + margin;
+        float t_lo = st.x - margin, t_hi = st.y + margin;
+        if (trapezoid) {
+            // the long sides at the short ones: n.(s g + t gp) = c
+            float lo0 = (c_lo - s_lo * dot(n_lo, gd)) / dot(n_lo, gp);
+            float lo1 = (c_lo - s_hi * dot(n_lo, gd)) / dot(n_lo, gp);
+            float up0 = (c_up - s_lo * dot(n_up, gd)) / dot(n_up, gp);
+            float up1 = (c_up - s_hi * dot(n_up, gd)) / dot(n_up, gp);
+            // the width grows along g; the box (and rounding) may reach past the apex, which is then the narrow end
+            float w0 = up0 - lo0, w1 = up1 - lo1;
+            if (w0 < 0.0 && w1 > 0.0) {
+                float f = -w0 / (w1 - w0);
+                s_lo = lerp(s_lo, s_hi, f);
+                lo0  = lerp(lo0, lo1, f);
+                up0  = lo0;
+                w0   = 0.0;
+            }
+            if (w0 >= 0.0 && (w0 + w1) * (s_hi - s_lo) < 2.0 * (t_hi - t_lo) * (sg.y - sg.x + 2.0 * margin)) {
+                t = up ? (hi ? up1 : up0) : (hi ? lo1 : lo0);
+            } else {
+                trapezoid = false;
+                s_lo = sg.x - margin;
+            }
+        }
+        if (!trapezoid) t = up ? t_hi : t_lo;
+        s = hi ? s_hi : s_lo;
+        view_pos = float3(s * gd + t * gp, -1.0) * -z_quad;
+    }
+    float4 clip = mul4(P, float4(view_pos, 1.0));
+    clip.z = min(clip.z, clip.w * (1.0 - 1.0e-6));     // behind the near plane (reverse Z: 1 there)
+    return clip;
 }
 
 // Corner c of the box around the capsule g, in clip space

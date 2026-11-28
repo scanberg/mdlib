@@ -601,7 +601,8 @@ struct md_render_view {
     size_t              list_mem_cap;
     md_gpu_addr_t       counters;          /* uint32 [C_COUNT]                 */
     md_gpu_addr_t       zero;              /* 256 zero bytes: the absent arrays (no_null) */
-    md_gpu_addr_t       box_idx;           /* uint16 [36]: a capsule's box over its 8 corners */
+    md_gpu_addr_t       box_idx;           /* uint16 [36]: a box over its 8 corners (spline parts, polygons) */
+    md_gpu_addr_t       quad_idx;          /* uint16 [6]: a capsule's quad over its 4 corners (capsule_quad_corner) */
     md_gpu_addr_t       vis64;
     size_t              vis64_cap;
     md_gpu_addr_t       kbuf;              /* K-buffer and layers (TRANSPARENCY), while a raster has them */
@@ -687,6 +688,7 @@ void md_render_view_destroy(md_gpu_stream_t s, md_render_view_t v) {
     if (v->counters)  md_gpu_free(s, v->counters);
     if (v->zero)      md_gpu_free(s, v->zero);
     if (v->box_idx)   md_gpu_free(s, v->box_idx);
+    if (v->quad_idx)  md_gpu_free(s, v->quad_idx);
     if (v->vis64)     md_gpu_free(s, v->vis64);
     if (v->kbuf)      md_gpu_free(s, v->kbuf);
     if (v->layer_mem) md_gpu_free(s, v->layer_mem);
@@ -1549,7 +1551,7 @@ static bool ensure_lists(md_gpu_stream_t s, md_render_view_t v, const uint64_t w
     if (!v->counters || !v->lists_buf) return false;
     if (!v->box_idx) {
         /* 12 triangles counter-clockwise seen from outside; corner c is
-           (c & 1, c >> 1 & 1, c >> 2 & 1) in the capsule's frame (u, v, axis).
+           (c & 1, c >> 1 & 1, c >> 2 & 1) in the part's frame (u, v, axis).
            Indexed, the vertex stage runs once per corner, not per index. */
         static const uint16_t box[36] = {
             0, 4, 6,  0, 6, 2,   1, 3, 7,  1, 7, 5,   0, 1, 5,  0, 5, 4,
@@ -1557,6 +1559,11 @@ static bool ensure_lists(md_gpu_stream_t s, md_render_view_t v, const uint64_t w
         };
         v->box_idx = md_gpu_malloc(s, MD_GPU_MEM_DEVICE, sizeof(box)).gpu;
         if (!v->box_idx || !md_gpu_upload(s, v->box_idx, box, sizeof(box))) return false;
+    }
+    if (!v->quad_idx) {
+        static const uint16_t quad[6] = { 0, 1, 2,  2, 1, 3 };      /* capsule_quad_corner's corners */
+        v->quad_idx = md_gpu_malloc(s, MD_GPU_MEM_DEVICE, sizeof(quad)).gpu;
+        if (!v->quad_idx || !md_gpu_upload(s, v->quad_idx, quad, sizeof(quad))) return false;
     }
     /* The compute raster's pixels: zero but where it drew, which the merge (merge_fs) zeroes again as it takes them.
        Cleared whole only when made. */
@@ -1686,13 +1693,13 @@ static bool run_raster(md_gpu_stream_t s, md_render_view_t v, uint32_t phase, bo
     }
     for (uint32_t k = 0; k < HW_KINDS; ++k) {
         if (!has_kind[k]) continue;
-        ds.cull = k == 0 || k == 4 ? MD_GPU_CULL_NONE : MD_GPU_CULL_BACK;
+        ds.cull = k == 0 || k == 1 || k == 4 ? MD_GPU_CULL_NONE : MD_GPU_CULL_BACK;   /* quads: one face */
         md_gpu_set_draw_state(s, &ds);
         a.mode = 0;
         a.list = k == 2 ? 4 : k == 3 ? 6 : k == 4 ? 8 : k;
         if (k == 0)      md_gpu_draw_indirect(s, d ? r->sphere_depth : r->sphere_vis, CTR(v, C_CMD + (phase - 1) * 2 * 4), 1, &a, sizeof(a));
         else if (k == 4) md_gpu_draw_indirect(s, d ? r->triangle_depth : r->triangle_vis, CTR(v, C_CMDT + (phase - 1) * 4), 1, &a, sizeof(a));
-        else if (k == 1) md_gpu_draw_indexed_indirect(s, d ? r->capsule_depth : r->capsule_vis, v->box_idx, MD_GPU_INDEX_U16, CTR(v, C_ICMD + (phase - 1) * 5), 1, &a, sizeof(a));
+        else if (k == 1) md_gpu_draw_indexed_indirect(s, d ? r->capsule_depth : r->capsule_vis, v->quad_idx, MD_GPU_INDEX_U16, CTR(v, C_ICMD + (phase - 1) * 5), 1, &a, sizeof(a));
         else if (k == 2) md_gpu_draw_indexed_indirect(s, d ? r->spline_depth : r->spline_vis, v->box_idx, MD_GPU_INDEX_U16, CTR(v, C_ICMDS + (phase - 1) * 5), 1, &a, sizeof(a));
         else             md_gpu_draw_indexed_indirect(s, d ? r->polygon_depth : r->polygon_vis, v->box_idx, MD_GPU_INDEX_U16, CTR(v, C_ICMDP + (phase - 1) * 5), 1, &a, sizeof(a));
     }
@@ -1723,12 +1730,12 @@ static bool run_raster_kb(md_gpu_stream_t s, md_render_view_t v, const uint64_t 
         md_gpu_draw_state_t ds = {0};
         for (uint32_t k = 0; k < 3; ++k) {
             if (!trw[k]) continue;
-            ds.cull = k == 1 ? MD_GPU_CULL_BACK : MD_GPU_CULL_NONE;
+            ds.cull = MD_GPU_CULL_NONE;     /* spheres', capsules' and triangles' proxies: one face */
             md_gpu_set_draw_state(s, &ds);
             a.list = 10 + k;
             md_gpu_pipeline_t p = k == 0 ? (mode == 2u ? r->sphere_kb : r->sphere_kb2) : k == 1 ? (mode == 2u ? r->capsule_kb : r->capsule_kb2)
                                                                                          : (mode == 2u ? r->triangle_kb : r->triangle_kb2);
-            if (k == 1) md_gpu_draw_indexed_indirect(s, p, v->box_idx, MD_GPU_INDEX_U16, CTR(v, C_TRCMD + 4), 1, &a, sizeof(a));
+            if (k == 1) md_gpu_draw_indexed_indirect(s, p, v->quad_idx, MD_GPU_INDEX_U16, CTR(v, C_TRCMD + 4), 1, &a, sizeof(a));
             else        md_gpu_draw_indirect(s, p, CTR(v, k == 0 ? C_TRCMD : C_TRCMD + 12), 1, &a, sizeof(a));
         }
         if (!md_gpu_render_end(s)) return false;
@@ -1831,13 +1838,13 @@ static bool run_masks(md_gpu_stream_t s, md_render_view_t v, const md_render_fra
     ds.depth_compare = MD_GPU_COMPARE_ALWAYS;
     for (uint32_t k = 0; k < HW_KINDS; ++k) {
         if (!has[k]) continue;
-        ds.cull = k == 0 || k == 4 ? MD_GPU_CULL_NONE : MD_GPU_CULL_BACK;
+        ds.cull = k == 0 || k == 1 || k == 4 ? MD_GPU_CULL_NONE : MD_GPU_CULL_BACK;   /* quads: one face */
         md_gpu_set_draw_state(s, &ds);
         a.mode = 1;
         a.list = k == 2 ? 5 : k == 3 ? 7 : k == 4 ? 9 : 2 + k;
         if (k == 0)      md_gpu_draw_indirect(s, v->r->sphere_mask, CTR(v, C_STCMD), 1, &a, sizeof(a));
         else if (k == 4) md_gpu_draw_indirect(s, v->r->triangle_mask, CTR(v, C_STCMDT), 1, &a, sizeof(a));
-        else if (k == 1) md_gpu_draw_indexed_indirect(s, v->r->capsule_mask, v->box_idx, MD_GPU_INDEX_U16, CTR(v, C_STICMD), 1, &a, sizeof(a));
+        else if (k == 1) md_gpu_draw_indexed_indirect(s, v->r->capsule_mask, v->quad_idx, MD_GPU_INDEX_U16, CTR(v, C_STICMD), 1, &a, sizeof(a));
         else if (k == 2) md_gpu_draw_indexed_indirect(s, v->r->spline_mask, v->box_idx, MD_GPU_INDEX_U16, CTR(v, C_STICMDS), 1, &a, sizeof(a));
         else             md_gpu_draw_indexed_indirect(s, v->r->polygon_mask, v->box_idx, MD_GPU_INDEX_U16, CTR(v, C_STICMDP), 1, &a, sizeof(a));
     }
