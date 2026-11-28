@@ -3497,7 +3497,13 @@ struct SphereV {
     nointerpolation uint2  idv   : IDV;
     nointerpolation uint   state : STATE;
     nointerpolation float4 color : COLOR;   // finished (finish_color): what the colour target takes
-    nointerpolation float4 dprev : DPREV;   // its move since the previous raster, in that raster's clip space (motion_of)
+    // Its motion (sphere_fs), from these rather than from the view's matrices: those are read through a pointer, and a
+    // fragment's matrix multiplies by them cost the 1060 3.1 ms of a 5.7 ms spacefill close-up
+    nointerpolation float4 pcen  : PCEN;    // the centre where it was: in the previous raster's clip space, its move taken off
+    nointerpolation float4 cx    : CPX;     // cv_prev's first three columns: a point p where it was is pcen + C3 (p - centre)
+    nointerpolation float4 cy    : CPY;
+    nointerpolation float4 cz    : CPZ;
+    nointerpolation float2 jit   : JIT;     // the jitter (pixels): a pixel's point is at the pixel less it, unjittered
 };
 
 [shader("vertex")]
@@ -3511,7 +3517,8 @@ SphereV sphere_vs(uint vid : SV_VertexID, uint iid : SV_InstanceID,
     o.idv   = uint2(0u);
     o.state = 0u;
     o.color = float4(0.0);
-    o.dprev = float4(0.0);
+    o.pcen = o.cx = o.cy = o.cz = float4(0.0);
+    o.jit = float2(0.0);
 
     uint  corner = md_draw_vertex(vid, base_vertex);
     Elem  el     = decode_work(a.batches, v.batch_count, list_entry(a, base_instance + md_draw_instance(iid, base_instance)));
@@ -3565,7 +3572,10 @@ SphereV sphere_vs(uint vid : SV_VertexID, uint iid : SV_InstanceID,
     float3 lc = load_pos(b, pi);
     float3 dw = mulp(load_transform(b.transforms, el.inst), lc) - mulp(load_transform(b.transforms_prev, el.inst), lc - load_vel(b, pi) * v.dt);
     o.color = finish_color(attr_color(b, attr_of(b, pi)).rgb, color_desat(b, el.e), b.tint, b.unlit != 0u);
-    o.dprev = prev_offset(v, dw);
+    Mat cp = M(v, cv_prev);
+    o.pcen = mul4(cp, float4(c, 1.0)) - prev_offset(v, dw);
+    o.cx = cp.c0; o.cy = cp.c1; o.cz = cp.c2;
+    o.jit = to_pixels(v, mul4(M(v, proj), float4(c, 1.0))) - to_pixels(v, mul4(M(v, proj_cur), float4(c, 1.0)));
     return o;
 }
 
@@ -3633,7 +3643,9 @@ ShadedOut sphere_fs(SphereV i) {
     o.id     = i.idv;
     o.n      = oct_encode(normalize(p - i.sph.xyz));
     o.color  = i.color;
-    o.motion = motion_of(v, p, i.dprev);
+    float3 dp = p - i.sph.xyz;
+    float4 prev = i.pcen + i.cx * dp.x + i.cy * dp.y + i.cz * dp.z;
+    o.motion = (i.pos.xy - i.jit) - to_pixels(v, prev);
     o.depth  = clip_depth(v, p);
     return o;
 }
