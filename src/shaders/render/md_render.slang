@@ -871,13 +871,24 @@ struct Elem {
     uint e;
 };
 
+// An id's linear index (instance x count + element) as (instance, element):
+// in 32 bits where it fits, as it nearly always does. A 64-bit division is
+// emulated on GPUs: on the HD 530 mask_visible's per pixel cost 17 ms of a
+// 2248 x 1152 frame (the GTX 1060 did not notice)
+uint2 split_linear(uint2 idv, uint cnt) {
+    uint hi = idv.y & 0xFFFFFu;
+    if (hi == 0u) { uint q = idv.x / cnt; return uint2(q, idv.x - q * cnt); }
+    uint64_t linear = (uint64_t(hi) << 32) | uint64_t(idv.x);
+    uint q = uint(linear / uint64_t(cnt));
+    return uint2(q, uint(linear - uint64_t(q) * uint64_t(cnt)));
+}
+
 Elem decode(Batch* batches, uint2 ent) {
     Elem el;
     el.slot = (ent.y >> 20) - 1u;
-    uint64_t linear = (uint64_t(ent.y & 0xFFFFFu) << 32) | uint64_t(ent.x);
-    uint cnt = max(batches[el.slot].count, 1u);
-    el.inst = uint(linear / uint64_t(cnt));
-    el.e    = uint(linear - uint64_t(el.inst) * uint64_t(cnt));
+    uint2 ie = split_linear(ent, max(batches[el.slot].count, 1u));
+    el.inst = ie.x;
+    el.e    = ie.y;
     return el;
 }
 
@@ -4725,10 +4736,9 @@ Hit eval_hit<let SPL : int>(ViewData v, Batch* batches, uint2 idv, float2 pix, f
     if (slot1 == 0u) return h;
     h.batch = slot1 - 1u;
     Batch b = batches[h.batch];
-    uint64_t linear = (uint64_t(idv.y & 0xFFFFFu) << 32) | uint64_t(idv.x);
-    uint cnt = max(b.count, 1u);
-    h.instance = uint(linear / uint64_t(cnt));
-    h.element  = uint(linear - uint64_t(h.instance) * uint64_t(cnt));
+    uint2 ie = split_linear(idv, max(b.count, 1u));
+    h.instance = ie.x;
+    h.element  = ie.y;
     h.id       = ((b.flags & F_ID) != 0u) ? b.id[gated(b, F_ID, h.element)] : h.element;
     h.attr     = 0xFFFFFFFFu;
     if (b.kind == KIND_EXTERNAL) return h;
@@ -5177,9 +5187,7 @@ void mask_visible(uint3 tid : SV_DispatchThreadID) {
     if (slot1 != 0u) {
         Batch b = a.batches[slot1 - 1u];
         if (b.kind == KIND_SPHERES || b.kind == KIND_CAPSULES || b.kind == KIND_POLYGONS || b.kind == KIND_SPLINES || b.kind == KIND_TRIANGLES) {
-            uint64_t linear = (uint64_t(idv.y & 0xFFFFFu) << 32) | uint64_t(idv.x);
-            uint cnt = max(b.count, 1u);
-            uint e   = uint(linear % uint64_t(cnt));
+            uint e = split_linear(idv, max(b.count, 1u)).y;
             uint st = elem_state(b, e);
             m = float4(mark_value(st, 1u), 0.0, mark_value(st, 2u), 0.0);
         }
