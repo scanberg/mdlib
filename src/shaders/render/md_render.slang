@@ -224,7 +224,7 @@ struct Lists {
     uint*     small;            // primitives for the compute raster
     uint*     occ;              // occluded in phase 1, tested again in phase 2
     uint*     counters;         // see C_* below
-    uint64_t* vis64;            // compute raster: depth << 32 | index into small
+    uint64_t* vis64;            // compute raster: depth << 32 | index into small (30 bits) | a joint's end + 1 << 30
     uint*     hw2;              // spline parts for the hardware raster (they have no compute raster)
     uint*     st2;              // spline parts with a state bit
     uint*     hw3;              // polygons for the hardware raster (nor have they)
@@ -3056,9 +3056,9 @@ void element_pass<let SPL : int>(Batch* batches, ViewData v, Lists L, uint phase
         } else {
             out = (SPL == 0 && v.compute_raster != 0u && !bd.near_clip && ext <= v.small_px && !hw_only) ? OUT_SMALL : OUT_HW;
         }
-        // a joint drawn by its sticks' round ends is not drawn by the hardware raster (the state lists keep it, and
-        // the compute raster, where a small one costs next to nothing and its small sticks would not take its id)
-        if (joined && out == OUT_HW) out = OUT_HIDDEN;
+        // a joint drawn by its sticks' round ends is not drawn (the state lists keep it): its sticks' pixels there,
+        // in either raster, take its id (capsule_fs, raster_small)
+        if (joined && (out == OUT_HW || out == OUT_SMALL)) out = OUT_HIDDEN;
     }
     if (SPL != 0) {
         bool poly = g.kind == 3u;
@@ -3402,8 +3402,16 @@ void raster_small(uint3 tid : SV_DispatchThreadID, uint gi : SV_GroupIndex) {
                     uint w = uint(p1.x - p0.x + 1), h = uint(p1.y - p0.y + 1);
                     cnt = w * h;
                     box = uint4(uint(p0.x), uint(p0.y), w, idx);
+                    // a joint capsule's ends at its points (joint_ends): its pixels on their balls are the joints'
+                    uint jf = 0u;
+                    if (g.kind != 0u && b.joint_slot != 0u) {
+                        float3 l0 = load_pos(b, point_of(b, el.e, 0u, 2u)), l1 = load_pos(b, point_of(b, el.e, 1u, 2u));
+                        bool   split;
+                        capsule_images(b, l0, l1, split);
+                        jf = joint_ends(b, split);
+                    }
                     ga  = float4(g.a, g.r);
-                    gb  = float4(g.b, float(g.kind));
+                    gb  = float4(g.b, float(g.kind + 2u * jf));     // w: the kind (0 sphere, 1 capsule), twice the ends
                 }
             }
         }
@@ -3430,15 +3438,29 @@ void raster_small(uint3 tid : SV_DispatchThreadID, uint gi : SV_GroupIndex) {
             float4 ea   = gs_a[e];
             float4 eb   = gs_b[e];
             Ray   r = pixel_ray(v, float2(float(x), float(y)) + 0.5);
+            uint  ek = uint(eb.w) & 1u, jf = uint(eb.w) >> 1;
             float t;
-            if (eb.w < 0.5) t = sphere_hit(r, ea.xyz, ea.w, false);
-            else            t = capsule_hit(r, ea.xyz, eb.xyz, ea.w);
+            if (ek == 0u) t = sphere_hit(r, ea.xyz, ea.w, false);
+            else          t = capsule_hit(r, ea.xyz, eb.xyz, ea.w);
             if (t < 0.0) continue;
             float d = clip_depth(v, r.o + r.d * t);
-            if (eb.w >= 0.5) d = capsule_depth(d);
+            uint  tag = 0u;                 // a joint's: its end + 1, in the entry's top bits (merge_fs)
+            if (ek != 0u) {
+                d = capsule_depth(d);
+                // a round end at a joint is its sphere where the sphere would take the pixel (capsule_fs' rule)
+                float3 ph = r.o + r.d * t;
+                float  jr = ea.w * 1.01;
+                for (uint k = 0u; k < 2u && tag == 0u; ++k) {
+                    float3 jc = k == 0u ? ea.xyz : eb.xyz;
+                    if ((jf & (1u << k)) == 0u || dot(ph - jc, ph - jc) > jr * jr) continue;
+                    float ts = sphere_hit(r, jc, ea.w, false);
+                    float ds = clip_depth(v, r.o + r.d * ts);
+                    if (ts >= 0.0 && ds > d) { d = ds; tag = k + 1u; }
+                }
+            }
             uint pix = y * uint(W) + x;
             if (depth_words[2u * pix + 1u] > asuint(d)) continue;      // nearer already there
-            atomic_max_u64(L.vis64 + pix, (uint64_t(asuint(d)) << 32) | uint64_t(bx.w));
+            atomic_max_u64(L.vis64 + pix, (uint64_t(asuint(d)) << 32) | uint64_t(bx.w | (tag << 30)));
         }
         GroupMemoryBarrierWithGroupSync();                  // the arrays are free for the next 64
     }
@@ -3489,7 +3511,16 @@ MergeOut merge_fs(FullV i) {
     o.color  = float4(0.0);
     o.motion = float2(0.0);
     o.depth  = asfloat(uint(val >> 32));
-    o.id    = elem_id(a.batches, decode_work(a.batches, a.view->batch_count, a.lists->small[uint(val & 0xFFFFFFFFull)]));
+    // the small list's index, and a joint's end + 1 in its top bits (raster_small)
+    uint lo  = uint(val & 0xFFFFFFFFull);
+    uint tag = lo >> 30;
+    Elem el  = decode_work(a.batches, a.view->batch_count, a.lists->small[lo & 0x3FFFFFFFu]);
+    o.id     = elem_id(a.batches, el);
+    if (tag != 0u) {
+        Batch b  = a.batches[el.slot];
+        uint  js = b.joint_slot - 1u;
+        o.id = encode_id(js, uint64_t(el.inst) * uint64_t(a.batches[js].count) + uint64_t(point_of(b, el.e, tag - 1u, 2u)));
+    }
     return o;
 }
 
