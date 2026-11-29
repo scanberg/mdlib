@@ -260,7 +260,12 @@ enum {
 #define PICK_SLOTS  4u
 #define STAT_SLOTS  3u
 #define CULL_GROUP  64u
-#define DEFAULT_SMALL_PIXELS 6.0f
+/* Elements up to this many pixels across go to the compute raster. Its pixels are resolved after it (looked up
+   again, where the hardware raster's are shaded by it), so it pays where the hardware raster's quads are mostly empty:
+   on the GTX 1060, 6 cost a licorice close-up of 6ncl 1 ms and kept the occlusion off for its spacefill whole (its
+   small atoms untested, its measure weighing them light), 2 cost its licorice whole 3 ms; 3 is near the best of
+   either in each. Devices without 64-bit atomics have no compute raster (the HD 530). */
+#define DEFAULT_SMALL_PIXELS 3.0f
 
 /* A hook after each pass of a draw, for md_render_bench's per-pass profile
    (it syncs the stream in the hook). Not in the header: a debugging aid, set
