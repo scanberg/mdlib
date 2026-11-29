@@ -77,6 +77,8 @@ struct Args {
     uint   seed;                // the estimators: the offsets within the pattern's strata (stratum_jitter)
     uint   _tp1;
     DescriptorHandle<RWTexture2D<float>> lin_out;   // ao_linear: level a.level of lin
+    DescriptorHandle<Texture2D<float2>>  nrm_h;     // normal at each half resolution texel's pixel (pick)
+    DescriptorHandle<RWTexture2D<float2>> nrm_h_out; // ao_linear, level 1: writes nrm_h
     uint   _lp0;
     uint   _lp1;
 };
@@ -131,6 +133,9 @@ float3 oct_decode(float2 e) {
 }
 
 float3 normal_at(Args a, int2 q) { return oct_decode(a.normal.Load(int3(q, 0))); }
+// at half resolution texel h: normal_at(a, pick(h)), from a copy of those
+// (ao_linear) the half resolution passes read line by line
+float3 normal_half(Args a, int2 h) { return oct_decode(a.nrm_h.Load(int3(h, 0))); }
 
 // A half float's bits as a float (finite values; f16tof32 declares Int16,
 // which not every device has): its bits moved into a float's, rebiased
@@ -175,6 +180,7 @@ void ao_linear(uint3 tid : SV_DispatchThreadID) {
         z = linear_depth(a, a.depth.Load(int3(int2(tid.xy), 0)));
     } else {
         z = lin_at(a, a.level - 1u, pick(int2(tid.xy)));
+        if (a.level == 1u) a.nrm_h_out[tid.xy] = a.normal.Load(int3(pick(int2(tid.xy)), 0));
     }
     a.lin_out[tid.xy] = z;
 }
@@ -237,7 +243,7 @@ void ao_estimate(uint3 tid : SV_DispatchThreadID) {
     int2   fp   = pick(hp);
     float2 fpx  = float2(fp) + 0.5;
     float3 P    = view_at(a, fpx, z);
-    float3 N    = normal_at(a, fp);
+    float3 N    = normal_half(a, hp);
     float  pw   = px_world(a, z);
     float2 full = float2(float(a.width), float(a.height));
     float  r_max = max(AO_R_MAX * full.y, 2.0 * AO_R_MIN);
@@ -328,7 +334,7 @@ void ao_estimate_quality(uint3 tid : SV_DispatchThreadID) {
     int2   fp   = pick(hp);
     float2 fpx  = float2(fp) + 0.5;
     float3 P    = view_at(a, fpx, z);
-    float3 N    = normal_at(a, fp);
+    float3 N    = normal_half(a, hp);
     bool   orth = a.misc.w > 0.5;
     float3 V    = orth ? float3(0.0, 0.0, 1.0) : -normalize(P);
     float  pw   = px_world(a, z);
@@ -462,7 +468,7 @@ void vis_temporal(uint3 tid : SV_DispatchThreadID) {
     int2   fp  = pick(hp);
     float2 px  = float2(fp) + 0.5;
     float3 P   = view_at(a, px, c.y);
-    float3 N   = normal_at(a, fp);
+    float3 N   = normal_half(a, hp);
     float2 vel = a.still != 0u ? float2(0.0) : a.motion.Load(int3(fp, 0));
     float  pw  = px_world(a, c.y);
 
@@ -556,7 +562,7 @@ void ao_blur(uint3 tid : SV_DispatchThreadID) {
     float2 c   = sp[tid.y * hs.x + tid.x];
     if (c.y >= Z_MAX) { dp[tid.y * hs.x + tid.x] = c; return; }
     int2   fp  = pick(p);
-    float3 N   = normal_at(a, fp);
+    float3 N   = normal_half(a, p);
     float3 P   = view_at(a, float2(fp) + 0.5, c.y);
     float  inv_tol = 1.0 / (BLUR_TOLERANCE * px_world(a, c.y));
     int2   dir = a.dir == 0u ? int2(1, 0) : int2(0, 1);
@@ -568,7 +574,7 @@ void ao_blur(uint3 tid : SV_DispatchThreadID) {
         float2 s = sp[uint(q.y) * hs.x + uint(q.x)];
         float3 S = view_at(a, float2(pick(q)) + 0.5, s.y);
         float  d = abs(dot(S - P, N)) * inv_tol;
-        float  w = (abs(i) == rad ? 0.5 : 1.0) * saturate(1.0 - d) * normal_weight(N, normal_at(a, pick(q)));
+        float  w = (abs(i) == rad ? 0.5 : 1.0) * saturate(1.0 - d) * normal_weight(N, normal_half(a, q));
         sum  += s.x * w;
         wsum += w;
     }
@@ -646,7 +652,7 @@ void shadow_estimate(uint3 tid : SV_DispatchThreadID) {
     int2   fp   = pick(hp);
     float2 fpx  = float2(fp) + 0.5;
     float3 P    = view_at(a, fpx, z);
-    float3 N    = normal_at(a, fp);
+    float3 N    = normal_half(a, hp);
     bool   orth = a.misc.w > 0.5;
     float3 V    = orth ? float3(0.0, 0.0, 1.0) : -normalize(P);
     float  pw   = px_world(a, z);

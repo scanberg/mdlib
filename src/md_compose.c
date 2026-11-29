@@ -49,9 +49,11 @@ typedef struct gpu_compose_args_t {
     float                jit_delta[2];
     uint32_t             hist_valid, pattern, radius, still, seed, _tp1;
     md_gpu_storage_tex_t lin_out;       /* ao_linear: the level it makes */
+    md_gpu_sampled_tex_t nrm_h;         /* the normals at half resolution (md_compose.nrm_h) */
+    md_gpu_storage_tex_t nrm_h_out;     /* ao_linear, level 1: writes them */
     uint32_t             _lp0, _lp1;
 } gpu_compose_args_t;
-_Static_assert(sizeof(gpu_compose_args_t) == 912, "Args mirror");
+_Static_assert(sizeof(gpu_compose_args_t) == 928, "Args mirror");
 
 enum { AO_LEVELS = 6, VOL_STRIDE = 37, SLICE_STRIDE = 14, BLOCK = 8 };   /* md_compose.slang's */
 
@@ -67,6 +69,7 @@ struct md_compose {
        through the texture path cost the GTX 1060 0.6 of those through a buffer (md_gpu_bench). Made again for another
        size. */
     md_gpu_texture_t lin;
+    md_gpu_texture_t nrm_h;     /* the normal of each half resolution texel's pixel (pick) */
     uint32_t         lin_w, lin_h;
 };
 
@@ -117,6 +120,7 @@ bool md_compose_debug_kernel_info(md_compose_ctx_t c, uint32_t i, const char** n
 void md_compose_destroy(md_compose_ctx_t c) {
     if (!c) return;
     if (c->lin)        md_gpu_texture_destroy(c->lin);
+    if (c->nrm_h)      md_gpu_texture_destroy(c->nrm_h);
     if (c->k_linear)   md_gpu_kernel_destroy(c->k_linear);
     if (c->k_estimate) md_gpu_kernel_destroy(c->k_estimate);
     if (c->k_quality)  md_gpu_kernel_destroy(c->k_quality);
@@ -483,11 +487,22 @@ bool md_compose(md_gpu_stream_t s, md_compose_ctx_t c, md_render_view_t view, co
                                                .usage = MD_GPU_TEX_STORAGE | MD_GPU_TEX_SAMPLED, .width = W, .height = H,
                                                .mip_levels = AO_LEVELS, .label = "md_compose.lin" };
             c->lin   = md_gpu_texture_create(s, &ld);
-            c->lin_w = c->lin ? W : 0;
-            c->lin_h = c->lin ? H : 0;
+            /* the half resolution normals, which the estimators, the filters and the upsample read: the full
+               resolution ones at the texels' pixels are every other one, half of each line read */
+            if (c->nrm_h) md_gpu_texture_destroy(c->nrm_h);
+            const md_gpu_texture_desc_t nd = { .type = MD_GPU_TEX_2D, .format = MD_GPU_FORMAT_RG16_FLOAT,
+                                               .usage = MD_GPU_TEX_STORAGE | MD_GPU_TEX_SAMPLED, .width = level_dim(W, 1),
+                                               .height = level_dim(H, 1), .mip_levels = 1, .label = "md_compose.nrm_h" };
+            c->nrm_h = c->lin ? md_gpu_texture_create(s, &nd) : NULL;
+            c->lin_w = c->lin && c->nrm_h ? W : 0;
+            c->lin_h = c->lin && c->nrm_h ? H : 0;
         }
-        ok = c->lin != NULL;
-        if (ok) a.lin = md_gpu_texture_sampled(c->lin);
+        ok = c->lin != NULL && c->nrm_h != NULL;
+        if (ok) {
+            a.lin       = md_gpu_texture_sampled(c->lin);
+            a.nrm_h     = md_gpu_texture_sampled(c->nrm_h);
+            a.nrm_h_out = md_gpu_texture_storage(c->nrm_h, 0);
+        }
         for (uint32_t l = 0; ok && l < AO_LEVELS; ++l) {
             a.level   = l;
             a.lin_out = md_gpu_texture_storage(c->lin, l);
