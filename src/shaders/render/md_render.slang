@@ -4045,16 +4045,22 @@ ShadedOut capsule_fs(CapsuleV i) {
     float3 p  = r.o + r.d * t;
     // a round end at a joint is its sphere (Batch.joint_slot): picked and marked
     // as it, and hit as sphere_fs hits it, so that it is that sphere to the bit.
-    // On it: within rounding of its surface, which takes the seam with the
-    // body, where the two are tangent, as the sphere took it from the capsule
-    // (capsule_depth's tie)
-    float  jr = i.pa.w * 1.0001;
+    // Where the sphere drawn with the stick took the pixel: its depth nearer
+    // than the stick's (capsule_depth's tie), which near the seam with the body,
+    // where the two are tangent, is a matter of rounding
+    float  jr = i.pa.w * 1.01;
     bool   ja = any(i.jid.xy != i.idv) && dot(p - i.pa.xyz, p - i.pa.xyz) <= jr * jr;
     bool   jb = !ja && any(i.jid.zw != i.idv) && dot(p - i.pb.xyz, p - i.pb.xyz) <= jr * jr;
     if (ja || jb) {
         float3 jc = ja ? i.pa.xyz : i.pb.xyz;
         float  ts = sphere_hit(r, jc, i.pa.w, false);
-        if (ts >= 0.0) { p = r.o + r.d * ts; n = normalize(p - jc); }
+        float3 ps = r.o + r.d * ts;
+        if (ts >= 0.0 && clip_depth(v, ps) > capsule_depth(clip_depth(v, p))) {
+            p = ps;
+            n = normalize(p - jc);
+        } else {
+            ja = jb = false;
+        }
     }
     // its two colours along the whole, with their edge sharpened; the blend
     // between them made as the resolve makes it, where there is one
