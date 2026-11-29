@@ -4168,6 +4168,14 @@ struct SplineV {
     nointerpolation uint4  col0  : COLA;    // its corners' colours (packed, as they are; POLY_MAX), and its desaturation
     nointerpolation uint4  col1  : COLB;
     nointerpolation float  desat : DESAT;
+    // A circle's torus (PolyPart's, circle_hit's), rather than the part made again per fragment (poly_part: its
+    // corners loaded, its plane and angles found), which cost the 1060's licorice close-up of 6ncl most of a ms
+    nointerpolation float4 tc    : TORC;    // its centre, its major radius
+    nointerpolation float4 tn    : TORN;    // its normal, its tube's radius
+    nointerpolation float4 tt    : TORT;    // its x (towards the first corner), w unused
+    nointerpolation float4 ta0   : TORA0;   // its corners' angles (PolyPart.ang)
+    nointerpolation float4 ta1   : TORA1;
+    nointerpolation uint   tinfo : TORI;    // corners | dashes << 8 | 1 << 16 for a circle (0: rebuild the part)
 };
 
 [shader("vertex")]
@@ -4185,6 +4193,8 @@ SplineV spline_vs(uint vid : SV_VertexID, uint iid : SV_InstanceID,
     o.jit  = float2(0.0);
     o.col0 = o.col1 = uint4(0u);
     o.desat = 0.0;
+    o.tc = o.tn = o.tt = o.ta0 = o.ta1 = float4(0.0);
+    o.tinfo = 0u;
     uint  vk  = md_draw_vertex(vid, base_vertex);
     uint  li  = base_instance + md_draw_instance(iid, base_instance);
     if (a.list == 4u) {
@@ -4283,6 +4293,8 @@ SplineV polygon_vs(uint vid : SV_VertexID, uint iid : SV_InstanceID,
     o.jit  = float2(0.0);
     o.col0 = o.col1 = uint4(0u);
     o.desat = 0.0;
+    o.tc = o.tn = o.tt = o.ta0 = o.ta1 = float4(0.0);
+    o.tinfo = 0u;
     uint  vk  = md_draw_vertex(vid, base_vertex);
     Elem  el  = decode_work(a.batches, v.batch_count, list_entry(a, base_instance + md_draw_instance(iid, base_instance)));
     Batch b   = a.batches[el.slot];
@@ -4310,6 +4322,14 @@ SplineV polygon_vs(uint vid : SV_VertexID, uint iid : SV_InstanceID,
     o.col0  = uint4(cc[0], cc[1], cc[2], cc[3]);
     o.col1  = uint4(cc[4], cc[5], cc[6], cc[7]);
     o.desat = color_desat(b, el.e);
+    if (pp.circle) {
+        o.tc  = float4(pp.c, pp.R);
+        o.tn  = float4(pp.nrm, pp.r);
+        o.tt  = float4(pp.tng, 0.0);
+        o.ta0 = float4(pp.ang[0], pp.ang[1], pp.ang[2], pp.ang[3]);
+        o.ta1 = float4(pp.ang[4], pp.ang[5], pp.ang[6], pp.ang[7]);
+        o.tinfo = pp.n | (pp.dashes << 8) | (1u << 16);
+    }
     return o;
 }
 
@@ -4332,7 +4352,17 @@ ShadedOut polygon_fs(SplineV i) {
     o.motion = float2(0.0);
     if (v.dbg_probe == 1u) { o.depth = i.pos.z; o.color = float4(1.0); return o; }     // the probe: the proxy as it is
     Batch     b  = MD_ARGS.batches[i.pe.w];
-    PolyPart  pp = poly_part(v, b, i.pe.y, i.pe.z, true);
+    PolyPart  pp;
+    if ((i.tinfo >> 16) != 0u) {
+        // a circle: its torus from the vertex stage
+        pp.ok = true; pp.planar = true; pp.circle = true;
+        pp.n  = i.tinfo & 0xFFu; pp.dashes = (i.tinfo >> 8) & 0xFFu;
+        pp.c  = i.tc.xyz; pp.R = i.tc.w; pp.nrm = i.tn.xyz; pp.r = i.tn.w; pp.h = i.tn.w; pp.tng = i.tt.xyz;
+        float ang[POLY_MAX] = { i.ta0.x, i.ta0.y, i.ta0.z, i.ta0.w, i.ta1.x, i.ta1.y, i.ta1.z, i.ta1.w };
+        [ForceUnroll] for (uint k = 0u; k < POLY_MAX; ++k) { pp.ang[k] = ang[k]; pp.q[k] = float3(0.0); }
+    } else {
+        pp = poly_part(v, b, i.pe.y, i.pe.z, true);
+    }
     Ray       r  = pixel_ray(v, i.pos.xy);
     SplineHit ph = poly_hit(r, pp);
     if (ph.t < 0.0) discard;
