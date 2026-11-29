@@ -216,10 +216,11 @@ struct BatchData {
 // (gpu_args_t.vd). batch_at(table, i): record i.
 struct Batch {
     BatchData* p;
-    property uint kind { get { return p->kind; } }
-    property uint count { get { return p->count; } }
+    uint       kind_, count_, flags_;      // read by nearly every helper: loaded once (batch_at)
+    property uint kind { get { return kind_; } }
+    property uint count { get { return count_; } }
     property uint instance_count { get { return p->instance_count; } }
-    property uint flags { get { return p->flags; } }
+    property uint flags { get { return flags_; } }
     property uint stride { get { return p->stride; } }
     property uint vel_stride { get { return p->vel_stride; } }
     property uint attr_count { get { return p->attr_count; } }
@@ -293,7 +294,7 @@ struct Batch {
     property uint joint_slot { get { return p->joint_slot; } }
     property uint _jpad { get { return p->_jpad; } }
 };
-Batch batch_at(BatchData* t, uint i) { Batch b; b.p = t + i; return b; }
+Batch batch_at(BatchData* t, uint i) { Batch b; b.p = t + i; b.kind_ = b.p->kind; b.count_ = b.p->count; b.flags_ = b.p->flags; return b; }
 
 // The per-view lists the cull writes and everything after it reads. Cluster
 // entries: the batch's local cluster work index and (slot + 1) << 20. Element
