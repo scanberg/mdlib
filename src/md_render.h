@@ -317,6 +317,18 @@ typedef struct md_render_capsule_style_t {
        draw each whole or as its two halves. Not shaped. */
     md_gpu_addr_t   cell;
     uint32_t        half;
+
+    /* Joints (joint_key != 0): the key of a SPHERES batch over the same points
+       (no index), of radius_add equal to this batch's radius and no
+       radius_scale, whose spheres are the round ends of these capsules: a
+       licorice's atoms. Where a capsule of this batch is shown (visible, as
+       its id and points are) its round ends at its points pick, mark and
+       resolve as those spheres, and those spheres are not drawn: each joint
+       is drawn once, by the sticks meeting there, and an atom without a stick
+       shown is drawn as its sphere. Solid capsules only, not displaced,
+       shaped, faded or with a radius_scale, and with as many instances as
+       the spheres; otherwise, or when no such batch is in the frame, nothing. */
+    uint64_t        joint_key;
 } md_render_capsule_style_t;
 
 /* SPLINES: a profile swept along a uniform cubic B-spline through control

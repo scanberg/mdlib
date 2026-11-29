@@ -3530,8 +3530,9 @@ static uint32_t emit_batches(const md_render_mol_topo_t* topo, md_gpu_addr_t dyn
     }
 
     /* At licorice joints the atom's sphere and the stick's round end are the
-       same surface; md_render gives such ties to the sphere, so a joint picks
-       as its atom whatever the order here. */
+       same surface: the sticks are its joints (joint_key, below), and md_render
+       draws the sphere only where no stick of it is shown, the round ends
+       picking as the atom. */
     if (spheres) {
         dash_ends.radius_scale = sphere_scale;
         dash_ends.radius_add   = sphere_add;
@@ -3592,6 +3593,13 @@ static uint32_t emit_batches(const md_render_mol_topo_t* topo, md_gpu_addr_t dyn
                 b.id        = fo->order_id;
                 put(out, cap, &n, &b);
             }
+        }
+    }
+    if (spheres && sphere_scale == 0.0f) {
+        /* the sticks of the spheres' radius are their joints: md_render keeps those it can */
+        const uint64_t atoms_key = (rep->key << 8) | MD_RENDER_MOL_PART_ATOMS;
+        for (uint32_t i = 0; i < n && i < cap; ++i) {
+            if (out[i].kind == MD_RENDER_CAPSULES && out[i].style.capsules.radius == sphere_add) out[i].style.capsules.joint_key = atoms_key;
         }
     }
     if (spheres && topo->point_count) {

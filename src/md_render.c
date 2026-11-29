@@ -181,8 +181,11 @@ typedef struct gpu_batch_t {
     uint32_t      cap_half;                                       /* CAPSULES periodic (F_PERIODIC): the half drawn, */
     md_gpu_addr_t cap_cell;                                       /* of the cell (9 floats) */
     uint32_t      _opad0, _opad1;
+    md_gpu_addr_t joint_bits;                                     /* SPHERES joints: a bit per sphere x instance, its stick's round end drawn */
+    uint32_t      joint_slot;                                     /* CAPSULES: their joints' batch + 1; SPHERES: 1, joints (joint_bits) */
+    uint32_t      _jpad;
 } gpu_batch_t;
-_Static_assert(sizeof(gpu_batch_t) == 416, "Batch mirror");
+_Static_assert(sizeof(gpu_batch_t) == 432, "Batch mirror");
 
 typedef struct gpu_args_t {
     md_gpu_addr_t        view;
@@ -284,6 +287,7 @@ struct md_render {
     /* depth-only frames': no colour attachment (triangles: no fragment stage) */
     md_gpu_pipeline_t sphere_depth, capsule_depth, spline_depth, polygon_depth, triangle_depth, merge_depth;
     md_gpu_kernel_t   k_resolve, k_mask_visible, k_export, k_pick, k_cull, k_finalize, k_raster_small, k_hiz, k_refit, k_cull_clusters;
+    md_gpu_kernel_t   k_joints;
     md_gpu_kernel_t   k_resolve_layers;
     /* the heavy twins (md_render.slang, kind_taken): run only for frames with splines or polygons */
     md_gpu_kernel_t   k_refit_heavy, k_cull_heavy, k_resolve_heavy, k_resolve_poly, k_spline_order;
@@ -402,6 +406,7 @@ md_render_ctx_t md_render_create(md_gpu_device_t device, const md_render_desc_t*
     kd = md_shader_md_render_pick_kernel();         r->k_pick         = md_gpu_kernel_create(device, &kd);
     kd = md_shader_md_render_cull_kernel();         r->k_cull         = md_gpu_kernel_create(device, &kd);
     kd = md_shader_md_render_finalize_kernel();     r->k_finalize     = md_gpu_kernel_create(device, &kd);
+    kd = md_shader_md_render_joints_kernel();       r->k_joints       = md_gpu_kernel_create(device, &kd);
     kd = md_shader_md_render_hiz_reduce_kernel();   r->k_hiz          = md_gpu_kernel_create(device, &kd);
     kd = md_shader_md_render_refit_kernel();        r->k_refit        = md_gpu_kernel_create(device, &kd);
     kd = md_shader_md_render_cull_clusters_kernel(); r->k_cull_clusters = md_gpu_kernel_create(device, &kd);
@@ -420,7 +425,7 @@ md_render_ctx_t md_render_create(md_gpu_device_t device, const md_render_desc_t*
         !r->polygon_vis || !r->polygon_mask || !r->triangle_vis || !r->triangle_mask || !r->merge ||
         !r->sphere_depth || !r->capsule_depth || !r->spline_depth || !r->polygon_depth || !r->triangle_depth || !r->merge_depth ||
         !r->k_resolve_layers ||
-        !r->k_resolve || !r->k_mask_visible || !r->k_export || !r->k_pick || !r->k_cull || !r->k_finalize || !r->k_hiz || !r->k_refit || !r->k_cull_clusters ||
+        !r->k_resolve || !r->k_mask_visible || !r->k_export || !r->k_pick || !r->k_cull || !r->k_finalize || !r->k_joints || !r->k_hiz || !r->k_refit || !r->k_cull_clusters ||
         !r->k_refit_heavy || !r->k_cull_heavy || !r->k_resolve_heavy || !r->k_resolve_poly || !r->k_spline_order) {
         MD_LOG_ERROR("md_render: pipeline or kernel creation failed: %s", md_gpu_last_error());
         md_render_destroy(r);
@@ -466,6 +471,7 @@ void md_render_destroy(md_render_ctx_t r) {
     if (r->merge)          md_gpu_pipeline_destroy(r->merge);
     if (r->k_cull)         md_gpu_kernel_destroy(r->k_cull);
     if (r->k_finalize)     md_gpu_kernel_destroy(r->k_finalize);
+    if (r->k_joints)       md_gpu_kernel_destroy(r->k_joints);
     if (r->k_raster_small) md_gpu_kernel_destroy(r->k_raster_small);
     if (r->k_hiz)          md_gpu_kernel_destroy(r->k_hiz);
     if (r->k_refit)        md_gpu_kernel_destroy(r->k_refit);
@@ -605,6 +611,13 @@ struct md_render_view {
     md_gpu_addr_t       quad_idx;          /* uint16 [6]: a capsule's quad over its 4 corners (capsule_quad_corner) */
     md_gpu_addr_t       vis64;
     size_t              vis64_cap;
+    /* Joints (md_render_capsule_style_t.joint_key): the spheres' bits, a word range per batch of them, and what
+       they were last marked for (joints_mark) */
+    md_gpu_addr_t       joint_buf;
+    size_t              joint_cap;
+    uint32_t            joint_words;
+    uint64_t            joint_sig;
+    bool                joints_dirty;
     md_gpu_addr_t       kbuf;              /* K-buffer and layers (TRANSPARENCY), while a raster has them */
     size_t              kbuf_cap;
     md_gpu_addr_t       layer_mem;
@@ -690,6 +703,7 @@ void md_render_view_destroy(md_gpu_stream_t s, md_render_view_t v) {
     if (v->box_idx)   md_gpu_free(s, v->box_idx);
     if (v->quad_idx)  md_gpu_free(s, v->quad_idx);
     if (v->vis64)     md_gpu_free(s, v->vis64);
+    if (v->joint_buf) md_gpu_free(s, v->joint_buf);
     if (v->kbuf)      md_gpu_free(s, v->kbuf);
     if (v->layer_mem) md_gpu_free(s, v->layer_mem);
     if (v->hiz)       md_gpu_texture_destroy(v->hiz);
@@ -1383,6 +1397,74 @@ static void fade_bands(gpu_batch_t* g, const md_render_batch_t* b, const md_rend
 /* Builds and uploads the batch table and transforms for `f`. At a raster the
    previous transforms come from the frame last rasterised; otherwise the
    transform buffer is left as it is (geometry is unchanged). */
+static gpu_args_t base_args(const md_render_view_t v);
+
+/* Joints (md_render_capsule_style_t.joint_key): each capsule batch whose key names a SPHERES batch over the same
+   points, of its radius, its joint_slot; each such spheres batch its range of bits. Marked anew (joints_mark) when
+   that changes, as with the geometry. */
+static bool joints_resolve(md_gpu_stream_t s, md_render_view_t v, const md_render_frame_t* f) {
+    uint32_t words = 0;
+    uint64_t sig = 1469598103934665603ull;
+    for (uint32_t i = 0; i < f->batch_count; ++i) {
+        v->table[i].joint_slot = 0;
+        v->table[i].joint_bits = v->zero;
+    }
+    for (uint32_t i = 0; i < f->batch_count; ++i) {
+        const md_render_batch_t* b = &f->batches[i];
+        if (b->kind != MD_RENDER_CAPSULES || !b->style.capsules.joint_key) continue;
+        const md_render_capsule_style_t* cs = &b->style.capsules;
+        if (cs->dash_length > 0.0f || cs->offset != 0.0f || cs->flat || cs->tapered || cs->radius_px > 0.0f ||
+            cs->radius_scale || b->fade.mode || v->table[i].opacity < 1.0f) continue;
+        for (uint32_t j = 0; j < f->batch_count; ++j) {
+            const md_render_batch_t* a = &f->batches[j];
+            if (a->key != cs->joint_key || a->kind != MD_RENDER_SPHERES) continue;
+            if (a->index || a->points.position != b->points.position || a->style.spheres.radius_scale != 0.0f ||
+                a->style.spheres.radius_add != cs->radius || instance_count(a) != instance_count(b) || a->fade.mode ||
+                v->table[j].opacity < 1.0f) break;
+            gpu_batch_t* g = &v->table[j];
+            if (!g->joint_slot) {
+                g->joint_slot = 1;
+                g->joint_bits = (md_gpu_addr_t)words;      /* its first word, until the buffer is there */
+                words += (uint32_t)((batch_work(a) + 31u) / 32u);
+            }
+            v->table[i].joint_slot = j + 1;
+            sig = (sig ^ ((uint64_t)i << 32 | j)) * 0x100000001b3ull;
+            sig = (sig ^ batch_work(a)) * 0x100000001b3ull;
+            break;
+        }
+    }
+    if (words) {
+        const md_gpu_addr_t old = v->joint_buf;
+        if (!gpu_realloc(s, &v->joint_buf, &v->joint_cap, (size_t)words * 4u)) return false;
+        if (old != v->joint_buf) v->joints_dirty = true;
+        for (uint32_t j = 0; j < f->batch_count; ++j) {
+            gpu_batch_t* g = &v->table[j];
+            if (f->batches[j].kind == MD_RENDER_SPHERES && g->joint_slot) g->joint_bits = v->joint_buf + g->joint_bits * 4u;
+        }
+    }
+    if (sig != v->joint_sig || words != v->joint_words) v->joints_dirty = true;
+    v->joint_sig   = sig;
+    v->joint_words = words;
+    return true;
+}
+
+/* The joints' spheres marked where a capsule of theirs ends: cleared, then each joint capsule batch's shown capsules
+   (the joints kernel). After the geometry or the joints changed. */
+static bool joints_mark(md_gpu_stream_t s, md_render_view_t v, const md_render_frame_t* f) {
+    if (!v->joint_words) return true;
+    if (!md_gpu_memset(s, v->joint_buf, 0, (size_t)v->joint_words * 4u)) return false;
+    for (uint32_t i = 0; i < f->batch_count; ++i) {
+        if (f->batches[i].kind != MD_RENDER_CAPSULES || !v->table[i].joint_slot) continue;
+        const uint64_t n = batch_work(&f->batches[i]);
+        if (!n) continue;
+        gpu_args_t a = base_args(v);
+        a.mode = i;
+        const uint32_t groups = (uint32_t)((n + 63u) / 64u);
+        if (!md_gpu_launch(s, v->r->k_joints, md_gpu_grid(groups < 65535u ? groups : 65535u, 1, 1), &a, sizeof(a))) return false;
+    }
+    return true;
+}
+
 static bool upload_tables(md_gpu_stream_t s, md_render_view_t v, const md_render_frame_t* f, bool raster) {
     if (raster) {
         uint32_t floats = 0;
@@ -1469,6 +1551,7 @@ static bool upload_tables(md_gpu_stream_t s, md_render_view_t v, const md_render
         cbase += g->cluster_count;
         cwork += g->cluster_count * instance_count(b);
     }
+    if (!joints_resolve(s, v, f)) return false;
     size_t cap = (size_t)v->batch_buf_cap * sizeof(gpu_batch_t);
     size_t need = (size_t)(f->batch_count ? f->batch_count : 1) * sizeof(gpu_batch_t);
     if (!gpu_realloc(s, &v->batch_buf, &cap, need)) return false;
@@ -2169,6 +2252,10 @@ bool md_render_view_draw(md_gpu_stream_t s, md_render_view_t v, const md_render_
                 w = keep[i][1];
             }
             if (w < C_COUNT) md_gpu_memset(s, CTR(v, w), 0, (C_COUNT - w) * 4u);
+        }
+        if (refit || v->joints_dirty) {
+            if (!joints_mark(s, v, f)) return false;
+            v->joints_dirty = false;
         }
         if (compute) {
             /* The resolve's grid, its width kept apart for finalize to give or take */

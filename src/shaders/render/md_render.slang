@@ -204,6 +204,9 @@ struct Batch {
     float*  cap_cell;           // ... the cell: ax, bx, by, cx, cy, cz, 1/ax, 1/by, 1/cz
     uint    _opad0;
     uint    _opad1;
+    uint*   joint_bits;         // SPHERES joints: a bit per sphere x instance, a capsule's round end drawn there (joints)
+    uint    joint_slot;         // CAPSULES: their joints' batch + 1 (0: none); SPHERES: 1, joints
+    uint    _jpad;
 };
 
 // The per-view lists the cull writes and everything after it reads. Cluster
@@ -788,6 +791,37 @@ bool capsule_images(Batch b, inout float3 l0, inout float3 l1, out bool split) {
     if (b.cap_half == 0u) l1 += sh;
     else                  l0 -= sh;
     return true;
+}
+
+// Which of a joint capsule's drawn ends lie at its points (bit 0: the first,
+// pa; bit 1: the second, pb), of a capsule capsule_images left drawn: a whole
+// one both, a split one's half its own point's (the other end is the cut).
+uint joint_ends(Batch b, bool split) {
+    if ((b.flags & F_PERIODIC) == 0u || !split) return 3u;
+    return b.cap_half == 0u ? 1u : 2u;
+}
+
+// Joints (md_render_capsule_style_t.joint_key): the spheres where a shown
+// capsule of batch a.mode has a round end, marked in their batch's bits
+[shader("compute")]
+[numthreads(64, 1, 1)]
+void joints(uint3 tid : SV_DispatchThreadID, uint gi : SV_GroupIndex) {
+    Args  a = MD_ARGS;
+    Batch b = a.batches[a.mode];
+    Batch s = a.batches[b.joint_slot - 1u];
+    uint  n = b.count * b.instance_count;
+    for (uint w = tid.x; w < n; w += 65535u * 64u) {
+        uint inst = w / b.count, e = w - inst * b.count;
+        LocalElem l = element_local(b, e, true);
+        if (!l.ok) continue;
+        uint   p0 = point_of(b, e, 0u, 2u), p1 = point_of(b, e, 1u, 2u);
+        float3 l0 = load_pos(b, p0), l1 = load_pos(b, p1);
+        bool   split;
+        if (!capsule_images(b, l0, l1, split)) continue;
+        uint ends = joint_ends(b, split);
+        if ((ends & 1u) != 0u) { uint i = inst * s.count + p0; ((Atomic<uint>*)(s.joint_bits + (i >> 5)))->or(1u << (i & 31u)); }
+        if ((ends & 2u) != 0u) { uint i = inst * s.count + p1; ((Atomic<uint>*)(s.joint_bits + (i >> 5)))->or(1u << (i & 31u)); }
+    }
 }
 
 // A split capsule's half of the segment pa-pb (as drawn: trimmed, displaced,
@@ -2992,6 +3026,7 @@ void element_pass<let SPL : int>(Batch* batches, ViewData v, Lists L, uint phase
     uint ent = 0u;                      // the list entry: global work index
     bool hw_only = false;               // triangles, dashed or shaped capsules: no compute raster
     bool tr = false;                    // transparent: the K-buffer's lists
+    bool joined = false;                // a joint whose stick's round end is drawn (joints)
     if (valid) {
         Batch b = batches[slot];
         ent = b.work_offset + inst * b.count + e;
@@ -3004,6 +3039,7 @@ void element_pass<let SPL : int>(Batch* batches, ViewData v, Lists L, uint phase
         if (SPL != 0) g = b.kind == KIND_POLYGONS ? poly_geo(v, b, inst, e, fade) : spline_geo(v, b, inst, e, fade);
         else          g = element_geo(v, b, inst, e, fade);
         if (b.opacity <= 0.0) g.ok = false;            // wholly transparent: not drawn
+        joined = SPL == 0 && !state_only && g.ok && b.kind == KIND_SPHERES && b.joint_slot != 0u && test_bit(b.joint_bits, inst * b.count + e);
     }
     uint  out = valid ? OUT_HIDDEN : OUT_NONE;
     if (g.faded) {
@@ -3019,6 +3055,9 @@ void element_pass<let SPL : int>(Batch* batches, ViewData v, Lists L, uint phase
         } else {
             out = (SPL == 0 && v.compute_raster != 0u && !bd.near_clip && ext <= v.small_px && !hw_only) ? OUT_SMALL : OUT_HW;
         }
+        // a joint drawn by its sticks' round ends is not drawn by the hardware raster (the state lists keep it, and
+        // the compute raster, where a small one costs next to nothing and its small sticks would not take its id)
+        if (joined && out == OUT_HW) out = OUT_HIDDEN;
     }
     if (SPL != 0) {
         bool poly = g.kind == 3u;
@@ -3706,6 +3745,9 @@ struct CapsuleV {
     nointerpolation float4 cy    : CPY;
     nointerpolation float4 cz    : CPZ;
     nointerpolation float2 jit   : JIT;     // the jitter (pixels), as SphereV's
+    // Joints (Batch.joint_slot): the ids its round ends pick as, the first's and the second's (its own where an end
+    // is not a joint)
+    nointerpolation uint4  jid   : JID;
 };
 
 // The box around a capsule: drawn indexed (md_render.c holds the 36 indices,
@@ -3736,6 +3778,7 @@ CapsuleV capsule_vs(uint vid : SV_VertexID, uint iid : SV_InstanceID,
     o.d1    = float4(0.0);
     o.cx = o.cy = o.cz = float4(0.0);
     o.jit   = float2(0.0);
+    o.jid   = uint4(0u);
 
     uint  vk  = md_draw_vertex(vid, base_vertex);
     Elem  el  = decode_work(a.batches, v.batch_count, list_entry(a, base_instance + md_draw_instance(iid, base_instance)));
@@ -3760,6 +3803,12 @@ CapsuleV capsule_vs(uint vid : SV_VertexID, uint iid : SV_InstanceID,
     float3 l0 = load_pos(b, p0), l1 = load_pos(b, p1);
     bool   split;
     capsule_images(b, l0, l1, split);
+    o.jid = uint4(ent, ent);
+    if (b.joint_slot != 0u) {
+        uint js = b.joint_slot - 1u, sc = a.batches[js].count, ends = joint_ends(b, split);
+        if ((ends & 1u) != 0u) o.jid.xy = encode_id(js, uint64_t(el.inst) * uint64_t(sc) + uint64_t(p0));
+        if ((ends & 2u) != 0u) o.jid.zw = encode_id(js, uint64_t(el.inst) * uint64_t(sc) + uint64_t(p1));
+    }
     Mat    T  = load_transform(b.transforms, el.inst);
     Mat    Tp = load_transform(b.transforms_prev, el.inst);
     float  ds = color_desat(b, el.e);
@@ -3994,6 +4043,19 @@ ShadedOut capsule_fs(CapsuleV i) {
     float  t = capsule_fragment_hit(r, i, n);
     if (t < 0.0) discard;
     float3 p  = r.o + r.d * t;
+    // a round end at a joint is its sphere (Batch.joint_slot): picked and marked
+    // as it, and hit as sphere_fs hits it, so that it is that sphere to the bit.
+    // On it: within rounding of its surface, which takes the seam with the
+    // body, where the two are tangent, as the sphere took it from the capsule
+    // (capsule_depth's tie)
+    float  jr = i.pa.w * 1.0001;
+    bool   ja = any(i.jid.xy != i.idv) && dot(p - i.pa.xyz, p - i.pa.xyz) <= jr * jr;
+    bool   jb = !ja && any(i.jid.zw != i.idv) && dot(p - i.pb.xyz, p - i.pb.xyz) <= jr * jr;
+    if (ja || jb) {
+        float3 jc = ja ? i.pa.xyz : i.pb.xyz;
+        float  ts = sphere_hit(r, jc, i.pa.w, false);
+        if (ts >= 0.0) { p = r.o + r.d * ts; n = normalize(p - jc); }
+    }
     // its two colours along the whole, with their edge sharpened; the blend
     // between them made as the resolve makes it, where there is one
     float  k  = capsule_param(p, i.fa.xyz, i.fb.xyz);
@@ -4004,13 +4066,13 @@ ShadedOut capsule_fs(CapsuleV i) {
         c = finish_color(lerp(unpack_rgba8(i.raw.x), unpack_rgba8(i.raw.y), kk).rgb, i.fb.w, b.tint, b.unlit != 0u);
     }
     ShadedOut o;
-    o.id     = i.idv;
+    o.id     = ja ? i.jid.xy : jb ? i.jid.zw : i.idv;
     o.n      = oct_encode(n);
     o.color  = c;
     float3 dp   = p - i.pa.xyz;
     float4 prev = i.d0 + i.cx * dp.x + i.cy * dp.y + i.cz * dp.z - i.d1 * k;
     o.motion = (i.pos.xy - i.jit) - to_pixels(v, prev);
-    o.depth  = capsule_depth(clip_depth(v, p));
+    o.depth  = ja || jb ? clip_depth(v, p) : capsule_depth(clip_depth(v, p));
     return o;
 }
 
