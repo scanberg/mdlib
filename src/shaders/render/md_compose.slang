@@ -204,10 +204,12 @@ uint hash_u(uint x) {
 // 16 fixed copies of an edge (bands where they are wider than the blur) but
 // fill between them. Another each frame with a history (a.seed: its frame),
 // which averages them; fixed without, a grain the blur takes up. The strata
-// stay the pattern's: every 4 x 4 block holds all 16 each frame.
+// stay the pattern's: every 4 x 4 block holds all 16 each frame. One hash of
+// the texel (its coordinates in 16 bits each) and the frame's, the two
+// offsets its halves (16 bits each, within a stratum of 1/16).
 float2 stratum_jitter(Args a, int2 hp) {
-    uint h = hash_u(uint(hp.x) * 0x9E3779B9u ^ hash_u(uint(hp.y) * 0x85EBCA6Bu ^ hash_u(a.seed + 0x5bd1e995u)));
-    return float2(float(h >> 8), float(hash_u(h) >> 8)) / 16777216.0;
+    uint h = hash_u(((uint(hp.y) << 16) | (uint(hp.x) & 0xFFFFu)) ^ hash_u(a.seed + 0x5bd1e995u));
+    return float2(float(h & 0xFFFFu), float(h >> 16)) / 65536.0;
 }
 
 // The stratum of the steps' phase paired with pattern index k's angle or
