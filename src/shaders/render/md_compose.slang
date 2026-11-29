@@ -21,6 +21,8 @@ struct Args {
     float4 misc;                // x: basic specular, y: 1 basic, z: 1 linear colours, w: 1 orthographic
     float4 pa;                  // the projection: P00, P11, P20, P21 (Pcr: column c, row r)
     float4 pb;                  // P30, P31, P22, P32
+    float4 vx;                  // view_at's coefficients (md_compose.c): x = w (px vx.x + vx.y) + z vx.z + vx.w,
+    float4 vy;                  // y likewise, w = P33 - P23 z
     float4 pc;                  // P23, P33, a pixel's size in view space at linear depth 1 (or at any:
                                 // orthographic), the occlusion's intensity
     uint*   layers;             // md_render_targets_t.layers: colour, normal, depth planes
@@ -102,12 +104,12 @@ float2 ndc_of(Args a, float2 px) {
 }
 
 // The view-space point at a pixel (its coordinates, not its centre's index)
-// and linear depth z
+// and linear depth z: multiply-adds of coefficients md_compose.c folds the
+// target's size and the projection into (it is called at every AO and shadow
+// step and every blur tap)
 float3 view_at(Args a, float2 px, float z) {
-    float2 n  = ndc_of(a, px);
-    float  zv = -z;
-    float  w  = a.pc.x * zv + a.pc.y;
-    return float3((n.x * w - a.pa.z * zv - a.pb.x) / a.pa.x, (n.y * w - a.pa.w * zv - a.pb.y) / a.pa.y, zv);
+    float w = a.pc.y - a.pc.x * z;
+    return float3(w * (px.x * a.vx.x + a.vx.y) + z * a.vx.z + a.vx.w, w * (px.y * a.vy.x + a.vy.y) + z * a.vy.z + a.vy.w, -z);
 }
 
 float linear_depth(Args a, float d) {

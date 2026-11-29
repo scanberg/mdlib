@@ -13,7 +13,9 @@
 typedef struct gpu_compose_args_t {
     md_gpu_float4        ip0, ip1, ip2, ip3;
     md_gpu_float4        light, dir_radiance, sky, ground, misc;
-    md_gpu_float4        pa, pb, pc;
+    md_gpu_float4        pa, pb;
+    md_gpu_float4        vx, vy;        /* view_at's: a pixel's view x and y as multiply-adds */
+    md_gpu_float4        pc;
     md_gpu_addr_t        layers;
     md_gpu_sampled_tex_t lin;           /* the linear depth's levels (md_compose.lin) */
     md_gpu_addr_t        ao, sh;
@@ -49,7 +51,7 @@ typedef struct gpu_compose_args_t {
     md_gpu_storage_tex_t lin_out;       /* ao_linear: the level it makes */
     uint32_t             _lp0, _lp1;
 } gpu_compose_args_t;
-_Static_assert(sizeof(gpu_compose_args_t) == 880, "Args mirror");
+_Static_assert(sizeof(gpu_compose_args_t) == 912, "Args mirror");
 
 enum { AO_LEVELS = 6, VOL_STRIDE = 37, SLICE_STRIDE = 14, BLOCK = 8 };   /* md_compose.slang's */
 
@@ -251,6 +253,10 @@ bool md_compose(md_gpu_stream_t s, md_compose_ctx_t c, md_render_view_t view, co
     a.pa           = f4(P[0], P[5], P[8], P[9]);
     a.pb           = f4(P[12], P[13], P[10], P[14]);
     a.pc           = f4(P[11], P[15], 2.0f / (P[5] * (float)H), d->ao);
+    /* view_at's: with w = P33 - P23 z, x = w (px vx.x + vx.y) + z vx.z + vx.w and y likewise, the division by the
+       target's size and the projection's diagonal folded in (ndc and the projection's inverse, as view_at was) */
+    a.vx           = f4(2.0f / ((float)W * P[0]), -1.0f / P[0], P[8] / P[0], -P[12] / P[0]);
+    a.vy           = f4(-2.0f / ((float)H * P[5]), 1.0f / P[5], P[9] / P[5], -P[13] / P[5]);
     a.layers       = t.layers;
     a.count        = t.layers ? t.layer_count : 0;
     a.stride       = t.layer_stride;
