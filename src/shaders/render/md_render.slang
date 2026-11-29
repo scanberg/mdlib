@@ -4115,6 +4115,17 @@ struct SplineV {
     nointerpolation uint2  idv   : IDV;
     nointerpolation uint   state : STATE;
     nointerpolation uint   rec   : REC;     // its record (Lists.hw2b) + 1, 0: none (rebuild the part)
+    // Polygons: their motion (polygon_fs), as a capsule's (CapsuleV), from the vertex stage rather than from the
+    // view's matrices per fragment: the centroid where it was (the corners' mean move taken off), cv_prev's first
+    // three columns and the jitter
+    nointerpolation float4 pcen  : PCEN;
+    nointerpolation float4 cx    : CPX;
+    nointerpolation float4 cy    : CPY;
+    nointerpolation float4 cz    : CPZ;
+    nointerpolation float2 jit   : JIT;
+    nointerpolation uint4  col0  : COLA;    // its corners' colours (packed, as they are; POLY_MAX), and its desaturation
+    nointerpolation uint4  col1  : COLB;
+    nointerpolation float  desat : DESAT;
 };
 
 [shader("vertex")]
@@ -4128,6 +4139,10 @@ SplineV spline_vs(uint vid : SV_VertexID, uint iid : SV_InstanceID,
     o.idv   = uint2(0u);
     o.state = 0u;
     o.rec   = 0u;
+    o.pcen = o.cx = o.cy = o.cz = float4(0.0);
+    o.jit  = float2(0.0);
+    o.col0 = o.col1 = uint4(0u);
+    o.desat = 0.0;
     uint  vk  = md_draw_vertex(vid, base_vertex);
     uint  li  = base_instance + md_draw_instance(iid, base_instance);
     if (a.list == 4u) {
@@ -4222,6 +4237,10 @@ SplineV polygon_vs(uint vid : SV_VertexID, uint iid : SV_InstanceID,
     o.idv   = uint2(0u);
     o.state = 0u;
     o.rec   = 0u;
+    o.pcen = o.cx = o.cy = o.cz = float4(0.0);
+    o.jit  = float2(0.0);
+    o.col0 = o.col1 = uint4(0u);
+    o.desat = 0.0;
     uint  vk  = md_draw_vertex(vid, base_vertex);
     Elem  el  = decode_work(a.batches, v.batch_count, list_entry(a, base_instance + md_draw_instance(iid, base_instance)));
     Batch b   = a.batches[el.slot];
@@ -4232,6 +4251,23 @@ SplineV polygon_vs(uint vid : SV_VertexID, uint iid : SV_InstanceID,
     o.pe    = uint4(0u, el.inst, el.e, el.slot);
     o.idv   = elem_id(a.batches, el);
     o.state = g.st;
+    Mat    T  = load_transform(b.transforms, el.inst);
+    Mat    Tp = load_transform(b.transforms_prev, el.inst);
+    float3 dm = float3(0.0);                            // the corners' mean move, as poly_eval's
+    for (uint k = 0u; k < pp.n; ++k) {
+        uint   pk = point_of(b, el.e, k, pp.n);
+        float3 lk = load_pos(b, pk);
+        dm += mulp(T, lk) - mulp(Tp, lk - load_vel(b, pk) * v.dt);
+    }
+    Mat cp = M(v, cv_prev);
+    o.pcen = mul4(cp, float4(pp.c, 1.0)) - prev_offset(v, dm / float(max(pp.n, 1u)));
+    o.cx = cp.c0; o.cy = cp.c1; o.cz = cp.c2;
+    o.jit = to_pixels(v, mul4(M(v, proj), float4(pp.c, 1.0))) - to_pixels(v, mul4(M(v, proj_cur), float4(pp.c, 1.0)));
+    uint cc[POLY_MAX];
+    [ForceUnroll] for (uint k = 0u; k < POLY_MAX; ++k) cc[k] = k < pp.n ? attr_color_packed(b, attr_of(b, point_of(b, el.e, k, pp.n))) : 0u;
+    o.col0  = uint4(cc[0], cc[1], cc[2], cc[3]);
+    o.col1  = uint4(cc[4], cc[5], cc[6], cc[7]);
+    o.desat = color_desat(b, el.e);
     return o;
 }
 
@@ -4239,18 +4275,44 @@ SplineHit poly_fragment_hit(ViewData v, Ray r, SplineV i) {
     return poly_hit(r, poly_part(v, MD_ARGS.batches[i.pe.w], i.pe.y, i.pe.z, true));
 }
 
+// Polygons shade in the raster, as spheres and capsules do (ShadedOut): the
+// colour and the motion the resolve made of their pixels (poly_eval), from the
+// part the fragment hit and what the vertex stage handed over, rather than the
+// resolve's hit of it again per pixel (resolve_poly: 0.8 ms of the GTX 1060's
+// licorice close-up of 6ncl, its aromatic circles)
 [shader("fragment")]
-VisOut polygon_fs(SplineV i) {
+ShadedOut polygon_fs(SplineV i) {
     ViewData v = *MD_ARGS.view;
-    VisOut o;
-    o.id = i.idv;
-    o.n  = float2(0.0);
-    if (v.dbg_probe == 1u) { o.depth = i.pos.z; return o; }     // the probe: the proxy as it is
-    Ray       r = pixel_ray(v, i.pos.xy);
-    SplineHit h = poly_fragment_hit(v, r, i);
-    if (h.t < 0.0) discard;
-    o.n     = oct_encode(h.n);
-    o.depth = capsule_depth(clip_depth(v, r.o + r.d * h.t));
+    ShadedOut o;
+    o.id     = i.idv;
+    o.n      = float2(0.0);
+    o.color  = float4(0.0);
+    o.motion = float2(0.0);
+    if (v.dbg_probe == 1u) { o.depth = i.pos.z; o.color = float4(1.0); return o; }     // the probe: the proxy as it is
+    Batch     b  = MD_ARGS.batches[i.pe.w];
+    PolyPart  pp = poly_part(v, b, i.pe.y, i.pe.z, true);
+    Ray       r  = pixel_ray(v, i.pos.xy);
+    SplineHit ph = poly_hit(r, pp);
+    if (ph.t < 0.0) discard;
+    float3 pv = r.o + r.d * ph.t;
+    // its colour as poly_eval's: the first corner's, a circle's around it between its corners'
+    uint  cc[POLY_MAX] = { i.col0.x, i.col0.y, i.col0.z, i.col0.w, i.col1.x, i.col1.y, i.col1.z, i.col1.w };
+    float4 c = unpack_rgba8(cc[0]);
+    if (pp.circle) {
+        float3 q  = pv - pp.c;
+        uint   kc;
+        float  u;
+        circle_segment(pp, circle_angle(float2(dot(q, pp.tng), dot(q, cross(pp.nrm, pp.tng)))), kc, u);
+        uint   k1 = kc + 1u < pp.n ? kc + 1u : 0u;
+        float  kk = saturate((u - 0.5) / max(1.0 - saturate(b.sharpness), 1e-3) + 0.5);
+        c = lerp(unpack_rgba8(cc[kc]), unpack_rgba8(cc[k1]), kk);
+    }
+    o.n      = oct_encode(ph.n);
+    o.color  = finish_color(c.rgb, i.desat, b.tint, b.unlit != 0u);
+    float3 dp   = pv - pp.c;
+    float4 prev = i.pcen + i.cx * dp.x + i.cy * dp.y + i.cz * dp.z;
+    o.motion = (i.pos.xy - i.jit) - to_pixels(v, prev);
+    o.depth  = capsule_depth(clip_depth(v, pv));
     return o;
 }
 
@@ -4780,6 +4842,16 @@ Hit eval_hit<let SPL : int>(ViewData v, Batch* batches, uint2 idv, float2 pix, f
                 ph.n = -r.d;
             }
         }
+        poly_eval(v, b, T, Tp, pp, r, ph, h);
+    }
+    return h;
+}
+
+// A polygon's hit as eval_hit makes it (h.batch, h.instance and h.element
+// given): its point, normal, previous point, attribute and colour, from its
+// part pp and its hit ph along r
+void poly_eval(ViewData v, Batch b, Mat T, Mat Tp, PolyPart pp, Ray r, SplineHit ph, inout Hit h) {
+    {
         float3 dm = float3(0.0);                        // its motion: its corners' mean
         for (uint k = 0u; k < pp.n; ++k) {
             uint   pk = point_of(b, h.element, k, pp.n);
@@ -4810,7 +4882,6 @@ Hit eval_hit<let SPL : int>(ViewData v, Batch* batches, uint2 idv, float2 pix, f
         }
         h.valid    = true;
     }
-    return h;
 }
 
 float2 to_pixels(ViewData v, float4 clip) {
@@ -4836,6 +4907,8 @@ uint resolve_body<let SPL : int>(uint3 tid) {
         return 0u;
     }
     uint kind = a.batches[(idv.y >> 20) - 1u].kind;
+    // a raster's frame: polygons the raster shaded (polygon_fs) need no resolve
+    if (SPL == 0 && a.mode == 0u && kind == KIND_POLYGONS) return 0u;
     if (SPL == 0 && heavy_kind(kind)) return kind == KIND_SPLINES ? 1u : kind == KIND_POLYGONS ? 2u : 0u;
     // a raster's frame: spheres and capsules the raster shaded (forward),
     // all but the compute raster's, which leaves the colour's alpha 0

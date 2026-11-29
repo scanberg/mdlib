@@ -368,7 +368,7 @@ md_render_ctx_t md_render_create(md_gpu_device_t device, const md_render_desc_t*
     r->capsule_mask = make_pipeline(device, md_shader_md_render_capsule_vs_shader(), md_shader_md_render_capsule_mask_fs_shader(), PIPE_MASK, "md_render.capsule_mask");
     r->spline_vis   = make_pipeline(device, md_shader_md_render_spline_vs_shader(),  md_shader_md_render_spline_fs_shader(),       PIPE_VIS,  "md_render.spline");
     r->spline_mask  = make_pipeline(device, md_shader_md_render_spline_vs_shader(),  md_shader_md_render_spline_mask_fs_shader(),  PIPE_MASK, "md_render.spline_mask");
-    r->polygon_vis  = make_pipeline(device, md_shader_md_render_polygon_vs_shader(), md_shader_md_render_polygon_fs_shader(),      PIPE_VIS,  "md_render.polygon");
+    r->polygon_vis  = make_pipeline(device, md_shader_md_render_polygon_vs_shader(), md_shader_md_render_polygon_fs_shader(),      PIPE_SHADED, "md_render.polygon");
     r->polygon_mask = make_pipeline(device, md_shader_md_render_polygon_vs_shader(), md_shader_md_render_polygon_mask_fs_shader(), PIPE_MASK, "md_render.polygon_mask");
     r->triangle_vis  = make_pipeline(device, md_shader_md_render_triangle_vs_shader(), md_shader_md_render_triangle_fs_shader(),      PIPE_VIS,  "md_render.triangle");
     r->triangle_mask = make_pipeline(device, md_shader_md_render_triangle_vs_shader(), md_shader_md_render_triangle_mask_fs_shader(), PIPE_MASK, "md_render.triangle_mask");
@@ -1848,6 +1848,8 @@ static const char* run_resolve(md_gpu_stream_t s, md_render_view_t v, const md_r
     a.shaded = md_gpu_texture_sampled(v->t.color);
     a.mode   = rastered ? 0u : 1u;
     const char* last = NULL;
+    /* After a raster, polygons are shaded by it (polygon_fs), as spheres and capsules */
+    if (rastered) poly = false;
     if (!rastered || tri || spl || poly) {
         md_gpu_grid_t g = md_gpu_grid_for(v->r->k_resolve, v->width, v->height, 1);
         if (!md_gpu_launch(s, v->r->k_resolve, g, &a, sizeof(a))) return NULL;

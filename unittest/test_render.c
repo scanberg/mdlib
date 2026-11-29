@@ -6644,10 +6644,11 @@ UTEST(render, color_modes) {
     f_close(&fx);
 }
 
-/* Spheres and capsules shade in the raster (forward) what the resolve
-   would make of their pixels: drawn with moved instances, velocities, marks,
-   per-point colours (capsules' two ends blended across a soft edge),
-   desaturation and a tint, dashed, displaced and tapered capsules; without
+/* Spheres, capsules and polygons shade in the raster (forward) what the
+   resolve would make of their pixels: drawn with moved instances, velocities,
+   marks, per-point colours (capsules' two ends blended across a soft edge),
+   desaturation and a tint, dashed, displaced and tapered capsules, a plate
+   and a circle coloured and moving by corner; without
    the compute raster (the frame then has no resolve at all), and with it and
    spheres small enough for it (the resolve takes those). Drawn again with
    only the appearance changed, the resolve makes every pixel itself: the
@@ -6677,7 +6678,7 @@ UTEST(render, forward_matches_resolve) {
     float xf[2][32] = { { 1,0,0,0, 0,1,0,0, 0,0,1,0, 0,0,0,1,   1,0,0,0, 0,1,0,0, 0,0,1,0, 0.4f,-0.3f,-3.0f,1 },
                         { 1,0,0,0, 0,1,0,0, 0,0,1,0, 0.2f,0.1f,0,1,   1,0,0,0, 0,1,0,0, 0,0,1,0, 0.7f,-0.2f,-3.2f,1 } };
 
-    md_render_batch_t b[6];
+    md_render_batch_t b[8];
     memset(b, 0, sizeof(b));
     b[0].key = 1; b[0].kind = MD_RENDER_SPHERES; b[0].count = NS; b[0].points.count = NS;
     b[0].points.position = f_buf(&fx, sp, sizeof(sp)); b[0].points.stride = 16;
@@ -6709,10 +6710,31 @@ UTEST(render, forward_matches_resolve) {
         }
         for (int i = 0; i < 3; ++i) b[2 + i].points.position = f_buf(&fx, cp2[i], sizeof(cp2[i]));
     }
-    b[5].key = 6; b[5].kind = MD_RENDER_SPHERES; b[5].count = NT; b[5].points.count = NT;
-    b[5].points.position = f_buf(&fx, tiny, sizeof(tiny)); b[5].points.stride = 16;
-    b[5].style.spheres.radius_add = 0.09f;
-    b[5].color.mode = MD_RENDER_COLOR_UNIFORM; b[5].color.uniform = 0xFF20A0F0u;
+    {   /* polygons, which shade in the raster too: a plate and a circle, of six corners each, coloured and moving
+           by corner */
+        static float pg[2][6][4];
+        static uint32_t pgc[2][6], pgv[2][6][2];
+        for (int i = 0; i < 2; ++i) for (int k = 0; k < 6; ++k) {
+            const float th = 1.0472f * k, cx = i ? -1.0f : 4.6f, cy = i ? 0.3f : 0.2f;
+            pg[i][k][0] = cx + 1.3f * cosf(th); pg[i][k][1] = cy + 1.0f * sinf(th); pg[i][k][2] = -12.0f + 0.8f * sinf(th); pg[i][k][3] = 0;
+            pgc[i][k] = 0xFF000000u | (0x30u + 0x20u * k) | ((0xE0u - 0x18u * k) << 8) | ((0x40u + 0x10u * (i + k)) << 16);
+            const float vel[3] = { 0.2f * k - 0.5f, 0.3f, 0.1f * i }; md_render_pack_velocity(vel, pgv[i][k]);
+        }
+        for (int i = 0; i < 2; ++i) {
+            md_render_batch_t* bp = &b[5 + i];
+            bp->key = 7 + i; bp->kind = MD_RENDER_POLYGONS; bp->count = 1; bp->points.count = 6;
+            bp->points.position = f_buf(&fx, pg[i], sizeof(pg[i])); bp->points.stride = 16;
+            bp->points.velocity = f_buf(&fx, pgv[i], sizeof(pgv[i]));
+            bp->points.color = f_buf(&fx, pgc[i], sizeof(pgc[i]));
+            bp->color.mode = MD_RENDER_COLOR_POINTS; bp->color.sharpness = 0.5f;
+            bp->style.polygons.corners = 6; bp->style.polygons.radius = i ? 0.15f : 0.3f;
+            if (i) bp->style.polygons.inset = 0.25f;
+        }
+    }
+    b[7].key = 6; b[7].kind = MD_RENDER_SPHERES; b[7].count = NT; b[7].points.count = NT;
+    b[7].points.position = f_buf(&fx, tiny, sizeof(tiny)); b[7].points.stride = 16;
+    b[7].style.spheres.radius_add = 0.09f;
+    b[7].color.mode = MD_RENDER_COLOR_UNIFORM; b[7].color.uniform = 0xFF20A0F0u;
 
     md_render_targets_t t;
     uint8_t*  col[2] = { malloc(P * 4), malloc(P * 4) };
@@ -6721,7 +6743,7 @@ UTEST(render, forward_matches_resolve) {
     for (int run = 0; run < 2; ++run) {
         const bool compute = run == 1;
         md_render_debug_view(fx.view, compute ? 0u : MD_RENDER_DEBUG_NO_COMPUTE_RASTER, 0.0f);
-        const uint32_t nb = compute ? 6 : 5;
+        const uint32_t nb = compute ? 8 : 7;
         b[0].transform = xf[0]; b[1].transform = xf[0];
         md_render_frame_t f = frame_of(W, H, cam, b, nb);
         f.time = 0.0;
