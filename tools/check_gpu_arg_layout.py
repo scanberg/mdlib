@@ -223,8 +223,10 @@ SCALAR_TYPES = {
 VEC3_TYPES = {'int3', 'uint3', 'float3', 'half3'}
 
 
-def msl_fields(body):
-    """[(field, msl_type_name), ...] or None if a member is not understood."""
+def msl_fields(body, known=None):
+    """[(field, msl_type_name), ...] or None if a member is not understood.
+    `known`: the types modelled (MSL_TYPES and the structs nested_tables found)."""
+    known = MSL_TYPES if known is None else known
     out = []
     for line in body.splitlines():
         line = line.strip()
@@ -238,7 +240,7 @@ def msl_fields(body):
         if not m:
             continue
         base, field = normalise_member_type(m.group(1)), m.group(3)
-        if base in MSL_TYPES or base.startswith('texture') or base == 'sampler':
+        if base in known or base.startswith('texture') or base == 'sampler':
             out.append((field, base))
         else:
             return None
@@ -285,6 +287,28 @@ def model_size(fields, table):
     return (off + max_align - 1) // max_align * max_align
 
 
+def nested_tables(structs):
+    """MSL_TYPES and SCALAR_TYPES with the structs of the MSL whose members
+    are understood added as types of their own (size, alignment), those
+    nested in them first: an argument struct may hold one by value (md_render's
+    Args its ViewData). The SPIR-V's alignment of a struct is its members'
+    largest under scalar layout, the MSL's under MSL's; its size the model's."""
+    msl_t, sca_t = dict(MSL_TYPES), dict(SCALAR_TYPES)
+    changed = True
+    while changed:
+        changed = False
+        for name, body in structs.items():
+            if name in msl_t:
+                continue
+            fields = msl_fields(body, msl_t)
+            if not fields:
+                continue
+            msl_t[name] = (model_size(fields, msl_t), max(msl_t[kind(t)][1] for _, t in fields))
+            sca_t[name] = (model_size(fields, sca_t), max(sca_t[kind(t)][1] for _, t in fields))
+            changed = True
+    return msl_t, sca_t
+
+
 def model_offsets(fields, table):
     off, out = 0, []
     for field, ty in fields:
@@ -308,6 +332,7 @@ def check_entry(src_name, entry, raster, spv, msl):
     problems, checked, args_size = [], 0, 0
     spv_layout = spirv_struct_offsets(spv)
     structs    = msl_structs(msl)
+    msl_t, sca_t = nested_tables(structs)
     targets    = msl_arg_struct_names(structs)
     local      = None if raster else spirv_local_size(spv)
     if not raster and local is None:
@@ -325,7 +350,7 @@ def check_entry(src_name, entry, raster, spv, msl):
         if body is None:
             continue
         base   = base_name(mname)
-        fields = msl_fields(body)
+        fields = msl_fields(body, msl_t)
         s_off  = spv_layout.get(base)
         if fields is None:
             problems.append(f"{src_name}:{entry}: {base} has a member type this check does "
@@ -357,10 +382,10 @@ def check_entry(src_name, entry, raster, spv, msl):
         # layout rules, because there is no Metal compiler here. Check the
         # model against the measurement first: if the two disagree, Slang has
         # changed its layout and every conclusion below is worthless.
-        spv_model = model_offsets(fields, SCALAR_TYPES)
-        msl_model = model_offsets(fields, MSL_TYPES)
+        spv_model = model_offsets(fields, sca_t)
+        msl_model = model_offsets(fields, msl_t)
         if mname == root_args:
-            args_size = model_size(fields, MSL_TYPES)
+            args_size = model_size(fields, msl_t)
 
         if len(s_off) != len(spv_model):
             problems.append(f"{src_name}:{entry}: {base}: SPIR-V reports {len(s_off)} members, "
@@ -385,7 +410,7 @@ def check_entry(src_name, entry, raster, spv, msl):
         # Metal alignment -- so say what to pad and by how much.
         for (n1, o1), (_, o2) in zip(spv_model, msl_model):
             if o1 != o2:
-                need = MSL_TYPES.get(kind(dict(fields).get(n1, '')), (0, 0))[1]
+                need = msl_t.get(kind(dict(fields).get(n1, '')), (0, 0))[1]
                 hint = (f" Pad the members before it so {plain(n1)} starts on a "
                         f"{need}-byte boundary." if need else "")
                 problems.append(

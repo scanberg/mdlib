@@ -203,8 +203,10 @@ typedef struct gpu_args_t {
     uint32_t             src_mip, src_w, src_h, dst_w, dst_h, _pad0;
     md_gpu_storage_tex_t out_color, out_surface;
     md_gpu_sampled_tex_t shaded;    /* the resolve: the colour target as the raster left it */
+    uint32_t             _vpad0, _vpad1;
+    gpu_view_t           vd;        /* *view itself: the view the kernels read (with the arguments, a uniform buffer) */
 } gpu_args_t;
-_Static_assert(sizeof(gpu_args_t) == 168, "Args mirror");
+_Static_assert(sizeof(gpu_args_t) == 800, "Args mirror");
 
 typedef struct gpu_lists_t {
     md_gpu_addr_t cvis, cocc, cst, hw0, hw1, st0, st1, small, occ, counters, vis64, hw2, st2, hw3, st3;
@@ -603,6 +605,7 @@ struct md_render_view {
 
     /* GPU */
     md_gpu_addr_t       view_buf;          /* ViewData, then the masks' (unjittered) */
+    gpu_view_t          vd, vd_mask;       /* what view_buf holds, for the arguments' copy (gpu_args_t.vd) */
     md_gpu_addr_t       batch_buf;
     uint32_t            batch_buf_cap;
     md_gpu_addr_t       xform_buf;         /* current then previous per batch  */
@@ -1575,6 +1578,7 @@ static gpu_args_t base_args(const md_render_view_t v) {
     gpu_args_t a;
     memset(&a, 0, sizeof(a));
     a.view    = v->view_buf;
+    a.vd      = v->vd;
     a.batches = v->batch_buf;
     a.id      = md_gpu_texture_sampled(v->t.id);
     a.color   = md_gpu_texture_storage(v->t.color, 0);
@@ -1921,6 +1925,7 @@ static bool run_masks(md_gpu_stream_t s, md_render_view_t v, const md_render_fra
     md_gpu_grid_t g = md_gpu_grid_for(v->r->k_mask_visible, v->width, v->height, 1);
     if (!md_gpu_launch(s, v->r->k_mask_visible, g, &a, sizeof(a))) return false;
     a.view = v->view_buf + sizeof(gpu_view_t);
+    a.vd   = v->vd_mask;
 
     bool has[HW_KINDS] = { false, false, false, false, false };
     bool any = false;
@@ -2216,6 +2221,7 @@ bool md_render_view_draw(md_gpu_stream_t s, md_render_view_t v, const md_render_
         if (!v->view_buf) v->view_buf = md_gpu_malloc(s, MD_GPU_MEM_DEVICE, 2 * sizeof(gpu_view_t)).gpu;
         if (!v->view_buf) return false;
         md_gpu_upload(s, v->view_buf, &gv, sizeof(gv));
+        v->vd = gv;
 
         if (!upload_tables(s, v, f, true)) return false;
         const bool refit = !geometry_same;
@@ -2230,6 +2236,7 @@ bool md_render_view_draw(md_gpu_stream_t s, md_render_view_t v, const md_render_
         gv.spl_group  = spline_group_for(v->r->vendor_id);
         gv.spl_order  = g_spline_order;
         md_gpu_upload(s, v->view_buf, &gv, sizeof(gv));
+        v->vd = gv;
         /* The masks' raster (run_masks): the same view unjittered, so the marks,
            and the outline drawn from them, hold still under the jitter */
         {
@@ -2243,6 +2250,7 @@ bool md_render_view_draw(md_gpu_stream_t s, md_render_view_t v, const md_render_
             put_mat(gm.m[M_INV_PROJ], inv_cur);
             gm.jitter_px = 0.0f;
             md_gpu_upload(s, v->view_buf + sizeof(gpu_view_t), &gm, sizeof(gm));
+            v->vd_mask = gm;
         }
 
         uint64_t work[HW_KINDS] = { 0, 0, 0, 0, 0 };
@@ -2371,6 +2379,7 @@ bool md_render_view_draw(md_gpu_stream_t s, md_render_view_t v, const md_render_
         }
         const uint32_t one = 1;
         md_gpu_upload(s, v->view_buf + offsetof(gpu_view_t, refit_mode), &one, 4);
+        v->vd.refit_mode = one;
         if (!pass_per_cluster(s, v, v->r->k_refit, 0, clusters)) return false;
         PASS_DONE("state refit");
         if (frame_has_heavy(f) && !pass_per_cluster(s, v, v->r->k_refit_heavy, 0, clusters)) return false;

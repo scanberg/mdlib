@@ -340,6 +340,11 @@ struct Args {
     DescriptorHandle<RWTexture2D<float4>>  out_color;
     DescriptorHandle<RWTexture2D<float4>>  out_surface;
     DescriptorHandle<Texture2D<float4>>    shaded;      // the resolve: the colour target as the raster left it (alpha 0: to resolve)
+    uint     _vpad0;
+    uint     _vpad1;
+    // The view (*view) itself, read with the arguments (their uniform buffer, md_gpu.slang) rather than through the
+    // pointer: copied whole into registers, it took the cull a 1.5 KB stack on the GTX 1060
+    ViewData vd;
 };
 MD_SHADER_ARGS(Args);
 
@@ -2824,7 +2829,7 @@ groupshared uint2  rf_cs[64];       // state bits, visible elements
 
 void refit_body<let SPL : int>(uint3 gid, uint gi) {
     Args     a = MD_ARGS;
-    ViewData v = *a.view;
+    ViewData v = a.vd;
     uint n    = v.total_clusters;
     bool geo  = v.refit_mode == 0u;
     uint lane = gi & (RF_LANES - 1u);
@@ -2932,7 +2937,7 @@ ClusterSphere cluster_sphere(ViewData v, Batch b, uint inst, uint c) {
 [numthreads(64, 1, 1)]
 void cull_clusters(uint3 tid : SV_DispatchThreadID, uint gi : SV_GroupIndex) {
     Args     a = MD_ARGS;
-    ViewData v = *a.view;
+    ViewData v = a.vd;
     Lists    L = *a.lists;
     uint mode = a.mode;
     uint n = mode == 2u ? L.counters[C_COCC] : v.total_cluster_work;
@@ -3168,7 +3173,7 @@ groupshared uint  gc_inc[64];       // inclusive prefix of the sizes
 
 void cull_body<let SPL : int>(uint3 tid, uint3 gid, uint gi) {
     Args     a = MD_ARGS;
-    ViewData v = *a.view;
+    ViewData v = a.vd;
     Lists    L = *a.lists;
     uint mode = a.mode;
     if (mode == 2u) {
@@ -3273,10 +3278,10 @@ void finalize(uint3 tid : SV_DispatchThreadID) {
         return;
     }
     uint phase = mode == 12u ? 1u : 2u;
-    if (phase == 1u && a.view->spl_order != 0u) {
+    if (phase == 1u && a.vd.spl_order != 0u) {
         // the spline boxes by depth: where each bucket starts, their count,
         // and a thread a part to put them there (spline_order)
-        uint o = 0u, nb = min(a.view->spl_order, SPLINE_BUCKETS);
+        uint o = 0u, nb = min(a.vd.spl_order, SPLINE_BUCKETS);
         for (uint k = 0u; k < nb; ++k) { c[C_BKO + k] = o; o += c[C_BKT + k]; }
         c[C_HWSG1] = o;
         c[C_GRID_ORD] = min((c[C_HWS1] + 63u) / 64u, 65535u); c[C_GRID_ORD + 1u] = 1u; c[C_GRID_ORD + 2u] = 1u;
@@ -3374,7 +3379,7 @@ groupshared uint   gs_inc[64];      // inclusive prefix of the pixel counts
 [numthreads(64, 1, 1)]
 void raster_small(uint3 tid : SV_DispatchThreadID, uint gi : SV_GroupIndex) {
     Args     a = MD_ARGS;
-    ViewData v = *a.view;
+    ViewData v = a.vd;
     Lists    L = *a.lists;
     uint phase = a.mode;
     uint n     = phase == 1u ? L.counters[C_SMALL1] : L.counters[C_SMALL2];
@@ -3525,7 +3530,7 @@ MergeOut merge_fs(FullV i) {
     // the small list's index, and a joint's end + 1 in its top bits (raster_small)
     uint lo  = uint(val & 0xFFFFFFFFull);
     uint tag = lo >> 30;
-    Elem el  = decode_work(a.batches, a.view->batch_count, a.lists->small[lo & 0x3FFFFFFFu]);
+    Elem el  = decode_work(a.batches, a.vd.batch_count, a.lists->small[lo & 0x3FFFFFFFu]);
     o.id     = elem_id(a.batches, el);
     if (tag != 0u) {
         Batch b  = a.batches[el.slot];
@@ -3613,7 +3618,7 @@ struct SphereV {
 SphereV sphere_vs(uint vid : SV_VertexID, uint iid : SV_InstanceID,
                   uint base_vertex : SV_StartVertexLocation, uint base_instance : SV_StartInstanceLocation) {
     Args     a = MD_ARGS;
-    ViewData v = *a.view;
+    ViewData v = a.vd;
     SphereV  o;
     o.pos   = CULLED;
     o.sph   = float4(0.0);
@@ -3737,7 +3742,7 @@ struct ShadedOut {
 
 [shader("fragment")]
 ShadedOut sphere_fs(SphereV i) {
-    ViewData v = *MD_ARGS.view;
+    ViewData v = MD_ARGS.vd;
     Ray   r = pixel_ray(v, i.pos.xy);
     float t = sphere_hit(r, i.sph.xyz, i.sph.w, false);
     if (t < 0.0) discard;
@@ -3755,7 +3760,7 @@ ShadedOut sphere_fs(SphereV i) {
 
 [shader("fragment")]
 DepthOut sphere_depth_fs(SphereV i) {
-    ViewData v = *MD_ARGS.view;
+    ViewData v = MD_ARGS.vd;
     Ray   r = pixel_ray(v, i.pos.xy);
     float t = sphere_hit(r, i.sph.xyz, i.sph.w, false);
     if (t < 0.0) discard;
@@ -3766,7 +3771,7 @@ DepthOut sphere_depth_fs(SphereV i) {
 
 [shader("fragment")]
 MaskOut sphere_mask_fs(SphereV i) {
-    ViewData v = *MD_ARGS.view;
+    ViewData v = MD_ARGS.vd;
     Ray   r = pixel_ray(v, i.pos.xy);
     float t = sphere_hit(r, i.sph.xyz, i.sph.w, false);
     if (t < 0.0) discard;
@@ -3812,7 +3817,7 @@ struct CapsuleV {
 CapsuleV capsule_vs(uint vid : SV_VertexID, uint iid : SV_InstanceID,
                     uint base_vertex : SV_StartVertexLocation, uint base_instance : SV_StartInstanceLocation) {
     Args     a = MD_ARGS;
-    ViewData v = *a.view;
+    ViewData v = a.vd;
     CapsuleV o;
     o.pos   = CULLED;
     o.pa    = float4(0.0);
@@ -4090,7 +4095,7 @@ float capsule_fragment_hit(Ray r, CapsuleV i) {
 
 [shader("fragment")]
 ShadedOut capsule_fs(CapsuleV i) {
-    ViewData v = *MD_ARGS.view;
+    ViewData v = MD_ARGS.vd;
     Ray    r = pixel_ray(v, i.pos.xy);
     float3 n;
     float  t = capsule_fragment_hit(r, i, n);
@@ -4137,7 +4142,7 @@ ShadedOut capsule_fs(CapsuleV i) {
 
 [shader("fragment")]
 DepthOut capsule_depth_fs(CapsuleV i) {
-    ViewData v = *MD_ARGS.view;
+    ViewData v = MD_ARGS.vd;
     Ray   r = pixel_ray(v, i.pos.xy);
     float t = capsule_fragment_hit(r, i);
     if (t < 0.0) discard;
@@ -4148,7 +4153,7 @@ DepthOut capsule_depth_fs(CapsuleV i) {
 
 [shader("fragment")]
 MaskOut capsule_mask_fs(CapsuleV i) {
-    ViewData v = *MD_ARGS.view;
+    ViewData v = MD_ARGS.vd;
     Ray   r = pixel_ray(v, i.pos.xy);
     float t = capsule_fragment_hit(r, i);
     if (t < 0.0) discard;
@@ -4193,7 +4198,7 @@ struct SplineV {
 SplineV spline_vs(uint vid : SV_VertexID, uint iid : SV_InstanceID,
                   uint base_vertex : SV_StartVertexLocation, uint base_instance : SV_StartInstanceLocation) {
     Args     a = MD_ARGS;
-    ViewData v = *a.view;
+    ViewData v = a.vd;
     SplineV  o;
     o.pos   = CULLED;
     o.pe    = uint4(0u);
@@ -4249,7 +4254,7 @@ SplineHit spline_fragment_hit(ViewData v, Ray r, SplineV i) {
 
 [shader("fragment")]
 VisOut spline_fs(SplineV i) {
-    ViewData v = *MD_ARGS.view;
+    ViewData v = MD_ARGS.vd;
     VisOut o;
     o.id = i.idv;
     o.n  = float2(0.0);
@@ -4264,7 +4269,7 @@ VisOut spline_fs(SplineV i) {
 
 [shader("fragment")]
 DepthOut spline_depth_fs(SplineV i) {
-    ViewData v = *MD_ARGS.view;
+    ViewData v = MD_ARGS.vd;
     DepthOut o;
     if (v.dbg_probe == 1u) { o.depth = i.pos.z; return o; }     // the probe: the proxy as it is
     Ray   r = pixel_ray(v, i.pos.xy);
@@ -4276,7 +4281,7 @@ DepthOut spline_depth_fs(SplineV i) {
 
 [shader("fragment")]
 MaskOut spline_mask_fs(SplineV i) {
-    ViewData v = *MD_ARGS.view;
+    ViewData v = MD_ARGS.vd;
     Ray   r = pixel_ray(v, i.pos.xy);
     float t = spline_fragment_hit(v, r, i).t;
     if (t < 0.0) discard;
@@ -4293,7 +4298,7 @@ MaskOut spline_mask_fs(SplineV i) {
 SplineV polygon_vs(uint vid : SV_VertexID, uint iid : SV_InstanceID,
                    uint base_vertex : SV_StartVertexLocation, uint base_instance : SV_StartInstanceLocation) {
     Args     a = MD_ARGS;
-    ViewData v = *a.view;
+    ViewData v = a.vd;
     SplineV  o;
     o.pos   = CULLED;
     o.pe    = uint4(0u);
@@ -4355,7 +4360,7 @@ SplineHit poly_fragment_hit(ViewData v, Ray r, SplineV i) {
 // licorice close-up of 6ncl, its aromatic circles)
 [shader("fragment")]
 ShadedOut polygon_fs(SplineV i) {
-    ViewData v = *MD_ARGS.view;
+    ViewData v = MD_ARGS.vd;
     ShadedOut o;
     o.id     = i.idv;
     o.n      = float2(0.0);
@@ -4401,7 +4406,7 @@ ShadedOut polygon_fs(SplineV i) {
 
 [shader("fragment")]
 DepthOut polygon_depth_fs(SplineV i) {
-    ViewData v = *MD_ARGS.view;
+    ViewData v = MD_ARGS.vd;
     DepthOut o;
     if (v.dbg_probe == 1u) { o.depth = i.pos.z; return o; }     // the probe: the proxy as it is
     Ray   r = pixel_ray(v, i.pos.xy);
@@ -4413,7 +4418,7 @@ DepthOut polygon_depth_fs(SplineV i) {
 
 [shader("fragment")]
 MaskOut polygon_mask_fs(SplineV i) {
-    ViewData v = *MD_ARGS.view;
+    ViewData v = MD_ARGS.vd;
     Ray   r = pixel_ray(v, i.pos.xy);
     float t = poly_fragment_hit(v, r, i).t;
     if (t < 0.0) discard;
@@ -4436,7 +4441,7 @@ struct TriangleV {
 TriangleV triangle_vs(uint vid : SV_VertexID, uint iid : SV_InstanceID,
                       uint base_vertex : SV_StartVertexLocation, uint base_instance : SV_StartInstanceLocation) {
     Args      a = MD_ARGS;
-    ViewData  v = *a.view;
+    ViewData  v = a.vd;
     TriangleV o;
     uint  corner = md_draw_vertex(vid, base_vertex);
     Elem  el     = decode_work(a.batches, v.batch_count, list_entry(a, base_instance + md_draw_instance(iid, base_instance)));
@@ -4582,7 +4587,7 @@ void kb2_insert(Args a, uint2 px, uint2 idv, float d) {
 [shader("fragment")]
 float4 sphere_kb2_fs(SphereV i) : SV_Target0 {
     Args     a = MD_ARGS;
-    ViewData v = *a.view;
+    ViewData v = a.vd;
     Ray   r = pixel_ray(v, i.pos.xy);
     float t = sphere_hit(r, i.sph.xyz, i.sph.w, false);
     if (t < 0.0) discard;
@@ -4593,7 +4598,7 @@ float4 sphere_kb2_fs(SphereV i) : SV_Target0 {
 [shader("fragment")]
 float4 capsule_kb2_fs(CapsuleV i) : SV_Target0 {
     Args     a = MD_ARGS;
-    ViewData v = *a.view;
+    ViewData v = a.vd;
     Ray   r = pixel_ray(v, i.pos.xy);
     float t = capsule_fragment_hit(r, i);
     if (t < 0.0) discard;
@@ -4610,7 +4615,7 @@ float4 triangle_kb2_fs(TriangleV i) : SV_Target0 {
 [shader("fragment")]
 float4 sphere_kb_fs(SphereV i) : SV_Target0 {
     Args     a = MD_ARGS;
-    ViewData v = *a.view;
+    ViewData v = a.vd;
     Ray   r = pixel_ray(v, i.pos.xy);
     float t = sphere_hit(r, i.sph.xyz, i.sph.w, false);
     if (t < 0.0) discard;
@@ -4621,7 +4626,7 @@ float4 sphere_kb_fs(SphereV i) : SV_Target0 {
 [shader("fragment")]
 float4 capsule_kb_fs(CapsuleV i) : SV_Target0 {
     Args     a = MD_ARGS;
-    ViewData v = *a.view;
+    ViewData v = a.vd;
     Ray   r = pixel_ray(v, i.pos.xy);
     float t = capsule_fragment_hit(r, i);
     if (t < 0.0) discard;
@@ -4996,7 +5001,7 @@ uint resolve_body<let SPL : int>(uint3 tid) {
     // all but the compute raster's, which leaves the colour's alpha 0
     if (SPL == 0 && a.mode == 0u && (kind == KIND_SPHERES || kind == KIND_CAPSULES) && a.shaded.Load(int3(px, 0)).a > 0.0) return 0u;
     if (SPL == 2 ? kind != KIND_SPLINES : SPL == 3 ? kind != KIND_POLYGONS : false) return 0u;
-    ViewData v = *a.view;
+    ViewData v = a.vd;
     Hit h = eval_hit<SPL>(v, a.batches, idv, float2(tid.xy) + 0.5, SPL >= 2 ? a.src.Load(int3(px, 0)) : 0.0);
     if (!h.valid) return 0u;    // EXTERNAL: the caller's
 
@@ -5086,7 +5091,7 @@ void resolve_layers(uint3 tid : SV_DispatchThreadID) {
     Lists L = *a.lists;
     uint  K = L.kbuf_k;
     if (K == 0u) return;
-    ViewData  v  = *a.view;
+    ViewData  v  = a.vd;
     uint      P  = a.width * a.height;
     uint      p  = tid.y * a.width + tid.x;
     uint*     lc = L.layers;
@@ -5141,7 +5146,7 @@ void resolve_layers(uint3 tid : SV_DispatchThreadID) {
 [numthreads(64, 1, 1)]
 void spline_order(uint3 tid : SV_DispatchThreadID, uint gi : SV_GroupIndex) {
     Args     a = MD_ARGS;
-    ViewData v = *a.view;
+    ViewData v = a.vd;
     Lists    L = *a.lists;
     uint     n = L.counters[C_HWS1];
     for (uint i = tid.x; i < n; i += 65535u * 64u) {
@@ -5232,7 +5237,7 @@ void pick(uint3 tid : SV_DispatchThreadID) {
     o[0] = idv.x;
     o[1] = idv.y;
     if ((idv.y >> 20) == 0u) return;
-    ViewData v   = *a.view;
+    ViewData v   = a.vd;
     float2   pix = float2(float(px), float(py)) + 0.5;
     Hit h;
     if (heavy_kind(a.batches[(idv.y >> 20) - 1u].kind)) h = eval_hit<1>(v, a.batches, idv, pix, 0.0);
