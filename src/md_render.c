@@ -262,6 +262,7 @@ enum {
 #define PICK_SLOTS  4u
 #define STAT_SLOTS  3u
 #define CULL_GROUP  64u
+#define SPLINE_RECORD_GROUPS 256u   /* md_render.slang's: spline_records' fixed grid */
 /* Elements up to this many pixels across go to the compute raster. Its pixels are resolved after it (looked up
    again, where the hardware raster's are shaded by it), so it pays where the hardware raster's quads are mostly empty:
    on the GTX 1060, 6 cost a licorice close-up of 6ncl 1 ms and kept the occlusion off for its spacefill whole (its
@@ -299,6 +300,7 @@ struct md_render {
     md_gpu_kernel_t   k_resolve_layers;
     /* the heavy twins (md_render.slang, kind_taken): run only for frames with splines or polygons */
     md_gpu_kernel_t   k_refit_heavy, k_cull_heavy, k_resolve_heavy, k_resolve_poly, k_spline_order;
+    md_gpu_kernel_t   k_spline_records;
     bool              atomic_int64;    /* the compute raster is possible */
     bool              atomic_int64_fetch;  /* the K-buffer's cascade is (in fragment stages) */
     bool              fragment_stores;     /* its two-pass fallback is */
@@ -424,6 +426,7 @@ md_render_ctx_t md_render_create(md_gpu_device_t device, const md_render_desc_t*
     kd = md_shader_md_render_resolve_heavy_kernel(); r->k_resolve_heavy = md_gpu_kernel_create(device, &kd);
     kd = md_shader_md_render_resolve_poly_kernel();  r->k_resolve_poly  = md_gpu_kernel_create(device, &kd);
     kd = md_shader_md_render_spline_order_kernel();  r->k_spline_order  = md_gpu_kernel_create(device, &kd);
+    kd = md_shader_md_render_spline_records_kernel(); r->k_spline_records = md_gpu_kernel_create(device, &kd);
     kd = md_shader_md_render_resolve_layers_kernel(); r->k_resolve_layers = md_gpu_kernel_create(device, &kd);
     if (r->atomic_int64) {
         kd = md_shader_md_render_raster_small_kernel(); r->k_raster_small = md_gpu_kernel_create(device, &kd);
@@ -435,7 +438,7 @@ md_render_ctx_t md_render_create(md_gpu_device_t device, const md_render_desc_t*
         !r->sphere_depth || !r->capsule_depth || !r->spline_depth || !r->polygon_depth || !r->triangle_depth || !r->merge_depth ||
         !r->k_resolve_layers ||
         !r->k_resolve || !r->k_mask_visible || !r->k_export || !r->k_pick || !r->k_cull || !r->k_finalize || !r->k_joints || !r->k_resolve_small || !r->k_hiz || !r->k_refit || !r->k_cull_clusters ||
-        !r->k_refit_heavy || !r->k_cull_heavy || !r->k_resolve_heavy || !r->k_resolve_poly || !r->k_spline_order) {
+        !r->k_refit_heavy || !r->k_cull_heavy || !r->k_resolve_heavy || !r->k_resolve_poly || !r->k_spline_order || !r->k_spline_records) {
         MD_LOG_ERROR("md_render: pipeline or kernel creation failed: %s", md_gpu_last_error());
         md_render_destroy(r);
         return NULL;
@@ -473,6 +476,7 @@ void md_render_destroy(md_render_ctx_t r) {
     if (r->k_resolve_heavy)  md_gpu_kernel_destroy(r->k_resolve_heavy);
     if (r->k_resolve_poly)   md_gpu_kernel_destroy(r->k_resolve_poly);
     if (r->k_spline_order)   md_gpu_kernel_destroy(r->k_spline_order);
+    if (r->k_spline_records) md_gpu_kernel_destroy(r->k_spline_records);
     if (r->k_resolve)      md_gpu_kernel_destroy(r->k_resolve);
     if (r->k_mask_visible) md_gpu_kernel_destroy(r->k_mask_visible);
     if (r->k_export)       md_gpu_kernel_destroy(r->k_export);
@@ -2312,6 +2316,7 @@ bool md_render_view_draw(md_gpu_stream_t s, md_render_view_t v, const md_render_
         if (!pass(s, v, r->k_cull, 1, 0, C_GRID_CVIS)) return false;
         if (spl) PASS_DONE("cull1");
         if (spl && !pass(s, v, r->k_cull_heavy, 1, 0, C_GRID_CVIS)) return false;
+        if (has_kind[2] && !pass(s, v, r->k_spline_records, 1, SPLINE_RECORD_GROUPS * CULL_GROUP, 0)) return false;
         if (!fin(s, v, 12)) return false;
         if (has_kind[2] && spline_order_on() && !pass(s, v, r->k_spline_order, 1, 0, C_GRID_ORD)) return false;
         PASS_DONE(spl ? "cull1 heavy" : "cull1");
@@ -2333,6 +2338,7 @@ bool md_render_view_draw(md_gpu_stream_t s, md_render_view_t v, const md_render_
                 if (!pass(s, v, r->k_cull, 4, 0, C_GRID_CVIS + 4)) return false;
                 if (spl) PASS_DONE("cull2");
                 if (spl && !pass(s, v, r->k_cull_heavy, 4, 0, C_GRID_CVIS + 4)) return false;
+                if (has_kind[2] && !pass(s, v, r->k_spline_records, 2, SPLINE_RECORD_GROUPS * CULL_GROUP, 0)) return false;
                 if (!fin(s, v, 22)) return false;
                 PASS_DONE(spl ? "cull2 heavy" : "cull2");
                 if (compute && !run_raster_small(s, v, 2)) return false;
@@ -2613,7 +2619,7 @@ bool md_render_debug_kernel_info(md_render_ctx_t r, uint32_t i, const char** nam
         { "refit", r->k_refit }, { "cull_clusters", r->k_cull_clusters }, { "cull", r->k_cull }, { "finalize", r->k_finalize },
         { "raster_small", r->k_raster_small }, { "hiz", r->k_hiz }, { "resolve", r->k_resolve },
         { "mask_visible", r->k_mask_visible }, { "export_targets", r->k_export }, { "pick", r->k_pick },
-        { "refit_heavy", r->k_refit_heavy }, { "cull_heavy", r->k_cull_heavy }, { "resolve_heavy", r->k_resolve_heavy }, { "resolve_poly", r->k_resolve_poly }, { "spline_order", r->k_spline_order },
+        { "refit_heavy", r->k_refit_heavy }, { "cull_heavy", r->k_cull_heavy }, { "resolve_heavy", r->k_resolve_heavy }, { "resolve_poly", r->k_resolve_poly }, { "spline_order", r->k_spline_order }, { "spline_records", r->k_spline_records },
     };
     if (i >= sizeof(ks) / sizeof(ks[0])) return false;
     if (name) *name = ks[i].n;

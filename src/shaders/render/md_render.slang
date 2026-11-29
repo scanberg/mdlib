@@ -3229,30 +3229,7 @@ void element_pass<let SPL : int>(BatchData* batches, ViewData v, Lists L, uint p
         uint ih2 = wave_append(L.counters + (phase == 2u ? C_HWS2 : C_HWS1), out == OUT_HW && !poly);
         uint ih3 = wave_append(L.counters + (phase == 2u ? C_HWP2 : C_HWP1), out == OUT_HW && poly);
         if (out == OUT_HW) { if (poly) L.hw3[base3 + ih3] = ent; else L.hw2[base2 + ih2] = ent; }
-        uint ng = 0u;
-        bool order = phase == 1u && v.spl_order != 0u;
-        if (out == OUT_HW && !poly) {
-            // its record, once: the vertex and fragment stages read it
-            Batch      b  = batch_at(batches, slot);
-            SplinePart sp = spline_part(v, b, inst, e, true);
-            uint       n  = spline_pieces(v, sp, g);
-            uint       sl[8], sxy[16];
-            SplineBox  bx = spline_box(sp, n, sl, sxy);
-            spline_record_write(L, base2 + ih2, bx, sl, sxy, n, g.st, sp);
-            ng = spline_groups(v, n);
-            if (order) {
-                // its boxes go out by depth (spline_order); here, their count
-                uint bk = spline_bucket(v, L, -bx.c.z);
-                L.hw2b[SPLINE_RECORD * (base2 + ih2) + 2u].w = asfloat(bk);
-                ((Atomic<uint>*)(L.counters + C_BKT + bk))->add(ng);
-            }
-        }
-        // and a box per group of its pieces (converged: every lane reserves)
-        if (!order) {
-            uint gbase = phase == 2u ? L.counters[C_HWSG1] : 0u;
-            uint ig    = wave_reserve(L.counters + (phase == 2u ? C_HWSG2 : C_HWSG1), ng);
-            for (uint j = 0u; j < ng; ++j) L.hw2g[gbase + ig + j] = ((base2 + ih2) << 4) | j;
-        }
+        // a spline part's record and boxes: spline_records, after this pass
         wave_count(L.counters + C_OUTSIDE, out == OUT_OUTSIDE);
         wave_count(L.counters + C_LOD,     out == OUT_LOD);
         return;
@@ -3396,6 +3373,59 @@ void cull_body<let SPL : int>(uint3 tid, uint3 gid, uint gi) {
 [shader("compute")]
 [numthreads(64, 1, 1)]
 void cull(uint3 tid : SV_DispatchThreadID, uint3 gid : SV_GroupID, uint gi : SV_GroupIndex) { cull_body<0>(tid, gid, gi); }
+
+// The records of the spline parts a cull_heavy pass listed (hw2, phase a.mode:
+// [0, C_HWS1) or [C_HWS1, C_HWS1 + C_HWS2)), and a box per group of each one's
+// pieces. In cull_heavy they took the kernel 128 registers and 600 bytes of
+// local memory a thread (spline_box's arrays, the part's 41 values) for the
+// few lanes that drew a part, and the part was made twice there (spline_geo's
+// bounds, then the record's): here once, every lane a part. A fixed grid of
+// SPLINE_RECORD_GROUPS, the count being the GPU's.
+static const uint SPLINE_RECORD_GROUPS = 256u;     // md_render.c's
+
+[shader("compute")]
+[numthreads(64, 1, 1)]
+void spline_records(uint3 tid : SV_DispatchThreadID, uint gi : SV_GroupIndex) {
+    Args     a = MD_ARGS;
+    ViewData v = a.vd;
+    Lists    L = lists_at(a.lists);
+    uint* counters = L.counters;
+    uint  phase = a.mode;
+    uint  lo    = phase == 2u ? counters[C_HWS1] : 0u;
+    uint  hi    = phase == 2u ? lo + counters[C_HWS2] : counters[C_HWS1];
+    bool  order = phase == 1u && v.spl_order != 0u;
+    for (uint i0 = lo + group_start(tid, gi); i0 < hi; i0 += 64u * SPLINE_RECORD_GROUPS) {
+        uint i  = i0 + gi;
+        uint ng = 0u;
+        if (i < hi) {
+            Elem       el = decode_work(a.batches, v.batch_count, L.hw2[i]);
+            Batch      b  = batch_at(a.batches, el.slot);
+            // the part as the cull took it (its fade: none in a cluster it does not touch)
+            SplinePart sp = spline_part(v, b, el.inst, el.e, true);
+            Geo        g;
+            g.ok = true; g.faded = false; g.kind = 2u; g.fa = float3(0.0); g.fb = float3(0.0); g.rr = float2(0.0);
+            g.st = attr_state(b, attr_of(b, b.index[el.e] & SPLINE_POINT));
+            spline_bounds(sp, g.a, g.b, g.r);
+            uint       n  = spline_pieces(v, sp, g);
+            uint       sl[8], sxy[16];
+            SplineBox  bx = spline_box(sp, n, sl, sxy);
+            spline_record_write(L, i, bx, sl, sxy, n, g.st, sp);
+            ng = spline_groups(v, n);
+            if (order) {
+                // its boxes go out by depth (spline_order); here, their count
+                uint bk = spline_bucket(v, L, -bx.c.z);
+                L.hw2b[SPLINE_RECORD * i + 2u].w = asfloat(bk);
+                ((Atomic<uint>*)(counters + C_BKT + bk))->add(ng);
+            }
+        }
+        // and a box per group of its pieces (converged: every lane reserves)
+        if (!order) {
+            uint gbase = phase == 2u ? counters[C_HWSG1] : 0u;
+            uint ig    = wave_reserve(counters + (phase == 2u ? C_HWSG2 : C_HWSG1), ng);
+            for (uint j = 0u; j < ng; ++j) L.hw2g[gbase + ig + j] = (i << 4) | j;
+        }
+    }
+}
 
 [shader("compute")]
 [numthreads(64, 1, 1)]
