@@ -171,6 +171,13 @@ static const md_gpu_texture_desc_t* tex_ok(md_gpu_texture_t t, md_gpu_format_t f
     return d;
 }
 
+/* The display values (after md_post_display): RGBA16_FLOAT or RGB10A2_UNORM, as viamd master's TAA had them, which
+   moves half the bytes through the display, the resolve's 3 x 3 and history and the present */
+static const md_gpu_texture_desc_t* display_tex_ok(md_gpu_texture_t t, md_gpu_tex_usage_t usage, uint32_t w, uint32_t h) {
+    const md_gpu_texture_desc_t* d = tex_ok(t, MD_GPU_FORMAT_RGBA16_FLOAT, usage, w, h);
+    return d ? d : tex_ok(t, MD_GPU_FORMAT_RGB10A2_UNORM, usage, w, h);
+}
+
 static bool launch(md_gpu_stream_t s, md_gpu_kernel_t k, uint32_t w, uint32_t h, const gpu_post_args_t* a) {
     const md_gpu_ordering_t prev = md_gpu_stream_set_ordering(s, MD_GPU_ORDER_IMPLICIT);
     const bool ok = md_gpu_launch(s, k, md_gpu_grid_for(k, w, h, 1), a, sizeof(*a));
@@ -191,8 +198,8 @@ bool md_post_display(md_gpu_stream_t s, md_post_ctx_t p, const md_post_display_t
         MD_LOG_ERROR("md_post_display: the scene is to be a SAMPLED 2D texture of RGBA16_FLOAT (md_compose's target)");
         return false;
     }
-    if (!tex_ok(d->target, MD_GPU_FORMAT_RGBA16_FLOAT, MD_GPU_TEX_STORAGE, sd->width, sd->height)) {
-        MD_LOG_ERROR("md_post_display: the target is to be a STORAGE 2D texture of RGBA16_FLOAT, %u x %u", sd->width, sd->height);
+    if (!display_tex_ok(d->target, MD_GPU_TEX_STORAGE, sd->width, sd->height)) {
+        MD_LOG_ERROR("md_post_display: the target is to be a STORAGE 2D texture of RGBA16_FLOAT or RGB10A2_UNORM, %u x %u", sd->width, sd->height);
         return false;
     }
     const bool  curved = d->curve != MD_POST_CURVE_NONE;
@@ -225,17 +232,17 @@ bool md_post_resolve(md_gpu_stream_t s, md_post_ctx_t p, const md_post_resolve_t
         MD_LOG_ERROR("md_post_resolve: the view has drawn nothing yet");
         return false;
     }
-    if (!tex_ok(d->frame, MD_GPU_FORMAT_RGBA16_FLOAT, MD_GPU_TEX_SAMPLED, vd->width, vd->height)) {
-        MD_LOG_ERROR("md_post_resolve: the frame is to be a SAMPLED 2D texture of RGBA16_FLOAT of the view's size, %u x %u", vd->width, vd->height);
+    if (!display_tex_ok(d->frame, MD_GPU_TEX_SAMPLED, vd->width, vd->height)) {
+        MD_LOG_ERROR("md_post_resolve: the frame is to be a SAMPLED 2D texture of RGBA16_FLOAT or RGB10A2_UNORM of the view's size, %u x %u", vd->width, vd->height);
         return false;
     }
-    const md_gpu_texture_desc_t* hd = tex_ok(d->history, MD_GPU_FORMAT_RGBA16_FLOAT, MD_GPU_TEX_STORAGE, 0, 0);
+    const md_gpu_texture_desc_t* hd = display_tex_ok(d->history, MD_GPU_TEX_STORAGE, 0, 0);
     if (!hd || hd->width < vd->width || hd->height < vd->height) {
-        MD_LOG_ERROR("md_post_resolve: the history is to be a STORAGE 2D texture of RGBA16_FLOAT, at least the view's size");
+        MD_LOG_ERROR("md_post_resolve: the history is to be a STORAGE 2D texture of RGBA16_FLOAT or RGB10A2_UNORM, at least the view's size");
         return false;
     }
-    if (d->history_prev && !tex_ok(d->history_prev, MD_GPU_FORMAT_RGBA16_FLOAT, MD_GPU_TEX_SAMPLED, hd->width, hd->height)) {
-        MD_LOG_ERROR("md_post_resolve: the previous history is to be a SAMPLED 2D texture of RGBA16_FLOAT, of the history's size");
+    if (d->history_prev && !display_tex_ok(d->history_prev, MD_GPU_TEX_SAMPLED, hd->width, hd->height)) {
+        MD_LOG_ERROR("md_post_resolve: the previous history is to be a SAMPLED 2D texture of RGBA16_FLOAT or RGB10A2_UNORM, of the history's size");
         return false;
     }
     if (d->history_prev && d->history_prev == d->history) {
@@ -243,8 +250,8 @@ bool md_post_resolve(md_gpu_stream_t s, md_post_ctx_t p, const md_post_resolve_t
         return false;
     }
     const bool want_blur = d->motion_blur > 0.0f;
-    if (want_blur && (!tex_ok(d->shown, MD_GPU_FORMAT_RGBA16_FLOAT, MD_GPU_TEX_STORAGE, hd->width, hd->height) || d->shown == d->history)) {
-        MD_LOG_ERROR("md_post_resolve: with the motion blur, the image shown is to be another STORAGE 2D texture of RGBA16_FLOAT, of the history's size");
+    if (want_blur && (!display_tex_ok(d->shown, MD_GPU_TEX_STORAGE, hd->width, hd->height) || d->shown == d->history)) {
+        MD_LOG_ERROR("md_post_resolve: with the motion blur, the image shown is to be another STORAGE 2D texture of RGBA16_FLOAT or RGB10A2_UNORM, of the history's size");
         return false;
     }
     const float* P = d->camera.proj;
@@ -291,9 +298,9 @@ bool md_post_resolve(md_gpu_stream_t s, md_post_ctx_t p, const md_post_resolve_t
 
 bool md_post_present(md_gpu_stream_t s, md_post_ctx_t p, const md_post_present_t* d) {
     if (!s || !p || !d) return false;
-    const md_gpu_texture_desc_t* id = tex_ok(d->image, MD_GPU_FORMAT_RGBA16_FLOAT, MD_GPU_TEX_SAMPLED, 0, 0);
+    const md_gpu_texture_desc_t* id = display_tex_ok(d->image, MD_GPU_TEX_SAMPLED, 0, 0);
     if (!id) {
-        MD_LOG_ERROR("md_post_present: the image is to be a SAMPLED 2D texture of RGBA16_FLOAT");
+        MD_LOG_ERROR("md_post_present: the image is to be a SAMPLED 2D texture of RGBA16_FLOAT or RGB10A2_UNORM");
         return false;
     }
     const md_gpu_texture_desc_t* td = tex_ok(d->target, MD_GPU_FORMAT_RGBA8_UNORM, MD_GPU_TEX_STORAGE, 0, 0);

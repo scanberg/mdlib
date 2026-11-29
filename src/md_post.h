@@ -55,8 +55,10 @@ typedef enum md_post_curve_t {
 
 typedef struct md_post_display_t {
     md_gpu_texture_t scene;        /* md_compose's target                          */
-    md_gpu_texture_t target;       /* RGBA16_FLOAT, STORAGE, of the scene's size:
-                                      sRGB-encoded display values, a = 1           */
+    md_gpu_texture_t target;       /* RGBA16_FLOAT or RGB10A2_UNORM (half the
+                                      bytes, as viamd master's), STORAGE, of the
+                                      scene's size: sRGB-encoded display values,
+                                      a = 1                                        */
     md_post_curve_t  curve;
     float            exposure;     /* > 0                                          */
     float            gamma;        /* 2.2: the sRGB curve itself                   */
@@ -91,15 +93,17 @@ typedef struct md_post_resolve_t {
     md_gpu_texture_t frame;        /* md_post_display's target                     */
     md_gpu_texture_t history_prev; /* the previous resolve's history, or 0: start
                                       over (the frame alone)                       */
-    md_gpu_texture_t history;      /* RGBA16_FLOAT, STORAGE, SAMPLED: written, of
-                                      the output's size (the frame's or larger)    */
+    md_gpu_texture_t history;      /* RGBA16_FLOAT or RGB10A2_UNORM, STORAGE,
+                                      SAMPLED: written, of the output's size (the
+                                      frame's or larger)                           */
     float            feedback_min; /* 0.80 */
     float            feedback_max; /* 0.95 */
     float            motion_blur;  /* of the frame's motion, how much is smeared:
                                       viamd's strength (1) times 1/60 s over the
                                       frame's time; 0: none                       */
     md_gpu_texture_t shown;        /* with the motion blur: the image to show,
-                                      RGBA16_FLOAT, STORAGE, of the history's size */
+                                      RGBA16_FLOAT or RGB10A2_UNORM, STORAGE, of
+                                      the history's size                           */
     uint32_t         seed;         /* the motion blur's noise: another each frame  */
 } md_post_resolve_t;
 
