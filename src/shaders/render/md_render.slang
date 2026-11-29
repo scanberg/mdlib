@@ -3334,6 +3334,28 @@ void cull_body<let SPL : int>(uint3 tid, uint3 gid, uint gi) {
     uint   n    = mode == 1u ? L.counters[C_CVIS1] : mode == 4u ? L.counters[C_CVIS2] : L.counters[C_CST];
     uint   span   = cluster_span(n);
     uint   groups = cluster_groups(n);
+    if (SPL != 0) {
+        // The heavy kinds' clusters are a few runs in a list of every kind's,
+        // so spans of it (below) gave a few groups all their parts, in rounds
+        // of 64 on one core each, while the rest found none (on the GTX 1060
+        // 6NCL's rings in licorice: 0.25 ms of which 0.01 the walk). Here a
+        // group takes a cluster at a time, every lane the same (no shared
+        // arrays, no barriers), the groups striding the list: a run of heavy
+        // clusters goes to as many groups.
+        for (uint ci = gid.x; ci < n; ci += groups) {
+            uint2 ent  = src[base + ci];
+            uint  slot = (ent.y >> 20) - 1u;
+            Batch b    = batch_at(a.batches, slot);
+            if (!kind_taken<SPL>(b.kind)) continue;
+            uint  inst = ent.x / max(b.cluster_count, 1u);
+            uint2 rng  = cluster_range(b, ent.x - inst * b.cluster_count);
+            for (uint k0 = rng.x; k0 < rng.y; k0 += 64u) {   // uniform: element_pass has wave operations
+                uint e = k0 + gi;
+                element_pass<SPL>(a.batches, v, L, mode == 4u ? 2u : 1u, mode == 3u, e < rng.y, slot, inst, e, (ent.y & 1u) != 0u);
+            }
+        }
+        return;
+    }
     for (uint c0 = gid.x * span; c0 < n; c0 += groups * span) {
         uint  ci  = c0 + gi;
         uint4 cl  = uint4(0u);
