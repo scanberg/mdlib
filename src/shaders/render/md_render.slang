@@ -2698,12 +2698,23 @@ static const uint OUT_LOD      = 6u;   // dropped by its batch's fade
 
 
 // Appends with one atomic per wave: the index for this lane (valid when it wants one)
+// The lanes before this one that want: a ballot's count where the target has
+// one (two instructions, where a prefix sum is a shuffle a step of log2 of the
+// wave on the GTX 1060: the cull's dozen appends an element); WavePrefixSum on
+// Metal, where WavePrefixCountBits has no lowering
+uint wave_prefix_count(bool want) {
+    __target_switch {
+    case spirv: return WavePrefixCountBits(want);
+    default:    return WavePrefixSum(want ? 1u : 0u);
+    }
+}
+
 uint wave_append(uint* counter, bool want) {
     uint n    = WaveActiveCountBits(want);
     uint base = 0u;
     if (WaveIsFirstLane() && n > 0u) base = ((Atomic<uint>*)counter)->add(n);
     base = WaveReadLaneFirst(base);
-    return base + WavePrefixSum(want ? 1u : 0u);    // WavePrefixCountBits has no Metal lowering
+    return base + wave_prefix_count(want);
 }
 
 // n entries of this lane's at the returned index; the wave's in one atomic
