@@ -6762,7 +6762,7 @@ UTEST(render, forward_matches_resolve) {
         const size_t nt = md_gpu_stream_profile_take(fx.gfx, tm, 64);
         md_gpu_stream_profile(fx.gfx, false);
         int resolved = 0;
-        for (size_t k = 0; k < nt && k < 64; ++k) resolved += strcmp(tm[k].name, "md_render.resolve") == 0;
+        for (size_t k = 0; k < nt && k < 64; ++k) resolved += strcmp(tm[k].name, "md_render.resolve") == 0 || strcmp(tm[k].name, "md_render.resolve_small") == 0;
         f.content[MD_RENDER_CONTENT_APPEARANCE]++;                   /* the resolve alone, every pixel */
         ASSERT_TRUE(md_render_view_draw(fx.gfx, fx.view, &f, &st));
         EXPECT_EQ(0u, st.work & MD_RENDER_WORK_RASTER);

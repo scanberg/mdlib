@@ -220,6 +220,7 @@ typedef struct gpu_lists_t {
     md_gpu_addr_t kbuf32;           /* the same, as 32-bit words (split) */
     uint32_t      kbuf_split;       /* two passes of 32-bit atomics: per pixel K depths, then K payloads */
     uint32_t      _lpad;
+    md_gpu_addr_t ctiles;           /* the compute raster's 8 x 8 tiles: a bit each, then those set listed (resolve_small) */
 } gpu_lists_t;
 
 /* counters[] (md_render.slang C_*) */
@@ -241,7 +242,7 @@ enum {
     C_HWSG1 = 136, C_HWSG2 = 137,   /* boxes of the hardware spline parts' pieces (hw2g): phase 1 and 2 */
     C_GRID_ORD = 140,               /* spline_order's grid: 140..142 */
     C_CMDM = 144,                   /* md_gpu_draw_cmd_t, the compute raster's merge [phase - 1]: 144..151 */
-    C_GRID_RES = 152,               /* the resolve's grid when only the compute raster needs it: 152..154; its width: 155 */
+    C_CTILES = 152,                 /* the compute raster's tiles listed (Lists.ctiles) */
     C_ZRANGE = 316,                 /* phase 1's visible clusters' view depths, for the order: 316, 317 */
     C_BKT = 320, C_BKO = 576,       /* phase 1's spline boxes' depth buckets: counts and starts, 256 each */
     C_TILES = 832,                  /* the resolve's tiles with spline, with polygon pixels: 832, 833 */
@@ -287,7 +288,7 @@ struct md_render {
     /* depth-only frames': no colour attachment (triangles: no fragment stage) */
     md_gpu_pipeline_t sphere_depth, capsule_depth, spline_depth, polygon_depth, triangle_depth, merge_depth;
     md_gpu_kernel_t   k_resolve, k_mask_visible, k_export, k_pick, k_cull, k_finalize, k_raster_small, k_hiz, k_refit, k_cull_clusters;
-    md_gpu_kernel_t   k_joints;
+    md_gpu_kernel_t   k_joints, k_resolve_small;
     md_gpu_kernel_t   k_resolve_layers;
     /* the heavy twins (md_render.slang, kind_taken): run only for frames with splines or polygons */
     md_gpu_kernel_t   k_refit_heavy, k_cull_heavy, k_resolve_heavy, k_resolve_poly, k_spline_order;
@@ -407,6 +408,7 @@ md_render_ctx_t md_render_create(md_gpu_device_t device, const md_render_desc_t*
     kd = md_shader_md_render_cull_kernel();         r->k_cull         = md_gpu_kernel_create(device, &kd);
     kd = md_shader_md_render_finalize_kernel();     r->k_finalize     = md_gpu_kernel_create(device, &kd);
     kd = md_shader_md_render_joints_kernel();       r->k_joints       = md_gpu_kernel_create(device, &kd);
+    kd = md_shader_md_render_resolve_small_kernel(); r->k_resolve_small = md_gpu_kernel_create(device, &kd);
     kd = md_shader_md_render_hiz_reduce_kernel();   r->k_hiz          = md_gpu_kernel_create(device, &kd);
     kd = md_shader_md_render_refit_kernel();        r->k_refit        = md_gpu_kernel_create(device, &kd);
     kd = md_shader_md_render_cull_clusters_kernel(); r->k_cull_clusters = md_gpu_kernel_create(device, &kd);
@@ -425,7 +427,7 @@ md_render_ctx_t md_render_create(md_gpu_device_t device, const md_render_desc_t*
         !r->polygon_vis || !r->polygon_mask || !r->triangle_vis || !r->triangle_mask || !r->merge ||
         !r->sphere_depth || !r->capsule_depth || !r->spline_depth || !r->polygon_depth || !r->triangle_depth || !r->merge_depth ||
         !r->k_resolve_layers ||
-        !r->k_resolve || !r->k_mask_visible || !r->k_export || !r->k_pick || !r->k_cull || !r->k_finalize || !r->k_joints || !r->k_hiz || !r->k_refit || !r->k_cull_clusters ||
+        !r->k_resolve || !r->k_mask_visible || !r->k_export || !r->k_pick || !r->k_cull || !r->k_finalize || !r->k_joints || !r->k_resolve_small || !r->k_hiz || !r->k_refit || !r->k_cull_clusters ||
         !r->k_refit_heavy || !r->k_cull_heavy || !r->k_resolve_heavy || !r->k_resolve_poly || !r->k_spline_order) {
         MD_LOG_ERROR("md_render: pipeline or kernel creation failed: %s", md_gpu_last_error());
         md_render_destroy(r);
@@ -472,6 +474,7 @@ void md_render_destroy(md_render_ctx_t r) {
     if (r->k_cull)         md_gpu_kernel_destroy(r->k_cull);
     if (r->k_finalize)     md_gpu_kernel_destroy(r->k_finalize);
     if (r->k_joints)       md_gpu_kernel_destroy(r->k_joints);
+    if (r->k_resolve_small) md_gpu_kernel_destroy(r->k_resolve_small);
     if (r->k_raster_small) md_gpu_kernel_destroy(r->k_raster_small);
     if (r->k_hiz)          md_gpu_kernel_destroy(r->k_hiz);
     if (r->k_refit)        md_gpu_kernel_destroy(r->k_refit);
@@ -613,6 +616,8 @@ struct md_render_view {
     size_t              vis64_cap;
     /* Joints (md_render_capsule_style_t.joint_key): the spheres' bits, a word range per batch of them, and what
        they were last marked for (joints_mark) */
+    md_gpu_addr_t       ctile_mem;         /* Lists.ctiles */
+    size_t              ctile_cap;
     md_gpu_addr_t       joint_buf;
     size_t              joint_cap;
     uint32_t            joint_words;
@@ -704,6 +709,7 @@ void md_render_view_destroy(md_gpu_stream_t s, md_render_view_t v) {
     if (v->quad_idx)  md_gpu_free(s, v->quad_idx);
     if (v->vis64)     md_gpu_free(s, v->vis64);
     if (v->joint_buf) md_gpu_free(s, v->joint_buf);
+    if (v->ctile_mem) md_gpu_free(s, v->ctile_mem);
     if (v->kbuf)      md_gpu_free(s, v->kbuf);
     if (v->layer_mem) md_gpu_free(s, v->layer_mem);
     if (v->hiz)       md_gpu_texture_destroy(v->hiz);
@@ -1626,6 +1632,12 @@ static bool ensure_lists(md_gpu_stream_t s, md_render_view_t v, const uint64_t w
     l.kbuf_k  = kbuf_k;
     l.kbuf_split = v->kbuf_split ? 1u : 0u;
     l._lpad   = 0;
+    l.ctiles  = 0;
+    if (compute) {
+        const size_t words = (size_t)((tiles + 31u) / 32u);
+        if (!gpu_realloc(s, &v->ctile_mem, &v->ctile_cap, (words + (size_t)tiles) * 4u)) return false;
+        l.ctiles = v->ctile_mem;
+    }
     v->t.layers       = kbuf_k ? v->layer_mem : 0;
     v->t.layer_count  = kbuf_k;
     v->t.layer_stride = kbuf_k ? (uint32_t)px : 0;
@@ -1855,9 +1867,14 @@ static const char* run_resolve(md_gpu_stream_t s, md_render_view_t v, const md_r
         if (!md_gpu_launch(s, v->r->k_resolve, g, &a, sizeof(a))) return NULL;
         last = "resolve";
     } else if (compute) {
-        /* only for what the compute raster drew: no groups when it drew nothing (finalize) */
-        if (!md_gpu_launch_indirect(s, v->r->k_resolve, CTR(v, C_GRID_RES), &a, sizeof(a))) return NULL;
-        last = "resolve";
+        /* only the tiles the compute raster drew in (resolve_small): its pixels, which the raster leaves (merge_fs);
+           a group a tile, so many groups taking them in turn (Args.px), which find none where it drew nothing */
+        const uint32_t tiles  = ((v->width + 7u) / 8u) * ((v->height + 7u) / 8u);
+        const uint32_t groups = tiles < 4096u ? tiles : 4096u;
+        gpu_args_t as = a;
+        as.px = groups;
+        if (!md_gpu_launch(s, v->r->k_resolve_small, md_gpu_grid(groups, 1, 1), &as, sizeof(as))) return NULL;
+        last = "resolve small";
     }
     if (spl || poly) {
         /* the heavy ones over the tiles the main one listed (C_TILES): a group
@@ -2260,10 +2277,9 @@ bool md_render_view_draw(md_gpu_stream_t s, md_render_view_t v, const md_render_
             v->joints_dirty = false;
         }
         if (compute) {
-            /* The resolve's grid, its width kept apart for finalize to give or take */
-            const md_gpu_grid_t g = md_gpu_grid_for(v->r->k_resolve, v->width, v->height, 1);
-            const uint32_t grid[4] = { g.x, g.y, g.z, g.x };
-            md_gpu_upload(s, CTR(v, C_GRID_RES), grid, sizeof(grid));
+            /* the compute raster's tiles: none yet (their count is a counter) */
+            const uint32_t tiles = ((v->width + 7u) / 8u) * ((v->height + 7u) / 8u);
+            md_gpu_memset(s, v->ctile_mem, 0, (size_t)((tiles + 31u) / 32u) * 4u);
         }
         PASS_DONE("setup");
 

@@ -244,6 +244,7 @@ struct Lists {
     uint*     kbuf32;           // the K-buffer as 32-bit words (kbuf_split)
     uint      kbuf_split;       // the two-pass fallback's: per pixel K depths, then K payloads
     uint      _lpad;
+    uint*     ctiles;           // the compute raster's 8 x 8 tiles: a bit each, then those set listed (resolve_small)
 };
 
 // counters[]: counts, then the indirect commands made of them
@@ -287,7 +288,7 @@ static const uint C_HWSG1      = 136;  // the boxes of the hardware spline parts
 static const uint C_HWSG2      = 137;  // and phase 2
 static const uint C_GRID_ORD   = 140;  // spline_order's grid: 140..142
 static const uint C_CMDM       = 144;  // md_gpu_draw_cmd_t, the compute raster's merge [phase - 1]: 144..151
-static const uint C_GRID_RES   = 152;  // the resolve's grid when only the compute raster needs it: 152..154; its width (md_render.c): 155
+static const uint C_CTILES     = 152;  // the compute raster's tiles listed (Lists.ctiles)
 static const uint C_ZRANGE     = 316;  // phase 1's visible clusters' view depths (spl_order): ~nearest (max), farthest (max)
 static const uint SPLINE_BUCKETS = 256u;   // at most (spl_order)
 static const uint C_BKT        = 320;  // phase 1's spline boxes by depth (spline_bucket): counts, 320..575
@@ -3307,11 +3308,9 @@ void finalize(uint3 tid : SV_DispatchThreadID) {
     uint ns = phase == 1u ? c[C_SMALL1] : c[C_SMALL2];
     uint* gs = c + C_GRID_SMALL + (phase - 1u) * 4u;
     gs[0] = min((ns + 63u) / 64u, 65535u); gs[1] = 1u; gs[2] = 1u;
-    // The compute raster's merge, drawn when this phase has small elements; the resolve for their pixels, when either
-    // phase has (both nothing when the frame has none: a frame of large spheres)
+    // The compute raster's merge, drawn when this phase has small elements
     uint* mc = c + C_CMDM + (phase - 1u) * 4u;
     mc[0] = 3u; mc[1] = ns > 0u ? 1u : 0u; mc[2] = 0u; mc[3] = 0u;
-    c[C_GRID_RES] = c[C_SMALL1] + (phase == 1u ? 0u : c[C_SMALL2]) > 0u ? c[C_GRID_RES + 3u] : 0u;
     if (phase == 1u) {
         uint no = c[C_OCC];
         uint* go = c + C_GRID_OCC;
@@ -3388,6 +3387,18 @@ void raster_small(uint3 tid : SV_DispatchThreadID, uint gi : SV_GroupIndex) {
                 int2 p0 = max(rp.xy, int2(0));
                 int2 p1 = min(rp.zw, int2(W - 1, H - 1));
                 if (p1.x >= p0.x && p1.y >= p0.y) {
+                    // its 8 x 8 tiles, for the resolve (resolve_small): each listed the first time it is marked
+                    uint tw = (uint(W) + 7u) / 8u, words = (tw * ((uint(H) + 7u) / 8u) + 31u) / 32u;
+                    for (int ty = p0.y >> 3; ty <= (p1.y >> 3); ++ty) {
+                        for (int tx = p0.x >> 3; tx <= (p1.x >> 3); ++tx) {
+                            uint t   = uint(ty) * tw + uint(tx);
+                            uint old = ((Atomic<uint>*)(L.ctiles + (t >> 5)))->or(1u << (t & 31u));
+                            if ((old & (1u << (t & 31u))) == 0u) {
+                                uint k = ((Atomic<uint>*)(L.counters + C_CTILES))->add(1u);
+                                L.ctiles[words + k] = uint(tx) | (uint(ty) << 16);
+                            }
+                        }
+                    }
                     uint w = uint(p1.x - p0.x + 1), h = uint(p1.y - p0.y + 1);
                     cnt = w * h;
                     box = uint4(uint(p0.x), uint(p0.y), w, idx);
@@ -4971,6 +4982,23 @@ void resolve_heavy(uint3 gid : SV_GroupID, uint3 gtid : SV_GroupThreadID) { reso
 [shader("compute")]
 [numthreads(8, 8, 1)]
 void resolve_poly(uint3 gid : SV_GroupID, uint3 gtid : SV_GroupThreadID) { resolve_tiles<3>(gid, gtid); }
+
+// After a raster with nothing else for the resolve (no triangles or splines):
+// the compute raster's pixels, in the tiles it listed (raster_small), rather
+// than the whole target's to find them (0.6 ms of the GTX 1060's 2248 x 1152).
+// A group a tile, Args.px groups taking them in turn.
+[shader("compute")]
+[numthreads(8, 8, 1)]
+void resolve_small(uint3 gid : SV_GroupID, uint3 gtid : SV_GroupThreadID) {
+    Args  a = MD_ARGS;
+    Lists L = *a.lists;
+    uint  tw = (a.width + 7u) / 8u, words = (tw * ((a.height + 7u) / 8u) + 31u) / 32u;
+    uint  n  = L.counters[C_CTILES];
+    for (uint i = gid.x; i < n; i += max(a.px, 1u)) {
+        uint tl = L.ctiles[words + i];
+        resolve_body<0>(uint3((tl & 0xFFFFu) * 8u + gtid.x, (tl >> 16) * 8u + gtid.y, 0u));
+    }
+}
 
 // The K-buffer into the transparent layers (md_render_targets_t.layers):
 // its slots front to back, each the hit of its element again as the main
