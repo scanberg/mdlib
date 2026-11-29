@@ -300,7 +300,7 @@ Batch batch_at(BatchData* t, uint i) { Batch b; b.p = t + i; b.kind_ = b.p->kind
 // entries: the batch's local cluster work index and (slot + 1) << 20. Element
 // entries: the element's global work index (its batch's work_offset plus
 // instance * count + element; decode_work), half the size of an id.
-struct Lists {
+struct ListsData {
     uint2*    cvis;             // clusters to expand: phase 1, then phase 2 after them
     uint2*    cocc;             // clusters occluded in phase 1
     uint2*    cst;              // clusters with a state bit, in the frustum
@@ -333,6 +333,47 @@ struct Lists {
     uint      _lpad;
     uint*     ctiles;           // the compute raster's 8 x 8 tiles: a bit each, then those set listed (resolve_small)
 };
+
+// The lists as the kernels take them: their record's address, each field read
+// where it is used, as Batch (taken by value, `Lists L = lists_at(a.lists)` loaded
+// every pointer at the function's top and kept it in registers). counters,
+// which every append reads, is loaded with the address (lists_at).
+struct Lists {
+    ListsData* p;
+    uint*      counters_;
+    property uint2* cvis { get { return p->cvis; } }
+    property uint2* cocc { get { return p->cocc; } }
+    property uint2* cst { get { return p->cst; } }
+    property uint* hw0 { get { return p->hw0; } }
+    property uint* hw1 { get { return p->hw1; } }
+    property uint* st0 { get { return p->st0; } }
+    property uint* st1 { get { return p->st1; } }
+    property uint* small { get { return p->small; } }
+    property uint* occ { get { return p->occ; } }
+    property uint* counters { get { return counters_; } }
+    property uint64_t* vis64 { get { return p->vis64; } }
+    property uint* hw2 { get { return p->hw2; } }
+    property uint* st2 { get { return p->st2; } }
+    property uint* hw3 { get { return p->hw3; } }
+    property uint* st3 { get { return p->st3; } }
+    property float4* hw2b { get { return p->hw2b; } }
+    property uint* hw2g { get { return p->hw2g; } }
+    property uint* tiles { get { return p->tiles; } }
+    property uint* hw4 { get { return p->hw4; } }
+    property uint* st4 { get { return p->st4; } }
+    property uint* tr0 { get { return p->tr0; } }
+    property uint* tr1 { get { return p->tr1; } }
+    property uint* tr4 { get { return p->tr4; } }
+    property uint64_t* kbuf { get { return p->kbuf; } }
+    property uint* layers { get { return p->layers; } }
+    property uint tiles_cap { get { return p->tiles_cap; } }
+    property uint kbuf_k { get { return p->kbuf_k; } }
+    property uint* kbuf32 { get { return p->kbuf32; } }
+    property uint kbuf_split { get { return p->kbuf_split; } }
+    property uint _lpad { get { return p->_lpad; } }
+    property uint* ctiles { get { return p->ctiles; } }
+};
+Lists lists_at(ListsData* t) { Lists l; l.p = t; l.counters_ = t->counters; return l; }
 
 // counters[]: counts, then the indirect commands made of them
 static const uint C_HW1        = 0;    // + kind index (0 spheres, 1 capsules)
@@ -414,7 +455,7 @@ struct Args {
     uint      px;
     uint      py;
     uint*     pick_out;
-    Lists*    lists;
+    ListsData*    lists;
     DescriptorHandle<Texture2D<float>>     src;
     DescriptorHandle<Texture2D<float>>     hiz;
     DescriptorHandle<RWTexture2D<float>>   dst;
@@ -3036,7 +3077,7 @@ ClusterSphere cluster_sphere(ViewData v, Batch b, uint inst, uint c) {
 void cull_clusters(uint3 tid : SV_DispatchThreadID, uint gi : SV_GroupIndex) {
     Args     a = MD_ARGS;
     ViewData v = a.vd;
-    Lists    L = *a.lists;
+    Lists    L = lists_at(a.lists);
     uint mode = a.mode;
     uint n = mode == 2u ? L.counters[C_COCC] : v.total_cluster_work;
     uint stride = grid_threads(n);
@@ -3272,7 +3313,7 @@ groupshared uint  gc_inc[64];       // inclusive prefix of the sizes
 void cull_body<let SPL : int>(uint3 tid, uint3 gid, uint gi) {
     Args     a = MD_ARGS;
     ViewData v = a.vd;
-    Lists    L = *a.lists;
+    Lists    L = lists_at(a.lists);
     uint mode = a.mode;
     if (mode == 2u) {
         if (SPL != 0) return;                               // spline parts and polygons are not in the retest list
@@ -3478,13 +3519,19 @@ groupshared uint   gs_inc[64];      // inclusive prefix of the pixel counts
 void raster_small(uint3 tid : SV_DispatchThreadID, uint gi : SV_GroupIndex) {
     Args     a = MD_ARGS;
     ViewData v = a.vd;
-    Lists    L = *a.lists;
+    Lists    L = lists_at(a.lists);
     uint phase = a.mode;
     uint n     = phase == 1u ? L.counters[C_SMALL1] : L.counters[C_SMALL2];
     uint base  = phase == 1u ? 0u : L.counters[C_SMALL1];
     uint stride = grid_threads(n);
     int  W = int(v.viewport.x), H = int(v.viewport.y);
-    uint* depth_words = (uint*)L.vis64;
+    // the lists read in the loops, loaded once: their atomics would have them
+    // reloaded through the record at every element and pixel
+    uint64_t* vis64  = L.vis64;
+    uint*     small  = L.small;
+    uint*     ctiles = L.ctiles;
+    uint*     counters = L.counters;
+    uint* depth_words = (uint*)vis64;
     for (uint i0 = group_start(tid, gi); i0 < n; i0 += stride) {
         uint i   = i0 + gi;
         uint cnt = 0u;
@@ -3492,7 +3539,7 @@ void raster_small(uint3 tid : SV_DispatchThreadID, uint gi : SV_GroupIndex) {
         float4 ga = float4(0.0), gb = float4(0.0);
         uint4  box = uint4(0u, 0u, 1u, idx);
         if (i < n) {
-            Elem  el = decode_work(a.batches, v.batch_count, L.small[idx]);
+            Elem  el = decode_work(a.batches, v.batch_count, small[idx]);
             Batch b  = batch_at(a.batches, el.slot);
             Geo   g  = element_geo(v, b, el.inst, el.e, fade_again(b, 0u));   // the visibility list
             if (g.ok) {
@@ -3506,10 +3553,10 @@ void raster_small(uint3 tid : SV_DispatchThreadID, uint gi : SV_GroupIndex) {
                     for (int ty = p0.y >> 3; ty <= (p1.y >> 3); ++ty) {
                         for (int tx = p0.x >> 3; tx <= (p1.x >> 3); ++tx) {
                             uint t   = uint(ty) * tw + uint(tx);
-                            uint old = ((Atomic<uint>*)(L.ctiles + (t >> 5)))->or(1u << (t & 31u));
+                            uint old = ((Atomic<uint>*)(ctiles + (t >> 5)))->or(1u << (t & 31u));
                             if ((old & (1u << (t & 31u))) == 0u) {
-                                uint k = ((Atomic<uint>*)(L.counters + C_CTILES))->add(1u);
-                                L.ctiles[words + k] = uint(tx) | (uint(ty) << 16);
+                                uint k = ((Atomic<uint>*)(counters + C_CTILES))->add(1u);
+                                ctiles[words + k] = uint(tx) | (uint(ty) << 16);
                             }
                         }
                     }
@@ -3574,7 +3621,7 @@ void raster_small(uint3 tid : SV_DispatchThreadID, uint gi : SV_GroupIndex) {
             }
             uint pix = y * uint(W) + x;
             if (depth_words[2u * pix + 1u] > asuint(d)) continue;      // nearer already there
-            atomic_max_u64(L.vis64 + pix, (uint64_t(asuint(d)) << 32) | uint64_t(bx.w | (tag << 30)));
+            atomic_max_u64(vis64 + pix, (uint64_t(asuint(d)) << 32) | uint64_t(bx.w | (tag << 30)));
         }
         GroupMemoryBarrierWithGroupSync();                  // the arrays are free for the next 64
     }
@@ -3679,7 +3726,7 @@ void hiz_reduce(uint3 tid : SV_DispatchThreadID) {
 static const float4 CULLED = float4(0.0, 0.0, -2.0, 1.0);   // outside the depth range: clipped
 
 uint list_entry(Args a, uint i) {
-    Lists L = *a.lists;
+    Lists L = lists_at(a.lists);
     switch (a.list) {
     case 0u: return L.hw0[i];
     case 1u: return L.hw1[i];
@@ -4314,7 +4361,7 @@ SplineV spline_vs(uint vid : SV_VertexID, uint iid : SV_InstanceID,
     if (a.list == 4u) {
         // the hardware list: a box per group of a part's pieces (hw2g), the
         // group's cut of the part's box in its record (spline_box)
-        Lists   L   = *a.lists;
+        Lists   L   = lists_at(a.lists);
         uint    ge  = L.hw2g[li];
         uint    rec = ge >> 4u;
         Elem    el  = decode_work(a.batches, v.batch_count, L.hw2[rec]);
@@ -4346,7 +4393,7 @@ SplineV spline_vs(uint vid : SV_VertexID, uint iid : SV_InstanceID,
 }
 
 SplineHit spline_fragment_hit(ViewData v, Ray r, SplineV i) {
-    if (i.rec != 0u) return spline_hit_range(r, spline_record_part(*MD_ARGS.lists, i.rec - 1u), i.pe.x, i.pe.y, i.pe.z);
+    if (i.rec != 0u) return spline_hit_range(r, spline_record_part(lists_at(MD_ARGS.lists), i.rec - 1u), i.pe.x, i.pe.y, i.pe.z);
     return spline_hit_range(r, spline_part(v, batch_at(MD_ARGS.batches, i.pe.w), i.pe.y, i.pe.z, true), i.pe.x, 0u, i.pe.x);
 }
 
@@ -4601,11 +4648,11 @@ TriMaskOut triangle_mask_fs(TriangleV i) {
 // (a tiled one would page here). The fallback's are the same 8 bytes a
 // slot as 32-bit words: K depths, then K payloads.
 uint64_t* kb_slots(Args a, uint2 px) {
-    Lists L = *a.lists;
+    Lists L = lists_at(a.lists);
     return L.kbuf + (px.y * a.width + px.x) * L.kbuf_k;
 }
 uint* kb_words(Args a, uint2 px) {
-    Lists L = *a.lists;
+    Lists L = lists_at(a.lists);
     return L.kbuf32 + (px.y * a.width + px.x) * 2u * L.kbuf_k;
 }
 
@@ -4613,7 +4660,7 @@ uint* kb_words(Args a, uint2 px) {
 // last; ~0 a slot of the fallback's that no fragment claimed (never, unless
 // its two passes saw different fragments)
 uint64_t kb_entry(Args a, uint2 px, uint k) {
-    Lists L = *a.lists;
+    Lists L = lists_at(a.lists);
     if (L.kbuf_split == 0u) return kb_slots(a, px)[k];
     uint* w = kb_words(a, px);
     uint  d = w[k], e = w[L.kbuf_k + k];
@@ -4640,7 +4687,7 @@ uint64_t atomic_fetch_max_u64(uint64_t* p, uint64_t v) {
 void kb_insert(Args a, uint2 px, uint2 idv, float d) {
     if (!in_target(a, px)) return;
     if (!(d > a.src.Load(int3(int2(px), 0)))) return;      // behind or on the opaque surface
-    uint      K  = (*a.lists).kbuf_k;
+    uint      K  = a.lists->kbuf_k;
     uint64_t* sl = kb_slots(a, px);
     uint      ent = a.batches[(idv.y >> 20) - 1u].work_offset + idv.x;   // the work index (within 2^31: idv.y's low bits 0)
     uint64_t  val = (uint64_t(asuint(d)) << 32) | uint64_t(ent);
@@ -4662,7 +4709,7 @@ void kb_insert(Args a, uint2 px, uint2 idv, float d) {
 void kb2_insert(Args a, uint2 px, uint2 idv, float d) {
     if (!in_target(a, px)) return;
     if (!(d > a.src.Load(int3(int2(px), 0)))) return;
-    uint  K  = (*a.lists).kbuf_k;
+    uint  K  = a.lists->kbuf_k;
     uint* w  = kb_words(a, px);
     uint  dv = asuint(d);
     if (a.mode == 3u) {
@@ -5129,7 +5176,7 @@ void resolve(uint3 tid : SV_DispatchThreadID, uint3 gid : SV_GroupID, uint gi : 
     if (f != 0u) InterlockedOr(gs_heavy, f);
     GroupMemoryBarrierWithGroupSync();
     if (gi == 0u && gs_heavy != 0u) {
-        Lists L = *MD_ARGS.lists;
+        Lists L = lists_at(MD_ARGS.lists);
         uint  t = gid.x | (gid.y << 16);
         if ((gs_heavy & 1u) != 0u) { uint k = ((Atomic<uint>*)(L.counters + C_TILES))->add(1u);      if (k < L.tiles_cap) L.tiles[k] = t; }
         if ((gs_heavy & 2u) != 0u) { uint k = ((Atomic<uint>*)(L.counters + C_TILES + 1u))->add(1u); if (k < L.tiles_cap) L.tiles[L.tiles_cap + k] = t; }
@@ -5140,7 +5187,7 @@ void resolve(uint3 tid : SV_DispatchThreadID, uint3 gid : SV_GroupID, uint gi : 
 // at a time, Args.mode groups (run_resolve's)
 void resolve_tiles<let SPL : int>(uint3 gid, uint3 gtid) {
     Args  a = MD_ARGS;
-    Lists L = *a.lists;
+    Lists L = lists_at(a.lists);
     uint  n = min(L.counters[C_TILES + (SPL == 3 ? 1u : 0u)], L.tiles_cap);
     uint* t = L.tiles + (SPL == 3 ? L.tiles_cap : 0u);
     for (uint i = gid.x; i < n; i += max(a.mode, 1u)) {
@@ -5165,7 +5212,7 @@ void resolve_poly(uint3 gid : SV_GroupID, uint3 gtid : SV_GroupThreadID) { resol
 [numthreads(8, 8, 1)]
 void resolve_small(uint3 gid : SV_GroupID, uint3 gtid : SV_GroupThreadID) {
     Args  a = MD_ARGS;
-    Lists L = *a.lists;
+    Lists L = lists_at(a.lists);
     uint  tw = (a.width + 7u) / 8u, words = (tw * ((a.height + 7u) / 8u) + 31u) / 32u;
     uint  n  = L.counters[C_CTILES];
     for (uint i = gid.x; i < n; i += max(a.px, 1u)) {
@@ -5186,7 +5233,7 @@ void resolve_small(uint3 gid : SV_GroupID, uint3 gtid : SV_GroupThreadID) {
 void resolve_layers(uint3 tid : SV_DispatchThreadID) {
     Args a = MD_ARGS;
     if (tid.x >= a.width || tid.y >= a.height) return;
-    Lists L = *a.lists;
+    Lists L = lists_at(a.lists);
     uint  K = L.kbuf_k;
     if (K == 0u) return;
     ViewData  v  = a.vd;
@@ -5245,7 +5292,7 @@ void resolve_layers(uint3 tid : SV_DispatchThreadID) {
 void spline_order(uint3 tid : SV_DispatchThreadID, uint gi : SV_GroupIndex) {
     Args     a = MD_ARGS;
     ViewData v = a.vd;
-    Lists    L = *a.lists;
+    Lists    L = lists_at(a.lists);
     uint     n = L.counters[C_HWS1];
     for (uint i = tid.x; i < n; i += 65535u * 64u) {
         float4* rc = L.hw2b + SPLINE_RECORD * i;
