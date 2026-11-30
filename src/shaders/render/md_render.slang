@@ -332,6 +332,10 @@ struct ListsData {
     uint      kbuf_split;       // the two-pass fallback's: per pixel K depths, then K payloads
     uint      _lpad;
     uint*     ctiles;           // the compute raster's 8 x 8 tiles: a bit each, then those set listed (resolve_small)
+    float4*   hw2s;             // the spline parts' sections (spline_records): SPLINE_SECTION float4 each, sect_cap of them
+    uint      sect_cap;
+    uint      _spad;
+    uint*     hw2f;             // the boxes of the parts whose sections hw2s did not hold, as hw2g (spline_full_fs)
 };
 
 // The lists as the kernels take them: their record's address, each field read
@@ -372,6 +376,9 @@ struct Lists {
     property uint kbuf_split { get { return p->kbuf_split; } }
     property uint _lpad { get { return p->_lpad; } }
     property uint* ctiles { get { return p->ctiles; } }
+    property float4* hw2s { get { return p->hw2s; } }
+    property uint sect_cap { get { return p->sect_cap; } }
+    property uint* hw2f { get { return p->hw2f; } }
 };
 Lists lists_at(ListsData* t) { Lists l; l.p = t; l.counters_ = t->counters; return l; }
 
@@ -416,6 +423,10 @@ static const uint C_HWSG1      = 136;  // the boxes of the hardware spline parts
 static const uint C_HWSG2      = 137;  // and phase 2
 static const uint C_GRID_ORD   = 140;  // spline_order's grid: 140..142
 static const uint C_CMDM       = 144;  // md_gpu_draw_cmd_t, the compute raster's merge [phase - 1]: 144..151
+static const uint C_SECT       = 153;  // the spline parts' sections asked for (spline_records), held or not
+static const uint C_HWSF1      = 154;  // the boxes of the parts without sections (hw2f), phase 1
+static const uint C_HWSF2      = 155;  // and phase 2
+static const uint C_ICMDSF     = 156;  // md_gpu_draw_indexed_cmd_t of hw2f [phase - 1]: 156..165
 static const uint C_CTILES     = 152;  // the compute raster's tiles listed (Lists.ctiles)
 static const uint C_ZRANGE     = 316;  // phase 1's visible clusters' view depths (spl_order): ~nearest (max), farthest (max)
 static const uint SPLINE_BUCKETS = 256u;   // at most (spl_order)
@@ -1703,7 +1714,34 @@ float spline_width_rate(SplinePart sp) {
 // No writes to memory here, ever, not even behind a run-time switch: a
 // fragment stage that can write memory at all loses its early depth test
 // (Metal, and the APIs' rules), whether or not the write ever runs.
-SplineHit spline_hit_range(Ray r, SplinePart sp, uint pieces, uint k0, uint k1) {
+// A part's frame at the end of piece k (spline_hit_range's, the cap's aside),
+// as spline_records keeps it (Lists.hw2s): what a fragment's ray does not
+// change, made once a part rather than twice a piece a fragment (9 of the
+// 1060's 20.7 ms of 6NCL's cartoon close up)
+static const uint SPLINE_SECTION = 10u;
+SplineFrame spline_piece_frame(SplinePart sp, uint k, uint pieces, float au) {
+    float f = float(k) / float(pieces);
+    return spline_frame(sp, spline_piece_u(sp, k, pieces), k == 0u ? sp.a0 : lerp(sp.a0, sp.a1, f), au, lerp(sp.ru0, sp.ru1, f));
+}
+void spline_section_write(float4* q, SplineFrame f) {
+    q[0] = float4(f.c, 0.0);  q[1] = float4(f.w, 0.0);  q[2] = float4(f.tp, 0.0); q[3] = float4(f.tm, 0.0);
+    q[4] = float4(f.fp, 0.0); q[5] = float4(f.fc, 0.0); q[6] = float4(f.fm, 0.0);
+    q[7] = float4(f.bp, 0.0); q[8] = float4(f.bc, 0.0); q[9] = float4(f.bm, 0.0);
+}
+SplineFrame spline_section_read(float4* q) {
+    SplineFrame f;
+    f.c  = q[0].xyz; f.w  = q[1].xyz; f.tp = q[2].xyz; f.tm = q[3].xyz;
+    f.fp = q[4].xyz; f.fc = q[5].xyz; f.fm = q[6].xyz;
+    f.bp = q[7].xyz; f.bc = q[8].xyz; f.bm = q[9].xyz;
+    f.n  = float3(0.0);
+    return f;
+}
+
+// SEC: the frames at the pieces' ends from the part's sections (sec:
+// SPLINE_SECTION float4 a piece's end, 0 .. pieces) rather than made here.
+// Generic, so that a shader holds one of the two: with both, spline_fs kept
+// the frames' 167 registers (151 with the sections alone)
+SplineHit spline_hit_range<let SEC : int>(Ray r, SplinePart sp, uint pieces, uint k0, uint k1, float4* sec) {
     SplineHit h;
     h.t = -1.0;
     h.n = float3(0.0, 0.0, 1.0);
@@ -1717,7 +1755,7 @@ SplineHit spline_hit_range(Ray r, SplinePart sp, uint pieces, uint k0, uint k1) 
     f0.c = f0.w = f0.n = f0.fp = f0.fc = f0.fm = f0.bp = f0.bc = f0.bm = f0.tp = f0.tm = float3(0.0);
     bool        have0 = false;
     if (k0 == 0u && (sp.caps & 1u) != 0u) {
-        f0 = spline_frame(sp, sp.u0, a0, au, sp.ru0); have0 = true;
+        f0 = SEC != 0 ? spline_section_read(sec) : spline_frame(sp, sp.u0, a0, au, sp.ru0); have0 = true;
         spline_take_capsule(r, h, f0.c - f0.w * a0, f0.c + f0.w * a0, r0);
     }
     for (uint k = k0 + 1u; k <= k1; ++k) {
@@ -1737,8 +1775,14 @@ SplineHit spline_hit_range(Ray r, SplinePart sp, uint pieces, uint k0, uint k1) 
         SplineFrame f1;
         f1.c = f1.w = f1.n = f1.fp = f1.fc = f1.fm = f1.bp = f1.bc = f1.bm = f1.tp = f1.tm = float3(0.0);
         if (hh >= 0.0 && (h.t < 0.0 || tc - bb - sqrt(hh) < h.t)) {
-            if (!have0) { f0 = spline_frame(sp, spline_piece_u(sp, k - 1u, pieces), a0, au, lerp(sp.ru0, sp.ru1, float(k - 1u) / float(pieces))); have0 = true; }
-            f1 = spline_frame(sp, u1, a1, au, lerp(sp.ru0, sp.ru1, float(k) / float(pieces))); have1 = true;
+            if (!have0) {
+                f0 = SEC != 0 ? spline_section_read(sec + SPLINE_SECTION * (k - 1u))
+                             : spline_frame(sp, spline_piece_u(sp, k - 1u, pieces), a0, au, lerp(sp.ru0, sp.ru1, float(k - 1u) / float(pieces)));
+                have0 = true;
+            }
+            f1 = SEC != 0 ? spline_section_read(sec + SPLINE_SECTION * k)
+                         : spline_frame(sp, u1, a1, au, lerp(sp.ru0, sp.ru1, float(k) / float(pieces)));
+            have1 = true;
             float3 p0 = f0.c + f0.w * a0, m0 = f0.c - f0.w * a0;      // the rims' ends
             float3 p1 = f1.c + f1.w * a1, m1 = f1.c - f1.w * a1;
             uint   ends = (k == 1u ? sp.caps & 1u : 0u) | (k == pieces ? sp.caps & 2u : 0u);
@@ -1764,13 +1808,13 @@ SplineHit spline_hit_range(Ray r, SplinePart sp, uint pieces, uint k0, uint k1) 
         c0 = c1; a0 = a1; r0 = r1; f0 = f1; have0 = have1;
     }
     if (k1 == pieces && (sp.caps & 2u) != 0u) {
-        if (!have0) f0 = spline_frame(sp, spline_piece_u(sp, pieces, pieces), a0, au, sp.ru1);
+        if (!have0) f0 = SEC != 0 ? spline_section_read(sec + SPLINE_SECTION * pieces) : spline_frame(sp, spline_piece_u(sp, pieces, pieces), a0, au, sp.ru1);
         spline_take_capsule(r, h, f0.c - f0.w * a0, f0.c + f0.w * a0, r0);
     }
     return h;
 }
 
-SplineHit spline_hit(Ray r, SplinePart sp, uint pieces) { return spline_hit_range(r, sp, pieces, 0u, pieces); }
+SplineHit spline_hit(Ray r, SplinePart sp, uint pieces) { return spline_hit_range<0>(r, sp, pieces, 0u, pieces, nullptr); }
 
 float seg_dist(float3 p, float3 a, float3 ab, float ll) {
     float3 pq = p - a;
@@ -3410,8 +3454,24 @@ void spline_records(uint3 tid : SV_DispatchThreadID, uint gi : SV_GroupIndex) {
             uint       sl[8], sxy[16];
             SplineBox  bx = spline_box(sp, n, sl, sxy);
             spline_record_write(L, i, bx, sl, sxy, n, g.st, sp);
+            // the frames at its pieces' ends, where the buffer holds them (C_SECT counts the asked: md_render.c
+            // grows the buffer to the count of a frame before); r[3].w: the first, ~0 for none
+            uint base = ((Atomic<uint>*)(counters + C_SECT))->add(n + 1u);
+            if (base + n + 1u <= L.sect_cap) {
+                float au = spline_width_rate(sp);
+                for (uint k = 0u; k <= n; ++k) spline_section_write(L.hw2s + SPLINE_SECTION * (base + k), spline_piece_frame(sp, k, n, au));
+            } else {
+                base = ~0u;
+            }
+            L.hw2b[SPLINE_RECORD * i + 3u].w = asfloat(base);
             ng = spline_groups(v, n);
-            if (order) {
+            if (base == ~0u) {
+                // its boxes into the fallback's list, drawn after the others by spline_full_fs
+                uint fbase = phase == 2u ? counters[C_HWSF1] : 0u;
+                uint f     = ((Atomic<uint>*)(counters + (phase == 2u ? C_HWSF2 : C_HWSF1)))->add(ng);
+                for (uint j = 0u; j < ng; ++j) L.hw2f[fbase + f + j] = (i << 4) | j;
+                ng = 0u;
+            } else if (order) {
                 // its boxes go out by depth (spline_order); here, their count
                 uint bk = spline_bucket(v, L, -bx.c.z);
                 L.hw2b[SPLINE_RECORD * i + 2u].w = asfloat(bk);
@@ -3494,6 +3554,12 @@ void finalize(uint3 tid : SV_DispatchThreadID) {
     scmd[2] = 0u;
     scmd[3] = 0u;
     scmd[4] = phase == 1u ? 0u : c[C_HWSG1];
+    uint* fcmd = c + C_ICMDSF + (phase - 1u) * 5u;  // the spline boxes without sections (hw2f)
+    fcmd[0] = 36u;
+    fcmd[1] = phase == 1u ? c[C_HWSF1] : c[C_HWSF2];
+    fcmd[2] = 0u;
+    fcmd[3] = 0u;
+    fcmd[4] = phase == 1u ? 0u : c[C_HWSF1];
     uint* pcmd = c + C_ICMDP + (phase - 1u) * 5u;   // polygons: boxes too
     pcmd[0] = 36u;
     pcmd[1] = phase == 1u ? c[C_HWP1] : c[C_HWP2];
@@ -4410,11 +4476,12 @@ SplineV spline_vs(uint vid : SV_VertexID, uint iid : SV_InstanceID,
     o.tinfo = 0u;
     uint  vk  = md_draw_vertex(vid, base_vertex);
     uint  li  = base_instance + md_draw_instance(iid, base_instance);
-    if (a.list == 4u) {
-        // the hardware list: a box per group of a part's pieces (hw2g), the
-        // group's cut of the part's box in its record (spline_box)
+    if (a.list == 4u || a.list == 15u) {
+        // the hardware list: a box per group of a part's pieces (hw2g; 15:
+        // the fallback's, hw2f), the group's cut of the part's box in its
+        // record (spline_box)
         Lists   L   = lists_at(a.lists);
-        uint    ge  = L.hw2g[li];
+        uint    ge  = a.list == 4u ? L.hw2g[li] : L.hw2f[li];
         uint    rec = ge >> 4u;
         Elem    el  = decode_work(a.batches, v.batch_count, L.hw2[rec]);
         float4* rc  = L.hw2b + SPLINE_RECORD * rec;
@@ -4444,43 +4511,58 @@ SplineV spline_vs(uint vid : SV_VertexID, uint iid : SV_InstanceID,
     return o;
 }
 
-SplineHit spline_fragment_hit(ViewData v, Ray r, SplineV i) {
-    if (i.rec != 0u) return spline_hit_range(r, spline_record_part(lists_at(MD_ARGS.lists), i.rec - 1u), i.pe.x, i.pe.y, i.pe.z);
-    return spline_hit_range(r, spline_part(v, batch_at(MD_ARGS.batches, i.pe.w), i.pe.y, i.pe.z, true), i.pe.x, 0u, i.pe.x);
+// SEC: from its record's sections (the hardware list, list 4: spline_fs,
+// spline_depth_fs); else its record's part alone (the fallback's list, 15),
+// or the part made again (the state lists, the mask's)
+SplineHit spline_fragment_hit<let SEC : int>(ViewData v, Ray r, SplineV i) {
+    if (SEC != 0 || i.rec != 0u) {       // SEC: every fragment has its record
+        Lists L = lists_at(MD_ARGS.lists);
+        if (SEC != 0) {
+            uint base = asuint(L.hw2b[SPLINE_RECORD * (i.rec - 1u) + 3u].w);
+            return spline_hit_range<1>(r, spline_record_part(L, i.rec - 1u), i.pe.x, i.pe.y, i.pe.z, L.hw2s + SPLINE_SECTION * base);
+        }
+        return spline_hit_range<0>(r, spline_record_part(L, i.rec - 1u), i.pe.x, i.pe.y, i.pe.z, nullptr);
+    }
+    return spline_hit_range<0>(r, spline_part(v, batch_at(MD_ARGS.batches, i.pe.w), i.pe.y, i.pe.z, true), i.pe.x, 0u, i.pe.x, nullptr);
 }
 
-[shader("fragment")]
-VisOut spline_fs(SplineV i) {
+VisOut spline_vis_out<let SEC : int>(SplineV i) {
     ViewData v = MD_ARGS.vd;
     VisOut o;
     o.id = i.idv;
     o.n  = float2(0.0);
     if (v.dbg_probe == 1u) { o.depth = i.pos.z; return o; }     // the probe: the proxy as it is
     Ray       r = pixel_ray(v, i.pos.xy);
-    SplineHit h = spline_fragment_hit(v, r, i);
+    SplineHit h = spline_fragment_hit<SEC>(v, r, i);
     if (h.t < 0.0) discard;
     o.n     = oct_encode(h.n);
     o.depth = capsule_depth(clip_depth(v, r.o + r.d * h.t));
     return o;
 }
 
-[shader("fragment")]
-DepthOut spline_depth_fs(SplineV i) {
+DepthOut spline_depth_out<let SEC : int>(SplineV i) {
     ViewData v = MD_ARGS.vd;
     DepthOut o;
     if (v.dbg_probe == 1u) { o.depth = i.pos.z; return o; }     // the probe: the proxy as it is
     Ray   r = pixel_ray(v, i.pos.xy);
-    float t = spline_fragment_hit(v, r, i).t;
+    float t = spline_fragment_hit<SEC>(v, r, i).t;
     if (t < 0.0) discard;
     o.depth = capsule_depth(clip_depth(v, r.o + r.d * t));
     return o;
 }
 
+// The hardware list's (with sections) and the fallback's, for the parts whose
+// sections the buffer did not hold (spline_records)
+[shader("fragment")] VisOut   spline_fs(SplineV i)            { return spline_vis_out<1>(i); }
+[shader("fragment")] DepthOut spline_depth_fs(SplineV i)      { return spline_depth_out<1>(i); }
+[shader("fragment")] VisOut   spline_full_fs(SplineV i)       { return spline_vis_out<0>(i); }
+[shader("fragment")] DepthOut spline_full_depth_fs(SplineV i) { return spline_depth_out<0>(i); }
+
 [shader("fragment")]
 MaskOut spline_mask_fs(SplineV i) {
     ViewData v = MD_ARGS.vd;
     Ray   r = pixel_ray(v, i.pos.xy);
-    float t = spline_fragment_hit(v, r, i).t;
+    float t = spline_fragment_hit<0>(v, r, i).t;
     if (t < 0.0) discard;
     MaskOut o;
     o.m     = float4(0.0, mark_value(i.state, 1u), 0.0, mark_value(i.state, 2u));
@@ -5348,6 +5430,7 @@ void spline_order(uint3 tid : SV_DispatchThreadID, uint gi : SV_GroupIndex) {
     uint     n = L.counters[C_HWS1];
     for (uint i = tid.x; i < n; i += 65535u * 64u) {
         float4* rc = L.hw2b + SPLINE_RECORD * i;
+        if (asuint(rc[3].w) == ~0u) continue;           // no sections: its boxes are the fallback's (spline_records)
         uint ng = spline_groups(v, asuint(rc[0].w));
         uint bk = asuint(rc[2].w);
         uint at = ((Atomic<uint>*)(L.counters + C_BKO + bk))->add(ng);

@@ -223,6 +223,9 @@ typedef struct gpu_lists_t {
     uint32_t      kbuf_split;       /* two passes of 32-bit atomics: per pixel K depths, then K payloads */
     uint32_t      _lpad;
     md_gpu_addr_t ctiles;           /* the compute raster's 8 x 8 tiles: a bit each, then those set listed (resolve_small) */
+    md_gpu_addr_t hw2s;             /* the spline parts' sections (spline_records): SPLINE_SECTION float4 each */
+    uint32_t      sect_cap, _spad;  /* sections hw2s holds */
+    md_gpu_addr_t hw2f;             /* the boxes of the parts whose sections hw2s did not hold, as hw2g */
 } gpu_lists_t;
 
 /* counters[] (md_render.slang C_*) */
@@ -245,6 +248,9 @@ enum {
     C_GRID_ORD = 140,               /* spline_order's grid: 140..142 */
     C_CMDM = 144,                   /* md_gpu_draw_cmd_t, the compute raster's merge [phase - 1]: 144..151 */
     C_CTILES = 152,                 /* the compute raster's tiles listed (Lists.ctiles) */
+    C_SECT = 153,                   /* the spline parts' sections asked for (spline_records), held or not */
+    C_HWSF1 = 154, C_HWSF2 = 155,   /* the boxes of the parts without sections (hw2f): phase 1 and 2 */
+    C_ICMDSF = 156,                 /* md_gpu_draw_indexed_cmd_t of hw2f, phase 1 and 2: 156..165 */
     C_ZRANGE = 316,                 /* phase 1's visible clusters' view depths, for the order: 316, 317 */
     C_BKT = 320, C_BKO = 576,       /* phase 1's spline boxes' depth buckets: counts and starts, 256 each */
     C_TILES = 832,                  /* the resolve's tiles with spline, with polygon pixels: 832, 833 */
@@ -263,6 +269,7 @@ enum {
 #define STAT_SLOTS  3u
 #define CULL_GROUP  64u
 #define SPLINE_RECORD_GROUPS 256u   /* md_render.slang's: spline_records' fixed grid */
+#define SPLINE_SECTION 10u          /* md_render.slang's: float4 a spline part's section (Lists.hw2s) */
 /* Elements up to this many pixels across go to the compute raster. Its pixels are resolved after it (looked up
    again, where the hardware raster's are shaded by it), so it pays where the hardware raster's quads are mostly empty:
    on the GTX 1060, 6 cost a licorice close-up of 6ncl 1 ms and kept the occlusion off for its spacefill whole (its
@@ -295,6 +302,7 @@ struct md_render {
     md_gpu_pipeline_t sphere_kb2, capsule_kb2, triangle_kb2;  /* ... its two-pass fallback (32-bit atomics) */
     /* depth-only frames': no colour attachment (triangles: no fragment stage) */
     md_gpu_pipeline_t sphere_depth, capsule_depth, spline_depth, polygon_depth, triangle_depth, merge_depth;
+    md_gpu_pipeline_t spline_full, spline_full_depth;   /* the parts without sections (hw2f): spline_full_fs */
     md_gpu_kernel_t   k_resolve, k_mask_visible, k_export, k_pick, k_cull, k_finalize, k_raster_small, k_hiz, k_refit, k_cull_clusters;
     md_gpu_kernel_t   k_joints, k_resolve_small;
     md_gpu_kernel_t   k_resolve_layers;
@@ -387,6 +395,8 @@ md_render_ctx_t md_render_create(md_gpu_device_t device, const md_render_desc_t*
     r->sphere_depth   = make_pipeline(device, md_shader_md_render_sphere_vs_shader(),   md_shader_md_render_sphere_depth_fs_shader(),  PIPE_DEPTH, "md_render.sphere_depth");
     r->capsule_depth  = make_pipeline(device, md_shader_md_render_capsule_vs_shader(),  md_shader_md_render_capsule_depth_fs_shader(), PIPE_DEPTH, "md_render.capsule_depth");
     r->spline_depth   = make_pipeline(device, md_shader_md_render_spline_vs_shader(),   md_shader_md_render_spline_depth_fs_shader(),  PIPE_DEPTH, "md_render.spline_depth");
+    r->spline_full    = make_pipeline(device, md_shader_md_render_spline_vs_shader(),   md_shader_md_render_spline_full_fs_shader(),   PIPE_VIS,   "md_render.spline_full");
+    r->spline_full_depth = make_pipeline(device, md_shader_md_render_spline_vs_shader(), md_shader_md_render_spline_full_depth_fs_shader(), PIPE_DEPTH, "md_render.spline_full_depth");
     r->polygon_depth  = make_pipeline(device, md_shader_md_render_polygon_vs_shader(),  md_shader_md_render_polygon_depth_fs_shader(), PIPE_DEPTH, "md_render.polygon_depth");
     r->triangle_depth = make_pipeline(device, md_shader_md_render_triangle_vs_shader(), no_fs,                                         PIPE_DEPTH, "md_render.triangle_depth");
     r->merge_depth    = make_pipeline(device, md_shader_md_render_merge_vs_shader(),    md_shader_md_render_merge_depth_fs_shader(),   PIPE_DEPTH, "md_render.merge_depth");
@@ -435,7 +445,7 @@ md_render_ctx_t md_render_create(md_gpu_device_t device, const md_render_desc_t*
 
     if (!r->sphere_vis || !r->sphere_mask || !r->capsule_vis || !r->capsule_mask || !r->spline_vis || !r->spline_mask ||
         !r->polygon_vis || !r->polygon_mask || !r->triangle_vis || !r->triangle_mask || !r->merge ||
-        !r->sphere_depth || !r->capsule_depth || !r->spline_depth || !r->polygon_depth || !r->triangle_depth || !r->merge_depth ||
+        !r->sphere_depth || !r->capsule_depth || !r->spline_depth || !r->spline_full || !r->spline_full_depth || !r->polygon_depth || !r->triangle_depth || !r->merge_depth ||
         !r->k_resolve_layers ||
         !r->k_resolve || !r->k_mask_visible || !r->k_export || !r->k_pick || !r->k_cull || !r->k_finalize || !r->k_joints || !r->k_resolve_small || !r->k_hiz || !r->k_refit || !r->k_cull_clusters ||
         !r->k_refit_heavy || !r->k_cull_heavy || !r->k_resolve_heavy || !r->k_resolve_poly || !r->k_spline_order || !r->k_spline_records) {
@@ -467,6 +477,8 @@ void md_render_destroy(md_render_ctx_t r) {
     if (r->sphere_depth)   md_gpu_pipeline_destroy(r->sphere_depth);
     if (r->capsule_depth)  md_gpu_pipeline_destroy(r->capsule_depth);
     if (r->spline_depth)   md_gpu_pipeline_destroy(r->spline_depth);
+    if (r->spline_full)    md_gpu_pipeline_destroy(r->spline_full);
+    if (r->spline_full_depth) md_gpu_pipeline_destroy(r->spline_full_depth);
     if (r->polygon_depth)  md_gpu_pipeline_destroy(r->polygon_depth);
     if (r->triangle_depth) md_gpu_pipeline_destroy(r->triangle_depth);
     if (r->merge_depth)    md_gpu_pipeline_destroy(r->merge_depth);
@@ -620,6 +632,9 @@ struct md_render_view {
     md_gpu_addr_t       lists_buf;         /* gpu_lists_t                      */
     md_gpu_addr_t       list_mem;          /* the lists themselves             */
     size_t              list_mem_cap;
+    md_gpu_addr_t       sect_mem;          /* the spline parts' sections (Lists.hw2s), sized by the count asked */
+    size_t              sect_mem_cap;      /* for in a frame before (C_SECT in the stats) */
+    uint32_t            sect_need;
     md_gpu_addr_t       counters;          /* uint32 [C_COUNT]                 */
     md_gpu_addr_t       zero;              /* 256 zero bytes: the absent arrays (no_null) */
     md_gpu_addr_t       box_idx;           /* uint16 [36]: a box over its 8 corners (spline parts, polygons) */
@@ -715,6 +730,7 @@ void md_render_view_destroy(md_gpu_stream_t s, md_render_view_t v) {
     if (v->lists_buf) md_gpu_free(s, v->lists_buf);
     if (v->bounds_mem) md_gpu_free(s, v->bounds_mem);
     if (v->list_mem)  md_gpu_free(s, v->list_mem);
+    if (v->sect_mem)  md_gpu_free(s, v->sect_mem);
     if (v->counters)  md_gpu_free(s, v->counters);
     if (v->zero)      md_gpu_free(s, v->zero);
     if (v->box_idx)   md_gpu_free(s, v->box_idx);
@@ -1615,17 +1631,17 @@ static bool ensure_lists(md_gpu_stream_t s, md_render_view_t v, const uint64_t w
     /* Cluster entries are 8 bytes, element entries 4 (a global work index).
        Triangles are retested (occ) but never small */
     const uint64_t tiles = (uint64_t)((v->width + 7u) / 8u) * ((v->height + 7u) / 8u);
-    const uint64_t sizes[21] = { cwork, cwork, cwork, work[0], work[1], work[0], work[1], tot, tot + work[4], work[2], work[2], work[3], work[3], work[2], 16u * work[2],
-                                 (work[2] || work[3]) ? 2u * tiles : 0u, work[4], work[4], trw[0], trw[1], trw[2] };
-    const uint32_t esize[21] = { 8, 8, 8, 4, 4, 4, 4, 4, 4, 4, 4, 4, 4, 320, 4, 4, 4, 4, 4, 4, 4 };   /* SPLINE_RECORD float4; spline_pieces' 16 */
+    const uint64_t sizes[22] = { cwork, cwork, cwork, work[0], work[1], work[0], work[1], tot, tot + work[4], work[2], work[2], work[3], work[3], work[2], 16u * work[2],
+                                 (work[2] || work[3]) ? 2u * tiles : 0u, work[4], work[4], trw[0], trw[1], trw[2], 16u * work[2] };
+    const uint32_t esize[22] = { 8, 8, 8, 4, 4, 4, 4, 4, 4, 4, 4, 4, 4, 320, 4, 4, 4, 4, 4, 4, 4, 4 };   /* SPLINE_RECORD float4; spline_pieces' 16 */
     size_t need = 0;
-    for (int i = 0; i < 21; ++i) need += (size_t)align_addr((sizes[i] + 1) * esize[i]);
+    for (int i = 0; i < 22; ++i) need += (size_t)align_addr((sizes[i] + 1) * esize[i]);
     if (!gpu_realloc(s, &v->list_mem, &v->list_mem_cap, need)) return false;
     gpu_lists_t l;
     md_gpu_addr_t o = v->list_mem;
-    md_gpu_addr_t* dst[21] = { &l.cvis, &l.cocc, &l.cst, &l.hw0, &l.hw1, &l.st0, &l.st1, &l.small, &l.occ, &l.hw2, &l.st2, &l.hw3, &l.st3, &l.hw2b, &l.hw2g, &l.tiles, &l.hw4, &l.st4,
-                               &l.tr0, &l.tr1, &l.tr4 };
-    for (int i = 0; i < 21; ++i) { *dst[i] = o; o += align_addr((sizes[i] + 1) * esize[i]); }
+    md_gpu_addr_t* dst[22] = { &l.cvis, &l.cocc, &l.cst, &l.hw0, &l.hw1, &l.st0, &l.st1, &l.small, &l.occ, &l.hw2, &l.st2, &l.hw3, &l.st3, &l.hw2b, &l.hw2g, &l.tiles, &l.hw4, &l.st4,
+                               &l.tr0, &l.tr1, &l.tr4, &l.hw2f };
+    for (int i = 0; i < 22; ++i) { *dst[i] = o; o += align_addr((sizes[i] + 1) * esize[i]); }
     l.tiles_cap = (uint32_t)sizes[15];
     const size_t px = (size_t)v->width * v->height;
     if (kbuf_k) {
@@ -1682,6 +1698,20 @@ static bool ensure_lists(md_gpu_stream_t s, md_render_view_t v, const uint64_t w
     }
     l.counters = v->counters;
     l.vis64    = v->vis64;
+    /* the spline parts' sections: as many as a frame before asked for, the newest the stats hold (never waited for);
+       a part they do not fit makes its frames per fragment */
+    l.hw2s = 0; l.sect_cap = 0; l._spad = 0;
+    if (work[2]) {
+        for (uint32_t i = 0; i < STAT_SLOTS; ++i) {
+            if (!v->stats[i].host.cpu || !md_gpu_sync_is_complete(v->stats[i].sync)) continue;
+            const uint32_t need = ((const uint32_t*)v->stats[i].host.cpu)[C_SECT];
+            if (need > v->sect_need) v->sect_need = need;
+        }
+        const size_t sect_bytes = (size_t)SPLINE_SECTION * 16u;
+        if (!gpu_realloc(s, &v->sect_mem, &v->sect_mem_cap, (size_t)(v->sect_need > 1024u ? v->sect_need : 1024u) * sect_bytes)) return false;
+        l.hw2s     = v->sect_mem;
+        l.sect_cap = (uint32_t)(v->sect_mem_cap / sect_bytes);
+    }
     return md_gpu_upload(s, v->lists_buf, &l, sizeof(l));
 }
 
@@ -1808,7 +1838,12 @@ static bool run_raster(md_gpu_stream_t s, md_render_view_t v, uint32_t phase, bo
         if (k == 0)      md_gpu_draw_indirect(s, d ? r->sphere_depth : r->sphere_vis, CTR(v, C_CMD + (phase - 1) * 2 * 4), 1, &a, sizeof(a));
         else if (k == 4) md_gpu_draw_indirect(s, d ? r->triangle_depth : r->triangle_vis, CTR(v, C_CMDT + (phase - 1) * 4), 1, &a, sizeof(a));
         else if (k == 1) md_gpu_draw_indexed_indirect(s, d ? r->capsule_depth : r->capsule_vis, v->quad_idx, MD_GPU_INDEX_U16, CTR(v, C_ICMD + (phase - 1) * 5), 1, &a, sizeof(a));
-        else if (k == 2) md_gpu_draw_indexed_indirect(s, d ? r->spline_depth : r->spline_vis, v->box_idx, MD_GPU_INDEX_U16, CTR(v, C_ICMDS + (phase - 1) * 5), 1, &a, sizeof(a));
+        else if (k == 2) {
+            md_gpu_draw_indexed_indirect(s, d ? r->spline_depth : r->spline_vis, v->box_idx, MD_GPU_INDEX_U16, CTR(v, C_ICMDS + (phase - 1) * 5), 1, &a, sizeof(a));
+            /* the parts whose sections the buffer did not hold (none, but where the count asked for grew) */
+            a.list = 15;
+            md_gpu_draw_indexed_indirect(s, d ? r->spline_full_depth : r->spline_full, v->box_idx, MD_GPU_INDEX_U16, CTR(v, C_ICMDSF + (phase - 1) * 5), 1, &a, sizeof(a));
+        }
         else             md_gpu_draw_indexed_indirect(s, d ? r->polygon_depth : r->polygon_vis, v->box_idx, MD_GPU_INDEX_U16, CTR(v, C_ICMDP + (phase - 1) * 5), 1, &a, sizeof(a));
     }
     return md_gpu_render_end(s);
@@ -2631,7 +2666,7 @@ bool md_render_debug_kernel_info(md_render_ctx_t r, uint32_t i, const char** nam
 bool md_render_debug_pipeline_info(md_render_ctx_t r, uint32_t i, const char** name, md_gpu_pipeline_info_t* info) {
     if (!r) return false;
     const struct { const char* n; md_gpu_pipeline_t p; } ps[] = {
-        { "sphere", r->sphere_vis }, { "capsule", r->capsule_vis }, { "spline", r->spline_vis }, { "polygon", r->polygon_vis }, { "triangle", r->triangle_vis },
+        { "sphere", r->sphere_vis }, { "capsule", r->capsule_vis }, { "spline", r->spline_vis }, { "spline full", r->spline_full }, { "polygon", r->polygon_vis }, { "triangle", r->triangle_vis },
         { "sphere mask", r->sphere_mask }, { "capsule mask", r->capsule_mask }, { "spline mask", r->spline_mask }, { "polygon mask", r->polygon_mask }, { "triangle mask", r->triangle_mask },
     };
     if (i >= sizeof(ps) / sizeof(ps[0])) return false;
