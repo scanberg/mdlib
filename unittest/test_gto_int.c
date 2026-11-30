@@ -196,17 +196,17 @@ UTEST(gto_int, gaussian_charges) {
     desc.far_field_theta = MD_GTO_INT_FAR_FIELD_THETA;
     ASSERT_TRUE(md_gto_int_charges_init(&far, &desc, heap));
 
-    // inside, near the surface, on it between points, and outside
+    // inside, near the surface, on it between points, and outside (the differences in double: the positions are float)
     const float c[5][3] = { {0, 0, 0}, {3.5f, 1.0f, -1.0f}, {0.0f, 4.9f, 0.4f}, {2.95f, 2.95f, 2.95f}, {9.0f, -2.0f, 1.0f} };
     double worst = 0.0, worst_far = 0.0;
     for (int i = 0; i < 5; ++i) {
         double ref = 0.0;
         for (int k = 0; k < N; ++k) {
-            const double dx = c[i][0] - gx[k][0], dy = c[i][1] - gx[k][1], dz = c[i][2] - gx[k][2];
+            const double dx = (double)c[i][0] - gx[k][0], dy = (double)c[i][1] - gx[k][1], dz = (double)c[i][2] - gx[k][2];
             const double r = sqrt(dx * dx + dy * dy + dz * dz);
             ref += gq[k] * erf(sqrt(gp[k]) * r) / r;
         }
-        const double dx = c[i][0] - px[0][0], dy = c[i][1] - px[0][1], dz = c[i][2] - px[0][2];
+        const double dx = (double)c[i][0] - px[0][0], dy = (double)c[i][1] - px[0][1], dz = (double)c[i][2] - px[0][2];
         ref += pq[0] / sqrt(dx * dx + dy * dy + dz * dz);
         double V, Vf;
         md_gto_int_potential_xyz(&V, NULL, c[i], 1, 0, &q);
@@ -829,6 +829,51 @@ static double int_test_compare(const float* gpu, const float* cpu, size_t n) {
         worst = MD_MAX(worst, fabs((double)gpu[i] - (double)cpu[i]) / MD_MAX(1.0, fabs((double)cpu[i])));
     }
     return worst;
+}
+
+// Gaussian charges alone (a continuum's surface charges) on the GPU, against the CPU
+UTEST(gto_int, gaussian_charges_gpu_match_cpu) {
+    md_gpu_device_t device = md_gpu_device_create(NULL);
+    if (!device) {
+        UTEST_SKIP(int_test_no_device_reason());
+    }
+    md_gpu_stream_t stream = md_gpu_stream_default(device, MD_GPU_STREAM_COMPUTE);
+    md_gto_int_gpu_initialize(device);
+    md_allocator_i* heap = md_get_heap_allocator();
+
+    enum { N = 500 };
+    float  gx[N][3];
+    double gq[N], gp[N];
+    for (int k = 0; k < N; ++k) {
+        const double t = 2.399963 * k, z = 1.0 - 2.0 * (k + 0.5) / N, r = sqrt(1.0 - z * z);
+        gx[k][0] = (float)(6.0 * r * cos(t)); gx[k][1] = (float)(6.0 * r * sin(t)); gx[k][2] = (float)(6.0 * z);
+        gq[k] = 0.01 * sin(0.37 * k) - 0.002;
+        const double zeta = 4.0 + 4.0 * fmod(0.618 * k, 1.0);
+        gp[k] = zeta * zeta;
+    }
+    md_gto_int_charges_t q = {0};
+    ASSERT_TRUE(md_gto_int_charges_init(&q, &(md_gto_int_charges_desc_t){
+        .gaussian_xyz = &gx[0][0], .gaussian_charge = gq, .gaussian_exponent = gp, .num_gaussian_charges = N }, heap));
+
+    md_grid_t grid = {
+        .orientation = md_float3x3_ident(),
+        .origin  = md_float3_set(-7.0f, -7.0f, -7.0f),
+        .spacing = md_float3_set(0.53f, 0.49f, 0.51f),
+        .dim     = { 27, 29, 28 },
+    };
+    const float so[3] = { 0.5f, 0.5f, 0.5f };
+    const size_t nv = md_grid_num_points(&grid);
+    float* cpu = (float*)md_alloc(heap, sizeof(float) * nv);
+    float* gpu = (float*)md_alloc(heap, sizeof(float) * nv);
+    md_gto_int_potential_grid(cpu, &grid, so, &q);
+    ASSERT_TRUE(int_test_gpu_grid(gpu, stream, &q, &grid, so, 0));
+    const double rel = int_test_compare(gpu, cpu, nv);
+    printf("Gaussian charges, GPU vs CPU: max |diff| / max(1,|V|) = %.3e\n", rel);
+    EXPECT_LT(rel, 2e-6);
+
+    md_free(heap, cpu, sizeof(float) * nv);
+    md_free(heap, gpu, sizeof(float) * nv);
+    md_gto_int_charges_free(&q, heap);
 }
 
 UTEST(gto_int, h2o_gpu_matches_cpu) {
