@@ -168,6 +168,64 @@ UTEST(gto_int, point_charges) {
     md_gto_int_charges_free(&q, md_get_heap_allocator());
 }
 
+// Gaussian charges (a continuum's surface charges): q erf(sqrt(p) r) / r, with a point charge beside them, alone and
+// with the far field (exact to its tolerance), and their charge in the moments.
+UTEST(gto_int, gaussian_charges) {
+    md_allocator_i* heap = md_get_heap_allocator();
+    enum { N = 300 };
+    float  gx[N][3];
+    double gq[N], gp[N];
+    for (int k = 0; k < N; ++k) {
+        // on a sphere of radius 5 bohr, charges of both signs, exponents of a C-PCM's (zeta 4..8 / bohr)
+        const double t = 2.399963 * k, z = 1.0 - 2.0 * (k + 0.5) / N, r = sqrt(1.0 - z * z);
+        gx[k][0] = (float)(5.0 * r * cos(t)); gx[k][1] = (float)(5.0 * r * sin(t)); gx[k][2] = (float)(5.0 * z);
+        gq[k] = 0.01 * sin(0.37 * k) - 0.002;
+        const double zeta = 4.0 + 4.0 * fmod(0.618 * k, 1.0);
+        gp[k] = zeta * zeta;
+    }
+    const float  px[1][3] = { { 0.2f, -0.1f, 0.3f } };
+    const double pq[1] = { 1.5 };
+
+    md_gto_int_charges_t q = {0}, far = {0};
+    md_gto_int_charges_desc_t desc = {
+        .point_xyz = &px[0][0], .point_charge = pq, .num_points = 1,
+        .gaussian_xyz = &gx[0][0], .gaussian_charge = gq, .gaussian_exponent = gp, .num_gaussian_charges = N,
+    };
+    ASSERT_TRUE(md_gto_int_charges_init(&q, &desc, heap));
+    EXPECT_EQ((uint32_t)N, q.num_gaussians);
+    desc.far_field_theta = MD_GTO_INT_FAR_FIELD_THETA;
+    ASSERT_TRUE(md_gto_int_charges_init(&far, &desc, heap));
+
+    // inside, near the surface, on it between points, and outside
+    const float c[5][3] = { {0, 0, 0}, {3.5f, 1.0f, -1.0f}, {0.0f, 4.9f, 0.4f}, {2.95f, 2.95f, 2.95f}, {9.0f, -2.0f, 1.0f} };
+    double worst = 0.0, worst_far = 0.0;
+    for (int i = 0; i < 5; ++i) {
+        double ref = 0.0;
+        for (int k = 0; k < N; ++k) {
+            const double dx = c[i][0] - gx[k][0], dy = c[i][1] - gx[k][1], dz = c[i][2] - gx[k][2];
+            const double r = sqrt(dx * dx + dy * dy + dz * dz);
+            ref += gq[k] * erf(sqrt(gp[k]) * r) / r;
+        }
+        const double dx = c[i][0] - px[0][0], dy = c[i][1] - px[0][1], dz = c[i][2] - px[0][2];
+        ref += pq[0] / sqrt(dx * dx + dy * dy + dz * dz);
+        double V, Vf;
+        md_gto_int_potential_xyz(&V, NULL, c[i], 1, 0, &q);
+        md_gto_int_potential_xyz(&Vf, NULL, c[i], 1, 0, &far);
+        worst = MD_MAX(worst, fabs(V - ref));
+        worst_far = MD_MAX(worst_far, fabs(Vf - ref));
+    }
+    printf("Gaussian charges: max |V - sum q erf(sqrt(p) r) / r| = %.3e, with the far field %.3e\n", worst, worst_far);
+    EXPECT_LT(worst, 1e-10);
+    EXPECT_LT(worst_far, 1e-5);
+
+    double Q = pq[0];
+    for (int k = 0; k < N; ++k) Q += gq[k];
+    EXPECT_NEAR(Q, md_gto_int_charges_moments(&q, NULL).charge, 1e-12);
+
+    md_gto_int_charges_free(&q, heap);
+    md_gto_int_charges_free(&far, heap);
+}
+
 // A cluster of point charges a little around A, against the point multipoles it has there: its
 // charge, dipole and second moment about A reproduce its potential and field up to the octupole,
 // and its moments about any origin exactly. The cluster shares no code with the multipole terms, so

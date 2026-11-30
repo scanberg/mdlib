@@ -870,6 +870,73 @@ done:
     return result;
 }
 
+// The Gaussian charges of desc (md_gto_int_charges_desc_t), put ahead of the gaussians out already has: order 0, so
+// that the order sorted layout holds with them first. h'_000 = (2 pi / p) q (p / pi)^(3/2), and the bound of an order 0
+// gaussian, |h'_000| times the margin of the table's R_000 (gto_int_rmax[0]).
+static bool gto_int_add_gaussian_charges(md_gto_int_charges_t* out, const md_gto_int_charges_desc_t* desc, md_allocator_i* alloc) {
+    const size_t m = desc->num_gaussian_charges;
+    if (!desc->gaussian_xyz || !desc->gaussian_charge || !desc->gaussian_exponent) {
+        MD_LOG_ERROR("md_gto_int_charges_init: Gaussian charges given without positions, charges or exponents");
+        return false;
+    }
+    for (size_t k = 0; k < m; ++k) {
+        if (!(desc->gaussian_exponent[k] > 0.0)) {
+            MD_LOG_ERROR("md_gto_int_charges_init: a Gaussian charge has exponent %g", desc->gaussian_exponent[k]);
+            return false;
+        }
+    }
+    const size_t stride = desc->gaussian_xyz_stride ? desc->gaussian_xyz_stride : sizeof(float) * 3;
+    const size_t n_old = out->num_gaussians, c_old = out->num_coeffs;
+    const size_t n = n_old + m, c = c_old + m;
+
+    double*   center = md_alloc(alloc, sizeof(double) * 3 * n);
+    double*   expo   = md_alloc(alloc, sizeof(double) * n);
+    double*   bound  = md_alloc(alloc, sizeof(double) * n);
+    uint32_t* offset = md_alloc(alloc, sizeof(uint32_t) * n);
+    double*   coeff  = md_alloc(alloc, sizeof(double) * c);
+    if (!center || !expo || !bound || !offset || !coeff) {
+        if (center) md_free(alloc, center, sizeof(double) * 3 * n);
+        if (expo)   md_free(alloc, expo,   sizeof(double) * n);
+        if (bound)  md_free(alloc, bound,  sizeof(double) * n);
+        if (offset) md_free(alloc, offset, sizeof(uint32_t) * n);
+        if (coeff)  md_free(alloc, coeff,  sizeof(double) * c);
+        return false;
+    }
+    for (size_t k = 0; k < m; ++k) {
+        const float* x = gto_int_xyz(desc->gaussian_xyz, stride, k);
+        const double p = desc->gaussian_exponent[k];
+        center[k * 3 + 0] = x[0];
+        center[k * 3 + 1] = x[1];
+        center[k * 3 + 2] = x[2];
+        expo[k]   = p;
+        coeff[k]  = 2.0 * GTO_INT_PI / p * desc->gaussian_charge[k] * pow(p / GTO_INT_PI, 1.5);
+        bound[k]  = fabs(coeff[k]) * gto_int_rmax[0];
+        offset[k] = (uint32_t)k;
+    }
+    if (n_old) {
+        md_memcpy(center + 3 * m, out->center, sizeof(double) * 3 * n_old);
+        md_memcpy(expo + m, out->exponent, sizeof(double) * n_old);
+        md_memcpy(bound + m, out->bound, sizeof(double) * n_old);
+        for (size_t g = 0; g < n_old; ++g) offset[m + g] = out->coeff_offset[g] + (uint32_t)m;
+        md_memcpy(coeff + m, out->coeff, sizeof(double) * c_old);
+        md_free(alloc, out->center,       sizeof(double) * 3 * n_old);
+        md_free(alloc, out->exponent,     sizeof(double) * n_old);
+        md_free(alloc, out->bound,        sizeof(double) * n_old);
+        md_free(alloc, out->coeff_offset, sizeof(uint32_t) * n_old);
+        md_free(alloc, out->coeff,        sizeof(double) * c_old);
+    }
+    out->center = center;
+    out->exponent = expo;
+    out->bound = bound;
+    out->coeff_offset = offset;
+    out->coeff = coeff;
+    out->num_gaussians = (uint32_t)n;
+    out->num_coeffs = c;
+    // order 0 grows by m, every later order starts m later
+    for (uint32_t L = 1; L <= MD_GTO_INT_MAX_ORDER + 1; ++L) out->order_offset[L] += (uint32_t)m;
+    return true;
+}
+
 static bool gto_int_any_nonzero(const double* v, size_t n) {
     for (size_t i = 0; i < n; ++i) {
         if (v[i] != 0.0) return true;
@@ -895,14 +962,18 @@ bool md_gto_int_charges_init(md_gto_int_charges_t* out, const md_gto_int_charges
             md_gto_int_charges_free(out, alloc);
             return false;
         }
-        if (out->num_gaussians > 0) {
-            out->boys_table = md_alloc(alloc, sizeof(double) * GTO_INT_BOYS_TAB_SIZE);
-            if (!out->boys_table) {
-                md_gto_int_charges_free(out, alloc);
-                return false;
-            }
-            gto_int_boys_table_fill(out->boys_table);
+    }
+    if (desc->num_gaussian_charges > 0 && !gto_int_add_gaussian_charges(out, desc, alloc)) {
+        md_gto_int_charges_free(out, alloc);
+        return false;
+    }
+    if (out->num_gaussians > 0) {
+        out->boys_table = md_alloc(alloc, sizeof(double) * GTO_INT_BOYS_TAB_SIZE);
+        if (!out->boys_table) {
+            md_gto_int_charges_free(out, alloc);
+            return false;
         }
+        gto_int_boys_table_fill(out->boys_table);
     }
 
     if (desc->num_points > 0) {

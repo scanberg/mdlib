@@ -1947,6 +1947,8 @@ static void vlx_publish_induced_dipoles(const vlx_t* vlx, hid_t scf_handle);
 
 // The GOSTSHYP cavity (scf/gostshyp_*), defined beside the induced dipoles
 static void vlx_publish_gostshyp(const vlx_t* vlx, hid_t scf_handle);
+// The C-PCM cavity and its surface charges (scf/cpcm_*), defined after the GOSTSHYP cavity
+static void vlx_publish_cpcm(const vlx_t* vlx, hid_t scf_handle);
 
 static bool h5_read_scf_data(vlx_t* vlx, hid_t handle) {
 	md_system_t* sys = vlx->sys;
@@ -2075,6 +2077,9 @@ static bool h5_read_scf_data(vlx_t* vlx, hid_t handle) {
 
 	// A run under pressure (GOSTSHYP): the tesserae of its cavity and their Gaussians
 	vlx_publish_gostshyp(vlx, handle);
+
+	// A run in a continuum solvent (C-PCM): the tesserae of its cavity and their charges
+	vlx_publish_cpcm(vlx, handle);
 
 	// NOTE: H5Lexists returns htri_t -- negative on error, which is truthy. Test
 	// explicitly, or a failed lookup is taken as "present" and the read proceeds.
@@ -3833,6 +3838,212 @@ static void vlx_publish_gostshyp(const vlx_t* vlx, hid_t scf_handle) {
 			md_qm_publish_scalar(sys, MD_STR_LIT("vlx/scf/gostshyp/pressure"), MD_STR_LIT("Pressure"), md_unit_scl(md_unit_pascal(), 1e9), pressure_gpa);
 			vlx_publish_gostshyp_wall(sys, pressure_gpa, count, num_atoms, center, area, amplitude, decay, atom, radius, vlx->atom_coordinates, temp);
 		}
+	}
+
+done:
+	md_temp_end(temp);
+}
+
+// C-PCM: the conductor-like polarizable continuum of a run in a solvent (scf/solvation_model 'cpcm'). The cavity is the
+// union of a sphere about each atom, the van der Waals radius times the radii scaling (custom radii where the run gave
+// them); each sphere carries a Lebedev grid, and each point of it j a Gaussian surface charge q_j of exponent zeta_j,
+// whose potential is q_j erf(zeta_j r) / r. The charges are what the solvent's polarization puts on the cavity, solved
+// for against the molecule's potential there (scaled by f = (eps - 1) / (eps + x)): their potential,
+// phi(r) = sum_j q_j erf(zeta_j |r - r_j|) / |r - r_j|, is the reaction field the molecule's electrons feel.
+//
+// The file keeps of the grid only the points (scf/cpcm_grid_points, bohr), the exponents (cpcm_zetas, 1/bohr) and the
+// charges (cpcm_q, e), with the run's settings: the radii scaling, the grid levels (cpcm_grid_per_sphere/0 for the
+// atoms, /1 for hydrogen), the dielectric constant and x. What else a tessera is follows from how VeloxChem made it
+// (cpcmdriver.py, generate_cpcm_grid):
+//   its atom      the one on whose sphere it lies, |r_j - X_i| = R_i: taken where that holds, the radii those of the
+//                 atoms' points (the table's van der Waals radius times the scaling to start with)
+//   its weight    the Lebedev weight w_j (summing to 4 pi over a sphere), from zeta_j = xi / (R_i sqrt(w_j)), xi the
+//                 Gregersen-York constant of the sphere's grid level
+//   its switching F_j = prod_{k != i} (1 - (erf(zeta_j (R_k - d_jk)) + erf(zeta_j (R_k + d_jk))) / 2), d_jk its distance
+//                 from atom k: 1 in the open, falling to 0 inside another sphere (points below 1e-8 are not kept)
+//   its area      a_j = w_j R_i^2 F_j
+// and its outward normal is (r_j - X_i) / R_i. Published under vlx/scf/cpcm (Angstrom):
+//   tessera/coordinate, normal, charge (EXTENSIVE), charge_density q_j / a_j (PRINCIPAL), area (EXTENSIVE, SAMPLING),
+//   zeta, lebedev_weight, switching (SAMPLING), atom_index; sphere_radius per atom; and the settings, the cavity's area
+//   and the total charge.
+//
+// Never fails the load: what does not add up is logged and left out.
+static double vlx_cpcm_xi(double num_points) {
+	// Gregersen and York, J. Chem. Phys. 122, 194110 (2005), as VeloxChem tabulates them (get_zeta_dict)
+	static const struct { double n, xi; } table[] = {
+		{50, 4.89250673295}, {110, 4.90101060987}, {194, 4.90337644248}, {302, 4.90498088169}, {434, 4.90567349080},
+		{590, 4.90624071359}, {770, 4.90656435779}, {974, 4.90685167998}, {2030, 4.90744499142},
+	};
+	for (size_t i = 0; i < MD_COUNTOF(table); ++i) {
+		if (table[i].n == num_points) return table[i].xi;
+	}
+	return 0.0;
+}
+
+static void vlx_publish_cpcm(const vlx_t* vlx, hid_t scf_handle) {
+	if (!h5_link_exists(scf_handle, "cpcm_grid_points") || !h5_link_exists(scf_handle, "cpcm_q")) {
+		return;
+	}
+	md_system_t* sys = vlx->sys;
+	const size_t num_atoms = vlx->number_of_atoms;
+
+	size_t dim[2] = {0};
+	if (h5_read_dataset_dims(dim, 2, scf_handle, "cpcm_grid_points") != 2 || dim[1] != 3 || dim[0] == 0 || num_atoms == 0) {
+		MD_LOG_ERROR("VeloxChem: scf/cpcm_grid_points is not one 3-vector per point; the C-PCM cavity is not read");
+		return;
+	}
+	const size_t count = dim[0];
+
+	md_temp_scope_t temp = md_temp_begin_avoid(vlx->arena);
+	md_double3_t* center = md_temp_alloc_array(temp, md_double3_t, count);
+	md_double3_t* normal = md_temp_alloc_array(temp, md_double3_t, count);
+	double* charge    = md_temp_alloc_array(temp, double, count);
+	double* zeta      = md_temp_alloc_array(temp, double, count);
+	double* weight    = md_temp_alloc_array(temp, double, count);
+	double* switching = md_temp_alloc_array(temp, double, count);
+	double* area      = md_temp_alloc_array(temp, double, count);
+	double* sigma     = md_temp_alloc_array(temp, double, count);
+	uint32_t* atom    = md_temp_alloc_array(temp, uint32_t, count);
+	double* radius    = md_temp_alloc_array(temp, double, num_atoms);
+	double* sum       = md_temp_alloc_array(temp, double, num_atoms);
+	uint32_t* num     = md_temp_alloc_array(temp, uint32_t, num_atoms);
+
+	if (!h5_read_dataset_data(center, count * 3, scf_handle, H5T_NATIVE_DOUBLE, "cpcm_grid_points") ||
+	    !h5_read_dataset_data(charge, count,     scf_handle, H5T_NATIVE_DOUBLE, "cpcm_q") ||
+	    !h5_read_dataset_data(zeta,   count,     scf_handle, H5T_NATIVE_DOUBLE, "cpcm_zetas")) {
+		MD_LOG_ERROR("VeloxChem: the C-PCM points are incomplete (grid points, charges, exponents); the cavity is not read");
+		goto done;
+	}
+
+	double scaling = 0.0, epsilon = 0.0, x = 0.0, level_atom = 0.0, level_h = 0.0;
+	h5_read_dataset_data(&scaling,    1, scf_handle, H5T_NATIVE_DOUBLE, "cpcm_radii_scaling");
+	h5_read_dataset_data(&epsilon,    1, scf_handle, H5T_NATIVE_DOUBLE, "cpcm_epsilon");
+	h5_read_dataset_data(&x,          1, scf_handle, H5T_NATIVE_DOUBLE, "cpcm_x");
+	h5_read_dataset_data(&level_atom, 1, scf_handle, H5T_NATIVE_DOUBLE, "cpcm_grid_per_sphere/0");
+	h5_read_dataset_data(&level_h,    1, scf_handle, H5T_NATIVE_DOUBLE, "cpcm_grid_per_sphere/1");
+
+	// To the system's units, Angstrom, as the atoms are
+	const double b = BOHR_TO_ANGSTROM;
+	for (size_t j = 0; j < count; ++j) {
+		center[j].x *= b; center[j].y *= b; center[j].z *= b;
+		zeta[j] /= b;
+	}
+
+	// The atom of each point: the sphere it lies on. Taken with the table's radii times the scaling, then again with
+	// the radii of the points so found, which are the run's whatever its table or custom radii were
+	for (size_t i = 0; i < num_atoms; ++i) {
+		radius[i] = (scaling > 0.0 ? scaling : 1.2) * md_atomic_number_vdw_radius((md_atomic_number_t)vlx->atomic_numbers[i]);
+	}
+	double worst = 0.0;
+	for (int pass = 0; pass < 2; ++pass) {
+		for (size_t i = 0; i < num_atoms; ++i) { sum[i] = 0.0; num[i] = 0; }
+		worst = 0.0;
+		for (size_t j = 0; j < count; ++j) {
+			double best = HUGE_VAL, best_d = 0.0;
+			uint32_t best_i = 0;
+			for (size_t i = 0; i < num_atoms; ++i) {
+				const md_double3_t a = vlx->atom_coordinates[i];
+				const double dx = center[j].x - a.x, dy = center[j].y - a.y, dz = center[j].z - a.z;
+				const double d = sqrt(dx*dx + dy*dy + dz*dz);
+				const double r = fabs(d - radius[i]);
+				if (r < best) { best = r; best_d = d; best_i = (uint32_t)i; }
+			}
+			atom[j] = best_i;
+			sum[best_i] += best_d;
+			num[best_i] += 1;
+			worst = MD_MAX(worst, best);
+		}
+		for (size_t i = 0; i < num_atoms; ++i) {
+			if (num[i]) radius[i] = sum[i] / num[i];
+		}
+	}
+	// An atom without points is buried: the radius of its element where some atom of it has points, else the table's
+	for (size_t i = 0; i < num_atoms; ++i) {
+		if (num[i]) continue;
+		for (size_t k = 0; k < num_atoms; ++k) {
+			if (num[k] && vlx->atomic_numbers[k] == vlx->atomic_numbers[i]) { radius[i] = radius[k]; break; }
+		}
+	}
+	if (worst > 1e-3) {
+		MD_LOG_INFO("VeloxChem: a C-PCM point lies %.2g Angstrom off the sphere of its atom", worst);
+	}
+
+	// The weights, the switching, the areas and the normals
+	{
+		double worst_w = 0.0;
+		for (size_t j = 0; j < count; ++j) {
+			const uint32_t i = atom[j];
+			const md_double3_t a = vlx->atom_coordinates[i];
+			const double R = radius[i];
+			const double xi = vlx_cpcm_xi(vlx->atomic_numbers[i] == 1 ? level_h : level_atom);
+			weight[j] = (xi > 0.0 && zeta[j] > 0.0) ? (xi / (R * zeta[j])) * (xi / (R * zeta[j])) : 0.0;
+			double F = 1.0;
+			for (size_t k = 0; k < num_atoms; ++k) {
+				if (k == i) continue;
+				const md_double3_t c = vlx->atom_coordinates[k];
+				const double dx = center[j].x - c.x, dy = center[j].y - c.y, dz = center[j].z - c.z;
+				const double d = sqrt(dx*dx + dy*dy + dz*dz);
+				F *= 1.0 - 0.5 * (erf(zeta[j] * (radius[k] - d)) + erf(zeta[j] * (radius[k] + d)));
+			}
+			switching[j] = F;
+			area[j] = weight[j] * R * R * F;
+			sigma[j] = area[j] > 0.0 ? charge[j] / area[j] : 0.0;
+			const double inv = R > 0.0 ? 1.0 / R : 0.0;
+			normal[j] = (md_double3_t){ (center[j].x - a.x) * inv, (center[j].y - a.y) * inv, (center[j].z - a.z) * inv };
+			worst_w = MD_MAX(worst_w, weight[j]);
+		}
+		if (worst_w == 0.0) {
+			MD_LOG_INFO("VeloxChem: the C-PCM grid level is not one of VeloxChem's; the points' areas are not known");
+		}
+	}
+
+	{
+		const md_unit_t ang = md_unit_angstrom();
+		const md_unit_t e   = md_unit_elementary_charge();
+		const md_attribute_flags_t ext = MD_ATTRIBUTE_FLAG_EXTENSIVE;
+		double A = 0.0, Q = 0.0;
+		for (size_t j = 0; j < count; ++j) { A += area[j]; Q += charge[j]; }
+
+		md_qm_publish_vec3_series(sys, MD_STR_LIT("vlx/scf/cpcm/tessera/coordinate"), MD_STR_LIT("Tessera Coordinate"), ang, center, count);
+		md_qm_publish_vec3_series(sys, MD_STR_LIT("vlx/scf/cpcm/tessera/normal"), MD_STR_LIT("Tessera Normal"), md_unit_none(), normal, count);
+		md_qm_publish_series_ex(sys, MD_STR_LIT("vlx/scf/cpcm/tessera/charge"), MD_STR_LIT("Surface Charge"), e, charge, count, ext,
+			MD_STR_LIT("The charge q_j the polarized solvent puts on the cavity at the tessera, smeared as a Gaussian: its potential is "
+			           "q_j erf(ζ_j r) / r. Opposite in sign to the molecule's potential there. A total for the tessera: its pattern "
+			           "follows the areas (Surface Charge Density is the density of it)."));
+		md_qm_publish_series_ex(sys, MD_STR_LIT("vlx/scf/cpcm/tessera/charge_density"), MD_STR_LIT("Surface Charge Density"), md_unit_div(e, md_unit_pow(ang, 2)), sigma, count, MD_ATTRIBUTE_FLAG_PRINCIPAL,
+			MD_STR_LIT("The solvent's polarization charge per area at the tessera, σ_j = q_j / a_j: negative where the molecule's "
+			           "potential on the cavity is positive, positive where it is negative, as a conductor's would be, scaled by "
+			           "(ε - 1) / (ε + x)."));
+		md_qm_publish_series_ex(sys, MD_STR_LIT("vlx/scf/cpcm/tessera/area"), MD_STR_LIT("Tessera Area"), md_unit_pow(ang, 2), area, count, ext | MD_ATTRIBUTE_FLAG_SAMPLING,
+			MD_STR_LIT("The area a_j of the tessera: its Lebedev weight times its sphere's radius squared times its switching. Sums to "
+			           "the cavity's area."));
+		md_qm_publish_series_ex(sys, MD_STR_LIT("vlx/scf/cpcm/tessera/zeta"), MD_STR_LIT("Exponent ζ"), md_unit_inv(ang), zeta, count, MD_ATTRIBUTE_FLAG_SAMPLING,
+			MD_STR_LIT("The exponent ζ_j of the tessera's Gaussian charge, (ζ_j² / π)^(3/2) exp(-ζ_j² |r - r_j|²): ξ / (R sqrt(w_j)), "
+			           "narrower for a smaller tessera."));
+		md_qm_publish_series_ex(sys, MD_STR_LIT("vlx/scf/cpcm/tessera/lebedev_weight"), MD_STR_LIT("Lebedev Weight"), md_unit_none(), weight, count, MD_ATTRIBUTE_FLAG_SAMPLING,
+			MD_STR_LIT("The tessera's Lebedev weight w_j, the solid angle of its point: 4π over a whole sphere."));
+		md_qm_publish_series_ex(sys, MD_STR_LIT("vlx/scf/cpcm/tessera/switching"), MD_STR_LIT("Switching"), md_unit_none(), switching, count, MD_ATTRIBUTE_FLAG_SAMPLING,
+			MD_STR_LIT("The tessera's switching F_j: 1 in the open, falling to 0 as the point goes into another atom's sphere, which "
+			           "makes its charge and area vanish smoothly there."));
+		md_qm_publish_column(sys, MD_STR_LIT("vlx/scf/cpcm/tessera/atom_index"), MD_STR_LIT("Tessera Atom"), md_unit_none(), MD_ATTRIBUTE_TYPE_U32, atom, sizeof(uint32_t), count);
+		md_attributes_replace(&sys->attributes, &(md_attribute_desc_t){
+			.path        = MD_STR_LIT("vlx/scf/cpcm/sphere_radius"),
+			.format      = {.type = MD_ATTRIBUTE_TYPE_F64, .components = 1, .rank = 1, .shape = { (uint32_t)num_atoms }},
+			.unit        = ang,
+			.label       = MD_STR_LIT("Cavity Sphere Radius"),
+			.description = MD_STR_LIT("The radius of the cavity's sphere about each atom, as its tesserae lie: the radii scaling times "
+			                          "the atom's van der Waals radius (or the run's own radius). What a VdW Surface of the cavity is made of."),
+			.data        = radius,
+			.byte_size   = num_atoms * sizeof(double),
+		});
+
+		md_qm_publish_scalar(sys, MD_STR_LIT("vlx/scf/cpcm/area"), MD_STR_LIT("Cavity Area"), md_unit_pow(ang, 2), A);
+		md_qm_publish_scalar(sys, MD_STR_LIT("vlx/scf/cpcm/total_charge"), MD_STR_LIT("Total Surface Charge"), e, Q);
+		if (epsilon > 0.0) md_qm_publish_scalar(sys, MD_STR_LIT("vlx/scf/cpcm/epsilon"), MD_STR_LIT("Dielectric Constant"), md_unit_none(), epsilon);
+		md_qm_publish_scalar(sys, MD_STR_LIT("vlx/scf/cpcm/x"), MD_STR_LIT("x"), md_unit_none(), x);
+		if (scaling > 0.0) md_qm_publish_scalar(sys, MD_STR_LIT("vlx/scf/cpcm/radius_scale"), MD_STR_LIT("Radii Scaling"), md_unit_none(), scaling);
+		if (level_atom > 0.0) md_qm_publish_scalar(sys, MD_STR_LIT("vlx/scf/cpcm/num_lebedev_points"), MD_STR_LIT("Lebedev Points per Sphere"), md_unit_count(), level_atom);
+		if (level_h > 0.0) md_qm_publish_scalar(sys, MD_STR_LIT("vlx/scf/cpcm/num_lebedev_points_h"), MD_STR_LIT("Lebedev Points per Hydrogen"), md_unit_count(), level_h);
 	}
 
 done:
