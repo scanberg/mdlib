@@ -1738,6 +1738,31 @@ SplineFrame spline_section_read(float4* q) {
     return f;
 }
 
+// A piece from its two sections (spline_hit_range<1>'s): each test loads
+// what it reads when it runs, rather than both ends' frames held whole
+// across the six tests (128 registers in spline_fs: 72 without the faces).
+// The same expressions as the frames' path, to the bit.
+float3 spline_sec_corner(float4* s, int side, uint ni, float a, float rr) {
+    float3 c = s[0].xyz;
+    float3 e = side == 0 ? c : side > 0 ? c + s[1].xyz * a : c - s[1].xyz * a;
+    return e + normalize(s[ni].xyz) * rr;
+}
+void spline_sec_face(Ray r, inout SplineHit h, float4* s0, float4* s1, int sa, uint na, int sb, uint nb, float a0, float a1, float r0, float r1) {
+    spline_take_face(r, h, spline_sec_corner(s0, sa, na, a0, r0), spline_sec_corner(s0, sb, nb, a0, r0),
+                     spline_sec_corner(s1, sa, na, a1, r1), spline_sec_corner(s1, sb, nb, a1, r1),
+                     s0[na].xyz, s0[nb].xyz, s1[na].xyz, s1[nb].xyz);
+}
+void spline_sec_piece(Ray r, inout SplineHit h, float4* s0, float4* s1, float a0, float a1, float r0, float r1, float du, uint ends) {
+    spline_take_rim(r, h, s0[0].xyz + s0[1].xyz * a0, s1[0].xyz + s1[1].xyz * a1, r0, r1, s0[2].xyz, s1[2].xyz, du, ends);
+    if (a0 > 0.0 || a1 > 0.0) {
+        spline_take_rim(r, h, s0[0].xyz - s0[1].xyz * a0, s1[0].xyz - s1[1].xyz * a1, r0, r1, s0[3].xyz, s1[3].xyz, du, ends);
+        spline_sec_face(r, h, s0, s1,  1, 4u, 0, 5u, a0, a1, r0, r1);     // fp, fc
+        spline_sec_face(r, h, s0, s1,  0, 5u, -1, 6u, a0, a1, r0, r1);    // fc, fm
+        spline_sec_face(r, h, s0, s1,  1, 7u, 0, 8u, a0, a1, r0, r1);     // bp, bc
+        spline_sec_face(r, h, s0, s1,  0, 8u, -1, 9u, a0, a1, r0, r1);    // bc, bm
+    }
+}
+
 // SEC: the frames at the pieces' ends from the part's sections (sec:
 // SPLINE_SECTION float4 a piece's end, 0 .. pieces) rather than made here.
 // Generic, so that a shader holds one of the two: with both, spline_fs kept
@@ -1777,7 +1802,10 @@ SplineHit spline_hit_range<let SEC : int>(Ray r, SplinePart sp, uint pieces, uin
         bool   have1 = false;
         SplineFrame f1;
         f1.c = f1.w = f1.n = f1.fp = f1.fc = f1.fm = f1.bp = f1.bc = f1.bm = f1.tp = f1.tm = float3(0.0);
-        if (hh >= 0.0 && (h.t < 0.0 || tc - bb - sqrt(hh) < h.t)) {
+        if (SEC != 0 && hh >= 0.0 && (h.t < 0.0 || tc - bb - sqrt(hh) < h.t)) {
+            uint ends = (k == 1u ? sp.caps & 1u : 0u) | (k == pieces ? sp.caps & 2u : 0u);
+            spline_sec_piece(r, h, sec + SPLINE_SECTION * (k - 1u), sec + SPLINE_SECTION * k, a0, a1, r0, r1, du, ends);
+        } else if (SEC == 0 && hh >= 0.0 && (h.t < 0.0 || tc - bb - sqrt(hh) < h.t)) {
             if (!have0) {
                 f0 = SEC != 0 ? spline_section_read(sec + SPLINE_SECTION * (k - 1u))
                              : spline_frame(sp, spline_piece_u(sp, k - 1u, pieces), a0, au, lerp(sp.ru0, sp.ru1, float(k - 1u) / float(pieces)));
