@@ -427,6 +427,7 @@ static const uint C_SECT       = 153;  // the spline parts' sections asked for (
 static const uint C_HWSF1      = 154;  // the boxes of the parts without sections (hw2f), phase 1
 static const uint C_HWSF2      = 155;  // and phase 2
 static const uint C_ICMDSF     = 156;  // md_gpu_draw_indexed_cmd_t of hw2f [phase - 1]: 156..165
+static const uint C_SECT_P1    = 166;  // C_SECT after phase 1's records (finalize): spline_sections' ranges
 static const uint C_CTILES     = 152;  // the compute raster's tiles listed (Lists.ctiles)
 static const uint C_ZRANGE     = 316;  // phase 1's visible clusters' view depths (spl_order): ~nearest (max), farthest (max)
 static const uint SPLINE_BUCKETS = 256u;   // at most (spl_order)
@@ -3456,13 +3457,12 @@ void spline_records(uint3 tid : SV_DispatchThreadID, uint gi : SV_GroupIndex) {
             spline_record_write(L, i, bx, sl, sxy, n, g.st, sp);
             // the frames at its pieces' ends, where the buffer holds them (C_SECT counts the asked: md_render.c
             // grows the buffer to the count of a frame before); r[3].w: the first, ~0 for none
+            // (spline_sections makes them, a thread each: here each slot's owner, in its first float4's w, ~0 for
+            // the slots of a part that does not fit)
             uint base = ((Atomic<uint>*)(counters + C_SECT))->add(n + 1u);
-            if (base + n + 1u <= L.sect_cap) {
-                float au = spline_width_rate(sp);
-                for (uint k = 0u; k <= n; ++k) spline_section_write(L.hw2s + SPLINE_SECTION * (base + k), spline_piece_frame(sp, k, n, au));
-            } else {
-                base = ~0u;
-            }
+            bool held = base + n + 1u <= L.sect_cap;
+            for (uint k = 0u; k <= n && base + k < L.sect_cap; ++k) L.hw2s[SPLINE_SECTION * (base + k)].w = asfloat(held ? i : ~0u);
+            if (!held) base = ~0u;
             L.hw2b[SPLINE_RECORD * i + 3u].w = asfloat(base);
             ng = spline_groups(v, n);
             if (base == ~0u) {
@@ -3484,6 +3484,31 @@ void spline_records(uint3 tid : SV_DispatchThreadID, uint gi : SV_GroupIndex) {
             uint ig    = wave_reserve(counters + (phase == 2u ? C_HWSG2 : C_HWSG1), ng);
             for (uint j = 0u; j < ng; ++j) L.hw2g[gbase + ig + j] = (i << 4) | j;
         }
+    }
+}
+
+// The sections spline_records asked for, a thread each (a part's n + 1 in
+// one lane, in turn, took it 1.6 ms of 6NCL's whole cartoon on the GTX 1060):
+// phase a.mode's, [0, C_SECT_P1) or [C_SECT_P1, C_SECT), those the buffer
+// holds. A slot's owner (its first float4's w) is its record; ~0: none.
+[shader("compute")]
+[numthreads(64, 1, 1)]
+void spline_sections(uint3 tid : SV_DispatchThreadID) {
+    Args  a = MD_ARGS;
+    Lists L = lists_at(a.lists);
+    uint* counters = L.counters;
+    uint  cap = L.sect_cap;
+    uint  lo  = a.mode == 2u ? min(counters[C_SECT_P1], cap) : 0u;
+    uint  hi  = min(a.mode == 2u ? counters[C_SECT] : counters[C_SECT_P1], cap);
+    for (uint q = lo + tid.x; q < hi; q += 64u * SPLINE_RECORD_GROUPS) {
+        float4* sq = L.hw2s + SPLINE_SECTION * q;
+        uint    i  = asuint(sq[0].w);
+        if (i == ~0u) continue;
+        float4* rc = L.hw2b + SPLINE_RECORD * i;
+        uint    n  = asuint(rc[0].w);
+        uint    k  = q - asuint(rc[3].w);
+        SplinePart sp = spline_record_part(L, i);
+        spline_section_write(sq, spline_piece_frame(sp, k, n, spline_width_rate(sp)));
     }
 }
 
@@ -3529,6 +3554,7 @@ void finalize(uint3 tid : SV_DispatchThreadID) {
         return;
     }
     uint phase = mode == 12u ? 1u : 2u;
+    if (phase == 1u) c[C_SECT_P1] = c[C_SECT];     // spline_sections' ranges
     if (phase == 1u && a.vd.spl_order != 0u) {
         // the spline boxes by depth: where each bucket starts, their count,
         // and a thread a part to put them there (spline_order)

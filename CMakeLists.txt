@@ -860,7 +860,7 @@ if (MD_ENABLE_GPU)
     TARGET    mdlib
     NAMESPACE md_shader
     SOURCE    ${CMAKE_CURRENT_SOURCE_DIR}/src/shaders/render/md_render.slang
-    ENTRIES   refit refit_heavy cull_clusters cull cull_heavy finalize joints raster_small hiz_reduce resolve resolve_heavy resolve_poly resolve_small resolve_layers spline_order spline_records mask_visible export_targets pick
+    ENTRIES   refit refit_heavy cull_clusters cull cull_heavy finalize joints raster_small hiz_reduce resolve resolve_heavy resolve_poly resolve_small resolve_layers spline_order spline_records spline_sections mask_visible export_targets pick
     VERTEX    sphere_vs capsule_vs spline_vs polygon_vs triangle_vs merge_vs
     FRAGMENT  sphere_fs sphere_mask_fs sphere_kb_fs sphere_kb2_fs sphere_depth_fs capsule_fs capsule_mask_fs capsule_kb_fs capsule_kb2_fs capsule_depth_fs spline_fs spline_mask_fs spline_depth_fs spline_full_fs spline_full_depth_fs polygon_fs polygon_mask_fs polygon_depth_fs triangle_fs triangle_mask_fs triangle_kb_fs triangle_kb2_fs merge_fs merge_depth_fs
   )
