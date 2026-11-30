@@ -16,7 +16,7 @@
 #include <gto_iso_gpu_shaders.inl>
 
 // BENCHMARK (temporary, branch gto-iso-gpu-opt): which round of changes this is, in every profile report
-#define ISOG_REVISION "r55 (the D form past 65535 AOs; r54: densities given as their tiles alone, md_gto_iso_field_create_dmat: the D form only, from their tiles on the device; r53: the D form one kernel pair: eight waves, the lookups staged (r51's 3); r52: the octree D form's row AO clamped; r50: no factorization slack, densities as products only; r49: a density's tiles given with its field: read where they are as the set's only matrix, else copied; r47: the D form in tiles only)"
+#define ISOG_REVISION "r56 (LOL and ELF of tiles in the D form: iso_dloc_corners, iso_dloc_vertices; r55: the D form past 65535 AOs; r54: densities given as their tiles alone, md_gto_iso_field_create_dmat: the D form only, from their tiles on the device; r53: the D form one kernel pair: eight waves, the lookups staged (r51's 3); r52: the octree D form's row AO clamped; r50: no factorization slack, densities as products only; r49: a density's tiles given with its field: read where they are as the set's only matrix, else copied; r47: the D form in tiles only)"
 
 typedef struct isog_shell_t {        // mirrors IsoShell
     md_gpu_float4 c;
@@ -80,6 +80,7 @@ enum {
     ISOG_K_DROWS,
     ISOG_K_PLOAD, ISOG_K_PSTORE,
     ISOG_K_COMP_CORNERS, ISOG_K_COMP_VERTS,
+    ISOG_K_DLOC_CORN, ISOG_K_DLOC_VERT,
     ISOG_K_COUNT
 };
 
@@ -252,6 +253,8 @@ static bool isog_kernels_make(void) {
         md_shader_gto_iso_gpu_iso_points_store_kernel(),
         md_shader_gto_iso_gpu_iso_comp_corners_kernel(),
         md_shader_gto_iso_gpu_iso_comp_vertices_kernel(),
+        md_shader_gto_iso_gpu_iso_dloc_corners_kernel(),
+        md_shader_gto_iso_gpu_iso_dloc_vertices_kernel(),
     };
     for (int i = 0; i < ISOG_K_COUNT; ++i) {
         if (!isog_k[i]) isog_k[i] = md_gpu_kernel_create(isog_device, &d[i]);
@@ -940,6 +943,34 @@ static const char* isog_set_build(md_gto_iso_gpu_set_t* set, md_gpu_stream_t str
     return NULL;
 }
 
+// A set of one composite field (LOL, ELF) of densities given as their tiles: a set of the densities in the D form,
+// spin s's as fields 1 + s K .. 1 + s K + K - 1 (K = 2, LOL: rho, tau; 5, ELF: rho, tau, grad rho), each part made of
+// its spin's tiles by the localization kernels (iso_dloc_corners, iso_dloc_vertices), field 0 the composite (its
+// root box the composite's: iso_composite_surface_box). The densities need their tiles on the device
+// (md_gto_iso_field_set_gpu_dmat), both spins in one pattern.
+static md_gto_iso_gpu_set_t* isog_set_create_comp_dmat(md_gpu_stream_t stream, const md_gto_iso_field_t* field, struct md_allocator_i* alloc) {
+    const iso_composite_t* c = field->f.comp;
+    const uint32_t K = c->kind == ISO_COMP_ELF ? 5u : 2u, ns = (uint32_t)c->num_spins;
+    const md_gto_iso_field_t* parts[MD_GTO_ISO_GPU_MAX_FIELDS];
+    parts[0] = c->owned[0];
+    for (uint32_t s = 0; s < ns; ++s) for (uint32_t k = 0; k < K; ++k) parts[1 + s * K + k] = c->owned[2 * s];
+    const iso_density_t* d = c->rho[0]->dens;
+    md_gto_iso_gpu_set_t* set = md_gto_iso_gpu_set_create(stream, &d->dbasis, d->dxyz, 0, parts, 1 + K * ns, alloc);
+    if (!set) return NULL;
+    if (!set->factorless || set->num_dmat != ns) {
+        MD_LOG_ERROR("md_gto_iso_gpu_set_create: LOL or ELF of tiles: the densities' set is not of their %u matrices in the D form", ns);
+        md_gto_iso_gpu_set_destroy(stream, set);
+        return NULL;
+    }
+    set->comp_kind = (uint32_t)c->kind;
+    set->comp_spins = ns;
+    set->comp_rho_min = c->rho_min;
+    set->comp_d_min = c->d_min;
+    set->host[0] = field->f;
+    for (uint32_t k = 1; k < set->num_fields; ++k) set->host[k] = (iso_field_t){0};
+    return set;
+}
+
 // A set of one composite field (LOL, ELF): its parts (isog_comp_layout) as fields 1 .., over the union of the
 // density's basis and tau's, the composite field 0
 static md_gto_iso_gpu_set_t* isog_set_create_comp(md_gpu_stream_t stream, const md_gto_iso_field_t* field, struct md_allocator_i* alloc) {
@@ -1012,7 +1043,9 @@ md_gto_iso_gpu_set_t* md_gto_iso_gpu_set_create(md_gpu_stream_t stream, const md
         if (fields[k]->f.comp && num_fields > 1) { MD_LOG_ERROR("md_gto_iso_gpu_set_create: field %u is a composite (md_gto_iso_field_create_lol, _elf), which must be the set's only field", k); return NULL; }
     }
     // a composite brings its own bases (its fields'), so basis and atom_xyz may be NULL for it
-    if (fields[0]->f.comp) return isog_set_create_comp(stream, fields[0], alloc);
+    if (fields[0]->f.comp) {
+        return fields[0]->f.comp->tau[0] ? isog_set_create_comp(stream, fields[0], alloc) : isog_set_create_comp_dmat(stream, fields[0], alloc);
+    }
     if (!basis || !atom_xyz) {
         MD_LOG_ERROR("md_gto_iso_gpu_set_create: invalid arguments (no basis)");
         return NULL;
@@ -1985,13 +2018,15 @@ static void isog_job_step(md_gto_iso_gpu_job_t* j) {
             const int kw = isog_wide_corners(set, nfn);
             const bool wide = !one && !cdform && kw >= 0;
             const bool gemm = !one;
-            const int kc = one ? ISOG_K_CLIST_F1V4 : cdform ? ISOG_K_DCORN : wide ? kw : isog_tiled_corners(nfn);
+            // a composite in the D form: its parts per spin (iso_dloc_corners), 32 points per group
+            const bool cloc = cdform && set->comp_kind != 0;
+            const int kc = cloc ? ISOG_K_DLOC_CORN : one ? ISOG_K_CLIST_F1V4 : cdform ? ISOG_K_DCORN : wide ? kw : isog_tiled_corners(nfn);
             if (!isog_have(kc)) { isog_job_fail(j, "md_gto_iso_gpu_extract: a corner kernel is missing"); break; }
             isog_args_t ac = a;
             ac.count_in = a.counters + sizeof(uint32_t) * 5;
             ac.cap = 0;
             ac.grid_mul = 1;
-            ac.grid_div = wide ? 64 : gemm ? 128 : 256;
+            ac.grid_div = cloc ? 32 : wide ? 64 : gemm ? 128 : 256;
             {   // in chunks when the job is long: the points expected (about 70 a brick evaluated in full, as the
                 // profile counts them; a brick's corners in the flood's first pass), the progress spread over them
                 const uint32_t nbp = !flood ? nkept : pass == 0 ? nb : pass == 1 ? j->next : j->next;
@@ -2009,6 +2044,7 @@ static void isog_job_step(md_gto_iso_gpu_job_t* j) {
                 case ISOG_K_GCORN_F16:  fc = 16; kn = "corners (gemm f16)"; break;
                 case ISOG_K_GCORN_F32:  fc = 32; kn = "corners (gemm f32)"; break;
                 case ISOG_K_DCORN:     fc = 0;  kn = "corners (dform)"; break;
+                case ISOG_K_DLOC_CORN: fc = 0;  kn = "corners (dform, LOL/ELF parts)"; break;
                 case ISOG_K_GCORN_W128: fc = 128; kn = "corners (gemm w128)"; break;
                 case ISOG_K_GCORN_W192: fc = 192; kn = "corners (gemm w192)"; break;
                 case ISOG_K_GCORN_Y256: fc = 256; kn = "corners (gemm y256)"; break;
@@ -2230,7 +2266,10 @@ static void isog_job_step(md_gto_iso_gpu_job_t* j) {
                 // canonical sets of more than 64 functions, 16 per group; or the D form
                 const isog_vkernel_t vk = isog_vertex_kernel(set, a.dform != 0u, true);
                 const bool one = vk.k == ISOG_K_PROJ1;
-                if (!isog_have(vk.k)) { isog_job_fail(j, "md_gto_iso_gpu_extract: an evaluation kernel is missing"); break; }
+                if (!isog_have(vk.k) || (set->comp_kind && v.dform && !isog_have(ISOG_K_DLOC_VERT))) {
+                    isog_job_fail(j, "md_gto_iso_gpu_extract: an evaluation kernel is missing");
+                    break;
+                }
                 md_gpu_kernel_t k_eval = isog_k[vk.k];
                 isog_used(vk.k);
                 // the evaluation's groups (0: a thread per vertex)
@@ -2268,7 +2307,14 @@ static void isog_job_step(md_gto_iso_gpu_job_t* j) {
                     for (uint32_t it = 0; it <= iters; ++it) {
                         uint32_t act, grp;
                         isog_prof_active(s, v.vdone, nv, &act, &grp);
-                        if (nparts) {
+                        if (nparts && v.dform) {
+                            // a composite in the D form: every part per spin, with its gradient, into vsub (8
+                            // vertices per group), then field 0's from them
+                            MD_GPU_LAUNCH(s, isog_k[ISOG_K_DLOC_VERT], isog_groups((nv + 7u) / 8u), v);
+                            isog_used(ISOG_K_DLOC_VERT);
+                            MD_GPU_LAUNCH(s, isog_k[ISOG_K_COMP_VERTS], md_gpu_grid_for(isog_k[ISOG_K_COMP_VERTS], nv, 1, 1), v);
+                            isog_used(ISOG_K_COMP_VERTS);
+                        } else if (nparts) {
                             // a composite: each part's values into its own vsub, then field 0's from them
                             for (uint32_t pt = 0; pt < nparts; ++pt) {
                                 isog_args_t vp = v;

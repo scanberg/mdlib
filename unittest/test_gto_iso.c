@@ -5437,6 +5437,137 @@ UTEST(gto_iso_gpu_lib, density_as_tiles) {
 // local lists' and the tiles' map past 16 bits. On the GPU: a set of it (the D form only), its values at the last
 // copy's points those of amide's density at the same points of amide; its mesh N times amide's alone (the copies one
 // lattice step apart: the same cells around each).
+// LOL and ELF of densities given as their tiles (md_gto_iso_field_create_lol, _elf with tau NULL): on the CPU their
+// values those of the products' composites, to the tiles' cutoff; on the GPU in the D form (the parts by
+// iso_dloc_corners and iso_dloc_vertices), meshes closed, of as many vertices as the products' composite's within
+// what the cutoff moves, and on its surface. Closed shells (the total), and two spins (alpha twice, as
+// composite_matches_cpu takes them).
+UTEST(gto_iso_gpu_lib, composite_of_tiles) {
+    typedef struct { const char* file; int elf; double h, iso; bool open; } ccase_t;
+    static const ccase_t cases[] = {
+        {"h2o.h5",   0, 0.2,  0.6, false},
+        {"amide.h5", 0, 0.25, 0.6, false},
+        {"h2o.h5",   1, 0.2,  0.8, false},
+        {"amide.h5", 1, 0.25, 0.8, false},
+        {"h2o.h5",   0, 0.2,  0.6, true},
+        {"h2o.h5",   1, 0.2,  0.8, true},
+    };
+    iso_gpu_t g;
+    const bool gpu = iso_gpu_init(&g);
+    if (gpu) md_gto_iso_gpu_initialize(g.dev);
+    md_allocator_i* heap = md_get_heap_allocator();
+    for (int ci = 0; ci < (int)(sizeof(cases) / sizeof(cases[0])); ++ci) {
+        const ccase_t* c = &cases[ci];
+        iso_lol_src_t l;
+        ASSERT_TRUE(iso_lol_src_load_ex(&l, c->file, 1e-6, c->open));
+        md_gto_iso_field_t* ref = c->elf ? l.elf : l.lol;
+        const md_str_t path = c->open ? MD_STR_LIT("orbital/alpha/density") : MD_STR_LIT("orbital/total/density");
+        double *rr = NULL, *rw = NULL;
+        size_t rna = 0;
+        const size_t rn = md_qm_density_orbitals(&rr, &rw, &rna, &l.s.t.sys, path, heap);
+        ASSERT_TRUE(rn > 0);
+        const double cut[2] = { 1.0e-6, 1.0e-10 };
+        for (int ki = 0; ki < 2; ++ki) {
+            md_gto_dmat_t t[2];
+            const int ns = c->open ? 2 : 1;
+            md_gto_iso_field_t* rho[2] = {NULL, NULL};
+            for (int sp = 0; sp < ns; ++sp) {
+                ASSERT_TRUE(md_gto_dmat_init(&t[sp], &(md_gto_dmat_desc_t){ .basis = &l.s.basis, .atom_xyz = l.s.xyz, .cutoff = cut[ki], .margin = 1.0 }, heap));
+                ASSERT_TRUE(md_gto_dmat_build(&t[sp], rr, rna, 1, rw, rn, NULL));
+                rho[sp] = md_gto_iso_field_create_dmat(&l.s.basis, l.s.xyz, 0, &t[sp], true, heap);
+                ASSERT_TRUE(rho[sp] != NULL);
+            }
+            md_gto_gpu_dmat_t up[2] = {NULL, NULL};
+            if (gpu) {
+                for (int sp = 0; sp < ns; ++sp) { up[sp] = md_gto_gpu_dmat_upload(g.s, &t[sp]); md_gto_iso_field_set_gpu_dmat(rho[sp], up[sp]); }
+                md_gpu_stream_sync(g.s);
+            }
+            md_gto_iso_field_t* comp = c->elf ? md_gto_iso_field_create_elf(rho[0], NULL, rho[1], NULL, 1e-6, MD_QM_ELF_D_MIN, heap)
+                                              : md_gto_iso_field_create_lol(rho[0], NULL, rho[1], NULL, 1e-6, heap);
+            ASSERT_TRUE(comp != NULL);
+            EXPECT_TRUE(md_gto_iso_cache_create(comp, &(md_gto_iso_cache_desc_t){.cell_size = c->h, .iso_min = c->iso}, heap) == NULL);
+
+            // on the CPU, at points around the molecule
+            enum { M = 400 };
+            iso_rng_t rng = {0xe1f + (uint64_t)ci};
+            double* pd3 = (double*)malloc(sizeof(double) * 3 * M);
+            float* pts = (float*)malloc(sizeof(float) * 3 * M);
+            iso_dens_points(pd3, M, &l.s, &rng);
+            for (int i = 0; i < 3 * M; ++i) pts[i] = (float)pd3[i];
+            double* va = (double*)malloc(sizeof(double) * M);
+            double* vb = (double*)malloc(sizeof(double) * M);
+            md_gto_iso_field_evaluate(comp, pts, M, 0, va, NULL);
+            md_gto_iso_field_evaluate(ref, pts, M, 0, vb, NULL);
+            double dmax = 0.0;
+            for (int i = 0; i < M; ++i) dmax = fmax(dmax, fabs(va[i] - vb[i]));
+            printf("  %-9s %s%s tiles 1e-%d: CPU max |tiles - products| %.1e\n", c->file, c->elf ? "ELF" : "LOL", c->open ? " (2 spins)" : "", ki ? 10 : 6, dmax);
+            EXPECT_LT(dmax, ki ? 1.0e-5 : 2.0e-3);
+
+            if (gpu) {
+                const md_gto_iso_field_t* fl[1] = {comp};
+                md_gto_iso_gpu_set_t* set = md_gto_iso_gpu_set_create(g.s, NULL, NULL, 0, fl, 1, heap);
+                ASSERT_TRUE(set != NULL);
+                EXPECT_TRUE(set->factorless);
+                EXPECT_EQ((uint32_t)ns, set->num_dmat);
+                const md_gto_iso_field_t* rl[1] = {ref};
+                md_gto_iso_gpu_set_t* rset = md_gto_iso_gpu_set_create(g.s, NULL, NULL, 0, rl, 1, heap);
+                ASSERT_TRUE(rset != NULL);
+                md_gto_iso_gpu_desc_t gd = {.cell_size = c->h, .project_iterations = 8, .relax_iterations = 3};
+                gd.iso[0] = c->iso;
+                md_gto_iso_gpu_mesh_t gm, rm;
+                ASSERT_TRUE(md_gto_iso_gpu_extract(g.s, set, &gd, &gm));
+                ASSERT_TRUE(md_gto_iso_gpu_extract(g.s, rset, &gd, &rm));
+                md_gto_iso_mesh_t hm;
+                ASSERT_TRUE(md_gto_iso_gpu_mesh_read(g.s, &gm, 0, &hm, heap));
+                // its vertices on the products' surface
+                double worst = 0.0, mean = 0.0;
+                const uint32_t nv = hm.sheet_vertex_count[0];
+                double* fv = (double*)malloc(sizeof(double) * (nv + 1));
+                md_gto_iso_field_evaluate(ref, hm.position + 3 * (size_t)hm.sheet_vertex_offset[0], nv, 0, fv, NULL);
+                for (uint32_t i = 0; i < nv; ++i) { worst = fmax(worst, fabs(fv[i] - c->iso)); mean += fabs(fv[i] - c->iso); }
+                mean /= nv ? nv : 1;
+                // the products' own GPU mesh, as projected by their parts' analytic gradients
+                md_gto_iso_mesh_t hr;
+                ASSERT_TRUE(md_gto_iso_gpu_mesh_read(g.s, &rm, 0, &hr, heap));
+                double rworst = 0.0, rmean = 0.0;
+                const uint32_t rnv = hr.sheet_vertex_count[0];
+                double* rv = (double*)malloc(sizeof(double) * (rnv + 1));
+                md_gto_iso_field_evaluate(ref, hr.position + 3 * (size_t)hr.sheet_vertex_offset[0], rnv, 0, rv, NULL);
+                for (uint32_t i = 0; i < rnv; ++i) { rworst = fmax(rworst, fabs(rv[i] - c->iso)); rmean += fabs(rv[i] - c->iso); }
+                rmean /= rnv ? rnv : 1;
+                free(rv);
+                md_gto_iso_mesh_free(&hr);
+                printf("     GPU: %u vertices (products %u), open edges %u, negative sheet %u | |f - iso| at them, by the products: mean %.1e, max %.1e "
+                       "(the products' mesh: mean %.1e, max %.1e)\n", nv, rm.vertex_count_of[0][0], gm.open_edges, hm.sheet_vertex_count[1], mean, worst, rmean, rworst);
+                EXPECT_EQ(0u, gm.open_edges);
+                EXPECT_EQ(0u, hm.sheet_vertex_count[1]);
+                EXPECT_GT(nv, 100u);
+                EXPECT_LT(fabs((double)nv - (double)rm.vertex_count_of[0][0]), (ki ? 0.01 : 0.03) * rm.vertex_count_of[0][0] + 8.0);
+                // as close to the surface as the products' mesh, but for what the cutoff moves the surface
+                EXPECT_LT(mean, 1.5 * rmean + (ki ? 1.0e-5 : 5.0e-4));
+                EXPECT_LT(worst, 1.5 * rworst + (ki ? 1.0e-4 : 5.0e-3));
+                free(fv);
+                md_gto_iso_mesh_free(&hm);
+                md_gto_iso_gpu_mesh_free(g.s, &gm);
+                md_gto_iso_gpu_mesh_free(g.s, &rm);
+                md_gto_iso_gpu_set_destroy(g.s, set);
+                md_gto_iso_gpu_set_destroy(g.s, rset);
+            }
+            free(pd3); free(pts); free(va); free(vb);
+            md_gto_iso_field_destroy(comp);    // and its densities
+            for (int sp = 0; sp < ns; ++sp) {
+                if (up[sp]) md_gto_gpu_dmat_destroy(g.s, up[sp]);
+                md_gto_dmat_free(&t[sp]);
+            }
+        }
+        md_free(heap, rr, sizeof(double) * rn * rna);
+        md_free(heap, rw, sizeof(double) * rn);
+        iso_lol_src_free(&l);
+    }
+    if (gpu) md_gto_iso_gpu_shutdown();
+    iso_gpu_free(&g);
+}
+
 UTEST(gto_iso_gpu_lib, dform_past_65535_aos) {
     iso_dens_src_t s;
     ASSERT_TRUE(iso_dens_src_load(&s, "amide.h5"));

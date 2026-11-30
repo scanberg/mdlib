@@ -1746,7 +1746,60 @@ static void iso_elf_eval(const iso_composite_t* c, const double p[3], int order,
     }
 }
 
+// A composite of densities given as their tiles (tau NULL): each spin's rho, grad rho and tau from its tiles
+// (md_gto_dmat_evaluate) at the n points xyz, and the field's values of them; NaN where that fails
+static void iso_dmat_loc_values(const iso_composite_t* c, const float* xyz, int n, double* val) {
+    double rho[2][7] = {{0}}, gr[2][21] = {{0}}, tau[2][7] = {{0}};
+    for (int s = 0; s < c->num_spins; ++s) {
+        const iso_density_t* d = c->rho[s]->dens;
+        if (!md_gto_dmat_evaluate(rho[s], gr[s], tau[s], d->dmat, &d->dbasis, d->dxyz, 0, xyz, (size_t)n, 0, NULL)) {
+            for (int i = 0; i < n; ++i) val[i] = NAN;
+            return;
+        }
+    }
+    for (int i = 0; i < n; ++i) {
+        double r[2] = {0}, t[2] = {0}, g2[2] = {0};
+        for (int s = 0; s < c->num_spins; ++s) {
+            r[s] = rho[s][i];
+            t[s] = tau[s][i];
+            g2[s] = gr[s][3 * i] * gr[s][3 * i] + gr[s][3 * i + 1] * gr[s][3 * i + 1] + gr[s][3 * i + 2] * gr[s][3 * i + 2];
+        }
+        if (c->kind != ISO_COMP_ELF) {
+            val[i] = iso_lol(c, r, t, NULL, NULL);
+            continue;
+        }
+        // ELF as iso_elf_eval: a closed shell's totals two spins of half of each
+        int ns = c->num_spins;
+        if (ns == 1) { r[0] *= 0.5; t[0] *= 0.5; g2[0] *= 0.25; r[1] = r[0]; t[1] = t[0]; g2[1] = g2[0]; ns = 2; }
+        double rho_sum = 0.0, D = c->d_min > 0.0 ? c->d_min : 0.0, D0 = 0.0;
+        for (int s = 0; s < ns; ++s) {
+            rho_sum += r[s];
+            if (!(r[s] > 0.0)) continue;
+            D0 += ISO_CF_SPIN * pow(r[s], 5.0 / 3.0);
+            const double Ds = t[s] - g2[s] / (8.0 * r[s]);
+            if (Ds > 0.0) D += Ds;
+        }
+        if (!(rho_sum > 0.0) || rho_sum < c->rho_min || !(D0 > 0.0)) { val[i] = 0.0; continue; }
+        const double chi = D / D0;
+        val[i] = 1.0 / (1.0 + chi * chi);
+    }
+}
+
 static void iso_composite_eval(const iso_composite_t* c, const double p[3], int order, double* val, double grad[3]) {
+    if (!c->tau[0]) {
+        // of tiles: the value, and its gradient by central differences (the tiles' AOs have no second derivatives)
+        const double h = 1.0e-4;
+        float q[7][3];
+        for (int k = 0; k < 7; ++k) for (int a = 0; a < 3; ++a) q[k][a] = (float)p[a];
+        for (int a = 0; a < 3 && order >= 1; ++a) { q[1 + 2 * a][a] = (float)(p[a] + h); q[2 + 2 * a][a] = (float)(p[a] - h); }
+        double v[7];
+        iso_dmat_loc_values(c, &q[0][0], order >= 1 ? 7 : 1, v);
+        *val = v[0];
+        if (order >= 1 && grad) {
+            for (int a = 0; a < 3; ++a) grad[a] = (v[1 + 2 * a] - v[2 + 2 * a]) / ((double)q[1 + 2 * a][a] - (double)q[2 + 2 * a][a]);
+        }
+        return;
+    }
     if (c->kind == ISO_COMP_ELF) {
         iso_elf_eval(c, p, order, val, grad);
         return;
@@ -2673,16 +2726,27 @@ md_gto_iso_field_t* md_gto_iso_field_create_dmat(const md_gto_basis_t* basis, co
 md_gto_iso_field_t* md_gto_iso_field_create_lol(const md_gto_iso_field_t* rho_a, const md_gto_iso_field_t* tau_a,
                                                 const md_gto_iso_field_t* rho_b, const md_gto_iso_field_t* tau_b,
                                                 double rho_min, struct md_allocator_i* alloc) {
-    if (!rho_a || !tau_a || (!rho_b) != (!tau_b) || !alloc) {
+    // densities given as their tiles (md_gto_iso_field_create_dmat) bring their own tau and grad rho: no tau
+    const bool tiles = rho_a && rho_a->f.dens && rho_a->f.dens->dmat;
+    if (!rho_a || (!tiles && (!tau_a || (!rho_b) != (!tau_b))) || !alloc) {
         MD_LOG_ERROR("md_gto_iso_field_create_lol: missing argument");
         return NULL;
+    }
+    if (tiles) {
+        const iso_density_t* da = rho_a->f.dens;
+        const iso_density_t* db = rho_b ? rho_b->f.dens : NULL;
+        if (tau_a || tau_b || (rho_b && (!db || !db->dmat || db->num_ao != da->num_ao || db->num_ao_shells != da->num_ao_shells))) {
+            MD_LOG_ERROR("md_gto_iso_field_create_lol: densities given as their tiles take no kinetic energy densities (theirs are the tiles'), and "
+                         "both spins must be of tiles over the same basis");
+            return NULL;
+        }
     }
     if (!(rho_min > 0.0)) {
         MD_LOG_ERROR("md_gto_iso_field_create_lol: rho_min must be positive: the surface lies where the density reaches it");
         return NULL;
     }
     const md_gto_iso_field_t* in[4] = { rho_a, tau_a, rho_b, tau_b };
-    for (int k = 0; k < 4; ++k) {
+    for (int k = 0; k < 4 && !tiles; ++k) {
         if (in[k] && (!in[k]->f.dens || in[k]->f.comp || in[k]->f.dens->num_ao_shells == 0 || in[k]->f.dens->dmat)) {
             MD_LOG_ERROR("md_gto_iso_field_create_lol: the densities and kinetic energy densities must be density fields of products (md_gto_iso_field_create_products)");
             return NULL;
@@ -2693,7 +2757,7 @@ md_gto_iso_field_t* md_gto_iso_field_create_lol(const md_gto_iso_field_t* rho_a,
     c->kind = ISO_COMP_LOL;
     c->num_spins = rho_b ? 2 : 1;
     c->rho[0] = &rho_a->f;
-    c->tau[0] = &tau_a->f;
+    c->tau[0] = tau_a ? &tau_a->f : NULL;
     c->rho[1] = rho_b ? &rho_b->f : NULL;
     c->tau[1] = tau_b ? &tau_b->f : NULL;
     c->rho_min = rho_min;
@@ -2752,6 +2816,11 @@ void md_gto_iso_field_destroy(md_gto_iso_field_t* field) {
     if (field->coeff) md_free(field->alloc, field->coeff, sizeof(double) * (field->num_coeff + 1));
     iso_field_free(&field->f);
     md_free(field->alloc, field, sizeof(*field));
+}
+
+md_gto_iso_field_t* md_gto_iso_field_composite_density(md_gto_iso_field_t* field, int spin) {
+    if (!field || !field->f.comp || spin < 0 || spin >= field->f.comp->num_spins) return NULL;
+    return field->f.comp->owned[2 * spin];
 }
 
 void md_gto_iso_field_set_maxima_at_atoms(md_gto_iso_field_t* field, bool maxima_at_atoms) {
@@ -2840,8 +2909,8 @@ md_gto_iso_cache_t* md_gto_iso_cache_create(const md_gto_iso_field_t* field, con
         MD_LOG_ERROR("md_gto_iso_cache_create: cell_size and iso_min must be positive");
         return NULL;
     }
-    if (field->f.dens && field->f.dens->dmat) {
-        MD_LOG_ERROR("md_gto_iso_cache_create: a density given as its tiles is extracted on the GPU only (md_gto_iso_gpu_set_create)");
+    if ((field->f.dens && field->f.dens->dmat) || (field->f.comp && !field->f.comp->tau[0])) {
+        MD_LOG_ERROR("md_gto_iso_cache_create: a density given as its tiles, or LOL or ELF of them, is extracted on the GPU only (md_gto_iso_gpu_set_create)");
         return NULL;
     }
 
