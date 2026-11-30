@@ -1330,8 +1330,9 @@ void md_gto_iso_gpu_switches_set(const md_gto_iso_gpu_switches_t* in) {
 
 // The revision and the switches the extraction runs with, as one line
 static const char* md_gto_iso_gpu_profile_variant(void) {
-    static char buf[256];
-    snprintf(buf, sizeof(buf), "%s | eval_eps 1e-%d dform %d flood %d", ISOG_REVISION, isog_eval_eps_exp, isog_dform, isog_flood);
+    // the switches first: the revision's history is long, and they must not be cut off with it
+    static char buf[1024];
+    snprintf(buf, sizeof(buf), "dform %d flood %d eval_eps 1e-%d | %s", isog_dform, isog_flood, isog_eval_eps_exp, ISOG_REVISION);
     return buf;
 }
 
