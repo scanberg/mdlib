@@ -1747,7 +1747,9 @@ SplineHit spline_hit_range<let SEC : int>(Ray r, SplinePart sp, uint pieces, uin
     h.t = -1.0;
     h.n = float3(0.0, 0.0, 1.0);
     float       fs = float(k0) / float(pieces);
-    float3      c0 = spline_centre(sp, k0 == 0u ? sp.u0 : spline_piece_u(sp, k0, pieces));
+    // with the sections, the centres too (spline_section's centre is spline_centre's): the fragment then reads
+    // the part's scalars alone, not its five points and axes
+    float3      c0 = SEC != 0 ? sec[SPLINE_SECTION * k0].xyz : spline_centre(sp, k0 == 0u ? sp.u0 : spline_piece_u(sp, k0, pieces));
     float       a0 = k0 == 0u ? sp.a0 : lerp(sp.a0, sp.a1, fs);
     float       r0 = k0 == 0u ? sp.r0 : lerp(sp.r0, sp.r1, fs);
     float       au = spline_width_rate(sp);
@@ -1761,7 +1763,7 @@ SplineHit spline_hit_range<let SEC : int>(Ray r, SplinePart sp, uint pieces, uin
     }
     for (uint k = k0 + 1u; k <= k1; ++k) {
         float  u1 = spline_piece_u(sp, k, pieces);
-        float3 c1 = spline_centre(sp, u1);
+        float3 c1 = SEC != 0 ? sec[SPLINE_SECTION * k].xyz : spline_centre(sp, u1);
         float  a1 = lerp(sp.a0, sp.a1, float(k) / float(pieces));
         float  r1 = lerp(sp.r0, sp.r1, float(k) / float(pieces));
         // the piece's bounding sphere: its chord, widened by the profile
