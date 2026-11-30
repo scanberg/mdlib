@@ -5432,6 +5432,160 @@ UTEST(gto_iso_gpu_lib, density_as_tiles) {
     iso_dens_src_free(&s);
 }
 
+// The D form past 65535 AOs: amide's SCF density in N copies on a lattice 24 bohr apart (66k AOs, 30k shells), its
+// tiles filled from amide's matrix, copy by copy (pairs across copies zero). The AO indices of the far copies take the
+// local lists' and the tiles' map past 16 bits. On the GPU: a set of it (the D form only), its values at the last
+// copy's points those of amide's density at the same points of amide; its mesh N times amide's alone (the copies one
+// lattice step apart: the same cells around each).
+UTEST(gto_iso_gpu_lib, dform_past_65535_aos) {
+    iso_dens_src_t s;
+    ASSERT_TRUE(iso_dens_src_load(&s, "amide.h5"));
+    iso_dens_prod_t ps;
+    iso_dens_products(&ps, &s, ISO_D_SCF);
+    const size_t na = s.num_ao, nat = s.num_atoms, nsh = s.basis.num_shells, npr = s.basis.num_primitives;
+    double* D = (double*)calloc(na * na, sizeof(double));
+    for (size_t t = 0; t < ps.count; ++t) {
+        const double* a = ps.left + t * na;
+        for (size_t i = 0; i < na; ++i) for (size_t j = 0; j < na; ++j) D[i * na + j] += ps.w[t] * a[i] * a[j];
+    }
+    const size_t N = 65536 / na + 2;
+    const double S = 24.0;      // bohr: a multiple of the cell size below
+    md_gto_basis_t big = {0};
+    big.num_shells = (uint32_t)(N * nsh);
+    big.num_primitives = (uint32_t)(N * npr);
+    big.shells = (md_gto_shell_t*)malloc(sizeof(md_gto_shell_t) * big.num_shells);
+    big.alpha = (float*)malloc(sizeof(float) * big.num_primitives);
+    big.coeff = (float*)malloc(sizeof(float) * big.num_primitives);
+    float* xyz = (float*)malloc(sizeof(float) * 3 * N * nat);
+    for (size_t c = 0; c < N; ++c) {
+        const float sx = (float)(S * (double)(c % 9)), sy = (float)(S * (double)((c / 9) % 9)), sz = (float)(S * (double)(c / 81));
+        for (size_t k = 0; k < nsh; ++k) {
+            md_gto_shell_t sh = s.basis.shells[k];
+            sh.atom_idx += (uint32_t)(c * nat);
+            sh.primitive_offset += (uint32_t)(c * npr);
+            big.shells[c * nsh + k] = sh;
+        }
+        memcpy(big.alpha + c * npr, s.basis.alpha, sizeof(float) * npr);
+        memcpy(big.coeff + c * npr, s.basis.coeff, sizeof(float) * npr);
+        for (size_t i = 0; i < nat; ++i) {
+            xyz[3 * (c * nat + i) + 0] = s.xyz[3 * i + 0] + sx;
+            xyz[3 * (c * nat + i) + 1] = s.xyz[3 * i + 1] + sy;
+            xyz[3 * (c * nat + i) + 2] = s.xyz[3 * i + 2] + sz;
+        }
+    }
+    const size_t nao = md_gto_basis_num_ao(&big);
+    ASSERT_EQ(N * na, nao);
+    ASSERT_GT(nao, (size_t)65535);
+    printf("  amide x %zu: %zu AOs, %u shells\n", N, nao, big.num_shells);
+
+    // the tiles: amide's matrix within a copy, zero across
+    md_gto_dmat_t T;
+    ASSERT_TRUE(md_gto_dmat_init(&T, &(md_gto_dmat_desc_t){ .basis = &big, .atom_xyz = xyz, .cutoff = 1.0e-6, .margin = 1.0 }, md_get_heap_allocator()));
+    ASSERT_TRUE(md_gto_dmat_clear(&T));
+    for (uint32_t I = 0; I < T.nt; ++I) {
+        for (uint64_t e = T.row_ptr[I]; e < T.row_ptr[I + 1]; ++e) {
+            const uint32_t J = T.cols[e];
+            for (uint32_t a = 0; a < 16; ++a) for (uint32_t b = 0; b < 16; ++b) {
+                const int32_t i = T.perm[16 * I + a], j = T.perm[16 * J + b];
+                T.tiles[256 * e + 16 * a + b] = (i >= 0 && j >= 0 && (size_t)i / na == (size_t)j / na) ? D[((size_t)i % na) * na + (size_t)j % na] : 0.0;
+            }
+        }
+    }
+    md_gto_iso_field_t* tf = md_gto_iso_field_create_dmat(&big, xyz, 0, &T, true, md_get_heap_allocator());
+    md_gto_iso_field_t* scf = iso_dens_field(&s, &ps);
+    ASSERT_TRUE(tf && scf);
+
+    // points around amide, and the same around the last copy
+    enum { M = 500 };
+    iso_rng_t rng = {0x65536};
+    double* pd3 = (double*)malloc(sizeof(double) * 3 * M);
+    float* p0 = (float*)malloc(sizeof(float) * 3 * M);
+    float* p1 = (float*)malloc(sizeof(float) * 3 * M);
+    iso_dens_points(pd3, M, &s, &rng);
+    const size_t cl = N - 1;
+    const float shift[3] = { (float)(S * (double)(cl % 9)), (float)(S * (double)((cl / 9) % 9)), (float)(S * (double)(cl / 81)) };
+    for (int i = 0; i < M; ++i) for (int c = 0; c < 3; ++c) { p0[3 * i + c] = (float)pd3[3 * i + c]; p1[3 * i + c] = p0[3 * i + c] + shift[c]; }
+    double* rv = (double*)malloc(sizeof(double) * M);
+    double* rg = (double*)malloc(sizeof(double) * 3 * M);
+    md_gto_iso_field_evaluate(tf, p1, M, 0, rv, rg);
+    float* val = (float*)malloc(sizeof(float) * M);
+    float* grad = (float*)malloc(sizeof(float) * 3 * M);
+    for (int i = 0; i < M; ++i) { val[i] = (float)rv[i]; for (int c = 0; c < 3; ++c) grad[3 * i + c] = (float)rg[3 * i + c]; }
+    {
+        const iso_ev_err_t e = iso_ev_compare(scf, p0, 0, M, val, grad, 3);
+        // the copy's atoms at up to 200 bohr in float: their positions within ~1e-5 bohr, which near a nucleus is this
+        printf("  the last copy from its tiles on the CPU, against amide's products: |df| %.1e rel, |dgrad| %.1e rel\n", e.val / e.fmax, e.grad / e.gmax);
+        EXPECT_LT(e.val, 1.0e-4 * e.fmax + 1.0e-5);
+    }
+
+    iso_gpu_t g;
+    if (!iso_gpu_init(&g)) {
+        iso_gpu_free(&g);
+    } else {
+        md_gto_iso_gpu_initialize(g.dev);
+        md_gto_gpu_dmat_t up = md_gto_gpu_dmat_upload(g.s, &T);
+        ASSERT_TRUE(up != NULL);
+        md_gpu_stream_sync(g.s);
+        md_gto_iso_field_set_gpu_dmat(tf, up);
+        md_gto_iso_field_set_maxima_at_atoms(tf, true);
+        const md_gto_iso_field_t* fl[1] = { tf };
+        md_gto_iso_gpu_set_t* set = md_gto_iso_gpu_set_create(g.s, &big, xyz, 0, fl, 1, md_get_heap_allocator());
+        ASSERT_TRUE(set != NULL);
+        EXPECT_TRUE(set->factorless);
+        ASSERT_TRUE(md_gto_iso_gpu_evaluate(g.s, set, (const uint32_t[]){0}, 1, p1, 0, M, val, grad));
+        // against the same field on the CPU at the same points: what the device's AO indices past 65535 read
+        double dv = 0.0, dg = 0.0, fmx = 0.0, gmx = 0.0;
+        for (int i = 0; i < M; ++i) {
+            fmx = fmax(fmx, fabs(rv[i]));
+            dv = fmax(dv, fabs(rv[i] - (double)val[i]));
+            for (int c = 0; c < 3; ++c) { gmx = fmax(gmx, fabs(rg[3 * i + c])); dg = fmax(dg, fabs(rg[3 * i + c] - (double)grad[3 * i + c])); }
+        }
+        printf("  the last copy on the GPU, against the CPU's tiles: |df| %.1e rel, |dgrad| %.1e rel\n", dv / fmx, dg / gmx);
+        EXPECT_LT(dv, 1.0e-5 * fmx + 1.0e-5);
+        EXPECT_LT(dg, 1.0e-4 * gmx + 1.0e-5);
+
+        // the mesh: N times amide's alone, from amide's tiles in its own set
+        md_gto_dmat_t t1;
+        ASSERT_TRUE(md_gto_dmat_init(&t1, &(md_gto_dmat_desc_t){ .basis = &s.basis, .atom_xyz = s.xyz, .cutoff = 1.0e-6, .margin = 1.0 }, md_get_heap_allocator()));
+        ASSERT_TRUE(md_gto_dmat_build(&t1, ps.left, na, 1, ps.w, ps.count, NULL));
+        md_gto_gpu_dmat_t u1 = md_gto_gpu_dmat_upload(g.s, &t1);
+        md_gpu_stream_sync(g.s);
+        md_gto_iso_field_t* f1 = md_gto_iso_field_create_dmat(&s.basis, s.xyz, 0, &t1, true, md_get_heap_allocator());
+        ASSERT_TRUE(u1 && f1);
+        md_gto_iso_field_set_gpu_dmat(f1, u1);
+        md_gto_iso_field_set_maxima_at_atoms(f1, true);
+        const md_gto_iso_field_t* fl1[1] = { f1 };
+        md_gto_iso_gpu_set_t* set1 = md_gto_iso_gpu_set_create(g.s, &s.basis, s.xyz, 0, fl1, 1, md_get_heap_allocator());
+        ASSERT_TRUE(set1 != NULL);
+        md_gto_iso_gpu_desc_t gd = {.cell_size = 0.4, .project_iterations = 4};
+        gd.iso[0] = 0.1;
+        md_gto_iso_gpu_mesh_t mb, m1;
+        ASSERT_TRUE(md_gto_iso_gpu_extract(g.s, set, &gd, &mb));
+        ASSERT_TRUE(md_gto_iso_gpu_extract(g.s, set1, &gd, &m1));
+        printf("  meshes at 0.1: %u vertices of %zu copies, %u of amide alone (x %zu = %zu)\n", mb.vertex_count_of[0][0], N, m1.vertex_count_of[0][0], N,
+               N * m1.vertex_count_of[0][0]);
+        EXPECT_GT(m1.vertex_count_of[0][0], 100u);
+        EXPECT_LT(fabs((double)mb.vertex_count_of[0][0] - (double)(N * m1.vertex_count_of[0][0])), 0.01 * (double)(N * m1.vertex_count_of[0][0]));
+        md_gto_iso_gpu_mesh_free(g.s, &mb);
+        md_gto_iso_gpu_mesh_free(g.s, &m1);
+        md_gto_iso_gpu_set_destroy(g.s, set1);
+        md_gto_iso_gpu_set_destroy(g.s, set);
+        md_gto_iso_field_destroy(f1);
+        md_gto_gpu_dmat_destroy(g.s, u1);
+        md_gto_gpu_dmat_destroy(g.s, up);
+        md_gto_dmat_free(&t1);
+        md_gto_iso_gpu_shutdown();
+        iso_gpu_free(&g);
+    }
+    free(pd3); free(p0); free(p1); free(rv); free(rg); free(val); free(grad); free(D); free(xyz);
+    free(big.shells); free(big.alpha); free(big.coeff);
+    md_gto_iso_field_destroy(tf);
+    md_gto_iso_field_destroy(scf);
+    md_gto_dmat_free(&T);
+    iso_dens_prod_free(&ps);
+    iso_dens_src_free(&s);
+}
+
 UTEST(gto_iso_gpu_lib, evaluate_job_matches_launch) {
     iso_gpu_t g;
     if (!iso_gpu_init(&g)) { iso_gpu_free(&g); UTEST_SKIP(iso_gpu_no_device()); }

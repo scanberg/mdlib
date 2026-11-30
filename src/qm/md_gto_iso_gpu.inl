@@ -16,7 +16,7 @@
 #include <gto_iso_gpu_shaders.inl>
 
 // BENCHMARK (temporary, branch gto-iso-gpu-opt): which round of changes this is, in every profile report
-#define ISOG_REVISION "r54 (densities given as their tiles alone, md_gto_iso_field_create_dmat: the D form only, from their tiles on the device; r53: the D form one kernel pair: eight waves, the lookups staged (r51's 3); r52: the octree D form's row AO clamped; r50: no factorization slack, densities as products only; r49: a density's tiles given with its field: read where they are as the set's only matrix, else copied; r47: the D form in tiles only)"
+#define ISOG_REVISION "r55 (the D form past 65535 AOs; r54: densities given as their tiles alone, md_gto_iso_field_create_dmat: the D form only, from their tiles on the device; r53: the D form one kernel pair: eight waves, the lookups staged (r51's 3); r52: the octree D form's row AO clamped; r50: no factorization slack, densities as products only; r49: a density's tiles given with its field: read where they are as the set's only matrix, else copied; r47: the D form in tiles only)"
 
 typedef struct isog_shell_t {        // mirrors IsoShell
     md_gpu_float4 c;
@@ -1053,10 +1053,12 @@ md_gto_iso_gpu_set_t* md_gto_iso_gpu_set_create(md_gpu_stream_t stream, const md
         nf = (nf + align) & ~align;
         nf += fk->f.dens ? (uint32_t)fk->f.dens->num_fn : 1u;
     }
-    // the D form (phi^T D phi): every field a density of products (no linear terms), the indices of the
-    // local lists in 16 bits. With more functions than the factored kernels hold, the set has no
-    // functions at all and only the D form runs.
-    bool dform_ok = B.num_ao_shells <= 65535 && nao <= 65535;
+    // the D form (phi^T D phi): every field a density of products (no linear terms), the shell indices
+    // of the local lists in 16 bits (d_ent: shell | first local AO << 16; the local AOs are a box's, at
+    // most DQ_CAP * 16 = 8192 used). AOs are 32-bit throughout (the shells' first AO, the tiles' map).
+    // With more functions than the factored kernels hold, the set has no functions at all and only the
+    // D form runs.
+    bool dform_ok = B.num_ao_shells <= 65535;
     for (uint32_t k = 0; k < num_fields && dform_ok; ++k) {
         const iso_density_t* d = fields[k]->f.dens;
         if (!d) { dform_ok = false; break; }
@@ -1069,7 +1071,7 @@ md_gto_iso_gpu_set_t* md_gto_iso_gpu_set_create(md_gpu_stream_t stream, const md
     const bool factorless = (nf > fn_cap || any_tiles) && dform_ok;
     if ((nf > fn_cap || any_tiles) && !factorless) {
         if (any_tiles) {
-            MD_LOG_ERROR("md_gto_iso_gpu_set_create: a density given as its tiles, and not every field a density of products, or more than 65535 AOs or shells (the D form)");
+            MD_LOG_ERROR("md_gto_iso_gpu_set_create: a density given as its tiles, and not every field a density of products, or more than 65535 shells (the D form)");
         } else {
             MD_LOG_ERROR("md_gto_iso_gpu_set_create: %u functions in all, more than %u, and not every field a density of products (the D form)", nf, fn_cap);
         }
