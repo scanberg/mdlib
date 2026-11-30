@@ -33,6 +33,7 @@
 
 struct md_gto_basis_t;
 struct md_allocator_i;
+struct md_gto_dmat_t;
 
 #ifdef __cplusplus
 extern "C" {
@@ -195,44 +196,11 @@ bool md_qm_publish_atoms(struct md_system_t* sys, const uint8_t atomic_number[],
 // Mulliken partitioning and tr(DS) and fatal for anything that inverts or factorises it.
 bool md_qm_publish_overlap(struct md_system_t* sys);
 
-// SYMMETRIC AO MATRICES. A density - or an overlap - is a symmetric N x N matrix in the AO basis, and is
-// published one of two ways: square ({A,A}, or {S,A,A} indexed by state), or as its packed upper
-// triangle (MD_ATTRIBUTE_FLAG_PACKED_SYMMETRIC, {A(A+1)/2} or {S,A(A+1)/2}) when it is large and read
-// from disk on demand. These two read either one, so a consumer never has to know which it was given.
-// 'slice' narrows 'attr' (of 'table') to ONE matrix. Both return N, or 0 on failure; with dst NULL they
-// return N and extract nothing. cap is in elements.
-
-// The packed upper triangle as float - row i holding columns i..N-1, N(N+1)/2 values - which is the
-// layout the GTO density kernels take. A packed attribute is extracted straight into dst, so nothing
-// larger than the triangle is ever made; a square one is extracted whole into scratch first.
-size_t md_qm_extract_packed_symmetric_f32(float* dst, size_t cap, const struct md_attributes_t* table, const struct md_attribute_t* attr, md_attribute_slice_t slice, md_attribute_io_t* io);
-
-// The packed upper triangle as double, the same layout: what a CPU consumer keeps of a density (md_gto_int's
-// density_packed), half the square's size. A square attribute is extracted whole into scratch first and its
-// symmetric part kept, (D_ij + D_ji) / 2; a packed one is widened from its float.
-size_t md_qm_extract_packed_symmetric_f64(double* dst, size_t cap, const struct md_attributes_t* table, const struct md_attribute_t* attr, md_attribute_slice_t slice, md_attribute_io_t* io);
-
-// The whole N x N matrix as double, row major: a packed attribute is extracted into scratch and its
-// lower half mirrored from the upper; a square one is extracted as it is.
-//
-// Both through io (may be NULL): a density computed on demand (orbital/*/density, from the orbitals) is built on
-// its executor (md_attribute_io_create).
-size_t md_qm_extract_symmetric_f64(double* dst, size_t cap, const struct md_attributes_t* table, const struct md_attribute_t* attr, md_attribute_slice_t slice, md_attribute_io_t* io);
-
 // S[a][b] over the basis's Cartesian AOs, row major, md_gto_basis_num_ao(basis) on a side.
 // 'atom_coord_bohr' holds one position per atom the shell list indexes, in BOHR - the unit the
 // exponents are stated in, not the Angstrom the system's own coordinates use.
 // Returns the dimension written, 0 on failure.
 size_t md_qm_compute_overlap(double* out, const struct md_gto_basis_t* basis, const md_double3_t atom_coord_bohr[], size_t num_atoms);
-
-// orbital/{alpha,beta}/density, and orbital/{total,difference}/density when both spins are present,
-// as VIRTUAL attributes computed from orbital/{alpha,beta}/{coefficient,occupation} - which must
-// already be published, since this reads them back rather than taking them as arguments.
-//
-// Virtual rather than resident because a density is an exact function of the coefficients and the
-// occupations beside it: a resident copy would be a second {A,A} matrix with nothing keeping it in
-// step. See the provider notes in md_system.h; 'sys' is borrowed and must outlive the table.
-bool md_qm_publish_orbital_densities(struct md_system_t* sys);
 
 // The orbitals an SCF density is a sum of squares of: D = sum_k w_k c_k c_k^T, for 'density_path' one of
 // orbital/{alpha,beta,total,difference}/density, from orbital/{alpha,beta}/{coefficient,occupation}.
@@ -244,6 +212,47 @@ bool md_qm_publish_orbital_densities(struct md_system_t* sys);
 // path, missing orbitals, or a density that is zero.
 size_t md_qm_density_orbitals(double** out_rows, double** out_weights, size_t* out_num_ao, const struct md_system_t* sys,
                               md_str_t density_path, struct md_allocator_i* alloc);
+
+// The factors any density is a sum of: D = sum_k w_k f_k f_k^T. For an SCF density (orbital/*/density, slice not
+// read) md_qm_density_orbitals'. Any other density is published as its factors, not as a matrix: <density_path>/factor
+// {..., R, A} and <density_path>/weight {..., R} beside it (an excited state's attachment, detachment and difference
+// densities: vlx/rsp/transition_density/{attachment,detachment,difference}, {S,R,A} and {S,R}, sliced by state). The
+// slice (NULL: all) is applied to both and must leave {R,A} and {R}. Factors of zero weight, and zero factors, are left
+// out. rows: count x num_ao, weights: count, both allocated from 'alloc' (free with sizeof(double) * count * num_ao
+// and sizeof(double) * count). What md_gto_dmat_build and md_gto_iso_field_create_products take. Returns count; 0 for
+// a density with nothing to read, or zero.
+size_t md_qm_density_factors(double** out_rows, double** out_weights, size_t* out_num_ao, const struct md_system_t* sys,
+                             md_str_t density_path, const struct md_attribute_slice_t* slice, struct md_allocator_i* alloc);
+
+// The density at density_path into the tiles dm (md_gto_dmat_init'ed for the system's basis, AO for AO), D = sum_k w_k
+// f_k f_k^T over its factors, as md_gto_dmat_build of md_qm_density_factors' would make them - bit for bit - without
+// holding them all: an SCF density's orbitals are read max_rows at a time (0: 256 MB of them; runs of the orbital
+// attribute, md_attribute_slice_rows) and added in turn (md_gto_dmat_add), so a system of 100k AOs never holds its
+// occupied fifth (16 GB); another density's factors (an excited state's: slice its state) are read as
+// md_qm_density_factors reads them. Over executor (NULL: the calling thread). Returns how many factors made it; 0 when
+// there are none (no such density, or a zero one: the tiles then not touched) or on failure (logged).
+size_t md_qm_density_dmat_build(struct md_gto_dmat_t* dm, const struct md_system_t* sys, md_str_t density_path,
+                                const struct md_attribute_slice_t* slice, size_t max_rows, const struct md_executor_t* executor);
+
+// Whether md_qm_density_factors has the density at density_path: an SCF density's orbitals (orbital/alpha/density: the
+// alpha orbitals and occupations; beta: the beta ones, which a restricted calculation publishes as a second name for
+// alpha's; total and difference: both, over the same AOs), any other density's <density_path>/factor. Cheap: lookups.
+// The SCF densities are names, not attributes: no AO matrix is published, a density is made from its factors.
+bool md_qm_density_factors_available(const struct md_system_t* sys, md_str_t density_path);
+
+// How many factors md_qm_density_factors gives for density_path (slice: as there) at most, from the weights alone (an
+// SCF density's occupations, another's <density_path>/weight): the factors are not read. Exact for an SCF density; for
+// another, a factor of nonzero weight whose values are all zero is counted too. 0 where there are none.
+// out_nonnegative (may be NULL): every weight counted >= 0, so that the density, a sum of squares, is positive
+// semidefinite (a restricted open shell's difference density is; an unrestricted one's is not).
+size_t md_qm_density_factor_count(const struct md_system_t* sys, md_str_t density_path, const struct md_attribute_slice_t* slice,
+                                  bool* out_nonnegative);
+
+// Whether orbital/alpha/density and orbital/beta/density are one density, a closed shell: beta's coefficients a second
+// name for alpha's (md_attribute_same_data, as a restricted calculation publishes them) and the same occupations, or no
+// beta channel at all. From the occupations alone: the orbitals are not read, so two sets of orbitals are two
+// densities even where their values agree. False without alpha orbitals.
+bool md_qm_density_spins_closed(const struct md_system_t* sys);
 
 // The orbitals of the AVERAGE LOCAL IONIZATION ENERGY (Sjoberg, Murray, Brinck and Politzer, Can. J. Chem. 68,
 // 1440 (1990)),
@@ -281,6 +290,16 @@ size_t md_qm_alie_orbitals(double** out_rows, double** out_weights, double** out
 // Whether md_qm_alie_orbitals can make them: the alpha orbitals' coefficients, occupations and energies are
 // there and the occupations are those of canonical orbitals. Reads the occupations only.
 bool md_qm_alie_available(const struct md_system_t* sys);
+
+// The numerator of the average local ionization energy, sum_k n_k |e_k| |phi_k|^2 over md_qm_alie_orbitals' orbitals
+// (their energy weights), into the tiles dm (md_gto_dmat_init'ed for the system's basis) as md_qm_density_dmat_build
+// makes a density's: the orbitals read max_rows at a time (0: 256 MB of them), so a protein's are never all held. The
+// denominator is the total density's tiles (orbital/total/density: md_qm_alie_orbitals' weights are its occupations).
+// out_floor (may be NULL): the smallest |e_k| over those orbitals, the bound I(r) never goes below (|e_HOMO|), hartree.
+// Over executor (NULL: the calling thread). Returns the orbitals added; 0 where md_qm_alie_orbitals has none (not
+// canonical, no energies) or on failure (logged).
+size_t md_qm_alie_dmat_build(struct md_gto_dmat_t* dm, double* out_floor, const struct md_system_t* sys, size_t max_rows,
+                             const struct md_executor_t* executor);
 
 // The orbitals of the LOCAL ELECTRON ATTACHMENT ENERGY (Brinck, Carlqvist and Stenlid, J. Phys. Chem. A 120,
 // 10023 (2016)),
@@ -403,12 +422,6 @@ bool md_qm_density_available(const struct md_system_t* sys);
 // count, 0 on failure.
 size_t md_qm_elf_evaluate(double* out_elf, double* out_lol, const float* xyz, size_t count, size_t stride,
                           const struct md_system_t* sys, const float* atom_xyz, size_t atom_xyz_stride, double rho_min, double d_min);
-
-// orbital/{total,difference}/density (alpha + beta, alpha - beta) as virtual attributes over whatever
-// orbital/{alpha,beta}/density are: for a producer that publishes those two itself (read from a file
-// that stores them, say). Where beta is an alias of alpha, alpha is read once for the total and not
-// at all for the difference. md_qm_publish_orbital_densities ends with this.
-bool md_qm_publish_orbital_density_combinations(struct md_system_t* sys);
 
 #ifdef __cplusplus
 }

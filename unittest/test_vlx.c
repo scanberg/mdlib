@@ -7,6 +7,11 @@
 #include <core/md_vec_math.h>
 #include <core/md_grid.h>
 #include <md_gto_iso.h>
+#include <md_qm.h>
+#include <string.h>
+#include <stdio.h>
+#include <stdlib.h>
+#include <hdf5.h>
 
 #include <math.h>
 #include <float.h>
@@ -288,260 +293,248 @@ UTEST(vlx, acro_xps) {
 	qm_test_free(&t);
 }
 
-// 'orbital/alpha/density' is never held: it is read on demand from the file's D_alpha (computed from
-// the coefficients and occupations for a file that has none). This is the check that it is the matrix
-// the coefficient and occupation attributes published beside it describe - recomputed here from them,
-// independently of the provider - and not merely a plausible one.
-//
-// NOT checked by tr(D S) against the electron count, which is the obvious test and a wrong one here:
-// 'basis/overlap' is the Cartesian embedding of a spherical overlap (25 Cartesian AOs for 24
-// spherical ones in this file), so it is rank deficient and its diagonal is not unity - tr(S) is 91,
-// not 25. tr(D S) comes out 5.36 against 5 alpha electrons for both the reconstructed density AND
-// the one the file stores, so the discrepancy is in the overlap conversion and nothing a density
-// test can pin. See the AO CONVENTION block in md_gto.h.
-UTEST(vlx, orbital_density_matches_coefficients_and_occupations) {
-	vlx_test_t t = {0};
-	ASSERT_TRUE(vlx_test_load(&t, MD_STR_LIT(MD_UNITTEST_DATA_DIR "/vlx/h2o.h5"), MD_MEGABYTES(16)));
-
-	const md_attribute_t* coeff = qm_test_attr(&t, MD_STR_LIT("orbital/alpha/coefficient"));
-	const md_attribute_t* occup = qm_test_attr(&t, MD_STR_LIT("orbital/alpha/occupation"));
-	const md_attribute_t* dens  = qm_test_attr(&t, MD_STR_LIT("orbital/alpha/density"));
-	ASSERT_TRUE(coeff != NULL && occup != NULL && dens != NULL);
-
-	// {M,A} coefficients, {M} occupations, {A,A} density - the three have to agree on M and A or the
-	// reconstruction is indexing a matrix it does not belong to.
-	ASSERT_EQ(coeff->format.rank, 2u);
-	const size_t num_mo = coeff->format.shape[0];
-	const size_t num_ao = coeff->format.shape[1];
-	ASSERT_EQ(md_attribute_element_count(&occup->format), num_mo);
-	ASSERT_EQ(dens->format.shape[0], (uint32_t)num_ao);
-	ASSERT_EQ(dens->format.shape[1], (uint32_t)num_ao);
-
-	EXPECT_TRUE(md_attribute_is_virtual(dens));
-	EXPECT_TRUE(md_attributes_data(&t.sys.attributes, dens->id, MD_ATTRIBUTE_TYPE_F64) == NULL);
-
-	const size_t plane = num_ao * num_ao;
-	double* C = (double*)md_alloc(t.alloc, sizeof(double) * num_mo * num_ao);
-	double* occ = (double*)md_alloc(t.alloc, sizeof(double) * num_mo);
-	double* D = (double*)md_alloc(t.alloc, sizeof(double) * plane);
-	double* ref = (double*)md_alloc(t.alloc, sizeof(double) * plane);
-
-	ASSERT_EQ(md_attribute_extract_f64(C, num_mo * num_ao, &t.sys.attributes, coeff, md_attribute_slice_all(), md_unit_none()), num_mo * num_ao);
-	ASSERT_EQ(md_attribute_extract_f64(occ, num_mo, &t.sys.attributes, occup, md_attribute_slice_all(), md_unit_none()), num_mo);
-	ASSERT_EQ(md_attribute_extract_f64(D, plane, &t.sys.attributes, dens, md_attribute_slice_all(), md_unit_none()), plane);
-
-	// D = sum over molecular orbitals of occ_i * c_i c_i^T, which is the definition and not a
-	// restatement of the provider: it reads the same two attributes any consumer would.
-	md_memset(ref, 0, sizeof(double) * plane);
-	double occ_sum = 0.0;
-	for (size_t mo = 0; mo < num_mo; ++mo) {
-		occ_sum += occ[mo];
-		if (occ[mo] == 0.0) continue;
-		const double* c = C + mo * num_ao;
-		for (size_t i = 0; i < num_ao; ++i) {
-			for (size_t j = 0; j < num_ao; ++j) {
-				ref[i * num_ao + j] += occ[mo] * c[i] * c[j];
-			}
+// One dataset of an .h5 file straight through HDF5, as double (heap; dims[0..rank) and *out_rank set): what a
+// test compares the reader against, read without it
+static double* vlx_test_h5_dataset(size_t dims[2], int* out_rank, const char* path, const char* name) {
+	double* out = NULL;
+	hid_t file = H5Fopen(path, H5F_ACC_RDONLY, H5P_DEFAULT);
+	if (file < 0) return NULL;
+	hid_t dset  = H5Lexists(file, name, H5P_DEFAULT) > 0 ? H5Dopen2(file, name, H5P_DEFAULT) : -1;
+	hid_t space = dset >= 0 ? H5Dget_space(dset) : -1;
+	hsize_t d[2] = {1, 1};
+	const int rank = space >= 0 ? H5Sget_simple_extent_dims(space, d, NULL) : -1;
+	if (rank == 1 || rank == 2) {
+		out = (double*)malloc(sizeof(double) * d[0] * d[1]);
+		if (out && H5Dread(dset, H5T_NATIVE_DOUBLE, H5S_ALL, H5S_ALL, H5P_DEFAULT, out) < 0) {
+			free(out);
+			out = NULL;
 		}
+		dims[0] = (size_t)d[0];
+		dims[1] = rank == 2 ? (size_t)d[1] : 1;
+		*out_rank = rank;
 	}
-
-	// The occupations account for every alpha electron the file says the calculation had.
-	EXPECT_NEAR(qm_test_scalar(&t, MD_STR_LIT("vlx/electron_count/alpha"), -1.0), occ_sum, 1.0e-9);
-
-	double max_diff = 0.0, max_asym = 0.0, magnitude = 0.0;
-	for (size_t i = 0; i < num_ao; ++i) {
-		for (size_t j = 0; j < num_ao; ++j) {
-			max_diff  = MD_MAX(max_diff,  fabs(D[i * num_ao + j] - ref[i * num_ao + j]));
-			max_asym  = MD_MAX(max_asym,  fabs(D[i * num_ao + j] - D[j * num_ao + i]));
-			magnitude = MD_MAX(magnitude, fabs(D[i * num_ao + j]));
-		}
-	}
-	EXPECT_NEAR(0.0, max_diff, 1.0e-12);
-
-	// The density evaluation path packs only the upper triangle, so an asymmetric matrix would be
-	// silently half consumed.
-	EXPECT_NEAR(0.0, max_asym, 1.0e-12);
-
-	// Guards both against the all zeros case, which every difference above would also satisfy.
-	EXPECT_TRUE(magnitude > 1.0e-8);
-
-	qm_test_free(&t);
+	if (space >= 0) H5Sclose(space);
+	if (dset >= 0) H5Dclose(dset);
+	H5Fclose(file);
+	return out;
 }
 
-// The combined spin densities, which are derivations over derivations: alpha and beta are each
-// computed on demand, and these read both. That is legal because the graph stays acyclic, and it is
-// the case that broke - beta is an ALIAS of alpha in a restricted calculation, and reading an alias
-// of a computed attribute used to return nothing at all, silently.
-//
-// A restricted calculation gives the invariants for free and needs no reference values: the total
-// is exactly twice alpha, and the difference is exactly zero.
-UTEST(vlx, combined_spin_densities_h2o) {
+// VeloxChem's own SCF density, D_alpha, which no reader publishes: a density is made from the orbitals and their
+// occupations (md_qm_density_factors). This is the check that nothing is lost by that, and the one place the file's
+// matrix is read at all: in the file's own AO order and spherical basis, D_alpha is sum_k n_k C_k C_k^T over the
+// orbitals and occupations the file stores beside it (C_alpha [AO][MO], as VeloxChem writes it). That those orbitals
+// reach md_gto's Cartesian basis intact is what the orthonormality and electron count tests check.
+UTEST(vlx, file_density_is_the_orbitals) {
+	static const char* files[] = { MD_UNITTEST_DATA_DIR "/vlx/h2o.h5", MD_UNITTEST_DATA_DIR "/vlx/amide.h5" };
+	for (int fi = 0; fi < 2; ++fi) {
+		size_t dd[2] = {0}, cd[2] = {0}, od[2] = {0};
+		int dr = 0, cr = 0, orank = 0;
+		double* D   = vlx_test_h5_dataset(dd, &dr, files[fi], "scf/D_alpha");
+		double* C   = vlx_test_h5_dataset(cd, &cr, files[fi], "scf/C_alpha");
+		double* occ = vlx_test_h5_dataset(od, &orank, files[fi], "scf/occ_alpha");
+		ASSERT_TRUE(D && C && occ);
+		ASSERT_EQ(2, dr);
+		ASSERT_EQ(2, cr);
+		const size_t na = dd[0], nm = cd[1];
+		ASSERT_EQ(na, dd[1]);
+		ASSERT_EQ(na, cd[0]);
+		ASSERT_EQ(nm, od[0]);
+
+		double max_diff = 0.0, magnitude = 0.0;
+		for (size_t i = 0; i < na; ++i) {
+			for (size_t j = 0; j < na; ++j) {
+				double v = 0.0;
+				for (size_t k = 0; k < nm; ++k) v += occ[k] * C[i * nm + k] * C[j * nm + k];
+				max_diff  = MD_MAX(max_diff, fabs(D[i * na + j] - v));
+				magnitude = MD_MAX(magnitude, fabs(D[i * na + j]));
+			}
+		}
+		printf("  %s: %zu AOs, %zu orbitals; D_alpha against sum_k n_k C_k C_k^T: max |diff| %.1e (max |D| %.3g)\n",
+			files[fi], na, nm, max_diff, magnitude);
+		EXPECT_LT(max_diff, 1.0e-12 * MD_MAX(magnitude, 1.0));
+		// guards against the all zeros case, which the difference would also satisfy
+		EXPECT_TRUE(magnitude > 1.0e-8);
+		free(D);
+		free(C);
+		free(occ);
+	}
+}
+
+// The SCF densities are names, not attributes: orbital/{alpha,beta,total,difference}/density, which
+// md_qm_density_factors makes from the orbitals and occupations. A restricted calculation gives the invariants for
+// free and needs no reference values: beta is alpha (beta's orbitals a second name for alpha's), the total is exactly
+// twice alpha, and the difference is zero - no factors at all.
+UTEST(vlx, scf_density_names_h2o) {
 	vlx_test_t t = {0};
 	ASSERT_TRUE(vlx_test_load(&t, MD_STR_LIT(MD_UNITTEST_DATA_DIR "/vlx/h2o.h5"), MD_MEGABYTES(16)));
-
 	EXPECT_TRUE(md_str_eq(qm_test_string(&t, MD_STR_LIT("vlx/scf/type")), MD_STR_LIT("restricted")));
 
-	const md_attribute_t* alpha = qm_test_attr(&t, MD_STR_LIT("orbital/alpha/density"));
-	ASSERT_TRUE(alpha != NULL);
-	ASSERT_EQ(alpha->format.rank, 2u);
-	const size_t num_ao = alpha->format.shape[0];
-	const size_t plane  = num_ao * num_ao;
-
-	md_str_t paths[4] = {
+	static const md_str_t paths[4] = {
 		MD_STR_INIT("orbital/alpha/density"),
 		MD_STR_INIT("orbital/beta/density"),
 		MD_STR_INIT("orbital/total/density"),
 		MD_STR_INIT("orbital/difference/density"),
 	};
-
-	double* mat[4] = {0};
 	for (int i = 0; i < 4; ++i) {
-		const md_attribute_t* a = qm_test_attr(&t, paths[i]);
-		ASSERT_TRUE(a != NULL);
-		ASSERT_EQ(a->format.rank, 2u);
-		EXPECT_EQ(a->format.shape[0], (uint32_t)num_ao);
-		EXPECT_EQ(a->format.shape[1], (uint32_t)num_ao);
-
-		mat[i] = (double*)md_alloc(t.alloc, sizeof(double) * plane);
-		ASSERT_EQ(md_attribute_extract_f64(mat[i], plane, &t.sys.attributes, a, md_attribute_slice_all(), md_unit_none()), plane);
+		EXPECT_TRUE(md_qm_density_factors_available(&t.sys, paths[i]));
+		EXPECT_FALSE(qm_test_has(&t, paths[i]));	// no AO matrix is published
 	}
 
-	// Restricted: beta is a second NAME for alpha, not a second reconstruction.
-	const md_attribute_t* beta = qm_test_attr(&t, MD_STR_LIT("orbital/beta/density"));
-	EXPECT_TRUE(md_attribute_is_alias(beta));
-	EXPECT_TRUE(md_attribute_same_data(beta, alpha));
-
-	double max_total = 0.0, max_diff = 0.0, max_beta = 0.0, magnitude = 0.0;
-	for (size_t i = 0; i < plane; ++i) {
-		max_beta  = MD_MAX(max_beta,  fabs(mat[1][i] - mat[0][i]));            // beta IS alpha
-		max_total = MD_MAX(max_total, fabs(mat[2][i] - 2.0 * mat[0][i]));      // total = alpha + beta
-		max_diff  = MD_MAX(max_diff,  fabs(mat[3][i]));                        // difference = 0
-		magnitude = MD_MAX(magnitude, fabs(mat[0][i]));
+	// alpha: its occupied orbitals, weighted by their occupations, which add up to the alpha electrons
+	double *rows[4] = {0}, *w[4] = {0};
+	size_t count[4] = {0}, na[4] = {0};
+	for (int i = 0; i < 4; ++i) {
+		count[i] = md_qm_density_factors(&rows[i], &w[i], &na[i], &t.sys, paths[i], NULL, t.alloc);
 	}
-	EXPECT_NEAR(0.0, max_beta,  1.0e-12);
-	EXPECT_NEAR(0.0, max_total, 1.0e-12);
-	EXPECT_NEAR(0.0, max_diff,  1.0e-12);
+	ASSERT_TRUE(count[0] > 0);
+	double occ_sum = 0.0;
+	for (size_t k = 0; k < count[0]; ++k) occ_sum += w[0][k];
+	EXPECT_NEAR(qm_test_scalar(&t, MD_STR_LIT("vlx/electron_count/alpha"), -1.0), occ_sum, 1.0e-9);
 
-	// Guards the invariants above against the case where every matrix is zero, which would satisfy
-	// all three and is exactly what a declining provider used to produce.
-	EXPECT_TRUE(magnitude > 1.0e-8);
+	// beta is alpha, and the total the same orbitals at twice the weight
+	ASSERT_EQ(count[0], count[1]);
+	ASSERT_EQ(count[0], count[2]);
+	for (size_t k = 0; k < count[0]; ++k) {
+		EXPECT_EQ(w[0][k], w[1][k]);
+		EXPECT_EQ(2.0 * w[0][k], w[2][k]);
+		for (size_t a = 0; a < na[0]; ++a) {
+			EXPECT_EQ(rows[0][k * na[0] + a], rows[1][k * na[0] + a]);
+			EXPECT_EQ(rows[0][k * na[0] + a], rows[2][k * na[0] + a]);
+		}
+	}
+	// the difference: nothing
+	EXPECT_EQ(0u, count[3]);
+	// the same from the occupations alone (md_qm_density_factor_count), and one density in both spins
+	for (int i = 0; i < 4; ++i) EXPECT_EQ(count[i], md_qm_density_factor_count(&t.sys, paths[i], NULL, NULL));
+	EXPECT_TRUE(md_qm_density_spins_closed(&t.sys));
 
 	qm_test_free(&t);
 }
 
-// The transition densities: attachment, detachment and their difference. There is nothing to
-// compare them against - the file carries no reference matrices - so what is checked here is the
-// MECHANICS and the invariants that hold whatever the numbers are.
-//
-// They are the one place in the table where a slice is load bearing rather than a convenience. The
-// attribute is {S,A,A} and every plane costs a full reconstruction from the response eigenvectors,
-// so asking for one state has to mean reconstructing one state. Both paths are exercised below.
+// An excited state's attachment, detachment and difference densities, published as their factors
+// (vlx/rsp/transition_density/<name>/factor {S,R,A}, virtual, and /weight {S,R}, resident), never as matrices: what
+// md_qm_density_factors hands out sums to the densities formed here from the amplitudes the long way (C_v^T t^T t C_v,
+// C_o^T t t^T C_o, a dense reference only this test makes). A slice is load bearing: one state's factors are computed
+// for one state. Both paths are exercised below, and the physics each must keep: both densities hold |t|^2 electrons
+// (tr(D S), the orbitals orthonormal in S), and the difference none.
+static double* td_reference(const vlx_test_t* t, uint32_t state, int which, size_t* out_num_ao) {
+	const size_t nocc = (size_t)(qm_test_scalar(t, MD_STR_LIT("vlx/rsp/num_core"), 0.0) > 0.0 ? qm_test_scalar(t, MD_STR_LIT("vlx/rsp/num_core"), 0.0)
+	                                                                                          : qm_test_scalar(t, MD_STR_LIT("vlx/rsp/num_valence"), 0.0));
+	const size_t nvir = (size_t)qm_test_scalar(t, MD_STR_LIT("vlx/rsp/num_virtual"), 0.0);
+	const md_attribute_t* sol = qm_test_attr(t, MD_STR_LIT("vlx/rsp/solution_matrix"));
+	const md_attribute_t* ca = qm_test_attr(t, MD_STR_LIT("orbital/alpha/coefficient"));
+	if (!sol || !ca || !nocc || !nvir) return NULL;
+	const size_t vec_len = sol->format.shape[1], nmo = ca->format.shape[0], A = ca->format.shape[1];
+	double* row = (double*)malloc(sizeof(double) * vec_len);
+	double* C = (double*)malloc(sizeof(double) * nmo * A);
+	double* amp = (double*)malloc(sizeof(double) * nocc * nvir);
+	double* P = (double*)calloc(nmo * nmo, sizeof(double));     // the density in the MO basis
+	double* D = (double*)calloc(A * A, sizeof(double));
+	md_attribute_extract_f64(row, vec_len, &t->sys.attributes, sol, md_attribute_slice_1(state), md_unit_none());
+	md_attribute_extract_f64(C, nmo * A, &t->sys.attributes, ca, md_attribute_slice_all(), md_unit_none());
+	for (size_t k = 0; k < nocc * nvir; ++k) amp[k] = vec_len == 2 * nocc * nvir ? row[k] - row[nocc * nvir + k] : row[k];
+	const double s_att = which == 1 ? 0.0 : 1.0, s_det = which == 0 ? 0.0 : which == 1 ? 1.0 : -1.0;     // difference: attachment - detachment
+	for (size_t a = 0; a < nvir; ++a) for (size_t b = 0; b < nvir; ++b) {
+		double v = 0.0;
+		for (size_t i = 0; i < nocc; ++i) v += amp[i * nvir + a] * amp[i * nvir + b];
+		P[(nocc + a) * nmo + nocc + b] += s_att * v;
+	}
+	for (size_t i = 0; i < nocc; ++i) for (size_t j = 0; j < nocc; ++j) {
+		double v = 0.0;
+		for (size_t a = 0; a < nvir; ++a) v += amp[i * nvir + a] * amp[j * nvir + a];
+		P[i * nmo + j] += s_det * v;
+	}
+	for (size_t p = 0; p < nmo; ++p) for (size_t q = 0; q < nmo; ++q) {
+		const double v = P[p * nmo + q];
+		if (v == 0.0) continue;
+		for (size_t mu = 0; mu < A; ++mu) for (size_t nu = 0; nu < A; ++nu) D[mu * A + nu] += v * C[p * A + mu] * C[q * A + nu];
+	}
+	free(row); free(C); free(amp); free(P);
+	*out_num_ao = A;
+	return D;
+}
+
 static void check_transition_density_attributes(int* utest_result, md_str_t file) {
 	vlx_test_t t = {0};
 	ASSERT_TRUE(vlx_test_load(&t, file, MD_MEGABYTES(64)));
 
 	const size_t num_states = qm_test_count(&t, MD_STR_LIT("vlx/rsp/oscillator_strength"));
 	ASSERT_TRUE(num_states > 0);
-
-	md_str_t paths[3] = {
-		MD_STR_INIT("vlx/rsp/transition_density/attachment"),
-		MD_STR_INIT("vlx/rsp/transition_density/detachment"),
-		MD_STR_INIT("vlx/rsp/transition_density/difference"),
-	};
-
-	const md_attribute_t* attr[3] = {0};
-	for (int i = 0; i < 3; ++i) {
-		attr[i] = qm_test_attr(&t, paths[i]);
-		ASSERT_TRUE(attr[i] != NULL);
-
-		// {S,A,A}: state outermost, then the AO x AO matrix. Square is load bearing downstream -
-		// the GL and GPU density paths pack only the upper triangle.
-		EXPECT_TRUE(md_attribute_is_virtual(attr[i]));
-		EXPECT_EQ(attr[i]->format.type, MD_ATTRIBUTE_TYPE_F64);
-		ASSERT_EQ(attr[i]->format.rank, 3u);
-		EXPECT_EQ(attr[i]->format.shape[0], (uint32_t)num_states);
-		EXPECT_EQ(attr[i]->format.shape[1], attr[i]->format.shape[2]);
-
-		// A virtual attribute hands out no resident storage to write into.
-		EXPECT_TRUE(md_attributes_data(&t.sys.attributes, attr[i]->id, MD_ATTRIBUTE_TYPE_F64) == NULL);
-	}
-
-	const size_t num_ao = attr[0]->format.shape[1];
-	ASSERT_TRUE(num_ao > 0);
-
-	// The AO axis is the one the coefficients and the overlap live on; if these disagreed the
-	// matrices would be reconstructed against a basis they do not belong to.
 	const md_attribute_t* coeff = qm_test_attr(&t, MD_STR_LIT("orbital/alpha/coefficient"));
 	ASSERT_TRUE(coeff != NULL);
-	EXPECT_EQ(coeff->format.shape[1], (uint32_t)num_ao);
+	const size_t A = coeff->format.shape[1];
+	size_t sn = 0;
+	double* S = qm_test_matrix(&t, MD_STR_LIT("basis/overlap"), &sn);
+	ASSERT_TRUE(S != NULL);
+	ASSERT_EQ(A, sn);
 
-	const size_t plane = num_ao * num_ao;
-	double* mat[3] = {0};
+	static const char* names[3] = { "attachment", "detachment", "difference" };
+	for (int k = 0; k < 3; ++k) {
+		char fp[96], wp[96], dp[96];
+		snprintf(dp, sizeof(dp), "vlx/rsp/transition_density/%s", names[k]);
+		snprintf(fp, sizeof(fp), "%s/factor", dp);
+		snprintf(wp, sizeof(wp), "%s/weight", dp);
+		const md_attribute_t* fa = qm_test_attr(&t, md_str_from_cstr(fp));
+		const md_attribute_t* wa = qm_test_attr(&t, md_str_from_cstr(wp));
+		ASSERT_TRUE(fa != NULL && wa != NULL);
+		EXPECT_TRUE(qm_test_attr(&t, md_str_from_cstr(dp)) == NULL);     // no matrix
+		EXPECT_TRUE(md_qm_density_factors_available(&t.sys, md_str_from_cstr(dp)));
+		// {S,R,A} virtual, its weights {S,R} resident; the AO axis the coefficients'
+		EXPECT_TRUE(md_attribute_is_virtual(fa));
+		EXPECT_FALSE(md_attribute_is_virtual(wa));
+		ASSERT_EQ(fa->format.rank, 3u);
+		ASSERT_EQ(wa->format.rank, 2u);
+		EXPECT_EQ(fa->format.shape[0], (uint32_t)num_states);
+		EXPECT_EQ(fa->format.shape[1], wa->format.shape[1]);
+		EXPECT_EQ(fa->format.shape[2], (uint32_t)A);
+		const size_t R = fa->format.shape[1];
 
-	// One state at a time, which is the shape a representation asks in.
-	for (int i = 0; i < 3; ++i) {
-		const md_attribute_slice_t slice = md_attribute_slice_1(0);
-
-		md_attribute_format_t sliced = {0};
-		ASSERT_TRUE(md_attribute_slice_format(&sliced, attr[i], slice));
-		EXPECT_EQ(sliced.rank, 2u);
-		EXPECT_EQ(sliced.shape[0], (uint32_t)num_ao);
-		EXPECT_EQ(sliced.shape[1], (uint32_t)num_ao);
-		ASSERT_EQ(md_attribute_slice_count(attr[i], slice), plane);
-
-		mat[i] = (double*)md_alloc(t.alloc, sizeof(double) * plane);
-		ASSERT_EQ(md_attribute_extract_f64(mat[i], plane, &t.sys.attributes, attr[i], slice, md_unit_none()), plane);
-	}
-
-	double max_asym = 0.0;
-	double max_value = 0.0;
-	for (size_t i = 0; i < 3; ++i) {
-		for (size_t r = 0; r < num_ao; ++r) {
-			for (size_t c = 0; c < num_ao; ++c) {
-				const double v = mat[i][r * num_ao + c];
-				ASSERT_TRUE(v == v);                    // not NaN
-				ASSERT_TRUE(fabs(v) < DBL_MAX);         // not inf
-				max_asym  = MD_MAX(max_asym,  fabs(v - mat[i][c * num_ao + r]));
-				max_value = MD_MAX(max_value, fabs(v));
+		for (uint32_t st = 0; st < (uint32_t)num_states && st < 3; ++st) {
+			const md_attribute_slice_t slice = md_attribute_slice_1(st);
+			double *rows = NULL, *w = NULL;
+			size_t na = 0;
+			const size_t n = md_qm_density_factors(&rows, &w, &na, &t.sys, md_str_from_cstr(dp), &slice, t.alloc);
+			ASSERT_GT(n, 0u);
+			ASSERT_LE(n, R);
+			ASSERT_EQ(A, na);
+			size_t rn = 0;
+			double* ref = td_reference(&t, st, k, &rn);
+			ASSERT_TRUE(ref != NULL);
+			ASSERT_EQ(A, rn);
+			double emax = 0.0, rmax = 0.0, nel = 0.0, nel_ref = 0.0;
+			for (size_t mu = 0; mu < A; ++mu) for (size_t nu = 0; nu < A; ++nu) {
+				double v = 0.0;
+				for (size_t r = 0; r < n; ++r) v += w[r] * rows[r * A + mu] * rows[r * A + nu];
+				emax = fmax(emax, fabs(v - ref[mu * A + nu]));
+				rmax = fmax(rmax, fabs(ref[mu * A + nu]));
+				nel += v * S[mu * A + nu];
+				nel_ref += ref[mu * A + nu] * S[mu * A + nu];
 			}
+			printf("  " MD_STR_FMT " state %u %-10s %zu of %zu factors: %.1e of max %.3g; tr(D S) %.3e (reference %.3e)\n", MD_STR_ARG(file), st, names[k],
+				   n, R, emax / rmax, rmax, nel, nel_ref);
+			EXPECT_TRUE(rmax > 1.0e-8);
+			EXPECT_LT(emax, 1.0e-12 * rmax);
+			EXPECT_NEAR(nel_ref, nel, 1.0e-10);
+			// attachment and detachment hold as many electrons, |t|^2: to within the orbitals' orthonormality in the
+			// overlap integrated from the basis (overlap_describes_the_same_basis_as_the_coefficients: 1e-5)
+			if (k == 2) { EXPECT_NEAR(0.0, nel, 1.0e-5); }
+			free(ref);
+			md_free(t.alloc, rows, sizeof(double) * n * A);
+			md_free(t.alloc, w, sizeof(double) * n);
 		}
-	}
 
-	// Symmetric by construction, and the GL/GPU density paths read only the upper triangle - so an
-	// asymmetric matrix would be silently half consumed.
-	EXPECT_NEAR(0.0, max_asym, 1.0e-12);
-
-	// Reconstructed from a real excitation, so not the zero matrix a declining provider would have
-	// been indistinguishable from before the extract started reporting a short write.
-	EXPECT_TRUE(max_value > 1.0e-8);
-
-	// The difference IS attachment minus detachment. Cheap to state and it pins the one relation
-	// between the three that no reference values are needed to know.
-	double max_diff = 0.0;
-	for (size_t i = 0; i < plane; ++i) {
-		max_diff = MD_MAX(max_diff, fabs(mat[2][i] - (mat[0][i] - mat[1][i])));
-	}
-	EXPECT_NEAR(0.0, max_diff, 1.0e-12);
-
-	// The whole attribute, every state at once. Same values in state 0's plane as the slice gave,
-	// which is the property that makes a slice an optimisation rather than a second code path.
-	for (int i = 0; i < 3; ++i) {
-		const size_t total = num_states * plane;
-		ASSERT_EQ(md_attribute_element_count(&attr[i]->format), total);
-
+		// the whole attribute, every state at once: state 0's plane as its slice gave it
+		const size_t plane = R * A, total = num_states * plane;
+		double* one = (double*)md_alloc(t.alloc, sizeof(double) * plane);
 		double* all = (double*)md_alloc(t.alloc, sizeof(double) * total);
-		ASSERT_EQ(md_attribute_extract_f64(all, total, &t.sys.attributes, attr[i], md_attribute_slice_all(), md_unit_none()), total);
-
-		for (size_t v = 0; v < plane; ++v) {
-			ASSERT_NEAR(mat[i][v], all[v], 1.0e-12);
-		}
+		ASSERT_EQ(md_attribute_extract_f64(one, plane, &t.sys.attributes, fa, md_attribute_slice_1(0), md_unit_none()), plane);
+		ASSERT_EQ(md_attribute_extract_f64(all, total, &t.sys.attributes, fa, md_attribute_slice_all(), md_unit_none()), total);
+		EXPECT_EQ(0, memcmp(one, all, sizeof(double) * plane));
+		// a state past the end selects nothing rather than reading past the array
+		const md_attribute_slice_t past_end = md_attribute_slice_1((uint32_t)num_states);
+		EXPECT_EQ(md_attribute_slice_count(fa, past_end), 0u);
+		EXPECT_EQ(md_attribute_extract_f64(one, plane, &t.sys.attributes, fa, past_end, md_unit_none()), 0u);
 	}
-
-	// A state past the end selects nothing rather than reading past the array.
-	const md_attribute_slice_t past_end = md_attribute_slice_1((uint32_t)num_states);
-	EXPECT_EQ(md_attribute_slice_count(attr[0], past_end), 0u);
-	EXPECT_EQ(md_attribute_extract_f64(mat[0], plane, &t.sys.attributes, attr[0], past_end, md_unit_none()), 0u);
-
 	qm_test_free(&t);
 }
 
@@ -643,7 +636,6 @@ UTEST(vlx, nto_coefficients_share_the_ao_axis) {
 // it has been read - before any assertion that could end the test early.
 // ---------------------------------------------------------------------------
 
-#include <hdf5.h>
 #include <stdio.h>	// remove
 #include <core/md_file.h>
 #include <md_infer.h>
@@ -1382,324 +1374,6 @@ UTEST(vlx, pe_induced_dipoles_from_file) {
 }
 
 // ---------------------------------------------------------------------------
-// DENSITY PROPERTIES
-//
-// What gives an AO matrix its meaning is the basis set, and the ROOT of the file names it along with
-// the nuclear charges - not the SCF block. And a density property is not held: it is a virtual
-// attribute read from the file on every extract, as the packed upper triangle of its Cartesian
-// matrix. These make copies of h2o.h5 carrying one - the SCF alpha density itself, in the file's own
-// AO order and spherical basis, which is what a density property written by VeloxChem is.
-// ---------------------------------------------------------------------------
-
-#define VLX_TEST_DENSITY_PROPERTY "vlx/density_property/test_density"
-#define VLX_TEST_H2O_NUM_CART 25u	// 24 spherical AOs, one d shell
-
-typedef struct vlx_test_density_file_t {
-	bool drop_scf;		// delete the SCF block afterwards
-	bool compress;		// store the property chunked (and deflated where HDF5 has the filter): not one run of bytes
-	bool padding;		// write a same sized dataset of 1e6 ahead of it, which takes the place it would otherwise have had
-	bool move_atom;		// a different geometry: the first atom moved by 0.1 bohr
-} vlx_test_density_file_t;
-
-// A copy of h2o.h5 with scf/D_alpha added at the root as the density property 'test_density'
-static bool vlx_test_write_density_property_h5(md_str_t dst, vlx_test_density_file_t opt) {
-	md_file_t in = {0};
-	if (!md_file_open(&in, MD_STR_LIT(VLX_PE_DIR "h2o.h5"), MD_FILE_READ)) return false;
-	const size_t size = (size_t)md_file_size(in);
-	void* bytes = md_alloc(md_get_heap_allocator(), size);
-	const bool read = md_file_read(in, bytes, size) == size;
-	md_file_close(&in);
-	const bool written = read && vlx_test_write_file(dst, bytes, size);
-	md_free(md_get_heap_allocator(), bytes, size);
-	if (!written) return false;
-
-	char path[1024];
-	md_str_copy_to_char_buf(path, sizeof(path), dst);
-	hid_t file = H5Fopen(path, H5F_ACC_RDWR, H5P_DEFAULT);
-	if (file < 0) return false;
-
-	bool ok = false;
-	double* data = NULL;
-	size_t  count = 0;
-	hid_t src = H5Dopen2(file, "scf/D_alpha", H5P_DEFAULT);
-	if (src >= 0) {
-		hid_t   space = H5Dget_space(src);
-		hsize_t dims[2] = {0};
-		if (H5Sget_simple_extent_ndims(space) == 2 && H5Sget_simple_extent_dims(space, dims, NULL) == 2) {
-			count = (size_t)(dims[0] * dims[1]);
-			data  = md_alloc(md_get_heap_allocator(), sizeof(double) * count);
-			ok = H5Dread(src, H5T_NATIVE_DOUBLE, H5S_ALL, H5S_ALL, H5P_DEFAULT, data) >= 0;
-
-			if (ok && opt.padding) {
-				double* pad = md_alloc(md_get_heap_allocator(), sizeof(double) * count);
-				for (size_t i = 0; i < count; ++i) pad[i] = 1.0e6;
-				hid_t pad_set = H5Dcreate2(file, "aaa_padding", H5T_NATIVE_DOUBLE, space, H5P_DEFAULT, H5P_DEFAULT, H5P_DEFAULT);
-				ok = pad_set >= 0 && H5Dwrite(pad_set, H5T_NATIVE_DOUBLE, H5S_ALL, H5S_ALL, H5P_DEFAULT, pad) >= 0;
-				if (pad_set >= 0) H5Dclose(pad_set);
-				md_free(md_get_heap_allocator(), pad, sizeof(double) * count);
-			}
-
-			hid_t dcpl = H5Pcreate(H5P_DATASET_CREATE);
-			if (opt.compress) {
-				const hsize_t chunk[2] = { dims[0], dims[1] };
-				H5Pset_chunk(dcpl, 2, chunk);
-				if (H5Zfilter_avail(H5Z_FILTER_DEFLATE) > 0) H5Pset_deflate(dcpl, 6);
-			}
-			hid_t dst_set = ok ? H5Dcreate2(file, "test_density", H5T_NATIVE_DOUBLE, space, H5P_DEFAULT, dcpl, H5P_DEFAULT) : -1;
-			H5Pclose(dcpl);
-			if (dst_set >= 0) {
-				ok = H5Dwrite(dst_set, H5T_NATIVE_DOUBLE, H5S_ALL, H5S_ALL, H5P_DEFAULT, data) >= 0;
-
-				const char* label = "Test Density";
-				hid_t type   = H5Tcopy(H5T_C_S1);
-				H5Tset_size(type, H5T_VARIABLE);
-				H5Tset_cset(type, H5T_CSET_UTF8);
-				hid_t scalar = H5Screate(H5S_SCALAR);
-				hid_t attr   = H5Acreate2(dst_set, "density_property", type, scalar, H5P_DEFAULT, H5P_DEFAULT);
-				ok = ok && attr >= 0 && H5Awrite(attr, type, &label) >= 0;
-				if (attr >= 0) H5Aclose(attr);
-				H5Sclose(scalar);
-				H5Tclose(type);
-				H5Dclose(dst_set);
-			} else {
-				ok = false;
-			}
-		}
-		H5Sclose(space);
-		H5Dclose(src);
-	}
-	if (data) md_free(md_get_heap_allocator(), data, sizeof(double) * count);
-
-	if (ok && opt.move_atom) {
-		hid_t coord = H5Dopen2(file, "atom_coordinates", H5P_DEFAULT);
-		double xyz[3 * 3] = {0};
-		ok = coord >= 0 && H5Dread(coord, H5T_NATIVE_DOUBLE, H5S_ALL, H5S_ALL, H5P_DEFAULT, xyz) >= 0;
-		xyz[0] += 0.1;
-		ok = ok && H5Dwrite(coord, H5T_NATIVE_DOUBLE, H5S_ALL, H5S_ALL, H5P_DEFAULT, xyz) >= 0;
-		if (coord >= 0) H5Dclose(coord);
-	}
-	if (ok && opt.drop_scf) {
-		ok = H5Ldelete(file, "scf", H5P_DEFAULT) >= 0;
-	}
-	H5Fclose(file);
-	return ok;
-}
-
-// The packed upper triangle of the symmetric matrix at 'path', from the test's own arena. NULL when absent
-// or not symmetric; *out_n receives N.
-static float* vlx_test_packed(size_t* out_n, const vlx_test_t* t, md_str_t path) {
-	const md_attribute_t* attr = qm_test_attr(t, path);
-	const size_t n = md_qm_extract_packed_symmetric_f32(NULL, 0, &t->sys.attributes, attr, md_attribute_slice_all(), NULL);
-	if (n == 0) return NULL;
-	const size_t len = n * (n + 1) / 2;
-	float* dst = (float*)md_alloc(t->alloc, sizeof(float) * len);
-	if (!dst || md_qm_extract_packed_symmetric_f32(dst, len, &t->sys.attributes, attr, md_attribute_slice_all(), NULL) != n) return NULL;
-	*out_n = n;
-	return dst;
-}
-
-static double vlx_test_max_abs_diff_f32(const float* a, const float* b, size_t n) {
-	double m = 0.0;
-	for (size_t i = 0; i < n; ++i) {
-		const double d = fabs((double)a[i] - (double)b[i]);
-		m = d > m ? d : m;
-	}
-	return m;
-}
-
-// Not held: a virtual attribute, read from the file each time, as the packed float upper triangle
-UTEST(vlx, density_property_is_read_from_the_file) {
-	const md_str_t h5 = MD_STR_LIT(VLX_PE_DIR "unittest_density_property_virtual.h5");
-	ASSERT_TRUE(vlx_test_write_density_property_h5(h5, (vlx_test_density_file_t){0}));
-
-	vlx_test_t t = {0};
-	const bool loaded = vlx_test_load(&t, h5, MD_MEGABYTES(64));
-	ASSERT_TRUE(loaded);
-
-	const md_attribute_t* attr = qm_test_attr(&t, MD_STR_LIT(VLX_TEST_DENSITY_PROPERTY));
-	ASSERT_TRUE(attr != NULL);
-	EXPECT_TRUE(md_attribute_is_virtual(attr));
-	EXPECT_TRUE((attr->flags & MD_ATTRIBUTE_FLAG_PACKED_SYMMETRIC) != 0);
-	EXPECT_EQ(MD_ATTRIBUTE_TYPE_F32, attr->format.type);
-	EXPECT_EQ(1u, attr->format.rank);
-	EXPECT_EQ(VLX_TEST_H2O_NUM_CART * (VLX_TEST_H2O_NUM_CART + 1) / 2, attr->format.shape[0]);
-
-	// Readable as either form, and the two agree
-	size_t n = 0;
-	float* packed = vlx_test_packed(&n, &t, MD_STR_LIT(VLX_TEST_DENSITY_PROPERTY));
-	ASSERT_TRUE(packed != NULL);
-	ASSERT_EQ(VLX_TEST_H2O_NUM_CART, n);
-	double full[VLX_TEST_H2O_NUM_CART * VLX_TEST_H2O_NUM_CART];
-	ASSERT_EQ(n, md_qm_extract_symmetric_f64(full, MD_COUNTOF(full), &t.sys.attributes, attr, md_attribute_slice_all(), NULL));
-	size_t k = 0;
-	double max_diff = 0.0;
-	for (size_t i = 0; i < n; ++i) {
-		for (size_t j = i; j < n; ++j, ++k) {
-			max_diff = fmax(max_diff, fabs(full[i * n + j] - (double)packed[k]));
-			max_diff = fmax(max_diff, fabs(full[j * n + i] - (double)packed[k]));
-		}
-	}
-	EXPECT_EQ(0.0, max_diff);
-
-	// Gone with its file
-	remove(h5.ptr);
-	EXPECT_EQ(0u, md_qm_extract_packed_symmetric_f32(packed, n * (n + 1) / 2, &t.sys.attributes, attr, md_attribute_slice_all(), NULL));
-
-	qm_test_free(&t);
-}
-
-// A density property is an AO matrix in the same order as the SCF density, so it has to go through
-// the same permutation into shell order: the SCF density written back as a property must come out
-// equal to the density reconstructed from the coefficients.
-UTEST(vlx, density_property_is_in_the_order_of_the_basis) {
-	const md_str_t h5 = MD_STR_LIT(VLX_PE_DIR "unittest_density_property.h5");
-	ASSERT_TRUE(vlx_test_write_density_property_h5(h5, (vlx_test_density_file_t){0}));
-
-	vlx_test_t t = {0};
-	const bool loaded = vlx_test_load(&t, h5, MD_MEGABYTES(64));
-	ASSERT_TRUE(loaded);
-
-	size_t n_prop = 0, n_dens = 0;
-	float* prop = vlx_test_packed(&n_prop, &t, MD_STR_LIT(VLX_TEST_DENSITY_PROPERTY));
-	float* dens = vlx_test_packed(&n_dens, &t, MD_STR_LIT("orbital/alpha/density"));
-	remove(h5.ptr);
-	ASSERT_TRUE(prop != NULL);
-	ASSERT_TRUE(dens != NULL);
-	ASSERT_EQ(VLX_TEST_H2O_NUM_CART, n_prop);
-	ASSERT_EQ(n_dens, n_prop);
-	EXPECT_LT(vlx_test_max_abs_diff_f32(prop, dens, n_prop * (n_prop + 1) / 2), 1.0e-6);
-
-	qm_test_free(&t);
-}
-
-// Without an SCF block: the AO dimension still comes from the basis set and the nuclear charges at
-// the root, so the density property and everything else that belongs to the basis or to the response
-// is there - and nothing that only the SCF can state is made up in its place.
-UTEST(vlx, density_property_without_scf) {
-	const md_str_t h5_scf    = MD_STR_LIT(VLX_PE_DIR "unittest_density_property_scf.h5");
-	const md_str_t h5_no_scf = MD_STR_LIT(VLX_PE_DIR "unittest_density_property_no_scf.h5");
-	ASSERT_TRUE(vlx_test_write_density_property_h5(h5_scf,    (vlx_test_density_file_t){0}));
-	ASSERT_TRUE(vlx_test_write_density_property_h5(h5_no_scf, (vlx_test_density_file_t){ .drop_scf = true }));
-
-	vlx_test_t ref = {0};
-	vlx_test_t t   = {0};
-	const bool loaded_ref = vlx_test_load(&ref, h5_scf,    MD_MEGABYTES(64));
-	const bool loaded     = vlx_test_load(&t,   h5_no_scf, MD_MEGABYTES(64));
-	ASSERT_TRUE(loaded_ref);
-	ASSERT_TRUE(loaded);
-
-	EXPECT_EQ(3u, t.sys.atom.count);
-
-	// The density property, identical to the one read alongside an SCF block
-	size_t n = 0, n_ref = 0;
-	float* prop     = vlx_test_packed(&n,     &t,   MD_STR_LIT(VLX_TEST_DENSITY_PROPERTY));
-	float* prop_ref = vlx_test_packed(&n_ref, &ref, MD_STR_LIT(VLX_TEST_DENSITY_PROPERTY));
-	remove(h5_scf.ptr);
-	remove(h5_no_scf.ptr);
-	ASSERT_TRUE(prop != NULL);
-	ASSERT_TRUE(prop_ref != NULL);
-	ASSERT_EQ(n_ref, n);
-	EXPECT_EQ(0.0, vlx_test_max_abs_diff_f32(prop, prop_ref, n * (n + 1) / 2));
-
-	// The basis and its overlap belong to the basis set, not to the orbitals
-	md_gto_basis_t basis = {0};
-	ASSERT_TRUE(qm_test_basis(&basis, &t));
-	EXPECT_EQ(n, md_gto_basis_num_ao(&basis));
-	EXPECT_TRUE(qm_test_has(&t, MD_STR_LIT("basis/overlap")));
-
-	// Nothing only the SCF states
-	EXPECT_FALSE(qm_test_has(&t, MD_STR_LIT("orbital/alpha/coefficient")));
-	EXPECT_FALSE(qm_test_has(&t, MD_STR_LIT("orbital/alpha/density")));
-	EXPECT_FALSE(qm_test_has(&t, MD_STR_LIT("vlx/scf/type")));
-	EXPECT_FALSE(qm_test_has(&t, MD_STR_LIT("dipole/ground_state/vector")));
-	EXPECT_FALSE(qm_test_has(&t, MD_STR_LIT("vlx/rsp/transition_density/attachment")));
-	EXPECT_FALSE(qm_test_has(&t, MD_STR_LIT("vlx/rsp/nto/particle/coefficient")));
-
-	// The response stands on its own: its occupied/virtual split comes from the electron count at the
-	// root and the basis set's AO count, and agrees with the one derived alongside the SCF. The NTO
-	// weights need nothing more than that, and the transition dipoles are drawn from the centre of
-	// nuclear charge.
-	EXPECT_EQ(qm_test_scalar(&ref, MD_STR_LIT("vlx/rsp/num_valence"), -1.0), qm_test_scalar(&t, MD_STR_LIT("vlx/rsp/num_valence"), -2.0));
-	EXPECT_EQ(qm_test_scalar(&ref, MD_STR_LIT("vlx/rsp/num_virtual"), -1.0), qm_test_scalar(&t, MD_STR_LIT("vlx/rsp/num_virtual"), -2.0));
-	EXPECT_TRUE(qm_test_has(&t, MD_STR_LIT("vlx/rsp/nto/lambda")));
-	EXPECT_TRUE(qm_test_has(&t, MD_STR_LIT("dipole/electric_transition/vector")));
-	EXPECT_TRUE(qm_test_has(&t, MD_STR_LIT("dipole/electric_transition/origin")));
-
-	qm_test_free(&ref);
-	qm_test_free(&t);
-}
-
-// A dataset that is not one run of bytes - chunked, compressed - is read through HDF5, to the same values
-UTEST(vlx, density_property_compressed_is_read_through_hdf5) {
-	const md_str_t h5_plain = MD_STR_LIT(VLX_PE_DIR "unittest_density_property_plain.h5");
-	const md_str_t h5_comp  = MD_STR_LIT(VLX_PE_DIR "unittest_density_property_compressed.h5");
-	ASSERT_TRUE(vlx_test_write_density_property_h5(h5_plain, (vlx_test_density_file_t){0}));
-	ASSERT_TRUE(vlx_test_write_density_property_h5(h5_comp,  (vlx_test_density_file_t){ .compress = true }));
-
-	vlx_test_t plain = {0};
-	vlx_test_t comp  = {0};
-	ASSERT_TRUE(vlx_test_load(&plain, h5_plain, MD_MEGABYTES(64)));
-	ASSERT_TRUE(vlx_test_load(&comp,  h5_comp,  MD_MEGABYTES(64)));
-
-	size_t n = 0, n_comp = 0;
-	float* a = vlx_test_packed(&n,      &plain, MD_STR_LIT(VLX_TEST_DENSITY_PROPERTY));
-	float* b = vlx_test_packed(&n_comp, &comp,  MD_STR_LIT(VLX_TEST_DENSITY_PROPERTY));
-	remove(h5_plain.ptr);
-	remove(h5_comp.ptr);
-	ASSERT_TRUE(a != NULL);
-	ASSERT_TRUE(b != NULL);
-	ASSERT_EQ(n, n_comp);
-	EXPECT_EQ(0.0, vlx_test_max_abs_diff_f32(a, b, n * (n + 1) / 2));
-
-	qm_test_free(&plain);
-	qm_test_free(&comp);
-}
-
-// Rewritten in place with the same calculation, the property has moved within the file: the old
-// offset now holds the padding. It is found again where it is now.
-UTEST(vlx, density_property_follows_a_rewritten_file) {
-	const md_str_t h5 = MD_STR_LIT(VLX_PE_DIR "unittest_density_property_rewritten.h5");
-	ASSERT_TRUE(vlx_test_write_density_property_h5(h5, (vlx_test_density_file_t){0}));
-
-	vlx_test_t t = {0};
-	ASSERT_TRUE(vlx_test_load(&t, h5, MD_MEGABYTES(64)));
-	size_t n = 0, n_after = 0;
-	float* before = vlx_test_packed(&n, &t, MD_STR_LIT(VLX_TEST_DENSITY_PROPERTY));
-	ASSERT_TRUE(before != NULL);
-
-	ASSERT_TRUE(vlx_test_write_density_property_h5(h5, (vlx_test_density_file_t){ .padding = true }));
-	float* after = vlx_test_packed(&n_after, &t, MD_STR_LIT(VLX_TEST_DENSITY_PROPERTY));
-	remove(h5.ptr);
-	ASSERT_TRUE(after != NULL);
-	ASSERT_EQ(n, n_after);
-	EXPECT_EQ(0.0, vlx_test_max_abs_diff_f32(before, after, n * (n + 1) / 2));
-
-	qm_test_free(&t);
-}
-
-// Rewritten with a different geometry, the file no longer holds the calculation that was loaded, and
-// its density is not drawn over these atoms
-UTEST(vlx, density_property_refuses_a_different_calculation) {
-	const md_str_t h5 = MD_STR_LIT(VLX_PE_DIR "unittest_density_property_moved.h5");
-	ASSERT_TRUE(vlx_test_write_density_property_h5(h5, (vlx_test_density_file_t){0}));
-
-	vlx_test_t t = {0};
-	ASSERT_TRUE(vlx_test_load(&t, h5, MD_MEGABYTES(64)));
-	size_t n = 0;
-	float* before = vlx_test_packed(&n, &t, MD_STR_LIT(VLX_TEST_DENSITY_PROPERTY));
-	ASSERT_TRUE(before != NULL);
-
-	// Padded as well, so the change is seen by size even where the file system keeps coarse times
-	ASSERT_TRUE(vlx_test_write_density_property_h5(h5, (vlx_test_density_file_t){ .padding = true, .move_atom = true }));
-	const md_attribute_t* attr = qm_test_attr(&t, MD_STR_LIT(VLX_TEST_DENSITY_PROPERTY));
-	const size_t got = md_qm_extract_packed_symmetric_f32(before, n * (n + 1) / 2, &t.sys.attributes, attr, md_attribute_slice_all(), NULL);
-	remove(h5.ptr);
-	EXPECT_EQ(0u, got);
-
-	qm_test_free(&t);
-}
-
-// ---------------------------------------------------------------------------
 // RESPONSE VECTORS AND NATURAL TRANSITION ORBITALS, ON DEMAND
 //
 // Nothing of the response vectors is read at load: vlx/rsp/solution_matrix reads the states asked for
@@ -1741,8 +1415,9 @@ static double* vlx_test_h5_solution(size_t* out_len, const char* path, uint32_t 
 	return out;
 }
 
-// A copy of 'src' with rsp/full_solutions_matrix rewritten chunked by row, and deflated where HDF5 has it
-static bool vlx_test_write_chunked_solutions_h5(md_str_t src, md_str_t dst) {
+// A copy of 'src' with the 2D dataset 'name' rewritten chunked by row, and deflated where HDF5 has it: not one run of
+// bytes, so read through HDF5
+static bool vlx_test_write_chunked_h5(md_str_t src, md_str_t dst, const char* name) {
 	md_file_t in = {0};
 	if (!md_file_open(&in, src, MD_FILE_READ)) return false;
 	const size_t size = (size_t)md_file_size(in);
@@ -1758,7 +1433,7 @@ static bool vlx_test_write_chunked_solutions_h5(md_str_t src, md_str_t dst) {
 	hid_t file = H5Fopen(path, H5F_ACC_RDWR, H5P_DEFAULT);
 	if (file < 0) return false;
 	bool ok = false;
-	hid_t dset = H5Dopen2(file, "rsp/full_solutions_matrix", H5P_DEFAULT);
+	hid_t dset = H5Dopen2(file, name, H5P_DEFAULT);
 	if (dset >= 0) {
 		hid_t space = H5Dget_space(dset);
 		hsize_t dims[2] = {0};
@@ -1767,12 +1442,12 @@ static bool vlx_test_write_chunked_solutions_h5(md_str_t src, md_str_t dst) {
 			ok = H5Dread(dset, H5T_NATIVE_DOUBLE, H5S_ALL, H5S_ALL, H5P_DEFAULT, data) >= 0;
 			H5Dclose(dset);
 			dset = -1;
-			ok = ok && H5Ldelete(file, "rsp/full_solutions_matrix", H5P_DEFAULT) >= 0;
+			ok = ok && H5Ldelete(file, name, H5P_DEFAULT) >= 0;
 			hid_t dcpl = H5Pcreate(H5P_DATASET_CREATE);
 			const hsize_t chunk[2] = { 1, dims[1] };
 			H5Pset_chunk(dcpl, 2, chunk);
 			if (H5Zfilter_avail(H5Z_FILTER_DEFLATE) > 0) H5Pset_deflate(dcpl, 6);
-			hid_t out = ok ? H5Dcreate2(file, "rsp/full_solutions_matrix", H5T_NATIVE_DOUBLE, space, H5P_DEFAULT, dcpl, H5P_DEFAULT) : -1;
+			hid_t out = ok ? H5Dcreate2(file, name, H5T_NATIVE_DOUBLE, space, H5P_DEFAULT, dcpl, H5P_DEFAULT) : -1;
 			ok = out >= 0 && H5Dwrite(out, H5T_NATIVE_DOUBLE, H5S_ALL, H5S_ALL, H5P_DEFAULT, data) >= 0;
 			if (out >= 0) H5Dclose(out);
 			H5Pclose(dcpl);
@@ -1827,7 +1502,7 @@ UTEST(vlx, response_vectors_are_read_on_demand) {
 UTEST(vlx, response_vectors_chunked_are_read_through_hdf5) {
 	const md_str_t plain_path = MD_STR_LIT(MD_UNITTEST_DATA_DIR "/vlx/pe_induced_dipoles.h5");
 	const md_str_t chunk_path = MD_STR_LIT(VLX_PE_DIR "unittest_rsp_chunked.h5");
-	ASSERT_TRUE(vlx_test_write_chunked_solutions_h5(plain_path, chunk_path));
+	ASSERT_TRUE(vlx_test_write_chunked_h5(plain_path, chunk_path, "rsp/full_solutions_matrix"));
 
 	vlx_test_t plain = {0}, chunked = {0};
 	const bool loaded = vlx_test_load(&plain, plain_path, MD_MEGABYTES(64)) && vlx_test_load(&chunked, chunk_path, MD_MEGABYTES(64));
@@ -1853,6 +1528,106 @@ UTEST(vlx, response_vectors_chunked_are_read_through_hdf5) {
 	free(b);
 	qm_test_free(&plain);
 	qm_test_free(&chunked);
+}
+
+// ---------------------------------------------------------------------------
+// ORBITALS, ON DEMAND
+//
+// orbital/{alpha,beta}/coefficient are read from C_alpha / C_beta when asked for and converted as they are read; none
+// is held. Every way of asking - all of them, one, a run (md_attribute_slice_rows), one element - gives the same
+// values, and a file whose C_alpha is chunked (read through HDF5) or that was rewritten since it was loaded gives
+// them too.
+// ---------------------------------------------------------------------------
+
+// The orbitals as read every way against 'ref', the whole matrix (num_mo x num_ao), when given; the whole read
+// otherwise. Returns the whole matrix (heap), for a caller to compare files with.
+static double* vlx_test_check_orbitals(int32_t* utest_result, const vlx_test_t* t, const double* ref) {
+	const md_attribute_t* c = qm_test_attr(t, MD_STR_LIT("orbital/alpha/coefficient"));
+	if (!c || c->data != NULL || c->format.rank != 2) {
+		EXPECT_TRUE(c != NULL && c->data == NULL && c->format.rank == 2);
+		return NULL;
+	}
+	const uint32_t nm = c->format.shape[0], na = c->format.shape[1];
+	const md_attributes_t* table = &t->sys.attributes;
+	double* whole = (double*)malloc(sizeof(double) * nm * na);
+	EXPECT_EQ(md_attribute_extract_f64(whole, (size_t)nm * na, table, c, md_attribute_slice_all(), md_unit_none()), (size_t)nm * na);
+	if (ref) {
+		EXPECT_EQ(0, memcmp(whole, ref, sizeof(double) * nm * na));
+	}
+	double* row = (double*)malloc(sizeof(double) * nm * na);
+	for (uint32_t k = 0; k < nm; k += 3) {
+		EXPECT_EQ(md_attribute_extract_f64(row, na, table, c, md_attribute_slice_1(k), md_unit_none()), (size_t)na);
+		EXPECT_EQ(0, memcmp(row, whole + (size_t)k * na, sizeof(double) * na));
+		double e = 0.0;
+		EXPECT_EQ(md_attribute_extract_f64(&e, 1, table, c, md_attribute_slice_2(k, na / 2), md_unit_none()), 1u);
+		EXPECT_EQ(whole[(size_t)k * na + na / 2], e);
+	}
+	// runs: the first five, one from the middle to the end, all of them
+	const uint32_t runs[3][2] = { {0, MD_MIN(5u, nm)}, {nm / 2, nm - nm / 2}, {0, nm} };
+	for (int r = 0; r < 3; ++r) {
+		const md_attribute_slice_t sl = md_attribute_slice_rows(runs[r][0], runs[r][1]);
+		md_attribute_format_t f = {0};
+		EXPECT_TRUE(md_attribute_slice_format(&f, c, sl));
+		EXPECT_EQ(2u, f.rank);
+		EXPECT_EQ(runs[r][1], f.shape[0]);
+		EXPECT_EQ(na, f.shape[1]);
+		const size_t len = (size_t)runs[r][1] * na;
+		EXPECT_EQ(md_attribute_extract_f64(row, len, table, c, sl, md_unit_none()), len);
+		EXPECT_EQ(0, memcmp(row, whole + (size_t)runs[r][0] * na, sizeof(double) * len));
+	}
+	// past the end: refused
+	EXPECT_EQ(0u, md_attribute_extract_f64(row, (size_t)2 * na, table, c, md_attribute_slice_rows(nm - 1, 2), md_unit_none()));
+	free(row);
+	return whole;
+}
+
+UTEST(vlx, orbitals_are_read_on_demand) {
+	static const char* files[] = { MD_UNITTEST_DATA_DIR "/vlx/h2o.h5", MD_UNITTEST_DATA_DIR "/vlx/amide.h5", MD_UNITTEST_DATA_DIR "/vlx/mol.h5" };
+	for (int f = 0; f < 3; ++f) {
+		vlx_test_t t = {0};
+		ASSERT_TRUE(vlx_test_load(&t, md_str_from_cstr(files[f]), MD_MEGABYTES(64)));
+		double* whole = vlx_test_check_orbitals(utest_result, &t, NULL);
+		EXPECT_TRUE(whole != NULL);
+		// a restricted calculation's beta orbitals are alpha's, by a second name
+		const md_attribute_t* b = qm_test_attr(&t, MD_STR_LIT("orbital/beta/coefficient"));
+		EXPECT_TRUE(b != NULL && md_attribute_same_data(b, qm_test_attr(&t, MD_STR_LIT("orbital/alpha/coefficient"))));
+		free(whole);
+		qm_test_free(&t);
+	}
+}
+
+UTEST(vlx, orbitals_chunked_are_read_through_hdf5) {
+	const md_str_t plain_path = MD_STR_LIT(MD_UNITTEST_DATA_DIR "/vlx/h2o.h5");
+	const md_str_t chunk_path = MD_STR_LIT(VLX_PE_DIR "unittest_orbitals_chunked.h5");
+	ASSERT_TRUE(vlx_test_write_chunked_h5(plain_path, chunk_path, "scf/C_alpha"));
+	vlx_test_t plain = {0}, chunked = {0};
+	const bool loaded = vlx_test_load(&plain, plain_path, MD_MEGABYTES(16)) && vlx_test_load(&chunked, chunk_path, MD_MEGABYTES(16));
+	double* ref = loaded ? vlx_test_check_orbitals(utest_result, &plain, NULL) : NULL;
+	double* got = ref ? vlx_test_check_orbitals(utest_result, &chunked, ref) : NULL;
+	remove(chunk_path.ptr);
+	EXPECT_TRUE(loaded && ref && got);
+	free(ref);
+	free(got);
+	qm_test_free(&plain);
+	qm_test_free(&chunked);
+}
+
+// The file rewritten in place after it was loaded, holding the same calculation laid out anew (C_alpha chunked): the
+// provider takes the dataset's place again and reads the same orbitals
+UTEST(vlx, orbitals_follow_a_rewritten_file) {
+	const md_str_t plain_path = MD_STR_LIT(MD_UNITTEST_DATA_DIR "/vlx/h2o.h5");
+	const md_str_t copy_path  = MD_STR_LIT(VLX_PE_DIR "unittest_orbitals_rewritten.h5");
+	ASSERT_TRUE(vlx_test_write_chunked_h5(plain_path, copy_path, "scf/S"));   // a copy, its orbitals as they were
+	vlx_test_t t = {0};
+	const bool loaded = vlx_test_load(&t, copy_path, MD_MEGABYTES(16));
+	double* before = loaded ? vlx_test_check_orbitals(utest_result, &t, NULL) : NULL;
+	const bool rewritten = loaded && vlx_test_write_chunked_h5(plain_path, copy_path, "scf/C_alpha");
+	double* after = rewritten && before ? vlx_test_check_orbitals(utest_result, &t, before) : NULL;
+	remove(copy_path.ptr);
+	EXPECT_TRUE(loaded && rewritten && before && after);
+	free(before);
+	free(after);
+	qm_test_free(&t);
 }
 
 // The NTOs are the singular value decomposition of the transition X = Z - Y, so with every pair kept

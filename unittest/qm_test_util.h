@@ -18,8 +18,10 @@
 
 #include <md_system.h>
 #include <md_gto.h>
+#include <md_gto_dmat.h>
 #include <md_qm.h>
 #include <core/md_allocator.h>
+#include <core/md_common.h>
 #include <core/md_arena_allocator.h>
 #include <core/md_str.h>
 
@@ -122,6 +124,55 @@ static inline double* qm_test_matrix(const qm_test_t* t, md_str_t path, size_t* 
     return dst;
 }
 
+// An SCF density - orbital/{alpha,beta,total,difference}/density - as its whole matrix, dim x dim, made from the
+// orbitals and occupations (md_qm_density_orbitals). No reader publishes the matrix: this is what tests and
+// measurements compare against. A zero density (a closed shell's difference) is a matrix of zeros; NULL when the system
+// has no such density.
+static inline double* qm_test_density_of(const md_system_t* sys, md_str_t path, md_allocator_i* alloc, const struct md_executor_t* executor,
+                                         size_t* out_dim) {
+    if (!md_qm_density_factors_available(sys, path)) {
+        return NULL;
+    }
+    double *rows = NULL, *w = NULL;
+    size_t na = 0;
+    const size_t count = md_qm_density_orbitals(&rows, &w, &na, sys, path, alloc);
+    if (count == 0) {
+        const md_attribute_t* c = md_attributes_find(&sys->attributes, MD_STR_LIT("orbital/alpha/coefficient"));
+        na = c && c->format.rank == 2 ? c->format.shape[1] : 0;
+    }
+    double* D = na ? (double*)md_alloc(alloc, sizeof(double) * na * na) : NULL;
+    bool ok = D != NULL;
+    if (ok && count == 0) {
+        md_memset(D, 0, sizeof(double) * na * na);
+    } else if (ok) {
+        ok = md_gto_density_from_orbitals(D, rows, na, 1, w, count, na, executor);
+    }
+    if (rows) md_free(alloc, rows, sizeof(double) * count * na);
+    if (w)    md_free(alloc, w, sizeof(double) * count);
+    if (!ok) {
+        if (D) md_free(alloc, D, sizeof(double) * na * na);
+        return NULL;
+    }
+    if (out_dim) {
+        *out_dim = na;
+    }
+    return D;
+}
+
+// The total density, or alpha's for a file with one spin channel (whose occupations are then the totals): what a
+// measurement of "the density" of a file takes. The path taken into *out_path when given.
+static inline double* qm_test_total_density_of(const md_system_t* sys, md_allocator_i* alloc, const struct md_executor_t* executor,
+                                               size_t* out_dim, md_str_t* out_path) {
+    md_str_t path = md_qm_density_factors_available(sys, MD_STR_LIT("orbital/total/density")) ? MD_STR_LIT("orbital/total/density")
+                                                                                              : MD_STR_LIT("orbital/alpha/density");
+    if (out_path) *out_path = path;
+    return qm_test_density_of(sys, path, alloc, executor, out_dim);
+}
+
+static inline double* qm_test_density(const qm_test_t* t, md_str_t path, size_t* out_dim) {
+    return qm_test_density_of(&t->sys, path, t->alloc, NULL, out_dim);
+}
+
 // The basis, rebuilt from basis/shell/* and basis/primitive/* - the format neutral paths, so this
 // is the same call a consumer of any QM reader makes.
 static inline bool qm_test_basis(md_gto_basis_t* out, const qm_test_t* t) {
@@ -182,7 +233,7 @@ static inline double qm_test_orthonormality(const qm_test_t* t, md_str_t coeffic
 // asserting separately from orthonormality.
 static inline double qm_test_electron_count(const qm_test_t* t, md_str_t density_path) {
     size_t dn = 0, sn = 0;
-    double* D = qm_test_matrix(t, density_path, &dn);
+    double* D = qm_test_density(t, density_path, &dn);
     double* S = qm_test_matrix(t, MD_STR_LIT("basis/overlap"), &sn);
     if (!D || !S || dn != sn) {
         return -1.0;
@@ -253,6 +304,54 @@ static inline void qm_test_ao_at(double* ao, double* aog, const md_gto_basis_t* 
         }
     }
 }
+
+// A matrix's symmetric part in md_gto_dmat_t's tiles at cutoff and margin, filled from D (num_ao x num_ao, row major):
+// what the one tile representation of it holds. For the tests and measurements alone, which feed made-up densities,
+// and the file's own, as matrices: the library itself never takes a whole matrix.
+static inline bool qm_test_dmat_from_matrix_at(md_gto_dmat_t* dm, const md_gto_basis_t* basis, const float* atom_xyz, size_t atom_xyz_stride,
+                                               const double* D, double cutoff, double margin, md_allocator_i* alloc) {
+    const md_gto_dmat_desc_t desc = { .basis = basis, .atom_xyz = atom_xyz, .atom_xyz_stride = atom_xyz_stride, .cutoff = cutoff, .margin = margin };
+    if (!md_gto_dmat_init(dm, &desc, alloc)) return false;
+    dm->tiles = (double*)md_alloc(alloc, MD_MAX(sizeof(double) * 256 * dm->num_tiles, 1));   // as md_gto_dmat_free frees it
+    if (!dm->tiles) return false;
+    const size_t n = dm->num_ao;
+    for (uint32_t I = 0; I < dm->nt; ++I) {
+        for (uint64_t e = dm->row_ptr[I]; e < dm->row_ptr[I + 1]; ++e) {
+            const uint32_t J = dm->cols[e];
+            double* t = dm->tiles + 256 * e;
+            for (uint32_t a = 0; a < 16; ++a) {
+                const int32_t i = dm->perm[16 * I + a];
+                for (uint32_t c = 0; c < 16; ++c) {
+                    const int32_t j = dm->perm[16 * J + c];
+                    t[16 * a + c] = (i < 0 || j < 0) ? 0.0 : 0.5 * (D[(size_t)i * n + (size_t)j] + D[(size_t)j * n + (size_t)i]);
+                }
+            }
+        }
+    }
+    return true;
+}
+
+// The same with every tile pair kept (a negligible cutoff, a margin past any test's extent): the whole matrix
+static inline bool qm_test_dmat_from_matrix(md_gto_dmat_t* dm, const md_gto_basis_t* basis, const float* atom_xyz, size_t atom_xyz_stride,
+                                            const double* D, md_allocator_i* alloc) {
+    if (!qm_test_dmat_from_matrix_at(dm, basis, atom_xyz, atom_xyz_stride, D, 1.0e-300, 1.0e6, alloc)) return false;
+    return dm->num_tiles == (uint64_t)dm->nt * (dm->nt + 1) / 2;
+}
+
+#if MD_ENABLE_GPU
+// The device's copy (md_gto_gpu_dmat_upload) of qm_test_dmat_from_matrix_at's tiles of D: the tests' way to a dmat of
+// a matrix, as the library's own is to a dmat of a density's tiles. NULL on failure.
+static inline md_gto_gpu_dmat_t qm_test_gpu_dmat_from_matrix(md_gpu_stream_t stream, const md_gto_basis_t* basis, const float* atom_xyz,
+                                                             size_t atom_xyz_stride, const double* D, double cutoff, double margin) {
+    md_gto_dmat_t t;
+    md_gto_gpu_dmat_t dm = NULL;
+    if (qm_test_dmat_from_matrix_at(&t, basis, atom_xyz, atom_xyz_stride, D, cutoff, margin, md_get_heap_allocator())) {
+        dm = md_gto_gpu_dmat_upload(stream, &t);
+    }
+    md_gto_dmat_free(&t);
+    return dm;
+}
+#endif
 
 // rho = ao^T D ao (D: n x n, row major, symmetric) from qm_test_ao_at's values
 static inline double qm_test_density_from_ao(const double* D, const double* ao, size_t n) {

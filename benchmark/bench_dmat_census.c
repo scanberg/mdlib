@@ -51,6 +51,7 @@
 
 #include "bench_rev.h"      // MD_BENCH_SOURCE_REV, generated at build time by bench_version.cmake
 #include "../unittest/test_executor.h"
+#include "../unittest/qm_test_util.h"   // qm_test_dmat_from_matrix: a whole matrix as tiles, which only a measurement needs
 
 #include <float.h>
 #include <math.h>
@@ -89,7 +90,7 @@ static void src_free(src_t* s) {
     memset(s, 0, sizeof(*s));
 }
 
-static bool src_load(src_t* s, const char* path) {
+static bool src_load(src_t* s, const char* path, const md_executor_t* ex) {
     memset(s, 0, sizeof(*s));
     s->arena = md_arena_allocator_create(md_get_heap_allocator(), MD_MEGABYTES(64));
     md_system_t sys = { .alloc = s->arena };
@@ -99,13 +100,7 @@ static bool src_load(src_t* s, const char* path) {
     s->ms_open = ms_since(t0);
     const md_attribute_t* c = md_attributes_find(&sys.attributes, MD_STR_LIT("qm/atom/coordinate"));
     const md_attribute_t* z = md_attributes_find(&sys.attributes, MD_STR_LIT("qm/atom/nuclear_charge"));
-    const md_attribute_t* d = md_attributes_find(&sys.attributes, MD_STR_LIT("orbital/total/density"));
-    double scale = 1.0;
-    if (!d) {
-        d = md_attributes_find(&sys.attributes, MD_STR_LIT("orbital/alpha/density"));
-        scale = 2.0;    // a closed shell's alpha density: half the total
-    }
-    if (!c || !z || !d || !md_gto_basis_extract_attributes(&s->basis, &sys.attributes, s->arena)) {
+    if (!c || !z || !md_qm_density_available(&sys) || !md_gto_basis_extract_attributes(&s->basis, &sys.attributes, s->arena)) {
         fprintf(stderr, "%s: no basis, geometry, nuclear charges or density\n", path);
         return false;
     }
@@ -118,16 +113,15 @@ static bool src_load(src_t* s, const char* path) {
     s->Z = md_arena_allocator_push(s->arena, sizeof(double) * s->num_atoms);
     md_attribute_extract_f64(s->Z, s->num_atoms, &sys.attributes, z, md_attribute_slice_all(), md_unit_elementary_charge());
     s->num_ao = md_gto_basis_num_ao(&s->basis);
-    const size_t nd = s->num_ao * s->num_ao;
-    s->D = md_alloc(md_get_heap_allocator(), sizeof(double) * nd);
+    // the whole matrix, which only this measurement makes: from the orbitals (no reader publishes it)
+    size_t nd = 0;
     t0 = md_tick_now();
-    const size_t got = md_attribute_extract_f64(s->D, nd, &sys.attributes, d, md_attribute_slice_all(), md_unit_none());
+    s->D = qm_test_total_density_of(&sys, md_get_heap_allocator(), ex, &nd, NULL);
     s->ms_read_d = ms_since(t0);
-    if (got != nd) {
-        fprintf(stderr, "%s: the density is not %zu x %zu\n", path, s->num_ao, s->num_ao);
+    if (!s->D || nd != s->num_ao) {
+        fprintf(stderr, "%s: no density of %zu AOs\n", path, s->num_ao);
         return false;
     }
-    if (scale != 1.0) for (size_t i = 0; i < nd; ++i) s->D[i] *= scale;
     // the SCF density's orbitals, as viamd builds its GPU tiles from them: only the read is timed
     double* rows = NULL;
     double* w = NULL;
@@ -392,11 +386,14 @@ static double esp_eval(double* out, const md_gto_int_charges_t* q, const float* 
     return ms_since(t0);
 }
 
+// D (whole, or cut to a pattern: 0 outside it) as tiles that keep every pair, so that what is left out is D's zeros
 static bool esp_build(md_gto_int_charges_t* out, const src_t* src, const double* D, double theta, double* ms) {
+    md_gto_dmat_t dm;
+    if (!qm_test_dmat_from_matrix(&dm, &src->basis, src->xyz, 0, D, md_get_heap_allocator())) return false;
     md_gto_int_charges_desc_t cd = {0};
     cd.basis = &src->basis;
     cd.atom_xyz = src->xyz;
-    cd.density_matrix = D;
+    cd.dmat = &dm;
     cd.density_scale = -1.0;
     cd.point_xyz = src->xyz;
     cd.point_charge = src->Z;
@@ -406,6 +403,7 @@ static bool esp_build(md_gto_int_charges_t* out, const src_t* src, const double*
     const md_tick_t t0 = md_tick_now();
     const bool ok = md_gto_int_charges_init(out, &cd, md_get_heap_allocator());
     *ms = ms_since(t0);
+    md_gto_dmat_free(&dm);
     return ok;
 }
 
@@ -461,13 +459,13 @@ typedef struct opts_t {
 static void run(const char* path, const opts_t* o, const md_executor_t* ex) {
     src_t src;
     printf("%s\n", path);
-    if (!src_load(&src, path)) { printf("  could not load\n\n"); src_free(&src); return; }
+    if (!src_load(&src, path, ex)) { printf("  could not load\n\n"); src_free(&src); return; }
     shells_t S;
     shells_make(&S, &src, 1e-6);    // one layout for every pattern: viamd's density dmat's
     const size_t N = src.num_ao;
     const double MB = 1.0 / (1024.0 * 1024.0);
     printf("  %zu atoms, %u shells, %zu AOs, %zu occupied orbitals\n", src.num_atoms, S.ns, N, src.num_occ);
-    printf("  read: open %.0f ms, the dense matrix %.0f ms (%.1f MB), the orbitals %.0f ms (%.1f MB)\n",
+    printf("  read: open %.0f ms, the dense matrix made from the orbitals %.0f ms (%.1f MB), the orbitals %.0f ms (%.1f MB)\n",
            src.ms_open, src.ms_read_d, 8.0 * N * N * MB, src.ms_read_orbitals, 8.0 * src.num_occ * N * MB);
     const double tri = (double)N * (N + 1) / 2;
     const double tiles_total = (double)S.nt * (S.nt + 1) / 2;
@@ -489,9 +487,12 @@ static void run(const char* path, const opts_t* o, const md_executor_t* ex) {
     pattern_t topo[4];
     int num_topo = 0;
     if (o->topo) {
-        md_topo_gto_desc_t td = { .basis = &src.basis, .atom_xyz = src.xyz, .density_matrix = src.D, .executor = ex };
+        // the whole matrix as tiles: the reach as of the whole D
+        md_gto_dmat_t tdm;
+        const bool tiled = qm_test_dmat_from_matrix(&tdm, &src.basis, src.xyz, 0, src.D, md_get_heap_allocator());
+        md_topo_gto_desc_t td = { .basis = &src.basis, .atom_xyz = src.xyz, .dmat = &tdm, .executor = ex };
         md_topo_gto_reach_t reach;
-        if (md_topo_gto_reach(&reach, &td, md_get_heap_allocator()) && reach.num_shells == S.ns) {
+        if (tiled && md_topo_gto_reach(&reach, &td, md_get_heap_allocator()) && reach.num_shells == S.ns) {
             printf("  topology (md_topo_gto_reach, setup %.0f ms): tau %.2e, rung %u, region margin %.2f bohr (CPU cubes alone %.2f)\n",
                    reach.ms_setup, reach.tau, reach.screening_rung, reach.region_margin, reach.region_margin_cpu);
             double rl_max = 0, rf_max = 0;
@@ -509,6 +510,7 @@ static void run(const char* path, const opts_t* o, const md_executor_t* ex) {
         } else {
             printf("  topology: md_topo_gto_reach failed\n\n");
         }
+        md_gto_dmat_free(&tdm);
     }
 
     // D-weighted: the bounds of every pair, then a pattern per delta

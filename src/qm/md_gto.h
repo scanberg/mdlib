@@ -166,6 +166,10 @@ size_t md_gto_basis_num_ao(const md_gto_basis_t* basis);
 // pure basis. Readers use this to size their input before conversion.
 size_t md_gto_basis_num_sph_ao(const md_gto_basis_t* basis);
 
+// Each shell's radius of influence at a cutoff (bohr): no AO of the shell is above the cutoff further than this from
+// its atom. out_r: [basis->num_shells]. The radii every screening of shells uses, the GPU's included.
+void md_gto_basis_shell_radii(float* out_r, const md_gto_basis_t* basis, double cutoff);
+
 // Number of atoms the shell list indexes into, i.e. max(shell.atom_idx) + 1.
 size_t md_gto_basis_num_atoms(const md_gto_basis_t* basis);
 
@@ -314,25 +318,19 @@ size_t md_gto_gpu_atom_buffer_size(size_t num_atoms);
 void md_gto_gpu_atom_pack(float* dst_atom_xyzw, const float* atom_xyz, size_t atom_xyz_stride, size_t num_atoms);
 
 // ---------------------------------------------------------------------------
-// Coefficient buffer helpers
+// Coefficient buffer helpers (orbitals; a density is in tiles, md_gto_gpu_dmat)
 // Coefficients live in a device allocation owned by the caller.
-// Tightly packed floats, no padding.
-//   density : float[(num_cgtos*(num_cgtos+1))/2]   — packed upper-triangular
-//   MO      : float[num_mos * num_cgtos]           — packed row-major
+// Tightly packed floats, no padding: float[num_mos * num_cgtos], packed row-major.
 // ---------------------------------------------------------------------------
 
 // Returns the required buffer size in bytes.
-size_t md_gto_gpu_coeff_size_density(size_t num_cgtos);
 size_t md_gto_gpu_coeff_size_mo(size_t num_mos, size_t num_cgtos);
 
-// Pack helpers — convert double-precision coefficients to the tightly-packed float
-// layout expected by the GPU shaders.  dst must point to at least
-// md_gto_gpu_coeff_size_*() bytes of writable memory; the caller decides where
-// that memory comes from (heap, temp arena, staging bump cpu_ptr, …).
-//
-//   density: upper-triangular row-major, length = num_cgtos*(num_cgtos+1)/2
-//   MO:      row-major [num_mos × num_cgtos]; mo_scales may be NULL (defaults to 1.0)
-void md_gto_gpu_coeff_pack_density(float* dst, const double* density_matrix, size_t num_cgtos);
+// Pack helper - converts double-precision coefficients to the tightly-packed float
+// layout expected by the GPU shaders. dst must point to at least
+// md_gto_gpu_coeff_size_mo() bytes of writable memory; the caller decides where
+// that memory comes from (heap, temp arena, staging bump cpu_ptr, ...).
+// Row-major [num_mos x num_cgtos]; mo_scales may be NULL (defaults to 1.0).
 void md_gto_gpu_coeff_pack_mo(float* dst, const double* const* mo_coeffs, const double* mo_scales, size_t num_mos, size_t num_cgtos);
 
 // Uploading coefficients no longer needs a helper: reserve the bytes, pack in
@@ -354,7 +352,10 @@ void md_gto_gpu_coeff_pack_mo(float* dst, const double* const* mo_coeffs, const 
 // both reach some point, with the shell radii of the md_gto_gpu_basis it is evaluated with (the same
 // cutoff). No point has both AOs of any other pair above the cutoff, so leaving those out changes
 // nothing the cutoff does not already. Stored as 16 x 16 tiles in an order of the AOs that keeps the
-// tiles full: shells by radius class (2 bohr), then by atom (the input order, along a chain).
+// tiles full: shells by radius class (2 bohr), then by atom (the input order, along a chain). The pattern
+// is md_gto_dmat_t's (md_gto_dmat.h); the values here are float. Made with a pattern of its own (md_gto_gpu_dmat_create)
+// and built on the device from orbitals, or as the copy of a density's tiles on the host (md_gto_gpu_dmat_upload): the
+// one way a density that is in tiles on the host reaches the device, with no build there.
 //
 // Protein of 1152 atoms (9636 Cartesian AOs) at 1e-6: 18.6% of the triangle in tiles, 35 MB against
 // 186 MB packed, and built from its 2147 occupied orbitals with 5.4x fewer multiply-adds than the whole
@@ -363,11 +364,12 @@ void md_gto_gpu_coeff_pack_mo(float* dst, const double* const* mo_coeffs, const 
 // The pattern depends on where the atoms are. margin (bohr) also keeps the pairs up to that much further
 // apart, so that it holds while no atom has moved more than margin / 2 from where it was made
 // (md_gto_gpu_dmat_pattern_valid): a trajectory makes a new one only when that fails, and refills the
-// matrix (md_gto_gpu_dmat_build, md_gto_gpu_dmat_set_matrix) per frame.
+// matrix (md_gto_gpu_dmat_build) per frame.
 //
 // A dmat may be made and built on any thread, on a stream of that thread's, while others evaluate on theirs:
 // an evaluation on another stream waits for its build first (md_gpu_stream_wait).
 
+struct md_gto_dmat_t;    // md_gto_dmat.h
 typedef struct md_gto_gpu_dmat* md_gto_gpu_dmat_t;
 
 typedef struct md_gto_gpu_dmat_desc_t {
@@ -380,12 +382,25 @@ typedef struct md_gto_gpu_dmat_desc_t {
 
 md_gto_gpu_dmat_t md_gto_gpu_dmat_create(md_gpu_stream_t stream, const md_gto_gpu_dmat_desc_t* desc);
 
+// A dmat of like's pattern (copied), its tiles zero: for another density to be built into the same pattern, so that
+// what reads both reads one pattern (md_gto_iso_gpu_set_create).
+md_gto_gpu_dmat_t md_gto_gpu_dmat_create_like(md_gpu_stream_t stream, md_gto_gpu_dmat_t like);
+
+// The copy of tiles built on the host (md_gto_dmat_build): their pattern, and their values in float, uploaded on
+// stream (stream-ordered: the host's tiles may change or go once this returns). NULL (logged) for tiles not built, or
+// out of memory. Protein of 9636 AOs at 1e-6, margin 1: 37.6 MB, where a build on the device uploads its 2147
+// occupied orbitals, 83 MB.
+md_gto_gpu_dmat_t md_gto_gpu_dmat_upload(md_gpu_stream_t stream, const struct md_gto_dmat_t* tiles);
+
 // Stream-ordered: the memory is freed at this point in `stream`.
 void md_gto_gpu_dmat_destroy(md_gpu_stream_t stream, md_gto_gpu_dmat_t dmat);
 
 // Whether the pattern holds for these positions: the same number of atoms, none further than margin / 2
 // from where the pattern was made.
 bool md_gto_gpu_dmat_pattern_valid(md_gto_gpu_dmat_t dmat, const float* atom_xyz, size_t atom_xyz_stride);
+
+// Whether two are in one pattern (md_gto_dmat_same_pattern): the tiles of either may be copied over the other's.
+bool md_gto_gpu_dmat_same_pattern(md_gto_gpu_dmat_t a, md_gto_gpu_dmat_t b);
 
 // D = sum_k w_k c_k c_k^T over num_mo orbitals: coeff holds num_mo rows of num_ao coefficients (the basis's
 // AO order), weight num_mo weights (0 skips the orbital). The orbitals are packed to float on the host,
@@ -396,14 +411,11 @@ bool md_gto_gpu_dmat_build(md_gpu_stream_t stream, md_gto_gpu_dmat_t dmat, const
 // coeff[i * ld + k] (an md_gto_iso field's functions), weight num_mo weights.
 bool md_gto_gpu_dmat_build_columns(md_gpu_stream_t stream, md_gto_gpu_dmat_t dmat, const double* coeff, size_t ld, const double* weight, size_t num_mo);
 
-// The kept tiles of a matrix on the host (num_ao x num_ao, row major; its symmetric part), gathered and
-// uploaded: for a density that is at hand as a matrix.
-bool md_gto_gpu_dmat_set_matrix(md_gpu_stream_t stream, md_gto_gpu_dmat_t dmat, const double* matrix);
-
 typedef struct md_gto_gpu_dmat_info_t {
     size_t num_ao;
     size_t num_tiles;        // tile pairs kept
     size_t num_tiles_total;  // tile pairs in the triangle
+    double cutoff, margin;   // of the pattern (md_gto_gpu_dmat_desc_t)
     size_t bytes;            // device memory: tiles, map and tables (not the orbital scratch)
     const char* revision;    // of the build (gto_dmat.slang), for measurements: bumped with every change to it
 } md_gto_gpu_dmat_info_t;
@@ -461,15 +473,15 @@ typedef enum md_gto_gpu_density_algo_t {
 // gemm_main: D and |D| times the AO channels, 64 x 256 tiles) on the core, staged, with a strided column map, |A|
 // column slots and full chunks unrolled (gemm_main's inner loop, beside it: MD_TOPO_GTO_GEMM=own). r12: the topology
 // GEMM's own loop retired (RTX 3080: the core's 115 registers to its 127, the GEMM's time the same or 5% less, the
-// critical points and edges bit for bit the same on every dataset of md_topo_gto_bench).
-#define MD_GTO_GPU_GEMM_CORE_REVISION "gemm-core r12 (a template: density, orbitals, ELF/LOL, dmat tiles on float chunks; the isosurface tiled, wide and D-form GEMMs staged, on float4 chunks read as float4s and written by float4 and component; the topology sweep's D and |D| GEMM staged, strided columns; D_b gather r2: the flat triangle)"
+// critical points and edges bit for bit the same on every dataset of md_topo_gto_bench). r13: D only from a dmat's tiles
+// (the packed triangle and the branch between the two gone from gto_d).
+#define MD_GTO_GPU_GEMM_CORE_REVISION "gemm-core r13 (a template: density, orbitals, ELF/LOL, dmat tiles on float chunks; the isosurface tiled, wide and D-form GEMMs staged, on float4 chunks read as float4s and written by float4 and component; the topology sweep's D and |D| GEMM staged, strided columns; D_b gather r2: the flat triangle; D from tiles only)"
 
 // Unified descriptor struct for density evaluation.
 typedef struct md_gto_gpu_density_desc_t {
 	md_gto_gpu_basis_t basis;
     md_gpu_addr_t    atom_xyz;
-    md_gpu_addr_t    coeff;       // packed upper-triangular D, or 0 with dmat
-    md_gto_gpu_dmat_t dmat;       // D in tiles instead of coeff (made with the cutoff of basis)
+    md_gto_gpu_dmat_t dmat;       // D in tiles (made with the cutoff of basis, or a tighter one): the only form it takes
     md_gpu_texture_t out_tex;     // needs MD_GPU_TEX_STORAGE; mip 0 is written
     // Optional: the gradient of the density too (xyz, per bohr; w 0), RGBA32_FLOAT with MD_GPU_TEX_STORAGE, taken by
     // op as the value is (md_gto_gpu_gradient_pack makes normals of it). The evaluation then takes ELF's two passes
@@ -500,8 +512,7 @@ typedef struct md_gto_gpu_density_desc_t {
 
 // Issue an electron density evaluation into `stream`.
 // atom_xyz must contain packed float4 atom positions (xyz in Bohr).
-// coeff must contain packed upper-triangular float coefficients
-// (md_gto_gpu_coeff_pack_density into md_gpu_upload_begin's pointer), or dmat be set.
+// dmat must be set: D in tiles (md_gto_gpu_dmat_upload of the host's, or built on the device).
 // Uploads issued earlier into the same stream are visible by program order.
 void md_gto_gpu_density_launch(md_gpu_stream_t stream, const md_gto_gpu_density_desc_t* desc);
 
@@ -568,9 +579,8 @@ typedef struct md_gto_gpu_localization_desc_t {
     md_gto_gpu_basis_t basis;
     md_gpu_addr_t      atom_xyz;      // packed float4, bohr
     // num_spins 1: [0] the total density of a closed shell (taken as two equal spins); 2: [0] alpha, [1] beta.
-    // Each a packed upper-triangular D (md_gto_gpu_coeff_pack_density) or a dmat; both of one kind.
+    // Each in tiles (md_gto_gpu_dmat), of one pattern.
     uint32_t           num_spins;
-    md_gpu_addr_t      coeff[2];
     md_gto_gpu_dmat_t  dmat[2];
     md_gto_gpu_localization_t kind;
     double             rho_min;       // where rho (both spins) is below it, 0 (md_qm_elf)

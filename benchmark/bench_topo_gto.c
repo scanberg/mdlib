@@ -14,6 +14,11 @@
 //                   run then includes the driver's kernel compilation)
 //   --dump <prefix> write each run's critical points to <prefix>.cpu.txt / <prefix>.gpu.txt ("type x y z rho")
 //   --compare <f>   list the critical points that differ from a --dump file (another run, build or machine)
+//   --tiles c[,m]   also search D in the tiles of md_gto_dmat_t at cutoff c and margin m (default 1 Bohr), as the one
+//                   tile representation of a density matrix holds it (the runs above: every pair kept).
+//                   One more run on the last path, compared with the whole D's: the critical points (count per
+//                   type, those matched within 1e-3 Bohr, their largest shift in position and relative rho, and
+//                   those only one of the two has)
 //   --profile       also a GPU run that waits for every kernel to time it (per-kernel times, GEMM FLOP/s),
 //                   and the kernels' driver statistics (registers, shared memory) where the driver gives them
 //   --device <sel>  GPU adapter: an index from --list-devices or a case-insensitive part of its name
@@ -37,6 +42,7 @@
 
 #include <md_system.h>
 #include <md_gto.h>
+#include <md_gto_dmat.h>
 #include <md_topo.h>
 #include <md_molden.h>
 #if defined(MD_HDF5)
@@ -57,6 +63,7 @@
 #include <string.h>
 
 #include "../unittest/test_executor.h"   // the benchmark's own threads: mdlib owns none
+#include "../unittest/qm_test_util.h"    // qm_test_dmat_from_matrix(_at): the file's matrix as tiles
 #include "bench_rev.h"     // MD_BENCH_SOURCE_REV, generated at build time by bench_version.cmake
 
 #ifndef MD_BENCHMARK_DATA_DIR
@@ -86,7 +93,11 @@ typedef struct input_t {
     md_system_t       sys;
     md_system_state_t state;
     md_gto_basis_t    basis;
-    double*           density;
+    double*           density;      // the file's matrix: tiled whole into dm (every pair kept), and for the fingerprint
+    md_gto_dmat_t     dm;
+    md_gto_dmat_t     dm_cut;       // --tiles: the tiles at its cutoff and margin, filled from the same matrix
+    bool              have_cut;
+    uint64_t          cut_tiles, cut_total;
     float*            xyz;          // Bohr, per basis atom
     size_t            num_atoms;
     size_t            num_ao;
@@ -165,16 +176,10 @@ static bool input_load(input_t* in, const char* path) {
     in->num_atoms = md_gto_basis_num_atoms(&in->basis);
 
     // QTAIM is defined on the total density; a file with one spin channel publishes only alpha, which is then the total.
-    md_str_t dpath = MD_STR_LIT("orbital/total/density");
-    const md_attribute_t* d = md_attributes_find(&in->sys.attributes, dpath);
-    if (!d) { dpath = MD_STR_LIT("orbital/alpha/density"); d = md_attributes_find(&in->sys.attributes, dpath); }
-    if (!d || d->format.rank != 2 || d->format.shape[0] != in->num_ao || d->format.shape[1] != in->num_ao) {
-        fprintf(stderr, "%s: no density matrix matching the basis (%zu AOs)\n", path, in->num_ao);
-        return false;
-    }
-    in->density = (double*)md_alloc(in->alloc, sizeof(double) * in->num_ao * in->num_ao);
-    if (md_attribute_extract_f64(in->density, in->num_ao * in->num_ao, &in->sys.attributes, d, md_attribute_slice_all(), md_unit_none()) != in->num_ao * in->num_ao) {
-        fprintf(stderr, "%s: density matrix could not be read\n", path);
+    size_t nd = 0;
+    in->density = qm_test_total_density_of(&in->sys, in->alloc, NULL, &nd, NULL);   // the whole matrix, made from the orbitals
+    if (!in->density || nd != in->num_ao) {
+        fprintf(stderr, "%s: no density matching the basis (%zu AOs)\n", path, in->num_ao);
         return false;
     }
 
@@ -186,12 +191,25 @@ static bool input_load(input_t* in, const char* path) {
     }
     in->xyz = (float*)md_alloc(in->alloc, sizeof(float) * 3 * MD_MAX(in->num_atoms, 1));
     for (size_t i = 0; i < 3 * in->num_atoms; ++i) in->xyz[i] = (float)(xyz[i] * ANGSTROM_TO_BOHR);
+    if (!qm_test_dmat_from_matrix(&in->dm, &in->basis, in->xyz, 0, in->density, in->alloc)) {
+        fprintf(stderr, "%s: the density matrix could not be tiled\n", path);
+        return false;
+    }
     return true;
 }
 
 static void input_free(input_t* in) {
     if (in->alloc) md_arena_allocator_destroy(in->alloc);
     memset(in, 0, sizeof(*in));
+}
+
+// --tiles: the file's matrix in md_gto_dmat_t's tiles at cutoff and margin (what the one tile representation holds)
+static bool input_cut_to_tiles(input_t* in, double cutoff, double margin) {
+    if (!qm_test_dmat_from_matrix_at(&in->dm_cut, &in->basis, in->xyz, 0, in->density, cutoff, margin, in->alloc)) return false;
+    in->have_cut = true;
+    in->cut_tiles = in->dm_cut.num_tiles;
+    in->cut_total = (uint64_t)in->dm_cut.nt * (in->dm_cut.nt + 1) / 2;
+    return true;
 }
 
 // One run; the graph is kept for the comparisons.
@@ -373,6 +391,45 @@ static uint32_t common_edges(const md_topo_extremum_graph_t* a, const md_topo_ex
 }
 
 // Errors only: the readers and md_gpu log a lot at debug level, which would bury the tables.
+// --tiles: the critical points of the cut D (b) against the whole D's (a), one to one, nearest of the same type
+static void compare_cut(const md_topo_extremum_graph_t* a, const md_topo_extremum_graph_t* b, double tol) {
+    uint32_t ca[MD_TOPO_NUM_TYPES] = {0}, cb[MD_TOPO_NUM_TYPES] = {0};
+    md_topo_count_vertex_types(ca, a);
+    md_topo_count_vertex_types(cb, b);
+    bool* used = (bool*)calloc(MD_MAX(b->num_vertices, 1), 1);
+    uint32_t matched = 0;
+    double dpos = 0.0, drho = 0.0;
+    for (uint32_t i = 0; i < a->num_vertices; ++i) {
+        double best = HUGE_VAL; uint32_t bj = 0;
+        for (uint32_t j = 0; j < b->num_vertices; ++j) {
+            if (used[j] || a->types[i] != b->types[j]) continue;
+            const double dx = a->vertices[i].x - b->vertices[j].x, dy = a->vertices[i].y - b->vertices[j].y, dz = a->vertices[i].z - b->vertices[j].z;
+            const double dd = sqrt(dx * dx + dy * dy + dz * dz);
+            if (dd < best) { best = dd; bj = j; }
+        }
+        if (best > tol) continue;
+        used[bj] = true;
+        ++matched;
+        // the double vertices where both have them (the float ones are rounded)
+        if (a->vertices_f64 && b->vertices_f64) {
+            const md_topo_vert_f64_t *p = &a->vertices_f64[i], *q = &b->vertices_f64[bj];
+            const double dx = p->x - q->x, dy = p->y - q->y, dz = p->z - q->z;
+            dpos = fmax(dpos, sqrt(dx * dx + dy * dy + dz * dz));
+            drho = fmax(drho, fabs(p->value - q->value) / fmax(fabs(p->value), 1e-300));
+        } else {
+            dpos = fmax(dpos, best);
+            drho = fmax(drho, fabs((double)a->vertices[i].value - b->vertices[bj].value) / fmax(fabs((double)a->vertices[i].value), 1e-30));
+        }
+    }
+    free(used);
+    printf("       whole D %u/%u/%u/%u, cut %u/%u/%u/%u (max/bcp/rcp/ccp); %u matched within %.0e Bohr: position at most %.2g Bohr apart, rho %.2g relative\n",
+           ca[MD_TOPO_MAXIMUM], ca[MD_TOPO_SPLIT_SADDLE], ca[MD_TOPO_JOIN_SADDLE], ca[MD_TOPO_MINIMUM],
+           cb[MD_TOPO_MAXIMUM], cb[MD_TOPO_SPLIT_SADDLE], cb[MD_TOPO_JOIN_SADDLE], cb[MD_TOPO_MINIMUM], matched, tol, dpos, drho);
+    const uint32_t na = list_unmatched("whole D", a, b, tol, 40);
+    const uint32_t nb = list_unmatched("cut D", b, a, tol, 40);
+    printf("       %u only with the whole D, %u only with the cut D\n", na, nb);
+}
+
 static void quiet_log(struct md_logger_o* inst, md_log_type_t type, const char* msg) {
     (void)inst;
     if (type == MD_LOG_TYPE_ERROR) fprintf(stderr, "%s\n", msg);
@@ -408,6 +465,7 @@ int main(int argc, char** argv) {
     bool kernel_stats_printed = false;
     const char* dump_path = NULL;      // --dump <prefix>: <prefix>.cpu.txt / .gpu.txt
     const char* compare_path = NULL;   // --compare <file>: a --dump file from another run
+    double tiles_cutoff = 0.0, tiles_margin = 1.0;   // --tiles c[,m]
     bool warmup = true;
     const char* device_sel = NULL;
     bool list_devices = false;
@@ -430,6 +488,13 @@ int main(int argc, char** argv) {
         else if (!strcmp(a, "--no-warmup")) warmup = false;
         else if (!strcmp(a, "--dump") && i + 1 < argc) dump_path = argv[++i];
         else if (!strcmp(a, "--compare") && i + 1 < argc) compare_path = argv[++i];
+        else if (!strcmp(a, "--tiles") && i + 1 < argc) {
+            const char* v = argv[++i];
+            tiles_cutoff = atof(v);
+            const char* comma = strchr(v, ',');
+            if (comma) tiles_margin = atof(comma + 1);
+            if (!(tiles_cutoff > 0.0) || !(tiles_margin >= 0.0)) { fprintf(stderr, "--tiles %s: a cutoff > 0 and a margin >= 0\n", v); return 1; }
+        }
         else if (!strcmp(a, "--device") && i + 1 < argc) device_sel = argv[++i];
         else if (!strcmp(a, "--list-devices")) list_devices = true;
         else if (!strcmp(a, "--prefer") && i + 1 < argc) {
@@ -444,7 +509,7 @@ int main(int argc, char** argv) {
         }
         else if (!strcmp(a, "--verbose")) verbose = true;
         else if (!strcmp(a, "-h") || !strcmp(a, "--help")) {
-            printf("usage: %s [--rho v] [--reps n] [--threads n] [--cpu|--gpu] [--no-warmup] [--dump prefix] [--compare file] [--profile] [--device sel] [--prefer high-performance|low-power] [--list-devices] [--data dir] [--verbose] [dataset ...]\n", argv[0]);
+            printf("usage: %s [--rho v] [--reps n] [--threads n] [--cpu|--gpu] [--no-warmup] [--dump prefix] [--compare file] [--tiles c[,m]] [--profile] [--device sel] [--prefer high-performance|low-power] [--list-devices] [--data dir] [--verbose] [dataset ...]\n", argv[0]);
             return 0;
         }
         else if (a[0] == '-') { fprintf(stderr, "unknown option %s (see --help)\n", a); return 1; }
@@ -543,13 +608,18 @@ int main(int argc, char** argv) {
             h = fnv64(h, in.density, sizeof(double) * in.num_ao * in.num_ao);
             printf("  input fingerprint %016llx (geometry, basis, density matrix)\n", (unsigned long long)h);
         }
+        if (tiles_cutoff > 0.0) {
+            if (!input_cut_to_tiles(&in, tiles_cutoff, tiles_margin)) { printf("  --tiles: the pattern could not be made\n\n"); input_free(&in); continue; }
+            printf("  --tiles: D cut to the tiles of md_gto_dmat_t at %.1e, margin %.3g Bohr: %llu of %llu tile pairs (%.1f%%)\n", tiles_cutoff, tiles_margin,
+                   (unsigned long long)in.cut_tiles, (unsigned long long)in.cut_total, 100.0 * (double)in.cut_tiles / (double)MD_MAX(in.cut_total, 1));
+        }
         printf("  %-4s %10s %8s %10s %10s %8s %9s %8s %8s %7s | %9s %6s %5s | %s\n", "path", "total ms", "setup", "sweep",
                "gpu", "polish", "cpu lvls", "host", "separ.", "clust.", "cubes", "escal.", "disp.", "max/bcp/rcp/ccp");
 
         md_topo_gto_desc_t desc = {
             .basis = &in.basis,
             .atom_xyz = in.xyz,
-            .density_matrix = in.density,
+            .dmat = &in.dm,
             .rho_min = rho_min,
             .h_min = 1.0e-4,
             .trace_separatrices = true,
@@ -647,6 +717,17 @@ int main(int argc, char** argv) {
                 printf(" of the wall time:");
                 for (int m = 0; m < NUM_PROGRESS_MARKS; ++m) printf(" %.0f%%", 100.0 * runs[0].progress[m]);
                 printf("\n");
+            }
+            // --tiles: once more with the cut D, on the last path asked for, against this path's whole D
+            if (in.have_cut && pass == (want_gpu ? 1 : 0)) {
+                md_topo_gto_desc_t cut_desc = desc;
+                cut_desc.dmat = &in.dm_cut;
+                run_t cut;
+                const bool cut_ok = run_once(&cut, &cut_desc, s);
+                printf("       D cut to the tiles (%s, %.0f ms%s):\n", gpu ? "GPU" : "CPU", cut.ms_total,
+                       cut_ok ? (cut.info.complete ? ", complete" : ", INCOMPLETE") : ", the run reported failure");
+                compare_cut(&runs[0].graph, &cut.graph, 1.0e-3);
+                md_topo_extremum_graph_free(&cut.graph);
             }
             if (gpu) res.gpu_ms = MED(ms_total); else res.cpu_ms = MED(ms_total);
             if (!gpu) {
