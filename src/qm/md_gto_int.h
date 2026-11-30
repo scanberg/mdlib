@@ -84,16 +84,17 @@ static inline uint32_t md_gto_int_num_hermite(uint32_t L) { return ((L + 1) * (L
 
 // Which far field this is, for benchmarks to print: bumped with every change to how it is built
 // or evaluated.
-#define MD_GTO_INT_FAR_FIELD_REVISION "r7 (order max(6, L), p r^2 >= 12, leaves of 32; GPU: lists of up to 8192 per group of 64, points in Morton order as 4 spheres, dispatches of >= 256 groups, submitted every 4 dispatch budgets; jobs keep 8+ in flight, doubled when the GPU runs dry; Metal: 4096 command buffers a queue)"
+#define MD_GTO_INT_FAR_FIELD_REVISION "r8 (order max(6, L), p r^2 >= 14.2-37.5 by the gaussian's order, a node opened until its first order left out is below 1e-5 au, leaves of 32; GPU: lists of up to 8192 per group of 64, points in Morton order as 4 spheres, dispatches of >= 256 groups, submitted every 4 dispatch budgets; jobs keep 8+ in flight, doubled when the GPU runs dry; Metal: 4096 command buffers a queue)"
 
 // A node of the far field's octree (md_gto_int_charges_desc_t::far_field_theta). Its members are
 // item[item_begin, item_end): the gaussians and points inside its box. Its multipoles are about
-// 'center', and they stand for the members wherever the distance d from the centre satisfies
-// d >= radius / theta and d >= reach.
+// 'center', and they stand for the members wherever the distance d from the centre is at least
+// 'far': radius / theta, the reach, and where the error of the multipoles is small (md_gto_int.c).
 typedef struct md_gto_int_node_t {
     double   center[3];         // bohr: the centre of the members' bounding box
     double   radius;            // bohr: max |x - center| over the members' centres
     double   reach;             // bohr: max |x - center| + the extent of the member, see md_gto_int.c
+    double   far;               // bohr: from here on the multipoles are taken for the members
     uint32_t first_child;       // the children are contiguous
     uint32_t num_children;      // 0 for a leaf
     uint32_t item_begin;
@@ -197,17 +198,19 @@ typedef struct md_gto_int_charges_desc_t {
     double        threshold;
 
     // FAR FIELD. Far enough from its centre, a gaussian's potential is that of a point multipole
-    // (erf(sqrt(p) r) = 1 to 4e-7 at p r^2 = 12), and so is that of a group of them, expanded about
-    // a common centre. With far_field_theta > 0 the gaussians and points go into an octree whose
-    // nodes carry the multipoles of their members, to order max(6, max_order), and an evaluator takes
-    // a node whole at a point at distance d from its centre once d >= radius / far_field_theta and
-    // every member is a multipole there; it evaluates the members of the nodes it cannot take that
-    // way exactly. The expansion converges as far_field_theta^(order + 1).
+    // (to 1e-7 relative from p r^2 = 14.2 for a charge to 37.5 for order 8), and so is that of a
+    // group of them, expanded about a common centre. With far_field_theta > 0 the gaussians and
+    // points go into an octree whose nodes carry the multipoles of their members, to order
+    // max(6, max_order), and an evaluator takes a node whole at a point at distance d from its
+    // centre once d >= radius / far_field_theta, every member is a multipole there, and the first
+    // order left out is below 1e-5 au there; it evaluates the members of the nodes it cannot take
+    // that way exactly. A switch between the two is a step of the expansion's error in the potential.
     //
     // 0 (the default) builds nothing, and every gaussian is evaluated at every point: the reference,
     // and the right choice for a molecule of a few dozen atoms. MD_GTO_INT_FAR_FIELD_THETA (0.4), on
-    // a 1152 atom protein in def2-SV(P) a few bohr outside it: ~25 times less work per point, within
-    // 5e-5 au of the exact sum (the potential there spans ~0.1 au).
+    // a 145 atom helicene in def2-SVPD 2.5 - 4 bohr outside it: 1.9 times less work per point than
+    // the exact sum, within 3e-5 au of it (the potential there spans 0.19 au; test_gto_int.c,
+    // surface_band_error).
     double        far_field_theta;
 } md_gto_int_charges_desc_t;
 
