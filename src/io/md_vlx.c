@@ -107,18 +107,6 @@ typedef enum vlx_raw_t {
 	VLX_RAW_F64BE,
 } vlx_raw_t;
 
-// Internal only, and for the same reason as vlx_atomic_property_t above: what a density property
-// looks like between finding it in the h5 file and publishing it as an attribute. Where its values
-// are, not the values: they are read from the file when somebody asks (vlx_density_property_provide).
-typedef struct vlx_density_property_t {
-	md_str_t     label;    // Display text, as authored in the file
-	md_str_t     name;     // Dataset name in the h5 file. The identity, and what the attribute path is built from
-	md_str_t     dataset;  // Full path of the dataset within the file
-	int64_t   offset;   // First byte of its values in the file, -1 when they are not one run of bytes
-	vlx_raw_t raw;      // How the values at 'offset' are stored
-	size_t    dim;      // [dim x dim] in the file: VeloxChem's spherical AOs, in its AO order
-} vlx_density_property_t;
-
 #include <float.h>
 #include <math.h>
 #include <stdlib.h>	// qsort
@@ -203,11 +191,9 @@ typedef struct vlx_scf_t {
 	vlx_orbital_t alpha;
 	vlx_orbital_t beta;
 
-	// D_alpha, D_beta and S are not read when the file is loaded: nothing is made from them then. The
-	// densities are read from the file on demand (vlx_scf_density_provide), where these say they are;
-	// the overlap a consumer reads is integrated from the basis (md_qm_publish_overlap). Only their
-	// dimensions are checked against the basis set.
-	vlx_density_property_t density_src[2];
+	// D_alpha, D_beta and S are not read: a density is made from the orbitals (md_qm_density_factors), the
+	// overlap a consumer reads is integrated from the basis (md_qm_publish_overlap). S's dimensions, where
+	// the file has one, are checked against the basis set.
 
 	// Whether the file carried ground_state_dipole_moment. Not every version writes it, and a zero
 	// dipole is a value: publishing one for a file that never said so would be a claim about the molecule.
@@ -288,7 +274,6 @@ typedef struct vlx_t {
 	// Arrays (length = number_of_atoms)
 	md_double3_t* atom_coordinates;
 
-	vlx_density_property_t* density_properties; // Optional data, may be NULL, length is number of density properties
 
 	// Data blocks
 	vlx_scf_t scf;
@@ -399,7 +384,6 @@ static size_t vlx_scf_number_of_molecular_orbitals(const vlx_t* vlx);
 static const double* vlx_scf_mo_occupancy(const vlx_t* vlx, vlx_spin_t spin);
 static const double* vlx_scf_mo_energy(const vlx_t* vlx, vlx_spin_t spin);
 static bool vlx_gto_basis_extract(md_gto_basis_t* out, const vlx_t* vlx, struct md_allocator_i* alloc);
-static const double* vlx_scf_mo_coefficients(const vlx_t* vlx, size_t mo_idx, vlx_spin_t spin);
 static size_t vlx_rsp_number_of_excited_states(const vlx_t* vlx);
 static const md_double3_t* vlx_rsp_electric_transition_dipole_moments(const vlx_t* vlx);
 static const md_double3_t* vlx_rsp_magnetic_transition_dipole_moments(const vlx_t* vlx);
@@ -424,6 +408,10 @@ static int char_to_angular_momentum_type(int c) {
 	case 'D': return 2;
 	case 'F': return 3;
 	case 'G': return 4;
+	// Parsed so that a basis file which has them for some elements can be read at all (VeloxChem's CC-PVQZ has h
+	// functions for the transition metals); a molecule that would use one is refused in vlx_resolve_basis_set.
+	case 'H': return 5;
+	case 'I': return 6;
 	default: return -1;
 	}
 }
@@ -1820,205 +1808,61 @@ static bool vlx_h5_identity(uint64_t* out, hid_t root) {
 	return ok;
 }
 
-static bool h5_read_density_properties_in_group(vlx_t* vlx, hid_t group_handle, const char* group_path, void* user_data) {
-	(void)group_path;
-	(void)user_data;
-
-	H5G_info_t info = { 0 };
-	if (H5Gget_info(group_handle, &info) < 0) {
-		MD_LOG_ERROR("Failed to get group info when reading density properties");
-		return false;
-	}
-
-	char name_buf[256];
-	for (hsize_t i = 0; i < info.nlinks; ++i) {
-		ssize_t size = H5Gget_objname_by_idx(group_handle, i, name_buf, sizeof(name_buf));
-		if (size < 0) {
-			continue;
-		}
-		H5G_obj_t type = H5Gget_objtype_by_idx(group_handle, i);
-
-		// Ensure that the type is a dataset, if not we skip
-		if (type != H5G_DATASET) {
-			continue;
-		}
-		hid_t dataset_id = H5Dopen(group_handle, name_buf, H5P_DEFAULT);
-		if (dataset_id == H5I_INVALID_HID) {
-			continue;
-		}
-
-		// As above: the attribute is the marker, so skip rather than abort.
-		char property_label[256] = { 0 };
-		if (!h5_read_string_attribute(property_label, sizeof(property_label), dataset_id, "density_property")) {
-			H5Dclose(dataset_id);
-			continue;
-		}
-
-		if (property_label[0] == '\0') {
-			md_snprintf(property_label, sizeof(property_label), "%s", name_buf);
-		}
-
-		hid_t space_id = H5Dget_space(dataset_id);
-		if (space_id == H5I_INVALID_HID) {
-			MD_LOG_ERROR("Failed to get dataspace for dataset '%s'", name_buf);
-			goto done;
-		}
-
-		int num_dims = H5Sget_simple_extent_ndims(space_id);
-		if (num_dims < 0) {
-			MD_LOG_ERROR("Failed to get number of dimensions for dataset '%s'", name_buf);
-			H5Sclose(space_id);
-			goto done;
-		}
-
-		if (num_dims != 2) {
-			MD_LOG_ERROR("Too many dimensions for density property dataset '%s', expected 2, got %i", name_buf, num_dims);
-			H5Sclose(space_id);
-			goto done;
-		}
-
-		size_t dims[2] = { 0 };
-		H5Sget_simple_extent_dims(space_id, (hsize_t*)dims, 0);
-
-		// Checked against the basis set, not against the SCF block: density properties may come in a
-		// file without one, and it is the basis that gives an AO matrix its meaning in the first place.
-		// (goto done rather than continue: done is what closes dataset_id.)
-		const size_t num_aos = vlx->num_sph_ao;
-		if (num_aos == 0) {
-			MD_LOG_ERROR("Density property dataset '%s' is an AO matrix, but the file names no basis set to interpret it by", name_buf);
-			H5Sclose(space_id);
-			goto done;
-		}
-		if (dims[0] != num_aos || dims[1] != num_aos) {
-			MD_LOG_ERROR("Unexpected dimensions for density property dataset '%s', expected [%zu x %zu], got [%zu x %zu]", name_buf, num_aos, num_aos, dims[0], dims[1]);
-			H5Sclose(space_id);
-			goto done;
-		}
-
-
-		H5Sclose(space_id);
-
-		// Where its values are, not the values. They are read when somebody asks for them
-		// (vlx_density_property_provide), and a density property nobody looks at costs nothing.
-		char dataset_path[1024];
-		if (strcmp(group_path, "/") == 0) {
-			md_snprintf(dataset_path, sizeof(dataset_path), "/%s", name_buf);
-		} else {
-			md_snprintf(dataset_path, sizeof(dataset_path), "%s/%s", group_path, name_buf);
-		}
-
-		int64_t offset = -1;
-		const vlx_raw_t raw = vlx_h5_raw_location(&offset, dataset_id);
-
-		vlx_density_property_t property = {
-			 .label   = md_alloc_str(vlx->arena, md_str_from_cstr(property_label)),
-			 .name    = md_alloc_str(vlx->arena, md_str_from_cstr(name_buf)),
-			 .dataset = md_alloc_str(vlx->arena, md_str_from_cstr(dataset_path)),
-			 .offset  = offset,
-			 .raw     = raw,
-			 .dim     = dims[0],
-		};
-
-		md_array_push(vlx->density_properties, property, vlx->arena);
-		MD_LOG_DEBUG("Found density property '%s' [%zu x %zu] at '%s', %s", property_label, dims[0], dims[1], dataset_path,
-			raw != VLX_RAW_NONE ? "read from the file directly" : "read through HDF5");
-	done:
-		// The attribute handles are owned and released by h5_read_string_attribute().
-		H5Dclose(dataset_id);
-	}
-	return true;
-}
-
 static bool h5_read_atomic_properties(vlx_t* vlx, hid_t group_handle) {
 	return h5_visit_groups_recursive(vlx, group_handle, "/", h5_read_atomic_properties_in_group, NULL);
 }
 
-static bool h5_read_density_properties(vlx_t* vlx, hid_t group_handle) {
-	return h5_visit_groups_recursive(vlx, group_handle, "/", h5_read_density_properties_in_group, NULL);
-}
-
 // ---------------------------------------------------------------------------
-// The MO coefficients: read, reordered, converted and published in one pass
+// The MO coefficients: published, read when asked for
 // ---------------------------------------------------------------------------
 // VeloxChem stores an orbital set [AO][MO] (older files [MO][AO]) over its spherical AOs, in its own
 // AO order (angl -> isph -> atom -> func). Everything downstream wants [MO][AO] over the Cartesian
 // AOs that md_gto_basis_t is in, in shell order (angl -> atom -> func -> isph) - see the AO
 // CONVENTION block in md_gto.h. md_gto_sph_to_cart_orbitals does all of it at once: it reads the
 // file's layout through ao_remap and writes Cartesian rows, so there is no permuted, transposed or
-// spherical copy in between, and it writes them straight into the attribute the orbitals are
-// published as. The values as read live in a buffer freed on return; the table's copy is the only one.
+// spherical copy in between. Nothing is read here: the orbitals are a virtual attribute whose provider
+// converts the ones asked for as it reads them (vlx_coeff_provide, READ FROM THE FILE ON DEMAND below).
 //
 // The orbitals are linear in the AOs, so converting them as they are read is exact for everything
 // later done with them here (the NTOs and transition densities are built from them, and are linear
 // in them as well). A matrix of AO PAIRS is a different matter; see md_gto_sph_to_cart_matrix.
 //
-// 'out' is pointed at the table's storage, which outlives the vlx object. Without a basis set nothing
-// AO-indexed can be interpreted: the values are kept as read, in the arena, and are not published.
+// 'out' gets the published shape, [num_mo][Cartesian AOs], and no values. Without a basis set nothing
+// AO-indexed can be interpreted, and nothing is published: [num_mo][0].
+static md_attribute_id_t vlx_coeff_publish(vlx_t* vlx, hid_t handle, const char* dataset, size_t num_sph, size_t num_mo, bool ao_major,
+                                           size_t n_cart, md_str_t path, md_str_t label);
+
 static bool vlx_read_orbitals(vlx_2d_data_t* out, md_attribute_id_t* out_id, vlx_t* vlx, hid_t handle, const char* dataset,
 							  const size_t dim[2], size_t num_ao, size_t num_mo, md_str_t path, md_str_t label) {
 	MD_ASSERT(out && out_id && vlx && dataset);
 	*out_id = MD_ATTRIBUTE_INVALID;
-	const size_t count = dim[0] * dim[1];
-
+	out->data    = NULL;
+	out->size[0] = num_mo;
+	out->size[1] = 0;
 	if (!vlx->ao_remap) {
-		out->data = NULL;
-		md_array_resize(out->data, count, vlx->arena);
-		md_memcpy(out->size, dim, sizeof(out->size));
-		return h5_read_dataset_data(out->data, count, handle, H5T_NATIVE_DOUBLE, dataset);
+		return true;
 	}
 
 	md_temp_scope_t temp = md_temp_begin();
-	md_allocator_i* heap = md_get_heap_allocator();
-	double* raw = NULL;
-	bool result = false;
-
 	md_gto_basis_t basis = {0};
-	if (!vlx_gto_basis_extract(&basis, vlx, md_temp_allocator(temp)) || md_gto_basis_num_sph_ao(&basis) != num_ao) {
+	const bool fits = vlx_gto_basis_extract(&basis, vlx, md_temp_allocator(temp)) && md_gto_basis_num_sph_ao(&basis) == num_ao;
+	const size_t n_cart = fits ? md_gto_basis_num_ao(&basis) : 0;
+	md_temp_end(temp);
+	if (!fits) {
 		MD_LOG_ERROR("%s: the basis set does not span the %zu atomic orbitals the orbitals are over", dataset, num_ao);
-		goto done;
-	}
-	const size_t n_cart = md_gto_basis_num_ao(&basis);
-
-	raw = (double*)md_alloc(heap, sizeof(double) * count);
-	if (!raw) {
-		MD_LOG_ERROR("%s: failed to allocate %zu bytes to read the orbitals into", dataset, sizeof(double) * count);
-		goto done;
-	}
-	if (!h5_read_dataset_data(raw, count, handle, H5T_NATIVE_DOUBLE, dataset)) {
-		goto done;
-	}
-
-	// f64 and not f32: md_gto takes AO coefficients as double to keep the QM code's precision at the
-	// boundary, and there is no point publishing them already narrowed.
-	const md_attribute_format_t format = {
-		.type = MD_ATTRIBUTE_TYPE_F64, .components = 1, .rank = 2, .shape = { (uint32_t)num_mo, (uint32_t)n_cart },
-	};
-	const md_attribute_id_t id = md_qm_publish(vlx->sys, path, label, md_unit_none(), format, NULL, 0);
-	double* dst = id != MD_ATTRIBUTE_INVALID ? (double*)md_attributes_data(&vlx->sys->attributes, id, MD_ATTRIBUTE_TYPE_F64) : NULL;
-	if (!dst) {
-		MD_LOG_ERROR("%s: failed to publish the orbitals as '" MD_STR_FMT "'", dataset, MD_STR_ARG(path));
-		goto done;
+		return false;
 	}
 
 	// [AO][MO] when the first dimension is the AO one - also for a square matrix, as VeloxChem writes it
 	const bool ao_major = dim[0] == num_ao;
-	const size_t mo_stride = ao_major ? 1 : num_ao;
-	const size_t ao_stride = ao_major ? num_mo : 1;
-	if (md_gto_sph_to_cart_orbitals(dst, raw, mo_stride, ao_stride, vlx->ao_remap, num_mo, &basis, vlx->executor) != num_mo) {
-		MD_LOG_ERROR("%s: spherical to Cartesian conversion failed", dataset);
-		md_attributes_remove(&vlx->sys->attributes, id);
-		goto done;
+	const md_attribute_id_t id = vlx_coeff_publish(vlx, handle, dataset, num_ao, num_mo, ao_major, n_cart, path, label);
+	if (id == MD_ATTRIBUTE_INVALID) {
+		MD_LOG_ERROR("%s: failed to publish the orbitals as '" MD_STR_FMT "'", dataset, MD_STR_ARG(path));
+		return false;
 	}
-
-	out->data    = dst;
-	out->size[0] = num_mo;
 	out->size[1] = n_cart;
 	*out_id = id;
-	result = true;
-done:
-	if (raw) md_free(heap, raw, sizeof(double) * count);
-	md_temp_end(temp);
-	return result;
+	return true;
 }
 
 static bool validate_square_matrix_dims(const vlx_2d_data_t* data, const char* label) {
@@ -2063,7 +1907,7 @@ static bool validate_orbital_canonical_layout(const vlx_orbital_t* orb, size_t n
 	MD_ASSERT(orb);
 	MD_ASSERT(label);
 
-	if (orb->coefficients.data) {
+	if (orb->coefficients.size[1] > 0) {
 		const size_t num_mo = orb->coefficients.size[0];
 		if (num_mo == 0 || orb->coefficients.size[1] != num_ao) {
 			MD_LOG_ERROR("%s coefficient matrix is not in canonical [MO x AO] layout, got [%zu x %zu], expected [num_mo x %zu]", label, orb->coefficients.size[0], orb->coefficients.size[1], num_ao);
@@ -2092,36 +1936,10 @@ static bool validate_scf_canonical_layout(const vlx_t* vlx) {
 	if (!validate_orbital_canonical_layout(&vlx->scf.alpha, num_ao, "Alpha orbital")) {
 		return false;
 	}
-	if (vlx->scf.beta.coefficients.data != vlx->scf.alpha.coefficients.data && !validate_orbital_canonical_layout(&vlx->scf.beta, num_ao, "Beta orbital")) {
+	if (vlx->scf.type == VLX_SCF_UNRESTRICTED && !validate_orbital_canonical_layout(&vlx->scf.beta, num_ao, "Beta orbital")) {
 		return false;
 	}
 	return true;
-}
-
-
-// Data extraction procedures
-static vlx_raw_t vlx_h5_raw_location(int64_t* out_offset, hid_t dset);
-
-// Where an SCF density dataset is in the file: its full path in it, and its values' place when they
-// are one run of bytes. Left empty when it is not a [dim x dim] dataset.
-static void vlx_scf_density_locate(vlx_density_property_t* out, vlx_t* vlx, hid_t group, const char* name, size_t dim) {
-	md_memset(out, 0, sizeof(*out));
-	out->offset = -1;
-	hid_t dset = h5_link_exists(group, name) ? H5Dopen(group, name, H5P_DEFAULT) : H5I_INVALID_HID;
-	if (dset == H5I_INVALID_HID) {
-		return;
-	}
-	char path[512];
-	const ssize_t len = H5Iget_name(dset, path, sizeof(path));
-	if (len > 0 && (size_t)len < sizeof(path)) {
-		int64_t offset = -1;
-		out->raw     = vlx_h5_raw_location(&offset, dset);
-		out->offset  = offset;
-		out->dataset = md_alloc_str(vlx->arena, md_str_from_cstr(path));
-		out->name    = md_alloc_str(vlx->arena, md_str_from_cstr(name));
-		out->dim     = dim;
-	}
-	H5Dclose(dset);
 }
 
 // Defined with the embedding environment, whose sites it maps onto
@@ -2129,6 +1947,8 @@ static void vlx_publish_induced_dipoles(const vlx_t* vlx, hid_t scf_handle);
 
 // The GOSTSHYP cavity (scf/gostshyp_*), defined beside the induced dipoles
 static void vlx_publish_gostshyp(const vlx_t* vlx, hid_t scf_handle);
+// The C-PCM cavity and its surface charges (scf/cpcm_*), defined after the GOSTSHYP cavity
+static void vlx_publish_cpcm(const vlx_t* vlx, hid_t scf_handle);
 
 static bool h5_read_scf_data(vlx_t* vlx, hid_t handle) {
 	md_system_t* sys = vlx->sys;
@@ -2156,21 +1976,18 @@ static bool h5_read_scf_data(vlx_t* vlx, hid_t handle) {
 	size_t dim[2];
 	h5_read_dataset_dims(dim, 2, handle, "C_alpha");
 
-	// Density dimensions (May differ from dim is always square)
-	size_t den_dim[2];
-    h5_read_dataset_dims(den_dim, 2, handle, "D_alpha");
-	if (!validate_square_matrix_dims(&(vlx_2d_data_t){ .size = {den_dim[0], den_dim[1]}, .data = NULL }, "Alpha density")) {
-		return false;
-	}
-
-	// The basis set says what the AO dimension is - vlx_resolve_basis_set has run by now - and the SCF
-	// block has to agree with it. When it does not, the basis file that was found is not the one the
-	// calculation used, and every orbital would be evaluated against the wrong functions.
-	const size_t num_ao = den_dim[0];
-	if (vlx->num_sph_ao > 0 && num_ao != vlx->num_sph_ao) {
-		MD_LOG_ERROR("SCF AO dimension is %zu, but basis set '" MD_STR_FMT "' spans %zu atomic orbitals over this molecule",
-			num_ao, MD_STR_ARG(vlx->basis_set_ident), vlx->num_sph_ao);
-		return false;
+	// The basis set says what the AO dimension is - vlx_resolve_basis_set has run by now - and the
+	// coefficients have to span it (infer_num_mo_from_coeff_dims). When they do not, the basis file that
+	// was found is not the one the calculation used, and every orbital would be evaluated against the
+	// wrong functions. Without a basis set, D_alpha's dimension (its metadata only) stands in.
+	size_t num_ao = vlx->num_sph_ao;
+	if (num_ao == 0) {
+		size_t den_dim[2] = {0};
+		h5_read_dataset_dims(den_dim, 2, handle, "D_alpha");
+		if (!validate_square_matrix_dims(&(vlx_2d_data_t){ .size = {den_dim[0], den_dim[1]}, .data = NULL }, "Alpha density")) {
+			return false;
+		}
+		num_ao = den_dim[0];
 	}
 	size_t num_mo = 0;
 	if (!infer_num_mo_from_coeff_dims(&num_mo, dim, num_ao, "Alpha coefficient")) {
@@ -2195,23 +2012,12 @@ static bool h5_read_scf_data(vlx_t* vlx, hid_t handle) {
 	if (!h5_read_dataset_data(vlx->scf.alpha.occupancy.data, md_array_size(vlx->scf.alpha.occupancy.data), handle, H5T_NATIVE_DOUBLE, "occ_alpha")) {
 		return false;
 	}
-	vlx_scf_density_locate(&vlx->scf.density_src[0], vlx, handle, "D_alpha", num_ao);
 
 	if (vlx->scf.type == VLX_SCF_UNRESTRICTED) {
 		size_t beta_dim[2];
 		h5_read_dataset_dims(beta_dim, 2, handle, "C_beta");
 		size_t beta_num_mo = 0;
 		if (!infer_num_mo_from_coeff_dims(&beta_num_mo, beta_dim, num_ao, "Beta coefficient")) {
-			return false;
-		}
-
-		size_t beta_den_dim[2];
-		h5_read_dataset_dims(beta_den_dim, 2, handle, "D_beta");
-		if (!validate_square_matrix_dims(&(vlx_2d_data_t){ .size = {beta_den_dim[0], beta_den_dim[1]}, .data = NULL }, "Beta density")) {
-			return false;
-		}
-		if (beta_den_dim[0] != num_ao) {
-			MD_LOG_ERROR("Alpha/Beta AO dimension mismatch, alpha density is %zu and beta density is %zu", num_ao, beta_den_dim[0]);
 			return false;
 		}
 
@@ -2233,7 +2039,6 @@ static bool h5_read_scf_data(vlx_t* vlx, hid_t handle) {
 		if (!h5_read_dataset_data(vlx->scf.beta.occupancy.data, md_array_size(vlx->scf.beta.occupancy.data), handle, H5T_NATIVE_DOUBLE, "occ_beta")) {
 			return false;
 		}
-		vlx_scf_density_locate(&vlx->scf.density_src[1], vlx, handle, "D_beta", num_ao);
 	} else {
 		// Shallow copy fields from Alpha. One set of orbitals: beta's coefficients are a second name
 		// for alpha's, so a restricted calculation has an orbital/beta/coefficient for anyone to read.
@@ -2255,7 +2060,7 @@ static bool h5_read_scf_data(vlx_t* vlx, hid_t handle) {
 		size_t s_dim[2] = {0};
 		h5_read_dataset_dims(s_dim, 2, handle, "S");
 		if (s_dim[0] != num_ao || s_dim[1] != num_ao) {
-			MD_LOG_ERROR("SCF overlap/AO dimension mismatch, the density is [%zu x %zu] and the overlap [%zu x %zu]", num_ao, num_ao, s_dim[0], s_dim[1]);
+			MD_LOG_ERROR("SCF overlap/AO dimension mismatch, the basis spans %zu AOs and the overlap is [%zu x %zu]", num_ao, s_dim[0], s_dim[1]);
 			return false;
 		}
 	}
@@ -2272,6 +2077,9 @@ static bool h5_read_scf_data(vlx_t* vlx, hid_t handle) {
 
 	// A run under pressure (GOSTSHYP): the tesserae of its cavity and their Gaussians
 	vlx_publish_gostshyp(vlx, handle);
+
+	// A run in a continuum solvent (C-PCM): the tesserae of its cavity and their charges
+	vlx_publish_cpcm(vlx, handle);
 
 	// NOTE: H5Lexists returns htri_t -- negative on error, which is truthy. Test
 	// explicitly, or a failed lookup is taken as "present" and the read proceeds.
@@ -3159,202 +2967,109 @@ static bool h5_read_core_data(vlx_t* vlx, hid_t handle) {
 	return true;
 }
 
-static void vlx_symmetrize_square(double* mat, size_t dim) {
-	MD_ASSERT(mat);
-	for (size_t i = 0; i < dim; ++i) {
-		for (size_t j = i + 1; j < dim; ++j) {
-			const double value = 0.5 * (mat[i * dim + j] + mat[j * dim + i]);
-			mat[i * dim + j] = value;
-			mat[j * dim + i] = value;
-		}
+// AN EXCITED STATE'S DENSITIES AS FACTORS, never as matrices.
+//
+// With t = X - Y the state's (occupied x virtual) amplitudes and C the MO coefficients (rows), the attachment density
+// is C_v^T (t^T t) C_v and the detachment density C_o^T (t t^T) C_o. Each is published as a set of factors f_k with
+// weights w_k, D = sum_k w_k f_k f_k^T (md_qm_density_factors), which is what the tiles (md_gto_dmat_build) and the
+// isosurface fields (md_gto_iso_field_create_products) are made of: exact, and nothing A x A is formed.
+//
+//   attachment: B = t C_v, one factor per occupied orbital (B^T B = C_v^T t^T t C_v): nocc * nvir * A.
+//   detachment: a pivoted Cholesky of M = t t^T (occupied x occupied, positive semidefinite), M = L L^T to round off,
+//               its rank r factors sum_i L_ik c_i: nocc^2 nvir / 2 for M, nocc^2 r for L, r * nocc * A for the factors.
+//   difference: attachment minus detachment, both sets, the detachment's weights negated.
+
+// t = X - Y from one state's row of the response solutions {vec_len}: amp {nocc, nvir}. False for a row of neither
+// nocc * nvir (X) nor twice that (X and Y).
+static bool vlx_state_amplitudes(double* amp, const double* solution_vector, size_t vec_len, size_t nocc, size_t nvir) {
+	const size_t n = nocc * nvir;
+	if (vec_len == n) {
+		md_memcpy(amp, solution_vector, sizeof(double) * n);
+	} else if (vec_len == 2 * n) {
+		for (size_t k = 0; k < n; ++k) amp[k] = solution_vector[k] - solution_vector[n + k];
+	} else {
+		MD_LOG_ERROR("Response solution vector holds %zu values, expected %zu or %zu (%zu occupied x %zu virtual)", vec_len, n, 2 * n, nocc, nvir);
+		return false;
 	}
+	return true;
 }
 
-// D_ao = C^T P C over the MO block [mo_offset, mo_offset + mo_count), with C stored row per MO.
-//
-// Both contractions are accumulated into their destination rather than summed into a scalar, so
-// every innermost loop walks one ROW of C, of the work matrix and of the output - all contiguous.
-// Written as inner products instead, the innermost loop strides down a column of C by num_ao
-// doubles and misses cache on essentially every step; at 1600 atomic orbitals that alone cost an
-// order of magnitude more than the arithmetic.
-static void vlx_transform_mo_density_to_ao(double* out_ao, const double* mo_density, const double* coeff, size_t mo_offset, size_t mo_count, size_t num_ao) {
-	MD_ASSERT(out_ao);
-	MD_ASSERT(mo_density);
-	MD_ASSERT(coeff);
-
-	md_temp_scope_t temp = md_temp_begin();
-	double* work = md_temp_alloc_array(temp, double, mo_count * num_ao);
-	md_memset(work, 0, sizeof(double) * mo_count * num_ao);
-
-	// work = P C
-	for (size_t i = 0; i < mo_count; ++i) {
-		double* work_row = work + i * num_ao;
-		for (size_t j = 0; j < mo_count; ++j) {
-			const double p = mo_density[i * mo_count + j];
-			if (p == 0.0) {
-				continue;
-			}
-			const double* coeff_row = coeff + (mo_offset + j) * num_ao;
-			for (size_t ao = 0; ao < num_ao; ++ao) {
-				work_row[ao] += p * coeff_row[ao];
-			}
-		}
-	}
-
-	// out = C^T work
-	md_memset(out_ao, 0, sizeof(double) * num_ao * num_ao);
-	for (size_t i = 0; i < mo_count; ++i) {
-		const double* coeff_row = coeff + (mo_offset + i) * num_ao;
-		const double* work_row  = work + i * num_ao;
-		for (size_t ao_i = 0; ao_i < num_ao; ++ao_i) {
-			const double c = coeff_row[ao_i];
-			if (c == 0.0) {
-				continue;
-			}
-			double* out_row = out_ao + ao_i * num_ao;
-			for (size_t ao_j = 0; ao_j < num_ao; ++ao_j) {
-				out_row[ao_j] += c * work_row[ao_j];
-			}
-		}
-	}
-
-	md_temp_end(temp);
-}
-
-// The attachment density in the AO basis, WITHOUT ever forming its virtual x virtual MO block.
-//
-// With t the (occupied x virtual) amplitudes, the attachment density is C_v^T (t^T t) C_v, which
-// factorises as B^T B with B = t C_v - one (occupied x atomic orbital) matrix. That turns
-// nvir^2 * nao + nao^2 * nvir arithmetic into nocc * nvir * nao + nocc * nao^2, and nocc is the
-// small dimension: at 1600 atomic orbitals with 100 occupied it is two orders of magnitude less
-// work, and it is the same matrix, not an approximation of it.
-//
-// B^T B is symmetric by construction, so only the upper triangle is accumulated and then mirrored.
-static void vlx_build_attachment_density_ao(double* out_ao, const double* amp, size_t nocc, size_t nvir,
-	const double* coeff, size_t num_ao)
-{
-	MD_ASSERT(out_ao);
-	MD_ASSERT(amp);
-	MD_ASSERT(coeff);
-
-	md_temp_scope_t temp = md_temp_begin();
-
-	// B = t C_v, one row per occupied orbital.
-	double* B = md_temp_alloc_array(temp, double, nocc * num_ao);
-	md_memset(B, 0, sizeof(double) * nocc * num_ao);
-
+// The attachment density's factors: out {nocc, A}, row i = sum_a t_ia c_(nocc + a)
+static void vlx_attachment_factors(double* out, const double* amp, size_t nocc, size_t nvir, const double* coeff, size_t num_ao) {
+	md_memset(out, 0, sizeof(double) * nocc * num_ao);
 	for (size_t i = 0; i < nocc; ++i) {
-		double* b_row = B + i * num_ao;
+		double* row = out + i * num_ao;
 		for (size_t a = 0; a < nvir; ++a) {
 			const double t = amp[i * nvir + a];
-			if (t == 0.0) {
-				continue;
-			}
-			const double* coeff_row = coeff + (nocc + a) * num_ao;
-			for (size_t ao = 0; ao < num_ao; ++ao) {
-				b_row[ao] += t * coeff_row[ao];
-			}
+			if (t == 0.0) continue;
+			const double* c = coeff + (nocc + a) * num_ao;
+			for (size_t mu = 0; mu < num_ao; ++mu) row[mu] += t * c[mu];
 		}
 	}
-
-	md_memset(out_ao, 0, sizeof(double) * num_ao * num_ao);
-	for (size_t i = 0; i < nocc; ++i) {
-		const double* b_row = B + i * num_ao;
-		for (size_t ao_i = 0; ao_i < num_ao; ++ao_i) {
-			const double b = b_row[ao_i];
-			if (b == 0.0) {
-				continue;
-			}
-			double* out_row = out_ao + ao_i * num_ao;
-			for (size_t ao_j = ao_i; ao_j < num_ao; ++ao_j) {
-				out_row[ao_j] += b * b_row[ao_j];
-			}
-		}
-	}
-
-	for (size_t ao_i = 0; ao_i < num_ao; ++ao_i) {
-		for (size_t ao_j = ao_i + 1; ao_j < num_ao; ++ao_j) {
-			out_ao[ao_j * num_ao + ao_i] = out_ao[ao_i * num_ao + ao_j];
-		}
-	}
-
-	md_temp_end(temp);
 }
 
-// The whole of the transition density reconstruction, in terms of a plain solution vector and a
-// plain AO coefficient matrix rather than a vlx_t. This is what lets the attribute provider
-// below reconstruct the same matrix with no vlx object in reach: everything it needs is one row of
-// a response solution and the (already resident) alpha MO coefficients.
-static bool vlx_build_transition_density_matrix(double* out_matrix, const double* solution_vector, size_t vec_len,
-	size_t nocc, size_t nvir, const double* coeff, size_t num_ao, vlx_transition_type_t type)
-{
-	MD_ASSERT(out_matrix);
-	MD_ASSERT(solution_vector);
-	MD_ASSERT(coeff);
-
-	if (nocc == 0 || nvir == 0 || num_ao == 0) {
-		return false;
-	}
-
-	const size_t amp_count = nocc * nvir;
-	bool has_y;
-	if (vec_len == amp_count) {
-		has_y = false;
-	} else if (vec_len == 2 * amp_count) {
-		has_y = true;
-	} else {
-		MD_LOG_ERROR("Response solution vector holds %zu values, expected %zu or %zu (%zu occupied x %zu virtual)", vec_len, amp_count, 2 * amp_count, nocc, nvir);
-		return false;
-	}
-
+// The detachment density's factors: out {nocc, A}, rows past the rank zero. Returns the rank: the pivots of M's
+// Cholesky above 1e-14 of its largest diagonal (what is left is below round off of M itself).
+static size_t vlx_detachment_factors(double* out, const double* amp, size_t nocc, size_t nvir, const double* coeff, size_t num_ao) {
+	md_memset(out, 0, sizeof(double) * nocc * num_ao);
 	md_temp_scope_t temp = md_temp_begin();
-
-	// t = X - Y, formed once. It was previously reassembled inside both accumulation loops, which
-	// put a branch on has_y in the innermost loop of the whole reconstruction.
-	double* amp = md_temp_alloc_array(temp, double, amp_count);
-	if (has_y) {
-		for (size_t k = 0; k < amp_count; ++k) {
-			amp[k] = solution_vector[k] - solution_vector[amp_count + k];
-		}
-	} else {
-		md_memcpy(amp, solution_vector, sizeof(double) * amp_count);
-	}
-
-	// The detachment density keeps the MO space route: its block is occupied x occupied, which is
-	// the small dimension, and factorising it the way the attachment density is factorised below
-	// would contract over the virtual index instead and cost more, not less.
-	if (type == VLX_TRANSITION_DETACHMENT || type == VLX_TRANSITION_DIFFERENCE) {
-		double* detach_mo = md_temp_alloc_array(temp, double, nocc * nocc);
-		md_memset(detach_mo, 0, sizeof(double) * nocc * nocc);
-
+	double* M = md_temp_alloc_array(temp, double, nocc * nocc);    // M = t t^T
+	double* L = md_temp_alloc_array(temp, double, nocc * nocc);    // column k at [k * nocc]
+	double* d = md_temp_alloc_array(temp, double, nocc);           // what is left of M's diagonal
+	uint8_t* used = md_temp_alloc_array(temp, uint8_t, nocc);
+	size_t r = 0;
+	if (M && L && d && used) {
 		for (size_t i = 0; i < nocc; ++i) {
+			const double* ti = amp + i * nvir;
 			for (size_t j = i; j < nocc; ++j) {
-				double value = 0.0;
-				for (size_t a = 0; a < nvir; ++a) {
-					value += amp[i * nvir + a] * amp[j * nvir + a];
-				}
-				detach_mo[i * nocc + j] = value;
-				detach_mo[j * nocc + i] = value;
+				const double* tj = amp + j * nvir;
+				double v = 0.0;
+				for (size_t a = 0; a < nvir; ++a) v += ti[a] * tj[a];
+				M[i * nocc + j] = v;
+				M[j * nocc + i] = v;
 			}
 		}
-
-		if (type == VLX_TRANSITION_DETACHMENT) {
-			vlx_transform_mo_density_to_ao(out_matrix, detach_mo, coeff, 0, nocc, num_ao);
-		} else {
-			double* detach_ao = md_temp_alloc_array(temp, double, num_ao * num_ao);
-			vlx_transform_mo_density_to_ao(detach_ao, detach_mo, coeff, 0, nocc, num_ao);
-			vlx_build_attachment_density_ao(out_matrix, amp, nocc, nvir, coeff, num_ao);
-			for (size_t i = 0; i < num_ao * num_ao; ++i) {
-				out_matrix[i] -= detach_ao[i];
+		double dmax = 0.0;
+		for (size_t i = 0; i < nocc; ++i) {
+			d[i] = M[i * nocc + i];
+			used[i] = 0;
+			dmax = MD_MAX(dmax, d[i]);
+		}
+		const double tol = 1.0e-14 * dmax;
+		for (r = 0; r < nocc; ++r) {
+			size_t p = nocc;
+			double best = tol;
+			for (size_t i = 0; i < nocc; ++i) {
+				if (!used[i] && d[i] > best) { best = d[i]; p = i; }
+			}
+			if (p == nocc) break;
+			used[p] = 1;
+			double* Lk = L + r * nocc;
+			const double lpp = sqrt(d[p]);
+			for (size_t i = 0; i < nocc; ++i) {
+				if (used[i] && i != p) { Lk[i] = 0.0; continue; }
+				double v = M[i * nocc + p];
+				for (size_t k = 0; k < r; ++k) v -= L[k * nocc + i] * L[k * nocc + p];
+				Lk[i] = i == p ? lpp : v / lpp;
+			}
+			for (size_t i = 0; i < nocc; ++i) {
+				if (!used[i]) d[i] -= Lk[i] * Lk[i];
+			}
+			d[p] = 0.0;
+		}
+		// the factors: row k = sum_i L_ik c_i
+		for (size_t k = 0; k < r; ++k) {
+			double* row = out + k * num_ao;
+			const double* Lk = L + k * nocc;
+			for (size_t i = 0; i < nocc; ++i) {
+				if (Lk[i] == 0.0) continue;
+				const double* c = coeff + i * num_ao;
+				for (size_t mu = 0; mu < num_ao; ++mu) row[mu] += Lk[i] * c[mu];
 			}
 		}
-	} else {
-		vlx_build_attachment_density_ao(out_matrix, amp, nocc, nvir, coeff, num_ao);
 	}
-
-	vlx_symmetrize_square(out_matrix, num_ao);
 	md_temp_end(temp);
-	return true;
+	return r;
 }
 
 static double vlx_dot(const double* a, const double* b, size_t count) {
@@ -3837,12 +3552,17 @@ done:
 }
 
 // GOSTSHYP (Gaussians On Surface Tesserae Simulate HYdrostatic Pressure): the cavity of a run under
-// pressure. The file holds one record per tessera - a point on the scaled van der Waals sphere of one
-// atom, its outward normal, its (switched) area and the normalized 3D Gaussian placed there,
-// g_j(r) = (zeta_j / pi)^(3/2) exp(-zeta_j |r - c_j|^2), with its amplitude p_j - plus the pressure.
-// What the file calls the Gaussian's 'width' is its exponent zeta (zeta_j a_j is constant), and its
-// 'decay length' is <rho|g_j> / (-d/dn <rho|g_j>), from which the amplitudes follow:
-// p_j (-d/dn <rho|g_j>) = P a_j.
+// pressure. The terms and symbols are those of the reference VeloxChem implements, Pausch, Zeller and Neudecker,
+// J. Chem. Theory Comput. 2025, 21, 747 (equation numbers below are theirs). The file holds one record per
+// tessera j - a point r_j on the scaled van der Waals sphere of one atom, its outward normal n_j, its (switched)
+// area a_j and the Gaussian potential placed there, G_j = p_j G~_j (eq 1), with G~_j(r) = N_j exp(-ω_j |r - r_j|^2)
+// the normalized Gaussian, N_j = (ω_j / π)^(3/2) (eqs 2, 3) - plus the input pressure p_inp.
+// What the file calls the Gaussian's 'width' is its exponent ω_j = π ln 2 / a_j (eq 4: halved at the edge of
+// the tessera taken as a disc). The amplitudes are p_j = p_inp a_j / f~_j (eq 6), of the auxiliary vectors
+// g~_j = <rho|G~_j> (eq 7) and f~_j, how fast g~_j falls as G~_j moves out along n_j (eqs 8, 10). The paper
+// has no name for what the file calls the 'decay length', lambda_j = g~_j / f~_j: with it the energy is
+// E^GOST = sum_j p_j g~_j = p_inp sum_j a_j lambda_j (eq 5) and the effective volume V^eff = sum_j a_j lambda_j
+// (eq 13), so lambda_j is the effective volume per area at the tessera.
 //
 // The datasets (scf/gostshyp_*): grid_points, grid_normals, grid_areas, amplitudes, widths, decay_lengths,
 // grid_atom_indices (stored as doubles), and what the area of each tessera is made of, a_j = w_j R_i^2 F_j: its
@@ -3861,17 +3581,20 @@ static double vlx_pressure_unit_to_gpa(md_str_t unit) {
 	return 0.0;
 }
 
-// What the wall is per tessera and in all, from the pressure P and the tesserae (all in Angstrom), published beside them
-// where it says more than they do (the wall's energy over a tessera's area, P lambda_j, is the decay length times one
-// number, so the decay length is published as the principal quantity and the energy per area is not):
-//   wall_energy            P a_j lambda_j (kJ/mol), summing to the wall's energy E = <rho|V1>
-//   wall_density           <rho|g_j> = P a_j lambda_j / p_j: the density the tessera's Gaussian sees (e/bohr^3)
-//   amplitude_per_area     p_j / a_j (Ha bohr)
+// What the GOSTSHYP terms are per tessera and in all, from the input pressure p_inp and the tesserae (all in Angstrom),
+// published beside them (each with its description, the totals per tessera marked MD_ATTRIBUTE_FLAG_EXTENSIVE, what is of
+// the discretization MD_ATTRIBUTE_FLAG_SAMPLING). The
+// paths are older than the paper's terms and kept, as workspaces name them; the labels are the paper's:
+//   wall_energy            the tessera's GOSTSHYP energy p_j g~_j = p_inp a_j lambda_j (kJ/mol), summing to E^GOST (eq 5)
+//   wall_energy_per_area   p_inp lambda_j (kJ/mol/Angstrom^2): the decay length times one number, but in the units of
+//                          an energy that adds up over the surface, which is what a surface coloured by it shows
+//   wall_density           g~_j = p_inp a_j lambda_j / p_j (eq 7): the density under the normalized Gaussian (e/bohr^3)
+//   amplitude_per_area     p_j / a_j = p_inp / f~_j (Ha bohr)
 //   buried                 1 for a tessera inside the sphere of another atom than its own (the switching keeps points
 //                          where spheres overlap), else 0
-// and the totals: the cavity's area sum a_j, the wall's energy, its effective volume sum a_j lambda_j (E / P), and the
-// share of the area that is buried. The units are ones md_unit prints as such (an energy per area in kJ/mol/Angstrom^2
-// it prints in SI base units).
+// and the totals: the cavity's area sum a_j, E^GOST, the effective volume V^eff = sum a_j lambda_j = E^GOST / p_inp
+// (eq 13), and the share of the area that is buried. The units are ones md_unit prints as such (an energy per area in
+// kJ/mol/Angstrom^2 it prints in SI base units).
 static void vlx_publish_gostshyp_wall(md_system_t* sys, double pressure_gpa, size_t count, size_t num_atoms, const md_double3_t* center,
                                       const double* area, const double* amplitude, const double* decay, const uint32_t* atom,
                                       const double* radius, const md_double3_t* atom_xyz, md_temp_scope_t temp) {
@@ -3880,6 +3603,7 @@ static void vlx_publish_gostshyp_wall(md_system_t* sys, double pressure_gpa, siz
 	const double gpa_a3_kjmol = 0.602214076;            // 1 GPa Angstrom^3 in kJ/mol
 	const double P_au = pressure_gpa / au_pressure_gpa;
 	double* e       = md_temp_alloc_array(temp, double, count);
+	double* e_area  = md_temp_alloc_array(temp, double, count);
 	double* dens    = md_temp_alloc_array(temp, double, count);
 	double* p_area  = md_temp_alloc_array(temp, double, count);
 	double* buried  = md_temp_alloc_array(temp, double, count);
@@ -3887,6 +3611,7 @@ static void vlx_publish_gostshyp_wall(md_system_t* sys, double pressure_gpa, siz
 	for (size_t j = 0; j < count; ++j) {
 		const double a_bohr2 = area[j] / (b * b), lambda_bohr = decay[j] / b;
 		e[j]      = gpa_a3_kjmol * pressure_gpa * area[j] * decay[j];
+		e_area[j] = gpa_a3_kjmol * pressure_gpa * decay[j];
 		dens[j]   = amplitude[j] > 0.0 ? P_au * a_bohr2 * lambda_bohr / amplitude[j] : 0.0;
 		p_area[j] = a_bohr2 > 0.0 ? amplitude[j] / a_bohr2 : 0.0;
 		buried[j] = 0.0;
@@ -3904,12 +3629,23 @@ static void vlx_publish_gostshyp_wall(md_system_t* sys, double pressure_gpa, siz
 	const md_unit_t ang   = md_unit_angstrom();
 	const md_unit_t bohr  = md_unit_bohr_radius();
 	const md_unit_t kjmol = md_unit_div(md_unit_scl(md_unit_joule(), 1e3), md_unit_mole());
-	md_qm_publish_series(sys, MD_STR_LIT("vlx/scf/gostshyp/tessera/wall_energy"), MD_STR_LIT("Wall Energy"), kjmol, e, count);
-	md_qm_publish_series(sys, MD_STR_LIT("vlx/scf/gostshyp/tessera/wall_density"), MD_STR_LIT("Wall Density"), md_unit_div(md_unit_elementary_charge(), md_unit_pow(bohr, 3)), dens, count);
-	md_qm_publish_series(sys, MD_STR_LIT("vlx/scf/gostshyp/tessera/amplitude_per_area"), MD_STR_LIT("Amplitude per Area"), md_unit_mul(md_unit_hartree(), bohr), p_area, count);
-	md_qm_publish_series(sys, MD_STR_LIT("vlx/scf/gostshyp/tessera/buried"), MD_STR_LIT("Buried"), md_unit_none(), buried, count);
+	md_qm_publish_series_ex(sys, MD_STR_LIT("vlx/scf/gostshyp/tessera/wall_energy"), MD_STR_LIT("GOSTSHYP Energy"), kjmol, e, count, MD_ATTRIBUTE_FLAG_EXTENSIVE,
+		MD_STR_LIT("The tessera's term of the GOSTSHYP energy, p_j g~_j = p_inp a_j λ_j: the input pressure times the tessera's share of "
+		           "the effective volume (its area times its decay length). Sums to E^GOST. A total for the tessera: its pattern follows "
+		           "the areas (GOSTSHYP Energy per Area is the density of it)."));
+	md_qm_publish_series_ex(sys, MD_STR_LIT("vlx/scf/gostshyp/tessera/wall_energy_per_area"), MD_STR_LIT("GOSTSHYP Energy per Area"), md_unit_div(kjmol, md_unit_pow(md_unit_angstrom(), 2)), e_area, count, MD_ATTRIBUTE_FLAG_NONE,
+		MD_STR_LIT("The GOSTSHYP energy per area at the tessera, p_inp λ_j = p_inp g~_j / f~_j: the input pressure times the decay length, "
+		           "so its pattern is the decay length's, in the units of the energy it adds up to. Integrated over the cavity it is E^GOST."));
+	md_qm_publish_series_ex(sys, MD_STR_LIT("vlx/scf/gostshyp/tessera/wall_density"), MD_STR_LIT("Normalized Potential g~"), md_unit_div(md_unit_elementary_charge(), md_unit_pow(bohr, 3)), dens, count, MD_ATTRIBUTE_FLAG_NONE,
+		MD_STR_LIT("The normalized GOSTSHYP potential at the tessera, g~_j = <ρ|G~_j>: the electron density averaged under the tessera's "
+		           "normalized Gaussian, which is the energy per unit of its amplitude (E^GOST = Σ_j p_j g~_j)."));
+	md_qm_publish_series_ex(sys, MD_STR_LIT("vlx/scf/gostshyp/tessera/amplitude_per_area"), MD_STR_LIT("Amplitude per Area"), md_unit_mul(md_unit_hartree(), bohr), p_area, count, MD_ATTRIBUTE_FLAG_NONE,
+		MD_STR_LIT("The amplitude over the tessera's area, p_j / a_j = p_inp / f~_j: the strength of the model potential there, free of "
+		           "the tessera's size. Large where the density hardly falls as the Gaussian moves out (small f~_j)."));
+	md_qm_publish_series_ex(sys, MD_STR_LIT("vlx/scf/gostshyp/tessera/buried"), MD_STR_LIT("Buried"), md_unit_none(), buried, count, MD_ATTRIBUTE_FLAG_SAMPLING,
+		MD_STR_LIT("1 for a tessera inside the sphere of another atom than its own (the switching keeps such points where spheres overlap), else 0."));
 	md_qm_publish_scalar(sys, MD_STR_LIT("vlx/scf/gostshyp/area"), MD_STR_LIT("Cavity Area"), md_unit_pow(ang, 2), A);
-	md_qm_publish_scalar(sys, MD_STR_LIT("vlx/scf/gostshyp/wall_energy"), MD_STR_LIT("Wall Energy"), kjmol, E);
+	md_qm_publish_scalar(sys, MD_STR_LIT("vlx/scf/gostshyp/wall_energy"), MD_STR_LIT("GOSTSHYP Energy"), kjmol, E);
 	md_qm_publish_scalar(sys, MD_STR_LIT("vlx/scf/gostshyp/effective_volume"), MD_STR_LIT("Effective Volume"), md_unit_pow(ang, 3), V);
 	md_qm_publish_scalar(sys, MD_STR_LIT("vlx/scf/gostshyp/buried_area_fraction"), MD_STR_LIT("Buried Area Fraction"), md_unit_none(), A > 0.0 ? A_buried / A : 0.0);
 }
@@ -4044,16 +3780,37 @@ static void vlx_publish_gostshyp(const vlx_t* vlx, hid_t scf_handle) {
 		const md_unit_t au_p = md_unit_mul(md_unit_hartree(), md_unit_pow(md_unit_bohr_radius(), 3));  // p_j g_j is a potential energy
 		md_qm_publish_vec3_series(sys, MD_STR_LIT("vlx/scf/gostshyp/tessera/coordinate"), MD_STR_LIT("Tessera Coordinate"), ang, center, count);
 		md_qm_publish_vec3_series(sys, MD_STR_LIT("vlx/scf/gostshyp/tessera/normal"), MD_STR_LIT("Tessera Normal"), md_unit_none(), normal, count);
-		md_qm_publish_series(sys, MD_STR_LIT("vlx/scf/gostshyp/tessera/area"), MD_STR_LIT("Tessera Area"), md_unit_pow(ang, 2), area, count);
-		md_qm_publish_series(sys, MD_STR_LIT("vlx/scf/gostshyp/tessera/amplitude"), MD_STR_LIT("Gaussian Amplitude"), au_p, amplitude, count);
-		md_qm_publish_series(sys, MD_STR_LIT("vlx/scf/gostshyp/tessera/exponent"), MD_STR_LIT("Gaussian Exponent"), md_unit_inv(md_unit_pow(ang, 2)), exponent, count);
-		// the principal quantity of the tesserae (MD_ATTRIBUTE_FLAG_PRINCIPAL): how far the density reaches past the wall,
-		// and the wall's energy per area in another unit (P times it)
-		md_qm_publish_principal_series(sys, MD_STR_LIT("vlx/scf/gostshyp/tessera/decay_length"), MD_STR_LIT("Decay Length"), ang, decay, count);
+		const md_attribute_flags_t ext = MD_ATTRIBUTE_FLAG_EXTENSIVE;
+		md_qm_publish_series_ex(sys, MD_STR_LIT("vlx/scf/gostshyp/tessera/area"), MD_STR_LIT("Tessera Area"), md_unit_pow(ang, 2), area, count, ext | MD_ATTRIBUTE_FLAG_SAMPLING,
+			MD_STR_LIT("The area a_j of the tessera, its Lebedev weight times its sphere's radius squared times its switching. With its "
+			           "position, the only parameter of the cavity in the GOSTSHYP equations. Sums to the cavity's area; a buried tessera's is (close to) 0."));
+		md_qm_publish_series_ex(sys, MD_STR_LIT("vlx/scf/gostshyp/tessera/amplitude"), MD_STR_LIT("Amplitude"), au_p, amplitude, count, ext,
+			MD_STR_LIT("The amplitude p_j = p_inp a_j / f~_j of the tessera's Gaussian potential G_j = p_j G~_j, the only parameter optimized "
+			           "self-consistently. A total for the tessera: it goes with the tessera's size (Amplitude per Area is the density of it)."));
+		md_qm_publish_series_ex(sys, MD_STR_LIT("vlx/scf/gostshyp/tessera/exponent"), MD_STR_LIT("Exponent ω"), md_unit_inv(md_unit_pow(ang, 2)), exponent, count, MD_ATTRIBUTE_FLAG_SAMPLING,
+			MD_STR_LIT("The exponent ω_j = π ln 2 / a_j of the tessera's normalized Gaussian G~_j(r) = (ω_j / π)^(3/2) exp(-ω_j |r - r_j|^2): "
+			           "halved at the edge of the tessera taken as a disc, wider for a larger tessera. Its 'width' in the file."));
+		// the principal quantity of the tesserae (MD_ATTRIBUTE_FLAG_PRINCIPAL)
+		md_qm_publish_series_ex(sys, MD_STR_LIT("vlx/scf/gostshyp/tessera/decay_length"), MD_STR_LIT("Decay Length"), ang, decay, count, MD_ATTRIBUTE_FLAG_PRINCIPAL,
+			MD_STR_LIT("The decay length λ_j = g~_j / f~_j: the density under the tessera's Gaussian over how fast it falls as the "
+			           "Gaussian moves out. The effective volume per area: V^eff = Σ_j a_j λ_j and E^GOST = p_inp V^eff. Long where the "
+			           "electron density reaches far against the cavity, short where it is held in."));
 		md_qm_publish_column(sys, MD_STR_LIT("vlx/scf/gostshyp/tessera/atom_index"), MD_STR_LIT("Tessera Atom"), md_unit_none(), MD_ATTRIBUTE_TYPE_U32, atom, sizeof(uint32_t), count);
-		md_qm_publish_series(sys, MD_STR_LIT("vlx/scf/gostshyp/sphere_radius"), MD_STR_LIT("Cavity Sphere Radius"), ang, radius, num_atoms);
-		md_qm_publish_series(sys, MD_STR_LIT("vlx/scf/gostshyp/tessera/lebedev_weight"), MD_STR_LIT("Lebedev Weight"), md_unit_none(), weight, count);
-		md_qm_publish_series(sys, MD_STR_LIT("vlx/scf/gostshyp/tessera/switching"), MD_STR_LIT("Switching"), md_unit_none(), switching, count);
+		md_attributes_replace(&sys->attributes, &(md_attribute_desc_t){
+			.path        = MD_STR_LIT("vlx/scf/gostshyp/sphere_radius"),
+			.format      = {.type = MD_ATTRIBUTE_TYPE_F64, .components = 1, .rank = 1, .shape = { (uint32_t)num_atoms }},
+			.unit        = ang,
+			.label       = MD_STR_LIT("Cavity Sphere Radius"),
+			.description = MD_STR_LIT("The radius of the cavity's sphere about each QM atom, as its tesserae lie: the Sphere Scaling Factor "
+			                          "times the atom's van der Waals radius. What a VdW Surface of the cavity is made of."),
+			.data        = radius,
+			.byte_size   = num_atoms * sizeof(double),
+		});
+		md_qm_publish_series_ex(sys, MD_STR_LIT("vlx/scf/gostshyp/tessera/lebedev_weight"), MD_STR_LIT("Lebedev Weight"), md_unit_none(), weight, count, MD_ATTRIBUTE_FLAG_SAMPLING,
+			MD_STR_LIT("The weight w_j of the tessera's point in the Lebedev grid of its sphere: its share of the sphere's area, before the switching."));
+		md_qm_publish_series_ex(sys, MD_STR_LIT("vlx/scf/gostshyp/tessera/switching"), MD_STR_LIT("Switching"), md_unit_none(), switching, count, MD_ATTRIBUTE_FLAG_SAMPLING,
+			MD_STR_LIT("The switching F_j of the tessera, from 1 to 0: how much of it is outside the other atoms' spheres. Where spheres overlap "
+			           "it falls smoothly, so that the cavity's surface and its tesserae change smoothly with the geometry."));
 
 		// How the cavity was made: the Lebedev points per sphere, the scale of the van der Waals radii and the
 		// discretization (VeloxChem's 'swig': switching Gaussians, which keeps points where spheres overlap)
@@ -4062,12 +3819,12 @@ static void vlx_publish_gostshyp(const vlx_t* vlx, hid_t scf_handle) {
 			md_qm_publish_scalar(sys, MD_STR_LIT("vlx/scf/gostshyp/num_lebedev_points"), MD_STR_LIT("Lebedev Points per Sphere"), md_unit_count(), value);
 		}
 		if (radius_scale > 0.0) {
-			md_qm_publish_scalar(sys, MD_STR_LIT("vlx/scf/gostshyp/radius_scale"), MD_STR_LIT("Sphere Radius Scale"), md_unit_none(), radius_scale);
+			md_qm_publish_scalar(sys, MD_STR_LIT("vlx/scf/gostshyp/radius_scale"), MD_STR_LIT("Sphere Scaling Factor"), md_unit_none(), radius_scale);
 		}
-		// The switching of 'swig' is evaluated on the spheres grown by r_ext (VeloxChem's outer cavity correction, given
-		// in Ångström), and a point is kept where it is above the threshold
+		// The switching of 'swig' is evaluated on the spheres grown by the extension radius r_ext (the outer cavity
+		// correction, OCC, of the paper's section 2.6.2; in Ångström), and a point is kept where it is above the threshold
 		if (h5_read_dataset_data(&value, 1, scf_handle, H5T_NATIVE_DOUBLE, "gostshyp_r_ext")) {
-			md_qm_publish_scalar(sys, MD_STR_LIT("vlx/scf/gostshyp/r_ext"), MD_STR_LIT("Outer Cavity Extension"), md_unit_angstrom(), value);
+			md_qm_publish_scalar(sys, MD_STR_LIT("vlx/scf/gostshyp/r_ext"), MD_STR_LIT("Extension Radius (OCC)"), md_unit_angstrom(), value);
 		}
 		if (h5_read_dataset_data(&value, 1, scf_handle, H5T_NATIVE_DOUBLE, "gostshyp_switching_thresh")) {
 			md_qm_publish_scalar(sys, MD_STR_LIT("vlx/scf/gostshyp/switching_threshold"), MD_STR_LIT("Switching Threshold"), md_unit_none(), value);
@@ -4087,8 +3844,224 @@ done:
 	md_temp_end(temp);
 }
 
+// C-PCM: the conductor-like polarizable continuum of a run in a solvent (scf/solvation_model 'cpcm'). The cavity is the
+// union of a sphere about each atom, the van der Waals radius times the radii scaling (custom radii where the run gave
+// them); each sphere carries a Lebedev grid, and each point of it j a Gaussian surface charge q_j of exponent zeta_j,
+// whose potential is q_j erf(zeta_j r) / r. The charges are what the solvent's polarization puts on the cavity, solved
+// for against the molecule's potential there (scaled by f = (eps - 1) / (eps + x)): their potential,
+// phi(r) = sum_j q_j erf(zeta_j |r - r_j|) / |r - r_j|, is the reaction field the molecule's electrons feel.
+//
+// The file keeps of the grid only the points (scf/cpcm_grid_points, bohr), the exponents (cpcm_zetas, 1/bohr) and the
+// charges (cpcm_q, e), with the run's settings: the radii scaling, the grid levels (cpcm_grid_per_sphere/0 for the
+// atoms, /1 for hydrogen), the dielectric constant and x. What else a tessera is follows from how VeloxChem made it
+// (cpcmdriver.py, generate_cpcm_grid):
+//   its atom      the one on whose sphere it lies, |r_j - X_i| = R_i: taken where that holds, the radii those of the
+//                 atoms' points (the table's van der Waals radius times the scaling to start with)
+//   its weight    the Lebedev weight w_j (summing to 4 pi over a sphere), from zeta_j = xi / (R_i sqrt(w_j)), xi the
+//                 Gregersen-York constant of the sphere's grid level
+//   its switching F_j = prod_{k != i} (1 - (erf(zeta_j (R_k - d_jk)) + erf(zeta_j (R_k + d_jk))) / 2), d_jk its distance
+//                 from atom k: 1 in the open, falling to 0 inside another sphere (points below 1e-8 are not kept)
+//   its area      a_j = w_j R_i^2 F_j
+// and its outward normal is (r_j - X_i) / R_i. Published under vlx/scf/cpcm (Angstrom):
+//   tessera/coordinate, normal, charge (EXTENSIVE), charge_density q_j / a_j (PRINCIPAL), area (EXTENSIVE, SAMPLING),
+//   zeta, lebedev_weight, switching (SAMPLING), atom_index; sphere_radius per atom; and the settings, the cavity's area
+//   and the total charge.
+//
+// Never fails the load: what does not add up is logged and left out.
+static double vlx_cpcm_xi(double num_points) {
+	// Gregersen and York, J. Chem. Phys. 122, 194110 (2005), as VeloxChem tabulates them (get_zeta_dict)
+	static const struct { double n, xi; } table[] = {
+		{50, 4.89250673295}, {110, 4.90101060987}, {194, 4.90337644248}, {302, 4.90498088169}, {434, 4.90567349080},
+		{590, 4.90624071359}, {770, 4.90656435779}, {974, 4.90685167998}, {2030, 4.90744499142},
+	};
+	for (size_t i = 0; i < MD_COUNTOF(table); ++i) {
+		if (table[i].n == num_points) return table[i].xi;
+	}
+	return 0.0;
+}
+
+static void vlx_publish_cpcm(const vlx_t* vlx, hid_t scf_handle) {
+	if (!h5_link_exists(scf_handle, "cpcm_grid_points") || !h5_link_exists(scf_handle, "cpcm_q")) {
+		return;
+	}
+	md_system_t* sys = vlx->sys;
+	const size_t num_atoms = vlx->number_of_atoms;
+
+	size_t dim[2] = {0};
+	if (h5_read_dataset_dims(dim, 2, scf_handle, "cpcm_grid_points") != 2 || dim[1] != 3 || dim[0] == 0 || num_atoms == 0) {
+		MD_LOG_ERROR("VeloxChem: scf/cpcm_grid_points is not one 3-vector per point; the C-PCM cavity is not read");
+		return;
+	}
+	const size_t count = dim[0];
+
+	md_temp_scope_t temp = md_temp_begin_avoid(vlx->arena);
+	md_double3_t* center = md_temp_alloc_array(temp, md_double3_t, count);
+	md_double3_t* normal = md_temp_alloc_array(temp, md_double3_t, count);
+	double* charge    = md_temp_alloc_array(temp, double, count);
+	double* zeta      = md_temp_alloc_array(temp, double, count);
+	double* weight    = md_temp_alloc_array(temp, double, count);
+	double* switching = md_temp_alloc_array(temp, double, count);
+	double* area      = md_temp_alloc_array(temp, double, count);
+	double* sigma     = md_temp_alloc_array(temp, double, count);
+	uint32_t* atom    = md_temp_alloc_array(temp, uint32_t, count);
+	double* radius    = md_temp_alloc_array(temp, double, num_atoms);
+	double* sum       = md_temp_alloc_array(temp, double, num_atoms);
+	uint32_t* num     = md_temp_alloc_array(temp, uint32_t, num_atoms);
+
+	if (!h5_read_dataset_data(center, count * 3, scf_handle, H5T_NATIVE_DOUBLE, "cpcm_grid_points") ||
+	    !h5_read_dataset_data(charge, count,     scf_handle, H5T_NATIVE_DOUBLE, "cpcm_q") ||
+	    !h5_read_dataset_data(zeta,   count,     scf_handle, H5T_NATIVE_DOUBLE, "cpcm_zetas")) {
+		MD_LOG_ERROR("VeloxChem: the C-PCM points are incomplete (grid points, charges, exponents); the cavity is not read");
+		goto done;
+	}
+
+	double scaling = 0.0, epsilon = 0.0, x = 0.0, level_atom = 0.0, level_h = 0.0;
+	h5_read_dataset_data(&scaling,    1, scf_handle, H5T_NATIVE_DOUBLE, "cpcm_radii_scaling");
+	h5_read_dataset_data(&epsilon,    1, scf_handle, H5T_NATIVE_DOUBLE, "cpcm_epsilon");
+	h5_read_dataset_data(&x,          1, scf_handle, H5T_NATIVE_DOUBLE, "cpcm_x");
+	h5_read_dataset_data(&level_atom, 1, scf_handle, H5T_NATIVE_DOUBLE, "cpcm_grid_per_sphere/0");
+	h5_read_dataset_data(&level_h,    1, scf_handle, H5T_NATIVE_DOUBLE, "cpcm_grid_per_sphere/1");
+
+	// To the system's units, Angstrom, as the atoms are
+	const double b = BOHR_TO_ANGSTROM;
+	for (size_t j = 0; j < count; ++j) {
+		center[j].x *= b; center[j].y *= b; center[j].z *= b;
+		zeta[j] /= b;
+	}
+
+	// The atom of each point: the sphere it lies on. Taken with the table's radii times the scaling, then again with
+	// the radii of the points so found, which are the run's whatever its table or custom radii were
+	for (size_t i = 0; i < num_atoms; ++i) {
+		radius[i] = (scaling > 0.0 ? scaling : 1.2) * md_atomic_number_vdw_radius((md_atomic_number_t)vlx->atomic_numbers[i]);
+	}
+	double worst = 0.0;
+	for (int pass = 0; pass < 2; ++pass) {
+		for (size_t i = 0; i < num_atoms; ++i) { sum[i] = 0.0; num[i] = 0; }
+		worst = 0.0;
+		for (size_t j = 0; j < count; ++j) {
+			double best = HUGE_VAL, best_d = 0.0;
+			uint32_t best_i = 0;
+			for (size_t i = 0; i < num_atoms; ++i) {
+				const md_double3_t a = vlx->atom_coordinates[i];
+				const double dx = center[j].x - a.x, dy = center[j].y - a.y, dz = center[j].z - a.z;
+				const double d = sqrt(dx*dx + dy*dy + dz*dz);
+				const double r = fabs(d - radius[i]);
+				if (r < best) { best = r; best_d = d; best_i = (uint32_t)i; }
+			}
+			atom[j] = best_i;
+			sum[best_i] += best_d;
+			num[best_i] += 1;
+			worst = MD_MAX(worst, best);
+		}
+		for (size_t i = 0; i < num_atoms; ++i) {
+			if (num[i]) radius[i] = sum[i] / num[i];
+		}
+	}
+	// An atom without points is buried: the radius of its element where some atom of it has points, else the table's
+	for (size_t i = 0; i < num_atoms; ++i) {
+		if (num[i]) continue;
+		for (size_t k = 0; k < num_atoms; ++k) {
+			if (num[k] && vlx->atomic_numbers[k] == vlx->atomic_numbers[i]) { radius[i] = radius[k]; break; }
+		}
+	}
+	if (worst > 1e-3) {
+		MD_LOG_INFO("VeloxChem: a C-PCM point lies %.2g Angstrom off the sphere of its atom", worst);
+	}
+
+	// The weights, the switching, the areas and the normals
+	{
+		double worst_w = 0.0;
+		for (size_t j = 0; j < count; ++j) {
+			const uint32_t i = atom[j];
+			const md_double3_t a = vlx->atom_coordinates[i];
+			const double R = radius[i];
+			const double xi = vlx_cpcm_xi(vlx->atomic_numbers[i] == 1 ? level_h : level_atom);
+			weight[j] = (xi > 0.0 && zeta[j] > 0.0) ? (xi / (R * zeta[j])) * (xi / (R * zeta[j])) : 0.0;
+			double F = 1.0;
+			for (size_t k = 0; k < num_atoms; ++k) {
+				if (k == i) continue;
+				const md_double3_t c = vlx->atom_coordinates[k];
+				const double dx = center[j].x - c.x, dy = center[j].y - c.y, dz = center[j].z - c.z;
+				const double d = sqrt(dx*dx + dy*dy + dz*dz);
+				F *= 1.0 - 0.5 * (erf(zeta[j] * (radius[k] - d)) + erf(zeta[j] * (radius[k] + d)));
+			}
+			switching[j] = F;
+			area[j] = weight[j] * R * R * F;
+			sigma[j] = area[j] > 0.0 ? charge[j] / area[j] : 0.0;
+			const double inv = R > 0.0 ? 1.0 / R : 0.0;
+			normal[j] = (md_double3_t){ (center[j].x - a.x) * inv, (center[j].y - a.y) * inv, (center[j].z - a.z) * inv };
+			worst_w = MD_MAX(worst_w, weight[j]);
+		}
+		if (worst_w == 0.0) {
+			MD_LOG_INFO("VeloxChem: the C-PCM grid level is not one of VeloxChem's; the points' areas are not known");
+		}
+	}
+
+	{
+		const md_unit_t ang = md_unit_angstrom();
+		const md_unit_t e   = md_unit_elementary_charge();
+		const md_attribute_flags_t ext = MD_ATTRIBUTE_FLAG_EXTENSIVE;
+		double A = 0.0, Q = 0.0;
+		for (size_t j = 0; j < count; ++j) { A += area[j]; Q += charge[j]; }
+
+		md_qm_publish_vec3_series(sys, MD_STR_LIT("vlx/scf/cpcm/tessera/coordinate"), MD_STR_LIT("Tessera Coordinate"), ang, center, count);
+		md_qm_publish_vec3_series(sys, MD_STR_LIT("vlx/scf/cpcm/tessera/normal"), MD_STR_LIT("Tessera Normal"), md_unit_none(), normal, count);
+		md_qm_publish_series_ex(sys, MD_STR_LIT("vlx/scf/cpcm/tessera/charge"), MD_STR_LIT("Surface Charge"), e, charge, count, ext,
+			MD_STR_LIT("The charge q_j the polarized solvent puts on the cavity at the tessera, smeared as a Gaussian: its potential is "
+			           "q_j erf(ζ_j r) / r. Opposite in sign to the molecule's potential there. A total for the tessera: its pattern "
+			           "follows the areas (Surface Charge Density is the density of it)."));
+		md_qm_publish_series_ex(sys, MD_STR_LIT("vlx/scf/cpcm/tessera/charge_density"), MD_STR_LIT("Surface Charge Density"), md_unit_div(e, md_unit_pow(ang, 2)), sigma, count, MD_ATTRIBUTE_FLAG_PRINCIPAL,
+			MD_STR_LIT("The solvent's polarization charge per area at the tessera, σ_j = q_j / a_j: negative where the molecule's "
+			           "potential on the cavity is positive, positive where it is negative, as a conductor's would be, scaled by "
+			           "(ε - 1) / (ε + x)."));
+		md_qm_publish_series_ex(sys, MD_STR_LIT("vlx/scf/cpcm/tessera/area"), MD_STR_LIT("Tessera Area"), md_unit_pow(ang, 2), area, count, ext | MD_ATTRIBUTE_FLAG_SAMPLING,
+			MD_STR_LIT("The area a_j of the tessera: its Lebedev weight times its sphere's radius squared times its switching. Sums to "
+			           "the cavity's area."));
+		md_qm_publish_series_ex(sys, MD_STR_LIT("vlx/scf/cpcm/tessera/zeta"), MD_STR_LIT("Exponent ζ"), md_unit_inv(ang), zeta, count, MD_ATTRIBUTE_FLAG_SAMPLING,
+			MD_STR_LIT("The exponent ζ_j of the tessera's Gaussian charge, (ζ_j² / π)^(3/2) exp(-ζ_j² |r - r_j|²): ξ / (R sqrt(w_j)), "
+			           "narrower for a smaller tessera."));
+		md_qm_publish_series_ex(sys, MD_STR_LIT("vlx/scf/cpcm/tessera/lebedev_weight"), MD_STR_LIT("Lebedev Weight"), md_unit_none(), weight, count, MD_ATTRIBUTE_FLAG_SAMPLING,
+			MD_STR_LIT("The tessera's Lebedev weight w_j, the solid angle of its point: 4π over a whole sphere."));
+		md_qm_publish_series_ex(sys, MD_STR_LIT("vlx/scf/cpcm/tessera/switching"), MD_STR_LIT("Switching"), md_unit_none(), switching, count, MD_ATTRIBUTE_FLAG_SAMPLING,
+			MD_STR_LIT("The tessera's switching F_j: 1 in the open, falling to 0 as the point goes into another atom's sphere, which "
+			           "makes its charge and area vanish smoothly there."));
+		md_qm_publish_column(sys, MD_STR_LIT("vlx/scf/cpcm/tessera/atom_index"), MD_STR_LIT("Tessera Atom"), md_unit_none(), MD_ATTRIBUTE_TYPE_U32, atom, sizeof(uint32_t), count);
+		md_attributes_replace(&sys->attributes, &(md_attribute_desc_t){
+			.path        = MD_STR_LIT("vlx/scf/cpcm/sphere_radius"),
+			.format      = {.type = MD_ATTRIBUTE_TYPE_F64, .components = 1, .rank = 1, .shape = { (uint32_t)num_atoms }},
+			.unit        = ang,
+			.label       = MD_STR_LIT("Cavity Sphere Radius"),
+			.description = MD_STR_LIT("The radius of the cavity's sphere about each atom, as its tesserae lie: the radii scaling times "
+			                          "the atom's van der Waals radius (or the run's own radius). What a VdW Surface of the cavity is made of."),
+			.data        = radius,
+			.byte_size   = num_atoms * sizeof(double),
+		});
+
+		md_qm_publish_scalar(sys, MD_STR_LIT("vlx/scf/cpcm/area"), MD_STR_LIT("Cavity Area"), md_unit_pow(ang, 2), A);
+		md_qm_publish_scalar(sys, MD_STR_LIT("vlx/scf/cpcm/total_charge"), MD_STR_LIT("Total Surface Charge"), e, Q);
+		if (epsilon > 0.0) md_qm_publish_scalar(sys, MD_STR_LIT("vlx/scf/cpcm/epsilon"), MD_STR_LIT("Dielectric Constant"), md_unit_none(), epsilon);
+		md_qm_publish_scalar(sys, MD_STR_LIT("vlx/scf/cpcm/x"), MD_STR_LIT("x"), md_unit_none(), x);
+		if (scaling > 0.0) md_qm_publish_scalar(sys, MD_STR_LIT("vlx/scf/cpcm/radius_scale"), MD_STR_LIT("Radii Scaling"), md_unit_none(), scaling);
+		if (level_atom > 0.0) md_qm_publish_scalar(sys, MD_STR_LIT("vlx/scf/cpcm/num_lebedev_points"), MD_STR_LIT("Lebedev Points per Sphere"), md_unit_count(), level_atom);
+		if (level_h > 0.0) md_qm_publish_scalar(sys, MD_STR_LIT("vlx/scf/cpcm/num_lebedev_points_h"), MD_STR_LIT("Lebedev Points per Hydrogen"), md_unit_count(), level_h);
+	}
+
+done:
+	md_temp_end(temp);
+}
+
 // Defined beside vlx_parse_file. Both readers call it straight after the core block.
 static bool vlx_resolve_basis_set(vlx_t* vlx, md_str_t filename);
+
+// The file as it is being read: the orbitals and the response vectors are read from it again later, on demand, and
+// have to be able to tell whether it is still this file holding this calculation (READ FROM THE FILE ON DEMAND).
+static void vlx_note_file(vlx_t* vlx, md_str_t filename, hid_t file_id) {
+	vlx->filename = md_alloc_str(vlx->arena, filename);
+	md_file_info_extract_from_path(filename, &vlx->file_info);
+	if (!vlx_h5_identity(&vlx->identity, file_id)) {
+		MD_LOG_DEBUG("VeloxChem: '" MD_STR_FMT "' does not state its nuclear charges, coordinates and basis set at its root", MD_STR_ARG(filename));
+	}
+}
 
 static bool vlx_read_scf_results(vlx_t* vlx, md_str_t filename, md_system_state_t* state) {
 	MD_ASSERT(vlx);
@@ -4118,6 +4091,8 @@ static bool vlx_read_scf_results(vlx_t* vlx, md_str_t filename, md_system_state_
 	if (!vlx_resolve_basis_set(vlx, filename)) {
 		goto done;
 	}
+
+	vlx_note_file(vlx, filename, file_id);
 
 	// Before the system is built: the embedding's sites become atoms of it. The SCF settings of this
 	// layout are at the root.
@@ -4174,13 +4149,7 @@ static bool vlx_read_h5_file(vlx_t* vlx, md_str_t filename, md_system_state_t* s
 		goto done;
 	}
 
-	// The file as it is being read: the density properties are read from it again later, on demand,
-	// and have to be able to tell whether it is still this file holding this calculation.
-	vlx->filename = md_alloc_str(vlx->arena, filename);
-	md_file_info_extract_from_path(filename, &vlx->file_info);
-	if (!vlx_h5_identity(&vlx->identity, file_id)) {
-		MD_LOG_DEBUG("VeloxChem: '" MD_STR_FMT "' does not state its nuclear charges, coordinates and basis set at its root", MD_STR_ARG(filename));
-	}
+	vlx_note_file(vlx, filename, file_id);
 
 	// The embedding environment ahead of the system, as its sites become atoms of it. It is named in
 	// the SCF settings, which the SCF block below reads for everything else.
@@ -4258,10 +4227,6 @@ static bool vlx_read_h5_file(vlx_t* vlx, md_str_t filename, md_system_state_t* s
 	}
 
 	if (!h5_read_atomic_properties(vlx, file_id)) {
-		goto done;
-	}
-
-	if (!h5_read_density_properties(vlx, file_id)) {
 		goto done;
 	}
 
@@ -4532,6 +4497,15 @@ static bool vlx_resolve_basis_set(vlx_t* vlx, md_str_t filename) {
 	}
 	normalize_basis_set(&vlx->basis_set);
 
+	for (size_t i = 0; i < vlx->number_of_atoms; ++i) {
+		const basis_set_basis_t* atom_basis = basis_set_get_atom_basis(&vlx->basis_set, vlx->atomic_numbers[i]);
+		if (atom_basis && atom_basis->max_type > MD_GTO_MAX_ANGULAR_MOMENTUM) {
+			MD_LOG_ERROR("Basis set '" MD_STR_FMT "' has %c functions for atom %zu (Z = %i), past the %c functions mdlib evaluates",
+				MD_STR_ARG(vlx->basis_set_ident), "SPDFGHI"[atom_basis->max_type], i, (int)vlx->atomic_numbers[i], "SPDFGHI"[MD_GTO_MAX_ANGULAR_MOMENTUM]);
+			goto done;
+		}
+	}
+
 	vlx->num_sph_ao = vlx_basis_num_sph_ao(vlx);
 	if (vlx->num_sph_ao == 0) {
 		MD_LOG_ERROR("Basis set '" MD_STR_FMT "' does not cover this molecule", MD_STR_ARG(vlx->basis_set_ident));
@@ -4722,15 +4696,15 @@ static bool vlx_centre_of_charge(md_double3_t* out_angstrom, const vlx_t* vlx) {
 	return true;
 }
 
-// Reconstructs one excited state's AO-basis transition density purely from attributes already on
-// 'sys' - the response solution vectors and the alpha MO coefficients - so this runs with no vlx
-// object in reach, and keeps working after one is torn down. 'type' is baked in by the three thin
-// wrappers below, one per sibling path, the same shape as the MO coefficient split above.
+// One excited state's densities as their factors (above), from attributes already on 'sys' - the response
+// solution vectors and the alpha MO coefficients - so this runs with no vlx object in reach, and keeps working after
+// one is torn down: {S, R, A}, R the occupied orbitals (attachment, detachment: rows past the rank zero) or twice that
+// (difference: the attachment's, then the detachment's), weighted by the resident <path>/weight beside them (+1, and
+// -1 for the difference's detachment rows). 'type' is baked in by the three thin wrappers below, one per path.
 //
-// A whole (unsliced) request reconstructs every state one after another into 'dst'; expensive, but
-// no more so than the vlx-based accessor doing the same loop, and slicing by state is how a caller
-// avoids paying for states it does not need.
-static size_t vlx_transition_density_provide(void* dst, size_t cap, const md_attributes_t* table, const md_attribute_t* attr, const md_attribute_slice_t* slice, vlx_transition_type_t type) {
+// A whole (unsliced) request builds every state one after another into 'dst'; slicing by state is how a caller avoids
+// paying for states it does not need.
+static size_t vlx_transition_factor_provide(void* dst, size_t cap, const md_attributes_t* table, const md_attribute_t* attr, const md_attribute_slice_t* slice, vlx_transition_type_t type) {
 
 	const md_attribute_t* sol   = md_attributes_find(table, MD_STR_LIT("vlx/rsp/solution_matrix"));
 	const md_attribute_t* coeff = md_attributes_find(table, MD_STR_LIT("orbital/alpha/coefficient"));
@@ -4770,15 +4744,16 @@ static size_t vlx_transition_density_provide(void* dst, size_t cap, const md_att
 		return 0;
 	}
 
-	// The destination is sized by the CALLER's slice, and this writes num_ao^2 per state. Nothing
+	// The destination is sized by the CALLER's slice, and this writes num_rows x num_ao per state. Nothing
 	// upstream guarantees the two agree - the shape was published from the vlx object's coefficient
 	// matrix while num_ao here comes off the published coefficient attribute -
 	// so disagreeing is an overrun, not a wrong picture. Check before writing a single value.
+	const size_t num_rows = type == VLX_TRANSITION_DIFFERENCE ? 2 * nocc : nocc;
 	const size_t states_written = (slice && slice->num_idx > 0) ? 1 : num_states;
-	const size_t needed = states_written * num_ao * num_ao;
+	const size_t needed = states_written * num_rows * num_ao;
 	if (needed != cap) {
-		MD_LOG_ERROR("'" MD_STR_FMT "': asked for %zu values, would write %zu (%zu state(s) x %zu x %zu atomic orbitals)",
-			MD_STR_ARG(attr->path), cap, needed, states_written, num_ao, num_ao);
+		MD_LOG_ERROR("'" MD_STR_FMT "': asked for %zu values, would write %zu (%zu state(s) x %zu factors x %zu atomic orbitals)",
+			MD_STR_ARG(attr->path), cap, needed, states_written, num_rows, num_ao);
 		return 0;
 	}
 
@@ -4787,8 +4762,9 @@ static size_t vlx_transition_density_provide(void* dst, size_t cap, const md_att
 
 	double* coeff_data = md_temp_alloc_array(temp, double, num_mo * num_ao);
 	double* row        = md_temp_alloc_array(temp, double, vec_len);
-	if (!coeff_data || !row) {
-		MD_LOG_ERROR("'" MD_STR_FMT "': failed to allocate %zu doubles of scratch", MD_STR_ARG(attr->path), num_mo * num_ao + vec_len);
+	double* amp        = md_temp_alloc_array(temp, double, nocc * nvir);
+	if (!coeff_data || !row || !amp) {
+		MD_LOG_ERROR("'" MD_STR_FMT "': failed to allocate %zu doubles of scratch", MD_STR_ARG(attr->path), num_mo * num_ao + vec_len + nocc * nvir);
 		goto done;
 	}
 
@@ -4810,10 +4786,15 @@ static size_t vlx_transition_density_provide(void* dst, size_t cap, const md_att
 				MD_STR_ARG(attr->path), state_idx, vec_len, MD_STR_ARG(sol->path), sol->format.shape[0], sol->format.shape[1]);
 			goto done;
 		}
-		if (!vlx_build_transition_density_matrix((double*)dst + s * num_ao * num_ao, row, vec_len, nocc, nvir, coeff_data, num_ao, type)) {
-			MD_LOG_ERROR("'" MD_STR_FMT "': could not build state %u's density from %zu occupied x %zu virtual over %zu atomic orbitals",
-				MD_STR_ARG(attr->path), state_idx, nocc, nvir, num_ao);
+		if (!vlx_state_amplitudes(amp, row, vec_len, nocc, nvir)) {
+			MD_LOG_ERROR("'" MD_STR_FMT "': could not take state %u's amplitudes (%zu occupied x %zu virtual) from its solution vector",
+				MD_STR_ARG(attr->path), state_idx, nocc, nvir);
 			goto done;
+		}
+		double* out = (double*)dst + s * num_rows * num_ao;
+		if (type != VLX_TRANSITION_DETACHMENT) vlx_attachment_factors(out, amp, nocc, nvir, coeff_data, num_ao);
+		if (type != VLX_TRANSITION_ATTACHMENT) {
+			vlx_detachment_factors(out + (type == VLX_TRANSITION_DIFFERENCE ? nocc * num_ao : 0), amp, nocc, nvir, coeff_data, num_ao);
 		}
 	}
 	result = cap;
@@ -4823,130 +4804,48 @@ done:
 	return result;
 }
 
-static size_t vlx_transition_density_attachment_provider(void* dst, size_t cap, const md_attributes_t* table, const md_attribute_t* attr, const md_attribute_slice_t* slice, void* user_data, md_attribute_io_t* io) {
+
+static size_t vlx_transition_attachment_factor_provider(void* dst, size_t cap, const md_attributes_t* table, const md_attribute_t* attr, const md_attribute_slice_t* slice, void* user_data, md_attribute_io_t* io) {
 	(void)user_data;
 	(void)io;
-	return vlx_transition_density_provide(dst, cap, table, attr, slice, VLX_TRANSITION_ATTACHMENT);
+	return vlx_transition_factor_provide(dst, cap, table, attr, slice, VLX_TRANSITION_ATTACHMENT);
 }
 
-static size_t vlx_transition_density_detachment_provider(void* dst, size_t cap, const md_attributes_t* table, const md_attribute_t* attr, const md_attribute_slice_t* slice, void* user_data, md_attribute_io_t* io) {
+static size_t vlx_transition_detachment_factor_provider(void* dst, size_t cap, const md_attributes_t* table, const md_attribute_t* attr, const md_attribute_slice_t* slice, void* user_data, md_attribute_io_t* io) {
 	(void)user_data;
 	(void)io;
-	return vlx_transition_density_provide(dst, cap, table, attr, slice, VLX_TRANSITION_DETACHMENT);
+	return vlx_transition_factor_provide(dst, cap, table, attr, slice, VLX_TRANSITION_DETACHMENT);
 }
 
-static size_t vlx_transition_density_difference_provider(void* dst, size_t cap, const md_attributes_t* table, const md_attribute_t* attr, const md_attribute_slice_t* slice, void* user_data, md_attribute_io_t* io) {
+static size_t vlx_transition_difference_factor_provider(void* dst, size_t cap, const md_attributes_t* table, const md_attribute_t* attr, const md_attribute_slice_t* slice, void* user_data, md_attribute_io_t* io) {
 	(void)user_data;
 	(void)io;
-	return vlx_transition_density_provide(dst, cap, table, attr, slice, VLX_TRANSITION_DIFFERENCE);
+	return vlx_transition_factor_provide(dst, cap, table, attr, slice, VLX_TRANSITION_DIFFERENCE);
 }
 
 // ---------------------------------------------------------------------------
-// DENSITY PROPERTIES, READ FROM THE FILE ON DEMAND
+// READ FROM THE FILE ON DEMAND
 //
-// A density property is an N x N AO matrix, and N^2 grows quickly - 7.5 MB as doubles at a thousand
-// Cartesian AOs, 200 MB at five thousand - for something that may never be looked at. So it is not
-// held: what is published is a VIRTUAL attribute whose provider reads it from the file when somebody
-// asks, and keeps nothing in between. HDF5 is what makes that cheap. A dataset stored contiguously is
-// one run of bytes at an offset the library will name, so the load takes only that offset - the
-// dataset's metadata, never its values - and each read after it is a plain file read through
-// md_attribute_io_read_at, with no HDF5 call and so no lock. A dataset stored any other way (chunked,
-// compressed, filtered) is read through HDF5 instead, under the shared lock.
-//
-// What is published is the PACKED upper triangle, as float, of the Cartesian matrix
-// (MD_ATTRIBUTE_FLAG_PACKED_SYMMETRIC): the form the GTO density kernels take, so a consumer can
-// have exactly that, straight into its own buffer (md_qm_extract_packed_symmetric_f32), and the
-// double matrix is only ever scratch inside the provider.
+// What is large in a file and looked at piecewise, if at all, is not held: it is published as a
+// VIRTUAL attribute whose provider reads what is asked for from the file and keeps nothing in between.
+// HDF5 is what makes that cheap. A dataset stored contiguously is one run of bytes at an offset the
+// library will name, so the load takes only that offset - the dataset's metadata, never its values -
+// and each read after it is a plain file read through md_attribute_io_read_at, with no HDF5 call and
+// so no lock. A dataset stored any other way (chunked, compressed, filtered) is read through HDF5
+// instead, under the shared lock.
 //
 // The file can change underneath: rerunning a calculation rewrites its .h5 in place, and an offset
-// into the old layout would read whatever sits there now as a density. So the file's size and last
-// write time are kept beside the offset and checked on every read, and when either has moved the
-// metadata is rebuilt - provided the file still holds the calculation that was loaded: the same
-// nuclear charges, coordinates and basis set (vlx_h5_identity). One that does not is refused with a
-// request to reload it, since a density from a different geometry drawn over these atoms would be
-// wrong without looking it. One that does is read as it now is, which may differ from the rest of the
-// table, which is still the file as it was loaded; the log says so, and a reload makes them agree.
+// into the old layout would read whatever sits there now. So the file's size and last write time are
+// kept beside the offset and checked on every read, and when either has moved the metadata is rebuilt -
+// provided the file still holds the calculation that was loaded: the same nuclear charges, coordinates
+// and basis set (vlx_h5_identity). One that does not is refused with a request to reload it. One that
+// does is read as it now is, which may differ from the rest of the table, which is still the file as it
+// was loaded; the log says so, and a reload makes them agree.
 // ---------------------------------------------------------------------------
-
-// A provider's own state, one per density property, released with its attribute. Variable length:
-// the AO permutation, the file and the dataset follow the struct.
-typedef struct vlx_density_source_t {
-	const md_system_t* sys;      // borrowed, for the basis: a provider never outlives its system
-	uint64_t           identity; // vlx_h5_identity of the file as it was loaded
-	md_file_time_t     mtime;    // the file as it was when 'offset' was taken
-	int64_t            size;
-	int64_t            offset;   // first byte of the values in the file, -1 to read through HDF5
-	uint32_t           raw;      // vlx_raw_t: how the values at 'offset' are stored
-	uint32_t           num_sph;  // the dataset is [num_sph x num_sph], in VeloxChem's AO order
-	uint32_t           num_cart; // published as the packed upper triangle of [num_cart x num_cart]
-	uint32_t           path_len;
-	uint32_t           dataset_len;
-	uint32_t           asymmetry_reported;
-	// int remap[num_sph], then char path[path_len + 1], then char dataset[dataset_len + 1]
-} vlx_density_source_t;
-
-static inline size_t vlx_density_source_bytes(size_t num_sph, size_t path_len, size_t dataset_len) {
-	return sizeof(vlx_density_source_t) + sizeof(int) * num_sph + path_len + 1 + dataset_len + 1;
-}
-static inline int* vlx_density_source_remap(vlx_density_source_t* src) {
-	return (int*)(src + 1);
-}
-static inline char* vlx_density_source_path(vlx_density_source_t* src) {
-	return (char*)(vlx_density_source_remap(src) + src->num_sph);
-}
-static inline char* vlx_density_source_dataset(vlx_density_source_t* src) {
-	return vlx_density_source_path(src) + src->path_len + 1;
-}
-
-// The dataset's dimensions are [n x n]. Called holding the HDF5 lock.
-static bool vlx_h5_dataset_is_square(hid_t dset, size_t n) {
-	hid_t space = H5Dget_space(dset);
-	if (space == H5I_INVALID_HID) {
-		return false;
-	}
-	hsize_t dims[2] = {0};
-	const bool ok = H5Sget_simple_extent_ndims(space) == 2 && H5Sget_simple_extent_dims(space, dims, NULL) == 2 && dims[0] == n && dims[1] == n;
-	H5Sclose(space);
-	return ok;
-}
-
-// Takes the dataset's place in the file again, as the file is now. Called holding the HDF5 lock.
-static bool vlx_density_source_rebuild(vlx_density_source_t* src, const md_file_info_t* info) {
-	const char* path    = vlx_density_source_path(src);
-	const char* dataset = vlx_density_source_dataset(src);
-
-	hid_t file = H5Fopen(path, H5F_ACC_RDONLY, H5P_DEFAULT);
-	if (file == H5I_INVALID_HID) {
-		MD_LOG_ERROR("VeloxChem: '%s' has changed since it was loaded and can no longer be read as HDF5; reload it", path);
-		return false;
-	}
-
-	bool ok = false;
-	uint64_t identity = 0;
-	if (!vlx_h5_identity(&identity, file) || identity != src->identity) {
-		MD_LOG_ERROR("VeloxChem: '%s' has changed since it was loaded and no longer holds the same molecule and basis set; reload it to see its density properties", path);
-	} else {
-		hid_t dset = h5_link_exists(file, dataset) ? H5Dopen(file, dataset, H5P_DEFAULT) : H5I_INVALID_HID;
-		if (dset != H5I_INVALID_HID && vlx_h5_dataset_is_square(dset, src->num_sph)) {
-			int64_t offset = -1;
-			src->raw    = vlx_h5_raw_location(&offset, dset);
-			src->offset = offset;
-			src->mtime  = info->modified_time;
-			src->size   = (int64_t)info->size;
-			ok = true;
-			MD_LOG_INFO("VeloxChem: '%s' has changed since it was loaded; '%s' is read from it as it is now, while the rest of what was loaded is not until it is reloaded", path, dataset);
-		} else {
-			MD_LOG_ERROR("VeloxChem: '%s' has changed since it was loaded and no longer holds '%s' as a [%u x %u] matrix; reload it", path, dataset, src->num_sph, src->num_sph);
-		}
-		if (dset != H5I_INVALID_HID) H5Dclose(dset);
-	}
-	H5Fclose(file);
-	return ok;
-}
 
 // The values, from the run of bytes at 'offset', as double. Read straight into 'out' when they are
 // stored as native doubles already, which is what VeloxChem writes.
-static bool vlx_density_source_read_raw(double* out, size_t count, const char* path, int64_t offset, vlx_raw_t raw, md_attribute_io_t* io) {
+static bool vlx_read_raw(double* out, size_t count, const char* path, int64_t offset, vlx_raw_t raw, md_attribute_io_t* io) {
 	const uint16_t probe = 1;
 	const bool host_le = *(const uint8_t*)&probe == 1;
 	const bool is_f64  = (raw == VLX_RAW_F64LE || raw == VLX_RAW_F64BE);
@@ -4979,180 +4878,255 @@ static bool vlx_density_source_read_raw(double* out, size_t count, const char* p
 	return ok;
 }
 
-// The values through HDF5: for a dataset that is not one run of bytes in the file.
-static bool vlx_density_source_read_hdf5(double* out, vlx_density_source_t* src) {
+// ---- The MO coefficients, read as they are asked for
+//
+// orbital/{alpha,beta}/coefficient {M,A}: virtual. The orbitals asked for are read from C_alpha / C_beta and
+// converted to md_gto's Cartesian AOs as they are read (md_gto_sph_to_cart_orbitals, through the AO permutation), so
+// no orbital is held: a protein's 9.6k AOs make all of them 740 MB, 100k AOs 80 GB, where a density takes the
+// occupied fifth and a viewer a few. VeloxChem writes [AO][MO], so an orbital is a column of the file: one orbital is a
+// read per AO, a run of them (md_attribute_slice_rows: this provider takes runs) the same reads of the run's stretch
+// of each row - the occupied block of a density in one pass over the file - and all of them one read. An [MO][AO]
+// dataset is one read for any run.
+
+// The coefficients' provider state, owned by the attribute. Variable length: the AO permutation, the file and the
+// dataset follow the struct.
+typedef struct vlx_coeff_source_t {
+	uint64_t       identity;    // vlx_h5_identity of the file as it was loaded
+	md_file_time_t mtime;       // the file as it was when 'offset' was taken
+	int64_t        size;
+	int64_t        offset;      // first byte of the values, -1 to read through HDF5
+	uint32_t       raw;         // vlx_raw_t: how the values at 'offset' are stored
+	uint32_t       ao_major;    // the dataset is [num_sph][num_mo] (VeloxChem's), else [num_mo][num_sph]
+	uint32_t       num_sph;     // the file's AOs: spherical, in VeloxChem's order
+	uint32_t       num_mo;
+	uint32_t       num_cart;    // published over md_gto's Cartesian AOs
+	uint32_t       path_len;
+	uint32_t       dataset_len;
+	uint32_t       pad;
+	// int remap[num_sph], then char path[path_len + 1], then char dataset[dataset_len + 1]
+} vlx_coeff_source_t;
+
+static inline size_t vlx_coeff_source_bytes(size_t num_sph, size_t path_len, size_t dataset_len) {
+	return sizeof(vlx_coeff_source_t) + sizeof(int) * num_sph + path_len + 1 + dataset_len + 1;
+}
+static inline int* vlx_coeff_source_remap(vlx_coeff_source_t* src) {
+	return (int*)(src + 1);
+}
+static inline char* vlx_coeff_source_path(vlx_coeff_source_t* src) {
+	return (char*)(vlx_coeff_source_remap(src) + src->num_sph);
+}
+static inline char* vlx_coeff_source_dataset(vlx_coeff_source_t* src) {
+	return vlx_coeff_source_path(src) + src->path_len + 1;
+}
+
+// The dataset is the orbitals the source describes: [num_sph][num_mo], or [num_mo][num_sph]. Called holding the HDF5 lock.
+static bool vlx_coeff_dataset_fits(hid_t dset, const vlx_coeff_source_t* src) {
+	hid_t space = H5Dget_space(dset);
+	if (space == H5I_INVALID_HID) {
+		return false;
+	}
+	hsize_t dims[2] = {0};
+	const bool ok = H5Sget_simple_extent_ndims(space) == 2 && H5Sget_simple_extent_dims(space, dims, NULL) == 2 &&
+		dims[0] == (src->ao_major ? src->num_sph : src->num_mo) && dims[1] == (src->ao_major ? src->num_mo : src->num_sph);
+	H5Sclose(space);
+	return ok;
+}
+
+// Takes the dataset's place in the file again, as the file is now. Called holding the HDF5 lock.
+static bool vlx_coeff_source_rebuild(vlx_coeff_source_t* src, const md_file_info_t* info) {
+	const char* path    = vlx_coeff_source_path(src);
+	const char* dataset = vlx_coeff_source_dataset(src);
+	hid_t file = H5Fopen(path, H5F_ACC_RDONLY, H5P_DEFAULT);
+	if (file == H5I_INVALID_HID) {
+		MD_LOG_ERROR("VeloxChem: '%s' has changed since it was loaded and can no longer be read as HDF5; reload it", path);
+		return false;
+	}
+	bool ok = false;
+	uint64_t identity = 0;
+	if (!vlx_h5_identity(&identity, file) || identity != src->identity) {
+		MD_LOG_ERROR("VeloxChem: '%s' has changed since it was loaded and no longer holds the same molecule and basis set; reload it to see its orbitals", path);
+	} else {
+		hid_t dset = h5_link_exists(file, dataset) ? H5Dopen(file, dataset, H5P_DEFAULT) : H5I_INVALID_HID;
+		if (dset != H5I_INVALID_HID && vlx_coeff_dataset_fits(dset, src)) {
+			int64_t offset = -1;
+			src->raw    = (uint32_t)vlx_h5_raw_location(&offset, dset);
+			src->offset = offset;
+			src->mtime  = info->modified_time;
+			src->size   = (int64_t)info->size;
+			ok = true;
+			MD_LOG_INFO("VeloxChem: '%s' has changed since it was loaded; '%s' is read from it as it is now, while the rest of what was loaded is not until it is reloaded", path, dataset);
+		} else {
+			MD_LOG_ERROR("VeloxChem: '%s' has changed since it was loaded and no longer holds '%s' as %u orbitals over %u AOs; reload it", path, dataset, src->num_mo, src->num_sph);
+		}
+		if (dset != H5I_INVALID_HID) H5Dclose(dset);
+	}
+	H5Fclose(file);
+	return ok;
+}
+
+// Orbitals m0 .. m0 + n - 1 through HDF5, for a dataset that is not one run of bytes: into 'out' in the file's layout
+// of the block, [num_sph][n] or [n][num_sph]
+static bool vlx_coeff_source_read_hdf5(double* out, vlx_coeff_source_t* src, uint32_t m0, uint32_t n) {
 	md_hdf5_lock_t lock = md_hdf5_lock();
-	hid_t file = H5Fopen(vlx_density_source_path(src), H5F_ACC_RDONLY, H5P_DEFAULT);
-	hid_t dset = (file != H5I_INVALID_HID && h5_link_exists(file, vlx_density_source_dataset(src))) ? H5Dopen(file, vlx_density_source_dataset(src), H5P_DEFAULT) : H5I_INVALID_HID;
-	const bool ok = dset != H5I_INVALID_HID && vlx_h5_dataset_is_square(dset, src->num_sph) &&
-		H5Dread(dset, H5T_NATIVE_DOUBLE, H5S_ALL, H5S_ALL, H5P_DEFAULT, out) >= 0;
+	hid_t file  = H5Fopen(vlx_coeff_source_path(src), H5F_ACC_RDONLY, H5P_DEFAULT);
+	hid_t dset  = (file != H5I_INVALID_HID && h5_link_exists(file, vlx_coeff_source_dataset(src))) ? H5Dopen(file, vlx_coeff_source_dataset(src), H5P_DEFAULT) : H5I_INVALID_HID;
+	hid_t space = (dset != H5I_INVALID_HID && vlx_coeff_dataset_fits(dset, src)) ? H5Dget_space(dset) : H5I_INVALID_HID;
+	bool ok = false;
+	if (space != H5I_INVALID_HID) {
+		const hsize_t start[2] = { src->ao_major ? 0 : m0, src->ao_major ? m0 : 0 };
+		const hsize_t count[2] = { src->ao_major ? src->num_sph : n, src->ao_major ? n : src->num_sph };
+		hid_t mem = H5Screate_simple(2, count, NULL);
+		ok = mem != H5I_INVALID_HID && H5Sselect_hyperslab(space, H5S_SELECT_SET, start, NULL, count, NULL) >= 0 &&
+			H5Dread(dset, H5T_NATIVE_DOUBLE, mem, space, H5P_DEFAULT, out) >= 0;
+		if (mem != H5I_INVALID_HID) H5Sclose(mem);
+		H5Sclose(space);
+	}
 	if (dset != H5I_INVALID_HID) H5Dclose(dset);
 	if (file != H5I_INVALID_HID) H5Fclose(file);
 	md_hdf5_unlock(lock);
 	return ok;
 }
 
-// Reads one density from its file into its Cartesian matrix 'cart' ([num_cart x num_cart], double):
-// read, symmetrize, permute into shell order, convert to Cartesian. Read whole only.
-static bool vlx_density_source_read_cart(double* cart, vlx_density_source_t* src, const md_attribute_t* attr, md_attribute_io_t* io) {
-	const size_t n_sph  = src->num_sph;
-	const size_t n_cart = src->num_cart;
-	const char* path = vlx_density_source_path(src);
-
-	md_file_info_t info = {0};
-	if (!md_file_info_extract_from_path(md_str_from_cstr(path), &info)) {
-		MD_LOG_ERROR("VeloxChem: '%s', which '" MD_STR_FMT "' is read from, can no longer be found; reload it", path, MD_STR_ARG(attr->path));
-		return false;
-	}
-
-	// The offset and its encoding are shared by every thread reading this attribute, and a rebuild
-	// rewrites them, so they are read - and rebuilt when stale - holding the lock.
-	md_hdf5_lock_t lock = md_hdf5_lock();
-	const bool current = (info.modified_time == src->mtime && (int64_t)info.size == src->size) || vlx_density_source_rebuild(src, &info);
-	const int64_t   offset = src->offset;
-	const vlx_raw_t raw    = (vlx_raw_t)src->raw;
-	md_hdf5_unlock(lock);
-	if (!current) {
-		return false;
-	}
-
-	// One matrix of scratch besides 'cart': the permutation goes through 'cart', which is the larger,
-	// before the conversion writes into it.
-	md_temp_scope_t temp = md_temp_begin();
-	double* sph = md_temp_alloc_array(temp, double, n_sph * n_sph);
-	bool ok = sph != NULL;
-	if (ok) {
-		ok = (raw != VLX_RAW_NONE && offset >= 0) ? vlx_density_source_read_raw(sph, n_sph * n_sph, path, offset, raw, io) : vlx_density_source_read_hdf5(sph, src);
-		if (!ok) {
-			MD_LOG_ERROR("VeloxChem: failed to read '%s' from '%s'", vlx_density_source_dataset(src), path);
-		}
-	}
-
-	if (ok) {
-		double max_asym = 0.0, max_abs = 0.0;
-		if (!vlx_symmetrize(sph, n_sph, &max_asym, &max_abs)) {
-			lock = md_hdf5_lock();
-			const bool report = !src->asymmetry_reported;
-			src->asymmetry_reported = 1;
-			md_hdf5_unlock(lock);
-			if (report) {
-				MD_LOG_INFO("Density '" MD_STR_FMT "' is not symmetric (max deviation %g, largest element %g). "
-							"Symmetrizing: the density evaluation path only reads the upper triangle.", MD_STR_ARG(attr->path), max_asym, max_abs);
-			}
-		}
-
-		const int* remap = vlx_density_source_remap(src);
-		for (size_t i = 0; i < n_sph; ++i) {
-			const size_t si = (size_t)remap[i];
-			for (size_t j = 0; j < n_sph; ++j) {
-				cart[i * n_sph + j] = sph[si * n_sph + (size_t)remap[j]];
-			}
-		}
-		md_memcpy(sph, cart, sizeof(double) * n_sph * n_sph);
-
-		md_gto_basis_t basis = {0};
-		ok = md_gto_basis_extract_attributes(&basis, &src->sys->attributes, md_temp_allocator(temp)) &&
-			md_gto_basis_num_sph_ao(&basis) == n_sph && md_gto_basis_num_ao(&basis) == n_cart &&
-			md_gto_sph_to_cart_matrix(cart, sph, &basis) == n_cart;
-		if (!ok) {
-			MD_LOG_ERROR("'" MD_STR_FMT "': the published basis does not span the %zu spherical AOs it was read in", MD_STR_ARG(attr->path), n_sph);
-		}
-	}
-	md_temp_end(temp);
-	return ok;
-}
-
-// Reads one density property from its file into the packed upper triangle of its Cartesian matrix.
-// Read whole only - an element of a packed triangle is not worth reading the file for.
-static size_t vlx_density_property_provide(void* dst, size_t cap, const md_attributes_t* table, const md_attribute_t* attr, const md_attribute_slice_t* slice, void* user_data, md_attribute_io_t* io) {
-	(void)table;
-	vlx_density_source_t* src = (vlx_density_source_t*)user_data;
+// Orbitals of the coefficient matrix {M,A}: all of them, one, a run of them (slice count), or one element
+static size_t vlx_coeff_provide(void* dst, size_t cap, const md_attributes_t* table, const md_attribute_t* attr, const md_attribute_slice_t* slice, void* user_data, md_attribute_io_t* io) {
+	vlx_coeff_source_t* src = (vlx_coeff_source_t*)user_data;
 	if (!src || !dst) {
 		return 0;
 	}
-	if (slice && slice->num_idx > 0) {
-		MD_LOG_ERROR("'" MD_STR_FMT "' is read whole, not by element", MD_STR_ARG(attr->path));
+	const uint32_t nfix = slice ? slice->num_idx : 0;
+	const uint32_t m0   = nfix > 0 ? slice->idx[0] : 0;
+	const uint32_t n    = nfix == 0 ? src->num_mo : nfix == 1 ? md_attribute_slice_run(*slice) : 1;
+	if (nfix > 2 || (size_t)m0 + n > src->num_mo || (nfix == 2 && slice->idx[1] >= src->num_cart)) {
+		MD_LOG_ERROR("'" MD_STR_FMT "': slice out of range", MD_STR_ARG(attr->path));
 		return 0;
 	}
-	const size_t n_cart = src->num_cart;
-	const size_t len    = n_cart * (n_cart + 1) / 2;
-	if (cap != len) {
-		MD_LOG_ERROR("'" MD_STR_FMT "': asked for %zu values, the packed matrix has %zu", MD_STR_ARG(attr->path), cap, len);
+	const size_t expected = nfix == 2 ? 1 : (size_t)n * src->num_cart;
+	if (cap != expected) {
+		MD_LOG_ERROR("'" MD_STR_FMT "': asked for %zu values, the slice has %zu", MD_STR_ARG(attr->path), cap, expected);
+		return 0;
+	}
+
+	const char* path = vlx_coeff_source_path(src);
+	md_file_info_t info = {0};
+	if (!md_file_info_extract_from_path(md_str_from_cstr(path), &info)) {
+		MD_LOG_ERROR("VeloxChem: '%s', which '" MD_STR_FMT "' is read from, can no longer be found; reload it", path, MD_STR_ARG(attr->path));
+		return 0;
+	}
+	// The offset is shared by every thread reading this attribute and a rebuild rewrites it, so it is taken - and
+	// rebuilt when stale - holding the lock.
+	md_hdf5_lock_t lock = md_hdf5_lock();
+	const bool current = (info.modified_time == src->mtime && (int64_t)info.size == src->size) || vlx_coeff_source_rebuild(src, &info);
+	const vlx_raw_t raw   = (vlx_raw_t)src->raw;
+	const int64_t offset  = src->offset;
+	md_hdf5_unlock(lock);
+	if (!current) {
 		return 0;
 	}
 
 	md_temp_scope_t temp = md_temp_begin();
-	double* cart = md_temp_alloc_array(temp, double, n_cart * n_cart);
-	const bool ok = cart && vlx_density_source_read_cart(cart, src, attr, io);
-	if (ok) {
-		float* out = (float*)dst;
-		size_t k = 0;
-		for (size_t i = 0; i < n_cart; ++i) {
-			for (size_t j = i; j < n_cart; ++j) {
-				out[k++] = (float)cart[i * n_cart + j];
+	md_allocator_i* heap = md_get_heap_allocator();
+	const size_t ns = src->num_sph;
+	double* sph  = (double*)md_alloc(heap, sizeof(double) * ns * n);
+	double* cart = nfix == 2 ? md_temp_alloc_array(temp, double, src->num_cart) : (double*)dst;
+	md_gto_basis_t basis = {0};
+	bool ok = sph && cart && md_gto_basis_extract_attributes(&basis, table, md_temp_allocator(temp)) &&
+		md_gto_basis_num_sph_ao(&basis) == ns && md_gto_basis_num_ao(&basis) == src->num_cart;
+	if (!ok) {
+		MD_LOG_ERROR("'" MD_STR_FMT "': no room to read %u orbitals into, or no basis of %zu spherical AOs to convert them with",
+			MD_STR_ARG(attr->path), n, ns);
+	}
+	if (ok && raw != VLX_RAW_NONE && offset >= 0) {
+		// a plain read at a byte offset; through a context of the call's own where the caller gave none, so the file is
+		// opened once for the reads of an orbital column, not once per AO
+		md_attribute_io_t* own = io ? NULL : md_attribute_io_create(NULL, heap);
+		md_attribute_io_t* rio = io ? io : own;
+		const size_t elem = (raw == VLX_RAW_F64LE || raw == VLX_RAW_F64BE) ? 8 : 4;
+		if (!src->ao_major) {
+			ok = vlx_read_raw(sph, ns * n, path, offset + (int64_t)((size_t)m0 * ns * elem), raw, rio);
+		} else if (n == src->num_mo) {
+			ok = vlx_read_raw(sph, ns * n, path, offset, raw, rio);
+		} else {
+			for (size_t a = 0; ok && a < ns; ++a) {
+				ok = vlx_read_raw(sph + a * n, n, path, offset + (int64_t)((a * src->num_mo + m0) * elem), raw, rio);
 			}
 		}
+		if (own) md_attribute_io_destroy(own);
+	} else if (ok) {
+		ok = vlx_coeff_source_read_hdf5(sph, src, m0, n);
 	}
+	if (!ok) {
+		MD_LOG_ERROR("VeloxChem: failed to read orbitals %u..%u from '%s' in '%s'", m0 + 1, m0 + n, vlx_coeff_source_dataset(src), path);
+	} else {
+		// the block in the file's layout: [num_sph][n] (AO major) or [n][num_sph]
+		const size_t mo_stride = src->ao_major ? 1 : ns;
+		const size_t ao_stride = src->ao_major ? n : 1;
+		ok = md_gto_sph_to_cart_orbitals(cart, sph, mo_stride, ao_stride, vlx_coeff_source_remap(src), n, &basis, md_attribute_io_executor(io)) == n;
+		if (!ok) MD_LOG_ERROR("'" MD_STR_FMT "': spherical to Cartesian conversion failed", MD_STR_ARG(attr->path));
+	}
+	if (ok && nfix == 2) {
+		*(double*)dst = cart[slice->idx[1]];
+	}
+	if (sph) md_free(heap, sph, sizeof(double) * ns * n);
 	md_temp_end(temp);
 	return ok ? cap : 0;
 }
 
-// An SCF density (D_alpha, D_beta) read from its file: the whole Cartesian matrix as double, {A,A},
-// straight into dst. What orbital/{alpha,beta}/density are for a file that holds them: reading the
-// matrix the calculation wrote costs one read of it, where computing it from the orbitals costs
-// num_occ * A^2 / 2 multiply-adds.
-static size_t vlx_scf_density_provide(void* dst, size_t cap, const md_attributes_t* table, const md_attribute_t* attr, const md_attribute_slice_t* slice, void* user_data, md_attribute_io_t* io) {
-	(void)table;
-	vlx_density_source_t* src = (vlx_density_source_t*)user_data;
-	if (!src || !dst) {
-		return 0;
+// orbital/{alpha,beta}/coefficient as a virtual attribute over 'dataset' of the SCF group 'handle': [num_sph][num_mo]
+// (ao_major) or [num_mo][num_sph] in the file, published {num_mo, n_cart}. MD_ATTRIBUTE_INVALID, with nothing
+// published, when the file is not one the provider can read again.
+static md_attribute_id_t vlx_coeff_publish(vlx_t* vlx, hid_t handle, const char* dataset, size_t num_sph, size_t num_mo, bool ao_major,
+                                           size_t n_cart, md_str_t path, md_str_t label) {
+	md_system_t* sys = vlx->sys;
+	if (md_str_empty(vlx->filename) || !vlx->ao_remap || num_sph > UINT32_MAX || num_mo > UINT32_MAX || n_cart > UINT32_MAX) {
+		return MD_ATTRIBUTE_INVALID;
 	}
-	if (slice && slice->num_idx > 0) {
-		MD_LOG_ERROR("'" MD_STR_FMT "' is read whole, not by element", MD_STR_ARG(attr->path));
-		return 0;
+	hid_t dset = h5_link_exists(handle, dataset) ? H5Dopen(handle, dataset, H5P_DEFAULT) : H5I_INVALID_HID;
+	if (dset == H5I_INVALID_HID) {
+		return MD_ATTRIBUTE_INVALID;
 	}
-	const size_t n_cart = src->num_cart;
-	if (cap != n_cart * n_cart) {
-		MD_LOG_ERROR("'" MD_STR_FMT "': asked for %zu values, the matrix has %zu", MD_STR_ARG(attr->path), cap, n_cart * n_cart);
-		return 0;
+	char full[512];
+	const ssize_t len = H5Iget_name(dset, full, sizeof(full));
+	int64_t offset = -1;
+	const vlx_raw_t raw = vlx_h5_raw_location(&offset, dset);
+	H5Dclose(dset);
+	if (len <= 0 || (size_t)len >= sizeof(full)) {
+		return MD_ATTRIBUTE_INVALID;
 	}
-	return vlx_density_source_read_cart((double*)dst, src, attr, io) ? cap : 0;
-}
 
-// A provider's state for the density at 'loc' in the file 'vlx' was read from; NULL when there is no
-// such dataset, or the file cannot be read again (bytes: its size, for md_free).
-static vlx_density_source_t* vlx_density_source_create(size_t* out_bytes, md_system_t* sys, const vlx_t* vlx, const vlx_density_property_t* loc) {
-	const size_t n_sph  = vlx->num_sph_ao;
-	const size_t n_cart = vlx_basis_num_cart_ao(vlx);
-	if (!loc || md_str_empty(loc->dataset) || loc->dim != n_sph || n_sph == 0 || n_cart == 0 || !vlx->ao_remap || md_str_empty(vlx->filename)) {
-		return NULL;
-	}
-	const size_t bytes = vlx_density_source_bytes(n_sph, vlx->filename.len, loc->dataset.len);
-	vlx_density_source_t* src = (vlx_density_source_t*)md_attributes_alloc_user_data(&sys->attributes, bytes);
+	const size_t bytes = vlx_coeff_source_bytes(num_sph, vlx->filename.len, (size_t)len);
+	vlx_coeff_source_t* src = (vlx_coeff_source_t*)md_attributes_alloc_user_data(&sys->attributes, bytes);
 	if (!src) {
-		return NULL;
+		return MD_ATTRIBUTE_INVALID;
 	}
-	*src = (vlx_density_source_t){
-		.sys         = sys,
+	*src = (vlx_coeff_source_t){
 		.identity    = vlx->identity,
 		.mtime       = vlx->file_info.modified_time,
 		.size        = (int64_t)vlx->file_info.size,
-		.offset      = loc->offset,
-		.raw         = (uint32_t)loc->raw,
-		.num_sph     = (uint32_t)n_sph,
+		.offset      = offset,
+		.raw         = (uint32_t)raw,
+		.ao_major    = ao_major ? 1u : 0u,
+		.num_sph     = (uint32_t)num_sph,
+		.num_mo      = (uint32_t)num_mo,
 		.num_cart    = (uint32_t)n_cart,
 		.path_len    = (uint32_t)vlx->filename.len,
-		.dataset_len = (uint32_t)loc->dataset.len,
+		.dataset_len = (uint32_t)len,
 	};
-	md_memcpy(vlx_density_source_remap(src), vlx->ao_remap, sizeof(int) * n_sph);
-	char* src_path = vlx_density_source_path(src);
+	md_memcpy(vlx_coeff_source_remap(src), vlx->ao_remap, sizeof(int) * num_sph);
+	char* src_path = vlx_coeff_source_path(src);
 	md_memcpy(src_path, vlx->filename.ptr, vlx->filename.len);
 	src_path[vlx->filename.len] = '\0';
-	char* src_dataset = vlx_density_source_dataset(src);
-	md_memcpy(src_dataset, loc->dataset.ptr, loc->dataset.len);
-	src_dataset[loc->dataset.len] = '\0';
-	*out_bytes = bytes;
-	return src;
+	md_memcpy(vlx_coeff_source_dataset(src), full, (size_t)len + 1);
+
+	// f64 and not f32: md_gto takes AO coefficients as double to keep the QM code's precision at the boundary
+	const md_attribute_format_t format = {
+		.type = MD_ATTRIBUTE_TYPE_F64, .components = 1, .rank = 2, .shape = { (uint32_t)num_mo, (uint32_t)n_cart },
+	};
+	const md_attribute_virtual_t virt = { .provider = vlx_coeff_provide, .user_data = src, .user_data_size = bytes, .runs = true };
+	const md_attribute_id_t id = md_qm_publish_virtual(sys, path, label, md_unit_none(), format, &virt);
+	if (id == MD_ATTRIBUTE_INVALID) {
+		md_free(sys->attributes.alloc, src, bytes);   // only a published attribute releases its user_data
+	}
+	return id;
 }
 
 // ---------------------------------------------------------------------------
@@ -5163,10 +5137,10 @@ static vlx_density_source_t* vlx_density_source_create(size_t* out_bytes, md_sys
 // is worse to precompute: a state's natural transition orbitals are an eigendecomposition. None of it
 // is needed to open the file, and a viewer looks at a handful of states, so none of it is done at load.
 //
-//   vlx/rsp/solution_matrix  virtual. Reads the states asked for from the file (vlx_rsp_source_t),
-//                            the way the density properties are read: a plain read at a byte offset
-//                            when the values are one run of IEEE floats, through HDF5 otherwise, with
-//                            the same check that the file has not changed since it was loaded.
+//   vlx/rsp/solution_matrix  virtual. Reads the states asked for from the file (vlx_rsp_source_t, READ
+//                            FROM THE FILE ON DEMAND above): a plain read at a byte offset when the
+//                            values are one run of IEEE floats, through HDF5 otherwise, with the check
+//                            that the file has not changed since it was loaded.
 //   vlx/rsp/nto/...          virtual. The first request for a state computes all three of its NTO
 //                            quantities in one decomposition - weights, hole and particle orbitals -
 //                            and keeps them (vlx_nto_cache_t, owned by the weights: every state when
@@ -5316,7 +5290,7 @@ static size_t vlx_rsp_solution_provide(void* dst, size_t cap, const md_attribute
 	for (size_t r = 0; ok && r < rows; ++r) {
 		double* out = row ? row : (double*)dst + r * len;
 		const uint32_t state = first + (uint32_t)r;
-		ok = (raw != VLX_RAW_NONE && offsets[r] >= 0) ? vlx_density_source_read_raw(out, len, path, offsets[r], raw, io) : vlx_rsp_source_read_hdf5(out, src, state);
+		ok = (raw != VLX_RAW_NONE && offsets[r] >= 0) ? vlx_read_raw(out, len, path, offsets[r], raw, io) : vlx_rsp_source_read_hdf5(out, src, state);
 		if (!ok) {
 			MD_LOG_ERROR("VeloxChem: failed to read the response vector of state %u from '%s'", state + 1, path);
 		}
@@ -5706,52 +5680,6 @@ static size_t vlx_nto_particle_provider(void* dst, size_t cap, const md_attribut
 	return vlx_nto_provide(dst, cap, attr, slice, vlx_nto_cache_of(table), VLX_NTO_PARTICLE);
 }
 
-// orbital/{alpha,beta}/density read from D_alpha and D_beta (beta a second name for alpha in a
-// restricted calculation), and orbital/{total,difference}/density from those. False, with nothing
-// published, when the file does not hold them in a form that can be read again: the caller then
-// computes them from the orbitals. A restricted open shell calculation is left to that as well.
-static bool vlx_publish_scf_densities(md_system_t* sys, const vlx_t* vlx) {
-	const bool restricted   = vlx->scf.type == VLX_SCF_RESTRICTED;
-	const bool unrestricted = vlx->scf.type == VLX_SCF_UNRESTRICTED;
-	if (!restricted && !unrestricted) {
-		return false;
-	}
-	size_t alpha_bytes = 0, beta_bytes = 0;
-	vlx_density_source_t* alpha = vlx_density_source_create(&alpha_bytes, sys, vlx, &vlx->scf.density_src[0]);
-	vlx_density_source_t* beta  = unrestricted ? vlx_density_source_create(&beta_bytes, sys, vlx, &vlx->scf.density_src[1]) : NULL;
-	if (!alpha || (unrestricted && !beta)) {
-		if (alpha) md_free(sys->attributes.alloc, alpha, alpha_bytes);
-		if (beta)  md_free(sys->attributes.alloc, beta, beta_bytes);
-		return false;
-	}
-
-	const uint32_t n_cart = alpha->num_cart;
-	const md_attribute_format_t format = {
-		.type = MD_ATTRIBUTE_TYPE_F64, .components = 1, .rank = 2, .shape = { n_cart, n_cart },
-	};
-	const md_attribute_virtual_t alpha_virt = { .provider = vlx_scf_density_provide, .user_data = alpha, .user_data_size = alpha_bytes };
-	const md_attribute_id_t alpha_id = md_qm_publish_virtual(sys, MD_STR_LIT("orbital/alpha/density"), MD_STR_LIT("Alpha Density"), md_unit_none(), format, &alpha_virt);
-	if (alpha_id == MD_ATTRIBUTE_INVALID) {
-		// only a published attribute releases its user_data
-		md_free(sys->attributes.alloc, alpha, alpha_bytes);
-		if (beta) md_free(sys->attributes.alloc, beta, beta_bytes);
-		return false;
-	}
-	if (restricted) {
-		md_qm_alias(sys, alpha_id, MD_STR_LIT("orbital/beta/density"));
-	} else {
-		const md_attribute_virtual_t beta_virt = { .provider = vlx_scf_density_provide, .user_data = beta, .user_data_size = beta_bytes };
-		if (md_qm_publish_virtual(sys, MD_STR_LIT("orbital/beta/density"), MD_STR_LIT("Beta Density"), md_unit_none(), format, &beta_virt) == MD_ATTRIBUTE_INVALID) {
-			md_free(sys->attributes.alloc, beta, beta_bytes);
-			md_attributes_remove(&sys->attributes, alpha_id);
-			return false;
-		}
-	}
-	md_qm_publish_orbital_density_combinations(sys);
-	MD_LOG_DEBUG("VeloxChem: the ground state densities are read from '%s' on demand", vlx_density_source_path(alpha));
-	return true;
-}
-
 void vlx_publish_whole_file_attributes(md_system_t* sys, const vlx_t* vlx) {
 	MD_ASSERT(sys);
 
@@ -5845,81 +5773,14 @@ void vlx_publish_whole_file_attributes(md_system_t* sys, const vlx_t* vlx) {
 			// then, so disagreeing here is a bug in this file rather than in the data.
 			const size_t num_ao       = md_gto_basis_num_ao(&basis);
 			const size_t coeff_num_ao = number_of_atomic_orbitals(&vlx->scf.alpha);
-			if (num_ao > 0 && num_mos > 0) {
-				if (coeff_num_ao != num_ao) {
-					MD_LOG_ERROR("MO coefficients span %zu AOs but the basis has %zu", coeff_num_ao, num_ao);
-				} else {
-					// Ground state densities: computed on demand from the coefficients and occupations
-					// published with them rather than kept as a second resident [A][A] copy. Which spin
-					// channels appear, and whether beta is a second name for alpha, is decided there from
-					// what is in the TABLE - and it arrives at the same answer this used to reach by
-					// comparing the vlx object's own pointers, restricted open shell included.
-					if (!vlx_publish_scf_densities(sys, vlx)) {
-						md_qm_publish_orbital_densities(sys);
-					}
-				}
+			// The ground state densities are not published: a consumer makes one from these orbitals and
+			// their occupations (md_qm_density_factors, as tiles md_gto_dmat).
+			if (num_ao > 0 && num_mos > 0 && coeff_num_ao != num_ao) {
+				MD_LOG_ERROR("MO coefficients span %zu AOs but the basis has %zu", coeff_num_ao, num_ao);
 			}
 		}
 
 		md_temp_end(temp);
-	}
-
-	// ---- Density properties: published, never held. Each is a virtual attribute read from the file
-	// when somebody asks (see DENSITY PROPERTIES, READ FROM THE FILE ON DEMAND above), as the packed
-	// upper triangle of its Cartesian matrix: {A(A+1)/2}, float, MD_ATTRIBUTE_FLAG_PACKED_SYMMETRIC.
-	//
-	// The path is built from the DATASET NAME, not from the label and not from the index. An index
-	// silently re-points at a different property whenever the set changes across a reload, and a
-	// label is display text that two datasets are free to share.
-	const size_t num_density_properties = md_array_size(vlx->density_properties);
-	if (num_density_properties > 0 && vlx->ao_remap && vlx->num_sph_ao > 0 && !md_str_empty(vlx->filename)) {
-		const size_t n_sph  = vlx->num_sph_ao;
-		const size_t n_cart = vlx_basis_num_cart_ao(vlx);
-		const md_attribute_format_t format = {
-			.type = MD_ATTRIBUTE_TYPE_F32, .components = 1, .rank = 1, .shape = { (uint32_t)(n_cart * (n_cart + 1) / 2) },
-		};
-
-		for (size_t i = 0; i < num_density_properties; ++i) {
-			const vlx_density_property_t* prop = &vlx->density_properties[i];
-			if (prop->dim != n_sph || md_str_empty(prop->dataset)) {
-				continue;
-			}
-
-			md_str_t name = md_str_empty(prop->name) ? prop->label : prop->name;
-			if (md_str_empty(name)) {
-				continue;
-			}
-
-			char path_buf[256];
-			md_str_t path = md_qm_attribute_path(path_buf, sizeof(path_buf), MD_STR_LIT("vlx/density_property"), name);
-			if (md_str_empty(path)) {
-				continue;
-			}
-
-			// The label is what the file called it for a human, the path is its identity. When they are
-			// the same word there is nothing for the label to add, and an absent one is a valid state.
-			md_str_t label = md_str_eq(prop->label, name) ? (md_str_t){0} : prop->label;
-
-			size_t bytes = 0;
-			vlx_density_source_t* src = vlx_density_source_create(&bytes, sys, vlx, prop);
-			if (!src) {
-				continue;
-			}
-
-			const md_attribute_virtual_t virt = { .provider = vlx_density_property_provide, .user_data = src, .user_data_size = bytes };
-			const md_attribute_id_t id = md_attributes_replace(&sys->attributes, &(md_attribute_desc_t){
-				.path   = path,
-				.format = format,
-				.flags  = MD_ATTRIBUTE_FLAG_PACKED_SYMMETRIC,
-				.unit   = md_unit_none(),
-				.label  = label,
-				.virt   = &virt,
-			});
-			// Only a published attribute releases its user_data
-			if (id == MD_ATTRIBUTE_INVALID) {
-				md_free(sys->attributes.alloc, src, bytes);
-			}
-		}
 	}
 
 	// The number of EXCITED STATES, which only a linear response resolves.
@@ -5951,25 +5812,40 @@ void vlx_publish_whole_file_attributes(md_system_t* sys, const vlx_t* vlx) {
 		md_qm_publish_scalar(sys, MD_STR_LIT("vlx/rsp/num_valence"), (md_str_t){0}, md_unit_none(), (double)vlx->rsp.num_valence);
 		md_qm_publish_scalar(sys, MD_STR_LIT("vlx/rsp/num_virtual"), (md_str_t){0}, md_unit_none(), (double)vlx->rsp.num_virtual);
 
-		// One virtual attribute per sibling density, each computed on demand from the solution
-		// vectors and MO coefficients above. rank {S,A,A}: slice by state for one density, or take
-		// the whole thing and pay for reconstructing every state - see the caveat on
-		// vlx_transition_density_provide() about that cost.
+		// Each excited state's attachment, detachment and difference density as its factors (vlx_transition_factor_provide):
+		// <path>/factor {S,R,A}, virtual, computed on demand from the solution vectors and MO coefficients above (slice by
+		// state for one state's, or take the whole thing and pay for every state), and <path>/weight {S,R}, resident; what
+		// md_qm_density_factors reads. No density matrix: the densities are sums of squares of these.
 		// The AO axis of the MO COEFFICIENTS, deliberately, and not the basis set's: these are
-		// reconstructed from the coefficients, so they share their axis - and there is nothing to
-		// reconstruct them from when a file carries response data without orbitals.
+		// made from the coefficients, so they share their axis - and there is nothing to
+		// make them from when a file carries response data without orbitals.
 		const size_t num_ao = number_of_atomic_orbitals(&vlx->scf.alpha);
-		if (num_ao > 0) {
-			md_attribute_format_t density_format = {
-				.type = MD_ATTRIBUTE_TYPE_F64, .components = 1, .rank = 3,
-				.shape = { (uint32_t)num_states, (uint32_t)num_ao, (uint32_t)num_ao },
+		const size_t nocc = vlx->rsp.num_core > 0 ? (size_t)vlx->rsp.num_core : (size_t)vlx->rsp.num_valence;
+		if (num_ao > 0 && nocc > 0) {
+			static const char* names[3]  = { "attachment", "detachment", "difference" };
+			static const char* labels[3] = { "Attachment Density", "Detachment Density", "Difference Density" };
+			const md_attribute_provider_fn providers[3] = {
+				vlx_transition_attachment_factor_provider, vlx_transition_detachment_factor_provider, vlx_transition_difference_factor_provider,
 			};
-			md_attribute_virtual_t attach_virt = { .provider = vlx_transition_density_attachment_provider };
-			md_attribute_virtual_t detach_virt = { .provider = vlx_transition_density_detachment_provider };
-			md_attribute_virtual_t diff_virt   = { .provider = vlx_transition_density_difference_provider };
-			md_qm_publish_virtual(sys, MD_STR_LIT("vlx/rsp/transition_density/attachment"), MD_STR_LIT("Attachment Density"), md_unit_none(), density_format, &attach_virt);
-			md_qm_publish_virtual(sys, MD_STR_LIT("vlx/rsp/transition_density/detachment"), MD_STR_LIT("Detachment Density"), md_unit_none(), density_format, &detach_virt);
-			md_qm_publish_virtual(sys, MD_STR_LIT("vlx/rsp/transition_density/difference"), MD_STR_LIT("Difference Density"), md_unit_none(), density_format, &diff_virt);
+			md_temp_scope_t temp = md_temp_begin();
+			double* w = md_temp_alloc_array(temp, double, num_states * 2 * nocc);
+			for (int k = 0; k < 3 && w; ++k) {
+				const size_t R = k == 2 ? 2 * nocc : nocc;
+				for (size_t st = 0; st < num_states; ++st) {
+					for (size_t r = 0; r < R; ++r) w[st * R + r] = (k == 2 && r >= nocc) ? -1.0 : 1.0;
+				}
+				char path[96];
+				const md_attribute_format_t factor_format = {
+					.type = MD_ATTRIBUTE_TYPE_F64, .components = 1, .rank = 3,
+					.shape = { (uint32_t)num_states, (uint32_t)R, (uint32_t)num_ao },
+				};
+				const md_attribute_virtual_t virt = { .provider = providers[k] };
+				md_snprintf(path, sizeof(path), "vlx/rsp/transition_density/%s/factor", names[k]);
+				md_qm_publish_virtual(sys, md_str_from_cstr(path), md_str_from_cstr(labels[k]), md_unit_none(), factor_format, &virt);
+				md_snprintf(path, sizeof(path), "vlx/rsp/transition_density/%s/weight", names[k]);
+				md_qm_publish_matrix(sys, md_str_from_cstr(path), (md_str_t){0}, md_unit_none(), w, num_states, R);
+			}
+			md_temp_end(temp);
 		}
 	}
 
@@ -6511,17 +6387,4 @@ bool vlx_gto_basis_extract(md_gto_basis_t* out, const vlx_t* vlx, md_allocator_i
 	return out->num_shells > 0;
 }
 
-// Returns a direct pointer to the AO coefficient vector for MO mo_idx.
-// The matrix is stored [num_mo][num_ao] after permutation and transpose at load time,
-// so each MO's coefficients are contiguous and in shell order.
-const double* vlx_scf_mo_coefficients(const vlx_t* vlx, size_t mo_idx, vlx_spin_t spin) {
-	if (!vlx) return NULL;
-	const vlx_orbital_t* orb = (spin == VLX_SPIN_ALPHA) ? &vlx->scf.alpha :
-								  (spin == VLX_SPIN_BETA)  ? &vlx->scf.beta  : NULL;
-	if (!orb || !orb->coefficients.data) return NULL;
-	size_t num_mo = orb->coefficients.size[0];
-	size_t num_ao = orb->coefficients.size[1];
-	if (mo_idx >= num_mo || num_ao == 0) return NULL;
-	return orb->coefficients.data + mo_idx * num_ao;
-}
 

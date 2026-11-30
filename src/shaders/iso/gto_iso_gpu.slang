@@ -49,7 +49,7 @@ struct IsoShell {
 
 struct IsoField {
     float iso;      // > 0; the sheets are f = +iso and f = -iso
-    float slack;    // added to every bound (a density matrix's splitting residual)
+    float _pad;
     uint  term_off;
     uint  term_count;
 };
@@ -124,15 +124,14 @@ struct IsoArgs {
     float*    dmat;           // dform: num_dmat symmetric matrices [num_ao][num_ao], with the AO normalization
     uint*     fdmat;          // dform: per field, its matrix
     float*    drs;            // dform: per matrix and AO mu, sum over nu of |D_mu nu| / |nrm_nu| (the octree's tails)
-    float4*   dprop;          // dform: per matrix: (2 eps)^2 sum |D raw|, 4 eps, positive semidefinite (1), slack
+    float4*   dprop;          // dform: per matrix: (2 eps)^2 sum |D raw|, 4 eps, positive semidefinite (1), -
     uint*     scan;           // ordered lists: per brick, its count (iso_points, iso_cells), then its offset (iso_scan)
     uint*     bstate;         // flood: per brick, the round it was evaluated in (1, 2, ...), FLOOD_NONE not (yet)
     uint      group_base;     // a launch in chunks: the first group of this one (node_index adds it)
     uint      grid_max;       // iso_grid: at most this many groups from group_base on (0: no chunks)
-    // dform: the matrices in tiles (md_gto_gpu_dmat) rather than dense: dmat holds num_dmat pools of dm_pool
-    // floats, one pattern for all (dm_tao, dm_map, tiles of 16 per edge, dm_nt per edge), without the AO
-    // normalizations (dform_at applies them)
-    uint      dsparse;
+    // dform: the matrices in tiles (md_gto_gpu_dmat): dmat holds num_dmat pools of dm_pool floats, one pattern for
+    // all (dm_tao, dm_map, tiles of 16 per edge, dm_nt per edge), without the AO normalizations (dform_at applies them)
+    uint      _pad1;
     uint      dm_nt;
     uint      dm_pool;
     uint      _pad2;
@@ -159,10 +158,8 @@ struct IsoArgs {
 };
 MD_SHADER_ARGS(IsoArgs);
 
-// Element (i, j) of a D-form matrix, with the AO normalizations: D the matrix's own (dense: [n][n]; in tiles:
-// its pool), as IsoArgs describes it
-float dform_at(float* D, uint sparse, uint* tao, uint* map, uint nt, float* nrm, uint n, uint i, uint j) {
-    if (sparse == 0u) return D[i * n + j];
+// Element (i, j) of a D-form matrix, with the AO normalizations: D the matrix's pool of tiles, as IsoArgs describes it
+float dform_at(float* D, uint* tao, uint* map, uint nt, float* nrm, uint i, uint j) {
     uint ti = tao[i], tj = tao[j];
     uint lo = min(ti, tj), hi = max(ti, tj);
     uint e = map[(lo >> 4) * nt + (hi >> 4)];
@@ -557,7 +554,7 @@ void octree_finish(uint4 node, uint ni, uint tid) {
                 rho += wq;
                 rmag += abs(tm.w) * iv_mag(q);
             }
-            float e = fd.slack + float(fd.term_count + 8u) * 2.0 * U * rmag + 1.0e-35;
+            float e = float(fd.term_count + 8u) * 2.0 * U * rmag + 1.0e-35;
             rho += float2(-e, e);
             if (comp) {
                 o_frng[min(tid, 15u)] = rho;
@@ -782,7 +779,7 @@ void iso_octree_small(uint3 gid : SV_GroupID, uint tid : SV_GroupIndex) {
 // list), with pc the AOs' values at the centre and dev bounds of their deviation from them over the
 // box, rho = pc^T D pc + 2 g . delta + delta^T D delta (g = D pc, |delta| <= dev): its range
 // rho_c +- (2 sum |g| dev + sum dev |D| dev), intersected with |rho| <= m^T |D| m (m: the AOs' bounds;
-// rho >= 0 for a positive semidefinite D, less the slack), plus what the dropped AOs (each below eps
+// rho >= 0 for a positive semidefinite D), plus what the dropped AOs (each below eps
 // over the box) can add. No factors, so no limit on the rank. A list that overflows keeps the node.
 // Defined after the dform section (it shares the local list): see iso_octree_dform below.
 
@@ -2225,7 +2222,8 @@ void d_list_gs(float3 lo, float3 hi, uint tid, float reach, uint gs) {
 //    D') and a column chunk past the list's end;
 //  - each chunk's first shell from a table made once per group (no searches per chunk), and the next
 //    chunk's shells staged while the current one is evaluated (two buffers): two barriers per chunk;
-//  - the tile's D' loaded into registers before the AO values are made, stored after;
+//  - the tile's D' elements read and stored before the AO values are made (the rows' places in the tiles and
+//    normalizations staged with the chunk, the column's read once a tile);
 //  - Phi . T summed over the tiles in registers and reduced once per matrix.
 // Thread (pg, cg) makes the AO values of row 4 pg + cg % 4 (corners: that point of the group;
 // vertices: vertex pg, channel cg % 4), for the chunk's shells j with j % (NW / 4) == cg / 4, and
@@ -2247,6 +2245,8 @@ groupshared uint   dq_pg[2 * D_CH];      // its first primitive (global)
 groupshared float2 dq_pr[2 * D_CH * DQ_PMAX];
 groupshared uint   dq_rao[2 * D_CH];     // [buffer][chunk row]: global AO (INVALID past A)
 groupshared uint   dq_jao[2 * 128];      // [tile parity][column]: global AO (INVALID past A)
+groupshared uint   dq_rtao[2 * D_CH];    // [buffer][chunk row]: its place in the tiles' AO order (dm_tao)
+groupshared float  dq_rnrm[2 * D_CH];    //                      and its normalization
 
 uint dq_first(uint q) { return (dq_tab[q >> 1] >> ((q & 1u) * 16u)) & 0xFFFFu; }
 
@@ -2273,7 +2273,8 @@ void dq_table(uint tid, uint gs, uint nq) {
     GroupMemoryBarrierWithGroupSync();
 }
 
-// Stages chunk q's shells into buffer buf (threads 0 .. 31; no barriers)
+// Stages chunk q's shells into buffer buf, with each row's place in the tiles' AO order and its normalization (threads
+// 0 .. 31; no barriers)
 void dq_stage(uint q, uint nq, uint buf, uint tid) {
     IsoArgs a = MD_ARGS;
     uint la0 = q * uint(D_CH);
@@ -2292,7 +2293,11 @@ void dq_stage(uint q, uint nq, uint buf, uint tid) {
             dq_pg[s] = sh.info.w;
             for (uint k = 0u; k < nc; ++k) {
                 int row = rb + int(k);
-                if (row >= 0 && row < D_CH) dq_rao[buf * uint(D_CH) + uint(row)] = sh.info2.x + k;
+                if (row >= 0 && row < D_CH) {
+                    dq_rao[buf * uint(D_CH) + uint(row)] = sh.info2.x + k;
+                    dq_rtao[buf * uint(D_CH) + uint(row)] = a.dm_tao[sh.info2.x + k];
+                    dq_rnrm[buf * uint(D_CH) + uint(row)] = a.ao_nrm[sh.info2.x + k];
+                }
             }
             if (fits) for (uint k = 0u; k < np; ++k) dq_pr[s * uint(DQ_PMAX) + k] = a.prims[sh.info.w + k];
         }
@@ -2386,20 +2391,20 @@ void dq_phi<Mem : IGcMem>(uint buf, uint ns, uint j0, uint js, uint nvalid, floa
 }
 
 // The chunks of a tile J (m0 = 128 J): q = 0 .. qe - 1, qe = min(NW (J + 1), nq) (the chunks after the tile's last
-// column are zero in D'). Each: this thread's D' elements loaded first (rows tid / 128 + 2 i, column tid % 128), the
-// next chunk's shells (or the next tile's first and its columns) staged into the other buffers, the AO values made,
-// the D' rows stored
+// column are zero in D'). Each: this thread's D' elements (rows tid / 128 + 2 i, column tid % 128) read and stored,
+// the next chunk's shells (or the next tile's first and its columns) staged into the other buffers, the AO values made.
+// An element: the rows' places in the tiles' AO order and normalizations staged with the chunk (dq_rtao, dq_rnrm), the
+// column's read once a tile (cta, cnrm); then the tile pair's map entry and the tile's float, stored as soon as read,
+// the matrix and the map read from MD_ARGS a chunk at a time (fewer registers than holding the lookups' arguments)
 struct IsoDformStager<let VERT : int, Mem : IGcMem> : IGemmStager {
     static const int kFull = 0;
-    float* D;
-    uint   n, A, nq;
-    uint   dsparse, dm_nt;                                 // dform_at's arguments, the kernel's (not read from MD_ARGS
-    uint*  dm_tao;                                         // again per chunk)
-    uint*  dm_map;
-    float* ao_nrm;
+    uint   A, nq;
+    uint   u;                                              // the matrix
     float3 p;
     uint   pg, cg, ce, col;
     uint   J, q, qe, jb, ca;
+    uint   cta;                                            // the column's place in the tiles' AO order
+    float  cnrm;                                           // and its normalization
     [mutating] void begin(uint m0, uint tid) {
         J  = m0 / (16u * uint(NW));
         q  = 0u;
@@ -2413,16 +2418,27 @@ struct IsoDformStager<let VERT : int, Mem : IGcMem> : IGemmStager {
     [mutating] uint stage(uint m0, uint tid) {
         if (q >= qe) return GC_END;
         const uint TC = 16u * uint(NW);
-        if (q == 0u) ca = dq_jao[jb + col];                // after the barrier: the tile's columns staged
         uint buf = q & 1u;
         uint ccol = uint(NW) * J + col / uint(D_CH);
         float fac = q < ccol ? 2.0 : (q == ccol ? 1.0 : 0.0);
-        float dv[8];
+        IsoArgs a = MD_ARGS;
+        if (q == 0u) {                                     // after the barrier: the tile's columns staged
+            ca = dq_jao[jb + col];
+            cta = ca != INVALID ? a.dm_tao[ca] : 0u;
+            cnrm = ca != INVALID ? a.ao_nrm[ca] : 0.0;
+        }
+        float* Du = a.dmat + u * a.dm_pool;
         [ForceUnroll] for (int i = 0; i < 8; ++i) {
-            uint ra = dq_rao[buf * uint(D_CH) + tid / TC + 2u * uint(i)];
-            bool ok = fac != 0.0 && ra != INVALID && ca != INVALID;
-            float v = ok ? dform_at(D, dsparse, dm_tao, dm_map, dm_nt, ao_nrm, n, ra, ca) : 0.0;
-            dv[i] = ok ? fac * v : 0.0;
+            uint r = buf * uint(D_CH) + tid / TC + 2u * uint(i);
+            bool ok = fac != 0.0 && dq_rao[r] != INVALID && ca != INVALID;
+            float v = 0.0;
+            if (ok) {
+                uint ti = dq_rtao[r];
+                uint lo = min(ti, cta), hi = max(ti, cta);
+                uint e = a.dm_map[(lo >> 4) * a.dm_nt + (hi >> 4)];
+                if (e != 0xFFFFFFFFu) v = fac * Du[e * 256u + (lo & 15u) * 16u + (hi & 15u)] * dq_rnrm[r] * cnrm;
+            }
+            Mem::st4c(uint(GK * 32) + (tid >> 2) + (TC / 2u) * uint(i), tid & 3u, v);
         }
         if (q + 1u < qe) {
             dq_stage(q + 1u, nq, buf ^ 1u, tid);
@@ -2432,7 +2448,6 @@ struct IsoDformStager<let VERT : int, Mem : IGcMem> : IGemmStager {
         }
         uint la0 = q * uint(D_CH);
         dq_phi<Mem>(buf, dq_span(q, nq).y, cg >> 2, uint(NW) / 4u, min(A - la0, uint(D_CH)), p, pg, ce, VERT != 0, ce);
-        [ForceUnroll] for (int i = 0; i < 8; ++i) Mem::st4c(uint(GK * 32) + (tid >> 2) + 64u * uint(i), tid & 3u, dv[i]);
         q += 1u;
         return uint(GK);
     }
@@ -2442,6 +2457,7 @@ struct IsoDformStager<let VERT : int, Mem : IGcMem> : IGemmStager {
 struct IsoDformEpilogue<let VERT : int, Mem : IGcMem> : IGemmTriEpilogue {
     uint  pg;
     float part[4];
+    float tau2;                                            // VERT >= 2: sum_c>0 G_c . T_c, twice tau
     [mutating] void take<let R : int, let M : int>(uint m0, uint ncols, uint tx, uint ty, float X[R][M]) {}
     [mutating] void diag<let R : int, let M : int>(uint k0, uint tx, uint ty, float X[R][M]) {
         [ForceUnroll] for (int k = 0; k < GK; ++k) {
@@ -2452,11 +2468,79 @@ struct IsoDformEpilogue<let VERT : int, Mem : IGcMem> : IGemmTriEpilogue {
                 float t0 = X[0][k];
                 part[0] += ph.x * t0;
                 [ForceUnroll] for (int c = 1; c < 4; ++c) part[c] += ph[c] * t0 + ph.x * X[c][k];
+                if (VERT >= 2) [ForceUnroll] for (int c = 1; c < 4; ++c) tau2 += ph[c] * X[c][k];
             }
         }
     }
 };
 
+// The forward differences' step at a vertex (bohr): above the rounding of its coordinates in float
+float dloc_step(float3 q) {
+    float m = max(abs(q.x), max(abs(q.y), abs(q.z)));
+    return max(2.5e-4, 2.0e-5 * m);
+}
+
+// The composite parts of spin u (the fields f >= 1 of matrix u: K = comp_parts per spin, rho, tau and the
+// components of grad rho) from this thread's sums over its wave's columns (part: rho and its derivatives of unit
+// pg; tau2: twice tau), summed over the waves: VERT 2 into the brick's corner slots of the parts, VERT 3 into vsub
+// with their gradients (rho's its own derivatives; tau's and grad rho's by forward differences over the vertex's 4
+// points). All threads (barriers inside).
+void dloc_out<let VERT : int>(float part[4], float tau2, uint u, uint tid, uint pg, uint cg, bool out_in, uint mask, uint slot0, uint pt, uint v0) {
+    IsoArgs a = MD_ARGS;
+    const uint R0 = uint(NW) * 32u * 4u;                  // tau's sums after the parts'
+    const uint U0 = R0 + uint(NW) * 32u;                   // the units' totals (5 each)
+    GroupMemoryBarrierWithGroupSync();                     // the memory free
+    [ForceUnroll] for (int v = 0; v < 4; ++v) IsoGd::st4c(cg * 32u + pg, uint(v), part[v]);
+    IsoGd::st(R0 + cg * 32u + pg, tau2);
+    GroupMemoryBarrierWithGroupSync();
+    float t[5] = {0.0, 0.0, 0.0, 0.0, 0.0};                // unit tid: rho, tau, d rho / dx, dy, dz
+    if (tid < 32u) {
+        float s[4] = {0.0, 0.0, 0.0, 0.0};
+        float tt = 0.0;
+        [ForceUnroll] for (int c = 0; c < NW; ++c) {
+            [ForceUnroll] for (int v = 0; v < 4; ++v) s[v] += IsoGd::ld((uint(c) * 32u + tid) * 4u + uint(v));
+            tt += IsoGd::ld(R0 + uint(c) * 32u + tid);
+        }
+        t[0] = s[0]; t[1] = 0.5 * tt; t[2] = s[1]; t[3] = s[2]; t[4] = s[3];
+    }
+    const uint K = comp_parts(a);
+    if (VERT == 2) {
+        if (out_in) {
+            for (uint f = 1u; f < a.num_fields; ++f) {
+                if (((field_bits(mask) >> (2u * f)) & 1u) == 0u || a.fdmat[f] != u) continue;
+                a.corners[(slot0 + field_slot(mask, f)) * 125u + pt] = t[(f - 1u) % K];
+            }
+        }
+        GroupMemoryBarrierWithGroupSync();
+        return;
+    }
+    // VERT 3: the 4 points of vertex i are units 4 i .. 4 i + 3
+    if (tid < 32u) [ForceUnroll] for (int k = 0; k < 5; ++k) IsoGd::st(U0 + tid * 5u + uint(k), t[k]);
+    GroupMemoryBarrierWithGroupSync();
+    if (tid < 32u && (tid & 3u) == 0u && out_in) {
+        uint v = v0 + (tid >> 2);
+        float dl = dloc_step(a.vpos[v].xyz);
+        for (uint f = 1u; f < a.num_fields; ++f) {
+            if (a.fdmat[f] != u) continue;
+            uint k = (f - 1u) % K;                         // the part, t's index: rho, tau, d rho / dx, dy, dz
+            float v0f = IsoGd::ld(U0 + tid * 5u + k);
+            float3 g;
+            if (k == 0u) {
+                g = float3(IsoGd::ld(U0 + tid * 5u + 2u), IsoGd::ld(U0 + tid * 5u + 3u), IsoGd::ld(U0 + tid * 5u + 4u));
+            } else {
+                g = float3(IsoGd::ld(U0 + (tid + 1u) * 5u + k) - v0f, IsoGd::ld(U0 + (tid + 2u) * 5u + k) - v0f,
+                           IsoGd::ld(U0 + (tid + 3u) * 5u + k) - v0f) / dl;
+            }
+            a.vsub[(f - 1u) * a.comp_stride + v] = float4(g, v0f);
+        }
+    }
+    GroupMemoryBarrierWithGroupSync();
+}
+
+// VERT: 0 corners, a value per point (iso_dcorners); 1 vertices, value and gradient (iso_deval); the parts of a
+// composite set (LOL, ELF: "Composite fields") per spin, rho, tau and grad rho, from the 4 channels: 2 at corners
+// (iso_dloc_corners), 3 at vertices (iso_dloc_vertices) with the parts' gradients, rho's its own, the others' by
+// forward differences over 4 points a vertex (dloc_step)
 void gemm_dform<let VERT : int>(uint3 gid, uint tid) {
     IsoArgs a = MD_ARGS;
     const uint GS = 32u * uint(NW);                        // threads
@@ -2480,6 +2564,35 @@ void gemm_dform<let VERT : int>(uint3 gid, uint tid) {
         pt = ent & 127u;
         mask = a.bricks[b].w;
         slot0 = a.brick_slot[b];
+    } else if (VERT == 2) {                                // 32 points of the list, 4 channels each
+        uint total = a.count_in[0];
+        uint e0 = node_index(gid) * 32u;
+        if (e0 >= total) return;                           // uniform per group
+        active = e0 + pg < total;
+        uint ee = a.plist[min(e0 + pg, total - 1u)];
+        p = corner_point(a.bricks[ee >> 7], ee & 127u);
+        out_active = tid < 32u && e0 + tid < total;
+        uint ent = a.plist[min(e0 + min(tid, 31u), total - 1u)];
+        b = ent >> 7;
+        pt = ent & 127u;
+        mask = a.bricks[b].w;
+        slot0 = a.brick_slot[b];
+    } else if (VERT == 3) {                                // 8 vertices, 4 points each (the vertex, then a step along x, y, z)
+        v0 = node_index(gid) * 8u;
+        if (v0 >= a.count) return;                         // uniform per group
+        if (tid == 0u) {
+            uint done = 1u;
+            for (uint k = 0u; k < 8u && v0 + k < a.count; ++k) done &= a.vdone[v0 + k] != 0u ? 1u : 0u;
+            g_done = done;
+        }
+        GroupMemoryBarrierWithGroupSync();
+        if (g_done != 0u) return;                          // uniform: every vertex here has converged
+        uint vi = v0 + (pg >> 2), o = pg & 3u;
+        active = vi < a.count;
+        float3 q = a.vpos[min(vi, a.count - 1u)].xyz;
+        float dl = dloc_step(q);
+        p = q + float3(o == 1u ? dl : 0.0, o == 2u ? dl : 0.0, o == 3u ? dl : 0.0);
+        out_active = tid < 32u && v0 + (tid >> 2) < a.count;
     } else {
         v0 = node_index(gid) * 32u;
         if (v0 >= a.count) return;                         // uniform per group
@@ -2501,9 +2614,10 @@ void gemm_dform<let VERT : int>(uint3 gid, uint tid) {
     // not. Rows are consecutive points of the list (corners) or vertices; a group that straddles a
     // jump of the Morton order has a box across the molecule, its halves (mostly) do not. Every row
     // is evaluated in every range's pass; a pass writes only its range's rows.
-    const uint units = VERT == 0 ? uint(G_GROUP) : 32u;    // corners: rows; vertices: 32 vertices of 4 rows
+    const uint units = VERT == 0 ? uint(G_GROUP) : 32u;    // corners: rows; vertices: 32 vertices of 4 rows; the parts: 32 points of 4
     const uint unit = VERT == 0 ? 4u * pg + ce : pg;       // the unit this thread makes AO values for
-    const uint ounit = VERT == 0 ? tid : tid >> 2;         // the unit this thread writes (tid < G_GROUP)
+    const uint ounit = VERT == 0 || VERT >= 2 ? tid : tid >> 2;     // the unit this thread writes (tid < G_GROUP; the parts: < 32)
+    const uint gran = VERT == 3 ? 4u : 1u;                 // ranges split at a vertex's points, which go together
     if (tid == 0u) { d_rs[0] = units << 16; d_rn = 1u; }
     GroupMemoryBarrierWithGroupSync();
     for (;;) {
@@ -2537,8 +2651,8 @@ void gemm_dform<let VERT : int>(uint3 gid, uint tid) {
         uint nq = (A + uint(D_CH) - 1u) / uint(D_CH);
         if (d_ovf != 0u || nq > uint(DQ_CAP)) {            // uniform: too many shells reach the range's box
             if (tid == 0u) {
-                if (re - rs > 1u && d_rn + 2u <= 16u) {
-                    uint mid = (rs + re) >> 1;
+                if (re - rs > gran && d_rn + 2u <= 16u) {
+                    uint mid = ((rs + re) >> 1) / gran * gran;
                     d_rs[d_rn] = mid | (re << 16);
                     d_rs[d_rn + 1u] = rs | (mid << 16);
                     d_rn += 2u;
@@ -2550,10 +2664,14 @@ void gemm_dform<let VERT : int>(uint3 gid, uint tid) {
             continue;
         }
         if (A == 0u) {                                     // uniform: nothing reaches the box
-            if (VERT == 0) {
+            if (VERT == 0 || VERT == 2) {
                 if (out_in) {
-                    for (uint f = 0u; f < a.num_fields; ++f)
+                    for (uint f = (VERT == 2 ? 1u : 0u); f < a.num_fields; ++f)
                         if (((field_bits(mask) >> (2u * f)) & 1u) != 0u) a.corners[(slot0 + field_slot(mask, f)) * 125u + pt] = 0.0;
+                }
+            } else if (VERT == 3) {
+                if (out_in && (tid & 3u) == 0u) {
+                    for (uint f = 1u; f < a.num_fields; ++f) a.vsub[(f - 1u) * a.comp_stride + v0 + (tid >> 2)] = float4(0.0);
                 }
             } else if (tid < 32u && v0 + tid < a.count && tid >= rs && tid < re) {
                 a.vval[v0 + tid] = float4(0.0);
@@ -2570,8 +2688,10 @@ void gemm_dform<let VERT : int>(uint3 gid, uint tid) {
             // skipped where no row of the range needs this matrix
             bool need = false;
             if (out_in) {
-                if (VERT == 0) {
-                    for (uint f = 0u; f < a.num_fields; ++f) need = need || (((field_bits(mask) >> (2u * f)) & 1u) != 0u && a.fdmat[f] == u);
+                if (VERT == 0 || VERT == 2) {
+                    for (uint f = (VERT == 2 ? 1u : 0u); f < a.num_fields; ++f) need = need || (((field_bits(mask) >> (2u * f)) & 1u) != 0u && a.fdmat[f] == u);
+                } else if (VERT == 3) {
+                    for (uint f = 1u; f < a.num_fields; ++f) need = need || a.fdmat[f] == u;
                 } else {
                     need = a.fdmat[vf] == u;
                 }
@@ -2582,18 +2702,21 @@ void gemm_dform<let VERT : int>(uint3 gid, uint tid) {
             if (need) d_any = 1u;
             GroupMemoryBarrierWithGroupSync();
             if (d_any == 0u) continue;
-            float* D = a.dmat + u * (a.dsparse != 0u ? a.dm_pool : n * n);
             float part[4] = {0.0, 0.0, 0.0, 0.0};          // rows 4 pg + v: Phi . T over this wave's column chunks
 
             IsoDformStager<VERT, IsoGd> st;
-            st.D = D; st.n = n; st.A = A; st.nq = nq; st.p = p; st.pg = pg; st.cg = cg; st.ce = ce; st.col = tid % TC;
-            st.dsparse = a.dsparse; st.dm_nt = a.dm_nt; st.dm_tao = a.dm_tao; st.dm_map = a.dm_map; st.ao_nrm = a.ao_nrm;
+            st.A = A; st.nq = nq; st.u = u; st.p = p; st.pg = pg; st.cg = cg; st.ce = ce; st.col = tid % TC;
             st.J = 0u; st.q = 0u; st.qe = 0u; st.jb = 0u; st.ca = INVALID;
             IsoDformEpilogue<VERT, IsoGd> epi;
             epi.pg = pg;
+            epi.tau2 = 0.0;
             [ForceUnroll] for (int v = 0; v < 4; ++v) epi.part[v] = 0.0;
-            gemm_core_tri<128, 128, 8, 32, IsoGd, IsoDformStager<VERT, IsoGd>, IsoDformEpilogue<VERT, IsoGd> >(st, epi, A, tid, cg, pg);
+            gemm_core_tri<128, 16 * NW, NW, 32, IsoGd, IsoDformStager<VERT, IsoGd>, IsoDformEpilogue<VERT, IsoGd> >(st, epi, A, tid, cg, pg);
             [ForceUnroll] for (int v = 0; v < 4; ++v) part[v] = epi.part[v];
+            if (VERT >= 2) {
+                dloc_out<VERT>(part, epi.tau2, u, tid, pg, cg, out_in, mask, slot0, pt, v0);
+                continue;
+            }
             // rows 4 pg + v summed over the waves; row tid's sum
             GroupMemoryBarrierWithGroupSync();             // the memory free
             [ForceUnroll] for (int v = 0; v < 4; ++v) IsoGd::st4c(cg * 32u + pg, uint(v), part[v]);
@@ -2613,7 +2736,7 @@ void gemm_dform<let VERT : int>(uint3 gid, uint tid) {
                 res = r;
             }
         }
-        if (VERT != 0) {
+        if (VERT == 1) {
             GroupMemoryBarrierWithGroupSync();
             if (tid < uint(G_GROUP)) IsoGd::st(tid, res);
             GroupMemoryBarrierWithGroupSync();
@@ -2628,6 +2751,8 @@ void gemm_dform<let VERT : int>(uint3 gid, uint tid) {
 
 [shader("compute")] [numthreads(256, 1, 1)] void iso_dcorners(uint3 gid : SV_GroupID, uint tid : SV_GroupIndex) { gemm_dform<0>(gid, tid); }
 [shader("compute")] [numthreads(256, 1, 1)] void iso_deval(uint3 gid : SV_GroupID, uint tid : SV_GroupIndex) { gemm_dform<1>(gid, tid); }
+[shader("compute")] [numthreads(256, 1, 1)] void iso_dloc_corners(uint3 gid : SV_GroupID, uint tid : SV_GroupIndex) { gemm_dform<2>(gid, tid); }
+[shader("compute")] [numthreads(256, 1, 1)] void iso_dloc_vertices(uint3 gid : SV_GroupID, uint tid : SV_GroupIndex) { gemm_dform<3>(gid, tid); }
 #undef NW
 
 #define OD_BLK 256                       // local AOs per block (two per thread)
@@ -2663,13 +2788,18 @@ void iso_octree_dform(uint3 gid : SV_GroupID, uint tid : SV_GroupIndex) {
     uint w = min(iso_wave_index(tid, lanes), 31u);
     uint nw = min(iso_num_waves(G_GROUP, lanes), 32u);
 
+    // a composite set (LOL, ELF): matrix u the density of spin u, bounded for field 0 (node bit 0)
+    const bool comp = a.comp_kind != 0u;
     for (uint u = 0u; u < a.num_dmat; ++u) {
-        bool any = false;
-        for (uint f = 0u; f < a.num_fields; ++f) any = any || (((node.w >> (2u * f)) & 3u) != 0u && a.fdmat[f] == u);
-        if (!any) continue;                                // uniform
+        bool any = comp && (node.w & 1u) != 0u;
+        for (uint f = 0u; f < a.num_fields && !comp; ++f) any = any || (((node.w >> (2u * f)) & 3u) != 0u && a.fdmat[f] == u);
+        if (!any) {                                        // uniform
+            if (comp && tid == 0u) o_frng[1u + u * comp_parts(a)] = float2(0.0, 0.0);
+            continue;
+        }
         float sm[7] = {0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0}; // rho_c, sum |pc| ga, sum |g| dev, sum dev ga, sum dev h, m^T |D| m, sum m rs
         if (!ovf) {
-            float* D = a.dmat + u * (a.dsparse != 0u ? a.dm_pool : n * n);
+            float* D = a.dmat + u * a.dm_pool;
             for (uint pb = 0u; pb < nb; ++pb) {
                 uint la0 = pb * uint(OD_BLK) + tid, la1 = la0 + uint(G_GROUP);
                 float4 m0 = la0 < A ? od_ao(la0, lo, hi, cen) : float4(0.0);
@@ -2691,15 +2821,18 @@ void iso_octree_dform(uint3 gid : SV_GroupID, uint tid : SV_GroupIndex) {
                     // D symmetric: row nu, the threads' columns mu. Four rows' loads issued before any is
                     // used (one load per 4 multiply-adds: the loop waits on memory otherwise). Every lane
                     // loads: a thread past A has AO 0 and its sums go unused. Summed in the order of v.
+                    // The row's AO clamped into range: llvmpipe runs these loops' bodies once with no lane
+                    // active where A = 0 (no shell reaches the node) and loads uniform values regardless,
+                    // so od_q[0], unwritten by this group, indexed dm_tao (an intermittent segfault)
                     uint v = 0u;
                     for (; v + 4u <= qn; v += 4u) {
                         float4 q[4];
                         float d0[4], d1[4];
                         [ForceUnroll] for (int j = 0; j < 4; ++j) {
                             q[j] = od_q[v + uint(j)];
-                            uint qa = asuint(q[j].w);
-                            d0[j] = dform_at(D, a.dsparse, a.dm_tao, a.dm_map, a.dm_nt, a.ao_nrm, n, qa, a0);
-                            d1[j] = dform_at(D, a.dsparse, a.dm_tao, a.dm_map, a.dm_nt, a.ao_nrm, n, qa, a1);
+                            uint qa = min(asuint(q[j].w), n - 1u);
+                            d0[j] = dform_at(D, a.dm_tao, a.dm_map, a.dm_nt, a.ao_nrm, qa, a0);
+                            d1[j] = dform_at(D, a.dm_tao, a.dm_map, a.dm_nt, a.ao_nrm, qa, a1);
                         }
                         [ForceUnroll] for (int j = 0; j < 4; ++j) {
                             float apc = abs(q[j].x), e0 = abs(d0[j]), e1 = abs(d1[j]);
@@ -2709,11 +2842,11 @@ void iso_octree_dform(uint3 gid : SV_GroupID, uint tid : SV_GroupIndex) {
                     }
                     for (; v < qn; ++v) {
                         float4 q = od_q[v];
-                        uint qa = asuint(q.w);
+                        uint qa = min(asuint(q.w), n - 1u);
                         float apc = abs(q.x);
-                        float d = dform_at(D, a.dsparse, a.dm_tao, a.dm_map, a.dm_nt, a.ao_nrm, n, qa, a0), e = abs(d);
+                        float d = dform_at(D, a.dm_tao, a.dm_map, a.dm_nt, a.ao_nrm, qa, a0), e = abs(d);
                         g0 += d * q.x; ga0 += e * apc; h0 += e * q.y; k0 += e * q.z;
-                        d = dform_at(D, a.dsparse, a.dm_tao, a.dm_map, a.dm_nt, a.ao_nrm, n, qa, a1); e = abs(d);
+                        d = dform_at(D, a.dm_tao, a.dm_map, a.dm_nt, a.ao_nrm, qa, a1); e = abs(d);
                         g1 += d * q.x; ga1 += e * apc; h1 += e * q.y; k1 += e * q.z;
                     }
                 }
@@ -2743,15 +2876,16 @@ void iso_octree_dform(uint3 gid : SV_GroupID, uint tid : SV_GroupIndex) {
                 for (uint k = 0u; k < nw; ++k) [ForceUnroll] for (int c = 0; c < 7; ++c) t[c] += od_sum[k * 8u + uint(c)];
                 float4 pr = a.dprop[u];
                 float gam = float(A + 8u) * 2.0 * U;
-                float tail = pr.x + pr.y * t[6] * (1.0 + gam) + pr.w;
+                float tail = pr.x + pr.y * t[6] * (1.0 + gam);
                 float W = (2.0 * t[2] + 2.0 * gam * t[3] + t[4]) * (1.0 + gam) + 2.0 * gam * t[1] + tail + 1.0e-35;
                 float2 c = float2(t[0] - W, t[0] + W);
                 float nh = t[5] * (1.0 + gam) + tail + 1.0e-35;
-                float2 nat = float2(pr.z != 0.0 ? -pr.w : -nh, nh);
+                float2 nat = float2(pr.z != 0.0 ? 0.0 : -nh, nh);
                 rho = float2(max(c.x, nat.x), min(c.y, nat.y));
                 if (rho.x > rho.y) rho = float2(min(c.x, nat.x), max(c.y, nat.y));   // only by rounding; keep the hull
             }
-            for (uint f = 0u; f < a.num_fields; ++f) {
+            if (comp) o_frng[1u + u * comp_parts(a)] = rho;   // the density of spin u
+            for (uint f = 0u; f < a.num_fields && !comp; ++f) {
                 uint fbits = (node.w >> (2u * f)) & 3u;
                 if (fbits == 0u || a.fdmat[f] != u) continue;
                 float iso = a.fields[f].iso;
@@ -2761,6 +2895,19 @@ void iso_octree_dform(uint3 gid : SV_GroupID, uint tid : SV_GroupIndex) {
                 bits &= fbits;
                 if (bits != 0u) InterlockedOr(o_mask, bits << (2u * f));
             }
+        }
+    }
+    if (comp) {    // uniform: field 0 from the densities alone (tau and grad rho unbounded: kept where rho reaches rho_min)
+        GroupMemoryBarrierWithGroupSync();
+        if (tid == 0u && (node.w & 1u) != 0u) {
+            uint K = comp_parts(a);
+            for (uint s = 0u; s < min(a.comp_spins, 2u); ++s) {
+                o_frng[2u + s * K] = float2(0.0, 3.0e38);
+                for (uint x = 2u; x < K; ++x) o_frng[1u + s * K + x] = float2(-1.0e18, 1.0e18);
+            }
+            float2 r = comp_range(a);
+            float iso = a.fields[0].iso;
+            if (r.x <= iso && r.y >= iso) o_mask = 1u | (0x55555554u & ((1u << (2u * min(a.num_fields, 15u))) - 1u));
         }
     }
     octree_emit(node, ni, tid);

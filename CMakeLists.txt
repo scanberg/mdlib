@@ -213,6 +213,8 @@ set(MD_ANALYSIS_FILES
 set(MD_QM_FILES
   src/qm/md_gto.c
   src/qm/md_gto.h
+  src/qm/md_gto_dmat.c
+  src/qm/md_gto_dmat.h
   src/qm/md_gto_int.c
   src/qm/md_gto_int.h
   src/qm/md_gto_iso.c
@@ -850,7 +852,7 @@ if (MD_ENABLE_GPU)
               iso_cells iso_quads iso_relax iso_newton iso_eval_orbital iso_project_list_f1
               iso_bucket_count iso_bucket_scan iso_bucket_vertices iso_bucket_triangles
               iso_dmat_rows iso_points_load iso_points_store
-              iso_comp_corners iso_comp_vertices
+              iso_comp_corners iso_comp_vertices iso_dloc_corners iso_dloc_vertices
     DEPENDS   ${CMAKE_CURRENT_SOURCE_DIR}/src/shaders/gto/gto_gemm_core.slang
   )
   # md_render: primitives -> visibility buffer -> surfaces (md_render.h), and the

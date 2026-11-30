@@ -43,9 +43,8 @@
 //   GTO_ISO_ONLY=a,b    run the pipeline for these orbitals only (e.g. amide_homo)
 //
 // Densities (gto_iso_density.*): SCF, attachment, detachment, difference and transition densities of
-// the test files, each as products of orbitals (MOs, NTOs) and as an AO matrix the field splits
-// itself; checked against the orbital evaluator, fuzzed for containment (both density bounds, with
-// the octree's drop slack), held to dense Surface Nets, and timed per split (GTO_ISO_REPORT=1).
+// the test files, as products of orbitals (MOs, NTOs); checked against the orbital evaluator, fuzzed
+// for containment (both density bounds, with the octree's drop slack) and held to dense Surface Nets.
 
 #include "utest.h"
 #include "vlx_test_util.h"
@@ -1350,13 +1349,10 @@ UTEST(gto_iso_api, display_meshes_are_closed_and_on_the_surface) {
 // Density fields: rho = sum_t w_t a_t b_t
 // =============================================================================================
 //
-// The densities viamd shows, built the two ways the API takes them:
-//   products  what the file already has: occupied MOs with their occupations (SCF), NTO pairs
-//             (transition density), NTOs squared with their weights (attachment, detachment,
-//             difference)
-//   matrix    the AO density matrix md_vlx publishes (orbital/total/density,
-//             vlx/rsp/transition_density/*), split by the field itself
-// and checked against each other and against the orbital evaluator.
+// The densities viamd shows, as products of what the file already has: occupied MOs with their
+// occupations (SCF), NTO pairs (transition density), NTOs squared with their weights (attachment,
+// detachment, difference); checked against what md_vlx publishes for them (iso_dens_matrix sums
+// them into the matrix for that) and against the orbital evaluator.
 
 enum { ISO_D_SCF, ISO_D_ATTACH, ISO_D_DETACH, ISO_D_DIFF, ISO_D_TRANS, ISO_D_COUNT };
 static const char* iso_d_name[ISO_D_COUNT] = {"scf", "attach", "detach", "diff", "trans"};
@@ -1508,12 +1504,8 @@ static double iso_rel_diff(const double* a, const double* b, size_t n) {
     return d / fmax(m, 1e-300);
 }
 
-static md_gto_iso_field_t* iso_dens_field(const iso_dens_src_t* s, const iso_dens_prod_t* p, bool matrix) {
-    if (!matrix) return md_gto_iso_field_create_products(&s->basis, s->xyz, 0, p->left, p->right, p->w, p->count, md_get_heap_allocator());
-    double* D = iso_dens_matrix(p, s->num_ao);
-    md_gto_iso_field_t* f = md_gto_iso_field_create_density(&s->basis, s->xyz, 0, D, md_get_heap_allocator());
-    free(D);
-    return f;
+static md_gto_iso_field_t* iso_dens_field(const iso_dens_src_t* s, const iso_dens_prod_t* p) {
+    return md_gto_iso_field_create_products(&s->basis, s->xyz, 0, p->left, p->right, p->w, p->count, md_get_heap_allocator());
 }
 
 // Random points around the molecule, a third of them near atoms where densities are steep.
@@ -1538,17 +1530,17 @@ UTEST(gto_iso_density, matches_products_of_orbitals) {
         ASSERT_TRUE(iso_dens_src_load(&s, iso_dens_files[fi]));
         const size_t nao = s.num_ao;
 
-        // the products agree with the matrices md_vlx publishes for the same densities
+        // the products agree with the whole matrix of the same density
         {
             iso_dens_prod_t p;
             iso_dens_products(&p, &s, ISO_D_SCF);
             double* D = iso_dens_matrix(&p, nao);
             size_t dim = 0;
-            const double* ref = qm_test_matrix(&s.t, MD_STR_LIT("orbital/total/density"), &dim);
+            const double* ref = qm_test_density(&s.t, MD_STR_LIT("orbital/total/density"), &dim);
             ASSERT_TRUE(ref != NULL);
             ASSERT_EQ(dim, nao);
             const double e = iso_rel_diff(ref, D, nao * nao);
-            printf("  %-9s %zu AOs, %zu occupied, %zu NTO pairs; SCF products vs orbital/total/density: %.1e\n",
+            printf("  %-9s %zu AOs, %zu occupied, %zu NTO pairs; SCF products vs the whole matrix: %.1e\n",
                 iso_dens_files[fi], nao, p.count, s.num_nto, e);
             EXPECT_LT(e, 1.0e-10);
             free(D);
@@ -1559,19 +1551,28 @@ UTEST(gto_iso_density, matches_products_of_orbitals) {
             iso_dens_prod_t p;
             iso_dens_products(&p, &s, ISO_D_ATTACH + k);
             double* D = iso_dens_matrix(&p, nao);
-            const md_attribute_t* a = qm_test_attr(&s.t, md_str_from_cstr(vlx_path[k]));
-            ASSERT_TRUE(a != NULL);
-            double* ref = (double*)malloc(sizeof(double) * nao * nao);
-            ASSERT_EQ(md_attribute_extract_f64(ref, nao * nao, &s.t.sys.attributes, a, md_attribute_slice_1(0), md_unit_none()), nao * nao);
+            // the factors md_vlx publishes for the same density (md_qm_density_factors), summed here
+            double *fr = NULL, *fw = NULL;
+            size_t fna = 0;
+            const md_attribute_slice_t s0 = md_attribute_slice_1(0);
+            const size_t nf = md_qm_density_factors(&fr, &fw, &fna, &s.t.sys, md_str_from_cstr(vlx_path[k]), &s0, md_get_heap_allocator());
+            ASSERT_GT(nf, 0u);
+            ASSERT_EQ(nao, fna);
+            double* ref = (double*)calloc(nao * nao, sizeof(double));
+            for (size_t r = 0; r < nf; ++r)
+                for (size_t i = 0; i < nao; ++i)
+                    for (size_t j = 0; j < nao; ++j) ref[i * nao + j] += fw[r] * fr[r * nao + i] * fr[r * nao + j];
+            md_free(md_get_heap_allocator(), fr, sizeof(double) * nf * nao);
+            md_free(md_get_heap_allocator(), fw, sizeof(double) * nf);
             const double e = iso_rel_diff(ref, D, nao * nao);
-            printf("            %-6s NTO products vs %s: %.1e\n", iso_d_name[ISO_D_ATTACH + k], vlx_path[k], e);
+            printf("            %-6s NTO products vs %s's factors: %.1e\n", iso_d_name[ISO_D_ATTACH + k], vlx_path[k], e);
             // the NTOs kept are those with lambda > 1e-6, so this agrees to about that
             EXPECT_LT(e, 1.0e-4);
             free(ref); free(D);
             iso_dens_prod_free(&p);
         }
 
-        // point values: products field against the orbital evaluator, matrix field against products
+        // point values: products field against the orbital evaluator
         enum { N = 1500 };
         double* pts = (double*)malloc(sizeof(double) * 3 * N);
         iso_rng_t rng = {99};
@@ -1579,12 +1580,10 @@ UTEST(gto_iso_density, matches_products_of_orbitals) {
         for (int kind = 0; kind < ISO_D_COUNT; ++kind) {
             iso_dens_prod_t p;
             iso_dens_products(&p, &s, kind);
-            md_gto_iso_field_t* fp = iso_dens_field(&s, &p, false);
-            md_gto_iso_field_t* fm = iso_dens_field(&s, &p, true);
-            ASSERT_TRUE(fp != NULL && fm != NULL);
-            md_gto_iso_field_info_t ip, im;
+            md_gto_iso_field_t* fp = iso_dens_field(&s, &p);
+            ASSERT_TRUE(fp != NULL);
+            md_gto_iso_field_info_t ip;
             md_gto_iso_field_info(&ip, fp);
-            md_gto_iso_field_info(&im, fm);
 
             // reference: each function as an orbital field (the grouped evaluator, a separate code path)
             const int nfn = (int)(p.right ? 2 * p.count : p.count);
@@ -1593,7 +1592,7 @@ UTEST(gto_iso_density, matches_products_of_orbitals) {
                 ASSERT_TRUE(iso_field_init(&orb[p.right ? 2 * k : k], &s.basis, s.xyz, s.num_atoms, p.left + k * nao, "a"));
                 if (p.right) ASSERT_TRUE(iso_field_init(&orb[2 * k + 1], &s.basis, s.xyz, s.num_atoms, p.right + k * nao, "b"));
             }
-            double emax_p = 0.0, emax_m = 0.0, egrad = 0.0, vmax = 0.0, gmax = 0.0;
+            double emax_p = 0.0, egrad = 0.0, vmax = 0.0, gmax = 0.0;
             for (int i = 0; i < N; ++i) {
                 const double* x = pts + 3 * i;
                 double ref = 0.0;
@@ -1602,12 +1601,10 @@ UTEST(gto_iso_density, matches_products_of_orbitals) {
                     const double b = p.right ? iso_value(&orb[2 * k + 1], x) : a;
                     ref += p.w[k] * a * b;
                 }
-                double vp, vm, gp[3], gm[3];
+                double vp, gp[3];
                 iso_eval(&fp->f, NULL, 0, x, 1, &vp, gp, NULL);
-                iso_eval(&fm->f, NULL, 0, x, 1, &vm, gm, NULL);
                 vmax = fmax(vmax, fabs(ref));
                 emax_p = fmax(emax_p, fabs(vp - ref));
-                emax_m = fmax(emax_m, fabs(vm - vp));
                 // gradient by central differences
                 const double hh = 1.0e-5;
                 for (int a = 0; a < 3; ++a) {
@@ -1618,23 +1615,13 @@ UTEST(gto_iso_density, matches_products_of_orbitals) {
                     gmax = fmax(gmax, fabs(gp[a]));
                 }
             }
-            printf("    %-7s %3u functions (matrix: %3u, %s, residual %.1e): |products - orbitals| %.1e, |matrix - products| %.1e, |grad - fd| %.1e (of max %.1e, %.1e)\n",
-                iso_d_name[kind], ip.num_functions, im.num_functions,
-                im.split == MD_GTO_ISO_SPLIT_LDL ? "LDL" : im.split == MD_GTO_ISO_SPLIT_EIGEN ? "eigen" : "?", im.residual,
-                emax_p, emax_m, egrad, vmax, gmax);
+            printf("    %-7s %3u functions: |products - orbitals| %.1e, |grad - fd| %.1e (of max %.1e, %.1e)\n",
+                iso_d_name[kind], ip.num_functions, emax_p, egrad, vmax, gmax);
             EXPECT_LT(emax_p, 1.0e-12 * fmax(1.0, vmax) + 1.0e-12);
-            EXPECT_LT(emax_m, 1.0e-10 * fmax(1.0, vmax));
             EXPECT_LT(egrad, 1.0e-5 * fmax(1.0, gmax));
-            EXPECT_LT(im.residual, 1.0e-8);
-            // a semidefinite matrix is split by pivoted Cholesky into exactly its rank
-            if (kind == ISO_D_SCF || kind == ISO_D_ATTACH || kind == ISO_D_DETACH) {
-                EXPECT_EQ(im.split, (uint32_t)MD_GTO_ISO_SPLIT_LDL);
-                EXPECT_EQ(im.num_functions, (uint32_t)p.count);
-            }
             for (int k = 0; k < nfn; ++k) iso_field_free(&orb[k]);
             free(orb);
             md_gto_iso_field_destroy(fp);
-            md_gto_iso_field_destroy(fm);
             iso_dens_prod_free(&p);
         }
         free(pts);
@@ -1652,105 +1639,103 @@ UTEST(gto_iso_density, bounds_contain_samples) {
         iso_dens_src_t s;
         ASSERT_TRUE(iso_dens_src_load(&s, iso_dens_files[fi]));
         for (int kind = 0; kind < ISO_D_COUNT; ++kind) {
-            for (int matrix = 0; matrix < 2; ++matrix) {
-                iso_dens_prod_t p;
-                iso_dens_products(&p, &s, kind);
-                md_gto_iso_field_t* field = iso_dens_field(&s, &p, matrix);
-                ASSERT_TRUE(field != NULL);
-                const iso_field_t* f = &field->f;
-                const int nf = f->dens->num_fn, ng = f->num_shells;
-                iv_t* A = (iv_t*)malloc(sizeof(iv_t) * (nf + 1));
-                iv_t* gint = (iv_t*)malloc(sizeof(iv_t) * (ng + 1));
-                double* S = (double*)malloc(sizeof(double) * (nf + 1));
-                double* slack = (double*)calloc(nf + 1, sizeof(double));
-                int* all = (int*)malloc(sizeof(int) * (ng + 1));
-                int* act = (int*)malloc(sizeof(int) * (ng + 1));
-                for (int i = 0; i < ng; ++i) all[i] = i;
-                iso_rng_t rng = {1234 + kind};
-                const int nsh = f->dens->num_ao_shells;
-                int* sall = (int*)malloc(sizeof(int) * (nsh + 1));
-                int* sact = (int*)malloc(sizeof(int) * (nsh + 1));
-                for (int k = 0; k < nsh; ++k) sall[k] = k;
-                double* aomag = (double*)malloc(sizeof(double) * (f->dens->num_ao + 1));
-                double* acc = (double*)malloc(sizeof(double) * 5 * (nf + 1));
-                double* aslack = (double*)calloc(nf + 1, sizeof(double));
-                long checks = 0, fails = 0;
-                double width_ratio = 0.0, width_ratio_ao = 0.0;
-                int nratio = 0;
-                for (int si = 0; si < ISO_NUM_SIZES; ++si) {
-                    const double size = iso_sizes[si];
-                    for (int bi = 0; bi < boxes_per_size; ++bi) {
-                        double c[3];
-                        iso_dens_points(c, 1, &s, &rng);
-                        if (bi & 1) { const size_t a = iso_rng_u64(&rng) % s.num_atoms; for (int k = 0; k < 3; ++k) c[k] = s.xyz[3 * a + k] + iso_rng_range(&rng, -1.5, 1.5); }
-                        iso_box_t parent, child;
-                        for (int k = 0; k < 3; ++k) { parent.lo[k] = c[k] - size; parent.hi[k] = c[k] + size; }
-                        for (int k = 0; k < 3; ++k) { child.lo[k] = parent.lo[k] + (bi & (2 << k) ? size : 0.0); child.hi[k] = child.lo[k] + size; }
-                        // the parent's pass: drop groups as the octree would at iso 0.01
-                        for (int j = 0; j < nf; ++j) slack[j] = 0.0;
-                        iso_density_bound(f, all, ng, slack, &parent, A, gint, S);
-                        int na = 0;
-                        for (int i = 0; i < ng; ++i) {
-                            const double m = iv_mag(gint[i]);
-                            if (m * S[f->shells[i].fn] < 1.0e-6 * 0.01) slack[f->shells[i].fn] += m; else act[na++] = i;
+            iso_dens_prod_t p;
+            iso_dens_products(&p, &s, kind);
+            md_gto_iso_field_t* field = iso_dens_field(&s, &p);
+            ASSERT_TRUE(field != NULL);
+            const iso_field_t* f = &field->f;
+            const int nf = f->dens->num_fn, ng = f->num_shells;
+            iv_t* A = (iv_t*)malloc(sizeof(iv_t) * (nf + 1));
+            iv_t* gint = (iv_t*)malloc(sizeof(iv_t) * (ng + 1));
+            double* S = (double*)malloc(sizeof(double) * (nf + 1));
+            double* slack = (double*)calloc(nf + 1, sizeof(double));
+            int* all = (int*)malloc(sizeof(int) * (ng + 1));
+            int* act = (int*)malloc(sizeof(int) * (ng + 1));
+            for (int i = 0; i < ng; ++i) all[i] = i;
+            iso_rng_t rng = {1234 + kind};
+            const int nsh = f->dens->num_ao_shells;
+            int* sall = (int*)malloc(sizeof(int) * (nsh + 1));
+            int* sact = (int*)malloc(sizeof(int) * (nsh + 1));
+            for (int k = 0; k < nsh; ++k) sall[k] = k;
+            double* aomag = (double*)malloc(sizeof(double) * (f->dens->num_ao + 1));
+            double* acc = (double*)malloc(sizeof(double) * 5 * (nf + 1));
+            double* aslack = (double*)calloc(nf + 1, sizeof(double));
+            long checks = 0, fails = 0;
+            double width_ratio = 0.0, width_ratio_ao = 0.0;
+            int nratio = 0;
+            for (int si = 0; si < ISO_NUM_SIZES; ++si) {
+                const double size = iso_sizes[si];
+                for (int bi = 0; bi < boxes_per_size; ++bi) {
+                    double c[3];
+                    iso_dens_points(c, 1, &s, &rng);
+                    if (bi & 1) { const size_t a = iso_rng_u64(&rng) % s.num_atoms; for (int k = 0; k < 3; ++k) c[k] = s.xyz[3 * a + k] + iso_rng_range(&rng, -1.5, 1.5); }
+                    iso_box_t parent, child;
+                    for (int k = 0; k < 3; ++k) { parent.lo[k] = c[k] - size; parent.hi[k] = c[k] + size; }
+                    for (int k = 0; k < 3; ++k) { child.lo[k] = parent.lo[k] + (bi & (2 << k) ? size : 0.0); child.hi[k] = child.lo[k] + size; }
+                    // the parent's pass: drop groups as the octree would at iso 0.01
+                    for (int j = 0; j < nf; ++j) slack[j] = 0.0;
+                    iso_density_bound(f, all, ng, slack, &parent, A, gint, S);
+                    int na = 0;
+                    for (int i = 0; i < ng; ++i) {
+                        const double m = iv_mag(gint[i]);
+                        if (m * S[f->shells[i].fn] < 1.0e-6 * 0.01) slack[f->shells[i].fn] += m; else act[na++] = i;
+                    }
+                    double* zero = (double*)calloc(nf + 1, sizeof(double));
+                    const iv_t full = iso_density_bound(f, all, ng, zero, &child, A, gint, S);
+                    const iv_t carried = iso_density_bound(f, act, na, slack, &child, A, gint, S);
+                    // the AO form, with its own drop pass (whole shells) on the parent
+                    const iso_density_t* dd = f->dens;
+                    for (int j = 0; j < nf; ++j) aslack[j] = 0.0;
+                    iso_density_bound_ao(f, sall, nsh, zero, &parent, A, aomag, S, acc);
+                    int nas = 0;
+                    for (int k = 0; k < nsh; ++k) {
+                        const iso_ao_shell_t* a = &dd->ao_shells[k];
+                        double effect = 0.0;
+                        for (int c = 0; c < a->ncart; ++c) {
+                            double e = 0.0;
+                            for (int j = 0; j < nf; ++j) e += dd->Cabs[(size_t)(a->ao + c) * nf + j] * S[j];
+                            effect += e * aomag[a->ao + c];
                         }
-                        double* zero = (double*)calloc(nf + 1, sizeof(double));
-                        const iv_t full = iso_density_bound(f, all, ng, zero, &child, A, gint, S);
-                        const iv_t carried = iso_density_bound(f, act, na, slack, &child, A, gint, S);
-                        // the AO form, with its own drop pass (whole shells) on the parent
-                        const iso_density_t* dd = f->dens;
-                        for (int j = 0; j < nf; ++j) aslack[j] = 0.0;
-                        iso_density_bound_ao(f, sall, nsh, zero, &parent, A, aomag, S, acc);
-                        int nas = 0;
-                        for (int k = 0; k < nsh; ++k) {
-                            const iso_ao_shell_t* a = &dd->ao_shells[k];
-                            double effect = 0.0;
-                            for (int c = 0; c < a->ncart; ++c) {
-                                double e = 0.0;
-                                for (int j = 0; j < nf; ++j) e += dd->Cabs[(size_t)(a->ao + c) * nf + j] * S[j];
-                                effect += e * aomag[a->ao + c];
-                            }
-                            if (effect < 1.0e-6 * 0.01) {
-                                for (int c = 0; c < a->ncart; ++c) for (int j = 0; j < nf; ++j) aslack[j] += dd->Cabs[(size_t)(a->ao + c) * nf + j] * aomag[a->ao + c];
-                            } else {
-                                sact[nas++] = k;
-                            }
-                        }
-                        const iv_t ao_full = iso_density_bound_ao(f, sall, nsh, zero, &child, A, aomag, S, acc);
-                        const iv_t ao_carried = iso_density_bound_ao(f, sact, nas, aslack, &child, A, aomag, S, acc);
-                        free(zero);
-                        double vlo = DBL_MAX, vhi = -DBL_MAX;
-                        for (int k = 0; k < samples; ++k) {
-                            double x[3];
-                            for (int a = 0; a < 3; ++a) {
-                                const double t = (k < 8) ? ((k >> a) & 1) : (k == 8 ? 0.5 : iso_rng_f64(&rng));
-                                x[a] = child.lo[a] + t * (child.hi[a] - child.lo[a]);
-                            }
-                            const double v = iso_value(f, x);
-                            vlo = fmin(vlo, v); vhi = fmax(vhi, v);
-                            checks += 4;
-                            const int bad = !iv_contains(full, v) + !iv_contains(carried, v) + !iv_contains(ao_full, v) + !iv_contains(ao_carried, v);
-                            fails += bad;
-                            if (bad && fails < 4) {
-                                printf("    FAIL %s %s size %g v %.6e group [%.6e %.6e] carried [%.6e %.6e] ao [%.6e %.6e] carried [%.6e %.6e]\n", iso_d_name[kind], matrix ? "matrix" : "products", size, v,
-                                    full.lo, full.hi, carried.lo, carried.hi, ao_full.lo, ao_full.hi, ao_carried.lo, ao_carried.hi);
-                            }
-                        }
-                        if (vhi - vlo > 1e-8) {
-                            width_ratio += log(iv_width(full) / (vhi - vlo));
-                            width_ratio_ao += log(iv_width(ao_full) / (vhi - vlo));
-                            nratio++;
+                        if (effect < 1.0e-6 * 0.01) {
+                            for (int c = 0; c < a->ncart; ++c) for (int j = 0; j < nf; ++j) aslack[j] += dd->Cabs[(size_t)(a->ao + c) * nf + j] * aomag[a->ao + c];
+                        } else {
+                            sact[nas++] = k;
                         }
                     }
+                    const iv_t ao_full = iso_density_bound_ao(f, sall, nsh, zero, &child, A, aomag, S, acc);
+                    const iv_t ao_carried = iso_density_bound_ao(f, sact, nas, aslack, &child, A, aomag, S, acc);
+                    free(zero);
+                    double vlo = DBL_MAX, vhi = -DBL_MAX;
+                    for (int k = 0; k < samples; ++k) {
+                        double x[3];
+                        for (int a = 0; a < 3; ++a) {
+                            const double t = (k < 8) ? ((k >> a) & 1) : (k == 8 ? 0.5 : iso_rng_f64(&rng));
+                            x[a] = child.lo[a] + t * (child.hi[a] - child.lo[a]);
+                        }
+                        const double v = iso_value(f, x);
+                        vlo = fmin(vlo, v); vhi = fmax(vhi, v);
+                        checks += 4;
+                        const int bad = !iv_contains(full, v) + !iv_contains(carried, v) + !iv_contains(ao_full, v) + !iv_contains(ao_carried, v);
+                        fails += bad;
+                        if (bad && fails < 4) {
+                            printf("    FAIL %s %s size %g v %.6e group [%.6e %.6e] carried [%.6e %.6e] ao [%.6e %.6e] carried [%.6e %.6e]\n", iso_d_name[kind], "products", size, v,
+                                full.lo, full.hi, carried.lo, carried.hi, ao_full.lo, ao_full.hi, ao_carried.lo, ao_carried.hi);
+                        }
+                    }
+                    if (vhi - vlo > 1e-8) {
+                        width_ratio += log(iv_width(full) / (vhi - vlo));
+                        width_ratio_ao += log(iv_width(ao_full) / (vhi - vlo));
+                        nratio++;
+                    }
                 }
-                printf("  %-9s %-6s %-8s %3d functions %5d groups: %ld checks, %ld outside; bound width / sampled range, geo. mean: group %.2f, AO %.2f\n",
-                    iso_dens_files[fi], iso_d_name[kind], matrix ? "matrix" : "products", nf, ng, checks, fails, exp(width_ratio / fmax(1, nratio)), exp(width_ratio_ao / fmax(1, nratio)));
-                EXPECT_EQ(fails, 0);
-                free(sall); free(sact); free(aomag); free(acc); free(aslack);
-                free(A); free(gint); free(S); free(slack); free(all); free(act);
-                md_gto_iso_field_destroy(field);
-                iso_dens_prod_free(&p);
             }
+            printf("  %-9s %-6s %-8s %3d functions %5d groups: %ld checks, %ld outside; bound width / sampled range, geo. mean: group %.2f, AO %.2f\n",
+                iso_dens_files[fi], iso_d_name[kind], "products", nf, ng, checks, fails, exp(width_ratio / fmax(1, nratio)), exp(width_ratio_ao / fmax(1, nratio)));
+            EXPECT_EQ(fails, 0);
+            free(sall); free(sact); free(aomag); free(acc); free(aslack);
+            free(A); free(gint); free(S); free(slack); free(all); free(act);
+            md_gto_iso_field_destroy(field);
+            iso_dens_prod_free(&p);
         }
         iso_dens_src_free(&s);
     }
@@ -1759,15 +1744,15 @@ UTEST(gto_iso_density, bounds_contain_samples) {
 
 
 // The cache over a density reproduces dense Surface Nets on its lattice, both sheets, for every iso
-// value of its interval - for products and for a split matrix alike.
+// value of its interval.
 UTEST(gto_iso_density, cache_serves_its_interval_exactly) {
-    typedef struct { int file, kind, matrix; double iso_min, iso_max; } dcase_t;
+    typedef struct { int file, kind; double iso_min, iso_max; } dcase_t;
     static const dcase_t cases[] = {
-        {0, ISO_D_SCF,   0, 0.01,  0.1},
-        {0, ISO_D_TRANS, 1, 0.002, 0.02},
-        {1, ISO_D_SCF,   1, 0.01,  0.1},
-        {1, ISO_D_DIFF,  0, 0.002, 0.02},
-        {1, ISO_D_TRANS, 0, 0.002, 0.02},
+        {0, ISO_D_SCF,   0.01,  0.1},
+        {0, ISO_D_TRANS, 0.002, 0.02},
+        {1, ISO_D_SCF,   0.01,  0.1},
+        {1, ISO_D_DIFF,  0.002, 0.02},
+        {1, ISO_D_TRANS, 0.002, 0.02},
     };
     for (int ci = 0; ci < (int)(sizeof(cases) / sizeof(cases[0])); ++ci) {
         const dcase_t* dc = &cases[ci];
@@ -1775,7 +1760,7 @@ UTEST(gto_iso_density, cache_serves_its_interval_exactly) {
         ASSERT_TRUE(iso_dens_src_load(&s, iso_dens_files[dc->file]));
         iso_dens_prod_t p;
         iso_dens_products(&p, &s, dc->kind);
-        md_gto_iso_field_t* field = iso_dens_field(&s, &p, dc->matrix);
+        md_gto_iso_field_t* field = iso_dens_field(&s, &p);
         ASSERT_TRUE(field != NULL);
 
         md_gto_iso_cache_desc_t cd = {.cell_size = 0.3, .iso_min = dc->iso_min, .iso_max = dc->iso_max};
@@ -1784,7 +1769,7 @@ UTEST(gto_iso_density, cache_serves_its_interval_exactly) {
         md_gto_iso_cache_info_t info;
         md_gto_iso_cache_info(&info, cache);
         printf("  %-9s %-6s %-8s [%.3f, %.3f] h %.2f: %u bricks of %u^3 cells, octree %.3fs, corners %.3fs\n",
-            iso_dens_files[dc->file], iso_d_name[dc->kind], dc->matrix ? "matrix" : "products", info.iso_min, info.iso_max, info.cell_size,
+            iso_dens_files[dc->file], iso_d_name[dc->kind], "products", info.iso_min, info.iso_max, info.cell_size,
             info.num_bricks, info.cells_per_axis, info.seconds_octree, info.seconds_corners);
 
         const double isos[3] = {dc->iso_min, sqrt(dc->iso_min * dc->iso_max), dc->iso_max};
@@ -1827,7 +1812,7 @@ UTEST(gto_iso_density, display_meshes_are_closed_and_on_the_surface) {
         ASSERT_TRUE(iso_dens_src_load(&s, iso_dens_files[dc->file]));
         iso_dens_prod_t p;
         iso_dens_products(&p, &s, dc->kind);
-        md_gto_iso_field_t* field = iso_dens_field(&s, &p, false);
+        md_gto_iso_field_t* field = iso_dens_field(&s, &p);
         ASSERT_TRUE(field != NULL);
         md_tick_t t0 = md_tick_now();
         md_gto_iso_cache_t* cache = md_gto_iso_cache_create(field, &(md_gto_iso_cache_desc_t){.cell_size = h, .iso_min = dc->iso}, md_get_heap_allocator());
@@ -1886,7 +1871,7 @@ UTEST(gto_iso_density, deferred_corners_from_threads) {
     ASSERT_TRUE(iso_dens_src_load(&s, "amide.h5"));
     iso_dens_prod_t p;
     iso_dens_products(&p, &s, ISO_D_SCF);
-    md_gto_iso_field_t* field = iso_dens_field(&s, &p, true);
+    md_gto_iso_field_t* field = iso_dens_field(&s, &p);
     ASSERT_TRUE(field != NULL);
     md_gto_iso_cache_desc_t cd = {.cell_size = 0.2, .iso_min = 0.002, .iso_max = 0.02};
     md_gto_iso_cache_t* ref = md_gto_iso_cache_create(field, &cd, md_get_heap_allocator());
@@ -1937,7 +1922,7 @@ UTEST(gto_iso_density, orbital_as_linear_term) {
         iso_api_case_t c;
         ASSERT_TRUE(iso_api_load(&c, tc));
         const iso_term_t term = {1.0, 0, -1};
-        md_gto_iso_field_t* lin = iso_density_create(&c.basis, c.xyz, 0, c.coeff, 1, &term, 1, 0.0, ISO_FACTOR_NONE, md_get_heap_allocator(), "linear");
+        md_gto_iso_field_t* lin = iso_density_create(&c.basis, c.xyz, 0, c.coeff, 1, &term, 1, md_get_heap_allocator(), "linear");
         ASSERT_TRUE(lin != NULL);
         iso_octree_t og, oa;
         iso_octree_build_range(&og, &c.field->f, tc->iso, tc->iso, 4.0 * h, ISO_BOUND_SHELL, 0, 0.0);
@@ -1960,88 +1945,6 @@ UTEST(gto_iso_density, orbital_as_linear_term) {
         md_gto_iso_field_destroy(lin);
         iso_api_free(&c);
     }
-}
-
-// How the way a density is split changes the cost (GTO_ISO_REPORT=1): the same SCF density as its
-// canonical MOs (the eigenvectors of D in the S metric), as pivoted Cholesky factors, and as the
-// Euclidean eigenvectors of D; difference and transition densities as NTO products and as a matrix.
-static md_gto_iso_field_t* iso_dens_field_eigen(const iso_dens_src_t* s, const iso_dens_prod_t* p) {
-    const int n = (int)s->num_ao;
-    double* D = iso_dens_matrix(p, s->num_ao);
-    double* V = (double*)malloc(sizeof(double) * n * n);
-    for (int i = 0; i < n; ++i) for (int j = 0; j < n; ++j) V[i * n + j] = 0.5 * (D[i * n + j] + D[j * n + i]);
-    double* ev = (double*)malloc(sizeof(double) * n);
-    if (!md_linalg_sym_eigen(V, ev, (size_t)n)) memset(ev, 0, sizeof(double) * n);   // no terms rather than wrong ones
-    double emax = 0.0;
-    for (int k = 0; k < n; ++k) emax = fmax(emax, fabs(ev[k]));
-    double* rows = (double*)malloc(sizeof(double) * n * n);
-    iso_term_t* terms = (iso_term_t*)malloc(sizeof(iso_term_t) * n);
-    int r = 0;
-    for (int k = 0; k < n; ++k) {
-        if (fabs(ev[k]) <= 1.0e-12 * emax) continue;
-        memcpy(rows + (size_t)r * n, V + (size_t)k * n, sizeof(double) * n);   // eigenvector k is contiguous
-        terms[r] = (iso_term_t){ev[k], r, r};
-        r++;
-    }
-    md_gto_iso_field_t* f = iso_density_create(&s->basis, s->xyz, 0, rows, r, terms, r, 0.0, ISO_FACTOR_EIGEN, md_get_heap_allocator(), "eigen");
-    free(terms); free(rows); free(ev); free(V); free(D);
-    return f;
-}
-
-UTEST(gto_iso_density, split_comparison) {
-    if (!iso_report()) { printf("  (GTO_ISO_REPORT=1 to run)\n"); return; }
-    iso_density_build_groups = true;
-    static const char* files[] = {"amide.h5", "mol.h5"};
-    const double h = 0.15;
-    for (int fi = 0; fi < 2; ++fi) {
-        iso_dens_src_t s;
-        ASSERT_TRUE(iso_dens_src_load(&s, files[fi]));
-        printf("  %s: %zu atoms, %zu AOs, %zu NTO pairs\n", files[fi], s.num_atoms, s.num_ao, s.num_nto);
-        typedef struct { int kind; int split; double iso; } row_t;   // split: 0 products, 1 matrix, 2 eigen
-        static const row_t rows[] = {
-            {ISO_D_SCF, 0, 0.002}, {ISO_D_SCF, 1, 0.002}, {ISO_D_SCF, 2, 0.002},
-            {ISO_D_SCF, 0, 0.05},  {ISO_D_SCF, 1, 0.05},
-            {ISO_D_DIFF, 0, 0.002}, {ISO_D_DIFF, 1, 0.002},
-            {ISO_D_TRANS, 0, 0.002}, {ISO_D_TRANS, 1, 0.002},
-        };
-        static const char* split_name[3] = {"products", "LDL", "eigen"};
-        printf("    %-6s %-8s %6s | %4s %6s %6s | %-5s %7s %8s %7s %9s | %7s %7s\n", "", "split", "iso", "fn", "groups", "setup", "bound", "octree", "visited", "bricks", "act/node", "corners", "per cnr");
-        for (int ri = 0; ri < (int)(sizeof(rows) / sizeof(rows[0])); ++ri) {
-            const row_t* r = &rows[ri];
-            iso_dens_prod_t p;
-            iso_dens_products(&p, &s, r->kind);
-            md_tick_t t0 = md_tick_now();
-            md_gto_iso_field_t* field = r->split == 2 ? iso_dens_field_eigen(&s, &p) : iso_dens_field(&s, &p, r->split == 1);
-            const double t_setup = iso_seconds_since(t0);
-            ASSERT_TRUE(field != NULL);
-            md_gto_iso_field_info_t fin;
-            md_gto_iso_field_info(&fin, field);
-
-            for (int mode = 0; mode < 2; ++mode) {
-            iso_dens_bound_default = mode == 0 ? ISO_DENS_BOUND_AO : ISO_DENS_BOUND_GROUP;
-            iso_octree_t o;
-            iso_octree_build_range(&o, &field->f, r->iso, r->iso, 4.0 * h, ISO_BOUND_SHELL, 0, 0.0);
-            long visited = 0;
-            for (int l = 0; l <= o.L; ++l) visited += o.visited[l];
-            const int nb = (int)md_array_size(o.leaves);
-
-            md_gto_iso_cache_t* cache = md_gto_iso_cache_create(field, &(md_gto_iso_cache_desc_t){.cell_size = h, .iso_min = r->iso}, md_get_heap_allocator());
-            md_gto_iso_cache_info_t ci;
-            md_gto_iso_cache_info(&ci, cache);
-            const double corners = (double)nb * 125.0;
-            printf("    %-6s %-8s %6.3f | %4u %6u %5.2fs | %-5s %6.3fs %8ld %7d %9.1f | %6.3fs %5.2fus\n",
-                iso_d_name[r->kind], split_name[r->split], r->iso, fin.num_functions, fin.num_groups, t_setup, mode == 0 ? "AO" : "group",
-                o.seconds, visited, nb, (double)o.group_work / fmax(1, visited), ci.seconds_corners, 1e6 * ci.seconds_corners / fmax(1, corners));
-            md_gto_iso_cache_destroy(cache);
-            iso_octree_free(&o);
-            }
-            iso_dens_bound_default = ISO_DENS_BOUND_AO;
-            md_gto_iso_field_destroy(field);
-            iso_dens_prod_free(&p);
-        }
-        iso_dens_src_free(&s);
-    }
-    iso_density_build_groups = false;
 }
 
 // =============================================================================================
@@ -3410,7 +3313,7 @@ static md_gto_iso_field_t* iso_gl_field(const iso_dens_src_t* s, int kind, iso_d
         return md_gto_iso_field_create(&s->basis, s->xyz, 0, s->C + mo * s->num_ao, md_get_heap_allocator());
     }
     iso_dens_products(p, s, kind);
-    return iso_dens_field(s, p, false);
+    return iso_dens_field(s, p);
 }
 
 // Converts sheet s of an md_gto_iso_mesh_t for the metrics (as iso_api_sheet).
@@ -3764,7 +3667,7 @@ UTEST(gto_iso_gpu_lib, fields_batch_like_alone) {
     for (int k = 0; k < 4; ++k) { fields[k] = md_gto_iso_field_create(&s.basis, s.xyz, 0, s.C + (lumo - 2 + k) * s.num_ao, md_get_heap_allocator()); iso[k] = 0.05; }
     iso_dens_prod_t p;
     iso_dens_products(&p, &s, ISO_D_TRANS);
-    fields[4] = iso_dens_field(&s, &p, false);
+    fields[4] = iso_dens_field(&s, &p);
     iso[4] = 0.004;
     for (int k = 0; k < NF; ++k) ASSERT_TRUE(fields[k] != NULL);
     const double h = 0.25;
@@ -4010,7 +3913,7 @@ UTEST(gto_iso_gpu_lib, repeated_field_shares_functions) {
     ASSERT_TRUE(iso_dens_src_load(&s, "amide.h5"));
     iso_dens_prod_t p;
     iso_dens_products(&p, &s, ISO_D_TRANS);
-    md_gto_iso_field_t* f = iso_dens_field(&s, &p, false);
+    md_gto_iso_field_t* f = iso_dens_field(&s, &p);
     ASSERT_TRUE(f != NULL);
     const double h = 0.25;
     // the smaller iso value decides the root box of both, so the single sets below see the same lattice
@@ -4111,12 +4014,16 @@ static double iso_bench_dense(iso_gpu_t* g, const iso_dens_src_t* s, const md_gt
     float* p = (float*)md_gpu_upload_begin(g->s, atoms.gpu, md_gto_gpu_atom_buffer_size(s->num_atoms));
     md_gto_gpu_atom_pack(p, s->xyz, 0, s->num_atoms);
     md_gpu_upload_end(g->s);
-    const size_t cbytes = D ? md_gto_gpu_coeff_size_density(nao) : md_gto_gpu_coeff_size_mo((size_t)nfields, nao);
-    md_gpu_mem_t coeff = md_gpu_malloc(g->s, MD_GPU_MEM_DEVICE, cbytes);
-    p = (float*)md_gpu_upload_begin(g->s, coeff.gpu, cbytes);
-    if (D) md_gto_gpu_coeff_pack_density(p, D, nao);
-    else   md_gto_gpu_coeff_pack_mo(p, orb_rows, NULL, (size_t)nfields, nao);
-    md_gpu_upload_end(g->s);
+    // a density as viamd's volume takes it: its tiles at 1e-6, margin 1, uploaded; orbitals as their coefficients
+    md_gto_gpu_dmat_t dmat = D ? qm_test_gpu_dmat_from_matrix(g->s, &s->basis, s->xyz, 0, D, 1.0e-6, 1.0) : NULL;
+    const size_t cbytes = D ? 0 : md_gto_gpu_coeff_size_mo((size_t)nfields, nao);
+    md_gpu_mem_t coeff = {0};
+    if (!D) {
+        coeff = md_gpu_malloc(g->s, MD_GPU_MEM_DEVICE, cbytes);
+        p = (float*)md_gpu_upload_begin(g->s, coeff.gpu, cbytes);
+        md_gto_gpu_coeff_pack_mo(p, orb_rows, NULL, (size_t)nfields, nao);
+        md_gpu_upload_end(g->s);
+    }
     md_grid_t grid = {
         .orientation = md_float3x3_ident(),
         .origin  = md_float3_set((float)lo[0], (float)lo[1], (float)lo[2]),
@@ -4140,7 +4047,7 @@ static double iso_bench_dense(iso_gpu_t* g, const iso_dens_src_t* s, const md_gt
             md_tick_t t0 = md_tick_now();
             for (int k = 0; k < ntex; ++k) {
                 if (D) {
-                    md_gto_gpu_density_desc_t dd_ = {.basis = gb, .atom_xyz = atoms.gpu, .coeff = coeff.gpu, .out_tex = tex[k], .grid = &grid, .op = MD_GTO_OP_SET};
+                    md_gto_gpu_density_desc_t dd_ = {.basis = gb, .atom_xyz = atoms.gpu, .dmat = dmat, .out_tex = tex[k], .grid = &grid, .op = MD_GTO_OP_SET};
                     md_gto_gpu_density_launch(g->s, &dd_);
                 } else {
                     // one orbital per volume: its row of the coefficient buffer
@@ -4157,6 +4064,7 @@ static double iso_bench_dense(iso_gpu_t* g, const iso_dens_src_t* s, const md_gt
     for (int k = 0; k < ntex; ++k) if (tex[k]) md_gpu_texture_destroy(tex[k]);
     md_gpu_free(g->s, atoms.gpu);
     md_gpu_free(g->s, coeff.gpu);
+    if (dmat) md_gto_gpu_dmat_destroy(g->s, dmat);
     md_gto_gpu_basis_destroy(g->s, gb);
     return med;
 }
@@ -4230,7 +4138,7 @@ UTEST(gto_iso_gpu_lib, benchmark) {
         } else {
             nf = 1;
             iso_dens_products(&p, &s, bc->kind);
-            fields[0] = iso_dens_field(&s, &p, false);
+            fields[0] = iso_dens_field(&s, &p);
             iso[0] = bc->iso;
             D = iso_dens_matrix(&p, s.num_ao);
             for (size_t i = 0; i < s.num_ao; ++i) for (size_t j = i + 1; j < s.num_ao; ++j) {
@@ -4988,8 +4896,8 @@ UTEST(gto_iso_gpu_lib, flood_experiment) {
 }
 
 
-// A large system's total density, as viamd extracts its mesh: the density matrix from the published virtual
-// attribute, the field from it, the GPU set and the extraction, each timed. GTO_ISO_LARGE=<file in test_data/vlx>
+// A large system's total density, as viamd extracts its mesh: the field from the occupied orbitals, the GPU set and
+// the extraction, each timed. GTO_ISO_LARGE=<file in test_data/vlx>
 // (a protein: 1152 atoms, 9072 AOs); GTO_ISO_LARGE_H (default 0.4), GTO_ISO_LARGE_ISO (default 0.0025);
 // GTO_ISO_LARGE_PROFILE=1 the extraction's steps (the profile's host statistics take seconds on such a system: its
 // wall time is not the extraction's); GTO_ISO_LARGE_STAGES=1 the extraction by stage, and two more without the profile;
@@ -5035,9 +4943,9 @@ UTEST(gto_iso_gpu_lib, evaluate_matches_cpu) {
         fields[0] = md_gto_iso_field_create(&s.basis, s.xyz, 0, s.C + (lumo - 1) * s.num_ao, md_get_heap_allocator());
         fields[1] = md_gto_iso_field_create(&s.basis, s.xyz, 0, s.C + lumo * s.num_ao, md_get_heap_allocator());
         iso_dens_products(&p[2], &s, ISO_D_SCF);
-        fields[2] = iso_dens_field(&s, &p[2], false);
+        fields[2] = iso_dens_field(&s, &p[2]);
         iso_dens_products(&p[3], &s, ISO_D_DIFF);
-        fields[3] = p[3].count ? iso_dens_field(&s, &p[3], false) : NULL;
+        fields[3] = p[3].count ? iso_dens_field(&s, &p[3]) : NULL;
         for (int k = 0; k < 3; ++k) ASSERT_TRUE(fields[k] != NULL);
 
         // random points, a third near the atoms, in no particular order
@@ -5161,6 +5069,654 @@ UTEST(gto_iso_gpu_lib, evaluate_matches_cpu) {
 // one takes, so there are many), polled until done, the values bitwise those of the launch; the progress from 0 to
 // 1. Points shuffled, then in Morton order (md_gto_iso_gpu_morton_order): the same values point by point, to the
 // evaluation cutoff.
+// A density's tiles given with its field (md_gto_iso_field_set_gpu_dmat), as viamd gives the host's tiles uploaded
+// (md_gto_gpu_dmat_upload): a set of that density alone reads them where they are; beside another density a set copies
+// them (its pool their copy, their cutoff its tiles') and builds the other into their pattern; either evaluates as from
+// tiles of its own. Tiles made for a looser cutoff than the set's are not taken
+UTEST(gto_iso_gpu_lib, given_tiles_are_taken) {
+    iso_gpu_t g;
+    if (!iso_gpu_init(&g)) { iso_gpu_free(&g); UTEST_SKIP(iso_gpu_no_device()); }
+    md_gto_iso_gpu_initialize(g.dev);
+    iso_dens_src_t s;
+    ASSERT_TRUE(iso_dens_src_load(&s, "amide.h5"));
+    iso_dens_prod_t ps, pd;
+    iso_dens_products(&ps, &s, ISO_D_SCF);
+    iso_dens_products(&pd, &s, ISO_D_DIFF);
+    ASSERT_GT(pd.count, 0u);
+    md_gto_iso_field_t* scf = iso_dens_field(&s, &ps);
+    md_gto_iso_field_t* diff = iso_dens_field(&s, &pd);
+    ASSERT_TRUE(scf && diff);
+
+    // the SCF density's tiles on the host at the set's cutoff, a tighter one and a looser one; uploaded
+    enum { NC = 3 };
+    md_gto_dmat_t ht[NC];
+    md_gto_gpu_dmat_t up[NC];
+    const double cut[NC] = {1.0e-6, 1.0e-8, 1.0e-5};
+    const int cut_exp[NC] = {6, 8, 5};
+    for (int k = 0; k < NC; ++k) {
+        ASSERT_TRUE(md_gto_dmat_init(&ht[k], &(md_gto_dmat_desc_t){ .basis = &s.basis, .atom_xyz = s.xyz, .cutoff = cut[k], .margin = 1.0 },
+                                     md_get_heap_allocator()));
+        ASSERT_TRUE(md_gto_dmat_build(&ht[k], ps.left, s.num_ao, 1, ps.w, ps.count, NULL));
+        up[k] = md_gto_gpu_dmat_upload(g.s, &ht[k]);
+        ASSERT_TRUE(up[k] != NULL);
+    }
+    md_gpu_stream_sync(g.s);
+
+    enum { N = 2000 };
+    iso_rng_t rng = {0x7a11e5};
+    double* pd3 = (double*)malloc(sizeof(double) * 3 * N);
+    float* pts = (float*)malloc(sizeof(float) * 3 * N);
+    float* val = (float*)malloc(sizeof(float) * 2 * N);
+    float* grad = (float*)malloc(sizeof(float) * 6 * N);
+    iso_dens_points(pd3, N, &s, &rng);
+    for (int i = 0; i < 3 * N; ++i) pts[i] = (float)pd3[i];
+    const int saved_dform = isog_dform;
+    isog_dform = 1;     // the values from the tiles, not the functions
+
+    // alone (twice, as at two iso values): read where they are, no copy
+    for (int k = 0; k < NC; ++k) {
+        md_gto_iso_field_set_gpu_dmat(scf, up[k]);
+        const md_gto_iso_field_t* fl[2] = {scf, scf};
+        md_gto_iso_gpu_set_t* set = md_gto_iso_gpu_set_create(g.s, &s.basis, s.xyz, 0, fl, 2, md_get_heap_allocator());
+        ASSERT_TRUE(set != NULL);
+        md_gto_gpu_dmat_view_t v;
+        md_gto_gpu_dmat_view(&v, up[k]);
+        const bool taken = cut_exp[k] >= 6;
+        EXPECT_EQ(taken, set->dm_borrowed);
+        EXPECT_EQ(taken, set->dmat.gpu == v.tiles);
+        EXPECT_EQ(taken ? cut_exp[k] : 6, set->dm_eps_exp);
+        ASSERT_TRUE(md_gto_iso_gpu_evaluate(g.s, set, (const uint32_t[]){0}, 1, pts, 0, N, val, grad));
+        const iso_ev_err_t e = iso_ev_compare(scf, pts, 0, N, val, grad, 3);
+        printf("  amide, the SCF density alone, its tiles %s (1e-%d): |df| %.1e rel, |dgrad| %.1e rel\n", taken ? "read as given" : "not taken",
+               cut_exp[k], e.val / e.fmax, e.grad / e.gmax);
+        EXPECT_LT(e.val, 1.0e-5 * e.fmax + 1.0e-5);
+        EXPECT_LT(e.grad, 1.0e-5 * e.gmax + 1.0e-5);
+        // and its meshes at two iso values: those of a set that builds its own tiles, but for float rounding
+        md_gto_iso_field_set_gpu_dmat(scf, NULL);
+        md_gto_iso_gpu_set_t* own = md_gto_iso_gpu_set_create(g.s, &s.basis, s.xyz, 0, fl, 2, md_get_heap_allocator());
+        md_gto_iso_field_set_gpu_dmat(scf, up[k]);
+        ASSERT_TRUE(own != NULL);
+        md_gto_iso_gpu_desc_t gd = {.cell_size = 0.25, .project_iterations = 4};
+        gd.iso[0] = 0.02;
+        gd.iso[1] = 0.2;
+        md_gto_iso_gpu_mesh_t m0, m1;
+        ASSERT_TRUE(md_gto_iso_gpu_extract(g.s, set, &gd, &m0));
+        ASSERT_TRUE(md_gto_iso_gpu_extract(g.s, own, &gd, &m1));
+        for (int f = 0; f < 2; ++f) {
+            const double a0 = m0.vertex_count_of[f][0], a1 = m1.vertex_count_of[f][0];
+            EXPECT_GT(a0, 100.0);
+            EXPECT_LT(fabs(a0 - a1), 0.01 * a1 + 2.0);
+        }
+        md_gto_iso_gpu_mesh_free(g.s, &m0);
+        md_gto_iso_gpu_mesh_free(g.s, &m1);
+        md_gto_iso_gpu_set_destroy(g.s, own);
+        md_gto_iso_gpu_set_destroy(g.s, set);
+    }
+    // beside another density: copied, the other built into their pattern
+    for (int k = 0; k < NC; ++k) {
+        md_gto_iso_field_set_gpu_dmat(scf, up[k]);
+        const md_gto_iso_field_t* fl[2] = {scf, diff};
+        md_gto_iso_gpu_set_t* set = md_gto_iso_gpu_set_create(g.s, &s.basis, s.xyz, 0, fl, 2, md_get_heap_allocator());
+        ASSERT_TRUE(set != NULL);
+        ASSERT_EQ(2u, set->num_dmat);
+        EXPECT_FALSE(set->dm_borrowed);
+        md_gto_gpu_dmat_info_t hi;
+        md_gto_gpu_dmat_info(&hi, up[k]);
+        const size_t pool = 256 * (size_t)hi.num_tiles;
+        const bool taken = cut_exp[k] >= 6;
+        // taken: its pattern, its cutoff, the SCF density's pool its tiles exactly; not taken (made for 1e-5): a pattern
+        // of the set's own for its cutoff, the SCF density built on the device (not the host's tiles to the bit)
+        EXPECT_EQ(taken ? cut_exp[k] : 6, set->dm_eps_exp);
+        if (pool == (size_t)set->dm_pool) {     // a small molecule keeps every tile at either cutoff
+            md_gto_gpu_dmat_view_t v;
+            md_gto_gpu_dmat_view(&v, up[k]);
+            md_gpu_mem_t rb = md_gpu_malloc(g.s, MD_GPU_MEM_HOST_READ, sizeof(float) * 2 * pool);
+            ASSERT_TRUE(rb.cpu != NULL);
+            ASSERT_TRUE(md_gpu_copy(g.s, rb.gpu, set->dmat.gpu, sizeof(float) * pool));     // field 0's: the first matrix
+            ASSERT_TRUE(md_gpu_copy(g.s, rb.gpu + sizeof(float) * pool, v.tiles, sizeof(float) * pool));
+            md_gpu_stream_sync(g.s);
+            const bool same = memcmp(rb.cpu, (const float*)rb.cpu + pool, sizeof(float) * pool) == 0;
+            EXPECT_EQ(taken, same);
+            md_gpu_free(g.s, rb.gpu);
+        } else {
+            EXPECT_FALSE(taken);
+        }
+        ASSERT_TRUE(md_gto_iso_gpu_evaluate(g.s, set, (const uint32_t[]){0, 1}, 2, pts, 0, N, val, grad));
+        for (int f = 0; f < 2; ++f) {
+            const iso_ev_err_t e = iso_ev_compare(fl[f], pts, 0, N, val + (size_t)f * N, grad + 3 * (size_t)f * N, 3);
+            printf("  amide, the SCF density's tiles %s (1e-%d), %s: max |f| %.2e, |df| %.1e (%.1e rel), max |grad| %.2e, |dgrad| %.1e\n",
+                   taken ? "given" : "not taken", cut_exp[k], f == 0 ? "SCF density " : "difference density", e.fmax, e.val, e.val / e.fmax, e.gmax, e.grad);
+            EXPECT_LT(e.val, 1.0e-5 * e.fmax + 1.0e-5);
+            EXPECT_LT(e.grad, 1.0e-5 * e.gmax + 1.0e-5);
+        }
+        md_gto_iso_gpu_set_destroy(g.s, set);
+    }
+    isog_dform = saved_dform;
+
+    free(pd3); free(pts); free(val); free(grad);
+    for (int k = 0; k < NC; ++k) {
+        md_gto_gpu_dmat_destroy(g.s, up[k]);
+        md_gto_dmat_free(&ht[k]);
+    }
+    md_gto_iso_field_destroy(scf);
+    md_gto_iso_field_destroy(diff);
+    iso_dens_prod_free(&ps);
+    iso_dens_prod_free(&pd);
+    iso_dens_src_free(&s);
+    md_gto_iso_gpu_shutdown();
+    iso_gpu_free(&g);
+}
+
+// A density given as its tiles alone (md_gto_iso_field_create_dmat): no functions, so neither the host nor the device
+// holds its products. On the CPU it evaluates from the tiles (to their cutoff: at 1e-10 the products' field's values,
+// at 1e-6 within what the GPU's evaluation cutoff costs); the CPU's cache declines it. On the GPU only in the D form,
+// from its tiles on the device, which it needs: read where they are alone; beside a density of products, which is built
+// into their pattern; beside another density given as tiles in the same pattern, both copied; one in another pattern
+// declined. Its values those of the products' field, and its meshes theirs but for the lattice: its surface box is
+// bounded from |D| rather than from the functions, so the root differs.
+UTEST(gto_iso_gpu_lib, density_as_tiles) {
+    iso_dens_src_t s;
+    ASSERT_TRUE(iso_dens_src_load(&s, "amide.h5"));
+    iso_dens_prod_t ps, pd;
+    iso_dens_products(&ps, &s, ISO_D_SCF);
+    iso_dens_products(&pd, &s, ISO_D_DIFF);
+    ASSERT_GT(pd.count, 0u);
+    ASSERT_TRUE(ps.right == NULL && pd.right == NULL);
+    md_gto_iso_field_t* scf = iso_dens_field(&s, &ps);
+    md_gto_iso_field_t* diff = iso_dens_field(&s, &pd);
+    ASSERT_TRUE(scf && diff);
+
+    // tiles: the SCF density at 1e-6 and 1e-10, the difference density in the first's pattern, the SCF density at 1e-8
+    // (another pattern)
+    md_gto_dmat_t t6, t10, d6, t8;
+    const md_gto_dmat_desc_t desc6 = { .basis = &s.basis, .atom_xyz = s.xyz, .cutoff = 1.0e-6, .margin = 1.0 };
+    ASSERT_TRUE(md_gto_dmat_init(&t6, &desc6, md_get_heap_allocator()));
+    ASSERT_TRUE(md_gto_dmat_init(&t10, &(md_gto_dmat_desc_t){ .basis = &s.basis, .atom_xyz = s.xyz, .cutoff = 1.0e-10, .margin = 1.0 }, md_get_heap_allocator()));
+    ASSERT_TRUE(md_gto_dmat_init(&t8, &(md_gto_dmat_desc_t){ .basis = &s.basis, .atom_xyz = s.xyz, .cutoff = 1.0e-8, .margin = 1.0 }, md_get_heap_allocator()));
+    ASSERT_TRUE(md_gto_dmat_init_like(&d6, &t6, md_get_heap_allocator()));
+    ASSERT_TRUE(md_gto_dmat_build(&t6, ps.left, s.num_ao, 1, ps.w, ps.count, NULL));
+    ASSERT_TRUE(md_gto_dmat_build(&t10, ps.left, s.num_ao, 1, ps.w, ps.count, NULL));
+    ASSERT_TRUE(md_gto_dmat_build(&t8, ps.left, s.num_ao, 1, ps.w, ps.count, NULL));
+    ASSERT_TRUE(md_gto_dmat_build(&d6, pd.left, s.num_ao, 1, pd.w, pd.count, NULL));
+    // patterns: of a like init the same, of the same cutoff made again the same, of another cutoff not
+    EXPECT_TRUE(md_gto_dmat_same_pattern(&t6, &d6));
+    EXPECT_FALSE(md_gto_dmat_same_pattern(&t6, &t8));
+    {
+        md_gto_dmat_t again;
+        ASSERT_TRUE(md_gto_dmat_init(&again, &desc6, md_get_heap_allocator()));
+        EXPECT_TRUE(md_gto_dmat_same_pattern(&t6, &again));
+        md_gto_dmat_free(&again);
+    }
+    md_gto_iso_field_t* f6  = md_gto_iso_field_create_dmat(&s.basis, s.xyz, 0, &t6, true, md_get_heap_allocator());
+    md_gto_iso_field_t* f10 = md_gto_iso_field_create_dmat(&s.basis, s.xyz, 0, &t10, true, md_get_heap_allocator());
+    md_gto_iso_field_t* f8  = md_gto_iso_field_create_dmat(&s.basis, s.xyz, 0, &t8, true, md_get_heap_allocator());
+    md_gto_iso_field_t* fd  = md_gto_iso_field_create_dmat(&s.basis, s.xyz, 0, &d6, false, md_get_heap_allocator());
+    ASSERT_TRUE(f6 && f10 && f8 && fd);
+    md_gto_iso_field_info_t fi;
+    md_gto_iso_field_info(&fi, f6);
+    EXPECT_EQ((uint32_t)MD_GTO_ISO_FIELD_DENSITY, fi.kind);
+    EXPECT_EQ(0u, fi.num_functions);
+    EXPECT_EQ(0u, fi.num_terms);
+    // of another basis's tiles, or where their pattern does not hold: none
+    float* far = (float*)malloc(sizeof(float) * 3 * s.num_atoms);
+    for (size_t i = 0; i < 3 * s.num_atoms; ++i) far[i] = s.xyz[i] + (i == 0 ? 2.0f : 0.0f);
+    EXPECT_TRUE(md_gto_iso_field_create_dmat(&s.basis, far, 0, &t6, true, md_get_heap_allocator()) == NULL);
+    free(far);
+    // not the CPU's cache, nor a part of LOL
+    const md_gto_iso_cache_desc_t cd = { .cell_size = 0.25, .iso_min = 0.02 };
+    EXPECT_TRUE(md_gto_iso_cache_create(f6, &cd, md_get_heap_allocator()) == NULL);
+    EXPECT_TRUE(md_gto_iso_field_create_lol(f6, f6, NULL, NULL, 1.0e-6, md_get_heap_allocator()) == NULL);
+
+    enum { N = 2000 };
+    iso_rng_t rng = {0x7d6a7};
+    double* pd3 = (double*)malloc(sizeof(double) * 3 * N);
+    float* pts = (float*)malloc(sizeof(float) * 3 * N);
+    float* val = (float*)malloc(sizeof(float) * 2 * N);
+    float* grad = (float*)malloc(sizeof(float) * 6 * N);
+    double* rv = (double*)malloc(sizeof(double) * N);
+    double* rg = (double*)malloc(sizeof(double) * 3 * N);
+    iso_dens_points(pd3, N, &s, &rng);
+    for (int i = 0; i < 3 * N; ++i) pts[i] = (float)pd3[i];
+
+    // on the CPU: the products' values from the tiles, to their cutoff
+    {
+        const md_gto_iso_field_t* tf[3] = { f10, f6, fd };
+        const md_gto_iso_field_t* pf[3] = { scf, scf, diff };
+        const double tol[3] = { 1.0e-9, 1.0e-5, 1.0e-5 };
+        for (int k = 0; k < 3; ++k) {
+            md_gto_iso_field_evaluate(tf[k], pts, N, 0, rv, rg);
+            for (int i = 0; i < N; ++i) { val[i] = (float)rv[i]; for (int c = 0; c < 3; ++c) grad[3 * i + c] = (float)rg[3 * i + c]; }
+            // in double, against the products' field in double
+            double vmax = 0.0, gmax = 0.0, dv = 0.0, dg = 0.0;
+            double* pv = (double*)malloc(sizeof(double) * N);
+            double* pg = (double*)malloc(sizeof(double) * 3 * N);
+            md_gto_iso_field_evaluate(pf[k], pts, N, 0, pv, pg);
+            for (int i = 0; i < N; ++i) {
+                vmax = fmax(vmax, fabs(pv[i]));
+                dv = fmax(dv, fabs(pv[i] - rv[i]));
+                for (int c = 0; c < 3; ++c) { gmax = fmax(gmax, fabs(pg[3 * i + c])); dg = fmax(dg, fabs(pg[3 * i + c] - rg[3 * i + c])); }
+            }
+            printf("  amide, %s from its tiles (1e-%d) on the CPU: max |f| %.2e, |df| %.1e (%.1e rel), |dgrad| %.1e (%.1e rel)\n",
+                   k == 2 ? "difference density" : "SCF density", k == 0 ? 10 : 6, vmax, dv, dv / vmax, dg, dg / gmax);
+            EXPECT_LT(dv, tol[k] * vmax + tol[k]);
+            EXPECT_LT(dg, tol[k] * gmax + tol[k]);
+            free(pv); free(pg);
+        }
+    }
+
+    iso_gpu_t g;
+    if (!iso_gpu_init(&g)) {
+        iso_gpu_free(&g);
+    } else {
+        md_gto_iso_gpu_initialize(g.dev);
+        md_gto_gpu_dmat_t u6 = md_gto_gpu_dmat_upload(g.s, &t6);
+        md_gto_gpu_dmat_t ud = md_gto_gpu_dmat_upload(g.s, &d6);
+        md_gto_gpu_dmat_t u8 = md_gto_gpu_dmat_upload(g.s, &t8);
+        ASSERT_TRUE(u6 && ud && u8);
+        md_gpu_stream_sync(g.s);
+
+        // without its tiles on the device: no set
+        {
+            const md_gto_iso_field_t* fl[1] = { f6 };
+            EXPECT_TRUE(md_gto_iso_gpu_set_create(g.s, &s.basis, s.xyz, 0, fl, 1, md_get_heap_allocator()) == NULL);
+        }
+        md_gto_iso_field_set_gpu_dmat(f6, u6);
+        md_gto_iso_field_set_gpu_dmat(fd, ud);
+        md_gto_iso_field_set_gpu_dmat(f8, u8);
+        md_gto_iso_field_set_gpu_dmat(scf, u6);     // the products' set reads the same tiles, so the two differ only in their root
+        md_gto_iso_field_set_maxima_at_atoms(f6, true);
+        md_gto_iso_field_set_maxima_at_atoms(scf, true);
+        const int saved_dform = isog_dform;
+        isog_dform = 1;     // the products' set in the D form too
+
+        // alone, at two iso values: read where they are, no functions
+        {
+            const md_gto_iso_field_t* fl[2] = { f6, f6 };
+            md_gto_iso_gpu_set_t* set = md_gto_iso_gpu_set_create(g.s, &s.basis, s.xyz, 0, fl, 2, md_get_heap_allocator());
+            ASSERT_TRUE(set != NULL);
+            md_gto_gpu_dmat_view_t v;
+            md_gto_gpu_dmat_view(&v, u6);
+            EXPECT_TRUE(set->factorless);
+            EXPECT_EQ(0u, set->num_fn);
+            EXPECT_TRUE(set->dm_borrowed);
+            EXPECT_TRUE(set->dmat.gpu == v.tiles);
+            ASSERT_TRUE(md_gto_iso_gpu_evaluate(g.s, set, (const uint32_t[]){0}, 1, pts, 0, N, val, grad));
+            const iso_ev_err_t e = iso_ev_compare(scf, pts, 0, N, val, grad, 3);
+            printf("  amide, the SCF density as its tiles alone (device): |df| %.1e rel, |dgrad| %.1e rel\n", e.val / e.fmax, e.grad / e.gmax);
+            EXPECT_LT(e.val, 1.0e-5 * e.fmax + 1.0e-5);
+            EXPECT_LT(e.grad, 1.0e-5 * e.gmax + 1.0e-5);
+            // its meshes against the products' (the same tiles on the device): the same surfaces, on another lattice
+            const md_gto_iso_field_t* pl[2] = { scf, scf };
+            md_gto_iso_gpu_set_t* ps_set = md_gto_iso_gpu_set_create(g.s, &s.basis, s.xyz, 0, pl, 2, md_get_heap_allocator());
+            ASSERT_TRUE(ps_set != NULL);
+            md_gto_iso_gpu_desc_t gd = {.cell_size = 0.25, .project_iterations = 4};
+            gd.iso[0] = 0.002;
+            gd.iso[1] = 0.2;
+            md_gto_iso_gpu_mesh_t m0, m1;
+            ASSERT_TRUE(md_gto_iso_gpu_extract(g.s, set, &gd, &m0));
+            ASSERT_TRUE(md_gto_iso_gpu_extract(g.s, ps_set, &gd, &m1));
+            for (int f = 0; f < 2; ++f) {
+                const double a0 = m0.vertex_count_of[f][0], a1 = m1.vertex_count_of[f][0];
+                printf("  amide, SCF density at %g: %.0f vertices from its tiles, %.0f from its products\n", gd.iso[f], a0, a1);
+                EXPECT_GT(a0, 100.0);
+                EXPECT_LT(fabs(a0 - a1), 0.01 * a1 + 2.0);
+                EXPECT_EQ(0u, m0.vertex_count_of[f][1]);    // no negative sheet
+            }
+            // the vertices on the surface
+            float* pos = (float*)malloc(sizeof(float) * 4 * m0.vertex_count);
+            ASSERT_TRUE(md_gto_iso_gpu_mesh_read_all(g.s, &m0, pos, NULL, NULL));
+            for (int f = 0; f < 2; ++f) {
+                const uint32_t v0 = m0.vertex_offset[f][0], nv = m0.vertex_count_of[f][0];
+                double worst = 0.0;
+                for (uint32_t i = 0; i < nv; i += 7) {
+                    double r;
+                    md_gto_iso_field_evaluate(scf, pos + 4 * (size_t)(v0 + i), 1, 0, &r, NULL);
+                    worst = fmax(worst, fabs(r - gd.iso[f]) / gd.iso[f]);
+                }
+                EXPECT_LT(worst, 1.0e-2);
+            }
+            free(pos);
+            md_gto_iso_gpu_mesh_free(g.s, &m0);
+            md_gto_iso_gpu_mesh_free(g.s, &m1);
+            md_gto_iso_gpu_set_destroy(g.s, ps_set);
+            md_gto_iso_gpu_set_destroy(g.s, set);
+        }
+        // beside a density of products: that one built into their pattern; beside another given as tiles in the same
+        // pattern: both copied
+        {
+            const md_gto_iso_field_t* sets[2][2] = { { f6, diff }, { f6, fd } };
+            for (int k = 0; k < 2; ++k) {
+                md_gto_iso_gpu_set_t* set = md_gto_iso_gpu_set_create(g.s, &s.basis, s.xyz, 0, sets[k], 2, md_get_heap_allocator());
+                ASSERT_TRUE(set != NULL);
+                EXPECT_EQ(2u, set->num_dmat);
+                EXPECT_EQ(0u, set->num_fn);
+                EXPECT_FALSE(set->dm_borrowed);
+                ASSERT_TRUE(md_gto_iso_gpu_evaluate(g.s, set, (const uint32_t[]){0, 1}, 2, pts, 0, N, val, grad));
+                for (int f = 0; f < 2; ++f) {
+                    const iso_ev_err_t e = iso_ev_compare(f == 0 ? scf : diff, pts, 0, N, val + (size_t)f * N, grad + 3 * (size_t)f * N, 3);
+                    printf("  amide, the SCF density as tiles beside the difference density %s, field %d: |df| %.1e rel, |dgrad| %.1e rel\n",
+                           k == 0 ? "of products" : "as tiles", f, e.val / e.fmax, e.grad / e.gmax);
+                    EXPECT_LT(e.val, 1.0e-5 * e.fmax + 1.0e-5);
+                    EXPECT_LT(e.grad, 1.0e-5 * e.gmax + 1.0e-5);
+                }
+                md_gto_iso_gpu_set_destroy(g.s, set);
+            }
+        }
+        // beside one given as tiles in another pattern: no set
+        {
+            const md_gto_iso_field_t* fl[2] = { f6, f8 };
+            EXPECT_TRUE(md_gto_iso_gpu_set_create(g.s, &s.basis, s.xyz, 0, fl, 2, md_get_heap_allocator()) == NULL);
+        }
+        isog_dform = saved_dform;
+        md_gto_iso_field_set_gpu_dmat(scf, NULL);
+        md_gto_gpu_dmat_destroy(g.s, u6);
+        md_gto_gpu_dmat_destroy(g.s, ud);
+        md_gto_gpu_dmat_destroy(g.s, u8);
+        md_gto_iso_gpu_shutdown();
+        iso_gpu_free(&g);
+    }
+
+    free(pd3); free(pts); free(val); free(grad); free(rv); free(rg);
+    md_gto_iso_field_destroy(f6);
+    md_gto_iso_field_destroy(f10);
+    md_gto_iso_field_destroy(f8);
+    md_gto_iso_field_destroy(fd);
+    md_gto_iso_field_destroy(scf);
+    md_gto_iso_field_destroy(diff);
+    md_gto_dmat_free(&t6);
+    md_gto_dmat_free(&t10);
+    md_gto_dmat_free(&t8);
+    md_gto_dmat_free(&d6);
+    iso_dens_prod_free(&ps);
+    iso_dens_prod_free(&pd);
+    iso_dens_src_free(&s);
+}
+
+// The D form past 65535 AOs: amide's SCF density in N copies on a lattice 24 bohr apart (66k AOs, 30k shells), its
+// tiles filled from amide's matrix, copy by copy (pairs across copies zero). The AO indices of the far copies take the
+// local lists' and the tiles' map past 16 bits. On the GPU: a set of it (the D form only), its values at the last
+// copy's points those of amide's density at the same points of amide; its mesh N times amide's alone (the copies one
+// lattice step apart: the same cells around each).
+// LOL and ELF of densities given as their tiles (md_gto_iso_field_create_lol, _elf with tau NULL): on the CPU their
+// values those of the products' composites, to the tiles' cutoff; on the GPU in the D form (the parts by
+// iso_dloc_corners and iso_dloc_vertices), meshes closed, of as many vertices as the products' composite's within
+// what the cutoff moves, and on its surface. Closed shells (the total), and two spins (alpha twice, as
+// composite_matches_cpu takes them).
+UTEST(gto_iso_gpu_lib, composite_of_tiles) {
+    typedef struct { const char* file; int elf; double h, iso; bool open; } ccase_t;
+    static const ccase_t cases[] = {
+        {"h2o.h5",   0, 0.2,  0.6, false},
+        {"amide.h5", 0, 0.25, 0.6, false},
+        {"h2o.h5",   1, 0.2,  0.8, false},
+        {"amide.h5", 1, 0.25, 0.8, false},
+        {"h2o.h5",   0, 0.2,  0.6, true},
+        {"h2o.h5",   1, 0.2,  0.8, true},
+    };
+    iso_gpu_t g;
+    const bool gpu = iso_gpu_init(&g);
+    if (gpu) md_gto_iso_gpu_initialize(g.dev);
+    md_allocator_i* heap = md_get_heap_allocator();
+    for (int ci = 0; ci < (int)(sizeof(cases) / sizeof(cases[0])); ++ci) {
+        const ccase_t* c = &cases[ci];
+        iso_lol_src_t l;
+        ASSERT_TRUE(iso_lol_src_load_ex(&l, c->file, 1e-6, c->open));
+        md_gto_iso_field_t* ref = c->elf ? l.elf : l.lol;
+        const md_str_t path = c->open ? MD_STR_LIT("orbital/alpha/density") : MD_STR_LIT("orbital/total/density");
+        double *rr = NULL, *rw = NULL;
+        size_t rna = 0;
+        const size_t rn = md_qm_density_orbitals(&rr, &rw, &rna, &l.s.t.sys, path, heap);
+        ASSERT_TRUE(rn > 0);
+        const double cut[2] = { 1.0e-6, 1.0e-10 };
+        for (int ki = 0; ki < 2; ++ki) {
+            md_gto_dmat_t t[2];
+            const int ns = c->open ? 2 : 1;
+            md_gto_iso_field_t* rho[2] = {NULL, NULL};
+            for (int sp = 0; sp < ns; ++sp) {
+                ASSERT_TRUE(md_gto_dmat_init(&t[sp], &(md_gto_dmat_desc_t){ .basis = &l.s.basis, .atom_xyz = l.s.xyz, .cutoff = cut[ki], .margin = 1.0 }, heap));
+                ASSERT_TRUE(md_gto_dmat_build(&t[sp], rr, rna, 1, rw, rn, NULL));
+                rho[sp] = md_gto_iso_field_create_dmat(&l.s.basis, l.s.xyz, 0, &t[sp], true, heap);
+                ASSERT_TRUE(rho[sp] != NULL);
+            }
+            md_gto_gpu_dmat_t up[2] = {NULL, NULL};
+            if (gpu) {
+                for (int sp = 0; sp < ns; ++sp) { up[sp] = md_gto_gpu_dmat_upload(g.s, &t[sp]); md_gto_iso_field_set_gpu_dmat(rho[sp], up[sp]); }
+                md_gpu_stream_sync(g.s);
+            }
+            md_gto_iso_field_t* comp = c->elf ? md_gto_iso_field_create_elf(rho[0], NULL, rho[1], NULL, 1e-6, MD_QM_ELF_D_MIN, heap)
+                                              : md_gto_iso_field_create_lol(rho[0], NULL, rho[1], NULL, 1e-6, heap);
+            ASSERT_TRUE(comp != NULL);
+            EXPECT_TRUE(md_gto_iso_cache_create(comp, &(md_gto_iso_cache_desc_t){.cell_size = c->h, .iso_min = c->iso}, heap) == NULL);
+
+            // on the CPU, at points around the molecule
+            enum { M = 400 };
+            iso_rng_t rng = {0xe1f + (uint64_t)ci};
+            double* pd3 = (double*)malloc(sizeof(double) * 3 * M);
+            float* pts = (float*)malloc(sizeof(float) * 3 * M);
+            iso_dens_points(pd3, M, &l.s, &rng);
+            for (int i = 0; i < 3 * M; ++i) pts[i] = (float)pd3[i];
+            double* va = (double*)malloc(sizeof(double) * M);
+            double* vb = (double*)malloc(sizeof(double) * M);
+            md_gto_iso_field_evaluate(comp, pts, M, 0, va, NULL);
+            md_gto_iso_field_evaluate(ref, pts, M, 0, vb, NULL);
+            double dmax = 0.0;
+            for (int i = 0; i < M; ++i) dmax = fmax(dmax, fabs(va[i] - vb[i]));
+            printf("  %-9s %s%s tiles 1e-%d: CPU max |tiles - products| %.1e\n", c->file, c->elf ? "ELF" : "LOL", c->open ? " (2 spins)" : "", ki ? 10 : 6, dmax);
+            EXPECT_LT(dmax, ki ? 1.0e-5 : 2.0e-3);
+
+            if (gpu) {
+                const md_gto_iso_field_t* fl[1] = {comp};
+                md_gto_iso_gpu_set_t* set = md_gto_iso_gpu_set_create(g.s, NULL, NULL, 0, fl, 1, heap);
+                ASSERT_TRUE(set != NULL);
+                EXPECT_TRUE(set->factorless);
+                EXPECT_EQ((uint32_t)ns, set->num_dmat);
+                const md_gto_iso_field_t* rl[1] = {ref};
+                md_gto_iso_gpu_set_t* rset = md_gto_iso_gpu_set_create(g.s, NULL, NULL, 0, rl, 1, heap);
+                ASSERT_TRUE(rset != NULL);
+                md_gto_iso_gpu_desc_t gd = {.cell_size = c->h, .project_iterations = 8, .relax_iterations = 3};
+                gd.iso[0] = c->iso;
+                md_gto_iso_gpu_mesh_t gm, rm;
+                ASSERT_TRUE(md_gto_iso_gpu_extract(g.s, set, &gd, &gm));
+                ASSERT_TRUE(md_gto_iso_gpu_extract(g.s, rset, &gd, &rm));
+                md_gto_iso_mesh_t hm;
+                ASSERT_TRUE(md_gto_iso_gpu_mesh_read(g.s, &gm, 0, &hm, heap));
+                // its vertices on the products' surface
+                double worst = 0.0, mean = 0.0;
+                const uint32_t nv = hm.sheet_vertex_count[0];
+                double* fv = (double*)malloc(sizeof(double) * (nv + 1));
+                md_gto_iso_field_evaluate(ref, hm.position + 3 * (size_t)hm.sheet_vertex_offset[0], nv, 0, fv, NULL);
+                for (uint32_t i = 0; i < nv; ++i) { worst = fmax(worst, fabs(fv[i] - c->iso)); mean += fabs(fv[i] - c->iso); }
+                mean /= nv ? nv : 1;
+                // the products' own GPU mesh, as projected by their parts' analytic gradients
+                md_gto_iso_mesh_t hr;
+                ASSERT_TRUE(md_gto_iso_gpu_mesh_read(g.s, &rm, 0, &hr, heap));
+                double rworst = 0.0, rmean = 0.0;
+                const uint32_t rnv = hr.sheet_vertex_count[0];
+                double* rv = (double*)malloc(sizeof(double) * (rnv + 1));
+                md_gto_iso_field_evaluate(ref, hr.position + 3 * (size_t)hr.sheet_vertex_offset[0], rnv, 0, rv, NULL);
+                for (uint32_t i = 0; i < rnv; ++i) { rworst = fmax(rworst, fabs(rv[i] - c->iso)); rmean += fabs(rv[i] - c->iso); }
+                rmean /= rnv ? rnv : 1;
+                free(rv);
+                md_gto_iso_mesh_free(&hr);
+                printf("     GPU: %u vertices (products %u), open edges %u, negative sheet %u | |f - iso| at them, by the products: mean %.1e, max %.1e "
+                       "(the products' mesh: mean %.1e, max %.1e)\n", nv, rm.vertex_count_of[0][0], gm.open_edges, hm.sheet_vertex_count[1], mean, worst, rmean, rworst);
+                EXPECT_EQ(0u, gm.open_edges);
+                EXPECT_EQ(0u, hm.sheet_vertex_count[1]);
+                EXPECT_GT(nv, 100u);
+                EXPECT_LT(fabs((double)nv - (double)rm.vertex_count_of[0][0]), (ki ? 0.01 : 0.03) * rm.vertex_count_of[0][0] + 8.0);
+                // as close to the surface as the products' mesh, but for what the cutoff moves the surface
+                EXPECT_LT(mean, 1.5 * rmean + (ki ? 1.0e-5 : 5.0e-4));
+                EXPECT_LT(worst, 1.5 * rworst + (ki ? 1.0e-4 : 5.0e-3));
+                free(fv);
+                md_gto_iso_mesh_free(&hm);
+                md_gto_iso_gpu_mesh_free(g.s, &gm);
+                md_gto_iso_gpu_mesh_free(g.s, &rm);
+                md_gto_iso_gpu_set_destroy(g.s, set);
+                md_gto_iso_gpu_set_destroy(g.s, rset);
+            }
+            free(pd3); free(pts); free(va); free(vb);
+            md_gto_iso_field_destroy(comp);    // and its densities
+            for (int sp = 0; sp < ns; ++sp) {
+                if (up[sp]) md_gto_gpu_dmat_destroy(g.s, up[sp]);
+                md_gto_dmat_free(&t[sp]);
+            }
+        }
+        md_free(heap, rr, sizeof(double) * rn * rna);
+        md_free(heap, rw, sizeof(double) * rn);
+        iso_lol_src_free(&l);
+    }
+    if (gpu) md_gto_iso_gpu_shutdown();
+    iso_gpu_free(&g);
+}
+
+UTEST(gto_iso_gpu_lib, dform_past_65535_aos) {
+    iso_dens_src_t s;
+    ASSERT_TRUE(iso_dens_src_load(&s, "amide.h5"));
+    iso_dens_prod_t ps;
+    iso_dens_products(&ps, &s, ISO_D_SCF);
+    const size_t na = s.num_ao, nat = s.num_atoms, nsh = s.basis.num_shells, npr = s.basis.num_primitives;
+    double* D = (double*)calloc(na * na, sizeof(double));
+    for (size_t t = 0; t < ps.count; ++t) {
+        const double* a = ps.left + t * na;
+        for (size_t i = 0; i < na; ++i) for (size_t j = 0; j < na; ++j) D[i * na + j] += ps.w[t] * a[i] * a[j];
+    }
+    const size_t N = 65536 / na + 2;
+    const double S = 24.0;      // bohr: a multiple of the cell size below
+    md_gto_basis_t big = {0};
+    big.num_shells = (uint32_t)(N * nsh);
+    big.num_primitives = (uint32_t)(N * npr);
+    big.shells = (md_gto_shell_t*)malloc(sizeof(md_gto_shell_t) * big.num_shells);
+    big.alpha = (float*)malloc(sizeof(float) * big.num_primitives);
+    big.coeff = (float*)malloc(sizeof(float) * big.num_primitives);
+    float* xyz = (float*)malloc(sizeof(float) * 3 * N * nat);
+    for (size_t c = 0; c < N; ++c) {
+        const float sx = (float)(S * (double)(c % 9)), sy = (float)(S * (double)((c / 9) % 9)), sz = (float)(S * (double)(c / 81));
+        for (size_t k = 0; k < nsh; ++k) {
+            md_gto_shell_t sh = s.basis.shells[k];
+            sh.atom_idx += (uint32_t)(c * nat);
+            sh.primitive_offset += (uint32_t)(c * npr);
+            big.shells[c * nsh + k] = sh;
+        }
+        memcpy(big.alpha + c * npr, s.basis.alpha, sizeof(float) * npr);
+        memcpy(big.coeff + c * npr, s.basis.coeff, sizeof(float) * npr);
+        for (size_t i = 0; i < nat; ++i) {
+            xyz[3 * (c * nat + i) + 0] = s.xyz[3 * i + 0] + sx;
+            xyz[3 * (c * nat + i) + 1] = s.xyz[3 * i + 1] + sy;
+            xyz[3 * (c * nat + i) + 2] = s.xyz[3 * i + 2] + sz;
+        }
+    }
+    const size_t nao = md_gto_basis_num_ao(&big);
+    ASSERT_EQ(N * na, nao);
+    ASSERT_GT(nao, (size_t)65535);
+    printf("  amide x %zu: %zu AOs, %u shells\n", N, nao, big.num_shells);
+
+    // the tiles: amide's matrix within a copy, zero across
+    md_gto_dmat_t T;
+    ASSERT_TRUE(md_gto_dmat_init(&T, &(md_gto_dmat_desc_t){ .basis = &big, .atom_xyz = xyz, .cutoff = 1.0e-6, .margin = 1.0 }, md_get_heap_allocator()));
+    ASSERT_TRUE(md_gto_dmat_clear(&T));
+    for (uint32_t I = 0; I < T.nt; ++I) {
+        for (uint64_t e = T.row_ptr[I]; e < T.row_ptr[I + 1]; ++e) {
+            const uint32_t J = T.cols[e];
+            for (uint32_t a = 0; a < 16; ++a) for (uint32_t b = 0; b < 16; ++b) {
+                const int32_t i = T.perm[16 * I + a], j = T.perm[16 * J + b];
+                T.tiles[256 * e + 16 * a + b] = (i >= 0 && j >= 0 && (size_t)i / na == (size_t)j / na) ? D[((size_t)i % na) * na + (size_t)j % na] : 0.0;
+            }
+        }
+    }
+    md_gto_iso_field_t* tf = md_gto_iso_field_create_dmat(&big, xyz, 0, &T, true, md_get_heap_allocator());
+    md_gto_iso_field_t* scf = iso_dens_field(&s, &ps);
+    ASSERT_TRUE(tf && scf);
+
+    // points around amide, and the same around the last copy
+    enum { M = 500 };
+    iso_rng_t rng = {0x65536};
+    double* pd3 = (double*)malloc(sizeof(double) * 3 * M);
+    float* p0 = (float*)malloc(sizeof(float) * 3 * M);
+    float* p1 = (float*)malloc(sizeof(float) * 3 * M);
+    iso_dens_points(pd3, M, &s, &rng);
+    const size_t cl = N - 1;
+    const float shift[3] = { (float)(S * (double)(cl % 9)), (float)(S * (double)((cl / 9) % 9)), (float)(S * (double)(cl / 81)) };
+    for (int i = 0; i < M; ++i) for (int c = 0; c < 3; ++c) { p0[3 * i + c] = (float)pd3[3 * i + c]; p1[3 * i + c] = p0[3 * i + c] + shift[c]; }
+    double* rv = (double*)malloc(sizeof(double) * M);
+    double* rg = (double*)malloc(sizeof(double) * 3 * M);
+    md_gto_iso_field_evaluate(tf, p1, M, 0, rv, rg);
+    float* val = (float*)malloc(sizeof(float) * M);
+    float* grad = (float*)malloc(sizeof(float) * 3 * M);
+    for (int i = 0; i < M; ++i) { val[i] = (float)rv[i]; for (int c = 0; c < 3; ++c) grad[3 * i + c] = (float)rg[3 * i + c]; }
+    {
+        const iso_ev_err_t e = iso_ev_compare(scf, p0, 0, M, val, grad, 3);
+        // the copy's atoms at up to 200 bohr in float: their positions within ~1e-5 bohr, which near a nucleus is this
+        printf("  the last copy from its tiles on the CPU, against amide's products: |df| %.1e rel, |dgrad| %.1e rel\n", e.val / e.fmax, e.grad / e.gmax);
+        EXPECT_LT(e.val, 1.0e-4 * e.fmax + 1.0e-5);
+    }
+
+    iso_gpu_t g;
+    if (!iso_gpu_init(&g)) {
+        iso_gpu_free(&g);
+    } else {
+        md_gto_iso_gpu_initialize(g.dev);
+        md_gto_gpu_dmat_t up = md_gto_gpu_dmat_upload(g.s, &T);
+        ASSERT_TRUE(up != NULL);
+        md_gpu_stream_sync(g.s);
+        md_gto_iso_field_set_gpu_dmat(tf, up);
+        md_gto_iso_field_set_maxima_at_atoms(tf, true);
+        const md_gto_iso_field_t* fl[1] = { tf };
+        md_gto_iso_gpu_set_t* set = md_gto_iso_gpu_set_create(g.s, &big, xyz, 0, fl, 1, md_get_heap_allocator());
+        ASSERT_TRUE(set != NULL);
+        EXPECT_TRUE(set->factorless);
+        ASSERT_TRUE(md_gto_iso_gpu_evaluate(g.s, set, (const uint32_t[]){0}, 1, p1, 0, M, val, grad));
+        // against the same field on the CPU at the same points: what the device's AO indices past 65535 read
+        double dv = 0.0, dg = 0.0, fmx = 0.0, gmx = 0.0;
+        for (int i = 0; i < M; ++i) {
+            fmx = fmax(fmx, fabs(rv[i]));
+            dv = fmax(dv, fabs(rv[i] - (double)val[i]));
+            for (int c = 0; c < 3; ++c) { gmx = fmax(gmx, fabs(rg[3 * i + c])); dg = fmax(dg, fabs(rg[3 * i + c] - (double)grad[3 * i + c])); }
+        }
+        printf("  the last copy on the GPU, against the CPU's tiles: |df| %.1e rel, |dgrad| %.1e rel\n", dv / fmx, dg / gmx);
+        EXPECT_LT(dv, 1.0e-5 * fmx + 1.0e-5);
+        EXPECT_LT(dg, 1.0e-4 * gmx + 1.0e-5);
+
+        // the mesh: N times amide's alone, from amide's tiles in its own set
+        md_gto_dmat_t t1;
+        ASSERT_TRUE(md_gto_dmat_init(&t1, &(md_gto_dmat_desc_t){ .basis = &s.basis, .atom_xyz = s.xyz, .cutoff = 1.0e-6, .margin = 1.0 }, md_get_heap_allocator()));
+        ASSERT_TRUE(md_gto_dmat_build(&t1, ps.left, na, 1, ps.w, ps.count, NULL));
+        md_gto_gpu_dmat_t u1 = md_gto_gpu_dmat_upload(g.s, &t1);
+        md_gpu_stream_sync(g.s);
+        md_gto_iso_field_t* f1 = md_gto_iso_field_create_dmat(&s.basis, s.xyz, 0, &t1, true, md_get_heap_allocator());
+        ASSERT_TRUE(u1 && f1);
+        md_gto_iso_field_set_gpu_dmat(f1, u1);
+        md_gto_iso_field_set_maxima_at_atoms(f1, true);
+        const md_gto_iso_field_t* fl1[1] = { f1 };
+        md_gto_iso_gpu_set_t* set1 = md_gto_iso_gpu_set_create(g.s, &s.basis, s.xyz, 0, fl1, 1, md_get_heap_allocator());
+        ASSERT_TRUE(set1 != NULL);
+        md_gto_iso_gpu_desc_t gd = {.cell_size = 0.4, .project_iterations = 4};
+        gd.iso[0] = 0.1;
+        md_gto_iso_gpu_mesh_t mb, m1;
+        ASSERT_TRUE(md_gto_iso_gpu_extract(g.s, set, &gd, &mb));
+        ASSERT_TRUE(md_gto_iso_gpu_extract(g.s, set1, &gd, &m1));
+        printf("  meshes at 0.1: %u vertices of %zu copies, %u of amide alone (x %zu = %zu)\n", mb.vertex_count_of[0][0], N, m1.vertex_count_of[0][0], N,
+               N * m1.vertex_count_of[0][0]);
+        EXPECT_GT(m1.vertex_count_of[0][0], 100u);
+        EXPECT_LT(fabs((double)mb.vertex_count_of[0][0] - (double)(N * m1.vertex_count_of[0][0])), 0.01 * (double)(N * m1.vertex_count_of[0][0]));
+        md_gto_iso_gpu_mesh_free(g.s, &mb);
+        md_gto_iso_gpu_mesh_free(g.s, &m1);
+        md_gto_iso_gpu_set_destroy(g.s, set1);
+        md_gto_iso_gpu_set_destroy(g.s, set);
+        md_gto_iso_field_destroy(f1);
+        md_gto_gpu_dmat_destroy(g.s, u1);
+        md_gto_gpu_dmat_destroy(g.s, up);
+        md_gto_dmat_free(&t1);
+        md_gto_iso_gpu_shutdown();
+        iso_gpu_free(&g);
+    }
+    free(pd3); free(p0); free(p1); free(rv); free(rg); free(val); free(grad); free(D); free(xyz);
+    free(big.shells); free(big.alpha); free(big.coeff);
+    md_gto_iso_field_destroy(tf);
+    md_gto_iso_field_destroy(scf);
+    md_gto_dmat_free(&T);
+    iso_dens_prod_free(&ps);
+    iso_dens_src_free(&s);
+}
+
 UTEST(gto_iso_gpu_lib, evaluate_job_matches_launch) {
     iso_gpu_t g;
     if (!iso_gpu_init(&g)) { iso_gpu_free(&g); UTEST_SKIP(iso_gpu_no_device()); }
@@ -5173,7 +5729,7 @@ UTEST(gto_iso_gpu_lib, evaluate_job_matches_launch) {
     iso_dens_products(&pd, &s, ISO_D_SCF);
     md_gto_iso_field_t* fields[2] = {
         md_gto_iso_field_create(&s.basis, s.xyz, 0, s.C + (lumo - 1) * s.num_ao, md_get_heap_allocator()),
-        iso_dens_field(&s, &pd, false),
+        iso_dens_field(&s, &pd),
     };
     ASSERT_TRUE(fields[0] && fields[1]);
 
@@ -5465,23 +6021,10 @@ UTEST(gto_iso_gpu_lib, large_density) {
     printf("  %s: %zu atoms, %zu AOs; loaded in %.2f s\n", file, num_atoms, nao, md_tick_to_seconds(md_tick_now() - t0));
     printf("  isosurface GEMMs: " MD_GTO_GPU_GEMM_CORE_REVISION "\n");
 
-    // what viamd does: the field from the occupied orbitals (md_qm_density_orbitals), or with
-    // GTO_ISO_LARGE_MATRIX=1 from the matrix (factorized again)
-    const bool from_matrix = getenv("GTO_ISO_LARGE_MATRIX") && atoi(getenv("GTO_ISO_LARGE_MATRIX")) != 0;
-    t0 = md_tick_now();
-    const md_attribute_t* da = qm_test_attr(&t, MD_STR_LIT("orbital/total/density"));
-    ASSERT_TRUE(da != NULL);
-    double* D = (double*)malloc(sizeof(double) * nao * nao);
-    ASSERT_EQ(md_qm_extract_symmetric_f64(D, nao * nao, &t.sys.attributes, da, md_attribute_slice_all(), NULL), nao);
-    double tr = 0.0;
-    for (size_t i = 0; i < nao; ++i) tr += D[i * nao + i];
-    printf("  density matrix (orbital/total/density): %.2f s (trace %.6g)\n", md_tick_to_seconds(md_tick_now() - t0), tr);
-
+    // what viamd does: the field from the occupied orbitals (md_qm_density_orbitals)
     md_gto_iso_field_t* field = NULL;
     t0 = md_tick_now();
-    if (from_matrix) {
-        field = md_gto_iso_field_create_density(&basis, xyz, 3 * sizeof(float), D, md_get_heap_allocator());
-    } else {
+    {
         double *rows = NULL, *w = NULL;
         size_t na = 0;
         const size_t count = md_qm_density_orbitals(&rows, &w, &na, &t.sys, MD_STR_LIT("orbital/total/density"), md_get_heap_allocator());
@@ -5499,8 +6042,7 @@ UTEST(gto_iso_gpu_lib, large_density) {
     md_gto_iso_field_set_maxima_at_atoms(field, true);
     md_gto_iso_field_info_t fi;
     md_gto_iso_field_info(&fi, field);
-    printf("  field (%s): %.2f s, %u functions, split %d, residual %g\n", from_matrix ? "matrix" : "orbitals", md_tick_to_seconds(md_tick_now() - t0), fi.num_functions, (int)fi.split, fi.residual);
-    free(D);
+    printf("  field (orbitals): %.2f s, %u functions\n", md_tick_to_seconds(md_tick_now() - t0), fi.num_functions);
 
     iso_gpu_t g;
     if (!iso_gpu_init(&g)) { iso_gpu_free(&g); UTEST_SKIP(iso_gpu_no_device()); }

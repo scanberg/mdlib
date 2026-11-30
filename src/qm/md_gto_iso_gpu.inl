@@ -16,7 +16,7 @@
 #include <gto_iso_gpu_shaders.inl>
 
 // BENCHMARK (temporary, branch gto-iso-gpu-opt): which round of changes this is, in every profile report
-#define ISOG_REVISION "r46 (composite fields: LOL, ELF from their parts; r45: lattices to 1024 bricks a side)"
+#define ISOG_REVISION "r56 (LOL and ELF of tiles in the D form: iso_dloc_corners, iso_dloc_vertices; r55: the D form past 65535 AOs; r54: densities given as their tiles alone, md_gto_iso_field_create_dmat: the D form only, from their tiles on the device; r53: the D form one kernel pair: eight waves, the lookups staged (r51's 3); r52: the octree D form's row AO clamped; r50: no factorization slack, densities as products only; r49: a density's tiles given with its field: read where they are as the set's only matrix, else copied; r47: the D form in tiles only)"
 
 typedef struct isog_shell_t {        // mirrors IsoShell
     md_gpu_float4 c;
@@ -26,7 +26,7 @@ typedef struct isog_shell_t {        // mirrors IsoShell
 
 typedef struct isog_field_t {        // mirrors IsoField
     float    iso;
-    float    slack;
+    float    _pad;
     uint32_t term_off;
     uint32_t term_count;
 } isog_field_t;
@@ -57,7 +57,7 @@ typedef struct isog_args_t {         // mirrors IsoArgs
     md_gpu_addr_t scan;
     md_gpu_addr_t bstate;
     uint32_t group_base, grid_max;
-    uint32_t dsparse, dm_nt, dm_pool, _pad2;
+    uint32_t _pad1, dm_nt, dm_pool, _pad2;
     md_gpu_addr_t dm_tao, dm_map, dm_rows;
     md_gpu_addr_t pts, pval;
     uint32_t pts_stride, pts_field, _pad3, _pad4;
@@ -80,6 +80,7 @@ enum {
     ISOG_K_DROWS,
     ISOG_K_PLOAD, ISOG_K_PSTORE,
     ISOG_K_COMP_CORNERS, ISOG_K_COMP_VERTS,
+    ISOG_K_DLOC_CORN, ISOG_K_DLOC_VERT,
     ISOG_K_COUNT
 };
 
@@ -114,7 +115,7 @@ static int isog_eval_eps_exp = 6;
 //   GTO_ISO_DFORM=1           sets of densities: corners and vertices as phi^T D phi over the AOs reaching each
 //                             group, D from the fields' terms (iso_dcorners, iso_deval). Sets of more functions
 //                             than the factored kernels hold (1024) use it regardless; else it is slower than the
-//                             factored GEMM (C60 density) (default 0)
+//                             factored GEMM (at 110-269 AOs 2.2-2.5x on a GTX 1060, r51) (default 0)
 static int isog_dform = 0;
 //   GTO_ISO_FLOOD=0|1|2       APPROXIMATE: the corners from seeds and a flood instead of every brick the octree
 //                             keeps. The bricks' corners are evaluated first; one whose corners straddle an iso
@@ -134,10 +135,6 @@ static int isog_flood_atoms = 1;
 //   GTO_ISO_CHUNKS=n          TEST: the corner and vertex launches in n chunks, each followed by a progress marker
 //                             (default 0: as many as the octree's time suggests, 1 when it was quick)
 static int isog_chunks = 0;
-//   GTO_ISO_DSPARSE=0         TEST: the D form's matrices dense, made on the host (num_ao^2 floats each: 371 MB for a
-//                             protein of 9636 AOs, and its product C W C^T seconds of the CPU), rather than in tiles
-//                             of the AO pairs that meet (md_gto_gpu_dmat), built on the device (default 1)
-static int isog_dsparse = 1;
 //   GTO_ISO_READBACK_SHORT=1  TEST: the first readback copies no triangles, so that the second one does (default 0)
 static int isog_readback_short = 0;
 //   GTO_ISO_FN_CAP=n          TEST: fewer functions than the factored kernels hold (ISOG_FN_CAP), to exercise the sets
@@ -172,8 +169,6 @@ void md_gto_iso_gpu_initialize(md_gpu_device_t device) {
     if (e && e[0]) isog_flood_atoms = atoi(e);
     e = getenv("GTO_ISO_CHUNKS");
     if (e && e[0]) isog_chunks = atoi(e);
-    e = getenv("GTO_ISO_DSPARSE");
-    if (e && e[0]) isog_dsparse = atoi(e);
     // Read here, with the others, and not on an extraction's first use: extractions run on any thread
     isog_readback_short = getenv("GTO_ISO_READBACK_SHORT") != NULL;
     isog_fn_cap = ISOG_FN_CAP;
@@ -258,6 +253,8 @@ static bool isog_kernels_make(void) {
         md_shader_gto_iso_gpu_iso_points_store_kernel(),
         md_shader_gto_iso_gpu_iso_comp_corners_kernel(),
         md_shader_gto_iso_gpu_iso_comp_vertices_kernel(),
+        md_shader_gto_iso_gpu_iso_dloc_corners_kernel(),
+        md_shader_gto_iso_gpu_iso_dloc_vertices_kernel(),
     };
     for (int i = 0; i < ISOG_K_COUNT; ++i) {
         if (!isog_k[i]) isog_k[i] = md_gpu_kernel_create(isog_device, &d[i]);
@@ -289,15 +286,15 @@ void md_gto_iso_gpu_shutdown(void) {
 
 struct md_gto_iso_gpu_set_t {
     md_gpu_mem_t shells, prims, crit, ao_nrm, ao_ijk, C, terms, fn_tail, wts, dmat, fdmat, drs, dprop;
-    md_gpu_mem_t dm_tao, dm_map, dm_rows;   // dsparse: the pattern the matrices are in (md_gto_gpu_dmat_view)
-    uint32_t     dsparse, dm_nt, dm_pool;   // dm_pool: floats per matrix
+    md_gpu_mem_t dm_tao, dm_map, dm_rows;   // the pattern the matrices' tiles are in (md_gto_gpu_dmat_view)
+    uint32_t     dm_nt, dm_pool;            // dm_pool: floats per matrix
+    bool         dm_borrowed;               // dmat, dm_tao and dm_map are a given dmat's (its only matrix), not the set's
     uint32_t     num_shells, num_ao, num_fn, fn_stride, num_fields;
     bool         orbitals_only;     // every field one function, one linear term: iso_eval_orbital
     bool         canon;             // every term w a, w a^2 or w a b (a even, b = a + 1): wts holds them per column
     uint32_t     num_dmat;          // > 0: every field a density, as phi^T D phi: dmat (one per distinct field), fdmat
     bool         factorless;        // more functions than the factored kernels hold: the D form only
     double       d_sraw[MD_GTO_ISO_GPU_MAX_FIELDS];    // per matrix: sum of |D| (without the AO normalization)
-    float        d_slack[MD_GTO_ISO_GPU_MAX_FIELDS];   // its field's slack
     bool         d_psd[MD_GTO_ISO_GPU_MAX_FIELDS];     // positive semidefinite (every term w a^2, w >= 0)
     isog_field_t fields[MD_GTO_ISO_GPU_MAX_FIELDS];    // iso filled in per extraction
     iso_field_t  host[MD_GTO_ISO_GPU_MAX_FIELDS];         // shallow copies for the root box (their tails): the fields outlive the set
@@ -344,7 +341,7 @@ static bool isog_set_dprop(md_gpu_stream_t stream, md_gto_iso_gpu_set_t* set, do
         pr[u].x = isog_f32_up(4.0 * eps * eps * set->d_sraw[u] * (1.0 + 1.0e-6));
         pr[u].y = isog_f32_up(4.0 * eps * (1.0 + 1.0e-6));
         pr[u].z = set->d_psd[u] ? 1.0f : 0.0f;
-        pr[u].w = set->d_slack[u];
+        pr[u].w = 0.0f;
     }
     return md_gpu_upload(stream, set->dprop.gpu, pr, sizeof(md_gpu_float4) * set->num_dmat);
 }
@@ -393,8 +390,9 @@ static bool isog_density_squares(const iso_density_t* d) {
     return true;
 }
 
-// Positive semidefinite: every term a square with w >= 0
+// Positive semidefinite: every term a square with w >= 0 (a density given as its tiles: as its maker said)
 static bool isog_density_psd(const iso_density_t* d) {
+    if (d->dmat) return d->psd;
     for (int t = 0; t < d->num_terms; ++t) if (d->terms[t].a != d->terms[t].b || d->terms[t].w < 0.0) return false;
     return true;
 }
@@ -441,49 +439,96 @@ static bool isog_density_square_rows(md_temp_scope_t temp, const iso_density_t* 
     return true;
 }
 
-// A density's matrix from its terms, D = sum_t w_t sym(a_t b_t^T), into Dd (num_ao^2): every term as
-// squares (isog_density_square_rows) through the blocked product md_gto_density_from_orbitals. An SCF
-// density from its orbitals is num_occ squares, which a plain loop over the terms would take num_occ
-// passes over the whole matrix for. False when out of memory.
-//
-// On the calling thread: md_gto_iso_gpu_set_create takes no executor. This is the dense fallback only, for when the
-// tiles cannot be made (isog_dmat_tiles) or GTO_ISO_DSPARSE=0; the tiles are built on the device.
-static bool isog_dmat_from_terms(double* Dd, const iso_density_t* d) {
-    const size_t na = (size_t)d->num_ao, nf = (size_t)d->num_fn;
-    md_temp_scope_t temp = md_temp_begin();
-    bool ok = false;
-    if (isog_density_squares(d)) {
-        const double* w = isog_density_column_weights(temp, d);
-        ok = w && md_gto_density_from_orbitals(Dd, d->C, 1, nf, w, nf, na, NULL);
-    } else {
-        double *rows, *w;
-        size_t nr;
-        ok = isog_density_square_rows(temp, d, na, &rows, &w, &nr) && md_gto_density_from_orbitals(Dd, rows, na, 1, w, nr, na, NULL);
-    }
-    md_temp_end(temp);
-    return ok;
+// A density's tiles on the device that the set may take (md_gto_iso_field_set_gpu_dmat): of this basis, holding at the
+// atoms' places (its pattern), made for the cutoff the set's AO lists are for or a tighter one. Its cutoff's exponent
+// into out_eps_exp (rounded down: a cutoff between two powers of ten counts as the looser).
+static bool isog_hint_usable(md_gto_gpu_dmat_t hint, size_t nao, const float* atom_xyz, size_t atom_xyz_stride, int* out_eps_exp) {
+    if (!hint) return false;
+    md_gto_gpu_dmat_info_t hi;
+    md_gto_gpu_dmat_info(&hi, hint);
+    if (hi.num_ao != nao || !(hi.cutoff > 0.0) || !md_gto_gpu_dmat_pattern_valid(hint, atom_xyz, atom_xyz_stride)) return false;
+    const int e = (int)floor(-log10(hi.cutoff) + 1.0e-9);
+    if (e < isog_eval_eps_exp) return false;
+    *out_eps_exp = e;
+    return true;
 }
 
-// The D form's matrices in tiles of the AO pairs that meet (md_gto_gpu_dmat), one pattern for all, built on the device
-// from each density's functions, or uploaded from the matrix it was made of: set->dmat holds num_dmat pools of
-// set->dm_pool floats, set->dm_tao and set->dm_map the pattern. Per field its matrix into fdm, and the matrices'
-// properties (d_psd, d_slack; d_sraw with the row sums, isog_dmat_rows). False, with nothing kept, where md_gto
-// cannot (md_gto_gpu_initialize not called, out of memory): the matrices are then made dense.
+// The D form's matrices in tiles of the AO pairs that meet (md_gto_gpu_dmat), one pattern for all: set->dmat holds
+// num_dmat pools of set->dm_pool floats, set->dm_tao and set->dm_map the pattern. The pattern is that of the first
+// density given its tiles (md_gto_iso_field_set_gpu_dmat, isog_hint_usable), and any other density's is built on the
+// device from its functions into it; with none given, a pattern of the set's own for the cutoff the extraction's AO
+// lists are for. The given tiles are read where they are when they are the set's only matrix (dm_borrowed: no copy of
+// a density in device memory), and copied into the set's pools beside others. A density given as its tiles
+// (md_gto_iso_field_create_dmat) has no functions to build from: its tiles on the device are the set's pattern (they
+// are taken first), or copied where they are in that same pattern (md_gto_gpu_dmat_same_pattern); else false (logged). Per field its matrix into fdm, the matrices' properties (d_psd;
+// d_sraw with the row sums, isog_dmat_rows), and the cutoff the tiles are for (dm_eps_exp). False, with
+// nothing kept, where md_gto cannot (md_gto_gpu_initialize not called, out of memory): the set then has no D form.
 static bool isog_dmat_tiles(md_gto_iso_gpu_set_t* set, md_gpu_stream_t stream, const md_gto_basis_t* basis, const float* atom_xyz, size_t atom_xyz_stride,
                             const md_gto_iso_field_t* const* fields, uint32_t num_fields, const int* first_of, uint32_t* fdm, uint32_t num_dmat) {
-    // for the cutoff the extraction's AO lists are for (isog_set_eps), plus a margin for their different radii
+    const md_tick_t t0 = md_tick_now();
+    const size_t num_ao = md_gto_basis_num_ao(basis);
+    md_gto_gpu_dmat_t hint = NULL;
+    int eps_exp = isog_eval_eps_exp;
+    // the densities given as tiles first: theirs are on the device or nowhere
+    uint32_t hint_k = 0;
+    for (uint32_t k = 0; k < num_fields; ++k) {
+        const iso_density_t* d = fields[k]->f.dens;
+        if (first_of[k] != (int)k || !d || !d->dmat) continue;
+        int e = isog_eval_eps_exp;
+        if (!isog_hint_usable(fields[k]->gpu_dmat, num_ao, atom_xyz, atom_xyz_stride, &e)) {
+            MD_LOG_ERROR("md_gto_iso_gpu_set_create: field %u, a density given as its tiles, has no tiles on the device for these atom positions and "
+                         "the AO cutoff 1e-%d (md_gto_iso_field_set_gpu_dmat)", k, isog_eval_eps_exp);
+            return false;
+        }
+        if (!hint) {
+            hint = fields[k]->gpu_dmat;
+            hint_k = k;
+            eps_exp = e;
+        } else if (!md_gto_gpu_dmat_same_pattern(fields[k]->gpu_dmat, hint)) {
+            MD_LOG_ERROR("md_gto_iso_gpu_set_create: field %u, a density given as its tiles, is in another pattern than field %u's", k, hint_k);
+            return false;
+        }
+    }
+    for (uint32_t k = 0; k < num_fields && !hint; ++k) {
+        if (first_of[k] == (int)k && isog_hint_usable(fields[k]->gpu_dmat, num_ao, atom_xyz, atom_xyz_stride, &eps_exp)) hint = fields[k]->gpu_dmat;
+    }
+    // the others' builds: in the given tiles' pattern, or for the cutoff the extraction's AO lists are for (isog_set_eps)
+    // plus a margin for their different radii
     const md_gto_gpu_dmat_desc_t desc = {
         .basis = basis, .atom_xyz = atom_xyz, .atom_xyz_stride = atom_xyz_stride,
         .cutoff = pow(10.0, -(double)isog_eval_eps_exp), .margin = ISOG_DMAT_MARGIN,
     };
-    const md_tick_t t0 = md_tick_now();
-    md_gto_gpu_dmat_t dm = md_gto_gpu_dmat_create(stream, &desc);
-    if (!dm) return false;
+    uint32_t num_built = 0;     // what is built from its functions (a tiles field's are copied)
+    for (uint32_t k = 0; k < num_fields; ++k) {
+        num_built += first_of[k] == (int)k && (!hint || fields[k]->gpu_dmat != hint) && !(fields[k]->f.dens && fields[k]->f.dens->dmat);
+    }
+    md_gto_gpu_dmat_t dm = NULL;
+    if (num_built) {
+        dm = hint ? md_gto_gpu_dmat_create_like(stream, hint) : md_gto_gpu_dmat_create(stream, &desc);
+        if (!dm) return false;
+    }
     const double t_pattern = md_tick_to_milliseconds(md_tick_now() - t0);
-    md_gto_gpu_dmat_view_t v;
-    md_gto_gpu_dmat_view(&v, dm);
+    md_gto_gpu_dmat_view_t v, vh;
+    md_gto_gpu_dmat_view(&v, dm ? dm : hint);
+    md_gto_gpu_dmat_view(&vh, hint);
     const size_t nao = v.num_ao;
     const size_t pool = 256 * (size_t)MD_MAX(1, v.num_tiles);
+    if (hint && num_dmat == 1 && !dm) {
+        // the given tiles are the set's only matrix: read where they are
+        for (uint32_t k = 0; k < num_fields; ++k) fdm[k] = 0;
+        const uint32_t k0 = (uint32_t)first_of[0];
+        set->dmat.gpu = vh.tiles;
+        set->dm_tao.gpu = vh.tao;
+        set->dm_map.gpu = vh.map;
+        set->dm_borrowed = true;
+        set->d_psd[0] = isog_density_psd(fields[k0]->f.dens);
+        set->dm_nt = vh.nt;
+        set->dm_pool = (uint32_t)pool;
+        set->dm_eps_exp = eps_exp;
+        MD_LOG_DEBUG("md_gto_iso_gpu_set_create: its density's tiles as given, %llu of %llu tile pairs (%.1f MB), read where they are",
+                     (unsigned long long)vh.num_tiles, (unsigned long long)vh.nt * (vh.nt + 1) / 2, sizeof(float) * pool / 1.0e6);
+        return true;
+    }
     bool ok = pool * num_dmat < (size_t)UINT32_MAX;
     if (ok) {
         set->dmat   = md_gpu_malloc(stream, MD_GPU_MEM_DEVICE, sizeof(float) * pool * num_dmat);
@@ -498,39 +543,42 @@ static bool isog_dmat_tiles(md_gto_iso_gpu_set_t* set, md_gpu_stream_t stream, c
         if (first_of[k] != (int)k) { fdm[k] = fdm[first_of[k]]; continue; }
         const md_gto_iso_field_t* fk = fields[k];
         const iso_density_t* d = fk->f.dens;
-        md_temp_scope_t temp = md_temp_begin();     // the build's inputs: md_gto_gpu_dmat_build* consumes them before returning
-        if (fk->dmat && fk->dmat_dim == nao) {
-            // the matrix the field was made from: floats, which md_gto_gpu_dmat_set_matrix takes as doubles
-            double* Dd = md_temp_alloc_array(temp, double, nao * nao + 1);
-            if (Dd) for (size_t e = 0; e < nao * nao; ++e) Dd[e] = fk->dmat[e];
-            ok = Dd && md_gto_gpu_dmat_set_matrix(stream, dm, Dd);
-        } else if (isog_density_squares(d)) {
-            const double* w = isog_density_column_weights(temp, d);
-            ok = w && md_gto_gpu_dmat_build_columns(stream, dm, d->C, (size_t)d->num_fn, w, (size_t)d->num_fn);
+        if (hint && fk->gpu_dmat == hint) {
+            ok = md_gpu_copy(stream, set->dmat.gpu + sizeof(float) * pool * u, vh.tiles, sizeof(float) * pool);
+        } else if (d && d->dmat) {
+            // given as tiles in the hint's pattern (checked above): theirs as they are
+            md_gto_gpu_dmat_view_t vk;
+            md_gto_gpu_dmat_view(&vk, fk->gpu_dmat);
+            ok = vk.num_tiles == vh.num_tiles && md_gpu_copy(stream, set->dmat.gpu + sizeof(float) * pool * u, vk.tiles, sizeof(float) * pool);
         } else {
-            double *rows, *w;
-            size_t nr;
-            ok = isog_density_square_rows(temp, d, nao, &rows, &w, &nr) && md_gto_gpu_dmat_build(stream, dm, rows, w, nr);
+            md_temp_scope_t temp = md_temp_begin();     // the build's inputs: md_gto_gpu_dmat_build* consumes them before returning
+            if (isog_density_squares(d)) {
+                const double* w = isog_density_column_weights(temp, d);
+                ok = w && md_gto_gpu_dmat_build_columns(stream, dm, d->C, (size_t)d->num_fn, w, (size_t)d->num_fn);
+            } else {
+                double *rows, *w;
+                size_t nr;
+                ok = isog_density_square_rows(temp, d, nao, &rows, &w, &nr) && md_gto_gpu_dmat_build(stream, dm, rows, w, nr);
+            }
+            md_temp_end(temp);
+            ok = ok && md_gpu_copy(stream, set->dmat.gpu + sizeof(float) * pool * u, v.tiles, sizeof(float) * pool);
         }
-        md_temp_end(temp);
-        ok = ok && md_gpu_copy(stream, set->dmat.gpu + sizeof(float) * pool * u, v.tiles, sizeof(float) * pool);
         set->d_psd[u] = isog_density_psd(d);
-        set->d_slack[u] = isog_f32_up(d->slack);
         fdm[k] = u++;
     }
-    md_gto_gpu_dmat_destroy(stream, dm);    // stream-ordered: after the copies
+    if (dm) md_gto_gpu_dmat_destroy(stream, dm);    // stream-ordered: after the copies
     if (!ok || u != num_dmat) {
         md_gpu_free(stream, set->dmat.gpu); md_gpu_free(stream, set->dm_tao.gpu); md_gpu_free(stream, set->dm_map.gpu);
         set->dmat = set->dm_tao = set->dm_map = (md_gpu_mem_t){0};
-        MD_LOG_DEBUG("md_gto_iso_gpu_set_create: the matrices in tiles could not be made; dense");
+        MD_LOG_DEBUG("md_gto_iso_gpu_set_create: the matrices in tiles could not be made; no D form");
         return false;
     }
-    set->dsparse = 1;
     set->dm_nt = v.nt;
     set->dm_pool = (uint32_t)pool;
-    MD_LOG_DEBUG("md_gto_iso_gpu_set_create: %u matrices in tiles, %llu of %llu tile pairs (%.1f MB each); the pattern %.1f ms, the builds' host part %.1f ms",
-                 num_dmat, (unsigned long long)v.num_tiles, (unsigned long long)v.nt * (v.nt + 1) / 2, sizeof(float) * pool / 1.0e6, t_pattern,
-                 md_tick_to_milliseconds(md_tick_now() - t0) - t_pattern);
+    set->dm_eps_exp = hint ? eps_exp : isog_eval_eps_exp;
+    MD_LOG_DEBUG("md_gto_iso_gpu_set_create: %u matrices in tiles (%u given, %u built), %llu of %llu tile pairs (%.1f MB each); the pattern %.1f ms, the builds' host part %.1f ms",
+                 num_dmat, num_dmat - num_built, num_built, (unsigned long long)v.num_tiles, (unsigned long long)v.nt * (v.nt + 1) / 2, sizeof(float) * pool / 1.0e6,
+                 t_pattern, md_tick_to_milliseconds(md_tick_now() - t0) - t_pattern);
     return true;
 }
 
@@ -551,7 +599,6 @@ static bool isog_dmat_rows(md_gto_iso_gpu_set_t* set, md_gpu_stream_t stream) {
     memset(&a, 0, sizeof(a));
     a.num_ao = n;
     a.num_dmat = nm;
-    a.dsparse = 1;
     a.dm_nt = set->dm_nt;
     a.dm_pool = set->dm_pool;
     a.dmat = set->dmat.gpu;
@@ -592,7 +639,6 @@ typedef struct isog_comp_build_t {
     iso_term_t* terms;
     uint32_t    num_terms;
     uint32_t    term_off[MD_GTO_ISO_GPU_MAX_FIELDS], term_count[MD_GTO_ISO_GPU_MAX_FIELDS];
-    double      slack[MD_GTO_ISO_GPU_MAX_FIELDS];
 } isog_comp_build_t;
 
 static void isog_comp_free(isog_comp_build_t* cb) {
@@ -616,7 +662,6 @@ static const char* isog_comp_layout(isog_comp_build_t* cb, const iso_composite_t
         const iso_density_t* t = c->tau[s]->dens;
         if ((uint32_t)r->num_ao != nar || (uint32_t)t->num_ao != nat || r->num_ao_shells != r0->num_ao_shells || t->num_ao_shells != t0->num_ao_shells)
             return "the spins' densities are over different bases";
-        if (c->kind == ISO_COMP_ELF && (r->slack != 0.0 || t->slack != 0.0)) return "a density with a factorization's slack (ELF takes products)";
     }
     const uint32_t K = c->kind == ISO_COMP_ELF ? 5u : 2u;
     cb->num_fields = 1u + K * (uint32_t)c->num_spins;
@@ -645,7 +690,7 @@ static const char* isog_comp_layout(isog_comp_build_t* cb, const iso_composite_t
     // column j over the union from function fn of density d, whose AOs start at row ao0
     #define ISOG_COL(j, d, fn, ao0) do { for (int i_ = 0; i_ < (d)->num_ao; ++i_) cb->C[(size_t)((ao0) + i_) * ncol + (j)] = (d)->C[(size_t)i_ * (d)->num_fn + (fn)]; } while (0)
     uint32_t col = 0, nt = 0;
-    cb->term_off[0] = 0; cb->term_count[0] = 0; cb->slack[0] = 0.0;
+    cb->term_off[0] = 0; cb->term_count[0] = 0;
     for (int s = 0; s < c->num_spins; ++s) {
         const iso_density_t* r = c->rho[s]->dens;
         const iso_density_t* t = c->tau[s]->dens;
@@ -670,7 +715,6 @@ static const char* isog_comp_layout(isog_comp_build_t* cb, const iso_composite_t
                     else cb->terms[nt++] = (iso_term_t){2.0 * w, c0 + 2 * (int)(p - 2), c0 + 2 * (int)(p - 2) + 1};
                 }
                 cb->term_count[f + p] = nt - cb->term_off[f + p];
-                cb->slack[f + p] = 0.0;
             }
         } else {
             const iso_density_t* part[2] = {r, t};
@@ -684,7 +728,6 @@ static const char* isog_comp_layout(isog_comp_build_t* cb, const iso_composite_t
                     cb->terms[nt++] = (iso_term_t){tm->w, (int)col + tm->a, tm->b < 0 ? -1 : (int)col + tm->b};
                 }
                 cb->term_count[f + p] = nt - cb->term_off[f + p];
-                cb->slack[f + p] = d->slack;
                 col += (uint32_t)d->num_fn;
             }
         }
@@ -754,7 +797,6 @@ static const char* isog_set_build(md_gto_iso_gpu_set_t* set, md_gpu_stream_t str
                 terms[nt++] = g;
             }
             set->fields[k].term_count = cb->term_count[k];
-            set->fields[k].slack = isog_f32_up(cb->slack[k]);
         }
         f0 = cb->ncol;
     }
@@ -766,7 +808,7 @@ static const char* isog_set_build(md_gto_iso_gpu_set_t* set, md_gpu_stream_t str
         f0 = (f0 + align) & ~align;
         set->fields[k].term_off = (uint32_t)nt;
         if (fk->f.dens && factorless) {
-            set->fields[k].slack = isog_f32_up(fk->f.dens->slack);    // no functions, no terms
+            // no functions, no terms
         } else if (fk->f.dens) {
             const iso_density_t* d = fk->f.dens;
             for (uint32_t i = 0; i < nao; ++i) for (int j = 0; j < d->num_fn; ++j) C[(size_t)i * stride + f0 + j] = (float)d->C[(size_t)i * d->num_fn + j];
@@ -776,7 +818,6 @@ static const char* isog_set_build(md_gto_iso_gpu_set_t* set, md_gpu_stream_t str
                 if (tm->b >= 0 && (g.a / 64u) != (g.b / 64u)) return "a pair term spans two tiles of 64 functions";   // the epilogue sees one tile
                 terms[nt++] = g;
             }
-            set->fields[k].slack = isog_f32_up(d->slack);
             f0 += (uint32_t)d->num_fn;
         } else {
             for (uint32_t i = 0; i < nao; ++i) C[(size_t)i * stride + f0] = (float)fk->coeff[i];
@@ -840,61 +881,17 @@ static const char* isog_set_build(md_gto_iso_gpu_set_t* set, md_gpu_stream_t str
     }
     MD_ASSERT(np == num_prims && nc == num_crit);
 
-    // the densities as matrices (dform): D = sum of the terms' symmetrized products, times the AO
-    // normalizations, one per distinct field; when every field is a density of products (no linear
-    // terms) and the local lists of the kernels hold every shell
+    // the densities as matrices (dform): D = sum of the terms' symmetrized products, in tiles, one per distinct field;
+    // when every field is a density of products (no linear terms) and the local lists of the kernels hold every shell
     uint32_t num_dmat = 0;
     uint32_t fdm[MD_GTO_ISO_GPU_MAX_FIELDS] = {0};
     bool dform = dform_ok;
     for (uint32_t k = 0; k < num_fields && dform; ++k) if (first_of[k] == (int)k) num_dmat++;
-    // in tiles of the AO pairs that meet, built on the device (isog_dmat_tiles); dense on the host where that fails
-    const bool dsparse = dform && isog_dsparse && isog_dmat_tiles(set, stream, basis, atom_xyz, atom_xyz_stride, fields, num_fields, first_of, fdm, num_dmat);
-    set->dm_eps_exp = dsparse ? isog_eval_eps_exp : 0;
-    float* Dm = NULL;
-    float* Rs = NULL;
-    if (dform && !dsparse) {
-        Dm = md_temp_alloc_array(temp, float, (size_t)num_dmat * nao * nao + 1);
-        Rs = md_temp_alloc_array(temp, float, (size_t)num_dmat * nao + 1);
-        double* Dd = md_temp_alloc_array(temp, double, (size_t)nao * nao + 1);
-        uint32_t u = 0;
-        for (uint32_t k = 0; k < num_fields && Dm && Rs && Dd; ++k) {
-            if (first_of[k] != (int)k) { fdm[k] = fdm[first_of[k]]; continue; }
-            const md_gto_iso_field_t* fk = fields[k];
-            const iso_density_t* d = fk->f.dens;
-            if (fk->dmat && fk->dmat_dim == nao) {
-                // the matrix the field was made from
-                for (size_t e = 0; e < (size_t)nao * nao; ++e) Dd[e] = fk->dmat[e];
-            } else if (!isog_dmat_from_terms(Dd, d)) {
-                break;      // out of memory: u stays short of num_dmat
-            }
-            // with the AO normalizations (the kernels' AO values leave them out); the octree's tails:
-            // per AO the sum of |D| over the other AOs (each below eps over a box that drops it), and
-            // the sum of |D| without normalizations
-            float* out = Dm + (size_t)u * nao * nao;
-            double sraw = 0.0;
-            for (uint32_t i = 0; i < nao; ++i) {
-                double rs = 0.0;
-                for (uint32_t j = 0; j < nao; ++j) {
-                    const double v = Dd[(size_t)i * nao + j];
-                    const float  g = (float)(v * nrm[i] * nrm[j]);
-                    out[(size_t)i * nao + j] = g;
-                    sraw += fabs(v);
-                    rs += fabs((double)g) / fmax(fabs((double)nrm[j]), 1e-300);
-                }
-                Rs[(size_t)u * nao + i] = isog_f32_up(rs * (1.0 + 1.0e-6));
-            }
-            set->d_sraw[u] = sraw;
-            set->d_psd[u] = isog_density_psd(d);
-            set->d_slack[u] = isog_f32_up(d->slack);
-            fdm[k] = u++;
-        }
-        if (u < num_dmat) {     // Dm, Rs or Dd not had, or a matrix's scratch
-            MD_LOG_DEBUG("md_gto_iso_gpu_set_create: out of memory for the D form's dense matrices (%u of %u x %u)", num_dmat, nao, nao);
-            dform = false;
-        }
-    }
+    // in tiles of the AO pairs that meet, built on the device (isog_dmat_tiles); where they cannot be made, no D form
+    if (dform && !isog_dmat_tiles(set, stream, basis, atom_xyz, atom_xyz_stride, fields, num_fields, first_of, fdm, num_dmat)) dform = false;
     if (!dform) num_dmat = 0;
-    if (factorless && !num_dmat) return "more functions than the factored kernels hold, and the D form's matrices could not be made";
+    if (!num_dmat) set->dm_eps_exp = 0;
+    if (factorless && !num_dmat) return "the D form's matrices could not be made, which a set of more functions than the factored kernels hold, or with a density given as its tiles, needs";
 
     // per function column: the sum of |C| (the tails for the shells a box drops: isog_set_eps), and the
     // first tails, for the radii above (1e-10)
@@ -919,10 +916,6 @@ static const char* isog_set_build(md_gto_iso_gpu_set_t* set, md_gpu_stream_t str
     ISOG_UP(terms,   terms, sizeof(isog_term_t) * num_terms);
     ISOG_UP(fn_tail, tail,  sizeof(float) * stride);
     ISOG_UP(wts,     W,     sizeof(float) * (size_t)num_fields * 3 * stride);
-    if (num_dmat && !dsparse) {
-        ISOG_UP(dmat, Dm, sizeof(float) * (size_t)num_dmat * nao * nao);
-        ISOG_UP(drs,  Rs, sizeof(float) * (size_t)num_dmat * nao);
-    }
     if (num_dmat) {
         ISOG_UP(fdmat, fdm, sizeof(fdm));
         set->dprop = md_gpu_malloc(stream, MD_GPU_MEM_DEVICE, sizeof(md_gpu_float4) * MD_GTO_ISO_GPU_MAX_FIELDS);
@@ -931,7 +924,7 @@ static const char* isog_set_build(md_gto_iso_gpu_set_t* set, md_gpu_stream_t str
 #undef ISOG_UP
     set->num_dmat = num_dmat;
     // the tiles' row sums (drs, and d_sraw), with the AO normalizations above
-    if (num_dmat && dsparse && !isog_dmat_rows(set, stream)) return "the D form's row sums could not be made";
+    if (num_dmat && !isog_dmat_rows(set, stream)) return "the D form's row sums could not be made";
     if (!isog_set_dprop(stream, set, 1.0e-10)) return "out of device memory";     // the radii above are for 1e-10
 
     // per shell, the largest coefficient of its AOs over the set's functions (orbitals: coefficient screening)
@@ -948,6 +941,34 @@ static const char* isog_set_build(md_gto_iso_gpu_set_t* set, md_gpu_stream_t str
         }
     }
     return NULL;
+}
+
+// A set of one composite field (LOL, ELF) of densities given as their tiles: a set of the densities in the D form,
+// spin s's as fields 1 + s K .. 1 + s K + K - 1 (K = 2, LOL: rho, tau; 5, ELF: rho, tau, grad rho), each part made of
+// its spin's tiles by the localization kernels (iso_dloc_corners, iso_dloc_vertices), field 0 the composite (its
+// root box the composite's: iso_composite_surface_box). The densities need their tiles on the device
+// (md_gto_iso_field_set_gpu_dmat), both spins in one pattern.
+static md_gto_iso_gpu_set_t* isog_set_create_comp_dmat(md_gpu_stream_t stream, const md_gto_iso_field_t* field, struct md_allocator_i* alloc) {
+    const iso_composite_t* c = field->f.comp;
+    const uint32_t K = c->kind == ISO_COMP_ELF ? 5u : 2u, ns = (uint32_t)c->num_spins;
+    const md_gto_iso_field_t* parts[MD_GTO_ISO_GPU_MAX_FIELDS];
+    parts[0] = c->owned[0];
+    for (uint32_t s = 0; s < ns; ++s) for (uint32_t k = 0; k < K; ++k) parts[1 + s * K + k] = c->owned[2 * s];
+    const iso_density_t* d = c->rho[0]->dens;
+    md_gto_iso_gpu_set_t* set = md_gto_iso_gpu_set_create(stream, &d->dbasis, d->dxyz, 0, parts, 1 + K * ns, alloc);
+    if (!set) return NULL;
+    if (!set->factorless || set->num_dmat != ns) {
+        MD_LOG_ERROR("md_gto_iso_gpu_set_create: LOL or ELF of tiles: the densities' set is not of their %u matrices in the D form", ns);
+        md_gto_iso_gpu_set_destroy(stream, set);
+        return NULL;
+    }
+    set->comp_kind = (uint32_t)c->kind;
+    set->comp_spins = ns;
+    set->comp_rho_min = c->rho_min;
+    set->comp_d_min = c->d_min;
+    set->host[0] = field->f;
+    for (uint32_t k = 1; k < set->num_fields; ++k) set->host[k] = (iso_field_t){0};
+    return set;
 }
 
 // A set of one composite field (LOL, ELF): its parts (isog_comp_layout) as fields 1 .., over the union of the
@@ -1022,7 +1043,9 @@ md_gto_iso_gpu_set_t* md_gto_iso_gpu_set_create(md_gpu_stream_t stream, const md
         if (fields[k]->f.comp && num_fields > 1) { MD_LOG_ERROR("md_gto_iso_gpu_set_create: field %u is a composite (md_gto_iso_field_create_lol, _elf), which must be the set's only field", k); return NULL; }
     }
     // a composite brings its own bases (its fields'), so basis and atom_xyz may be NULL for it
-    if (fields[0]->f.comp) return isog_set_create_comp(stream, fields[0], alloc);
+    if (fields[0]->f.comp) {
+        return fields[0]->f.comp->tau[0] ? isog_set_create_comp(stream, fields[0], alloc) : isog_set_create_comp_dmat(stream, fields[0], alloc);
+    }
     if (!basis || !atom_xyz) {
         MD_LOG_ERROR("md_gto_iso_gpu_set_create: invalid arguments (no basis)");
         return NULL;
@@ -1063,19 +1086,28 @@ md_gto_iso_gpu_set_t* md_gto_iso_gpu_set_create(md_gpu_stream_t stream, const md
         nf = (nf + align) & ~align;
         nf += fk->f.dens ? (uint32_t)fk->f.dens->num_fn : 1u;
     }
-    // the D form (phi^T D phi): every field a density of products (no linear terms), the indices of the
-    // local lists in 16 bits. With more functions than the factored kernels hold, the set has no
-    // functions at all and only the D form runs.
-    bool dform_ok = B.num_ao_shells <= 65535 && nao <= 65535;
+    // the D form (phi^T D phi): every field a density of products (no linear terms), the shell indices
+    // of the local lists in 16 bits (d_ent: shell | first local AO << 16; the local AOs are a box's, at
+    // most DQ_CAP * 16 = 8192 used). AOs are 32-bit throughout (the shells' first AO, the tiles' map).
+    // With more functions than the factored kernels hold, the set has no functions at all and only the
+    // D form runs.
+    bool dform_ok = B.num_ao_shells <= 65535;
     for (uint32_t k = 0; k < num_fields && dform_ok; ++k) {
         const iso_density_t* d = fields[k]->f.dens;
         if (!d) { dform_ok = false; break; }
         for (int t = 0; t < d->num_terms; ++t) if (d->terms[t].b < 0) dform_ok = false;
     }
+    // a density given as its tiles (md_gto_iso_field_create_dmat) has no functions: its set runs the D form only
+    bool any_tiles = false;
+    for (uint32_t k = 0; k < num_fields; ++k) any_tiles |= fields[k]->f.dens && fields[k]->f.dens->dmat;
     const uint32_t fn_cap = isog_fn_cap;
-    const bool factorless = nf > fn_cap && dform_ok;
-    if (nf > fn_cap && !factorless) {
-        MD_LOG_ERROR("md_gto_iso_gpu_set_create: %u functions in all, more than %u, and not every field a density of products (the D form)", nf, fn_cap);
+    const bool factorless = (nf > fn_cap || any_tiles) && dform_ok;
+    if ((nf > fn_cap || any_tiles) && !factorless) {
+        if (any_tiles) {
+            MD_LOG_ERROR("md_gto_iso_gpu_set_create: a density given as its tiles, and not every field a density of products, or more than 65535 shells (the D form)");
+        } else {
+            MD_LOG_ERROR("md_gto_iso_gpu_set_create: %u functions in all, more than %u, and not every field a density of products (the D form)", nf, fn_cap);
+        }
         isog_basis_free(&B);
         return NULL;
     }
@@ -1115,9 +1147,11 @@ void md_gto_iso_gpu_set_destroy(md_gpu_stream_t stream, md_gto_iso_gpu_set_t* se
     md_gpu_free(stream, set->shells.gpu); md_gpu_free(stream, set->prims.gpu); md_gpu_free(stream, set->crit.gpu);
     md_gpu_free(stream, set->ao_nrm.gpu); md_gpu_free(stream, set->ao_ijk.gpu); md_gpu_free(stream, set->C.gpu);
     md_gpu_free(stream, set->terms.gpu); md_gpu_free(stream, set->fn_tail.gpu); md_gpu_free(stream, set->wts.gpu);
-    md_gpu_free(stream, set->dmat.gpu); md_gpu_free(stream, set->fdmat.gpu);
-    md_gpu_free(stream, set->drs.gpu); md_gpu_free(stream, set->dprop.gpu);
-    md_gpu_free(stream, set->dm_tao.gpu); md_gpu_free(stream, set->dm_map.gpu); md_gpu_free(stream, set->dm_rows.gpu);
+    if (!set->dm_borrowed) {
+        md_gpu_free(stream, set->dmat.gpu); md_gpu_free(stream, set->dm_tao.gpu); md_gpu_free(stream, set->dm_map.gpu);
+    }
+    md_gpu_free(stream, set->fdmat.gpu);
+    md_gpu_free(stream, set->drs.gpu); md_gpu_free(stream, set->dprop.gpu); md_gpu_free(stream, set->dm_rows.gpu);
     free(set->prof_shells);
     free(set->sh_nmax); free(set->sh_amin); free(set->colsum); free(set->host_prims); free(set->sh_cmax);
     md_free(set->alloc, set, sizeof(*set));
@@ -1234,7 +1268,6 @@ static void isog_args_set(isog_args_t* a, const md_gto_iso_gpu_set_t* set) {
     a->num_dmat = set->num_dmat;
     a->dform = ((isog_dform || set->factorless) && set->num_dmat > 0) ? 1u : 0u;
     a->drs = set->drs.gpu;
-    a->dsparse = set->dsparse;
     a->dm_nt = set->dm_nt;
     a->dm_pool = set->dm_pool;
     a->dm_tao = set->dm_tao.gpu;
@@ -1332,8 +1365,9 @@ void md_gto_iso_gpu_switches_set(const md_gto_iso_gpu_switches_t* in) {
 
 // The revision and the switches the extraction runs with, as one line
 static const char* md_gto_iso_gpu_profile_variant(void) {
-    static char buf[256];
-    snprintf(buf, sizeof(buf), "%s | eval_eps 1e-%d dform %d flood %d", ISOG_REVISION, isog_eval_eps_exp, isog_dform, isog_flood);
+    // the switches first: the revision's history is long, and they must not be cut off with it
+    static char buf[1024];
+    snprintf(buf, sizeof(buf), "dform %d flood %d eval_eps 1e-%d | %s", isog_dform, isog_flood, isog_eval_eps_exp, ISOG_REVISION);
     return buf;
 }
 
@@ -1984,13 +2018,15 @@ static void isog_job_step(md_gto_iso_gpu_job_t* j) {
             const int kw = isog_wide_corners(set, nfn);
             const bool wide = !one && !cdform && kw >= 0;
             const bool gemm = !one;
-            const int kc = one ? ISOG_K_CLIST_F1V4 : cdform ? ISOG_K_DCORN : wide ? kw : isog_tiled_corners(nfn);
+            // a composite in the D form: its parts per spin (iso_dloc_corners), 32 points per group
+            const bool cloc = cdform && set->comp_kind != 0;
+            const int kc = cloc ? ISOG_K_DLOC_CORN : one ? ISOG_K_CLIST_F1V4 : cdform ? ISOG_K_DCORN : wide ? kw : isog_tiled_corners(nfn);
             if (!isog_have(kc)) { isog_job_fail(j, "md_gto_iso_gpu_extract: a corner kernel is missing"); break; }
             isog_args_t ac = a;
             ac.count_in = a.counters + sizeof(uint32_t) * 5;
             ac.cap = 0;
             ac.grid_mul = 1;
-            ac.grid_div = wide ? 64 : gemm ? 128 : 256;
+            ac.grid_div = cloc ? 32 : wide ? 64 : gemm ? 128 : 256;
             {   // in chunks when the job is long: the points expected (about 70 a brick evaluated in full, as the
                 // profile counts them; a brick's corners in the flood's first pass), the progress spread over them
                 const uint32_t nbp = !flood ? nkept : pass == 0 ? nb : pass == 1 ? j->next : j->next;
@@ -2008,6 +2044,7 @@ static void isog_job_step(md_gto_iso_gpu_job_t* j) {
                 case ISOG_K_GCORN_F16:  fc = 16; kn = "corners (gemm f16)"; break;
                 case ISOG_K_GCORN_F32:  fc = 32; kn = "corners (gemm f32)"; break;
                 case ISOG_K_DCORN:     fc = 0;  kn = "corners (dform)"; break;
+                case ISOG_K_DLOC_CORN: fc = 0;  kn = "corners (dform, LOL/ELF parts)"; break;
                 case ISOG_K_GCORN_W128: fc = 128; kn = "corners (gemm w128)"; break;
                 case ISOG_K_GCORN_W192: fc = 192; kn = "corners (gemm w192)"; break;
                 case ISOG_K_GCORN_Y256: fc = 256; kn = "corners (gemm y256)"; break;
@@ -2229,7 +2266,10 @@ static void isog_job_step(md_gto_iso_gpu_job_t* j) {
                 // canonical sets of more than 64 functions, 16 per group; or the D form
                 const isog_vkernel_t vk = isog_vertex_kernel(set, a.dform != 0u, true);
                 const bool one = vk.k == ISOG_K_PROJ1;
-                if (!isog_have(vk.k)) { isog_job_fail(j, "md_gto_iso_gpu_extract: an evaluation kernel is missing"); break; }
+                if (!isog_have(vk.k) || (set->comp_kind && v.dform && !isog_have(ISOG_K_DLOC_VERT))) {
+                    isog_job_fail(j, "md_gto_iso_gpu_extract: an evaluation kernel is missing");
+                    break;
+                }
                 md_gpu_kernel_t k_eval = isog_k[vk.k];
                 isog_used(vk.k);
                 // the evaluation's groups (0: a thread per vertex)
@@ -2267,7 +2307,14 @@ static void isog_job_step(md_gto_iso_gpu_job_t* j) {
                     for (uint32_t it = 0; it <= iters; ++it) {
                         uint32_t act, grp;
                         isog_prof_active(s, v.vdone, nv, &act, &grp);
-                        if (nparts) {
+                        if (nparts && v.dform) {
+                            // a composite in the D form: every part per spin, with its gradient, into vsub (8
+                            // vertices per group), then field 0's from them
+                            MD_GPU_LAUNCH(s, isog_k[ISOG_K_DLOC_VERT], isog_groups((nv + 7u) / 8u), v);
+                            isog_used(ISOG_K_DLOC_VERT);
+                            MD_GPU_LAUNCH(s, isog_k[ISOG_K_COMP_VERTS], md_gpu_grid_for(isog_k[ISOG_K_COMP_VERTS], nv, 1, 1), v);
+                            isog_used(ISOG_K_COMP_VERTS);
+                        } else if (nparts) {
                             // a composite: each part's values into its own vsub, then field 0's from them
                             for (uint32_t pt = 0; pt < nparts; ++pt) {
                                 isog_args_t vp = v;
@@ -2465,8 +2512,8 @@ md_gto_iso_gpu_job_t* md_gto_iso_gpu_job_begin(md_gpu_stream_t s, const md_gto_i
     a->lambda     = 0.5f;
     a->tol        = (float)(pow(10.0, -(double)ISOG_NEWTON_TOL_EXP) * h);
     j->cdform = a->dform != 0;      // the corners in the D form with it
-    // the D form's octree bounds the matrix's density, within the factors' slack of what the factored
-    // evaluation gives (the slack is in the bound): either evaluation goes with it
+    // the D form's octree bounds the density its tiles hold, the one the factored evaluation gives (built
+    // from the same products, or given as the same density): either evaluation goes with it
     j->odform = set->num_dmat > 0;
     // APPROXIMATE: seed and flood (GTO_ISO_FLOOD): every field (2), or sets of densities whose maxima are at
     // the atoms (md_gto_iso_field_set_maxima_at_atoms) and whose every weight is >= 0 (1): each piece of their
@@ -2478,7 +2525,7 @@ md_gto_iso_gpu_job_t* md_gto_iso_gpu_job_begin(md_gpu_stream_t s, const md_gto_i
             const md_gto_iso_field_t* fk = set->src[k];
             const iso_density_t* dk = fk ? fk->f.dens : NULL;
             if (!dk || !fk->maxima_at_atoms) { flood = false; break; }
-            for (int t = 0; t < dk->num_terms && flood; ++t) flood = dk->terms[t].a == dk->terms[t].b && dk->terms[t].w >= 0.0;
+            flood = isog_density_psd(dk);
         }
     }
     if (comp) flood = false;

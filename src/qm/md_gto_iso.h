@@ -3,7 +3,7 @@
 // md_gto_iso - isosurface meshes of molecular orbitals and densities, built straight from the basis
 //
 // No volume is ever evaluated. The surface f = +iso / f = -iso of an orbital (f = psi) or a
-// density (f = rho: SCF, spin, transition, attachment / detachment, any AO density matrix) is found
+// density (f = rho: SCF, spin, transition, attachment / detachment, as the products it is made of) is found
 // with a lazily built octree whose cells are kept only where a rigorous bound on f admits the iso
 // value, stopped at bricks of 4^3 lattice cells. The bricks' lattice corners are evaluated once;
 // Surface Nets on them gives the topology, Newton steps along the analytic gradient put the
@@ -74,16 +74,23 @@ md_gto_iso_field_t* md_gto_iso_field_create_products(const md_gto_basis_t* basis
                                                      const double* left, const double* right, const double* weight, size_t count,
                                                      struct md_allocator_i* alloc);
 
-// A density from its AO density matrix, f = phi^T D phi (num_ao x num_ao, row major). Only the
-// symmetric part of D contributes, so a non-symmetric (transition) matrix is fine. D is split into
-// signed squares: pivoted LDL^T (pivoted Cholesky for a semidefinite D, whose factors are localized
-// and give tight bounds), or an eigendecomposition where 1x1 pivots are unstable. The splitting's
-// residual is bounded everywhere and carried in every bound (md_gto_iso_field_info: residual).
-// The number of factors is the rank of D: the occupied count for an SCF density. A correlated
-// density is close to full rank and costs accordingly; prefer _create_products where the products
-// are at hand.
-md_gto_iso_field_t* md_gto_iso_field_create_density(const md_gto_basis_t* basis, const float* atom_xyz, size_t atom_xyz_stride,
-                                                    const double* density_matrix, struct md_allocator_i* alloc);
+// A density as its tiles, f = phi^T D phi (md_gto_dmat_t, md_gto_dmat.h), with no functions: for a density of more
+// products than are worth holding (a protein's occupied orbitals, which the tiles are built from a block at a time:
+// md_qm_density_dmat_build), where the products' field would hold them all. The tiles must be built, of this basis,
+// their pattern holding at these atom positions; they stay the caller's and must outlive the field, their values
+// unchanged. psd: D is positive semidefinite (an SCF density of one spin or both, an attachment or detachment
+// density, any sum of squares with weights >= 0), which tightens the GPU's bounds; false is always safe.
+// What it is for:
+//   md_gto_iso_field_evaluate   from the tiles (md_gto_dmat_evaluate), with the AOs above their cutoff: an error of
+//                               about that cutoff, where a field of products is exact to 1e-12
+//   md_gto_iso_gpu_set_create   in the D form only, from the field's tiles on the device, which it needs
+//                               (md_gto_iso_field_set_gpu_dmat: of the same density, md_gto_gpu_dmat_upload of these
+//                               tiles or of others, in a pattern of their own); a set's other densities given as tiles
+//                               must have theirs in the same pattern on the device (md_gto_gpu_dmat_same_pattern)
+// Not for the CPU's cache and meshes (md_gto_iso_cache_create declines it: those are the reference, of products). LOL
+// and ELF of it: md_gto_iso_field_create_lol and _elf with tau NULL.
+md_gto_iso_field_t* md_gto_iso_field_create_dmat(const md_gto_basis_t* basis, const float* atom_xyz, size_t atom_xyz_stride,
+                                                 const struct md_gto_dmat_t* tiles, bool psd, struct md_allocator_i* alloc);
 
 // The LOCALIZED ORBITAL LOCATOR (md_qm_lol, md_qm.h) as a field of its own, made of each spin's density and
 // kinetic energy density as density fields (md_gto_iso_field_create_products: the density's orbitals over the
@@ -96,6 +103,13 @@ md_gto_iso_field_t* md_gto_iso_field_create_density(const md_gto_basis_t* basis,
 // basis' tails by itself, so a small rho_min (1e-6) changes nothing an isovalue of interest shows.
 // On the GPU as a set of its own (md_gto_iso_gpu_set_create), as long as its parts' functions fit the factored
 // kernels (1024: six per occupied orbital for ELF, about 170 orbitals of a closed shell).
+// Of densities given as their TILES (md_gto_iso_field_create_dmat; rho_b too, for two spins), tau_a and tau_b NULL:
+// each spin's tau and grad rho are then its tiles' (tau = 1/2 sum D grad phi . grad phi), whatever the number of
+// orbitals. On the CPU md_gto_iso_field_evaluate only (its gradient by central differences), to the tiles' cutoff;
+// on the GPU in the D form, from the densities' tiles on the device (md_gto_iso_field_set_gpu_dmat on each, both
+// spins in one pattern): every part of each spin from the same matrix in one pass (four channels a point: phi and
+// its gradient), the octree bounding from the densities alone (kept where they reach rho_min), the vertices'
+// gradients of tau and grad rho by forward differences.
 //
 // The ELECTRON LOCALIZATION FUNCTION (md_qm_elf) the same way, from the same fields, which must be of the same
 // density: tau's functions are then the derivatives of rho's (md_qm_kinetic_orbitals: three per orbital), and the
@@ -112,6 +126,10 @@ md_gto_iso_field_t* md_gto_iso_field_create_lol(const md_gto_iso_field_t* rho_a,
 
 void md_gto_iso_field_destroy(md_gto_iso_field_t* field);
 
+// A composite's (LOL, ELF) density of spin s: 0, and 1 for two spins; NULL for anything else. Still the composite's: for
+// md_gto_iso_field_set_gpu_dmat on the densities of LOL and ELF of tiles, which a set of them needs.
+md_gto_iso_field_t* md_gto_iso_field_composite_density(md_gto_iso_field_t* field, int spin);
+
 // A hint: every local maximum of the field is at an atom, as for an SCF electron density (total, or of
 // one spin). The GPU extraction's flood (md_gto_iso_gpu_switches_t.flood = 1, the default) relies on it:
 // it evaluates a density's lattice only around the surface, finding each piece from a seed, and a piece
@@ -125,19 +143,11 @@ enum {
     MD_GTO_ISO_FIELD_COMPOSITE = 2,   // a function of other fields (md_gto_iso_field_create_lol, _elf)
 };
 
-enum {
-    MD_GTO_ISO_SPLIT_NONE = 0,      // an orbital, or products given by the caller
-    MD_GTO_ISO_SPLIT_LDL  = 1,      // a density matrix, pivoted LDL^T
-    MD_GTO_ISO_SPLIT_EIGEN = 2,     // a density matrix, eigendecomposition
-};
-
 typedef struct md_gto_iso_field_info_t {
     uint32_t kind;                  // MD_GTO_ISO_FIELD_*
-    uint32_t split;                 // MD_GTO_ISO_SPLIT_*
-    uint32_t num_functions;         // orbital-like functions (1 for an orbital, the rank for a matrix)
+    uint32_t num_functions;         // orbital-like functions (1 for an orbital)
     uint32_t num_terms;             // products (0 for an orbital)
     uint32_t num_groups;            // what a bound sums over: (atom, l) groups of an orbital, shells of a density
-    double   residual;              // bound of |phi^T D phi - the split| over all space (matrix input)
     size_t   memory_bytes;
 } md_gto_iso_field_info_t;
 
@@ -253,13 +263,27 @@ typedef struct md_gto_iso_gpu_set_t md_gto_iso_gpu_set_t;
 // set (each extraction derives the root box from their tails). Uploads on 'stream'. Returns NULL on
 // failure (too many fields, more than 1024 functions in all, and not all densities).
 // A set of densities keeps each as its matrix too (phi^T D phi: the octree's bound, and with more than 1024
-// functions in all the corners and vertices). With md_gto_gpu_initialize called on the device, the matrices
-// are in tiles of the AO pairs that meet (md_gto_gpu_dmat), built on the device from the densities'
-// functions, and the call waits for that; otherwise dense, num_ao^2 floats each, made on the host.
+// functions in all the corners and vertices), in tiles of the AO pairs that meet (md_gto_gpu_dmat, which needs
+// md_gto_gpu_initialize called on the device), those given with the field (md_gto_iso_field_set_gpu_dmat) or built on
+// the device from the densities' functions; the call waits for that. Where the tiles cannot be made, a set of up to 1024 functions is bounded by its functions
+// alone, and one of more is NULL.
 // A COMPOSITE field (md_gto_iso_field_create_lol, _elf) is a set's only field; it brings its own bases (its
 // parts', which the set evaluates as fields of their own, field 0 from theirs), so basis and atom_xyz may be NULL.
 // Its set extracts one mesh (num_fields 1, the positive sheet) and is not for md_gto_iso_gpu_evaluate. NULL with
 // more than 1024 functions in its parts: the CPU takes it.
+// A hint, as md_gto_iso_field_set_maxima_at_atoms: the density field's tiles on the device, made of the same density (for
+// one in tiles on the host, md_gto_gpu_dmat_upload of them), which a set of densities then takes rather than building
+// them from the field's functions, and builds its other densities into the same pattern (md_gto_gpu_dmat_create_like).
+// As the set's only matrix (the field alone, or at several iso values) they are read where they are, so that a density
+// is in device memory once however many sets show it; beside other densities they are copied into the set's own.
+// Taken where the tiles are of the set's basis, their pattern holds at the set's atom positions, and they were made for
+// the set's cutoff or a tighter one; else the set builds its own, as without. The dmat stays the caller's, and must
+// outlive every set made with it, its values unchanged (the set's bounds are made of them); complete on the set's stream
+// when the set is made (made on it, or the stream it was made on waited for or destroyed). NULL takes the hint back.
+// For a density given as its tiles (md_gto_iso_field_create_dmat) not a hint but what its sets read: tiles of that
+// density on the device, without which no set of it is made.
+void md_gto_iso_field_set_gpu_dmat(md_gto_iso_field_t* field, md_gto_gpu_dmat_t dmat);
+
 md_gto_iso_gpu_set_t* md_gto_iso_gpu_set_create(md_gpu_stream_t stream, const md_gto_basis_t* basis, const float* atom_xyz, size_t atom_xyz_stride,
                                                 const md_gto_iso_field_t* const* fields, uint32_t num_fields, struct md_allocator_i* alloc);
 void md_gto_iso_gpu_set_destroy(md_gpu_stream_t stream, md_gto_iso_gpu_set_t* set);

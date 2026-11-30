@@ -31,10 +31,10 @@
 #include <md_gto_iso.h>
 
 #include <md_gto.h>
+#include <md_gto_dmat.h>
 #include <core/md_allocator.h>
 #include <core/md_format.h>
 #include <core/md_array.h>
-#include <core/md_linalg.h>
 #include <core/md_log.h>
 #include <core/md_os.h>
 
@@ -740,13 +740,9 @@ static void iso_enclose(iso_encl_t* out, const iso_field_t* f, const int* active
 //
 //   * an SCF density is sum_i n_i psi_i^2 over its occupied MOs: no decomposition at all,
 //   * the transition density of an excitation is sum_k s_k h_k p_k over its NTO pairs, and its
-//     attachment / detachment densities are sums of squares of the same NTOs,
-//   * a matrix alone (relaxed or difference densities, densities read from a file) is factored
-//     here: pivoted LDL^T (pivoted Cholesky for a semidefinite D; its factors are localized, which
-//     keeps the per-function bounds tight and lets the octree drop them away from where they live),
-//     falling back to an eigendecomposition when an indefinite D makes 1x1 pivots unstable. The
-//     residual of the factorization is bounded once, sum_ij |R_ij| max|phi_i| max|phi_j|, and added
-//     to every bound, so a factored matrix is enclosed as rigorously as the products are.
+//     attachment / detachment densities are sums of squares of the same NTOs (or the factor sets
+//     md_qm_density_factors reads),
+//   * a matrix alone is not taken: a density arrives as the factors it is made of.
 //
 // Point values come from the AOs (once per point) and the functions' AO coefficients, so the cost
 // per point is the AO evaluation plus num_ao x num_functions multiply-adds.
@@ -763,12 +759,6 @@ typedef struct iso_ao_shell_t {     // one contracted shell of the basis, for po
     double r2_cut;                  // every AO of the shell below ISO_EVAL_EPS beyond this
 } iso_ao_shell_t;
 
-enum {
-    ISO_FACTOR_NONE = 0,            // products given by the caller
-    ISO_FACTOR_LDL,                 // pivoted LDL^T of a matrix
-    ISO_FACTOR_EIGEN,               // eigendecomposition of a matrix
-};
-
 typedef struct iso_density_t {
     int             num_fn, num_terms, num_ao, num_ao_shells;
     iso_term_t*     terms;
@@ -776,8 +766,14 @@ typedef struct iso_density_t {
     double*         Cabs;           // |C|
     iso_ao_shell_t* ao_shells;
     iso_field_t     radial;         // one group per basis shell: its contracted radial function (ncart 1)
-    double          slack;          // added to every bound: the factorization residual, if any
-    int             factor;         // ISO_FACTOR_*
+    // A density given as its tiles (md_gto_iso_field_create_dmat), no functions nor terms: f = phi^T D phi
+    const md_gto_dmat_t* dmat;      // the caller's; NULL for a density of products
+    bool            psd;            // D positive semidefinite, as the caller says
+    md_gto_basis_t  dbasis;         // the basis, copied: what md_gto_dmat_evaluate reads
+    float*          dxyz;           // the atoms (bohr, packed)
+    int             tnum;           // the distinct radial functions (iso_radial_same)
+    int*            tradial;        // [tnum]: a shell of each (an index into radial.shells)
+    double*         tG;             // [tnum][tnum]: sum over the AO pairs of those radial functions of |D| |nrm| |nrm|
 } iso_density_t;
 
 #define ISO_DENSITY_STACK_FN 256
@@ -787,6 +783,12 @@ static void iso_density_free(iso_density_t* d) {
     free(d->C);
     free(d->Cabs);
     free(d->ao_shells);
+    free(d->dbasis.shells);
+    free(d->dbasis.alpha);
+    free(d->dbasis.coeff);
+    free(d->dxyz);
+    free(d->tradial);
+    free(d->tG);
     md_array_free(d->radial.shells, md_get_heap_allocator());
     md_array_free(d->radial.crit, md_get_heap_allocator());
     free(d);
@@ -947,7 +949,7 @@ static bool iso_density_build_groups = false;
 // A density field from num_fn functions (rows of num_ao AO coefficients) and terms over them.
 // The groups are ordered by site, so a box is set up once per site and shared by its functions.
 static bool iso_field_init_density(iso_field_t* f, const md_gto_basis_t* basis, const float* atom_xyz, size_t num_atoms,
-                                   const double* rows, int num_fn, const iso_term_t* terms, int num_terms, double slack, int factor, const char* name) {
+                                   const double* rows, int num_fn, const iso_term_t* terms, int num_terms, const char* name) {
     memset(f, 0, sizeof(*f));
     md_snprintf(f->name, sizeof(f->name), "%s", name);
     md_allocator_i* heap = md_get_heap_allocator();
@@ -964,8 +966,6 @@ static bool iso_field_init_density(iso_field_t* f, const md_gto_basis_t* basis, 
     f->dens = d;
     d->num_fn = num_fn;
     d->num_terms = num_terms;
-    d->slack = slack;
-    d->factor = factor;
     d->terms = (iso_term_t*)malloc(sizeof(iso_term_t) * (num_terms + 1));
     memcpy(d->terms, terms, sizeof(iso_term_t) * num_terms);
     if (!iso_density_ao_shells(d, basis, atom_xyz, NULL)) return false;
@@ -1112,6 +1112,60 @@ static bool iso_tail_init(iso_tail_t* t, const iso_density_t* d) {
     return true;
 }
 
+// A density given as its tiles: its radial functions grouped as iso_tail_init groups them, and per pair of groups
+// G_uv = sum over AO pairs (i in u, j in v) of |D_ij| |nrm_i| |nrm_j|, both orders: then |phi^T D phi| <= sum_uv G_uv
+// t_u t_v at a distance r from every atom, t_u the tail of group u (iso_shell_tail), and for r past every r0 that
+// only decreases. Over the kept tiles: the density as it is evaluated, every pair the pattern holds.
+static bool iso_dmat_tail_init(iso_density_t* d) {
+    const md_gto_dmat_t* dm = d->dmat;
+    const int ns = d->num_ao_shells, nao = d->num_ao;
+    int* group = (int*)malloc(sizeof(int) * (ns + 1));
+    int* ao_group = (int*)malloc(sizeof(int) * (nao + 1));
+    double* ao_nrm = (double*)malloc(sizeof(double) * (nao + 1));
+    d->tradial = (int*)malloc(sizeof(int) * (ns + 1));
+    bool ok = group && ao_group && ao_nrm && d->tradial;
+    d->tnum = 0;
+    for (int si = 0; si < ns && ok; ++si) {
+        const iso_shell_t* r = &d->radial.shells[si];
+        int u = 0;
+        while (u < d->tnum && !iso_radial_same(&d->radial.shells[d->tradial[u]], r)) ++u;
+        if (u == d->tnum) d->tradial[d->tnum++] = si;
+        group[si] = u;
+        const iso_ao_shell_t* a = &d->ao_shells[si];
+        for (int n = 0; n < a->ncart; ++n) {
+            ao_group[a->ao + n] = u;
+            ao_nrm[a->ao + n] = fabs(a->nrm[n]);
+        }
+    }
+    const int T = d->tnum;
+    d->tG = ok ? (double*)calloc((size_t)T * T + 1, sizeof(double)) : NULL;
+    ok = ok && d->tG;
+    for (uint32_t I = 0; ok && I < dm->nt; ++I) {
+        for (uint64_t e = dm->row_ptr[I]; e < dm->row_ptr[I + 1]; ++e) {
+            const uint32_t J = dm->cols[e];
+            const double* tile = dm->tiles + 256 * e;
+            for (uint32_t a = 0; a < 16; ++a) {
+                const int32_t i = dm->perm[16 * I + a];
+                if (i < 0) continue;
+                const int gi = ao_group[i];
+                const double ni = ao_nrm[i];
+                for (uint32_t c = 0; c < 16; ++c) {
+                    const int32_t j = dm->perm[16 * J + c];
+                    const double v = tile[16 * a + c];
+                    if (j < 0 || v == 0.0) continue;
+                    const double x = fabs(v) * ni * ao_nrm[j];
+                    d->tG[(size_t)gi * T + ao_group[j]] += x;
+                    if (J != I) d->tG[(size_t)ao_group[j] * T + gi] += x;   // the tile (J, I), not kept
+                }
+            }
+        }
+    }
+    free(group);
+    free(ao_group);
+    free(ao_nrm);
+    return ok;
+}
+
 static void iso_tail_free(iso_tail_t* t) {
     free(t->radial);
     free(t->G);
@@ -1121,6 +1175,21 @@ static void iso_tail_free(iso_tail_t* t) {
 
 static double iso_density_tail(const iso_field_t* f, double r, iso_tail_t* tl) {
     const iso_density_t* d = f->dens;
+    if (d->dmat) {
+        // |phi^T D phi| <= sum_uv G_uv t_u t_v, t_u the tail of radial function u (iso_dmat_tail_init); tl->fn_tail
+        // holds the t_u
+        double* tu = tl->fn_tail;
+        for (int u = 0; u < d->tnum; ++u) tu[u] = iso_shell_tail(&d->radial.shells[d->tradial[u]], r);
+        double t = 0.0;
+        for (int u = 0; u < d->tnum; ++u) {
+            if (tu[u] == 0.0) continue;
+            const double* g = d->tG + (size_t)u * d->tnum;
+            double s = 0.0;
+            for (int v = 0; v < d->tnum; ++v) s += g[v] * tu[v];
+            t += tu[u] * s;
+        }
+        return t;
+    }
     const int nf = tl->nf;
     double* fn_tail = tl->fn_tail;
     for (int fi = 0; fi < nf; ++fi) fn_tail[fi] = 0.0;
@@ -1129,136 +1198,9 @@ static double iso_density_tail(const iso_field_t* f, double r, iso_tail_t* tl) {
         const double* g = tl->G + (size_t)u * nf;
         for (int fi = 0; fi < nf; ++fi) fn_tail[fi] += g[fi] * tu;
     }
-    double t = d->slack;
+    double t = 0.0;
     for (int k = 0; k < d->num_terms; ++k) t += fabs(d->terms[k].w) * fn_tail[d->terms[k].a] * (d->terms[k].b < 0 ? 1.0 : fn_tail[d->terms[k].b]);
     return t;
-}
-
-// ---------------------------------------------------------------------------------------------
-// Splitting a symmetric matrix into signed squares: S = sum_k l_k c_k c_k^T + R
-// ---------------------------------------------------------------------------------------------
-
-// Pivoted LDL^T with 1x1 pivots, the largest |residual diagonal| first, until every residual diagonal
-// is at rounding level. For a semidefinite S this is pivoted Cholesky. F[i * n + k] = c_k[i].
-// Returns the number of factors, or -1 when the factors grow (an indefinite S that 1x1 pivots
-// cannot handle, such as the symmetric part of a transition density with a zero diagonal block).
-static int iso_factor_ldl(const double* S, int n, double* F, double* lam) {
-    const double u = 0.5 * DBL_EPSILON;
-    double dmax = 0.0, smax = 0.0;
-    for (int i = 0; i < n; ++i) dmax = fmax(dmax, fabs(S[(size_t)i * n + i]));
-    for (size_t i = 0; i < (size_t)n * n; ++i) smax = fmax(smax, fabs(S[i]));
-    if (!(smax > 0.0)) return 0;
-    const double tol = 64.0 * n * u * fmax(dmax, smax);
-    double* d = (double*)malloc(sizeof(double) * n);
-    double* w = (double*)malloc(sizeof(double) * n);
-    bool* used = (bool*)calloc(n, sizeof(bool));
-    for (int i = 0; i < n; ++i) d[i] = S[(size_t)i * n + i];
-    int r = 0;
-    bool grew = false;
-    for (;;) {
-        int p = -1;
-        double best = tol;
-        for (int i = 0; i < n; ++i) if (!used[i] && fabs(d[i]) > best) { best = fabs(d[i]); p = i; }
-        if (p < 0) break;
-        const double* fp = F + (size_t)p * n;
-        for (int k = 0; k < r; ++k) w[k] = lam[k] * fp[k];
-        double dp = S[(size_t)p * n + p];
-        for (int k = 0; k < r; ++k) dp -= w[k] * fp[k];
-        used[p] = true;
-        d[p] = 0.0;
-        if (!(fabs(dp) > tol)) continue;
-        for (int i = 0; i < n; ++i) {
-            double* fi = F + (size_t)i * n;
-            if (i == p) { fi[r] = 1.0; continue; }
-            if (used[i]) { fi[r] = 0.0; continue; }
-            double v = S[(size_t)i * n + p];
-            for (int k = 0; k < r; ++k) v -= w[k] * fi[k];
-            fi[r] = v / dp;
-            if (fabs(fi[r]) > 1.0e3) grew = true;
-            d[i] -= dp * fi[r] * fi[r];
-        }
-        lam[r++] = dp;
-        if (grew) break;
-    }
-    free(used); free(w); free(d);
-    return grew ? -1 : r;
-}
-
-// max |R_ij| and sum_ij |R_ij| max|phi_i| max|phi_j| of R = S - sum_k l_k c_k c_k^T.
-static double iso_factor_residual(const double* S, int n, const double* F, const double* lam, int r, const double* ao_max, double* out_rmax) {
-    double slack = 0.0, rmax = 0.0;
-    double* w = (double*)malloc(sizeof(double) * (r + 1));
-    for (int i = 0; i < n; ++i) {
-        const double* fi = F + (size_t)i * n;
-        for (int k = 0; k < r; ++k) w[k] = lam[k] * fi[k];
-        for (int j = 0; j < n; ++j) {
-            const double* fj = F + (size_t)j * n;
-            double v = S[(size_t)i * n + j];
-            for (int k = 0; k < r; ++k) v -= w[k] * fj[k];
-            rmax = fmax(rmax, fabs(v));
-            slack += fabs(v) * ao_max[i] * ao_max[j];
-        }
-    }
-    free(w);
-    *out_rmax = rmax;
-    return slack;
-}
-
-// Splits D (any n x n; its symmetric part is what a density sees) into r signed squares.
-// rows: r x n factor rows (allocated), weights: r. Returns r (0: D is zero), and the rigorous
-// residual bound sum_ij |R_ij| max|phi_i| max|phi_j| through out_slack.
-static int iso_factor_density(const double* D, int n, const double* ao_max, double** out_rows, double** out_w, double* out_slack, int* out_factor) {
-    double* S = (double*)malloc(sizeof(double) * (size_t)n * n);
-    double smax = 0.0;
-    for (int i = 0; i < n; ++i) for (int j = 0; j < n; ++j) {
-        S[(size_t)i * n + j] = 0.5 * (D[(size_t)i * n + j] + D[(size_t)j * n + i]);
-        smax = fmax(smax, fabs(S[(size_t)i * n + j]));
-    }
-    const double tol = 64.0 * n * 0.5 * DBL_EPSILON * smax;
-    double* F = (double*)calloc((size_t)n * n, sizeof(double));   // F[i * n + k] = c_k[i]
-    double* lam = (double*)calloc(n, sizeof(double));
-    int factor = ISO_FACTOR_LDL;
-    int r = iso_factor_ldl(S, n, F, lam);
-    double rmax = 0.0, slack = 0.0;
-    if (r >= 0) slack = iso_factor_residual(S, n, F, lam, r, ao_max, &rmax);
-    // 1x1 pivots fail on growth, and stop early on a diagonal that is zero while the rest is not
-    // (the symmetric part of a transition density between orbitals of different symmetry)
-    if (r < 0 || rmax > 16.0 * tol) {
-        // eigenvectors: always stable, but delocalized
-        factor = ISO_FACTOR_EIGEN;
-        memcpy(F, S, sizeof(double) * (size_t)n * n);
-        double* ev = (double*)malloc(sizeof(double) * n);
-        if (!md_linalg_sym_eigen(F, ev, (size_t)n)) {
-            memset(ev, 0, sizeof(double) * n);  // no factor rather than a wrong one: r ends up 0
-        }
-        // eigenvector k comes back contiguous, F[k * n + i]; the convention here is F[i * n + k]
-        for (int i = 0; i < n; ++i) for (int k = i + 1; k < n; ++k) {
-            const double t = F[(size_t)i * n + k];
-            F[(size_t)i * n + k] = F[(size_t)k * n + i];
-            F[(size_t)k * n + i] = t;
-        }
-        double emax = 0.0;
-        for (int k = 0; k < n; ++k) emax = fmax(emax, fabs(ev[k]));
-        const double etol = 64.0 * n * 0.5 * DBL_EPSILON * emax;
-        r = 0;
-        for (int k = 0; k < n; ++k) {   // compact the significant columns
-            if (!(fabs(ev[k]) > etol)) continue;
-            for (int i = 0; i < n; ++i) F[(size_t)i * n + r] = F[(size_t)i * n + k];
-            lam[r++] = ev[k];
-        }
-        free(ev);
-        slack = iso_factor_residual(S, n, F, lam, r, ao_max, &rmax);
-    }
-    *out_rows = (double*)malloc(sizeof(double) * (size_t)(r + 1) * n);
-    *out_w = (double*)malloc(sizeof(double) * (r + 1));
-    for (int k = 0; k < r; ++k) {
-        for (int i = 0; i < n; ++i) (*out_rows)[(size_t)k * n + i] = F[(size_t)i * n + k];
-        (*out_w)[k] = lam[k];
-    }
-    *out_slack = slack * (1.0 + 1.0e-6) + DBL_MIN;
-    *out_factor = factor;
-    free(lam); free(F); free(S);
-    return r;
 }
 
 // ---------------------------------------------------------------------------------------------
@@ -1415,7 +1357,7 @@ static iv_t iso_density_bound(const iso_field_t* f, const int* act, int nact, co
         rmag += aw * iv_mag(q);
     }
     // rounding: the group sums carry a relative error far below 1e-12 of their magnitudes
-    return iv_widen(rho, d->slack + 1.0e-12 * (rmag + iv_width(rho)));
+    return iv_widen(rho, 1.0e-12 * (rmag + iv_width(rho)));
 }
 
 // The AO form of the same bound (TOPO_ANALYTIC's idea of letting the coefficients multiply exact
@@ -1498,7 +1440,7 @@ static iv_t iso_density_bound_ao(const iso_field_t* f, const int* act, int nact,
         rho = iv_add(rho, iv_scale(q, tm->w));
         rmag += aw * iv_mag(q);
     }
-    return iv_widen(rho, d->slack + 1.0e-12 * (rmag + iv_width(rho)));
+    return iv_widen(rho, 1.0e-12 * (rmag + iv_width(rho)));
 }
 
 static void iso_octree_visit_density_ao(iso_octree_t* o, int level, int ix, int iy, int iz, const int* act, int nact, const double* fslack) {
@@ -1617,7 +1559,8 @@ static void iso_surface_box(const iso_field_t* f, double iso, double lo[3], doub
     // the first pad = r0 + 0.05 k (k >= 0) with the tails below iso/2. Beyond r0 every tail decreases
     // (r^l exp(-a r^2) does for r^2 >= l / 2a), so k is found by doubling and bisection.
     iso_tail_t tl = {0};
-    if (f->dens && !iso_tail_init(&tl, f->dens)) {
+    if (f->dens && f->dens->dmat) tl.fn_tail = (double*)malloc(sizeof(double) * (f->dens->tnum + 1));   // the t_u
+    if (f->dens && (f->dens->dmat ? !tl.fn_tail : !iso_tail_init(&tl, f->dens))) {
         // no memory for it: padded by what no Gaussian tail of a basis reaches past (exp(-0.05 * 20^2) = 2e-9)
         MD_LOG_ERROR("md_gto_iso: out of memory for the surface box");
         for (int a = 0; a < 3; ++a) { lo[a] = f->atom_min[a] - (r0 + 20.0); hi[a] = f->atom_max[a] + (r0 + 20.0); }
@@ -1803,7 +1746,60 @@ static void iso_elf_eval(const iso_composite_t* c, const double p[3], int order,
     }
 }
 
+// A composite of densities given as their tiles (tau NULL): each spin's rho, grad rho and tau from its tiles
+// (md_gto_dmat_evaluate) at the n points xyz, and the field's values of them; NaN where that fails
+static void iso_dmat_loc_values(const iso_composite_t* c, const float* xyz, int n, double* val) {
+    double rho[2][7] = {{0}}, gr[2][21] = {{0}}, tau[2][7] = {{0}};
+    for (int s = 0; s < c->num_spins; ++s) {
+        const iso_density_t* d = c->rho[s]->dens;
+        if (!md_gto_dmat_evaluate(rho[s], gr[s], tau[s], d->dmat, &d->dbasis, d->dxyz, 0, xyz, (size_t)n, 0, NULL)) {
+            for (int i = 0; i < n; ++i) val[i] = NAN;
+            return;
+        }
+    }
+    for (int i = 0; i < n; ++i) {
+        double r[2] = {0}, t[2] = {0}, g2[2] = {0};
+        for (int s = 0; s < c->num_spins; ++s) {
+            r[s] = rho[s][i];
+            t[s] = tau[s][i];
+            g2[s] = gr[s][3 * i] * gr[s][3 * i] + gr[s][3 * i + 1] * gr[s][3 * i + 1] + gr[s][3 * i + 2] * gr[s][3 * i + 2];
+        }
+        if (c->kind != ISO_COMP_ELF) {
+            val[i] = iso_lol(c, r, t, NULL, NULL);
+            continue;
+        }
+        // ELF as iso_elf_eval: a closed shell's totals two spins of half of each
+        int ns = c->num_spins;
+        if (ns == 1) { r[0] *= 0.5; t[0] *= 0.5; g2[0] *= 0.25; r[1] = r[0]; t[1] = t[0]; g2[1] = g2[0]; ns = 2; }
+        double rho_sum = 0.0, D = c->d_min > 0.0 ? c->d_min : 0.0, D0 = 0.0;
+        for (int s = 0; s < ns; ++s) {
+            rho_sum += r[s];
+            if (!(r[s] > 0.0)) continue;
+            D0 += ISO_CF_SPIN * pow(r[s], 5.0 / 3.0);
+            const double Ds = t[s] - g2[s] / (8.0 * r[s]);
+            if (Ds > 0.0) D += Ds;
+        }
+        if (!(rho_sum > 0.0) || rho_sum < c->rho_min || !(D0 > 0.0)) { val[i] = 0.0; continue; }
+        const double chi = D / D0;
+        val[i] = 1.0 / (1.0 + chi * chi);
+    }
+}
+
 static void iso_composite_eval(const iso_composite_t* c, const double p[3], int order, double* val, double grad[3]) {
+    if (!c->tau[0]) {
+        // of tiles: the value, and its gradient by central differences (the tiles' AOs have no second derivatives)
+        const double h = 1.0e-4;
+        float q[7][3];
+        for (int k = 0; k < 7; ++k) for (int a = 0; a < 3; ++a) q[k][a] = (float)p[a];
+        for (int a = 0; a < 3 && order >= 1; ++a) { q[1 + 2 * a][a] = (float)(p[a] + h); q[2 + 2 * a][a] = (float)(p[a] - h); }
+        double v[7];
+        iso_dmat_loc_values(c, &q[0][0], order >= 1 ? 7 : 1, v);
+        *val = v[0];
+        if (order >= 1 && grad) {
+            for (int a = 0; a < 3; ++a) grad[a] = (v[1 + 2 * a] - v[2 + 2 * a]) / ((double)q[1 + 2 * a][a] - (double)q[2 + 2 * a][a]);
+        }
+        return;
+    }
     if (c->kind == ISO_COMP_ELF) {
         iso_elf_eval(c, p, order, val, grad);
         return;
@@ -2585,9 +2581,10 @@ struct md_gto_iso_field_t {
     struct md_allocator_i* alloc;
     double*                coeff;      // an orbital's AO coefficients (the GPU path takes them as a function)
     size_t                 num_coeff;
-    float*                 dmat;       // a density matrix's symmetric part [num_ao][num_ao] (the GPU path's phi^T D phi)
-    size_t                 dmat_dim;
     bool                   maxima_at_atoms;   // md_gto_iso_field_set_maxima_at_atoms
+#if MD_ENABLE_GPU
+    md_gto_gpu_dmat_t      gpu_dmat;          // md_gto_iso_field_set_gpu_dmat: the caller's, not owned
+#endif
 };
 
 static float* iso_pack_atoms(const md_gto_basis_t* basis, const float* atom_xyz, size_t atom_xyz_stride, size_t* out_num_atoms) {
@@ -2640,11 +2637,11 @@ md_gto_iso_field_t* md_gto_iso_field_create(const md_gto_basis_t* basis, const f
 // rows: num_fn x num_ao functions; terms over them.
 static md_gto_iso_field_t* iso_density_create(const md_gto_basis_t* basis, const float* atom_xyz, size_t atom_xyz_stride,
                                               const double* rows, int num_fn, const iso_term_t* terms, int num_terms,
-                                              double slack, int factor, struct md_allocator_i* alloc, const char* who) {
+                                              struct md_allocator_i* alloc, const char* who) {
     size_t num_atoms;
     float* xyz = iso_pack_atoms(basis, atom_xyz, atom_xyz_stride, &num_atoms);
     iso_field_t f;
-    const bool ok = iso_field_init_density(&f, basis, xyz, num_atoms, rows, num_fn, terms, num_terms, slack, factor, "");
+    const bool ok = iso_field_init_density(&f, basis, xyz, num_atoms, rows, num_fn, terms, num_terms, "");
     free(xyz);
     return iso_field_wrap(&f, ok, alloc, who);
 }
@@ -2676,74 +2673,82 @@ md_gto_iso_field_t* md_gto_iso_field_create_products(const md_gto_basis_t* basis
     if (nt == 0) {
         MD_LOG_ERROR("md_gto_iso_field_create_products: every weight is zero");
     } else {
-        field = iso_density_create(basis, atom_xyz, atom_xyz_stride, rows, n, terms, nt, 0.0, ISO_FACTOR_NONE, alloc, "md_gto_iso_field_create_products");
+        field = iso_density_create(basis, atom_xyz, atom_xyz_stride, rows, n, terms, nt, alloc, "md_gto_iso_field_create_products");
     }
     free(terms);
     free(rows);
     return field;
 }
 
-md_gto_iso_field_t* md_gto_iso_field_create_density(const md_gto_basis_t* basis, const float* atom_xyz, size_t atom_xyz_stride,
-                                                    const double* density_matrix, struct md_allocator_i* alloc) {
-    if (!basis || !atom_xyz || !density_matrix || !alloc) {
-        MD_LOG_ERROR("md_gto_iso_field_create_density: missing argument");
+md_gto_iso_field_t* md_gto_iso_field_create_dmat(const md_gto_basis_t* basis, const float* atom_xyz, size_t atom_xyz_stride,
+                                                 const md_gto_dmat_t* tiles, bool psd, struct md_allocator_i* alloc) {
+    static const char* who = "md_gto_iso_field_create_dmat";
+    if (!basis || !atom_xyz || !tiles || !alloc) {
+        MD_LOG_ERROR("%s: missing argument", who);
         return NULL;
     }
-    size_t num_atoms;
-    float* xyz = iso_pack_atoms(basis, atom_xyz, atom_xyz_stride, &num_atoms);
-    iso_density_t tmp = {0};
-    const int nao = (int)md_gto_basis_num_ao(basis);
-    double* ao_max = (double*)malloc(sizeof(double) * (nao + 1));
-    const bool ok = iso_density_ao_shells(&tmp, basis, xyz, ao_max);
-    free(tmp.ao_shells);
-    free(xyz);
-    if (!ok) {
-        free(ao_max);
-        MD_LOG_ERROR("md_gto_iso_field_create_density: unsupported basis (angular momentum or contraction length)");
+    if (!tiles->tiles || tiles->num_ao != md_gto_basis_num_ao(basis) || tiles->num_shells != basis->num_shells) {
+        MD_LOG_ERROR("%s: the tiles are not built, or not of this basis (%u AOs, %u shells; the basis %zu, %u)", who, tiles->num_ao,
+                     tiles->num_shells, md_gto_basis_num_ao(basis), basis->num_shells);
         return NULL;
     }
-    double *rows = NULL, *w = NULL, slack = 0.0;
-    int factor = 0;
-    const int r = iso_factor_density(density_matrix, nao, ao_max, &rows, &w, &slack, &factor);
-    free(ao_max);
-    md_gto_iso_field_t* field = NULL;
-    if (r <= 0) {
-        MD_LOG_ERROR("md_gto_iso_field_create_density: the density matrix is zero");
-    } else {
-        iso_term_t* terms = (iso_term_t*)malloc(sizeof(iso_term_t) * (size_t)r);
-        for (int k = 0; k < r; ++k) terms[k] = (iso_term_t){w[k], k, k};
-        field = iso_density_create(basis, atom_xyz, atom_xyz_stride, rows, r, terms, r, slack, factor, alloc, "md_gto_iso_field_create_density");
-        free(terms);
-        // the matrix itself as well (symmetric part, float): the GPU path evaluates phi^T D phi from it
-        if (field) {
-            field->dmat = (float*)md_alloc(alloc, sizeof(float) * ((size_t)nao * nao + 1));
-            if (field->dmat) {
-                field->dmat_dim = (size_t)nao;
-                for (int i = 0; i < nao; ++i) for (int j = 0; j < nao; ++j)
-                    field->dmat[(size_t)i * nao + j] = (float)(0.5 * (density_matrix[(size_t)i * nao + j] + density_matrix[(size_t)j * nao + i]));
-            }
-        }
+    if (!md_gto_dmat_pattern_valid(tiles, atom_xyz, atom_xyz_stride)) {
+        MD_LOG_ERROR("%s: the tiles' pattern does not hold at these atom positions", who);
+        return NULL;
     }
-    free(rows);
-    free(w);
+    const iso_term_t none = {0};
+    md_gto_iso_field_t* field = iso_density_create(basis, atom_xyz, atom_xyz_stride, NULL, 0, &none, 0, alloc, who);
+    if (!field) return NULL;
+    iso_density_t* d = field->f.dens;
+    d->dmat = tiles;
+    d->psd = psd;
+    size_t num_atoms = 0;
+    d->dxyz = iso_pack_atoms(basis, atom_xyz, atom_xyz_stride, &num_atoms);
+    d->dbasis.num_shells = basis->num_shells;
+    d->dbasis.num_primitives = basis->num_primitives;
+    d->dbasis.shells = (md_gto_shell_t*)malloc(sizeof(md_gto_shell_t) * (basis->num_shells + 1));
+    d->dbasis.alpha = (float*)malloc(sizeof(float) * (basis->num_primitives + 1));
+    d->dbasis.coeff = (float*)malloc(sizeof(float) * (basis->num_primitives + 1));
+    bool ok = d->dxyz && d->dbasis.shells && d->dbasis.alpha && d->dbasis.coeff;
+    if (ok) {
+        memcpy(d->dbasis.shells, basis->shells, sizeof(md_gto_shell_t) * basis->num_shells);
+        memcpy(d->dbasis.alpha, basis->alpha, sizeof(float) * basis->num_primitives);
+        memcpy(d->dbasis.coeff, basis->coeff, sizeof(float) * basis->num_primitives);
+    }
+    if (!ok || !iso_dmat_tail_init(d)) {
+        MD_LOG_ERROR("%s: out of memory", who);
+        md_gto_iso_field_destroy(field);
+        return NULL;
+    }
     return field;
 }
 
 md_gto_iso_field_t* md_gto_iso_field_create_lol(const md_gto_iso_field_t* rho_a, const md_gto_iso_field_t* tau_a,
                                                 const md_gto_iso_field_t* rho_b, const md_gto_iso_field_t* tau_b,
                                                 double rho_min, struct md_allocator_i* alloc) {
-    if (!rho_a || !tau_a || (!rho_b) != (!tau_b) || !alloc) {
+    // densities given as their tiles (md_gto_iso_field_create_dmat) bring their own tau and grad rho: no tau
+    const bool tiles = rho_a && rho_a->f.dens && rho_a->f.dens->dmat;
+    if (!rho_a || (!tiles && (!tau_a || (!rho_b) != (!tau_b))) || !alloc) {
         MD_LOG_ERROR("md_gto_iso_field_create_lol: missing argument");
         return NULL;
+    }
+    if (tiles) {
+        const iso_density_t* da = rho_a->f.dens;
+        const iso_density_t* db = rho_b ? rho_b->f.dens : NULL;
+        if (tau_a || tau_b || (rho_b && (!db || !db->dmat || db->num_ao != da->num_ao || db->num_ao_shells != da->num_ao_shells))) {
+            MD_LOG_ERROR("md_gto_iso_field_create_lol: densities given as their tiles take no kinetic energy densities (theirs are the tiles'), and "
+                         "both spins must be of tiles over the same basis");
+            return NULL;
+        }
     }
     if (!(rho_min > 0.0)) {
         MD_LOG_ERROR("md_gto_iso_field_create_lol: rho_min must be positive: the surface lies where the density reaches it");
         return NULL;
     }
     const md_gto_iso_field_t* in[4] = { rho_a, tau_a, rho_b, tau_b };
-    for (int k = 0; k < 4; ++k) {
-        if (in[k] && (!in[k]->f.dens || in[k]->f.comp || in[k]->f.dens->num_ao_shells == 0)) {
-            MD_LOG_ERROR("md_gto_iso_field_create_lol: the densities and kinetic energy densities must be density fields (md_gto_iso_field_create_products)");
+    for (int k = 0; k < 4 && !tiles; ++k) {
+        if (in[k] && (!in[k]->f.dens || in[k]->f.comp || in[k]->f.dens->num_ao_shells == 0 || in[k]->f.dens->dmat)) {
+            MD_LOG_ERROR("md_gto_iso_field_create_lol: the densities and kinetic energy densities must be density fields of products (md_gto_iso_field_create_products)");
             return NULL;
         }
     }
@@ -2752,7 +2757,7 @@ md_gto_iso_field_t* md_gto_iso_field_create_lol(const md_gto_iso_field_t* rho_a,
     c->kind = ISO_COMP_LOL;
     c->num_spins = rho_b ? 2 : 1;
     c->rho[0] = &rho_a->f;
-    c->tau[0] = &tau_a->f;
+    c->tau[0] = tau_a ? &tau_a->f : NULL;
     c->rho[1] = rho_b ? &rho_b->f : NULL;
     c->tau[1] = tau_b ? &tau_b->f : NULL;
     c->rho_min = rho_min;
@@ -2809,14 +2814,24 @@ void md_gto_iso_field_destroy(md_gto_iso_field_t* field) {
         for (int k = 0; k < 4; ++k) md_gto_iso_field_destroy(field->f.comp->owned[k]);
     }
     if (field->coeff) md_free(field->alloc, field->coeff, sizeof(double) * (field->num_coeff + 1));
-    if (field->dmat) md_free(field->alloc, field->dmat, sizeof(float) * (field->dmat_dim * field->dmat_dim + 1));
     iso_field_free(&field->f);
     md_free(field->alloc, field, sizeof(*field));
+}
+
+md_gto_iso_field_t* md_gto_iso_field_composite_density(md_gto_iso_field_t* field, int spin) {
+    if (!field || !field->f.comp || spin < 0 || spin >= field->f.comp->num_spins) return NULL;
+    return field->f.comp->owned[2 * spin];
 }
 
 void md_gto_iso_field_set_maxima_at_atoms(md_gto_iso_field_t* field, bool maxima_at_atoms) {
     if (field) field->maxima_at_atoms = maxima_at_atoms;
 }
+
+#if MD_ENABLE_GPU
+void md_gto_iso_field_set_gpu_dmat(md_gto_iso_field_t* field, md_gto_gpu_dmat_t dmat) {
+    if (field) field->gpu_dmat = dmat;
+}
+#endif
 
 void md_gto_iso_field_info(md_gto_iso_field_info_t* out, const md_gto_iso_field_t* field) {
     if (!out) return;
@@ -2833,12 +2848,15 @@ void md_gto_iso_field_info(md_gto_iso_field_info_t* out, const md_gto_iso_field_
         out->num_groups = (uint32_t)d->num_ao_shells;
         out->memory_bytes += md_array_size(d->radial.shells) * sizeof(iso_shell_t) + md_array_size(d->radial.crit) * sizeof(iso_crit_t);
         out->kind = MD_GTO_ISO_FIELD_DENSITY;
-        out->split = d->factor == ISO_FACTOR_LDL ? MD_GTO_ISO_SPLIT_LDL : d->factor == ISO_FACTOR_EIGEN ? MD_GTO_ISO_SPLIT_EIGEN : MD_GTO_ISO_SPLIT_NONE;
         out->num_functions = (uint32_t)d->num_fn;
         out->num_terms = (uint32_t)d->num_terms;
-        out->residual = d->slack;
         out->memory_bytes += sizeof(*d) + sizeof(iso_term_t) * d->num_terms + 2 * sizeof(double) * (size_t)d->num_ao * d->num_fn
                            + sizeof(iso_ao_shell_t) * d->num_ao_shells;
+        if (d->dmat) {      // what it keeps besides the caller's tiles
+            out->memory_bytes += sizeof(md_gto_shell_t) * d->dbasis.num_shells + 2 * sizeof(float) * d->dbasis.num_primitives +
+                                 sizeof(float) * 3 * md_gto_basis_num_atoms(&d->dbasis) + sizeof(int) * d->num_ao_shells +
+                                 sizeof(double) * (size_t)d->tnum * d->tnum;
+        }
     } else {
         out->kind = MD_GTO_ISO_FIELD_ORBITAL;
         out->num_functions = 1;
@@ -2847,6 +2865,17 @@ void md_gto_iso_field_info(md_gto_iso_field_info_t* out, const md_gto_iso_field_
 
 void md_gto_iso_field_evaluate(const md_gto_iso_field_t* field, const float* xyz, size_t count, size_t stride, double* out_psi, double* out_grad) {
     if (!field || !xyz) return;
+    const iso_density_t* d = field->f.dens;
+    if (d && d->dmat) {
+        // from the tiles, with the AOs above their cutoff; NaN where that fails (it logs why)
+        if (count && !md_gto_dmat_evaluate(out_psi, out_grad, NULL, d->dmat, &d->dbasis, d->dxyz, 0, xyz, count, stride, NULL)) {
+            for (size_t i = 0; i < count; ++i) {
+                if (out_psi) out_psi[i] = NAN;
+                if (out_grad) out_grad[3 * i] = out_grad[3 * i + 1] = out_grad[3 * i + 2] = NAN;
+            }
+        }
+        return;
+    }
     const size_t st = stride ? stride : sizeof(float) * 3;
     for (size_t i = 0; i < count; ++i) {
         const float* q = (const float*)((const uint8_t*)xyz + i * st);
@@ -2878,6 +2907,10 @@ md_gto_iso_cache_t* md_gto_iso_cache_create(const md_gto_iso_field_t* field, con
     const double iso_max = desc->iso_max > iso_min ? desc->iso_max : iso_min;
     if (!(h > 0.0) || !(iso_min > 0.0)) {
         MD_LOG_ERROR("md_gto_iso_cache_create: cell_size and iso_min must be positive");
+        return NULL;
+    }
+    if ((field->f.dens && field->f.dens->dmat) || (field->f.comp && !field->f.comp->tau[0])) {
+        MD_LOG_ERROR("md_gto_iso_cache_create: a density given as its tiles, or LOL or ELF of them, is extracted on the GPU only (md_gto_iso_gpu_set_create)");
         return NULL;
     }
 

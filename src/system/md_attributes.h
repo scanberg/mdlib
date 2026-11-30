@@ -73,21 +73,24 @@ typedef enum md_attribute_flags_t {
     // axis first. A virtual temporal attribute can only be extracted a frame at a time.
     MD_ATTRIBUTE_FLAG_TEMPORAL = 1,
 
-    // The INNERMOST index axis is the upper triangle of a symmetric N x N matrix, packed row major -
-    // row i holds columns i..N-1 - so its extent is N(N+1)/2. Nothing about indexing, slicing or
-    // extracting changes: an outer axis still indexes whole matrices, and the values are read like
-    // any other. The flag is what says they ARE a matrix, and md_attribute_packed_symmetric_dim gives
-    // N back. For matrices large enough that holding the lower half as well, or as double, matters -
-    // AO density matrices are N^2 in the basis. Verified on create: rank >= 1, one component, and a
-    // triangular innermost extent.
-    MD_ATTRIBUTE_FLAG_PACKED_SYMMETRIC = 2,
-
     // The PRINCIPAL quantity of its group: what the group is chiefly about, as its publisher knows it - the decay length
     // among a GOSTSHYP cavity's tesserae, the surface charge among a continuum's. A statement about the data,
     // not about how to show it; what shows the group takes it as its first choice (md_attributes_principal). At most
     // one per group: verified on create and replace (a numeric attribute, and no other of its group flagged). Not
     // inherited by an alias, which is in another group, or a second name in the same one.
     MD_ATTRIBUTE_FLAG_PRINCIPAL = 4,
+
+    // EXTENSIVE: each value is a TOTAL of what its index stands for, adding up over them - a tessera's GOSTSHYP energy or
+    // charge, an atom's mass - rather than a density or an intensive property of it (an energy per area, a decay
+    // length). A statement about the data: what spreads values over a space (a surface coloured by its tesserae) takes
+    // only the intensive, as the pattern of a total is that of the sizes it is of. Numeric; not checked otherwise.
+    MD_ATTRIBUTE_FLAG_EXTENSIVE = 8,
+
+    // SAMPLING: each value is about how its index SAMPLES something continuous - a tessera's quadrature weight, its
+    // switching, the exponent its Gaussian is given from its area - rather than a value of what is sampled. A statement
+    // about the data: what spreads values over a space (a surface coloured by its tesserae) leaves these out, as their
+    // pattern is that of the discretization and not of the surface. Numeric; not checked otherwise.
+    MD_ATTRIBUTE_FLAG_SAMPLING = 16,
 } md_attribute_flags_t;
 
 // LAYOUT. Two independent things:
@@ -105,11 +108,15 @@ typedef struct md_attribute_format_t {
 } md_attribute_format_t;
 
 // A contiguous window of an attribute: the first num_idx axes are fixed, every later axis is taken
-// whole. num_idx 0 selects the whole attribute. It carries nothing about any attribute, so one slice
-// applies across a group (clamp num_idx to each member's rank). Passed by value.
+// whole. num_idx 0 selects the whole attribute. A RUN takes count consecutive indices along the last
+// fixed axis instead of one (rows idx .. idx + count - 1 of an {M,A} matrix), still one contiguous
+// block, with that axis kept at extent count; count 0 or 1 is the single index. It carries nothing
+// about any attribute, so one slice applies across a group (clamp num_idx to each member's rank).
+// Passed by value.
 typedef struct md_attribute_slice_t {
     uint32_t idx[MD_ATTRIBUTE_MAX_RANK];  // index along each fixed leading axis
     uint32_t num_idx;                     // how many leading axes are fixed
+    uint32_t count;                       // a run along the last fixed axis: that many indices from its idx (0, 1: one)
 } md_attribute_slice_t;
 
 static inline md_attribute_slice_t md_attribute_slice_all(void) {
@@ -132,6 +139,20 @@ static inline md_attribute_slice_t md_attribute_slice_2(uint32_t i, uint32_t j) 
     return s;
 }
 
+// The run of count rows from 'first' along the outermost axis
+static inline md_attribute_slice_t md_attribute_slice_rows(uint32_t first, uint32_t count) {
+    md_attribute_slice_t s = {0};
+    s.idx[0]  = first;
+    s.num_idx = 1;
+    s.count   = count;
+    return s;
+}
+
+// How many indices the slice takes along its last fixed axis: 1 but for a run
+static inline uint32_t md_attribute_slice_run(md_attribute_slice_t s) {
+    return s.num_idx > 0 && s.count > 1 ? s.count : 1;
+}
+
 typedef struct md_attribute_t md_attribute_t;
 typedef struct md_attributes_t md_attributes_t;
 
@@ -147,7 +168,9 @@ typedef struct md_attribute_io_t md_attribute_io_t;
 //
 // The provider is handed the slice the caller asked for (NULL for the whole attribute, otherwise
 // num_idx >= 1) and writes cap elements of the STORED type in the STORED unit into dst; conversion
-// happens centrally afterwards. It returns cap on success and 0 on failure.
+// happens centrally afterwards. It returns cap on success and 0 on failure. A run (slice count > 1) reaches
+// it in one call only where it says it takes them (runs); otherwise the table calls it once per index of
+// the run, so a provider written for single indices never sees one.
 //
 // table is the one attr is read from, handed in on every call: what a provider reads besides attr (the
 // source of a run, the orbitals a density is made of) it finds there, and never through a system or a
@@ -168,6 +191,10 @@ typedef struct md_attribute_virtual_t {
     // but the table.
     void*  user_data;
     size_t user_data_size;
+
+    // The provider takes a run (md_attribute_slice_t count > 1) in one call: a source read faster as a block than
+    // index by index (the rows of a matrix in a file)
+    bool   runs;
 } md_attribute_virtual_t;
 
 // Reading: path, label, description, format, unit, flags and version are for anyone. data and virt
@@ -289,10 +316,6 @@ size_t md_attribute_slice_count(const md_attribute_t* attr, md_attribute_slice_t
 
 // The format of what the slice yields: the fixed leading axes removed.
 bool md_attribute_slice_format(md_attribute_format_t* out, const md_attribute_t* attr, md_attribute_slice_t slice);
-
-// N for a packed symmetric extent of N(N+1)/2 (MD_ATTRIBUTE_FLAG_PACKED_SYMMETRIC); 0 when the extent
-// is not a triangular number.
-size_t md_attribute_packed_symmetric_dim(size_t extent);
 
 // EXTRACTION
 // table is the one attr was found in: a virtual attribute is computed by its provider, which reads what

@@ -7,7 +7,9 @@
 //
 //     V(C) = sum_k q_k / |C - A_k|  +  s * sum_{mu,nu} D_{mu nu} (mu| 1/|r - C| |nu)
 //
-// with s the charge carried by one unit of density (-1 for electrons). The points can carry a
+// with s the charge carried by one unit of density (-1 for electrons). Besides, charges smeared as
+// spherical Gaussians (the surface charges of a continuum solvation model, C-PCM) add
+// sum_k q_k erf(sqrt(p_k) |C - A_k|) / |C - A_k|. The points can carry a
 // dipole and a quadrupole besides their charge - the permanent multipoles of a polarizable
 // embedding's sites - which add, with d = C - A_k and r = |d|,
 //
@@ -82,16 +84,17 @@ static inline uint32_t md_gto_int_num_hermite(uint32_t L) { return ((L + 1) * (L
 
 // Which far field this is, for benchmarks to print: bumped with every change to how it is built
 // or evaluated.
-#define MD_GTO_INT_FAR_FIELD_REVISION "r7 (order max(6, L), p r^2 >= 12, leaves of 32; GPU: lists of up to 8192 per group of 64, points in Morton order as 4 spheres, dispatches of >= 256 groups, submitted every 4 dispatch budgets; jobs keep 8+ in flight, doubled when the GPU runs dry; Metal: 4096 command buffers a queue)"
+#define MD_GTO_INT_FAR_FIELD_REVISION "r8 (order max(6, L), p r^2 >= 14.2-37.5 by the gaussian's order, a node opened until its first order left out is below 1e-5 au, leaves of 32; GPU: lists of up to 8192 per group of 64, points in Morton order as 4 spheres, dispatches of >= 256 groups, submitted every 4 dispatch budgets; jobs keep 8+ in flight, doubled when the GPU runs dry; Metal: 4096 command buffers a queue)"
 
 // A node of the far field's octree (md_gto_int_charges_desc_t::far_field_theta). Its members are
 // item[item_begin, item_end): the gaussians and points inside its box. Its multipoles are about
-// 'center', and they stand for the members wherever the distance d from the centre satisfies
-// d >= radius / theta and d >= reach.
+// 'center', and they stand for the members wherever the distance d from the centre is at least
+// 'far': radius / theta, the reach, and where the error of the multipoles is small (md_gto_int.c).
 typedef struct md_gto_int_node_t {
     double   center[3];         // bohr: the centre of the members' bounding box
     double   radius;            // bohr: max |x - center| over the members' centres
     double   reach;             // bohr: max |x - center| + the extent of the member, see md_gto_int.c
+    double   far;               // bohr: from here on the multipoles are taken for the members
     uint32_t first_child;       // the children are contiguous
     uint32_t num_children;      // 0 for a leaf
     uint32_t item_begin;
@@ -149,19 +152,19 @@ typedef struct md_gto_int_charges_t {
     uint32_t*           item;              // [num_gaussians + num_points]: a gaussian, or num_gaussians + a point
 } md_gto_int_charges_t;
 
+struct md_gto_dmat_t;
+
 typedef struct md_gto_int_charges_desc_t {
-    // GAUSSIAN PART: density_scale * sum_{mu,nu} density_matrix[mu][nu] phi_mu(r) phi_nu(r)
-    // Optional: leave basis and both density_matrix and density_packed NULL for point charges only.
+    // GAUSSIAN PART: density_scale * sum_{mu,nu} D_{mu nu} phi_mu(r) phi_nu(r), D the density's tiles (md_gto_dmat.h),
+    // a pair they do not keep adding nothing. Made over basis at atom_xyz; at viamd's cutoff (1e-6, margin 1) the
+    // distribution of a 1152 atom protein is the same as of its whole matrix: the same gaussians, no change in the
+    // potential (bench_dmat_census.c), the threshold below dropping more than the tiles leave out.
+    // Optional: leave basis and dmat NULL for point charges only.
     const md_gto_basis_t* basis;
     const float*  atom_xyz;          // bohr, one position per atom the shells index
     size_t        atom_xyz_stride;   // bytes between positions, 0 = packed (12 bytes)
-    const double* density_matrix;    // [N][N] row major, N = md_gto_basis_num_ao(basis)
-    // Or, instead of density_matrix (which then stays NULL), its symmetric part as the packed upper triangle,
-    // [N (N + 1) / 2]: row mu holding columns mu..N-1 (MD_ATTRIBUTE_FLAG_PACKED_SYMMETRIC's layout, what
-    // md_qm_extract_packed_symmetric_f64 makes). The same distribution as from the square matrix, to the bit
-    // where the square one is exactly symmetric.
-    const double* density_packed;
-    // Charge of one unit of density_matrix. 0 is taken as -1, an electron density, which is what
+    const struct md_gto_dmat_t* dmat;
+    // Charge of one unit of D. 0 is taken as -1, an electron density, which is what
     // almost every caller has. Pass +1 for a density that is meant to be positive.
     double        density_scale;
 
@@ -178,33 +181,44 @@ typedef struct md_gto_int_charges_desc_t {
     const double* point_dipole;      // [num_points * 3] e bohr
     const double* point_quadrupole;  // [num_points * 6] e bohr^2, xx xy xz yy yz zz, not traceless
 
+    // GAUSSIAN CHARGES: sum_k q_k (p_k / pi)^(3/2) exp(-p_k |r - A_k|^2), a charge q_k smeared as a normalized
+    // spherical Gaussian, whose potential is q_k erf(sqrt(p_k) r) / r: the surface charges of a continuum solvation
+    // model (C-PCM: p_k = zeta_k^2). Optional. They become gaussians of order 0 of the distribution, ahead of those of
+    // the density, kept whatever the screening threshold, and are evaluated, bounded and taken into the far field as
+    // those are.
+    const float*  gaussian_xyz;      // bohr
+    size_t        gaussian_xyz_stride;   // bytes, 0 = packed (12 bytes)
+    const double* gaussian_charge;   // e
+    const double* gaussian_exponent; // p, bohr^-2
+    size_t        num_gaussian_charges;
+
     // Screening: a gaussian whose potential cannot exceed this anywhere (hartree/e) is dropped.
     // 0 keeps everything. 1e-8 removes a third or more of the gaussians of anything bigger than a
     // few atoms, for an error below 1e-6 au even on C60; at 1e-6 the error reaches ~1e-4 au there.
     double        threshold;
 
     // FAR FIELD. Far enough from its centre, a gaussian's potential is that of a point multipole
-    // (erf(sqrt(p) r) = 1 to 4e-7 at p r^2 = 12), and so is that of a group of them, expanded about
-    // a common centre. With far_field_theta > 0 the gaussians and points go into an octree whose
-    // nodes carry the multipoles of their members, to order max(6, max_order), and an evaluator takes
-    // a node whole at a point at distance d from its centre once d >= radius / far_field_theta and
-    // every member is a multipole there; it evaluates the members of the nodes it cannot take that
-    // way exactly. The expansion converges as far_field_theta^(order + 1).
+    // (to 1e-7 relative from p r^2 = 14.2 for a charge to 37.5 for order 8), and so is that of a
+    // group of them, expanded about a common centre. With far_field_theta > 0 the gaussians and
+    // points go into an octree whose nodes carry the multipoles of their members, to order
+    // max(6, max_order), and an evaluator takes a node whole at a point at distance d from its
+    // centre once d >= radius / far_field_theta, every member is a multipole there, and the first
+    // order left out is below 1e-5 au there; it evaluates the members of the nodes it cannot take
+    // that way exactly. A switch between the two is a step of the expansion's error in the potential.
     //
     // 0 (the default) builds nothing, and every gaussian is evaluated at every point: the reference,
     // and the right choice for a molecule of a few dozen atoms. MD_GTO_INT_FAR_FIELD_THETA (0.4), on
-    // a 1152 atom protein in def2-SV(P) a few bohr outside it: ~25 times less work per point, within
-    // 5e-5 au of the exact sum (the potential there spans ~0.1 au).
+    // a 145 atom helicene in def2-SVPD 2.5 - 4 bohr outside it: 1.9 times less work per point than
+    // the exact sum, within 3e-5 au of it (the potential there spans 0.19 au; test_gto_int.c,
+    // surface_band_error).
     double        far_field_theta;
 } md_gto_int_charges_desc_t;
 
 // Builds the distribution. Allocates from alloc; release with md_gto_int_charges_free.
 //
-// The density matrix need not be symmetric - only its symmetric part has a density, and that is
-// what is used - so a transition density goes in as it is (or packed: its symmetric part). It must be over the Cartesian AOs of
-// the basis in the order of md_gto.h, like every AO matrix this library takes.
+// The tiles hold a symmetric matrix, the only part of one that has a density (a transition density's symmetric part).
 //
-// Returns false on invalid input (inconsistent sizes, an angular momentum above
+// Returns false on invalid input (tiles of another basis or not built, an angular momentum above
 // MD_GTO_MAX_ANGULAR_MOMENTUM, a shell centred on an atom that has no position).
 bool md_gto_int_charges_init(md_gto_int_charges_t* out, const md_gto_int_charges_desc_t* desc, struct md_allocator_i* alloc);
 

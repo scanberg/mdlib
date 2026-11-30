@@ -41,7 +41,8 @@ typedef struct {
     float*         atom_xyz;    // bohr
     double*        atom_z;
     size_t         num_atoms;
-    double*        D;
+    double*        D;           // the file's, for the references
+    md_gto_dmat_t  dm;          // the same as tiles, every pair kept (qm_test_dmat_from_matrix)
     size_t         num_ao;
 } int_test_qm_t;
 
@@ -65,16 +66,16 @@ static bool int_test_extract(int_test_qm_t* out, const qm_test_t* t) {
     if (qm_test_series(out->atom_z, out->num_atoms, t, MD_STR_LIT("qm/atom/nuclear_charge")) != out->num_atoms) return false;
 
     size_t dim = 0;
-    out->D = qm_test_matrix(t, MD_STR_LIT("orbital/total/density"), &dim);
-    if (!out->D) out->D = qm_test_matrix(t, MD_STR_LIT("orbital/alpha/density"), &dim);
-    return out->D && dim == out->num_ao;
+    out->D = qm_test_density(t, MD_STR_LIT("orbital/total/density"), &dim);
+    if (!out->D) out->D = qm_test_density(t, MD_STR_LIT("orbital/alpha/density"), &dim);
+    return out->D && dim == out->num_ao && qm_test_dmat_from_matrix(&out->dm, &out->basis, out->atom_xyz, 0, out->D, t->alloc);
 }
 
 static bool int_test_charges(md_gto_int_charges_t* q, const int_test_qm_t* m, double threshold, bool nuclei, md_allocator_i* alloc) {
     md_gto_int_charges_desc_t desc = {
         .basis          = &m->basis,
         .atom_xyz       = m->atom_xyz,
-        .density_matrix = m->D,
+        .dmat           = &m->dm,
         .density_scale  = -1.0,
         .point_xyz      = nuclei ? m->atom_xyz : NULL,
         .point_charge   = nuclei ? m->atom_z : NULL,
@@ -100,8 +101,10 @@ UTEST(gto_int, s_shell_closed_form) {
     const float  atom[3] = { 0.25f, -0.5f, 1.0f };
     const double D[1] = { 2.0 };
 
+    md_gto_dmat_t dm;
+    ASSERT_TRUE(qm_test_dmat_from_matrix(&dm, &basis, atom, 0, D, md_get_heap_allocator()));
     md_gto_int_charges_t q = {0};
-    md_gto_int_charges_desc_t desc = { .basis = &basis, .atom_xyz = atom, .density_matrix = D, .density_scale = 1.0 };
+    md_gto_int_charges_desc_t desc = { .basis = &basis, .atom_xyz = atom, .dmat = &dm, .density_scale = 1.0 };
     ASSERT_TRUE(md_gto_int_charges_init(&q, &desc, md_get_heap_allocator()));
     EXPECT_EQ(3u, q.num_gaussians);   // (a,a), (b,b) and the merged (a,b) = (b,a)
     EXPECT_EQ(0u, q.max_order);
@@ -142,6 +145,7 @@ UTEST(gto_int, s_shell_closed_form) {
     EXPECT_NEAR(charge * atom[1] * atom[2], m.second[4], 1e-12);
 
     md_gto_int_charges_free(&q, md_get_heap_allocator());
+    md_gto_dmat_free(&dm);
 }
 
 // Point charges only: Coulomb's law, and the field of each.
@@ -162,6 +166,64 @@ UTEST(gto_int, point_charges) {
     EXPECT_NEAR(1.0 / (r0 * r0 * r0) - 2.0 * 1.0 / (r1 * r1 * r1), E[1], 1e-14);
 
     md_gto_int_charges_free(&q, md_get_heap_allocator());
+}
+
+// Gaussian charges (a continuum's surface charges): q erf(sqrt(p) r) / r, with a point charge beside them, alone and
+// with the far field (exact to its tolerance), and their charge in the moments.
+UTEST(gto_int, gaussian_charges) {
+    md_allocator_i* heap = md_get_heap_allocator();
+    enum { N = 300 };
+    float  gx[N][3];
+    double gq[N], gp[N];
+    for (int k = 0; k < N; ++k) {
+        // on a sphere of radius 5 bohr, charges of both signs, exponents of a C-PCM's (zeta 4..8 / bohr)
+        const double t = 2.399963 * k, z = 1.0 - 2.0 * (k + 0.5) / N, r = sqrt(1.0 - z * z);
+        gx[k][0] = (float)(5.0 * r * cos(t)); gx[k][1] = (float)(5.0 * r * sin(t)); gx[k][2] = (float)(5.0 * z);
+        gq[k] = 0.01 * sin(0.37 * k) - 0.002;
+        const double zeta = 4.0 + 4.0 * fmod(0.618 * k, 1.0);
+        gp[k] = zeta * zeta;
+    }
+    const float  px[1][3] = { { 0.2f, -0.1f, 0.3f } };
+    const double pq[1] = { 1.5 };
+
+    md_gto_int_charges_t q = {0}, far = {0};
+    md_gto_int_charges_desc_t desc = {
+        .point_xyz = &px[0][0], .point_charge = pq, .num_points = 1,
+        .gaussian_xyz = &gx[0][0], .gaussian_charge = gq, .gaussian_exponent = gp, .num_gaussian_charges = N,
+    };
+    ASSERT_TRUE(md_gto_int_charges_init(&q, &desc, heap));
+    EXPECT_EQ((uint32_t)N, q.num_gaussians);
+    desc.far_field_theta = MD_GTO_INT_FAR_FIELD_THETA;
+    ASSERT_TRUE(md_gto_int_charges_init(&far, &desc, heap));
+
+    // inside, near the surface, on it between points, and outside (the differences in double: the positions are float)
+    const float c[5][3] = { {0, 0, 0}, {3.5f, 1.0f, -1.0f}, {0.0f, 4.9f, 0.4f}, {2.95f, 2.95f, 2.95f}, {9.0f, -2.0f, 1.0f} };
+    double worst = 0.0, worst_far = 0.0;
+    for (int i = 0; i < 5; ++i) {
+        double ref = 0.0;
+        for (int k = 0; k < N; ++k) {
+            const double dx = (double)c[i][0] - gx[k][0], dy = (double)c[i][1] - gx[k][1], dz = (double)c[i][2] - gx[k][2];
+            const double r = sqrt(dx * dx + dy * dy + dz * dz);
+            ref += gq[k] * erf(sqrt(gp[k]) * r) / r;
+        }
+        const double dx = (double)c[i][0] - px[0][0], dy = (double)c[i][1] - px[0][1], dz = (double)c[i][2] - px[0][2];
+        ref += pq[0] / sqrt(dx * dx + dy * dy + dz * dz);
+        double V, Vf;
+        md_gto_int_potential_xyz(&V, NULL, c[i], 1, 0, &q);
+        md_gto_int_potential_xyz(&Vf, NULL, c[i], 1, 0, &far);
+        worst = MD_MAX(worst, fabs(V - ref));
+        worst_far = MD_MAX(worst_far, fabs(Vf - ref));
+    }
+    printf("Gaussian charges: max |V - sum q erf(sqrt(p) r) / r| = %.3e, with the far field %.3e\n", worst, worst_far);
+    EXPECT_LT(worst, 1e-10);
+    EXPECT_LT(worst_far, 1e-5);
+
+    double Q = pq[0];
+    for (int k = 0; k < N; ++k) Q += gq[k];
+    EXPECT_NEAR(Q, md_gto_int_charges_moments(&q, NULL).charge, 1e-12);
+
+    md_gto_int_charges_free(&q, heap);
+    md_gto_int_charges_free(&far, heap);
 }
 
 // A cluster of point charges a little around A, against the point multipoles it has there: its
@@ -363,87 +425,47 @@ UTEST(gto_int, screening_error_is_bounded) {
     qm_test_free(&t);
 }
 
-// Only the symmetric part of an AO matrix has a density, and that is all the build uses: adding an
-// antisymmetric matrix changes nothing. (A transition density goes in as it is.)
-UTEST(gto_int, antisymmetric_part_is_ignored) {
+// The density's tiles as viamd makes them - from the orbitals, at its cutoff (1e-6, margin 1) - against the file's whole
+// matrix as tiles: the same distribution to rounding (the gaussians, and the potential at the reference points). On the
+// 1152 atom protein the tiles keep a fifth of the pairs and the distribution is the same too (bench_dmat_census.c).
+UTEST(gto_int, tiles_from_orbitals_match_the_matrix) {
     qm_test_t t = {0};
     qm_test_init(&t, MD_MEGABYTES(16));
     ASSERT_TRUE(md_molden_system_init_from_file(&t.sys, &t.state, MD_STR_LIT(MD_UNITTEST_DATA_DIR "/molden/h2o_ccpvdz.molden"), NULL));
     int_test_qm_t m;
     ASSERT_TRUE(int_test_extract(&m, &t));
-
-    md_gto_int_charges_t a = {0}, b = {0};
-    ASSERT_TRUE(int_test_charges(&a, &m, 0.0, false, t.alloc));
-    const size_t N = m.num_ao;
-    for (size_t i = 0; i < N; ++i) for (size_t j = 0; j < i; ++j) {
-        const double x = 0.01 * (double)((i * 7 + j * 13) % 17) - 0.08;
-        m.D[i * N + j] += x;
-        m.D[j * N + i] -= x;
-    }
-    ASSERT_TRUE(int_test_charges(&b, &m, 0.0, false, t.alloc));
-    EXPECT_EQ(a.num_gaussians, b.num_gaussians);
-
-    const float pts[3][3] = { {9.0f, 13.0f, 14.0f}, {12.0f, 10.0f, 15.0f}, {0.0f, 0.0f, 0.0f} };
-    double Va[3], Vb[3];
-    md_gto_int_potential_xyz(Va, NULL, &pts[0][0], 3, 0, &a);
-    md_gto_int_potential_xyz(Vb, NULL, &pts[0][0], 3, 0, &b);
-    for (int i = 0; i < 3; ++i) EXPECT_NEAR(Va[i], Vb[i], 1e-12 * MD_MAX(1.0, fabs(Va[i])));
-
-    md_gto_int_charges_free(&a, t.alloc);
-    md_gto_int_charges_free(&b, t.alloc);
-    qm_test_free(&t);
-}
-
-// The density as its packed upper triangle in double (md_qm_extract_packed_symmetric_f64, what viamd keeps of it)
-// makes the same distribution as the square matrix, to the bit where the square one is exactly symmetric: the
-// same gaussians, centres, exponents, bounds and coefficients, screened and not.
-UTEST(gto_int, packed_density_matches_square) {
-    qm_test_t t = {0};
-    qm_test_init(&t, MD_MEGABYTES(16));
-    ASSERT_TRUE(md_molden_system_init_from_file(&t.sys, &t.state, MD_STR_LIT(MD_UNITTEST_DATA_DIR "/molden/h2o_ccpvdz.molden"), NULL));
-    int_test_qm_t m;
-    ASSERT_TRUE(int_test_extract(&m, &t));
-    const size_t N = m.num_ao;
-
-    const md_attribute_t* attr = md_attributes_find(&t.sys.attributes, MD_STR_LIT("orbital/total/density"));
-    if (!attr) attr = md_attributes_find(&t.sys.attributes, MD_STR_LIT("orbital/alpha/density"));
-    ASSERT_TRUE(attr != NULL);
-    ASSERT_EQ(N, md_qm_extract_packed_symmetric_f64(NULL, 0, &t.sys.attributes, attr, md_attribute_slice_all(), NULL));
-    const size_t len = N * (N + 1) / 2;
-    double* P = (double*)md_alloc(t.alloc, sizeof(double) * len);
-    EXPECT_EQ(0u, md_qm_extract_packed_symmetric_f64(P, len - 1, &t.sys.attributes, attr, md_attribute_slice_all(), NULL));
-    ASSERT_EQ(N, md_qm_extract_packed_symmetric_f64(P, len, &t.sys.attributes, attr, md_attribute_slice_all(), NULL));
-
-    // The square matrix (int_test_extract read the same attribute) as its symmetric part, exactly: what the
-    // packed one holds
-    for (size_t i = 0; i < N; ++i) for (size_t j = i + 1; j < N; ++j) {
-        const double s = 0.5 * (m.D[i * N + j] + m.D[j * N + i]);
-        m.D[i * N + j] = m.D[j * N + i] = s;
-    }
-    size_t k = 0, mismatch = 0;
-    for (size_t i = 0; i < N; ++i) for (size_t j = i; j < N; ++j, ++k) mismatch += P[k] != m.D[i * N + j];
-    EXPECT_EQ(0u, mismatch);
+    double* rows = NULL; double* w = NULL; size_t nao = 0;
+    md_str_t path = MD_STR_LIT("orbital/total/density");
+    size_t nmo = md_qm_density_orbitals(&rows, &w, &nao, &t.sys, path, t.alloc);
+    if (nmo == 0) nmo = md_qm_density_orbitals(&rows, &w, &nao, &t.sys, MD_STR_LIT("orbital/alpha/density"), t.alloc);
+    ASSERT_TRUE(nmo > 0);
+    ASSERT_EQ(m.num_ao, nao);
+    md_gto_dmat_t dm;
+    ASSERT_TRUE(md_gto_dmat_init(&dm, &(md_gto_dmat_desc_t){ .basis = &m.basis, .atom_xyz = m.atom_xyz, .cutoff = 1.0e-6, .margin = 1.0 }, t.alloc));
+    ASSERT_TRUE(md_gto_dmat_build(&dm, rows, nao, 1, w, nmo, NULL));
 
     const double thresholds[2] = { 0.0, 1e-6 };
     for (int ti = 0; ti < 2; ++ti) {
         md_gto_int_charges_t a = {0}, b = {0};
         md_gto_int_charges_desc_t desc = {
-            .basis = &m.basis, .atom_xyz = m.atom_xyz, .density_matrix = m.D, .density_scale = -1.0,
+            .basis = &m.basis, .atom_xyz = m.atom_xyz, .dmat = &m.dm, .density_scale = -1.0,
             .point_xyz = m.atom_xyz, .point_charge = m.atom_z, .num_points = m.num_atoms, .threshold = thresholds[ti],
         };
         ASSERT_TRUE(md_gto_int_charges_init(&a, &desc, t.alloc));
-        desc.density_matrix = NULL;
-        desc.density_packed = P;
+        desc.dmat = &dm;
         ASSERT_TRUE(md_gto_int_charges_init(&b, &desc, t.alloc));
-        ASSERT_EQ(a.num_gaussians, b.num_gaussians);
-        ASSERT_EQ(a.num_coeffs, b.num_coeffs);
-        EXPECT_EQ(0, memcmp(a.center, b.center, sizeof(double) * 3 * a.num_gaussians));
-        EXPECT_EQ(0, memcmp(a.exponent, b.exponent, sizeof(double) * a.num_gaussians));
-        EXPECT_EQ(0, memcmp(a.bound, b.bound, sizeof(double) * a.num_gaussians));
-        EXPECT_EQ(0, memcmp(a.coeff_offset, b.coeff_offset, sizeof(uint32_t) * a.num_gaussians));
-        EXPECT_EQ(0, memcmp(a.coeff, b.coeff, sizeof(double) * a.num_coeffs));
-        printf("h2o cc-pVDZ, threshold %.0e: %u gaussians, %zu coefficients, packed and square the same to the bit\n",
-               thresholds[ti], a.num_gaussians, a.num_coeffs);
+        EXPECT_EQ(a.num_gaussians, b.num_gaussians);
+        const size_t n = MD_COUNTOF(h2o_ccpvdz_esp_ref);
+        float  pts[MD_COUNTOF(h2o_ccpvdz_esp_ref)][3];
+        double Va[MD_COUNTOF(h2o_ccpvdz_esp_ref)], Vb[MD_COUNTOF(h2o_ccpvdz_esp_ref)];
+        for (size_t i = 0; i < n; ++i) for (int k = 0; k < 3; ++k) pts[i][k] = (float)h2o_ccpvdz_esp_ref[i][k];
+        md_gto_int_potential_xyz(Va, NULL, &pts[0][0], n, 0, &a);
+        md_gto_int_potential_xyz(Vb, NULL, &pts[0][0], n, 0, &b);
+        double d = 0.0;
+        for (size_t i = 0; i < n; ++i) d = fmax(d, fabs(Va[i] - Vb[i]) / fmax(1.0, fabs(Va[i])));
+        printf("h2o cc-pVDZ, threshold %.0e: %llu of %llu tile pairs; %u and %u gaussians; max |dV| / max(1, |V|) = %.2e\n", thresholds[ti],
+               (unsigned long long)dm.num_tiles, (unsigned long long)m.dm.num_tiles, a.num_gaussians, b.num_gaussians, d);
+        EXPECT_LT(d, 1.0e-12);
         md_gto_int_charges_free(&a, t.alloc);
         md_gto_int_charges_free(&b, t.alloc);
     }
@@ -493,6 +515,7 @@ typedef struct {
     double* atom_z;
     size_t  num_atoms;
     double* D;
+    md_gto_dmat_t dm;   // D as tiles, every pair kept
     size_t  num_ao;
 } int_test_cluster_t;
 
@@ -538,6 +561,7 @@ static void int_test_cluster(int_test_cluster_t* c, const int_test_qm_t* m, int 
             md_memcpy(c->D + (a0 + i) * c->num_ao + a0, m->D + i * m->num_ao, sizeof(double) * m->num_ao);
         }
     }
+    qm_test_dmat_from_matrix(&c->dm, &c->basis, c->atom_xyz, 0, c->D, alloc);
 }
 
 // The far field against the exact sum on a cluster of 4^3 waters, at points among and around
@@ -553,7 +577,7 @@ UTEST(gto_int, far_field_matches_exact) {
     int_test_cluster(&c, &m, 4, 5.6f, t.alloc);
 
     md_gto_int_charges_desc_t desc = {
-        .basis = &c.basis, .atom_xyz = c.atom_xyz, .density_matrix = c.D, .density_scale = -1.0,
+        .basis = &c.basis, .atom_xyz = c.atom_xyz, .dmat = &c.dm, .density_scale = -1.0,
         .point_xyz = c.atom_xyz, .point_charge = c.atom_z, .num_points = c.num_atoms, .threshold = 1e-8,
     };
     md_gto_int_charges_t exact = {0}, far = {0};
@@ -681,9 +705,11 @@ UTEST(gto_int, tabulated_boys_matches_series) {
     }
     const double Z[NA] = { 3.0, 1.0, 2.0 };
 
+    md_gto_dmat_t dm;
+    ASSERT_TRUE(qm_test_dmat_from_matrix(&dm, &basis, &atom_xyz[0][0], 0, D, alloc));
     md_gto_int_charges_t q = {0};
     md_gto_int_charges_desc_t desc = {
-        .basis = &basis, .atom_xyz = &atom_xyz[0][0], .density_matrix = D, .density_scale = -1.0,
+        .basis = &basis, .atom_xyz = &atom_xyz[0][0], .dmat = &dm, .density_scale = -1.0,
         .point_xyz = &atom_xyz[0][0], .point_charge = Z, .num_points = NA,
     };
     ASSERT_TRUE(md_gto_int_charges_init(&q, &desc, alloc));
@@ -803,6 +829,51 @@ static double int_test_compare(const float* gpu, const float* cpu, size_t n) {
         worst = MD_MAX(worst, fabs((double)gpu[i] - (double)cpu[i]) / MD_MAX(1.0, fabs((double)cpu[i])));
     }
     return worst;
+}
+
+// Gaussian charges alone (a continuum's surface charges) on the GPU, against the CPU
+UTEST(gto_int, gaussian_charges_gpu_match_cpu) {
+    md_gpu_device_t device = md_gpu_device_create(NULL);
+    if (!device) {
+        UTEST_SKIP(int_test_no_device_reason());
+    }
+    md_gpu_stream_t stream = md_gpu_stream_default(device, MD_GPU_STREAM_COMPUTE);
+    md_gto_int_gpu_initialize(device);
+    md_allocator_i* heap = md_get_heap_allocator();
+
+    enum { N = 500 };
+    float  gx[N][3];
+    double gq[N], gp[N];
+    for (int k = 0; k < N; ++k) {
+        const double t = 2.399963 * k, z = 1.0 - 2.0 * (k + 0.5) / N, r = sqrt(1.0 - z * z);
+        gx[k][0] = (float)(6.0 * r * cos(t)); gx[k][1] = (float)(6.0 * r * sin(t)); gx[k][2] = (float)(6.0 * z);
+        gq[k] = 0.01 * sin(0.37 * k) - 0.002;
+        const double zeta = 4.0 + 4.0 * fmod(0.618 * k, 1.0);
+        gp[k] = zeta * zeta;
+    }
+    md_gto_int_charges_t q = {0};
+    ASSERT_TRUE(md_gto_int_charges_init(&q, &(md_gto_int_charges_desc_t){
+        .gaussian_xyz = &gx[0][0], .gaussian_charge = gq, .gaussian_exponent = gp, .num_gaussian_charges = N }, heap));
+
+    md_grid_t grid = {
+        .orientation = md_float3x3_ident(),
+        .origin  = md_float3_set(-7.0f, -7.0f, -7.0f),
+        .spacing = md_float3_set(0.53f, 0.49f, 0.51f),
+        .dim     = { 27, 29, 28 },
+    };
+    const float so[3] = { 0.5f, 0.5f, 0.5f };
+    const size_t nv = md_grid_num_points(&grid);
+    float* cpu = (float*)md_alloc(heap, sizeof(float) * nv);
+    float* gpu = (float*)md_alloc(heap, sizeof(float) * nv);
+    md_gto_int_potential_grid(cpu, &grid, so, &q);
+    ASSERT_TRUE(int_test_gpu_grid(gpu, stream, &q, &grid, so, 0));
+    const double rel = int_test_compare(gpu, cpu, nv);
+    printf("Gaussian charges, GPU vs CPU: max |diff| / max(1,|V|) = %.3e\n", rel);
+    EXPECT_LT(rel, 2e-6);
+
+    md_free(heap, cpu, sizeof(float) * nv);
+    md_free(heap, gpu, sizeof(float) * nv);
+    md_gto_int_charges_free(&q, heap);
 }
 
 UTEST(gto_int, h2o_gpu_matches_cpu) {
@@ -1039,9 +1110,11 @@ UTEST(gto_int, all_orders_gpu_match_cpu) {
     }
     const double Z[NA] = { 3.0, 1.0, 2.0 };
 
+    md_gto_dmat_t dm;
+    ASSERT_TRUE(qm_test_dmat_from_matrix(&dm, &basis, &atom_xyz[0][0], 0, D, alloc));
     md_gto_int_charges_t q = {0};
     md_gto_int_charges_desc_t desc = {
-        .basis = &basis, .atom_xyz = &atom_xyz[0][0], .density_matrix = D, .density_scale = -1.0,
+        .basis = &basis, .atom_xyz = &atom_xyz[0][0], .dmat = &dm, .density_scale = -1.0,
         .point_xyz = &atom_xyz[0][0], .point_charge = Z, .num_points = NA,
     };
     ASSERT_TRUE(md_gto_int_charges_init(&q, &desc, alloc));
@@ -1089,7 +1162,7 @@ UTEST(gto_int, far_field_gpu_matches_exact) {
     int_test_cluster_t c;
     int_test_cluster(&c, &m, 3, 5.6f, t.alloc);
     md_gto_int_charges_desc_t cd = {
-        .basis = &c.basis, .atom_xyz = c.atom_xyz, .density_matrix = c.D, .density_scale = -1.0,
+        .basis = &c.basis, .atom_xyz = c.atom_xyz, .dmat = &c.dm, .density_scale = -1.0,
         .point_xyz = c.atom_xyz, .point_charge = c.atom_z, .num_points = c.num_atoms, .threshold = 1e-8,
     };
     md_gto_int_charges_t exact = {0}, far = {0};
@@ -1302,14 +1375,16 @@ UTEST(gto_int, benchmark) {
     double* rows = NULL; double* w = NULL; size_t num_ao = 0;
     const size_t num_mo = md_qm_density_orbitals(&rows, &w, &num_ao, &t.sys, MD_STR_LIT("orbital/total/density"), md_get_heap_allocator());
     ASSERT_TRUE(num_mo > 0 && num_ao == md_gto_basis_num_ao(&basis));
-    double* D = (double*)malloc(sizeof(double) * num_ao * num_ao);
-    ASSERT_TRUE(md_gto_density_from_orbitals(D, rows, num_ao, 1, w, num_mo, num_ao, NULL));
-    printf("\n  md_gto_int far field %s\n  device: %s | %s: %zu atoms, %zu AOs (loaded, and D, in %.1f s)\n",
+    // the density's tiles as viamd makes them: from the orbitals, at its cutoff
+    md_gto_dmat_t dm;
+    ASSERT_TRUE(md_gto_dmat_init(&dm, &(md_gto_dmat_desc_t){ .basis = &basis, .atom_xyz = xyz, .cutoff = 1.0e-6, .margin = 1.0 }, md_get_heap_allocator()));
+    ASSERT_TRUE(md_gto_dmat_build(&dm, rows, num_ao, 1, w, num_mo, NULL));
+    printf("\n  md_gto_int far field %s\n  device: %s | %s: %zu atoms, %zu AOs (loaded, and the tiles of D, in %.1f s)\n",
            MD_GTO_INT_FAR_FIELD_REVISION, dinfo.name, file, na, num_ao, md_tick_to_seconds(md_tick_now() - t0));
 
     md_allocator_i* heap = md_get_heap_allocator();
     md_gto_int_charges_desc_t cd = {
-        .basis = &basis, .atom_xyz = xyz, .density_matrix = D, .density_scale = -1.0,
+        .basis = &basis, .atom_xyz = xyz, .dmat = &dm, .density_scale = -1.0,
         .point_xyz = xyz, .point_charge = Z, .num_points = na, .threshold = 1e-6,
     };
     md_gto_int_charges_t exact = {0}, far = {0};
@@ -1490,7 +1565,8 @@ UTEST(gto_int, benchmark) {
     md_gto_int_charges_free(&far, heap);
     md_free(heap, rows, sizeof(double) * num_mo * num_ao);
     md_free(heap, w, sizeof(double) * num_mo);
-    free(D); free(Z); free(xyz);
+    md_gto_dmat_free(&dm);
+    free(Z); free(xyz);
     qm_test_free(&t);
     md_gto_int_gpu_shutdown();
     md_gpu_device_destroy(device);
@@ -1498,3 +1574,129 @@ UTEST(gto_int, benchmark) {
 #endif
 
 #endif
+
+// The far field against the exact sum where surfaces are, 2.5 - 4 bohr from the nearest atom, on the
+// CPU, the GPU's grid and its points: the largest error, and its steps between neighbouring voxels
+// inside the GPU's 4x4x4 bricks and across their faces (where a brick switches a node between its
+// multipoles and its members). A step of the error is what a surface coloured by the potential shows
+// as a seam. GTO_INT_BAND_FILE=<file in test_data/vlx>, GTO_INT_BAND_SPACING (bohr, 0.2), and
+// GTO_INT_BAND_WORK_ONLY to print the work per point and stop. On heli_cpcm.h5 (def2-SVPD, 145 atoms,
+// 0.6 bohr) r7 was off by 1.4 - 2.9e-3 au, r8 by 2 - 3e-5.
+UTEST(gto_int, surface_band_error) {
+    const char* file = getenv("GTO_INT_BAND_FILE");
+    if (!file || !file[0]) UTEST_SKIP("set GTO_INT_BAND_FILE=<file in test_data/vlx>");
+    md_gpu_device_t device = md_gpu_device_create(NULL);
+    if (!device) UTEST_SKIP(int_test_no_device_reason());
+    md_gpu_stream_t stream = md_gpu_stream_default(device, MD_GPU_STREAM_COMPUTE);
+    md_gto_int_gpu_initialize(device);
+    char path[512];
+    snprintf(path, sizeof(path), MD_UNITTEST_DATA_DIR "/vlx/%s", file);
+    vlx_test_t t = {0};
+    ASSERT_TRUE(vlx_test_load(&t, md_str_from_cstr(path), MD_MEGABYTES(1024)));
+    md_gto_basis_t basis = {0};
+    ASSERT_TRUE(qm_test_basis(&basis, &t));
+    const size_t na = t.sys.atom.count;
+    float* xyz = (float*)malloc(sizeof(float) * 3 * na);
+    double* Z = (double*)malloc(sizeof(double) * na);
+    ASSERT_EQ(na, vlx_test_atom_xyz_bohr(xyz, 3 * na, &t));
+    ASSERT_EQ(na, qm_test_series(Z, na, &t, MD_STR_LIT("qm/atom/nuclear_charge")));
+    double* rows = NULL; double* w = NULL; size_t num_ao = 0;
+    const size_t num_mo = md_qm_density_orbitals(&rows, &w, &num_ao, &t.sys, MD_STR_LIT("orbital/total/density"), md_get_heap_allocator());
+    ASSERT_TRUE(num_mo > 0);
+    md_gto_dmat_t dm;
+    ASSERT_TRUE(md_gto_dmat_init(&dm, &(md_gto_dmat_desc_t){ .basis = &basis, .atom_xyz = xyz, .cutoff = 1.0e-6, .margin = 1.0 }, md_get_heap_allocator()));
+    ASSERT_TRUE(md_gto_dmat_build(&dm, rows, num_ao, 1, w, num_mo, NULL));
+    md_allocator_i* heap = md_get_heap_allocator();
+    const double thr = 1e-6;
+    md_gto_int_charges_desc_t cd = { .basis = &basis, .atom_xyz = xyz, .dmat = &dm, .density_scale = -1.0, .point_xyz = xyz, .point_charge = Z, .num_points = na, .threshold = thr };
+    md_gto_int_charges_t exact = {0}, far = {0};
+    ASSERT_TRUE(md_gto_int_charges_init(&exact, &cd, heap));
+    cd.far_field_theta = MD_GTO_INT_FAR_FIELD_THETA;
+    ASSERT_TRUE(md_gto_int_charges_init(&far, &cd, heap));
+    printf("\n  md_gto_int far field %s\n", MD_GTO_INT_FAR_FIELD_REVISION);
+    if (getenv("GTO_INT_BAND_WORK_ONLY")) {
+        printf("%s: %u nodes, work per point: far field %llu, exact %llu\n", file, far.num_nodes, (unsigned long long)md_gto_int_charges_work_per_point(&far), (unsigned long long)md_gto_int_charges_work_per_point(&exact));
+        return;
+    }
+    float lo[3] = { 1e30f, 1e30f, 1e30f }, hi[3] = { -1e30f, -1e30f, -1e30f };
+    for (size_t i = 0; i < na; ++i) for (int k = 0; k < 3; ++k) { lo[k] = MD_MIN(lo[k], xyz[3 * i + k]); hi[k] = MD_MAX(hi[k], xyz[3 * i + k]); }
+    const float h = getenv("GTO_INT_BAND_SPACING") ? (float)atof(getenv("GTO_INT_BAND_SPACING")) : 0.2f;
+    md_grid_t grid = { .orientation = md_float3x3_ident(), .origin = md_float3_set(lo[0] - 5.0f, lo[1] - 5.0f, lo[2] - 5.0f), .spacing = md_float3_set(h, h, h) };
+    for (int k = 0; k < 3; ++k) grid.dim[k] = (int)ceilf((hi[k] - lo[k] + 10.0f) / h);
+    const size_t nv = md_grid_num_points(&grid);
+    uint8_t* band = (uint8_t*)calloc(nv, 1);
+    for (int z = 0; z < grid.dim[2]; ++z) for (int y = 0; y < grid.dim[1]; ++y) for (int x = 0; x < grid.dim[0]; ++x) {
+        const float p[3] = { grid.origin.x + (x + 0.5f) * h, grid.origin.y + (y + 0.5f) * h, grid.origin.z + (z + 0.5f) * h };
+        float d2 = 1e30f;
+        for (size_t a = 0; a < na; ++a) { const float dx = p[0] - xyz[3*a], dy = p[1] - xyz[3*a+1], dz = p[2] - xyz[3*a+2]; d2 = MD_MIN(d2, dx*dx+dy*dy+dz*dz); }
+        band[((size_t)z * grid.dim[1] + y) * grid.dim[0] + x] = (d2 >= 2.5f*2.5f && d2 <= 4.0f*4.0f);
+    }
+    // exact and CPU far only where needed: points of the band and their +x neighbour
+    size_t np = 0;
+    float* pts = (float*)malloc(sizeof(float) * 3 * nv);
+    int64_t* idx = (int64_t*)malloc(sizeof(int64_t) * nv);
+    for (size_t i = 0; i < nv; ++i) idx[i] = -1;
+    for (int z = 0; z < grid.dim[2]; ++z) for (int y = 0; y < grid.dim[1]; ++y) for (int x = 0; x < grid.dim[0]; ++x) {
+        const size_t i = ((size_t)z * grid.dim[1] + y) * grid.dim[0] + x;
+        if (!(band[i] || (x > 0 && band[i - 1]))) continue;
+        idx[i] = (int64_t)np;
+        pts[np*3+0] = grid.origin.x + (x + 0.5f) * h; pts[np*3+1] = grid.origin.y + (y + 0.5f) * h; pts[np*3+2] = grid.origin.z + (z + 0.5f) * h;
+        ++np;
+    }
+    double* ref = (double*)malloc(sizeof(double) * np);
+    double* cf = (double*)malloc(sizeof(double) * np);
+    md_gto_int_potential_xyz(ref, NULL, pts, np, 0, &exact);
+    md_gto_int_potential_xyz(cf, NULL, pts, np, 0, &far);
+    double* tight = (double*)malloc(sizeof(double) * np);
+    {
+        md_gto_int_charges_t tq = {0};
+        cd.far_field_theta = 0; cd.threshold = 1e-12;
+        ASSERT_TRUE(md_gto_int_charges_init(&tq, &cd, heap));
+        md_gto_int_potential_xyz(tight, NULL, pts, np, 0, &tq);
+        printf("  tight distribution: %u gaussians against %u\n", tq.num_gaussians, exact.num_gaussians);
+        cd.far_field_theta = far.num_nodes ? MD_GTO_INT_FAR_FIELD_THETA : 0;
+    }
+    md_gpu_texture_t tex = md_gpu_texture_create(stream, &(md_gpu_texture_desc_t){ .type = MD_GPU_TEX_3D, .format = MD_GPU_FORMAT_R32_FLOAT, .usage = MD_GPU_TEX_STORAGE,
+        .width = (uint32_t)grid.dim[0], .height = (uint32_t)grid.dim[1], .depth_or_layers = (uint32_t)grid.dim[2] });
+    md_gpu_mem_t rb = md_gpu_malloc(stream, MD_GPU_MEM_HOST_READ, sizeof(float) * nv);
+    md_gto_int_gpu_charges_t gq = md_gto_int_gpu_charges_create(stream, &far);
+    md_gto_int_gpu_potential_desc_t desc = { .charges = gq, .out_tex = tex, .grid = &grid, .sample_offset = {0.5f, 0.5f, 0.5f}, .op = MD_GTO_OP_SET };
+    ASSERT_TRUE(md_gto_int_gpu_potential_launch(stream, &desc));
+    md_gpu_copy_from_texture(stream, rb.gpu, tex, NULL);
+    md_gpu_stream_sync(stream);
+    const float* gpu = (const float*)rb.cpu;
+    double es = 0, js = 0;
+    double vmin = 1e9, vmax = -1e9, ec = 0, eg = 0, jc_in = 0, jc_face = 0, jg_in = 0, jg_face = 0, dv = 0;
+    for (int z = 0; z < grid.dim[2]; ++z) for (int y = 0; y < grid.dim[1]; ++y) for (int x = 1; x < grid.dim[0]; ++x) {
+        const size_t i = ((size_t)z * grid.dim[1] + y) * grid.dim[0] + x;
+        if (!band[i - 1]) continue;
+        const int64_t a = idx[i - 1], b = idx[i];
+        vmin = fmin(vmin, ref[a]); vmax = fmax(vmax, ref[a]);
+        ec = fmax(ec, fabs(cf[a] - ref[a])); eg = fmax(eg, fabs(gpu[i - 1] - ref[a]));
+        dv = fmax(dv, fabs(ref[b] - ref[a]));
+        es = fmax(es, fabs(ref[a] - tight[a])); js = fmax(js, fabs((ref[b] - tight[b]) - (ref[a] - tight[a])));
+        const double sc = fabs((cf[b] - ref[b]) - (cf[a] - ref[a]));
+        const double sg = fabs((gpu[i] - ref[b]) - (gpu[i - 1] - ref[a]));
+        if (x % 4 == 0) { jc_face = fmax(jc_face, sc); jg_face = fmax(jg_face, sg); } else { jc_in = fmax(jc_in, sc); jg_in = fmax(jg_in, sg); }
+    }
+    printf("%s: %zu atoms, %zu AOs, %u nodes, theta %.2f, threshold %.0e; band 2.5-4 bohr, %.2f bohr voxels: V in [%.4f, %.4f], largest step of V %.2e\n",
+           file, na, num_ao, far.num_nodes, cd.far_field_theta, thr, h, vmin, vmax, dv);
+    printf("  work per point: far field %llu, exact %llu\n", (unsigned long long)md_gto_int_charges_work_per_point(&far), (unsigned long long)md_gto_int_charges_work_per_point(&exact));
+    printf("  screening (exact at the threshold against 1e-12): max |err| %.2e, steps of the error %.2e\n", es, js);
+    printf("  CPU far: max |err| %.2e, steps of the error inside bricks %.2e, at brick faces %.2e\n", ec, jc_in, jc_face);
+    {
+        float* gx = (float*)malloc(sizeof(float) * np);
+        // as a mesh's vertices could come: in a shuffled order too
+        ASSERT_TRUE(int_test_gpu_xyz(gx, stream, &far, pts, np, 0, 0));
+        double ex = 0; for (size_t i = 0; i < np; ++i) ex = fmax(ex, fabs(gx[i] - ref[i]));
+        printf("  GPU far, as points in grid order: max |err| %.2e\n", ex);
+        uint32_t rng = 1;
+        for (size_t i = np - 1; i > 0; --i) { rng = rng * 1664525u + 1013904223u; const size_t j = rng % (i + 1);
+            for (int k = 0; k < 3; ++k) { float tmp = pts[3*i+k]; pts[3*i+k] = pts[3*j+k]; pts[3*j+k] = tmp; }
+            double t2 = ref[i]; ref[i] = ref[j]; ref[j] = t2; }
+        ASSERT_TRUE(int_test_gpu_xyz(gx, stream, &far, pts, np, 0, 0));
+        ex = 0; for (size_t i = 0; i < np; ++i) ex = fmax(ex, fabs(gx[i] - ref[i]));
+        printf("  GPU far, as points shuffled: max |err| %.2e\n", ex);
+    }
+    printf("  GPU far: max |err| %.2e, steps of the error inside bricks %.2e, at brick faces %.2e\n", eg, jg_in, jg_face);
+}

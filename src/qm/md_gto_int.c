@@ -1,4 +1,5 @@
 #include <md_gto_int.h>
+#include <md_gto_dmat.h>
 
 #include <core/md_allocator.h>
 #include <core/md_arena_allocator.h>
@@ -276,8 +277,12 @@ static void gto_int_hermite_E(gto_int_E_t E, int la, int lb, double p, double PA
 // times d^tuv (1/|X|): beyond a few multiples of 1/sqrt(p) a gaussian IS a point multipole, with
 // moments c_tuv = 1/2 sqrt(pi/p) h'_tuv in derivative form,
 //     V_g(C) = sum_tuv c_tuv T_tuv(P - C),     T_tuv(Y) = d^tuv/dY^tuv 1/|Y|.
-// The relative error is erfc(sqrt(p r^2)) and polynomial multiples of exp(-p r^2); GTO_INT_FAR_T is
-// the p r^2 from where it is negligible. The point charges, dipoles and quadrupoles are multipoles
+// The relative error of the order n term is erfc(sqrt(p r^2)) and multiples of exp(-p r^2) by a
+// polynomial of degree 2n - 1 in sqrt(p) r, which grows with n: at p r^2 = 12 it is 1e-6 for the
+// charge, 1.5e-2 for order 4 and 0.2 for order 6. gto_int_far_T[n] is the p r^2 from where it is
+// below 1e-7 for every order up to n (|d^n (erfc(a r) / r)| / |d^n (1 / r)| at a^2 r^2 = T, solved
+// with mpmath), so that a diffuse gaussian of a high order, which becomes its multipole right at
+// that distance, is not off there by a percent (on def2-SVPD the potential jumped 1e-3 au). The point charges, dipoles and quadrupoles are multipoles
 // in the same form (M_000 = q; M_e = mu; M_ea+eb = Q_ab for a != b and Q_aa / 2).
 //
 // Moments are moved to another centre by the Taylor expansion of T: with Y = O + d - C,
@@ -291,7 +296,10 @@ static void gto_int_hermite_E(gto_int_E_t E, int la, int lb, double p, double PA
 // contiguous and a parent comes before its children; the items are partitioned in place, so that
 // a node's members are one run of item[]. Leaves' multipoles are summed from their members and
 // the others' from their children's.
-#define GTO_INT_FAR_T          12.0
+static const double gto_int_far_T[MD_GTO_INT_MAX_ORDER + 1] = { 14.2, 17.8, 20.9, 23.9, 26.7, 29.5, 32.2, 34.9, 37.5 };
+// The error a node's multipoles may have where they are taken for its members (hartree/e): the
+// opening distance is where the first term left out, at most this (see gto_int_far_field_build)
+#define GTO_INT_FAR_TOL        1.0e-5
 #define GTO_INT_FAR_MIN_ORDER  6
 #define GTO_INT_FAR_LEAF       32
 #define GTO_INT_FAR_MAX_DEPTH  32
@@ -311,7 +319,7 @@ static void gto_int_coulomb_T(double* T, int K, double x, double y, double z) {
 
 // M[j + m] += Min[j] d^m / m! for |j| <= Lin and |j + m| <= K
 static void gto_int_translate_add(double* M, int K, const double* Min, int Lin, const double d[3]) {
-    double px[MD_GTO_INT_MAX_ORDER + 1], py[MD_GTO_INT_MAX_ORDER + 1], pz[MD_GTO_INT_MAX_ORDER + 1];
+    double px[GTO_INT_MAX_R_ORDER + 1], py[GTO_INT_MAX_R_ORDER + 1], pz[GTO_INT_MAX_R_ORDER + 1];
     px[0] = py[0] = pz[0] = 1.0;
     for (int n = 1; n <= K; ++n) {
         px[n] = px[n - 1] * d[0] / n;
@@ -379,7 +387,7 @@ static int gto_int_item_moments(double* c, const md_gto_int_charges_t* q, uint32
 
 // Beyond this from its position an item is its multipole
 static inline double gto_int_item_extent(const md_gto_int_charges_t* q, uint32_t it) {
-    return it < q->num_gaussians ? sqrt(GTO_INT_FAR_T / q->exponent[it]) : 0.0;
+    return it < q->num_gaussians ? sqrt(gto_int_far_T[gto_int_order_of_gaussian(q, it)] / q->exponent[it]) : 0.0;
 }
 
 static bool gto_int_far_field_build(md_gto_int_charges_t* q, double theta, md_allocator_i* alloc) {
@@ -475,26 +483,70 @@ static bool gto_int_far_field_build(md_gto_int_charges_t* q, double theta, md_al
         if (node) md_free(alloc, node, sizeof(md_gto_int_node_t) * num_nodes);
         goto done;
     }
-    md_memset(M, 0, sizeof(double) * nh * num_nodes);
     md_memcpy(node, nodes, sizeof(md_gto_int_node_t) * num_nodes);
 
-    // Children come after their parent, so in reverse every child is complete before its parent
+    // The multipoles one order further than kept (K1), for the error of leaving that order out.
+    // Children come after their parent, so in reverse every child is complete before its parent.
+    const uint32_t K1  = K + 1;
+    const uint32_t nh1 = md_gto_int_num_hermite(K1);
+    double* M1 = md_temp_alloc(temp, sizeof(double) * nh1 * num_nodes);
+    if (!M1) goto done;
+    md_memset(M1, 0, sizeof(double) * nh1 * num_nodes);
     for (uint32_t ni = num_nodes; ni-- > 0; ) {
         const md_gto_int_node_t* nd = node + ni;
-        double* Mn = M + (size_t)ni * nh;
+        double* Mn = M1 + (size_t)ni * nh1;
         if (nd->num_children == 0) {
             double c[GTO_INT_MAX_H];
             for (uint32_t i = nd->item_begin; i < nd->item_end; ++i) {
                 const int L = gto_int_item_moments(c, q, item[i]);
                 const double* x = gto_int_item_xyz(q, item[i]);
                 const double d[3] = { x[0] - nd->center[0], x[1] - nd->center[1], x[2] - nd->center[2] };
-                gto_int_translate_add(Mn, (int)K, c, L, d);
+                gto_int_translate_add(Mn, (int)K1, c, L, d);
             }
         } else {
             for (uint32_t c = nd->first_child; c < nd->first_child + nd->num_children; ++c) {
                 const double d[3] = { node[c].center[0] - nd->center[0], node[c].center[1] - nd->center[1], node[c].center[2] - nd->center[2] };
-                gto_int_translate_add(Mn, (int)K, M + (size_t)c * nh, (int)K, d);
+                gto_int_translate_add(Mn, (int)K1, M1 + (size_t)c * nh1, (int)K1, d);
             }
+        }
+        // what is kept: the orders up to K, the first nh of herm_idx order
+        md_memcpy(M + (size_t)ni * nh, Mn, sizeof(double) * nh);
+    }
+
+    // Where a node's multipoles stand for its members: beyond radius / theta (the expansion
+    // converges), beyond the reach (every member is a multipole there), and where the first order
+    // left out is below GTO_INT_FAR_TOL. That term is sum_|j|=K1 M_j T_j(Y) = A(Y^) / d^(K1+1),
+    // A the order K1 part at unit distance, its largest over 26 directions (the faces, edges and
+    // corners of a cube) taken twice for the ones between them; the orders after it shrink by
+    // radius / d each, so the whole tail is A / d^(K1+1) / (1 - radius / d). theta alone bounds
+    // the relative error, but not the absolute one: a node of diffuse products (def2-SVPD) holds
+    // charges of both signs far larger than what is left of them, and its order 7 was 1e-3 au at
+    // radius / 0.4.
+    {
+        const uint32_t h0 = md_gto_int_num_hermite(K);
+        for (uint32_t ni = 0; ni < num_nodes; ++ni) {
+            md_gto_int_node_t* nd = node + ni;
+            const double* Mn = M1 + (size_t)ni * nh1;
+            double A = 0.0;
+            for (int dx = -1; dx <= 1; ++dx) for (int dy = -1; dy <= 1; ++dy) for (int dz = -1; dz <= 1; ++dz) {
+                if (!dx && !dy && !dz) continue;
+                const double l = 1.0 / sqrt((double)(dx * dx + dy * dy + dz * dz));
+                double T[GTO_INT_MAX_R];
+                gto_int_coulomb_T(T, (int)K1, dx * l, dy * l, dz * l);
+                double s = 0.0;
+                for (uint32_t i = h0; i < nh1; ++i) s += Mn[i] * T[i];
+                A = MD_MAX(A, fabs(s));
+            }
+            A *= 2.0;
+            double d = MD_MAX(nd->radius / theta, nd->reach);
+            // the d where A / d^(K1+1) / (1 - radius / d) = tol: grows with d's own factor, so a
+            // few steps of the fixed point from below
+            for (int it = 0; it < 8 && A > 0.0; ++it) {
+                const double want = pow(A / (GTO_INT_FAR_TOL * (1.0 - nd->radius / d)), 1.0 / (double)(K1 + 1));
+                if (want <= d * (1.0 + 1.0e-6)) break;
+                d = want;
+            }
+            nd->far = d;
         }
     }
 
@@ -555,25 +607,27 @@ static bool gto_int_build_gaussians(md_gto_int_charges_t* out, const md_gto_int_
     const size_t stride = desc->atom_xyz_stride ? desc->atom_xyz_stride : sizeof(float) * 3;
     const double scale  = desc->density_scale != 0.0 ? desc->density_scale : -1.0;
     const double threshold = MD_MAX(desc->threshold, 0.0);
-    const double* D = desc->density_matrix;
-    const double* Dp = D ? NULL : desc->density_packed;    // packed upper triangle (row mu: columns mu..N-1)
+    const md_gto_dmat_t* dm = desc->dmat;
     const size_t N = md_gto_basis_num_ao(basis);
+    if (!dm->tiles || dm->num_ao != N || dm->num_shells != basis->num_shells) {
+        MD_LOG_ERROR("md_gto_int: the density's tiles are of another basis (%u AOs, %u shells; the basis %zu, %u), or not built",
+                     dm->num_ao, dm->num_shells, N, basis->num_shells);
+        return false;
+    }
 
     md_temp_scope_t temp = md_temp_begin_avoid(alloc);
     md_allocator_i* temp_alloc = md_temp_allocator(temp);
     bool result = false;
 
-    // Shell offsets into the AO axis, and every shell's primitives mapped to a SITE: a unique
-    // (atom, exponent) pair. Two primitives at the same site are the same function up to a
-    // coefficient, so a pair of sites identifies a gaussian exactly. Keys are exact: the atom
-    // index and the bits of the float exponent the basis stores.
-    uint32_t* ao_off   = md_temp_alloc_array(temp, uint32_t, basis->num_shells);
+    // Every shell's primitives mapped to a SITE: a unique (atom, exponent) pair. Two primitives at
+    // the same site are the same function up to a coefficient, so a pair of sites identifies a
+    // gaussian exactly. Keys are exact: the atom index and the bits of the float exponent the
+    // basis stores.
     uint32_t* site_off = md_temp_alloc_array(temp, uint32_t, basis->num_shells);
-    if (!ao_off || !site_off) goto done;
+    if (!site_off) goto done;
 
     uint32_t num_shell_prims = 0;
     {
-        uint32_t ao = 0;
         for (uint32_t s = 0; s < basis->num_shells; ++s) {
             const md_gto_shell_t* sh = &basis->shells[s];
             if (sh->l > MD_GTO_MAX_ANGULAR_MOMENTUM) {
@@ -584,9 +638,7 @@ static bool gto_int_build_gaussians(md_gto_int_charges_t* out, const md_gto_int_
                 MD_LOG_ERROR("md_gto_int: shell %u spans primitives beyond the basis", s);
                 goto done;
             }
-            ao_off[s]   = ao;
             site_off[s] = num_shell_prims;
-            ao += md_gto_num_cart_ao(sh->l);
             num_shell_prims += sh->num_primitives;
         }
     }
@@ -647,11 +699,7 @@ static bool gto_int_build_gaussians(md_gto_int_charges_t* out, const md_gto_int_
 
     double dmax2 = 0.0;   // bounds |D_mu,nu + D_nu,mu|
     if (threshold > 0.0) {
-        if (Dp) {
-            for (size_t i = 0; i < N * (N + 1) / 2; ++i) dmax2 = MD_MAX(dmax2, fabs(Dp[i]));
-        } else {
-            for (size_t i = 0; i < N * N; ++i) dmax2 = MD_MAX(dmax2, fabs(D[i]));
-        }
+        for (uint64_t i = 0; i < 256 * dm->num_tiles; ++i) dmax2 = MD_MAX(dmax2, fabs(dm->tiles[i]));
         dmax2 *= 2.0;
     }
 
@@ -701,22 +749,15 @@ static bool gto_int_build_gaussians(md_gto_int_charges_t* out, const md_gto_int_
                 }
 
                 // The weight of every AO pair of the block. A diagonal block is summed over its
-                // full square, an off-diagonal one over (mu,nu) with both orders folded in.
+                // full square, an off-diagonal one over (mu,nu) with both orders folded in: the
+                // tiles hold a symmetric D, so that is 2 D_mu,nu.
+                double blk[GTO_INT_MAX_CART * GTO_INT_MAX_CART];
+                if (!md_gto_dmat_shell_block(blk, dm, sa, na, sb, nb)) continue;
                 double w[GTO_INT_MAX_CART][GTO_INT_MAX_CART];
                 double wmax = 0.0;
                 for (uint32_t ca = 0; ca < na; ++ca) {
-                    const size_t mu = ao_off[sa] + ca;
                     for (uint32_t cb = 0; cb < nb; ++cb) {
-                        const size_t nu = ao_off[sb] + cb;
-                        double d;
-                        if (Dp) {
-                            // the symmetric part P: P + P is D_mu,nu + D_nu,mu to the bit (a sum halved, then doubled)
-                            const size_t lo = MD_MIN(mu, nu), hi = MD_MAX(mu, nu);
-                            const double p = Dp[lo * (2 * N - lo + 1) / 2 + (hi - lo)];
-                            d = same ? p : p + p;
-                        } else {
-                            d = same ? D[mu * N + nu] : (D[mu * N + nu] + D[nu * N + mu]);
-                        }
+                        const double d = same ? blk[ca * nb + cb] : 2.0 * blk[ca * nb + cb];
                         w[ca][cb] = d;
                         wmax = MD_MAX(wmax, fabs(d));
                     }
@@ -880,6 +921,73 @@ done:
     return result;
 }
 
+// The Gaussian charges of desc (md_gto_int_charges_desc_t), put ahead of the gaussians out already has: order 0, so
+// that the order sorted layout holds with them first. h'_000 = (2 pi / p) q (p / pi)^(3/2), and the bound of an order 0
+// gaussian, |h'_000| times the margin of the table's R_000 (gto_int_rmax[0]).
+static bool gto_int_add_gaussian_charges(md_gto_int_charges_t* out, const md_gto_int_charges_desc_t* desc, md_allocator_i* alloc) {
+    const size_t m = desc->num_gaussian_charges;
+    if (!desc->gaussian_xyz || !desc->gaussian_charge || !desc->gaussian_exponent) {
+        MD_LOG_ERROR("md_gto_int_charges_init: Gaussian charges given without positions, charges or exponents");
+        return false;
+    }
+    for (size_t k = 0; k < m; ++k) {
+        if (!(desc->gaussian_exponent[k] > 0.0)) {
+            MD_LOG_ERROR("md_gto_int_charges_init: a Gaussian charge has exponent %g", desc->gaussian_exponent[k]);
+            return false;
+        }
+    }
+    const size_t stride = desc->gaussian_xyz_stride ? desc->gaussian_xyz_stride : sizeof(float) * 3;
+    const size_t n_old = out->num_gaussians, c_old = out->num_coeffs;
+    const size_t n = n_old + m, c = c_old + m;
+
+    double*   center = md_alloc(alloc, sizeof(double) * 3 * n);
+    double*   expo   = md_alloc(alloc, sizeof(double) * n);
+    double*   bound  = md_alloc(alloc, sizeof(double) * n);
+    uint32_t* offset = md_alloc(alloc, sizeof(uint32_t) * n);
+    double*   coeff  = md_alloc(alloc, sizeof(double) * c);
+    if (!center || !expo || !bound || !offset || !coeff) {
+        if (center) md_free(alloc, center, sizeof(double) * 3 * n);
+        if (expo)   md_free(alloc, expo,   sizeof(double) * n);
+        if (bound)  md_free(alloc, bound,  sizeof(double) * n);
+        if (offset) md_free(alloc, offset, sizeof(uint32_t) * n);
+        if (coeff)  md_free(alloc, coeff,  sizeof(double) * c);
+        return false;
+    }
+    for (size_t k = 0; k < m; ++k) {
+        const float* x = gto_int_xyz(desc->gaussian_xyz, stride, k);
+        const double p = desc->gaussian_exponent[k];
+        center[k * 3 + 0] = x[0];
+        center[k * 3 + 1] = x[1];
+        center[k * 3 + 2] = x[2];
+        expo[k]   = p;
+        coeff[k]  = 2.0 * GTO_INT_PI / p * desc->gaussian_charge[k] * pow(p / GTO_INT_PI, 1.5);
+        bound[k]  = fabs(coeff[k]) * gto_int_rmax[0];
+        offset[k] = (uint32_t)k;
+    }
+    if (n_old) {
+        md_memcpy(center + 3 * m, out->center, sizeof(double) * 3 * n_old);
+        md_memcpy(expo + m, out->exponent, sizeof(double) * n_old);
+        md_memcpy(bound + m, out->bound, sizeof(double) * n_old);
+        for (size_t g = 0; g < n_old; ++g) offset[m + g] = out->coeff_offset[g] + (uint32_t)m;
+        md_memcpy(coeff + m, out->coeff, sizeof(double) * c_old);
+        md_free(alloc, out->center,       sizeof(double) * 3 * n_old);
+        md_free(alloc, out->exponent,     sizeof(double) * n_old);
+        md_free(alloc, out->bound,        sizeof(double) * n_old);
+        md_free(alloc, out->coeff_offset, sizeof(uint32_t) * n_old);
+        md_free(alloc, out->coeff,        sizeof(double) * c_old);
+    }
+    out->center = center;
+    out->exponent = expo;
+    out->bound = bound;
+    out->coeff_offset = offset;
+    out->coeff = coeff;
+    out->num_gaussians = (uint32_t)n;
+    out->num_coeffs = c;
+    // order 0 grows by m, every later order starts m later
+    for (uint32_t L = 1; L <= MD_GTO_INT_MAX_ORDER + 1; ++L) out->order_offset[L] += (uint32_t)m;
+    return true;
+}
+
 static bool gto_int_any_nonzero(const double* v, size_t n) {
     for (size_t i = 0; i < n; ++i) {
         if (v[i] != 0.0) return true;
@@ -895,7 +1003,7 @@ bool md_gto_int_charges_init(md_gto_int_charges_t* out, const md_gto_int_charges
     }
     md_memset(out, 0, sizeof(*out));
 
-    const bool has_density = desc->basis && (desc->density_matrix || desc->density_packed) && desc->basis->num_shells > 0;
+    const bool has_density = desc->basis && desc->dmat && desc->basis->num_shells > 0;
     if (has_density) {
         if (!desc->atom_xyz) {
             MD_LOG_ERROR("md_gto_int_charges_init: a density was given without atom positions");
@@ -905,14 +1013,18 @@ bool md_gto_int_charges_init(md_gto_int_charges_t* out, const md_gto_int_charges
             md_gto_int_charges_free(out, alloc);
             return false;
         }
-        if (out->num_gaussians > 0) {
-            out->boys_table = md_alloc(alloc, sizeof(double) * GTO_INT_BOYS_TAB_SIZE);
-            if (!out->boys_table) {
-                md_gto_int_charges_free(out, alloc);
-                return false;
-            }
-            gto_int_boys_table_fill(out->boys_table);
+    }
+    if (desc->num_gaussian_charges > 0 && !gto_int_add_gaussian_charges(out, desc, alloc)) {
+        md_gto_int_charges_free(out, alloc);
+        return false;
+    }
+    if (out->num_gaussians > 0) {
+        out->boys_table = md_alloc(alloc, sizeof(double) * GTO_INT_BOYS_TAB_SIZE);
+        if (!out->boys_table) {
+            md_gto_int_charges_free(out, alloc);
+            return false;
         }
+        gto_int_boys_table_fill(out->boys_table);
     }
 
     if (desc->num_points > 0) {
@@ -997,7 +1109,6 @@ static uint64_t gto_int_cost(uint32_t L) {
 // The far field's work at C in the same unit: the members of the leaves it opens, and a far node at
 // the cost of a gaussian of the far field's order.
 static uint64_t gto_int_far_work_at(const double C[3], const md_gto_int_charges_t* q) {
-    const double inv_theta = 1.0 / q->far_field_theta;
     const uint64_t far_cost = gto_int_cost(q->far_field_order);
     uint64_t w = 0;
     uint32_t stack[GTO_INT_FAR_STACK];
@@ -1007,7 +1118,7 @@ static uint64_t gto_int_far_work_at(const double C[3], const md_gto_int_charges_
         const md_gto_int_node_t* nd = q->node + stack[--sp];
         const double Y[3] = { nd->center[0] - C[0], nd->center[1] - C[1], nd->center[2] - C[2] };
         const double d = sqrt(Y[0] * Y[0] + Y[1] * Y[1] + Y[2] * Y[2]);
-        if (d > 0.0 && d >= nd->radius * inv_theta && d >= nd->reach) {
+        if (d > 0.0 && d >= nd->far) {
             w += far_cost;
         } else if (nd->num_children == 0) {
             for (uint32_t i = nd->item_begin; i < nd->item_end; ++i) {
@@ -1249,7 +1360,6 @@ static inline void gto_int_eval_point_item(double* V, double* E, uint32_t k, con
 static double gto_int_eval_point_far(double field[3], const double C[3], const md_gto_int_charges_t* q) {
     const uint32_t K  = q->far_field_order;
     const uint32_t nh = md_gto_int_num_hermite(K);
-    const double inv_theta = 1.0 / q->far_field_theta;
     double V = 0.0;
     double E[3] = {0, 0, 0};
     double* Ep = field ? E : NULL;
@@ -1263,7 +1373,7 @@ static double gto_int_eval_point_far(double field[3], const double C[3], const m
         const md_gto_int_node_t* nd = q->node + ni;
         const double Y[3] = { nd->center[0] - C[0], nd->center[1] - C[1], nd->center[2] - C[2] };
         const double d = sqrt(Y[0] * Y[0] + Y[1] * Y[1] + Y[2] * Y[2]);
-        if (d > 0.0 && d >= nd->radius * inv_theta && d >= nd->reach) {
+        if (d > 0.0 && d >= nd->far) {
             const double* M = q->node_multipole + (size_t)ni * nh;
             gto_int_coulomb_T(T, (int)K + (field ? 1 : 0), Y[0], Y[1], Y[2]);
             double s = 0.0, ex = 0.0, ey = 0.0, ez = 0.0;
@@ -2012,7 +2122,7 @@ static bool gto_int_gpu_far_layout(const md_gto_int_gpu_charges* g, char* dst, c
         geom[ni * 4 + 1] = (float)(nd->center[1] - g->ref[1]);
         geom[ni * 4 + 2] = (float)(nd->center[2] - g->ref[2]);
         // a hair further than the CPU's, for the float rounding of the distances it is compared with
-        geom[ni * 4 + 3] = (float)(MD_MAX(nd->radius / q->far_field_theta, nd->reach) * (1.0 + 1.0e-5) + 1.0e-5);
+        geom[ni * 4 + 3] = (float)(nd->far * (1.0 + 1.0e-5) + 1.0e-5);
         link[ni * 4 + 0] = nd->first_child;
         link[ni * 4 + 1] = nd->num_children;
         link[ni * 4 + 2] = 0;
