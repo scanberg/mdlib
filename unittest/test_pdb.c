@@ -1028,6 +1028,40 @@ UTEST(pdb, ter_ends_the_unit) {
     md_vm_arena_destroy(alloc);
 }
 
+// Segments (columns 73 to 76): CHARMM, NAMD and VMD write each molecule of a system under a segment id of its own and give
+// it the segment id's first letter as its chain id. A segment of one lipid followed by another of the same letter that
+// begins with the same residue (POPC 1) is two residues, and two chains, as a TER record between them would make it;
+// residues of the same fields in one segment stay one. A blank segment id is one segment (most files).
+UTEST(pdb, segments_end_residues_and_units) {
+    md_allocator_i* alloc = md_vm_arena_create(MD_GIGABYTES(1));
+    const md_str_t text = MD_STR_LIT(
+        "ATOM      1  P   POPCA   1       0.000   0.000   0.000  1.00  0.00      AHQH P\n"
+        "ATOM      2  C21 POPCA   1       1.000   0.000   0.000  1.00  0.00      AHQH C\n"
+        "ATOM      3  C31 POPCA   1       2.000   0.000   0.000  1.00  0.00      AHQH C\n"
+        "ATOM      4  P   POPCA   1     500.000   0.000   0.000  1.00  0.00      AIVV P\n"
+        "ATOM      5  C21 POPCA   1     501.000   0.000   0.000  1.00  0.00      AIVV C\n"
+        "ATOM      6  C31 POPCA   1     502.000   0.000   0.000  1.00  0.00      AIVV C\n"
+        "ATOM      7  P   POPCA   2     510.000   0.000   0.000  1.00  0.00      AIVV P\n"
+        "ATOM      8  C21 POPCA   2     511.000   0.000   0.000  1.00  0.00      AIVV C\n"
+        "ATOM      9  C31 POPCA   2     512.000   0.000   0.000  1.00  0.00      AIVV C\n"
+        "END\n");
+    {
+        md_system_t sys = {.alloc = alloc};
+        md_system_state_t st = {.alloc = alloc};
+        ASSERT_TRUE(md_pdb_system_init_from_str(&sys, &st, text, NULL));
+        ASSERT_EQ((size_t)9, sys.atom.count);
+        ASSERT_EQ((size_t)3, sys.residue.count);
+        EXPECT_EQ(0u, sys.residue.atom_offset[0]);
+        EXPECT_EQ(3u, sys.residue.atom_offset[1]);
+        EXPECT_EQ(6u, sys.residue.atom_offset[2]);
+        ASSERT_EQ((size_t)2, sys.instance.count);
+        EXPECT_EQ(1u, sys.instance.res_offset[1]);
+        EXPECT_TRUE(md_str_eq(md_system_instance_auth_id(&sys, 0), MD_STR_LIT("A")));
+        EXPECT_TRUE(md_str_eq(md_system_instance_auth_id(&sys, 1), MD_STR_LIT("A")));
+    }
+    md_vm_arena_destroy(alloc);
+}
+
 // The charge column is the formal charge the file gives (atom/formal_charge), which chemistry perception starts from:
 // the glutamate of T4SS whose OE2 is "O1-" keeps its charge there, not on the OE1 perception would choose
 UTEST(pdb, formal_charge_column) {
