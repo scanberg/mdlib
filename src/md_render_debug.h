@@ -33,8 +33,6 @@ void md_render_debug_view(md_render_view_t view, uint32_t options, float small_p
 /* Occlusion: phase 1's margin in radii, and the extent under which elements
    are not tested one by one (md_render.c says how they were chosen) */
 void md_render_debug_occlusion(float margin_radii, float min_px);
-/* Off: occlusion culling always runs, not by the view's measure */
-void md_render_debug_occlusion_auto(bool on);
 /* Pieces per box of a spline part in the hardware raster (above 16: the
    device's), and phase 1's spline boxes in this many buckets of depth,
    nearest first (0: the cull's order) */

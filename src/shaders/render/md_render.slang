@@ -3890,6 +3890,7 @@ void hiz_reduce(uint3 tid : SV_DispatchThreadID) {
     m = min(m, a.src.Load(int3(min(s + int2(1, 0), mx), int(a.src_mip))));
     m = min(m, a.src.Load(int3(min(s + int2(0, 1), mx), int(a.src_mip))));
     m = min(m, a.src.Load(int3(min(s + int2(1, 1), mx), int(a.src_mip))));
+    if (a.mode == 1u) m = min(m, MD_ARGS.dst[tid.xy]);    // level 0 accumulated: the farther of what it held (build_hiz)
     a.dst[tid.xy] = m;
 }
 

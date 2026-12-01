@@ -7443,7 +7443,6 @@ UTEST(render, culling_and_compute_raster_change_nothing) {
     if (!f_open(&fx)) UTEST_SKIP(f_skip_reason());
     md_gpu_device_info_t info;
     md_gpu_device_info(fx.dev, &info);
-    md_render_debug_occlusion_auto(false);      /* the culling itself, every raster: not the view's choice of it */
     const uint32_t W = 160, H = 120;
     cam_t c = { .tan_half = 0.6f, .aspect = (float)W / H, .n = 0.1f };
     dense_t d;
@@ -7601,98 +7600,135 @@ UTEST(render, culling_and_compute_raster_change_nothing) {
     EXPECT_LE(visible, anywhere);
     free(m); free(sel);
     md_render_view_destroy(fx.gfx, ref);
-    md_render_debug_occlusion_auto(true);
     f_close(&fx);
 }
 
-/* A view culls by occlusion only while it pays (occlusion_wanted): a raster
-   that tested it and culled little turns it off for the rasters after,
-   until the elements drawn more than double. Whether a raster culled is
-   whether it built a pyramid ("hiz1"). Nothing of the image changes. */
-static void count_hiz(void* user, const char* pass) { if (!strcmp(pass, "hiz1")) ++*(int*)user; }
+/* Occlusion under a jitter (TAA): rasters that differ only by their subpixel
+   offset sample the pixels elsewhere, so a sample can meet a sphere behind a
+   gap between the last raster's samples, which its pyramid alone would have
+   phase 1 cull, leaving a hole in this raster's pyramid through which phase
+   2 takes everything behind. The pyramid of such rasters keeps the farthest
+   depth of them all (build_hiz): once a still view has had every offset of
+   its sequence, phase 1 finds everything it draws, and phase 2 nothing. A
+   change of camera starts the pyramid again: after a sequence, a view moved
+   culls exactly as one that was always there. */
+typedef struct slab_t { md_render_batch_t b; uint32_t n, nc; } slab_t;
 
-static int raster_with_hiz(fix_t* fx, md_render_view_t v, md_render_frame_t* f, int* hiz) {
-    const int before = *hiz;
-    f->content[MD_RENDER_CONTENT_GEOMETRY]++;
-    if (!md_render_view_draw(fx->gfx, v, f, NULL)) return -1;
-    md_gpu_stream_sync(fx->gfx);        /* its counts complete: the next raster reads them */
-    return *hiz - before;
+/* a slab of NX x NY x NZ overlapping spheres about 3 px across, in clusters of
+   4 x 4 x 2 */
+static void slab_scene(fix_t* fx, slab_t* sl) {
+    enum { NX = 64, NY = 48, NZ = 32 };
+    const uint32_t n = NX * NY * NZ;
+    float* pos = malloc(n * 12);
+    float* rad = malloc(n * 4);
+    uint32_t seed = 777;
+    #define RND() ((seed = seed * 1664525u + 1013904223u) >> 8) / 16777216.0f
+    for (int z = 0, i = 0; z < NZ; ++z) for (int y = 0; y < NY; ++y) for (int x = 0; x < NX; ++x, ++i) {
+        pos[3 * i + 0] = (x - NX / 2) * 0.25f + RND() * 0.12f;
+        pos[3 * i + 1] = (y - NY / 2) * 0.25f + RND() * 0.12f;
+        pos[3 * i + 2] = -20.0f - z * 0.25f - RND() * 0.12f;
+        rad[i] = 0.17f;
+    }
+    #undef RND
+    uint32_t* perm = malloc(n * 4);
+    uint32_t* off  = malloc((n + 1) * 4);
+    uint32_t ne = 0, nc = 0;
+    for (int tz = 0; tz < NZ; tz += 2) for (int ty = 0; ty < NY; ty += 4) for (int tx = 0; tx < NX; tx += 4) {
+        off[nc++] = ne;
+        for (int z = tz; z < tz + 2; ++z) for (int y = ty; y < ty + 4; ++y) for (int x = tx; x < tx + 4; ++x) perm[ne++] = (z * NY + y) * NX + x;
+    }
+    off[nc] = ne;
+    memset(&sl->b, 0, sizeof(sl->b));
+    sl->b.key = 1; sl->b.kind = MD_RENDER_SPHERES; sl->b.count = n; sl->b.points.count = n;
+    sl->b.points.position = f_buf(fx, pos, n * 12);
+    sl->b.points.radius   = f_buf(fx, rad, n * 4);
+    sl->b.style.spheres.radius_scale = 1.0f;
+    sl->b.index          = f_buf(fx, perm, n * 4);
+    sl->b.cluster_offset = f_buf(fx, off, (nc + 1) * 4);
+    sl->b.cluster_count  = nc;
+    sl->n  = n;
+    sl->nc = nc;
+    free(pos); free(rad); free(perm); free(off);
 }
 
-UTEST(render, occlusion_off_where_it_culls_little) {
+static void jitter_k(md_render_frame_t* f, int k) {     /* a sequence of 4 offsets */
+    f->jitter_offset[0] = (k & 1) ? 0.37f : -0.41f;
+    f->jitter_offset[1] = (k & 2) ? 0.29f : -0.33f;
+}
+
+static bool raster_stats(fix_t* fx, md_render_view_t v, const md_render_frame_t* f, md_render_stats_t* st) {
+    if (!md_render_view_draw(fx->gfx, v, f, NULL)) return false;
+    md_gpu_stream_sync(fx->gfx);
+    return md_render_view_stats(v, st);
+}
+
+UTEST(render, occlusion_under_jitter) {
     fix_t fx;
     if (!f_open(&fx)) UTEST_SKIP(f_skip_reason());
-    const uint32_t W = 160, H = 120;
+    const uint32_t W = 320, H = 240;
     cam_t c = { .tan_half = 0.6f, .aspect = (float)W / H, .n = 0.1f };
-    /* sparse: 10 x 8 spheres apart in one plane, nothing behind anything;
-       dense: a block of 32 x 24 x 24 overlapping ones, the front layer
-       hiding the rest. All in the hardware raster (no compute raster), so
-       every culled element weighs fully. */
-    enum { SX = 10, SY = 8, DX = 32, DY = 24, DZ = 24, NS = SX * SY, ND = DX * DY * DZ };
-    float* sp = malloc(NS * 12);
-    float* dp = malloc((size_t)ND * 12);
-    for (int y = 0; y < SY; ++y) for (int x = 0; x < SX; ++x) {
-        float* q = sp + 3 * (y * SX + x);
-        q[0] = (x - SX / 2) * 3.0f; q[1] = (y - SY / 2) * 3.0f; q[2] = -30.0f;
-    }
-    for (int z = 0; z < DZ; ++z) for (int y = 0; y < DY; ++y) for (int x = 0; x < DX; ++x) {
-        float* q = dp + 3 * ((z * DY + y) * DX + x);
-        q[0] = x - DX / 2 + 0.5f; q[1] = y - DY / 2 + 0.5f; q[2] = -35.0f - z;
-    }
-    md_render_batch_t bs = {0}, bd = {0};
-    bs.key = 1; bs.kind = MD_RENDER_SPHERES; bs.count = NS; bs.points.count = NS;
-    bs.points.position = f_buf(&fx, sp, NS * 12);
-    bs.style.spheres.radius_add = 0.5f;
-    bd = bs;
-    bd.count = ND; bd.points.count = ND;
-    bd.points.position = f_buf(&fx, dp, (size_t)ND * 12);
-    bd.style.spheres.radius_add = 0.8f;
-    md_render_frame_t fsp = frame_of(W, H, make_camera(&c), &bs, 1), fde = frame_of(W, H, make_camera(&c), &bd, 1);
-    md_render_frame_t rsp = fsp, rde = fde;
-    md_render_view_t ref_s = md_render_view_create(fx.r, "sparse, no occlusion"), ref_d = md_render_view_create(fx.r, "dense, no occlusion");
-    md_render_debug_view(ref_s, MD_RENDER_DEBUG_NO_COMPUTE_RASTER | MD_RENDER_DEBUG_NO_OCCLUSION, 0.0f);
-    md_render_debug_view(ref_d, MD_RENDER_DEBUG_NO_COMPUTE_RASTER | MD_RENDER_DEBUG_NO_OCCLUSION, 0.0f);
-    ASSERT_TRUE(md_render_view_draw(fx.gfx, ref_s, &rsp, NULL));
-    ASSERT_TRUE(md_render_view_draw(fx.gfx, ref_d, &rde, NULL));
+    slab_t sl;
+    slab_scene(&fx, &sl);
+    md_render_camera_t aside = make_camera(&c);
+    aside.view[12] = 6.0f;          /* the slab off to the right: the left of the pyramid empty */
 
-    int hiz = 0, covered = 0;
-    md_render_debug_pass_hook(count_hiz, &hiz);
-    md_render_view_t v = md_render_view_create(fx.r, "occlusion as it pays");
-    md_render_debug_view(v, MD_RENDER_DEBUG_NO_COMPUTE_RASTER, 0.0f);
-    /* sparse: the first raster builds the pyramid, the second tests it and
-       culls nothing, the ones after go without */
-    EXPECT_EQ(1, raster_with_hiz(&fx, v, &fsp, &hiz));
-    EXPECT_EQ(1, raster_with_hiz(&fx, v, &fsp, &hiz));
-    EXPECT_EQ(0, raster_with_hiz(&fx, v, &fsp, &hiz));
-    EXPECT_EQ(0, raster_with_hiz(&fx, v, &fsp, &hiz));
-    EXPECT_EQ(0, compare_views(&fx, v, ref_s, W, H, &covered));
-    EXPECT_GT(covered, 500);
-    /* dense, in the same view: drawn without (it was off), then the elements
-       drawn more than doubled, so on again: a pyramid, then culling with
-       it, which pays, so it stays */
-    EXPECT_EQ(0, raster_with_hiz(&fx, v, &fde, &hiz));
-    EXPECT_EQ(1, raster_with_hiz(&fx, v, &fde, &hiz));
-    EXPECT_EQ(1, raster_with_hiz(&fx, v, &fde, &hiz));
+    md_render_view_t v = md_render_view_create(fx.r, "jittered");
+    md_render_frame_t f = frame_of(W, H, make_camera(&c), &sl.b, 1);
+    f.jitter = MD_RENDER_JITTER_GIVEN;
     md_render_stats_t st;
-    ASSERT_TRUE(md_render_view_stats(v, &st));
-    EXPECT_GT(st.occluded, (uint32_t)ND / 2);
-    EXPECT_EQ(1, raster_with_hiz(&fx, v, &fde, &hiz));
-    EXPECT_EQ(1, raster_with_hiz(&fx, v, &fde, &hiz));
-    EXPECT_EQ(0, compare_views(&fx, v, ref_d, W, H, &covered));
+    uint32_t phase2 = 0, expanded2 = 0;
+    for (int k = 0; k < 12; ++k) {
+        jitter_k(&f, k);
+        ASSERT_TRUE(raster_stats(&fx, v, &f, &st));
+        EXPECT_EQ((uint32_t)k + 1, st.raster);
+        EXPECT_EQ(st.elements, (uint64_t)st.hidden + st.outside + st.occluded + st.hardware[0] + st.hardware[1] + st.compute[0] + st.compute[1]);
+        if (k >= 4) {                                   /* every offset of the sequence seen */
+            phase2    += st.hardware[1] + st.compute[1];
+            expanded2 += st.clusters_expanded[1];
+        }
+    }
+    EXPECT_EQ(0u, phase2);
+    EXPECT_EQ(0u, expanded2);
+    EXPECT_GT(st.occluded, sl.n / 2);
+    EXPECT_GT(st.clusters_occluded, sl.nc / 4);
+    printf("    still: occluded %u (retested %u), drawn %u + %u, clusters expanded %u + %u, occluded %u\n", st.occluded, st.occlusion_retested,
+           st.hardware[0] + st.compute[0], st.hardware[1] + st.compute[1], st.clusters_expanded[0], st.clusters_expanded[1], st.clusters_occluded);
+
+    /* the same image as without culling, at the same offset */
+    md_render_view_t ref = md_render_view_create(fx.r, "no culling");
+    md_render_debug_view(ref, MD_RENDER_DEBUG_NO_OCCLUSION | MD_RENDER_DEBUG_NO_COMPUTE_RASTER, 0.0f);
+    md_render_frame_t fr = f;
+    ASSERT_TRUE(md_render_view_draw(fx.gfx, ref, &fr, NULL));
+    int covered = 0;
+    EXPECT_EQ(0, compare_views(&fx, v, ref, W, H, &covered));
     EXPECT_GT(covered, (int)(W * H / 4));
-    printf("    dense: %u of %u culled by occlusion, %u drawn\n", st.occluded, (unsigned)ND, st.hardware[0] + st.hardware[1]);
-    /* the switch off: every raster culls, however little */
-    md_render_debug_occlusion_auto(false);
-    md_render_view_t va = md_render_view_create(fx.r, "occlusion always");
-    md_render_debug_view(va, MD_RENDER_DEBUG_NO_COMPUTE_RASTER, 0.0f);
-    for (int k = 0; k < 4; ++k) EXPECT_EQ(1, raster_with_hiz(&fx, va, &fsp, &hiz));
-    md_render_debug_occlusion_auto(true);
-    md_render_debug_pass_hook(NULL, NULL);
-    md_render_view_destroy(fx.gfx, va);
+
+    /* From aside to here: a view that was aside, and one always here, after
+       a sequence the same */
+    md_render_view_t moved = md_render_view_create(fx.r, "moved");
+    md_render_view_t here  = md_render_view_create(fx.r, "here");
+    md_render_frame_t fa = f;
+    fa.camera = aside;
+    for (int k = 0; k < 4; ++k) { jitter_k(&fa, k); ASSERT_TRUE(raster_stats(&fx, moved, &fa, &st)); }
+    md_render_stats_t sm, sh;
+    for (int k = 0; k < 8; ++k) {
+        jitter_k(&f, k);
+        ASSERT_TRUE(raster_stats(&fx, moved, &f, &sm));
+        ASSERT_TRUE(raster_stats(&fx, here, &f, &sh));
+    }
+    EXPECT_EQ(sh.occluded, sm.occluded);
+    EXPECT_EQ(sh.occlusion_retested, sm.occlusion_retested);
+    EXPECT_EQ(sh.hardware[0] + sh.compute[0], sm.hardware[0] + sm.compute[0]);
+    EXPECT_EQ(0u, sm.hardware[1] + sm.compute[1]);
+    EXPECT_EQ(sh.clusters_expanded[0], sm.clusters_expanded[0]);
+    fr = f;
+    ASSERT_TRUE(md_render_view_draw(fx.gfx, ref, &fr, NULL));
+    EXPECT_EQ(0, compare_views(&fx, moved, ref, W, H, &covered));
+
+    md_render_view_destroy(fx.gfx, here);
+    md_render_view_destroy(fx.gfx, moved);
+    md_render_view_destroy(fx.gfx, ref);
     md_render_view_destroy(fx.gfx, v);
-    md_render_view_destroy(fx.gfx, ref_s);
-    md_render_view_destroy(fx.gfx, ref_d);
-    free(sp); free(dp);
     f_close(&fx);
 }
 

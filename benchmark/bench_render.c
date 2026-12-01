@@ -785,11 +785,6 @@ bool md_render_mol_frame_upload_hooked(md_render_mol_ctx_t kernels, md_gpu_strea
                                        md_render_mol_frames_t* frames, uint32_t slot, const md_render_mol_frame_t* frame,
                                        md_render_mol_update_flags_t flags, void (*hook)(void* user, const char* pass), void* user);
 
-/* a row's option of the bench's own, beside md_render_debug_view's:
-   occlusion culling every raster, not the view's choice of it
-   (md_render_debug_occlusion_auto) */
-#define BENCH_OCCLUSION_ALWAYS (1u << 31)
-
 typedef struct pass_prof_t {
     md_gpu_stream_t s;
     md_tick_t       t;
@@ -1185,7 +1180,6 @@ static int run_gpu(int argc, char** argv) {
        untested */
     const struct { const char* name; uint32_t options; float margin, min_px; } opts[] = {
         { "all",                     0, 2.0f, 2.0f },
-        { "occlusion always",        BENCH_OCCLUSION_ALWAYS, 2.0f, 2.0f },
         { "no occlusion",            MD_RENDER_DEBUG_NO_OCCLUSION, 2.0f, 2.0f },
         { "no compute raster",       MD_RENDER_DEBUG_NO_COMPUTE_RASTER, 2.0f, 2.0f },
         { "neither (plain raster)",  MD_RENDER_DEBUG_NO_OCCLUSION | MD_RENDER_DEBUG_NO_COMPUTE_RASTER, 2.0f, 2.0f },
@@ -1361,8 +1355,7 @@ static int run_gpu(int argc, char** argv) {
                     f.camera = camera_at(&sc, looks[li].dist, (float)W / H);
                     f.batches = b; f.batch_count = nb;
                     f.jitter = MD_RENDER_JITTER_NONE; f.samples = 1;
-                    md_render_debug_view(v, opts[oi].options & ~BENCH_OCCLUSION_ALWAYS, smalls[pi]);
-                    md_render_debug_occlusion_auto(!(opts[oi].options & BENCH_OCCLUSION_ALWAYS));
+                    md_render_debug_view(v, opts[oi].options, smalls[pi]);
                     warm_up_once(s, v, &f);
                     /* warm up: the first raster has no pyramid */
                     time_draws(s, v, &f, MD_RENDER_CONTENT_GEOMETRY, 2, NULL);
@@ -1538,7 +1531,7 @@ static int run_heavy(int argc, char** argv) {
     /* the scale at the front of the block, px/A; 0: the whole block in view */
     const struct { const char* name; float px_per_a; } views[] = { { "near", 4.0f }, { "mid", 1.0f }, { "fit", 0.0f } };
     const struct { const char* name; uint32_t options; } opts[] = {
-        { "all", 0 }, { "occlusion always", BENCH_OCCLUSION_ALWAYS }, { "no occlusion", MD_RENDER_DEBUG_NO_OCCLUSION },
+        { "all", 0 }, { "no occlusion", MD_RENDER_DEBUG_NO_OCCLUSION },
     };
 
     md_gpu_device_desc_t dd = {0};
@@ -1768,8 +1761,7 @@ static int run_heavy(int argc, char** argv) {
                         f.camera = camera_front(ctr, z_front, dist, aspect);
                         f.batches = b; f.batch_count = nb;
                         f.jitter = MD_RENDER_JITTER_NONE; f.samples = 1;
-                        md_render_debug_view(v, opts[oi].options & ~BENCH_OCCLUSION_ALWAYS, 6.0f);
-                        md_render_debug_occlusion_auto(!(opts[oi].options & BENCH_OCCLUSION_ALWAYS));
+                        md_render_debug_view(v, opts[oi].options, 6.0f);
                         memcpy(f.content, content, sizeof(content));
                         warm_up_once(s, v, &f);
                         time_draws(s, v, &f, MD_RENDER_CONTENT_GEOMETRY, 2, NULL);     /* the first raster has no pyramid */
