@@ -58,7 +58,7 @@ struct ViewData {
     uint   dbg_probe;           // md_render_debug_raster_probe (1: spline and polygon fragments skip their hit)
     uint   spl_group;           // pieces per box of a spline part in the hardware raster; 0: one box the part (md_render_debug_spline_group)
     uint   spl_order;           // phase 1's spline boxes drawn nearest first in so many depth buckets (spline_bucket); 0: the cull's order
-    uint   _vpad6;
+    uint   prefilter;           // the small elements' colours and normals with their neighbours' (prefilter_small)
     uint   _vpad4, _vpad5;
 };
 
@@ -5312,6 +5312,162 @@ float2 to_pixels(ViewData v, float4 clip) {
     return float2((ndc.x * 0.5 + 0.5) * v.viewport.x, (0.5 - ndc.y * 0.5) * v.viewport.y);
 }
 
+// ---------------------------------------------------------------------------
+// Prefilter of the small elements
+//
+// What the compute raster draws, the elements a few pixels across, is each
+// pixel's nearest element at its centre: as an element moves by a fraction of
+// a pixel, a pixel jumps from one element to another, its colour and normal
+// with it, and dense small spheres shimmer under a jitter and in motion. A
+// pixel of such an element is instead supersampled, against the elements the
+// 3 x 3 pixels about it hold (what the raster drew nearest at their centres:
+// a screen-space neighbourhood, no structure needed): at PF_SAMPLES points of
+// the pixel the nearest of them, exactly, its colour and normal there, and the
+// pixel their mean over the points that meet one. As an element moves, the
+// points it takes change one at a time. The id, the depth and the motion stay
+// the nearest's at the centre: picking and culling are as they were. What
+// meets none of them (the background, an element no centre about it holds)
+// is left out. Spheres and capsules (plain: not dashed, shaped or displaced),
+// opaque; a pixel with any other kind about it keeps its nearest's.
+// ---------------------------------------------------------------------------
+
+static const uint PF_SAMPLES = 8u;
+static const uint PF_CANDS   = 9u;      // the element and the 8 about it
+// D3D's 8x MSAA positions (sixteenths of a pixel from its centre)
+static const float2 PF_POS[8] = { float2( 1.0, -3.0), float2(-1.0,  3.0), float2( 5.0,  1.0), float2(-3.0, -5.0),
+                                  float2(-5.0,  5.0), float2(-7.0, -1.0), float2( 3.0,  7.0), float2( 7.0, -7.0) };
+
+struct PfCand {
+    bool   ok;
+    bool   capsule;
+    float3 pa, pb;      // view space; a sphere's centre twice
+    float  rad;
+    uint   a0, a1;      // the attributes of its ends (a sphere's twice)
+    uint   batch, element;
+    float  ext;         // the cull's measure of its size (Bounds without the pad): small at v.small_px
+};
+
+// Element idv as element_geo draws it, or not ok when the prefilter cannot
+// take it
+PfCand pf_cand(ViewData v, BatchData* batches, uint2 idv) {
+    PfCand c;
+    c.ok = false; c.capsule = false; c.pa = float3(0.0); c.pb = float3(0.0); c.rad = 0.0; c.a0 = 0u; c.a1 = 0u; c.batch = 0u; c.element = 0u; c.ext = 1e30;
+    uint slot1 = idv.y >> 20;
+    if (slot1 == 0u) return c;
+    Batch b = batch_at(batches, slot1 - 1u);
+    if (b.opacity < 1.0 || (b.kind != KIND_SPHERES && b.kind != KIND_CAPSULES)) return c;
+    if ((b.flags & (F_DASHED | F_SHAPED | F_DISPLACED)) != 0u) return c;
+    uint2 ie = split_linear(idv, max(b.count, 1u));
+    Mat   T  = load_transform(b.transforms, ie.x);
+    float s  = length(T.c0.xyz);
+    c.batch   = slot1 - 1u;
+    c.element = ie.y;
+    if (b.kind == KIND_SPHERES) {
+        uint pi = point_of(b, ie.y, 0u, 1u);
+        c.pa  = mulp(M(v, view), mulp(T, load_pos(b, pi)));
+        c.pb  = c.pa;
+        c.rad = sphere_radius(b, pi) * s;
+        if ((b.flags & F_FADE) != 0u && (b.flags & F_FADE_SHRINK) != 0u) c.rad *= fade_size(fade_ts(b, fade_depth(v, b, T, fade_point(b, pi))));   // as element_geo
+        c.a0 = c.a1 = attr_of(b, pi);
+    } else {
+        uint   p0 = point_of(b, ie.y, 0u, 2u), p1 = point_of(b, ie.y, 1u, 2u);
+        float3 l0 = load_pos(b, p0), l1 = load_pos(b, p1);
+        bool   split;
+        capsule_images(b, l0, l1, split);
+        c.pa = mulp(M(v, view), mulp(T, l0));
+        c.pb = mulp(M(v, view), mulp(T, l1));
+        if (split && !capsule_cut(b, 0.5 * (c.pa + c.pb), c.pa, c.pb)) return c;      // as element_geo
+        c.rad = capsule_radius(b, ie.y) * s;
+        if ((b.flags & F_FADE) != 0u && (b.flags & F_FADE_SHRINK) != 0u) {     // as element_geo
+            if ((b.flags & F_FADE_KEY) != 0u)
+                c.rad *= min(fade_size(fade_ts(b, fade_depth(v, b, T, fade_point(b, p0)))), fade_size(fade_ts(b, fade_depth(v, b, T, fade_point(b, p1)))));
+            else
+                c.rad *= fade_size(fade_ts(b, -0.5 * (c.pa.z + c.pb.z)));
+        }
+        c.a0 = attr_of(b, p0);
+        c.a1 = attr_of(b, p1);
+        c.capsule = true;
+    }
+    if (c.rad <= 0.0 || max(c.pa.z, c.pb.z) + c.rad > v.near_z) return c;
+    Bounds bd = sphere_bounds(v, c.pa, c.rad);
+    if (c.capsule) {
+        Bounds b1 = sphere_bounds(v, c.pb, c.rad);
+        bd.pmin = min(bd.pmin, b1.pmin);
+        bd.pmax = max(bd.pmax, b1.pmax);
+    }
+    c.ext = max(bd.pmax.x - bd.pmin.x, bd.pmax.y - bd.pmin.y) - 2.0;
+    c.ok  = true;
+    return c;
+}
+
+float pf_hit(PfCand c, Ray r) { return c.capsule ? capsule_hit(r, c.pa, c.pb, c.rad) : sphere_hit(r, c.pa, c.rad, false); }
+
+// The pixel px's colour (as the colour target holds it) and normal, of its
+// element (idv), supersampled with the elements about it where its element is
+// one the compute raster takes (as the cull decides: element_pass)
+void prefilter_small(ViewData v, BatchData* batches, int2 px, uint2 idv, inout float4 col, inout float3 n) {
+    if (v.compute_raster == 0u) return;
+    PfCand own = pf_cand(v, batches, idv);
+    if (!own.ok || own.ext > v.small_px) return;
+    uint2 ids[PF_CANDS];
+    uint  nc = 1u;
+    ids[0] = idv;
+    int W = int(v.viewport.x), H = int(v.viewport.y);
+    for (int k = 0; k < 9; ++k) {
+        int2 q = px + int2(k % 3 - 1, k / 3 - 1);
+        if (k == 4 || q.x < 0 || q.y < 0 || q.x >= W || q.y >= H) continue;
+        uint2 nid = MD_ARGS.id.Load(int3(q, 0));
+        if ((nid.y >> 20) == 0u) continue;
+        bool dup = false;
+        for (uint j = 0u; j < nc; ++j) dup = dup || all(ids[j] == nid);
+        if (dup) continue;
+        if (nc == PF_CANDS) return;                         // too many about it: as it is
+        ids[nc++] = nid;
+    }
+    if (nc == 1u) return;                                    // its own alone: as it is
+    // the nearest candidate at each point
+    float2 pix = float2(px) + 0.5;
+    float  tb[PF_SAMPLES];
+    uint   wb[PF_SAMPLES];
+    for (uint s = 0u; s < PF_SAMPLES; ++s) { tb[s] = 3.0e38; wb[s] = 0xFFu; }
+    for (uint j = 0u; j < nc; ++j) {
+        PfCand c = j == 0u ? own : pf_cand(v, batches, ids[j]);
+        if (!c.ok) return;                                   // a kind it cannot take about it: as it is
+        for (uint s = 0u; s < PF_SAMPLES; ++s) {
+            float t = pf_hit(c, pixel_ray(v, pix + PF_POS[s] / 16.0));
+            if (t >= 0.0 && t < tb[s]) { tb[s] = t; wb[s] = j; }
+        }
+    }
+    // their colours and normals there
+    float3 sc = float3(0.0), sn = float3(0.0);
+    float  m  = 0.0;
+    for (uint j = 0u; j < nc; ++j) {
+        bool any = false;
+        for (uint s = 0u; s < PF_SAMPLES; ++s) any = any || wb[s] == j;
+        if (!any) continue;
+        PfCand c = j == 0u ? own : pf_cand(v, batches, ids[j]);
+        Batch  b = batch_at(batches, c.batch);
+        float  ds = color_desat(b, c.element);
+        float3 c0 = attr_color(b, c.a0).rgb, c1 = c.a0 == c.a1 ? c0 : attr_color(b, c.a1).rgb;
+        float  sh = saturate(b.sharpness);
+        for (uint s = 0u; s < PF_SAMPLES; ++s) {
+            if (wb[s] != j) continue;
+            Ray    r  = pixel_ray(v, pix + PF_POS[s] / 16.0);
+            float3 p  = r.o + r.d * tb[s];
+            float  kc = c.capsule ? capsule_param(p, c.pa, c.pb) : 0.0;
+            float3 nn = normalize(p - lerp(c.pa, c.pb, kc));
+            float  kk = saturate((kc - 0.5) / max(1.0 - sh, 1e-3) + 0.5);
+            sc += srgb_to_linear(finish_color(lerp(c0, c1, kk), ds, b.tint, b.unlit != 0u).rgb);
+            sn += nn;
+            m  += 1.0;
+        }
+    }
+    if (m == 0.0) return;
+    col.rgb = linear_to_srgb(saturate(sc / m));
+    float l = length(sn);
+    if (l > 1e-6) n = sn / l;
+}
+
 // Each pixel by the twin that takes its kind: the main one clears the empty
 // ones, the heavy twins (run after it, when the frame has splines or
 // polygons) take theirs, in the tiles the main one listed. The light kinds'
@@ -5342,8 +5498,11 @@ uint resolve_body<let SPL : int>(uint3 tid) {
     if (!h.valid) return 0u;    // EXTERNAL: the caller's
 
     Batch  b   = batch_at(a.batches, h.batch);
-    a.color[px]  = finish_color(h.color.rgb, color_desat(b, h.element), b.tint, b.unlit != 0u);
-    if (SPL == 0) a.normal[px] = oct_encode(h.n_view);   // the heavy kinds': the raster's (VisOut)
+    float4 col = finish_color(h.color.rgb, color_desat(b, h.element), b.tint, b.unlit != 0u);
+    float3 nv  = h.n_view;
+    if (SPL == 0 && v.prefilter != 0u) prefilter_small(v, a.batches, px, idv, col, nv);
+    a.color[px]  = col;
+    if (SPL == 0) a.normal[px] = oct_encode(nv);   // the heavy kinds': the raster's (VisOut)
 
     float4 cur  = mul4(M(v, proj_cur),  mul4(M(v, view),      float4(h.p_world, 1.0)));
     float4 prev = mul4(M(v, proj_prev), mul4(M(v, view_prev), float4(h.p_world_prev, 1.0)));

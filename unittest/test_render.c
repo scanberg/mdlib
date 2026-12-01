@@ -7732,6 +7732,120 @@ UTEST(render, occlusion_under_jitter) {
     f_close(&fx);
 }
 
+/* The small elements' prefilter (prefilter_small): a pixel of an element the
+   compute raster draws is supersampled against the elements about it. For a
+   field of spheres 2 px across in six colours, two layers deep, its colours
+   and normals come far nearer to those of the pixel's square sampled 16
+   times (the nearest element at each of 4 x 4 jittered rasters, averaged)
+   than the nearest element at its centre alone does, at two offsets; the ids
+   and the depth are the nearest's either way. */
+UTEST(render, small_prefilter_supersamples) {
+    fix_t fx;
+    if (!f_open(&fx)) UTEST_SKIP(f_skip_reason());
+    md_gpu_device_info_t info;
+    md_gpu_device_info(fx.dev, &info);
+    if (!info.atomic_int64_min_max) { f_close(&fx); UTEST_SKIP("no compute raster on this device"); }
+    const uint32_t W = 200, H = 150, P = W * H;
+    cam_t c = { .tan_half = 0.6f, .aspect = (float)W / H, .n = 0.1f };
+    enum { NX = 140, NY = 100, NZ = 2 };
+    const uint32_t n = NX * NY * NZ;
+    static const uint32_t pal[6] = { 0xFF3030D0u, 0xFF30D030u, 0xFFD03030u, 0xFF30D0D0u, 0xFFD0D030u, 0xFFE0E0E0u };
+    float* pos = malloc(n * 12);
+    float* rad = malloc(n * 4);
+    uint32_t* col = malloc(n * 4);
+    uint32_t seed = 4242;
+    #define RND() ((seed = seed * 1664525u + 1013904223u) >> 8) / 16777216.0f
+    for (int z = 0, i = 0; z < NZ; ++z) for (int y = 0; y < NY; ++y) for (int x = 0; x < NX; ++x, ++i) {
+        pos[3 * i + 0] = (x - NX / 2) * 0.25f + RND() * 0.1f;
+        pos[3 * i + 1] = (y - NY / 2) * 0.25f + RND() * 0.1f;
+        pos[3 * i + 2] = -20.0f - z * 0.2f - RND() * 0.1f;
+        rad[i] = 0.16f;
+        col[i] = pal[(uint32_t)(RND() * 6.0f) % 6u];
+    }
+    #undef RND
+    md_render_batch_t b;
+    memset(&b, 0, sizeof(b));
+    b.key = 1; b.kind = MD_RENDER_SPHERES; b.count = n; b.points.count = n;
+    b.points.position = f_buf(&fx, pos, n * 12);
+    b.points.radius   = f_buf(&fx, rad, n * 4);
+    b.points.color    = f_buf(&fx, col, n * 4);
+    b.color.mode      = MD_RENDER_COLOR_POINTS;
+    b.style.spheres.radius_scale = 1.0f;
+    free(pos); free(rad); free(col);
+
+    md_render_view_t vp = md_render_view_create(fx.r, "prefiltered");
+    md_render_view_t vn = md_render_view_create(fx.r, "nearest alone");
+    md_render_debug_view(vn, MD_RENDER_DEBUG_NO_PREFILTER, 0.0f);
+    md_render_frame_t f = frame_of(W, H, make_camera(&c), &b, 1);
+    f.jitter = MD_RENDER_JITTER_GIVEN;
+    uint8_t*  cp = malloc(P * 4); uint8_t*  cn = malloc(P * 4); uint8_t* cs = malloc(P * 4);
+    uint32_t* np = malloc(P * 4); uint32_t* nn = malloc(P * 4); uint32_t* ns = malloc(P * 4);
+    uint32_t* id = malloc(P * 8);
+    double* gc = malloc(P * 3 * sizeof(double));
+    double* gv = malloc(P * 3 * sizeof(double));
+    int*    gk = malloc(P * sizeof(int));
+    static const float offs[2][2] = { { 0.1f, -0.2f }, { -0.35f, 0.3f } };
+    for (int o = 0; o < 2; ++o) {
+        f.jitter_offset[0] = offs[o][0];
+        f.jitter_offset[1] = offs[o][1];
+        ASSERT_TRUE(md_render_view_draw(fx.gfx, vp, &f, NULL));
+        ASSERT_TRUE(md_render_view_draw(fx.gfx, vn, &f, NULL));
+        md_gpu_stream_sync(fx.gfx);
+        int covered = 0;
+        EXPECT_EQ(0, compare_views(&fx, vp, vn, W, H, &covered));      /* ids and depth: the nearest's either way */
+        EXPECT_GT(covered, (int)(P / 2));
+        md_render_targets_t tp = md_render_view_targets(vp), tn = md_render_view_targets(vn);
+        ASSERT_TRUE(f_read(&fx, tp.color, cp, P * 4) && f_read(&fx, tn.color, cn, P * 4));
+        ASSERT_TRUE(f_read(&fx, tp.normal, np, P * 4) && f_read(&fx, tn.normal, nn, P * 4));
+        ASSERT_TRUE(f_read(&fx, tp.id, id, P * 8));
+        /* the pixel's square, 4 x 4 samples of it (the nearest alone at each) */
+        memset(gc, 0, P * 3 * sizeof(double));
+        memset(gv, 0, P * 3 * sizeof(double));
+        memset(gk, 0, P * sizeof(int));
+        for (int i = 0; i < 16; ++i) {
+            md_render_frame_t g = f;
+            g.jitter_offset[0] = f.jitter_offset[0] + ((i % 4) + 0.5f) / 4.0f - 0.5f;
+            g.jitter_offset[1] = f.jitter_offset[1] + ((i / 4) + 0.5f) / 4.0f - 0.5f;
+            ASSERT_TRUE(md_render_view_draw(fx.gfx, vn, &g, NULL));
+            md_gpu_stream_sync(fx.gfx);
+            ASSERT_TRUE(f_read(&fx, tn.color, cs, P * 4) && f_read(&fx, tn.normal, ns, P * 4));
+            for (uint32_t p = 0; p < P; ++p) {
+                if (!cs[4 * p + 3]) continue;
+                double nv[3];
+                oct_decode(ns[p], nv);
+                for (int k = 0; k < 3; ++k) { gc[3 * p + k] += pow(cs[4 * p + k] / 255.0, 2.2); gv[3 * p + k] += nv[k]; }
+                gk[p]++;
+            }
+        }
+        double ecp = 0.0, ecn = 0.0, enp = 0.0, enn = 0.0;
+        int m = 0;
+        for (uint32_t p = 0; p < P; ++p) {
+            if (!id[2 * p + 1] || gk[p] < 16) continue;     /* wholly covered */
+            double l = sqrt(gv[3 * p] * gv[3 * p] + gv[3 * p + 1] * gv[3 * p + 1] + gv[3 * p + 2] * gv[3 * p + 2]);
+            double a[3], bb[3];
+            oct_decode(np[p], a);
+            oct_decode(nn[p], bb);
+            for (int k = 0; k < 3; ++k) {
+                const double g = gc[3 * p + k] / 16.0, gn = gv[3 * p + k] / l;
+                ecp += fabs(pow(cp[4 * p + k] / 255.0, 2.2) - g);
+                ecn += fabs(pow(cn[4 * p + k] / 255.0, 2.2) - g);
+                enp += (a[k] - gn) * (a[k] - gn);
+                enn += (bb[k] - gn) * (bb[k] - gn);
+            }
+            m++;
+        }
+        ASSERT_GT(m, (int)(P / 2));
+        ecp /= 3.0 * m; ecn /= 3.0 * m; enp /= m; enn /= m;
+        printf("    offset %d: from 16 samples, colour %.4f prefiltered, %.4f nearest alone; normal (squared) %.4f, %.4f\n", o, ecp, ecn, enp, enn);
+        EXPECT_LT(ecp, 0.5 * ecn);
+        EXPECT_LT(enp, 0.5 * enn);
+    }
+    free(cp); free(cn); free(cs); free(np); free(nn); free(ns); free(id); free(gc); free(gv); free(gk);
+    md_render_view_destroy(fx.gfx, vn);
+    md_render_view_destroy(fx.gfx, vp);
+    f_close(&fx);
+}
+
 /* Radii from tables: six tables over seven batches (one read by two, one of
    600 entries), types past a table's end among them, small spheres for the compute raster and large ones for the hardware. They
    draw what float radii draw, to the bit; a sphere style that ignores radii
