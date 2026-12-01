@@ -591,7 +591,7 @@ static void pdb_link_bonds(md_system_t* sys, const pdb_link_t* links, size_t num
 // What follows the atoms and residues: the cell, the bonds of the CONECT records (by the serials of the atoms loaded)
 // and of the LINK and SSBOND records (by their residues and names), the units of the file (the runs of residues of one
 // chain id) and the assemblies of REMARK 350
-static void pdb_system_finish(md_system_t* sys, md_system_state_t* state, const pdb_extras_t* x, const int32_t* atom_serial, const md_str_t* res_chain_ids, const char* res_ins, const bool* res_after_ter, md_allocator_i* temp_arena) {
+static void pdb_system_finish(md_system_t* sys, md_system_state_t* state, const pdb_extras_t* x, const int32_t* atom_serial, const md_str_t* res_chain_ids, const char* res_ins, const bool* res_begins_unit, md_allocator_i* temp_arena) {
     if (x->has_cell) {
         state->unitcell = x->cell;
     }
@@ -606,8 +606,8 @@ static void pdb_system_finish(md_system_t* sys, md_system_state_t* state, const 
     pdb_link_bonds(sys, x->links, md_array_size(x->links), res_chain_ids, res_ins, temp_arena);
 
     // The units of the file are its chains: the runs of residues of one chain id, which a TER record ends (two chains of
-    // one id written one after the other are two: the segments of an EM structure)
-    md_system_instances_from_chain_ids(sys, res_chain_ids, res_after_ter);
+    // one id written one after the other are two: the segments of an EM structure), and so does another segment id
+    md_system_instances_from_chain_ids(sys, res_chain_ids, res_begins_unit);
 
     // The assemblies name the chains by the ids they have in the file, which are those of the instances
     pdb_assemblies(sys, x, temp_arena);
@@ -637,12 +637,18 @@ static void pdb_system_finish(md_system_t* sys, md_system_state_t* state, const 
 
 #define PDB_RES_FIELDS_BEG  17      // The residue name, the chain id, the sequence number and the insertion code:
 #define PDB_RES_FIELDS_END  27      // columns 18 to 27
+#define PDB_SEG_BEG         72      // The segment id: columns 73 to 76
+#define PDB_SEG_END         76
 
-// The residue fields of an atom line, its ten characters as two words (blanks past the end of a shorter line): the chain
-// id, as it is in the file, the fifth
+// The residue fields of an atom line, its ten characters as two words, and its segment id's four as a third (blanks past
+// the end of a shorter line): the chain id, as it is in the file, the fifth. The segment id is what CHARMM, NAMD and VMD
+// write each molecule of a system under, where a chain id of one letter cannot tell thousands apart: their chain id
+// is the segment id's first letter, and a segment of one lipid (residue POPC 1) followed by another of the same letter
+// beginning with POPC 1 has the same residue fields. Blank in most other files, where it tells nothing apart.
 typedef struct pdb_res_fields_t {
     uint64_t lo;
     uint16_t hi;
+    uint32_t seg;
 } pdb_res_fields_t;
 
 static MD_FORCE_INLINE pdb_res_fields_t pdb_res_fields(md_str_t line) {
@@ -657,11 +663,20 @@ static MD_FORCE_INLINE pdb_res_fields_t pdb_res_fields(md_str_t line) {
         md_memcpy(&f.lo, c, 8);
         md_memcpy(&f.hi, c + 8, 2);
     }
+    if (line.len >= PDB_SEG_END) {
+        md_memcpy(&f.seg, line.ptr + PDB_SEG_BEG, 4);
+    } else {
+        char c[PDB_SEG_END - PDB_SEG_BEG];
+        md_memset(c, ' ', sizeof(c));
+        if (line.len > PDB_SEG_BEG) md_memcpy(c, line.ptr + PDB_SEG_BEG, line.len - PDB_SEG_BEG);
+        md_memcpy(&f.seg, c, 4);
+    }
     return f;
 }
 
+// One residue: the same residue fields and the same segment
 static MD_FORCE_INLINE bool pdb_res_fields_eq(const pdb_res_fields_t* a, const pdb_res_fields_t* b) {
-    return a->lo == b->lo && a->hi == b->hi;
+    return a->lo == b->lo && a->hi == b->hi && a->seg == b->seg;
 }
 
 static MD_FORCE_INLINE char pdb_res_fields_chain(const pdb_res_fields_t* f) {
@@ -708,7 +723,7 @@ typedef struct pdb_residue_start_t {
     md_label_t       name;
     char             chain_id;  // As the file has it: ' ' for none
     char             ins_code;  // ' ' for none
-    bool             after_ter; // A TER record before it: it begins a unit of the file
+    bool             begins_unit; // A TER record before it, or another segment than the atom before's: it begins a unit of the file
 } pdb_residue_start_t;
 
 typedef struct pdb_record_t {
@@ -761,7 +776,8 @@ enum { PDB_COL_OCCUPANCY, PDB_COL_B_FACTOR, PDB_COL_CHARGE, PDB_NUM_COLUMNS };
 
 // A line of a pass the parse reads, as the count found it: an atom kept, or a record (TER to REMARK 350). The lines are
 // split and told apart once, by the count: the parse takes them from these. Of an atom, whether it begins a residue and
-// whether a TER record is between it and the atom before (in its piece: its first atom's are the place's to tell).
+// whether it begins a unit of the file: a TER record between it and the atom before, or another segment (in its piece:
+// its first atom's are the place's to tell).
 #define PDB_LINE_MAX_LEN ((1u << 26) - 1)       // a longer line (no record or atom is) is cut at that
 
 typedef struct pdb_line_t {
@@ -769,7 +785,7 @@ typedef struct pdb_line_t {
     uint32_t len        : 26;
     uint32_t kind       : 4;    // pdb_line_kind_t
     uint32_t begins_res : 1;
-    uint32_t after_ter  : 1;
+    uint32_t begins_unit : 1;
 } pdb_line_t;
 
 // No line of these is shorter than 3 characters and its newline: of len bytes, a piece has at most len / 4 + 1
@@ -792,7 +808,7 @@ typedef struct pdb_piece_t {
     size_t   first_record;      // of the pass
     size_t   first_res;         // of the load
     bool     first_begins_res;  // its first atom begins a residue
-    bool     first_after_ter;   // and a TER record is between it and the atom before
+    bool     first_begins_unit; // and it begins a unit: a TER record between it and the atom before, or another segment
     // The parse
     uint32_t num_bad_ids;
     uint32_t num_bad_seq;
@@ -882,21 +898,23 @@ static void pdb_count_lines(void* arg, uint32_t beg, uint32_t end, uint32_t thre
             const pdb_line_kind_t kind = pdb_line_kind(line);
             if (kind == PDB_LINE_ATOM) {
                 if (!L->atoms) continue;
-                // A residue is its name, its sequence number and its insertion code in its chain: 100, 100A and 100B
-                // are three residues of the same number (the insertions of Kabat numbered antibodies), also when they
-                // share a name. A TER record ends the residue before it, whatever the residue after it is called, and
-                // the chain: what follows is a unit of its own (md_system_instances_from_chain_ids).
+                // A residue is its name, its sequence number and its insertion code in its chain, in its segment: 100,
+                // 100A and 100B are three residues of the same number (the insertions of Kabat numbered antibodies),
+                // also when they share a name. A TER record ends the residue before it, whatever the residue after it
+                // is called, and the chain: what follows is a unit of its own (md_system_instances_from_chain_ids). So
+                // does another segment (pdb_res_fields_t).
                 const pdb_res_fields_t fields = pdb_res_fields(line);
-                bool begins = false;
+                bool begins = false, unit = false;
                 if (num_atoms == 0) {
                     piece->first = fields;
                     ter_first = ter;
                 } else if (ter || !pdb_res_fields_eq(&fields, &prev)) {
                     num_inner_res += 1;
                     begins = true;
+                    unit = ter || fields.seg != prev.seg;
                 }
                 *out++ = (pdb_line_t){ .offset = (uint32_t)(line.ptr - text), .len = (uint32_t)MD_MIN(line.len, PDB_LINE_MAX_LEN),
-                                       .kind = PDB_LINE_ATOM, .begins_res = begins, .after_ter = ter };
+                                       .kind = PDB_LINE_ATOM, .begins_res = begins, .begins_unit = unit };
                 prev = fields;
                 ter = false;
                 num_atoms += 1;
@@ -1003,7 +1021,7 @@ static void pdb_parse_lines(void* arg, uint32_t beg, uint32_t end, uint32_t thre
                 const pdb_res_fields_t fields = pdb_res_fields(line);
                 res->chain_id  = pdb_res_fields_chain(&fields);
                 res->ins_code  = line.len >= 27 ? line.ptr[26] : ' ';
-                res->after_ter = first ? piece->first_after_ter : ln.after_ter;
+                res->begins_unit = first ? piece->first_begins_unit : ln.begins_unit;
                 ++res;
             }
 
@@ -1130,7 +1148,7 @@ static void pdb_place_pieces(pdb_load_t* L) {
         if (piece->num_atoms) {
             const bool ter = L->prev_ter || piece->ter_first;
             piece->first_begins_res = !L->has_prev || ter || !pdb_res_fields_eq(&piece->first, &L->prev);
-            piece->first_after_ter = L->has_prev && ter;
+            piece->first_begins_unit = L->has_prev && (ter || piece->first.seg != L->prev.seg);
             num_res += piece->first_begins_res + piece->num_inner_res;
             L->has_prev = true;
             L->prev = piece->last;
@@ -1360,7 +1378,7 @@ typedef struct pdb_residues_t {
     char*  chain_chars;
     md_str_t* chain_ids;
     char*  ins_codes;
-    bool*  after_ter;
+    bool*  begins_unit;
 } pdb_residues_t;
 
 static void pdb_build_residues(void* arg, uint32_t beg, uint32_t end, uint32_t thread_idx) {
@@ -1376,7 +1394,7 @@ static void pdb_build_residues(void* arg, uint32_t beg, uint32_t end, uint32_t t
         rb->chain_chars[r] = rs->chain_id;
         rb->chain_ids[r] = md_str_trim((md_str_t){ &rb->chain_chars[r], 1 });
         rb->ins_codes[r] = rs->ins_code;
-        rb->after_ter[r] = rs->after_ter;
+        rb->begins_unit[r] = rs->begins_unit;
     }
 }
 
@@ -1421,7 +1439,7 @@ static bool pdb_make_system(pdb_load_t* L, const md_executor_t* ex) {
         .chain_chars = md_alloc(temp, MD_MAX(num_res, 1)),
         .chain_ids = md_alloc(temp, MD_MAX(num_res, 1) * sizeof(md_str_t)),
         .ins_codes = md_alloc(temp, MD_MAX(num_res, 1)),
-        .after_ter = md_alloc(temp, MD_MAX(num_res, 1) * sizeof(bool)),
+        .begins_unit = md_alloc(temp, MD_MAX(num_res, 1) * sizeof(bool)),
     };
     if (!md_parallel_for(ex, (uint32_t)MD_DIV_UP(num_res, PDB_RES_CHUNK), 1, pdb_build_residues, &rb)) return false;
     if (L->num_bad_seq > 0) {
@@ -1447,7 +1465,7 @@ static bool pdb_make_system(pdb_load_t* L, const md_executor_t* ex) {
         if (L->col_varies[c]) md_attributes_publish_atom_column(&sys->attributes, col_path[c], col_unit[c], 1, L->column[c], num_atoms);
     }
 
-    pdb_system_finish(sys, state, &L->extras, L->serial, rb.chain_ids, rb.ins_codes, rb.after_ter, temp);
+    pdb_system_finish(sys, state, &L->extras, L->serial, rb.chain_ids, rb.ins_codes, rb.begins_unit, temp);
     pdb_lap(L, PDB_PHASE_FINISH, &t);
 
     const double* ms = L->ms;
