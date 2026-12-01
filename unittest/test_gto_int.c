@@ -874,6 +874,8 @@ UTEST(gto_int, gaussian_charges_gpu_match_cpu) {
     md_free(heap, cpu, sizeof(float) * nv);
     md_free(heap, gpu, sizeof(float) * nv);
     md_gto_int_charges_free(&q, heap);
+    md_gto_int_gpu_shutdown();          /* its kernels are the device's: the next test's are its own */
+    md_gpu_device_destroy(device);
 }
 
 UTEST(gto_int, h2o_gpu_matches_cpu) {
@@ -1575,6 +1577,7 @@ UTEST(gto_int, benchmark) {
 
 #endif
 
+#if MD_ENABLE_GPU && defined(MD_HDF5)
 // The far field against the exact sum where surfaces are, 2.5 - 4 bohr from the nearest atom, on the
 // CPU, the GPU's grid and its points: the largest error, and its steps between neighbouring voxels
 // inside the GPU's 4x4x4 bricks and across their faces (where a brick switches a node between its
@@ -1700,3 +1703,4 @@ UTEST(gto_int, surface_band_error) {
     }
     printf("  GPU far: max |err| %.2e, steps of the error inside bricks %.2e, at brick faces %.2e\n", eg, jg_in, jg_face);
 }
+#endif
