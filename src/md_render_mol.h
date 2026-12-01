@@ -401,13 +401,17 @@ typedef struct md_render_mol_topo_t {
                                               it is written with (a sphere's radius)    */
 
     /* The residues' points, spacefill's level of detail (its `residues`
-       band): a point per residue's static atoms in a cluster (one per piece
-       of a residue split over clusters; an atom of no residue alone), written
+       band): a point per residue's static atoms (up to 512 of them, across
+       the clusters a residue of more than 64 is cut into; a larger one, a
+       point per cluster's piece of it; an atom of no residue alone), written
        by every update after the derived points: points point_count +
        derived_count + k. At the centroid of its atoms (their images nearest
        the first's, as the derived points take theirs), its w the radius of
        the sphere of their volume, sqrt(5/3 Rg^2 + mean r^2) of the centres'
-       radius of gyration Rg and the atoms' radii r (at scale 1). Each stands
+       radius of gyration Rg and the atoms' radii r (at scale 1); 0, and not
+       drawn, where that is more than 4 times the radius of its atoms packed
+       (rms r times the cube root of their count): atoms far apart, which a
+       file called one residue. Each stands
        for an atom (atom_order): its CA, else its first carbon, else its
        first heavy atom (or bead), else its first: coloured by element, a
        carbon's grey is the colour nearest a residue's on average. A filter

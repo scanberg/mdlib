@@ -946,6 +946,16 @@ void derive(uint3 tid : SV_DispatchThreadID) {
 // points' radii (the caller's, or their types'); its velocity their mean.
 // Written after the derived points. A thread a residue: its points are
 // consecutive, and the next thread's follow them.
+//
+// A sphere more than RES_SPREAD times that of n points packed (their rms
+// radius times the cube root of n) stands for no residue: what a file calls
+// one is atoms far apart (two lipids of two segments made one by a PDB
+// reader that ignored the segment id were a sphere of 297 A). Its w is 0, so
+// it is not drawn: where its atoms hand over, a hole of a residue, not a
+// sphere over what is there. A lipid comes to 1.6 on the median, a residue
+// of a protein below 1.5.
+static const float RES_SPREAD = 4.0;
+
 [shader("compute")]
 [numthreads(64, 1, 1)]
 void residues(uint3 tid : SV_DispatchThreadID) {
@@ -977,6 +987,7 @@ void residues(uint3 tid : SV_DispatchThreadID) {
         float  inv = 1.0 / float(max(p1 - p0, 1u));
         float3 m   = s * inv;
         float  rad = sqrt(max(5.0 / 3.0 * (s2 * inv - dot(m, m)), 0.0) + r2 * inv);
+        if (rad > RES_SPREAD * sqrt(r2 * inv) * pow(float(max(p1 - p0, 1u)), 1.0 / 3.0)) rad = 0.0;
         uint   q   = a.atom_count + a.der_count + k;
         store_point(a.points, q, asuint(ref + m), asuint(rad));
         if (vel) {

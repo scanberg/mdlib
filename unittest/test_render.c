@@ -8692,6 +8692,80 @@ static int count_covered(fix_t* fx, md_render_view_t v, uint32_t W, uint32_t H) 
     return n;
 }
 
+/* The residues' points of residues larger than a cluster: one of 134 atoms
+   packed (a lipid's size) is one point over the two clusters it is cut
+   into; one of 268 in two halves 600 A apart (two lipids a file made one
+   residue) is one point, of radius 0, not drawn; one of 600 (past 512) a
+   point per cluster's piece of it */
+static void pdb_blob(md_array(char)* text, md_allocator_i* alloc, int* serial, const char* res, int seq, int n, float x0, float x1) {
+    for (int i = 0; i < n; ++i) {
+        const bool  two = x0 != x1;                     /* two halves, each packed */
+        const float ox = two && i >= n / 2 ? x1 : x0;
+        const int   j  = two ? i % (n / 2) : i;
+        char line[96];
+        snprintf(line, sizeof(line), "ATOM  %5d  C   %-4sA%4d    %8.3f%8.3f%8.3f  1.00  0.00           C\n", *serial % 100000, res, seq,
+                 ox + 1.3f * (float)(j % 6), 1.3f * (float)((j / 6) % 6), 1.3f * (float)(j / 36));
+        md_array_push_array(*text, line, strlen(line), alloc);
+        *serial += 1;
+    }
+}
+
+UTEST(render, mol_residue_points_of_large_residues) {
+    fix_t fx;
+    if (!f_open(&fx)) UTEST_SKIP(f_skip_reason());
+    md_allocator_i* alloc = md_vm_arena_create(MD_GIGABYTES(1));
+    md_array(char) text = 0;
+    int serial = 1;
+    pdb_blob(&text, alloc, &serial, "LIG", 1, 134, 0.0f, 0.0f);        /* packed */
+    pdb_blob(&text, alloc, &serial, "LIG", 2, 268, 0.0f, 600.0f);      /* two halves far apart */
+    pdb_blob(&text, alloc, &serial, "BIG", 3, 600, 300.0f, 300.0f);    /* packed, past 512 */
+    md_array_push_array(text, "END\n", 4, alloc);
+    md_system_t sys = { .alloc = alloc };
+    md_system_state_t state = { .alloc = alloc };
+    ASSERT_TRUE(md_pdb_system_init_from_str(&sys, &state, (md_str_t){ text, md_array_size(text) }, NULL));
+    ASSERT_TRUE(md_system_infer(&sys, &state, NULL));
+    ASSERT_EQ((size_t)3, sys.residue.count);
+    uint64_t content[MD_RENDER_CONTENT_COUNT] = {0};
+
+    md_temp_scope_t temp = md_temp_begin();
+    md_render_mol_plan_t plan;
+    ASSERT_TRUE(md_render_mol_plan(&plan, &sys, NULL, temp));
+    const md_render_mol_topo_t* T = &plan.layout;
+    ASSERT_EQ(0u, T->small_atom_count);
+    const uint32_t n_rp = T->residue_point_count, first = T->point_count + T->derived_count;
+    const uint32_t* rp_off = (const uint32_t*)((const uint8_t*)plan.data + T->residue_point_offset);
+    ASSERT_EQ(2u + 10u, n_rp);              /* 134, 268, then 600 in 9 x 64 + 24 */
+    EXPECT_EQ(134u, rp_off[1] - rp_off[0]);
+    EXPECT_EQ(268u, rp_off[2] - rp_off[1]);
+    for (uint32_t k = 2; k < n_rp; ++k) EXPECT_EQ(k + 1 < n_rp ? 64u : 24u, rp_off[k + 1] - rp_off[k]);
+    md_gpu_mem_t mem = md_gpu_malloc(fx.gfx, MD_GPU_MEM_DEVICE, plan.size);
+    md_render_mol_topo_t topo;
+    ASSERT_TRUE(md_render_mol_write(fx.gfx, &topo, &plan, mem.gpu, content));
+    md_temp_end(temp);
+
+    const uint32_t n = (uint32_t)sys.atom.count;
+    md_gpu_addr_t P = md_gpu_malloc(fx.gfx, MD_GPU_MEM_DEVICE, (size_t)n * 12).gpu;
+    ASSERT_TRUE(md_render_mol_upload_state(fx.gfx, P, &state, content));
+    md_render_mol_atoms_t atoms = {0};
+    atoms.position = P;
+    md_render_mol_ctx_t kernels = md_render_mol_create(fx.dev, NULL);
+    ASSERT_TRUE(kernels != NULL);
+    md_gpu_addr_t dyn = md_gpu_malloc(fx.gfx, MD_GPU_MEM_DEVICE, topo.dynamic_size).gpu;
+    ASSERT_TRUE(md_render_mol_update(kernels, fx.gfx, &topo, dyn, &atoms, 0, content));
+    md_gpu_stream_sync(fx.gfx);
+    float* rp = (float*)read_block(&fx, dyn + (uint64_t)first * 16u, (uint64_t)n_rp * 16u);
+    ASSERT_TRUE(rp != NULL);
+    printf("    radii: packed 134 %.2f A, two halves %.2f A, the 600's pieces %.2f to %.2f A\n", rp[3], rp[7], rp[11], rp[4 * (n_rp - 1) + 3]);
+    EXPECT_GT(rp[3], 4.0f);
+    EXPECT_LT(rp[3], 12.0f);
+    EXPECT_EQ(0.0f, rp[7]);
+    for (uint32_t k = 2; k < n_rp; ++k) EXPECT_GT(rp[4 * k + 3], 1.0f);
+    free(rp);
+    md_render_mol_destroy(kernels);
+    md_vm_arena_destroy(alloc);
+    f_close(&fx);
+}
+
 UTEST(render, mol_spacefill_residues) {
     fix_t fx;
     if (!f_open(&fx)) UTEST_SKIP(f_skip_reason());
@@ -8726,7 +8800,11 @@ UTEST(render, mol_spacefill_residues) {
             const uint32_t p0 = rp_off[k], p1 = rp_off[k + 1], ra = order[first + k];
             if (p1 <= p0) { bad++; printf("    residue point %u empty\n", k); continue; }
             while (coff[c + 1] <= p0) ++c;
-            if (p1 > coff[c + 1]) { bad++; printf("    residue point %u crosses cluster %u\n", k, c); }
+            /* across clusters only as the whole of a residue cut into them, of at most 512 atoms */
+            if (p1 > coff[c + 1] && (rp_res[k] == UINT32_MAX || p1 - p0 > 512u ||
+                                     p1 - p0 != sys.residue.atom_offset[rp_res[k] + 1] - sys.residue.atom_offset[rp_res[k]])) {
+                bad++; printf("    residue point %u crosses cluster %u\n", k, c);
+            }
             bool has = false;
             for (uint32_t q = p0; q < p1; ++q) {
                 const uint32_t a = order[q];
@@ -8781,6 +8859,7 @@ UTEST(render, mol_spacefill_residues) {
             double c[3], cc = 0;
             for (int j = 0; j < 3; ++j) { c[j] = s[j] / m; cc += c[j] * c[j]; }
             double rad = sqrt(5.0 / 3.0 * fmax(s2 / m - cc, 0.0) + r2 / m);
+            if (rad > 4.0 * sqrt(r2 / m) * cbrt((double)m)) rad = 0.0;      /* spread: no residue (md_render_mol.slang) */
             for (int j = 0; j < 3; ++j) worst_c = fmax(worst_c, fabs(ref[j] + c[j] - rp[4 * k + j]));
             worst_r = fmax(worst_r, fabs(rad - rp[4 * k + 3]));
         }
