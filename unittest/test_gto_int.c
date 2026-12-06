@@ -1571,9 +1571,6 @@ UTEST(gto_int, benchmark) {
     md_gto_int_gpu_shutdown();
     md_gpu_device_destroy(device);
 }
-#endif
-
-#endif
 
 // The far field against the exact sum where surfaces are, 2.5 - 4 bohr from the nearest atom, on the
 // CPU, the GPU's grid and its points: the largest error, and its steps between neighbouring voxels
@@ -1700,3 +1697,6 @@ UTEST(gto_int, surface_band_error) {
     }
     printf("  GPU far: max |err| %.2e, steps of the error inside bricks %.2e, at brick faces %.2e\n", eg, jg_in, jg_face);
 }
+#endif  // MD_HDF5
+
+#endif  // MD_ENABLE_GPU
