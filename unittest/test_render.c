@@ -7703,11 +7703,13 @@ UTEST(render, culling_and_compute_raster_change_nothing) {
 }
 
 /* Occlusion under a jitter (TAA): rasters that differ only by their subpixel
-   offset sample the pixels elsewhere. Phase 1 draws the visible set, which a
-   jitter does not change; phase 2 tests against that raster's own pyramid.
-   Once a still view has had every offset of its sequence, phase 1 draws
-   everything and phase 2 nothing. After a sequence, a view moved here culls
-   exactly as one that was always here. */
+   offset sample the pixels elsewhere, so an element at the edge of
+   visibility is seen at some offsets and not at others. Phase 1 draws the
+   visible set, which keeps such an element (and cluster) vis_keep (4)
+   rasters: once a still view has had every offset of its 4-offset sequence,
+   phase 1 draws everything and phase 2 nothing (but test the set's other
+   elements). After a sequence, a view moved here culls exactly as one that
+   was always here. */
 typedef struct slab_t { md_render_batch_t b; uint32_t n, nc; } slab_t;
 
 /* a slab of NX x NY x NZ overlapping spheres about 3 px across, in clusters of
@@ -7772,21 +7774,17 @@ UTEST(render, occlusion_under_jitter) {
     md_render_frame_t f = frame_of(W, H, make_camera(&c), &sl.b, 1);
     f.jitter = MD_RENDER_JITTER_GIVEN;
     md_render_stats_t st;
-    uint32_t phase2 = 0, expanded2 = 0;
-    for (int k = 0; k < 12; ++k) {
+    uint32_t phase2 = 0;
+    for (int k = 0; k < 16; ++k) {
         jitter_k(&f, k);
         ASSERT_TRUE(raster_stats(&fx, v, &f, &st));
         EXPECT_EQ((uint32_t)k + 1, st.raster);
         EXPECT_EQ(st.elements, (uint64_t)st.hidden + st.outside + st.occluded + st.hardware[0] + st.hardware[1] + st.compute[0] + st.compute[1]);
-        if (k >= 4) {                                   /* every offset of the sequence seen */
-            phase2    += st.hardware[1] + st.compute[1];
-            expanded2 += st.clusters_expanded[1];
-        }
+        if (k >= 8) phase2 += st.hardware[1] + st.compute[1];      /* every offset of the sequence seen twice */
     }
     EXPECT_EQ(0u, phase2);
-    EXPECT_EQ(0u, expanded2);
-    EXPECT_GT(st.occluded, sl.n / 2);
-    EXPECT_GT(st.clusters_occluded, sl.nc / 4);
+    EXPECT_GT(st.occluded, sl.n * 3 / 4);
+    EXPECT_GT(st.clusters_occluded, sl.nc / 2);
     printf("    still: occluded %u (set %u clusters), drawn %u + %u, clusters expanded %u + %u, occluded %u\n", st.occluded, st.visible_set,
            st.hardware[0] + st.compute[0], st.hardware[1] + st.compute[1], st.clusters_expanded[0], st.clusters_expanded[1], st.clusters_occluded);
 
@@ -7888,9 +7886,10 @@ UTEST(render, small_clusters_whole) {
    (md_render_debug_list_floor: from 64 entries up): the first raster's
    lists lose entries and say so (dropped), the next draw rasterises again
    though nothing changed, sized for them, and draws what a view with lists
-   for the worst case draws, in less list memory; then it rests. Twice at
-   most: the clusters a list lost had no elements counted, which the next
-   raster counts. */
+   for the worst case draws, in less list memory; then it rests. Three
+   times at most: the clusters a list lost had no elements counted, which
+   the next raster counts, and the visible set it then makes has entries
+   of its own (phase 1's and the retests). */
 UTEST(render, lists_overflow_recovers) {
     fix_t fx;
     if (!f_open(&fx)) UTEST_SKIP(f_skip_reason());
@@ -7924,7 +7923,7 @@ UTEST(render, lists_overflow_recovers) {
         ASSERT_TRUE(md_render_view_stats(v, &st));
     }
     EXPECT_GE(rasters, 2);
-    EXPECT_LE(rasters, 3);
+    EXPECT_LE(rasters, 4);
     EXPECT_EQ(0u, (uint32_t)st.dropped);
     EXPECT_LT(st.list_bytes, sr.list_bytes);
     printf("    then: %d rasters, dropped %llu, lists %llu KB\n", rasters, (unsigned long long)st.dropped, (unsigned long long)(st.list_bytes >> 10));

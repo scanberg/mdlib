@@ -36,6 +36,8 @@ void md_render_debug_view(md_render_view_t view, uint32_t options, float small_p
 /* Occlusion: the extent under which elements are not tested one by one
    (md_render.c says how it was chosen) */
 void md_render_debug_occlusion(float min_px);
+/* Rasters a cluster found occluded stays in the visible set (1..14; 4) */
+void md_render_debug_visible_keep(uint32_t rasters);
 /* Pieces per box of a spline part in the hardware raster (above 16: the
    device's), and phase 1's spline boxes in this many buckets of depth,
    nearest first (0: the cull's order) */

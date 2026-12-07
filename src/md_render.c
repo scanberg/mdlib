@@ -30,7 +30,7 @@ typedef struct gpu_view_t {
     float         small_px;
     uint32_t      total_clusters, total_cluster_work, refit_mode;
     float         jitter_px;        /* how far this raster's jitter moves the image: max |jx|, |jy| */
-    float         _vpad7;
+    uint32_t      vis_keep;         /* the visible set's hysteresis (md_render_debug_visible_keep) */
     float         occl_min_px;      /* elements no wider are not tested for occlusion (clusters are) */
     uint32_t      dbg_probe;      /* md_render_debug_raster_probe */
     uint32_t      spl_group;      /* md_render_debug_spline_group */
@@ -48,6 +48,10 @@ _Static_assert(sizeof(gpu_view_t) == 624, "ViewData mirror");
    set. Settable for md_render_bench's experiments (md_render_debug.h). */
 static float g_occl_min_px = 2.0f;
 void md_render_debug_occlusion(float min_px) { g_occl_min_px = min_px; }
+/* The visible set's hysteresis: rasters a cluster occluded stays in it (1 to 14). To be measured: 4 keeps a
+   cluster through a 4-offset jitter's sequence (occlusion_under_jitter). */
+static uint32_t g_vis_keep = 4u;
+void md_render_debug_visible_keep(uint32_t rasters) { g_vis_keep = rasters < 1u ? 1u : rasters > 14u ? 14u : rasters; }
 
 /* A probe of the rasters' costs (md_render_debug.h): 1, the spline and
    polygon fragments skip their hit and keep the proxy's depth (what the
@@ -676,7 +680,7 @@ struct md_render_view {
     uint32_t            hiz_w, hiz_h, hiz_levels;
     /* The visible set (cull_clusters), kept from raster to raster in vis_mem: a header of two uint4 (each list's
        count and grid, at 0 and 16), the ages (4 bits a cluster; vis_words of them), then the two lists of vis_cap entries (+1
-       spare), the last raster's the one vis_parity names. It holds for the batches whose keys, kinds, counts,
+       spare; a block of a cluster and its elements' ages, 48 bytes), the last raster's the one vis_parity names. It holds for the batches whose keys, kinds, counts,
        clusters and instances vis_sig sums up; vis_seen: the most a raster asked to put in it. */
     md_gpu_addr_t       vis_mem;
     size_t              vis_mem_cap;
@@ -1731,7 +1735,7 @@ static bool lists_poll(md_render_view_t v) {
    without occlusion. Cleared, phase 1 draws nothing and phase 2 takes
    everything it does not find occluded behind nothing: a raster then is as
    one without occlusion, and the next has the set. */
-static bool ensure_vis(md_gpu_stream_t s, md_render_view_t v, const md_render_frame_t* f, uint64_t cwork) {
+static bool ensure_vis(md_gpu_stream_t s, md_render_view_t v, const md_render_frame_t* f, uint64_t cwork, uint64_t blocks) {
     uint64_t sig = 1469598103934665603ull;
     #define MIX(x) do { sig ^= (uint64_t)(x); sig *= 1099511628211ull; } while (0)
     for (uint32_t i = 0; i < f->batch_count; ++i) {
@@ -1741,11 +1745,11 @@ static bool ensure_vis(md_gpu_stream_t s, md_render_view_t v, const md_render_fr
     #undef MIX
     const uint32_t words = (uint32_t)((cwork + 7u) / 8u) + 8u;       /* 4 bits a cluster; and the words a group past the end writes */
     uint64_t mx;
-    uint64_t cap = list_cap_for(cwork, v->vis_seen, 4u, (uint64_t)v->width * v->height, 0xFFFFFFFEu, &mx);
+    uint64_t cap = list_cap_for(blocks, v->vis_seen, 48u, (uint64_t)v->width * v->height, 0xFFFFFFFEu, &mx);
     if (cap < v->vis_cap && words == v->vis_words) cap = v->vis_cap;      /* never smaller while it holds */
     bool reset = !v->vis_ok || sig != v->vis_sig || words != v->vis_words || cap != v->vis_cap;
     if (words != v->vis_words || cap != v->vis_cap) {
-        const size_t bytes = 256u + (size_t)align_addr((md_gpu_addr_t)words * 4u) + 2u * (size_t)align_addr((cap + 1u) * 4u);
+        const size_t bytes = 256u + (size_t)align_addr((md_gpu_addr_t)words * 4u) + 2u * (size_t)align_addr((cap + 1u) * 48u);
         if (!gpu_realloc_exact(s, &v->vis_mem, &v->vis_mem_cap, bytes)) return false;
         v->vis_words = words;
         v->vis_cap   = (uint32_t)cap;
@@ -1761,15 +1765,16 @@ static bool ensure_vis(md_gpu_stream_t s, md_render_view_t v, const md_render_fr
     return true;
 }
 
-static bool ensure_lists(md_gpu_stream_t s, md_render_view_t v, const uint64_t work[HW_KINDS], uint64_t cwork, uint64_t blocks, bool compute,
+static bool ensure_lists(md_gpu_stream_t s, md_render_view_t v, const uint64_t work[HW_KINDS], uint64_t blocks_all, uint64_t blocks, bool compute,
                          const uint64_t trw[3], uint32_t kbuf_k) {
     const uint64_t tot = work[0] + work[1];
     /* Cluster entries are 8 bytes, element entries 4 (a global work index).
        Triangles are never small */
     const uint64_t tiles = (uint64_t)((v->width + 7u) / 8u) * ((v->height + 7u) / 8u);
-    const uint64_t worst[L_COUNT] = { cwork, cwork, work[0], work[1], work[0], work[1], tot, work[2], work[2], work[3], work[3], work[2], 16u * work[2],
-                                      (work[2] || work[3]) ? 2u * tiles : 0u, work[4], work[4], trw[0], trw[1], trw[2], 16u * work[2], compute ? blocks : 0u };
-    const uint32_t esize[L_COUNT] = { 8, 8, 4, 4, 4, 4, 4, 4, 4, 4, 4, 320, 4, 4, 4, 4, 4, 4, 4, 4, 8 };   /* SPLINE_RECORD float4; spline_pieces' 16 */
+    /* the cull's entries: blocks, phase 1's and phase 2's retests of the same */
+    const uint64_t worst[L_COUNT] = { 2u * blocks_all, blocks_all, work[0], work[1], work[0], work[1], tot, work[2], work[2], work[3], work[3], work[2], 16u * work[2],
+                                      (work[2] || work[3]) ? 2u * tiles : 0u, work[4], work[4], trw[0], trw[1], trw[2], 16u * work[2], compute ? 2u * blocks : 0u };
+    const uint32_t esize[L_COUNT] = { 16, 16, 4, 4, 4, 4, 4, 4, 4, 4, 4, 320, 4, 4, 4, 4, 4, 4, 4, 4, 16 };   /* SPLINE_RECORD float4; spline_pieces' 16 */
     const uint64_t npx = (uint64_t)v->width * v->height;
     uint64_t sizes[L_COUNT], mx[L_COUNT];
     for (int i = 0; i < L_COUNT; ++i) {
@@ -1802,7 +1807,7 @@ static bool ensure_lists(md_gpu_stream_t s, md_render_view_t v, const uint64_t w
     {
         const md_gpu_addr_t bits = v->vis_mem + 256u;
         const md_gpu_addr_t la   = bits + align_addr((md_gpu_addr_t)v->vis_words * 4u);
-        const md_gpu_addr_t lb   = la + align_addr(((md_gpu_addr_t)v->vis_cap + 1u) * 4u);
+        const md_gpu_addr_t lb   = la + align_addr(((md_gpu_addr_t)v->vis_cap + 1u) * 48u);
         l.vbits   = bits;
         l.vin     = v->vis_parity ? lb : la;
         l.vout    = v->vis_parity ? la : lb;
@@ -2369,6 +2374,7 @@ bool md_render_view_draw(md_gpu_stream_t s, md_render_view_t v, const md_render_
         gv.small_px        = v->dbg_small_px > 0.0f ? v->dbg_small_px : DEFAULT_SMALL_PIXELS;
         gv.jitter_px       = fabsf(jx) > fabsf(jy) ? fabsf(jx) : fabsf(jy);
         gv.occl_min_px     = g_occl_min_px;
+        gv.vis_keep        = g_vis_keep;
         if (!v->view_buf) v->view_buf = md_gpu_malloc(s, MD_GPU_MEM_DEVICE, 2 * sizeof(gpu_view_t)).gpu;
         if (!v->view_buf) return false;
         md_gpu_upload(s, v->view_buf, &gv, sizeof(gv));
@@ -2408,12 +2414,14 @@ bool md_render_view_draw(md_gpu_stream_t s, md_render_view_t v, const md_render_
         bool has_kind[HW_KINDS] = { false, false, false, false, false };
         uint64_t trw[3] = { 0, 0, 0 };       /* transparent: spheres, capsules, triangles */
         uint64_t blocks = 0;                 /* the clusters' blocks of 64 (raster_clusters): at most */
+        uint64_t blocks_all = 0;             /* ... of every kind culled (the cull's entries) */
         for (uint32_t i = 0; i < f->batch_count; ++i) {
             const md_render_batch_t* b = &f->batches[i];
             uint32_t k = hw_kind(b->kind);
             work[k] += batch_work(b);
-            if (b->kind == MD_RENDER_SPHERES || b->kind == MD_RENDER_CAPSULES)
-                blocks += ((uint64_t)(b->count + 63u) / 64u + batch_clusters(b)) * instance_count(b);
+            const uint64_t bb = culled_kind(b->kind) ? ((uint64_t)(b->count + 63u) / 64u + batch_clusters(b)) * instance_count(b) : 0u;
+            blocks_all += bb;
+            if (b->kind == MD_RENDER_SPHERES || b->kind == MD_RENDER_CAPSULES) blocks += bb;
             if (batch_work(b)) has_kind[k] = true;
             if (transparent(b)) trw[k == 4 ? 2 : k] += batch_work(b);
         }
@@ -2423,8 +2431,8 @@ bool md_render_view_draw(md_gpu_stream_t s, md_render_view_t v, const md_render_
         const md_gpu_addr_t list_mem_before = v->list_mem;
         uint32_t caps_before[L_COUNT];
         memcpy(caps_before, v->list_cap, sizeof(caps_before));
-        if (!ensure_vis(s, v, f, gv.total_cluster_work)) return false;
-        if (!ensure_lists(s, v, work, gv.total_cluster_work, blocks, compute, trw, kbuf_k)) return false;
+        if (!ensure_vis(s, v, f, gv.total_cluster_work, blocks_all)) return false;
+        if (!ensure_lists(s, v, work, blocks_all, blocks, compute, trw, kbuf_k)) return false;
         /* State lists: rebuilt only when the state bits or the geometry
            changed (they do not depend on the camera); their counts and
            commands survive the counters' reset otherwise */
@@ -2463,8 +2471,9 @@ bool md_render_view_draw(md_gpu_stream_t s, md_render_view_t v, const md_render_
         if ((refit || state_changed) && spl) PASS_DONE("refit heavy");
         v->bounds_valid = true;
 
-        /* Phase 1: the clusters of the visible set (cull_clusters), then the
-           elements of those in the frustum; without occlusion, every cluster */
+        /* Phase 1: the visible set's entries (cull_clusters), then the
+           elements of those in the frustum in their masks; without
+           occlusion, every cluster */
         if (occlusion) {
             gpu_args_t a1 = base_args(v);
             a1.mode = 1;
@@ -2489,11 +2498,20 @@ bool md_render_view_draw(md_gpu_stream_t s, md_render_view_t v, const md_render_
         PASS_DONE("raster1");
 
         if (occlusion) {
-            /* phase 1's pyramid, then phase 2: every cluster against it, the
-               set made anew and what it holds now and did not before drawn */
+            /* phase 1's pyramid, then phase 2: every cluster against it (the
+               set's ages; what it did not hold and is visible now drawn and
+               entered), then the set's entries again (their elements phase 1
+               did not draw tested and drawn, the new masks) */
             if (!build_hiz(s, v)) return false;
             PASS_DONE("hiz");
-            if (!pass(s, v, r->k_cull_clusters, 2, gv.total_cluster_work, 0) || !fin(s, v, 21)) return false;
+            if (!pass(s, v, r->k_cull_clusters, 2, gv.total_cluster_work, 0)) return false;
+            {
+                gpu_args_t a5 = base_args(v);       /* the set's entries again: retests, and the new set */
+                a5.mode = 5;
+                const md_gpu_addr_t vin_n = v->vis_mem + (v->vis_parity ? 16u : 0u);
+                if (!md_gpu_launch_indirect(s, r->k_cull_clusters, vin_n + 4u, &a5, sizeof(a5))) return false;
+            }
+            if (!fin(s, v, 21)) return false;
             PASS_DONE("clusters2");
             if (!pass(s, v, r->k_cull, 4, 0, C_GRID_CVIS + 4)) return false;
             if (spl) PASS_DONE("cull2");

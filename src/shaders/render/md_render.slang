@@ -53,7 +53,7 @@ struct ViewData {
     uint   total_cluster_work;  // clusters times instances (cluster cull)
     uint   refit_mode;          // 0 bounds and state, 1 state only
     float  jitter_px;           // how far this raster's jitter moves the image (pixels)
-    float  _vpad7;
+    uint   vis_keep;            // the visible set's hysteresis: rasters a cluster occluded stays (cull_clusters)
     float  occl_min_px;         // elements no wider are not tested for occlusion
     uint   dbg_probe;           // md_render_debug_raster_probe (1: spline and polygon fragments skip their hit)
     uint   spl_group;           // pieces per box of a spline part in the hardware raster; 0: one box the part (md_render_debug_spline_group)
@@ -296,13 +296,25 @@ struct Batch {
 };
 Batch batch_at(BatchData* t, uint i) { Batch b; b.p = t + i; b.kind_ = b.p->kind; b.count_ = b.p->count; b.flags_ = b.p->flags; return b; }
 
-// The per-view lists the cull writes and everything after it reads. Cluster
-// entries: the batch's local cluster work index and (slot + 1) << 20. Element
-// entries: the element's global work index (its batch's work_offset plus
-// instance * count + element; decode_work), half the size of an id.
+// The per-view lists the cull writes and everything after it reads. Cull
+// entries (cvis, cst, cr): a block of up to 64 elements of a cluster times an
+// instance,
+//   x  the batch's local cluster work index (instance * cluster_count + c)
+//   y  (slot + 1) << 20 | block << 2 | E_RETEST | E_PLAIN
+//   z  the set entry (Lists.vout) its elements visible now go to; ~0: none
+//   w  the set entry (Lists.vin) it was drawn from in phase 1, whose ages
+//      say which of its elements phase 1 drew; ~0: all
+// Set entries (vin, vout): three uint4 each, the cluster work item, the
+// block and the cluster's blocks when it entered, then an age of 4 bits per element (8 a word): rasters since it was
+// last visible, 15 for out (elem_role). Element entries: the
+// element's global work index (its batch's work_offset plus instance *
+// count + element; decode_work), half the size of an id.
+static const uint E_PLAIN  = 1u;    // untouched by its batch's fade
+static const uint E_RETEST = 2u;    // phase 2, a block of the set: its elements phase 1 drew are tested, not drawn
+uint entry_block(uint4 ent) { return (ent.y >> 2) & 0x3FFFFu; }
 struct ListsData {
-    uint2*    cvis;             // clusters to expand: phase 1, then phase 2 after them
-    uint2*    cst;              // clusters with a state bit, in the frustum
+    uint4*    cvis;             // blocks to expand (cull entries): phase 1, then phase 2 after them
+    uint4*    cst;              // blocks of clusters with a state bit
     uint*     hw0;              // spheres for the hardware raster
     uint*     hw1;              // capsules
     uint*     st0;              // spheres with a state bit, for the masks
@@ -334,14 +346,14 @@ struct ListsData {
     uint      sect_cap;
     uint      _spad;
     uint*     hw2f;             // the boxes of the parts whose sections hw2s did not hold, as hw2g (spline_full_fs)
-    uint2*    cr;               // blocks of 64 elements of clusters small on screen, for the compute raster whole
-                                // (raster_clusters): a cluster entry, its block << 2 in y
-    // The visible set (kept from raster to raster, beside the lists): an age per cluster work item (VIS_KEEP), and
-    // the same as a list of cluster work items, the last raster's (vin, phase 1 draws from it) and this one's
-    // (vout, phase 2 writes it); each count followed by a grid of a thread per entry (uint4)
+    uint4*    cr;               // blocks of clusters small on screen, for the compute raster whole (raster_clusters)
+    // The visible set (kept from raster to raster, beside the lists): an age per cluster work item (vis_keep), and
+    // the set as a list of its blocks with their elements' visibility (set entries), the last raster's (vin,
+    // phase 1 draws from it) and this one's (vout, phase 2 writes it); each count followed by a grid of a thread
+    // per entry (uint4)
     uint*     vbits;
-    uint*     vin;
-    uint*     vout;
+    uint4*    vin;
+    uint4*    vout;
     uint*     vin_n;
     uint*     vout_n;
     uint      vis_cap;          // entries vin and vout each hold
@@ -357,8 +369,8 @@ struct ListsData {
 struct Lists {
     ListsData* p;
     uint*      counters_;
-    property uint2* cvis { get { return p->cvis; } }
-    property uint2* cst { get { return p->cst; } }
+    property uint4* cvis { get { return p->cvis; } }
+    property uint4* cst { get { return p->cst; } }
     property uint* hw0 { get { return p->hw0; } }
     property uint* hw1 { get { return p->hw1; } }
     property uint* st0 { get { return p->st0; } }
@@ -389,10 +401,10 @@ struct Lists {
     property float4* hw2s { get { return p->hw2s; } }
     property uint sect_cap { get { return p->sect_cap; } }
     property uint* hw2f { get { return p->hw2f; } }
-    property uint2* cr { get { return p->cr; } }
+    property uint4* cr { get { return p->cr; } }
     property uint* vbits { get { return p->vbits; } }
-    property uint* vin { get { return p->vin; } }
-    property uint* vout { get { return p->vout; } }
+    property uint4* vin { get { return p->vin; } }
+    property uint4* vout { get { return p->vout; } }
     property uint* vin_n { get { return p->vin_n; } }
     property uint* vout_n { get { return p->vout_n; } }
     property uint vis_cap { get { return p->vis_cap; } }
@@ -2841,17 +2853,20 @@ int4 reach_px(ViewData v, Bounds bd) {
 // Two levels. Clusters are tested first (frustum, depth pyramid); the
 // elements of the clusters that pass are tested one by one and sorted into
 // the hardware and small-primitive lists, or, a cluster small on screen,
-// its blocks into raster_clusters' (cluster_small). Occlusion keeps a
-// visible set, the clusters (times instances) the last raster found
-// visible: a bit each, and the same as a list.
+// its blocks of 64 into raster_clusters' (cluster_small). Occlusion keeps a
+// visible set from raster to raster: an age per cluster (times instance),
+// and the set's blocks as a list with an age per element (rasters since it
+// was last visible; in the set below vis_keep).
 //
-//   phase 1   the clusters of the visible set, against the frustum alone;
-//             their elements likewise. Then the pyramid of what it drew.
-//   phase 2   every cluster against the frustum and that pyramid: the
-//             visible set made anew (Lists.vbits, vout; a cluster occluded
-//             stays in it VIS_KEEP rasters), and the clusters visible now
-//             and not in the set before drawn, their elements tested
-//             against the pyramid too
+//   phase 1   the set's blocks against the frustum alone, and of those, the
+//             elements in the set, drawn untested. Then the pyramid of what
+//             it drew.
+//   phase 2   every cluster against that pyramid: the clusters' ages, and
+//             the clusters visible and not in the set drawn, their elements
+//             tested. Then the set's blocks again (retests): the elements
+//             phase 1 drew tested, the others tested and drawn if visible.
+//             The new set: the blocks of the clusters kept, with their
+//             elements' ages.
 //   state     clusters with a state bit, then their elements with one, into
 //             the state lists for the masks: occluded or not, and not tested
 //             against the frustum (the mask raster clips), so the lists hold
@@ -3270,24 +3285,31 @@ bool cluster_small(ViewData v, Batch b, ClusterSphere cs, Bounds bd) {
 
 uint cluster_blocks(uint2 rng) { return (rng.y - rng.x + 63u) / 64u; }
 
-// mode 1: phase 1, over the visible set (Lists.vin), or without occlusion
-// over all cluster work. mode 2: phase 2 over all cluster work, the visible
-// set made anew (a bit and an entry of vout each), the clusters not in the
-// one before drawn now. mode 3: the state pass (clusters with a state bit in
-// the frustum, occluded or not).
+// mode 1: phase 1, over the visible set's entries (Lists.vin): those in the
+// frustum drawn, their elements in the set; without occlusion, over all
+// cluster work, every cluster in the frustum drawn whole.
+// mode 2: phase 2 over all cluster work: the set's clusters' ages (against
+// phase 1's pyramid), and the clusters visible now and not in the set drawn
+// and entered in the new one (their elements' ages from what is drawn).
+// mode 5: phase 2 over the set's entries again, after mode 2: those in the
+// frustum retested (E_RETEST: the elements phase 1 drew tested against its
+// pyramid, the others drawn if visible), and, while kept (vis_keep), entered
+// in the new set with their elements' ages.
+// mode 3: the state pass (clusters with a state bit, occluded or not).
 //
-// Each element is counted once: those of the clusters in the set before by
-// phase 1, the rest by phase 2 (without occlusion, all by phase 1); the
-// hidden ones of every cluster by the pass over all of them.
+// Each element is counted once: of the set's clusters by phase 1 (those it
+// drew; a cluster's fate at its first block) and the retests (the rest), of
+// the others by mode 2 and its elements; without occlusion, all by phase 1.
+// The hidden ones of every cluster by the pass over all of them.
 groupshared uint gs_vbits[8];       // mode 2: the group's 64 ages, 4 bits each
 
 // The visible set's hysteresis: a cluster stays in it until it has been
-// occluded this many rasters in a row (its age, 4 bits: rasters since it was
-// last visible; 15 for out of the set: outside, faded, hidden, or not held).
-// A cluster at the edge of visibility that a jitter shows in one raster and
-// hides in the next would otherwise leave the set and come back through
-// phase 2, a cluster pass and its elements' tests, raster after raster.
-static const uint VIS_KEEP = 8u;
+// occluded ViewData.vis_keep rasters in a row (its age, 4 bits: rasters
+// since it was last visible; 15 for out of the set: outside, faded, hidden,
+// or not held). A cluster at the edge of visibility that a jitter shows in
+// one raster and hides in the next would otherwise leave the set and come
+// back through phase 2, a cluster pass and its elements' tests, raster
+// after raster.
 uint vis_age(uint* ages, uint i) { return (ages[i >> 3] >> ((i & 7u) * 4u)) & 15u; }
 
 [shader("compute")]
@@ -3297,34 +3319,35 @@ void cull_clusters(uint3 tid : SV_DispatchThreadID, uint gi : SV_GroupIndex) {
     ViewData v = a.vd;
     Lists    L = lists_at(a.lists);
     uint mode = a.mode;
-    bool from_set = mode == 1u && v.occlusion != 0u;        // the set's list, not all cluster work
+    bool from_set = (mode == 1u && v.occlusion != 0u) || mode == 5u;    // the set's entries, not all cluster work
     uint n = from_set ? min(L.vin_n[0], L.vis_cap) : v.total_cluster_work;
     uint stride = grid_threads(n);
     for (uint i0 = group_start(tid, gi); i0 < n; i0 += stride) {
         bool valid = i0 + gi < n;
-        uint i = min(i0 + gi, n - 1u);
-        if (from_set) i = L.vin[i];
-        uint slot = find_batch_cluster_work(a.batches, v.batch_count, i);
-        Batch b = batch_at(a.batches, slot);
+        uint k   = min(i0 + gi, n - 1u);
+        uint i   = k, blk = 0u, sblocks = 0u;
+        if (from_set) { uint4 se = L.vin[3u * k]; i = se.x; blk = se.y; sblocks = se.z; }
+        uint slot  = find_batch_cluster_work(a.batches, v.batch_count, i);
+        Batch b    = batch_at(a.batches, slot);
         uint local = i - b.cluster_work_offset;
         uint inst  = local / max(b.cluster_count, 1u);
         uint c     = local - inst * b.cluster_count;
-        uint2 ent  = uint2(local, (slot + 1u) << 20);
-        // phase 2: in the set before, so drawn by phase 1 (the same tests, the same outcome) and counted there
+        uint ey    = (slot + 1u) << 20;
+        // mode 2: in the set before, so drawn by phase 1 (the same tests, the same outcome) and retested by mode 5
         uint age = mode == 2u && valid ? vis_age(L.vbits, i) : 15u;
-        bool was = age < VIS_KEEP;
+        bool was = age < v.vis_keep;
         uint2 rng = cluster_range(b, c);
         ClusterSphere cs = cluster_sphere(v, b, inst, c);
         if (!valid) cs.count = 0u;
-        bool all = mode == 2u || (mode == 1u && !from_set);
-        uint hidden = (all && valid) ? (rng.y - rng.x) - cs.count : 0u;
+        bool all = mode == 2u || mode == 3u || (mode == 1u && !from_set);
+        uint hidden = (all && mode != 3u && valid) ? (rng.y - rng.x) - cs.count : 0u;
         uint out = valid ? OUT_HIDDEN : OUT_NONE;
         // The batch's fade first, over the depths of the cluster's bounding
         // sphere (t grows with depth): gone if its nearest point is past the
         // far band or its farthest short of the near band. Shrinking, its
         // pad shrinks by the largest factor it can have.
         // Wholly short of the far band and past the near one, no element of
-        // it is touched by the fade: its entry says so (bit 0), and the
+        // it is touched by the fade: its entry says so (E_PLAIN), and the
         // element pass leaves the fade out (a keyed one's two dependent
         // loads an element).
         bool faded = false, plain = false;
@@ -3336,7 +3359,7 @@ void cull_clusters(uint3 tid : SV_DispatchThreadID, uint gi : SV_GroupIndex) {
             plain = tf.x <= 0.0 && tn.y >= 1.0;
             if ((b.flags & F_FADE_SHRINK) != 0u) cs.r -= cs.pad * (1.0 - (1.0 - tn.x) * tf.y) * 0.999;
         }
-        ent.y = (ent.y & ~1u) | (plain ? 1u : 0u);
+        if (plain) ey |= E_PLAIN;
         if (cs.count > 0u && faded) {
             out = OUT_LOD;
         } else if (cs.count > 0u) {
@@ -3347,57 +3370,103 @@ void cull_clusters(uint3 tid : SV_DispatchThreadID, uint gi : SV_GroupIndex) {
             if (out == OUT_HW && mode != 3u && cluster_small(v, b, cs, bd)) out = OUT_SMALL;   // visible: whole, in compute
         }
         if (mode == 3u) {
-            bool want = valid && cs.count > 0u && b.cstate[2u * c] != 0u;
-            uint k = wave_append(L.counters + C_CST, want);
-            if (want) L.cst[L.at(L_CST, k)] = ent;
+            uint nst = valid && cs.count > 0u && b.cstate[2u * c] != 0u ? cluster_blocks(rng) : 0u;
+            uint ks  = wave_reserve(L.counters + C_CST, nst);
+            for (uint j = 0u; j < nst; ++j) L.cst[L.at(L_CST, ks + j)] = uint4(local, ey | (j << 2), ~0u, ~0u);
             continue;
         }
-        if (mode == 2u) {
-            // the set anew: the visible (age 0) and those occluded fewer than VIS_KEEP rasters in a row, where its
-            // list holds them (an age in the set without its entry would be a cluster phase 1 skips and phase 2
-            // takes as drawn)
-            // Found against a pyramid of nothing (the set was empty: cleared, or nothing visible), a cluster is
-            // visible only for want of anything drawn in front: it enters on trial, out after one raster occluded
-            bool vis = out == OUT_HW || out == OUT_SMALL;
-            uint na  = vis ? (was || L.vin_n[0] != 0u ? 0u : VIS_KEEP - 1u) : out == OUT_OCCLUDED ? min(age + 1u, 15u) : 15u;
-            bool keep = na < VIS_KEEP;
-            uint k    = wave_append(L.counters + C_VNEW, keep);
-            if (keep && k < L.vis_cap) L.vout[k] = i;
-            else na = 15u;
+        bool vis = out == OUT_HW || out == OUT_SMALL;
+        uint nb  = 0u;          // entries to draw: blocks
+        uint zb  = ~0u;         // the first of their set entries in vout
+        uint w   = from_set ? k : ~0u;
+        if (mode == 1u) {
+            nb = vis ? (from_set ? 1u : cluster_blocks(rng)) : 0u;
+        } else if (mode == 2u) {
+            // The ages: visible 0, occluded one more, else out (15). Found against a pyramid of nothing (the set
+            // was empty: cleared, or nothing visible), a cluster is visible only for want of anything drawn in
+            // front: it enters on trial, out after one raster occluded. One not in the set and visible now is
+            // drawn, its blocks entered in the new set where vout holds them all.
+            uint na = 15u;
+            if (was)      na = vis ? 0u : out == OUT_OCCLUDED ? min(age + 1u, 15u) : 15u;
+            else if (vis) na = L.vin_n[0] != 0u ? 0u : v.vis_keep - 1u;
+            nb = !was && vis ? cluster_blocks(rng) : 0u;
+            uint vb = wave_reserve(L.counters + C_VNEW, nb);
+            if (nb > 0u && vb + nb <= L.vis_cap) {
+                zb = vb;
+                for (uint j = 0u; j < nb; ++j) { L.vout[3u * (vb + j)] = uint4(i, j, nb, 0u); L.vout[3u * (vb + j) + 1u] = uint4(~0u); L.vout[3u * (vb + j) + 2u] = uint4(~0u); }
+            } else if (!was) {
+                na = 15u;
+            }
             if (gi < 8u) gs_vbits[gi] = 0u;
             GroupMemoryBarrierWithGroupSync();
             InterlockedOr(gs_vbits[gi >> 3], na << ((gi & 7u) * 4u));     // a lane past the end: 15
             GroupMemoryBarrierWithGroupSync();
             // the group's eight words, its own alone (a group starts at a multiple of 64): read above, written here
             if (gi < 8u && i0 + gi * 8u < n) L.vbits[(i0 >> 3) + gi] = gs_vbits[gi];
-            if (was) out = OUT_NONE;                // drawn and counted by phase 1
+            if (was) out = OUT_NONE;                // phase 1 drew it; mode 5 retests it
+        } else {
+            // mode 5: the age mode 2 gave its cluster
+            nb = vis ? 1u : 0u;
+            bool keep = vis && vis_age(L.vbits, i) < v.vis_keep;
+            uint vk   = wave_append(L.counters + C_VNEW, keep);
+            if (keep && vk < L.vis_cap) {
+                zb = vk;
+                L.vout[3u * vk] = uint4(i, blk, cluster_blocks(rng), 0u);
+                L.vout[3u * vk + 1u] = uint4(~0u);      // every element out (age 15) until found visible
+                L.vout[3u * vk + 2u] = uint4(~0u);
+            } else if (keep) {
+                InterlockedOr(L.vbits[i >> 3], 15u << ((i & 7u) * 4u));     // not held: out of the set
+            }
+            ey |= E_RETEST;
         }
-        uint vbase = mode == 2u ? L.counters[C_CVIS1] : 0u;
-        uint iv = wave_append(L.counters + (mode == 2u ? C_CVIS2 : C_CVIS1), out == OUT_HW);
-        if (out == OUT_HW) L.cvis[L.at(L_CVIS, vbase + iv)] = ent;
+        // the entries: a block each, to the element cull (HW) or the compute raster whole (SMALL)
+        bool ph2 = mode != 1u;
+        bool hw  = out == OUT_HW;
+        uint vbase = ph2 ? L.counters[C_CVIS1] : 0u;
+        uint iv    = wave_reserve(L.counters + (ph2 ? C_CVIS2 : C_CVIS1), hw ? nb : 0u);
+        uint cbase = ph2 ? L.counters[C_CR1] : 0u;
+        uint ib    = wave_reserve(L.counters + (ph2 ? C_CR2 : C_CR1), hw ? 0u : nb);
+        for (uint j = 0u; j < nb; ++j) {
+            uint4 en = uint4(local, ey | ((from_set ? blk : j) << 2), zb == ~0u ? ~0u : zb + j, w);
+            if (hw) L.cvis[L.at(L_CVIS, vbase + iv + j)] = en;
+            else    L.cr[L.at(L_CR, cbase + ib + j)] = en;
+        }
+        if (mode == 5u) {
+            // A cluster of the set with more blocks than when it entered (its elements regrouped: md_render_mol's
+            // small molecules) has blocks no set entry holds: by its first, drawn and entered as new ones'
+            uint nx = vis && blk == 0u ? cluster_blocks(rng) - min(sblocks, cluster_blocks(rng)) : 0u;
+            bool keep = vis_age(L.vbits, i) < v.vis_keep;
+            uint xb = wave_reserve(L.counters + C_VNEW, keep ? nx : 0u);
+            bool held_x = keep && xb + nx <= L.vis_cap;
+            uint xv = wave_reserve(L.counters + C_CVIS2, hw ? nx : 0u);
+            uint xc = wave_reserve(L.counters + C_CR2, hw ? 0u : nx);
+            for (uint j = 0u; j < nx; ++j) {
+                uint bj = sblocks + j;
+                if (held_x) { L.vout[3u * (xb + j)] = uint4(i, bj, cluster_blocks(rng), 0u); L.vout[3u * (xb + j) + 1u] = uint4(~0u); L.vout[3u * (xb + j) + 2u] = uint4(~0u); }
+                uint4 en = uint4(local, (ey & ~E_RETEST) | (bj << 2), held_x ? xb + j : ~0u, ~0u);
+                if (hw) L.cvis[L.at(L_CVIS, vbase + xv + j)] = en;
+                else    L.cr[L.at(L_CR, cbase + xc + j)] = en;
+            }
+        }
         if (mode == 1u && v.spl_order != 0u) {
             // the visible clusters' depths, for the spline boxes' order
             // (spline_bucket): the nearest as ~bits under max, floats >= 0
-            bool  vis = out == OUT_HW;
-            float dn  = WaveActiveMin(vis ? max(-cs.c.z - cs.r, 0.0) : 3.0e38);
-            float df  = WaveActiveMax(vis ? max(-cs.c.z + cs.r, 0.0) : 0.0);
+            float dn  = WaveActiveMin(hw ? max(-cs.c.z - cs.r, 0.0) : 3.0e38);
+            float df  = WaveActiveMax(hw ? max(-cs.c.z + cs.r, 0.0) : 0.0);
             if (WaveIsFirstLane() && dn <= df) {
                 ((Atomic<uint>*)(L.counters + C_ZRANGE))->max(~asuint(dn));
                 ((Atomic<uint>*)(L.counters + C_ZRANGE + 1u))->max(asuint(df));
             }
         }
-        // a small one's blocks of 64, for raster_clusters
-        uint nb = out == OUT_SMALL ? cluster_blocks(rng) : 0u;
-        uint cb = mode == 2u ? L.counters[C_CR1] : 0u;
-        uint ib = wave_reserve(L.counters + (mode == 2u ? C_CR2 : C_CR1), nb);
-        for (uint j = 0u; j < nb; ++j) L.cr[L.at(L_CR, cb + ib + j)] = uint2(ent.x, ent.y | (j << 2));
 
+        // a cluster's fate counted once: not by the retests, not by mode 2 for the set's, at a set's first block
+        bool count = mode != 5u && !(from_set && blk != 0u);
         wave_add(L.counters + C_HIDDEN, hidden);
-        wave_add(L.counters + C_OUTSIDE, out == OUT_OUTSIDE ? cs.count : 0u);
-        wave_add(L.counters + C_LOD, out == OUT_LOD ? cs.count : 0u);
-        wave_add(L.counters + C_OCCLUDED, out == OUT_OCCLUDED ? cs.count : 0u);
-        wave_count(L.counters + C_CL_OCC, out == OUT_OCCLUDED);
-        wave_count(L.counters + C_CL_VIS + (mode - 1u), out == OUT_HW);
+        wave_add(L.counters + C_OUTSIDE, count && out == OUT_OUTSIDE ? cs.count : 0u);
+        wave_add(L.counters + C_LOD, count && out == OUT_LOD ? cs.count : 0u);
+        wave_add(L.counters + C_OCCLUDED, count && out == OUT_OCCLUDED ? cs.count : 0u);
+        wave_count(L.counters + C_CL_OCC, count && out == OUT_OCCLUDED);
+        wave_count(L.counters + C_CL_VIS + (ph2 ? 1u : 0u), count && hw);
     }
 }
 
@@ -3412,7 +3481,43 @@ void cull_clusters(uint3 tid : SV_DispatchThreadID, uint gi : SV_GroupIndex) {
 //
 // Spline parts (SPL 1) are not tested for occlusion one by one (their
 // clusters are) and have no compute raster.
-void element_pass<let SPL : int>(BatchData* batches, ViewData v, Lists L, uint phase, bool state_only, bool valid, uint slot, uint inst, uint e, bool plain) {
+// An element's part in its entry (elem_role): drawn as tested (phase 1 draws
+// untested), skipped (phase 1, not in its set entry: the retest takes it),
+// or tested only (a retest's element phase 1 drew: whether it is still
+// visible, for its age). An element is in its set entry while its age is
+// under vis_keep: the clusters' hysteresis, so that an element a jitter
+// shows in one raster and hides in the next stays in phase 1's pyramid.
+static const uint ROLE_DRAW = 0u, ROLE_SKIP = 1u, ROLE_TEST = 2u;
+uint elem_age(Lists L, uint w, uint lane) {
+    if (w == ~0u) return 15u;
+    uint4 ag = L.vin[3u * w + 1u + (lane >> 5)];
+    uint  q  = (lane >> 3) & 3u;
+    uint  wd = q == 0u ? ag.x : q == 1u ? ag.y : q == 2u ? ag.z : ag.w;
+    return (wd >> ((lane & 7u) * 4u)) & 15u;
+}
+uint elem_role(ViewData v, Lists L, uint4 ent, uint lane, uint phase) {
+    bool in_set = ent.w == ~0u || elem_age(L, ent.w, lane) < v.vis_keep;
+    if (phase == 1u) return in_set ? ROLE_DRAW : ROLE_SKIP;
+    return (ent.y & E_RETEST) != 0u && in_set ? ROLE_TEST : ROLE_DRAW;
+}
+
+// An element's age in its new set entry (vout; ~0: none): 0 visible now, else
+// one more than in the old (vin; 15 without one). Found against a pyramid of
+// nothing (the set was empty), on trial as its cluster (cull_clusters): out
+// after one raster not visible. The new entry's ages start at 15, so an AND
+// writes it.
+void elem_age_write(ViewData v, Lists L, uint4 ent, uint lane, bool visible) {
+    if (ent.z == ~0u) return;
+    uint na = visible ? (L.vin_n[0] != 0u ? 0u : v.vis_keep - 1u) : min(elem_age(L, ent.w, lane) + 1u, 15u);
+    if (na == 15u) return;
+    uint  sh = (lane & 7u) * 4u;
+    uint* wd = (uint*)(L.vout + 3u * ent.z + 1u) + (lane >> 3);
+    ((Atomic<uint>*)wd)->and(~(15u << sh) | (na << sh));
+}
+
+void element_pass<let SPL : int>(BatchData* batches, ViewData v, Lists L, uint phase, bool state_only, bool valid, uint slot, uint inst, uint e, bool plain,
+                                 uint role, uint4 entry, uint lane) {
+    if (role == ROLE_SKIP) valid = false;
     Geo   g;
     g.ok = false; g.faded = false; g.kind = 0u; g.st = 0u; g.a = float3(0.0); g.b = float3(0.0); g.r = 0.0; g.rr = float2(0.0);
     uint ent = 0u;                      // the list entry: global work index
@@ -3451,6 +3556,9 @@ void element_pass<let SPL : int>(BatchData* batches, ViewData v, Lists L, uint p
         // in either raster, take its id (capsule_fs, raster_small)
         if (joined && (out == OUT_HW || out == OUT_SMALL)) out = OUT_HIDDEN;
     }
+    // its age in the new set (phase 2); a retest's element phase 1 drew is no more than tested
+    if (!state_only && phase == 2u && valid) elem_age_write(v, L, entry, lane, out == OUT_HW || out == OUT_SMALL);
+    if (role == ROLE_TEST) out = OUT_NONE;
     if (SPL != 0) {
         bool poly = g.kind == 3u;
         if (state_only) {
@@ -3516,7 +3624,8 @@ uint group_start(uint3 tid, uint gi) { return tid.x - gi; }
 // threads walk all their elements together (a prefix sum of the sizes, then a
 // binary search per element): a cluster of 40 no longer leaves 24 lanes idle,
 // nor one of 70 a second round of 58.
-groupshared uint4 gc_cl[64];        // slot, instance, first element
+groupshared uint4 gc_cl[64];        // slot, instance, first element, plain
+groupshared uint4 gc_en[64];        // the entry
 groupshared uint  gc_inc[64];       // inclusive prefix of the sizes
 
 void cull_body<let SPL : int>(uint3 tid, uint3 gid, uint gi) {
@@ -3524,7 +3633,8 @@ void cull_body<let SPL : int>(uint3 tid, uint3 gid, uint gi) {
     ViewData v = a.vd;
     Lists    L = lists_at(a.lists);
     uint mode = a.mode;
-    uint2* src  = mode == 3u ? L.cst : L.cvis;
+    uint4* src  = mode == 3u ? L.cst : L.cvis;
+    uint   phase = mode == 4u ? 2u : 1u;
     uint2  hc   = mode == 3u ? uint2(min(L.counters[C_CST], L.cap(L_CST)), 0u)
                              : held(L.counters[C_CVIS1], L.counters[C_CVIS2], L.cap(L_CVIS), mode == 4u ? 2u : 1u);
     uint   base = hc.y;
@@ -3539,35 +3649,39 @@ void cull_body<let SPL : int>(uint3 tid, uint3 gid, uint gi) {
         // group takes a cluster at a time, every lane the same (no shared
         // arrays, no barriers), the groups striding the list: a run of heavy
         // clusters goes to as many groups.
+        // Their parts are not tested for occlusion one by one: phase 1 draws a
+        // set entry's all, a retest none.
         for (uint ci = gid.x; ci < n; ci += groups) {
-            uint2 ent  = src[base + ci];
+            uint4 ent  = src[base + ci];
             uint  slot = (ent.y >> 20) - 1u;
             Batch b    = batch_at(a.batches, slot);
             if (!kind_taken<SPL>(b.kind)) continue;
+            if (phase == 2u && (ent.y & E_RETEST) != 0u) continue;
             uint  inst = ent.x / max(b.cluster_count, 1u);
             uint2 rng  = cluster_range(b, ent.x - inst * b.cluster_count);
-            for (uint k0 = rng.x; k0 < rng.y; k0 += 64u) {   // uniform: element_pass has wave operations
-                uint e = k0 + gi;
-                element_pass<SPL>(a.batches, v, L, mode == 4u ? 2u : 1u, mode == 3u, e < rng.y, slot, inst, e, (ent.y & 1u) != 0u);
-            }
+            uint  e    = rng.x + entry_block(ent) * 64u + gi;   // uniform: element_pass has wave operations
+            element_pass<SPL>(a.batches, v, L, phase, mode == 3u, e < rng.y, slot, inst, e, (ent.y & E_PLAIN) != 0u, ROLE_DRAW, ent, gi);
         }
         return;
     }
     for (uint c0 = gid.x * span; c0 < n; c0 += groups * span) {
         uint  ci  = c0 + gi;
         uint4 cl  = uint4(0u);
+        uint4 en  = uint4(0u, 0u, ~0u, ~0u);
         uint  cnt = 0u;
         if (gi < span && ci < n) {
-            uint2 ent  = src[base + ci];
-            uint  slot = (ent.y >> 20) - 1u;
-            Batch b    = batch_at(a.batches, slot);
-            uint  inst = ent.x / max(b.cluster_count, 1u);
-            uint  c    = ent.x - inst * b.cluster_count;
-            uint2 rng  = cluster_range(b, c);
-            cl  = uint4(slot, inst, rng.x, ent.y & 1u);         // w: untouched by the fade
-            cnt = kind_taken<SPL>(b.kind) ? rng.y - rng.x : 0u;     // the other kernel's: none here
+            en = src[base + ci];
+            uint  slot  = (en.y >> 20) - 1u;
+            Batch b     = batch_at(a.batches, slot);
+            uint  inst  = en.x / max(b.cluster_count, 1u);
+            uint  c     = en.x - inst * b.cluster_count;
+            uint2 rng   = cluster_range(b, c);
+            uint  first = rng.x + entry_block(en) * 64u;
+            cl  = uint4(slot, inst, first, en.y & E_PLAIN);
+            cnt = kind_taken<SPL>(b.kind) && first < rng.y ? min(rng.y - first, 64u) : 0u;     // the other kernel's: none here
         }
         gc_cl[gi]  = cl;
+        gc_en[gi]  = en;
         gc_inc[gi] = cnt;
         GroupMemoryBarrierWithGroupSync();
         for (uint off = 1u; off < 64u; off <<= 1u) {
@@ -3582,9 +3696,12 @@ void cull_body<let SPL : int>(uint3 tid, uint3 gid, uint gi) {
             bool valid = k < total;
             uint lo = 0u, hi = 63u;                         // the first cluster with gc_inc > k
             while (lo < hi) { uint mid = (lo + hi) >> 1; if (gc_inc[mid] > k) hi = mid; else lo = mid + 1u; }
-            uint4 c = gc_cl[lo];
-            uint  e = c.z + (k - (lo > 0u ? gc_inc[lo - 1u] : 0u));
-            element_pass<SPL>(a.batches, v, L, mode == 4u ? 2u : 1u, mode == 3u, valid, c.x, c.y, e, c.w != 0u);
+            uint4 c    = gc_cl[lo];
+            uint4 en   = gc_en[lo];
+            uint  lane = k - (lo > 0u ? gc_inc[lo - 1u] : 0u);
+            uint  e    = c.z + lane;
+            uint  role = valid && mode != 3u ? elem_role(v, L, en, lane, phase) : ROLE_DRAW;
+            element_pass<SPL>(a.batches, v, L, phase, mode == 3u, valid, c.x, c.y, e, c.w != 0u, role, en, lane);
         }
         GroupMemoryBarrierWithGroupSync();                  // the arrays are free for the next 64
     }
@@ -3983,7 +4100,9 @@ void raster_small(uint3 tid : SV_DispatchThreadID, uint gi : SV_GroupIndex) {
 // the element cull would (element_pass: the fade, the frustum, between pixel
 // centres, in phase 2 the pyramid), and draw those it would send to the
 // compute raster, whose pixels the group shares out as raster_small's. They
-// are in no element list.
+// are in no element list. Each lane's part as element_pass's (elem_role):
+// phase 1 draws those in the set entry, a retest tests those and draws the
+// others; phase 2 writes their ages in the new set (elem_age_write).
 [shader("compute")]
 [numthreads(64, 1, 1)]
 void raster_clusters(uint3 gid : SV_GroupID, uint gi : SV_GroupIndex) {
@@ -3994,22 +4113,24 @@ void raster_clusters(uint3 gid : SV_GroupID, uint gi : SV_GroupIndex) {
     uint2 hc    = held(L.counters[C_CR1], L.counters[C_CR2], L.cap(L_CR), phase);
     int   W = int(v.viewport.x), H = int(v.viewport.y);
     uint64_t* vis64    = L.vis64;
-    uint2*    cr       = L.cr;
+    uint4*    cr       = L.cr;
     uint*     ctiles   = L.ctiles;
     uint*     counters = L.counters;
     for (uint bi = gid.x; bi < hc.x; bi += 65535u) {   // uniform over the group
         uint  ci     = hc.y + bi;
-        uint2 ent    = cr[ci];
+        uint4 ent    = cr[ci];
         uint  slot   = (ent.y >> 20) - 1u;
         Batch b      = batch_at(a.batches, slot);
         uint  inst   = ent.x / max(b.cluster_count, 1u);
         uint2 rng    = cluster_range(b, ent.x - inst * b.cluster_count);
-        uint  e      = rng.x + ((ent.y >> 2) & 0x3FFFFu) * 64u + gi;
+        uint  e      = rng.x + entry_block(ent) * 64u + gi;
         uint  out    = OUT_NONE;
         uint  cnt    = 0u;
         float4 ga = float4(0.0), gb = float4(0.0);
         uint4  box = uint4(0u, 0u, 1u, 0u);
-        if (e < rng.y) {
+        uint  role   = e < rng.y ? elem_role(v, L, ent, gi, phase) : ROLE_SKIP;
+        bool  seen   = false;           // visible now, for the set's mask
+        if (role != ROLE_SKIP) {
             Geo g = element_geo(v, b, inst, e, (ent.y & 1u) == 0u);
             if (b.opacity <= 0.0) g.ok = false;
             out = OUT_HIDDEN;
@@ -4024,9 +4145,13 @@ void raster_clusters(uint3 gid : SV_GroupID, uint gi : SV_GroupIndex) {
                 else out = OUT_SMALL;
                 // a joint drawn by its sticks' round ends is not drawn (element_pass)
                 if (out == OUT_SMALL && b.kind == KIND_SPHERES && b.joint_slot != 0u && test_bit(b.joint_bits, inst * b.count + e)) out = OUT_HIDDEN;
+                seen = out == OUT_SMALL;
+                if (role == ROLE_TEST) out = OUT_NONE;      // phase 1 drew it
                 if (out == OUT_SMALL) cnt = small_prepare(v, b, g, bd, e, small_name_block(ci, gi), W, H, ctiles, counters, ga, gb, box);
             }
+            if (role == ROLE_TEST && out != OUT_NONE) out = OUT_NONE;
         }
+        if (phase == 2u && e < rng.y) elem_age_write(v, L, ent, gi, seen);
         wave_count(counters + C_OUTSIDE,  out == OUT_OUTSIDE);
         wave_count(counters + C_LOD,      out == OUT_LOD);
         wave_count(counters + C_OCCLUDED, out == OUT_OCCLUDED);
@@ -4088,7 +4213,7 @@ MergeOut merge_fs(FullV i) {
     uint tag = lo >> 30;
     Elem el;
     if ((lo & SMALL_BLOCK) != 0u) {
-        uint2 ent = a.lists->cr[(lo >> 6) & 0x7FFFFFu];
+        uint4 ent = a.lists->cr[(lo >> 6) & 0x7FFFFFu];
         el.slot   = (ent.y >> 20) - 1u;
         uint  cc  = max(a.batches[el.slot].cluster_count, 1u);
         el.inst   = ent.x / cc;
