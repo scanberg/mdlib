@@ -1541,6 +1541,57 @@ UTEST(vial_ir, filters) {
         md_vial_program_free(q);
         md_vial_program_free(pa);
     }
+    // A static selection the check does not compute when compiling, as an array or'ed with an array: evaluated when a
+    // filter reads it, to what the expression itself picks
+    {
+        md_vial_program_t* pa = md_vial_compile(MD_STR_LIT("pairs = residue()[0:1] or residue()[1:3]\n"), &(md_vial_compile_desc_t){.sys = sys}, alloc);
+        md_vial_filter_desc_t ad = {.sys = sys, .state = st, .prog = pa};
+        md_vial_filter_t want;
+        ASSERT_TRUE(md_vial_filter(&want, MD_STR_LIT("residue()[0:1] or residue()[1:3]"), &ad, alloc));
+        ASSERT_TRUE(md_vial_filter(&f, MD_STR_LIT("pairs"), &ad, alloc));
+        EXPECT_FALSE(f.dynamic);
+        EXPECT_EQ(want.ndim, f.ndim);
+        ASSERT_EQ(want.num_sets, f.num_sets);
+        ASSERT_EQ(want.offsets[want.num_sets], f.offsets[f.num_sets]);
+        for (size_t i = 0; i <= f.num_sets; ++i) EXPECT_EQ(want.offsets[i], f.offsets[i]);
+        for (uint32_t i = 0; i < f.offsets[f.num_sets]; ++i) EXPECT_EQ(want.atoms[i], f.atoms[i]);
+        // Without coordinates too: it is static
+        md_vial_filter_desc_t an = ad;
+        an.state = NULL;
+        ASSERT_TRUE(md_vial_filter(&f, MD_STR_LIT("pairs[1]"), &an, alloc));
+        EXPECT_EQ(want.offsets[2] - want.offsets[1], f.offsets[1]);
+        md_vial_program_free(pa);
+    }
+    // A name the script has that a filter cannot read says why, rather than that it is not defined
+    {
+        md_vial_program_t* pa = md_vial_compile(MD_STR_LIT("n = count(residue()[0])\n_first = residue()[0]\n"), &(md_vial_compile_desc_t){.sys = sys}, alloc);
+        md_vial_filter_desc_t ad = {.sys = sys, .state = st, .prog = pa};
+        EXPECT_FALSE(md_vial_filter(&f, MD_STR_LIT("n"), &ad, alloc));
+        EXPECT_STREQ("E0313", f.error.code);
+        EXPECT_TRUE(strstr(f.error.message.ptr, "not a selection") != NULL);
+        EXPECT_EQ(0u, f.error.span.beg);
+        EXPECT_EQ(1u, f.error.span.end);
+        EXPECT_FALSE(md_vial_filter(&f, MD_STR_LIT("protein and _first"), &ad, alloc));
+        EXPECT_STREQ("E0201", f.error.code);
+        EXPECT_TRUE(strstr(f.error.message.ptr, "private") != NULL);
+        EXPECT_EQ(12u, f.error.span.beg);
+        md_vial_program_free(pa);
+        // A script that does not compile publishes nothing: its first error is told
+        md_vial_program_t* pb = md_vial_compile(MD_STR_LIT("ok = residue()[0]\nlig = residue(1)\n"), &(md_vial_compile_desc_t){.sys = sys}, alloc);
+        ad.prog = pb;
+        EXPECT_FALSE(md_vial_filter(&f, MD_STR_LIT("lig"), &ad, alloc));
+        EXPECT_STREQ("E0201", f.error.code);
+        EXPECT_TRUE(strstr(f.error.message.ptr, "does not compile (line 2, E0205") != NULL);
+        // A name the script does not write is not defined, as it is
+        EXPECT_FALSE(md_vial_filter(&f, MD_STR_LIT("ligand"), &ad, alloc));
+        EXPECT_STREQ("E0201", f.error.code);
+        EXPECT_TRUE(strstr(f.error.message.ptr, "script") == NULL);
+        md_vial_program_free(pb);
+        // A recipe without coordinates
+        EXPECT_FALSE(md_vial_filter(&f, MD_STR_LIT("near"), &nd, alloc));
+        EXPECT_STREQ("E0401", f.error.code);
+        EXPECT_TRUE(strstr(f.error.message.ptr, "coordinates") != NULL);
+    }
     // Within a scope: cut to it, emptied sets dropped
     {
         md_vial_filter_t r0;

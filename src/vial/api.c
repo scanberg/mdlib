@@ -519,6 +519,10 @@ uint32_t md_vial__hover_value(const md_vial_program_t* prog, uint32_t offset, md
 
 const struct vial_ir_t* md_vial__ir(const md_vial_program_t* prog) { return prog ? &prog->ir : NULL; }
 
+md_str_t md_vial__src(const md_vial_program_t* prog) { return prog ? prog->src : (md_str_t){0}; }
+
+uint32_t md_vial__line_of(const md_vial_program_t* prog, uint32_t offset) { return prog ? vial_line_of(&prog->diags, offset) : 0; }
+
 uint32_t md_vial__run_value(const md_vial_program_t* prog, uint32_t v) {
     if (!prog || !prog->has_run_ir || !prog->run_of || v >= md_array_size(prog->ir.values)) return 0;
     return prog->run_of[v];
