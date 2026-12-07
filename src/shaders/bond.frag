@@ -372,7 +372,8 @@ void main() {
     vec3 view_velocity = mix(in_frag.view_vel[0], in_frag.view_vel[1], seg_t);
 
 #if CHAIN_GAPS
-    // A gap is not a bond: all of it picks as the gap, the component before its break
+    // A gap is not a bond: all of it picks as the gap, the component before its break. A cross-link (CROSS_LINKS) all
+    // as its bond.
     uint picking_index = in_frag.bond_picking_idx;
 #else
     // The middle half of a bond picks as the bond, the quarters at its ends (and the spheres there) as their atoms,

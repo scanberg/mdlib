@@ -78,6 +78,14 @@
 #define CHAIN_GAPS 0
 #endif
 
+// 1 (with CHAIN_GAPS): the cross-links of the strands (md_gl_mol_set_cross_links), a disulfide as a solid line between
+// the cartoon at its two residues, which picks as its bond. An entry is two texels of u_buf_gap, (the control point
+// before, the control point, the one after, the bond) for each end, and its end is where the uniform cubic B-spline of
+// the cartoon passes the control point, (before + 4 point + after) / 6.
+#ifndef CROSS_LINKS
+#define CROSS_LINKS 0
+#endif
+
 // Pixels the sides of the quad are moved out by
 #define SUBPIXEL_MARGIN (1.0 / 32.0)
 
@@ -409,7 +417,11 @@ void main() {
     }
 #endif
 
-#if CHAIN_GAPS
+#if CROSS_LINKS
+    uvec4 end_a = texelFetch(u_buf_gap, int(2u * prim));
+    uvec4 end_b = texelFetch(u_buf_gap, int(2u * prim + 1u));
+    uvec2 atom  = uvec2(end_a.y, end_b.y);
+#elif CHAIN_GAPS
     uvec4 gap  = texelFetch(u_buf_gap, int(prim));
     uvec2 atom = gap.xz;
 #else
@@ -437,7 +449,13 @@ void main() {
     vec3 wb = texelFetch(u_buf_atom_pos, int(atom.y)).xyz;
     vec3 va = texelFetch(u_buf_atom_vel, int(atom.x)).xyz;
     vec3 vb = texelFetch(u_buf_atom_vel, int(atom.y)).xyz;
-#if CHAIN_GAPS
+#if CROSS_LINKS
+    // Where the cartoon passes the control points
+    wa = (4.0 * wa + texelFetch(u_buf_atom_pos, int(end_a.x)).xyz + texelFetch(u_buf_atom_pos, int(end_a.z)).xyz) * (1.0 / 6.0);
+    wb = (4.0 * wb + texelFetch(u_buf_atom_pos, int(end_b.x)).xyz + texelFetch(u_buf_atom_pos, int(end_b.z)).xyz) * (1.0 / 6.0);
+    va = (4.0 * va + texelFetch(u_buf_atom_vel, int(end_a.x)).xyz + texelFetch(u_buf_atom_vel, int(end_a.z)).xyz) * (1.0 / 6.0);
+    vb = (4.0 * vb + texelFetch(u_buf_atom_vel, int(end_b.x)).xyz + texelFetch(u_buf_atom_vel, int(end_b.z)).xyz) * (1.0 / 6.0);
+#elif CHAIN_GAPS
     // Where the cartoon ends: 5/6 of the way from the neighbour (the atom itself for a link)
     wa = (5.0 * wa + texelFetch(u_buf_atom_pos, int(gap.y)).xyz) * (1.0 / 6.0);
     wb = (5.0 * wb + texelFetch(u_buf_atom_pos, int(gap.w)).xyz) * (1.0 / 6.0);
@@ -462,7 +480,10 @@ void main() {
     out_frag.view_vel[1] = mat3(u_world_to_view) * instance_velocity(wb, vb);
     out_frag.atom_picking_idx[0] = u_atom_base_index + atom.x;
     out_frag.atom_picking_idx[1] = u_atom_base_index + atom.y;
-#if CHAIN_GAPS
+#if CROSS_LINKS
+    // All of it picks as its bond: its ends are the cartoon, not the atoms of the bond
+    out_frag.bond_picking_idx    = u_bond_base_index + end_a.w;
+#elif CHAIN_GAPS
     out_frag.bond_picking_idx    = u_gap_index_base + texelFetch(u_buf_gap_comp, int(prim)).x;
 #elif WEAK_BONDS
     // A bond of the representation, not of the molecule: in a range of its own, when it has one
@@ -553,7 +574,10 @@ void main() {
     out_frag.sub  = sub;
 #endif
 
-#if BOND_PARTNERS || CHAIN_GAPS
+#if CROSS_LINKS
+    // Solid: one dash from end to end
+    set_dashes(sqrt(d2), r, 0.0, 0.0, 0.0, 0.0);
+#elif BOND_PARTNERS || CHAIN_GAPS
     // DASHED LINES: over the line as drawn (a partner inset from its bond), from end to end
     set_dashes(sqrt(d2), r, max(u_dash_length, 1.0e-4), u_gap_length, 0.0, 0.0);
 #endif

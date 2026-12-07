@@ -102,6 +102,8 @@
 #define CHAIN_GAP_RADIUS_LINK     0.5f
 #define CHAIN_GAP_DASH_LENGTH     4.0f
 #define CHAIN_GAP_GAP_LENGTH      4.0f
+// The cross-links of the strands (md_gl_mol_set_cross_links): the radius of the line relative to the coil of the cartoon
+#define CROSS_LINK_RADIUS_TRACE   0.6f
 
 // The dashes of the bonds by kind (BOND DASHES in md_gl.h): the radius, the length of the dashes and of the gaps between
 // them, relative to the radius of the sticks, indexed by DASH_STYLE_*. bond.vert takes them from bond_params_t
@@ -251,6 +253,7 @@ enum {
     GL_BUFFER_SLAB,                            // u32[8] per slab (md_gl_mol_set_slabs): its corner count, then up to SLAB_MAX_CORNERS particles in order around it
     GL_BUFFER_CHAIN_GAP,                       // u32[4] per gap of a chain (md_gl_mol_set_chain_gaps): atom a, its neighbour, atom b, its neighbour
     GL_BUFFER_CHAIN_GAP_RES,                   // u32 per gap of a chain: the residue before its break, what it picks as
+    GL_BUFFER_CROSS_LINK,                      // u32[8] per cross-link (md_gl_mol_set_cross_links): for each end the control point before, the control point, the one after, and the bond (first end) or 0
     GL_BUFFER_COUNT
 };
 
@@ -372,6 +375,7 @@ typedef struct {
     gl_program_t weak_bonds[MAX_SHADER_PERMUTATIONS];
     gl_program_t bond_partners[MAX_SHADER_PERMUTATIONS];
     gl_program_t chain_gaps[MAX_SHADER_PERMUTATIONS];
+    gl_program_t cross_links[MAX_SHADER_PERMUTATIONS];
     gl_program_t aromatic_rings[MAX_SHADER_PERMUTATIONS];
     gl_program_t ribbons[MAX_SHADER_PERMUTATIONS];
     gl_program_t cartoon[MAX_SHADER_PERMUTATIONS];
@@ -442,6 +446,7 @@ typedef struct {
     uint32_t aromatic_ring_count;   // Entries of GL_BUFFER_AROMATIC_RING
     uint32_t gap_trace_count;       // Entries of GL_BUFFER_CHAIN_GAP for the cartoon and ribbons, first
     uint32_t gap_link_count;        // Entries of GL_BUFFER_CHAIN_GAP for licorice and ball and stick, after them
+    uint32_t cross_link_count;      // Entries of GL_BUFFER_CROSS_LINK
     uint32_t backbone_count;
     uint32_t backbone_control_point_index_count;
 
@@ -491,6 +496,7 @@ typedef struct {
     prim_blocks_t ring_blocks;
     prim_blocks_t gap_trace_blocks;
     prim_blocks_t gap_link_blocks;
+    prim_blocks_t cross_link_blocks;
     prim_blocks_t slab_blocks;
     prim_blocks_t cp_blocks;        // The control points of the backbone, each with its atom (backbone_bounds_t ca_atom_idx)
 
@@ -549,6 +555,7 @@ enum {
     SUBSET_GAP_TRACE,
     SUBSET_GAP_LINK,
     SUBSET_SLABS,
+    SUBSET_CROSS_LINKS,
     SUBSET_KIND_COUNT
 };
 
@@ -568,7 +575,7 @@ typedef struct {
 // The lists a draw of a subset reads (LIST_* bits of mol_lists_t): its atoms, control points and the primitives of each
 // kind, one after another in a buffer of its own on the GPU, uploaded when one of them changes: a draw of a subset
 // which did not change uploads nothing
-#define SUBSET_GPU_LISTS 8
+#define SUBSET_GPU_LISTS 9
 
 typedef struct {
     uint32_t id;
@@ -1756,6 +1763,7 @@ md_gl_shaders_t md_gl_shaders_create(md_str_t str) {
     if (!create_permuted_program(MD_STR_LIT("WeakBonds"), shaders->weak_bonds, bond_vert_src, bond_frag_src, str, MD_STR_LIT("#define WEAK_BONDS 1"))) return handle;
     if (!create_permuted_program(MD_STR_LIT("BondPartners"), shaders->bond_partners, bond_vert_src, bond_frag_src, str, MD_STR_LIT("#define BOND_PARTNERS 1"))) return handle;
     if (!create_permuted_program(MD_STR_LIT("ChainGaps"), shaders->chain_gaps, bond_vert_src, bond_frag_src, str, MD_STR_LIT("#define CHAIN_GAPS 1"))) return handle;
+    if (!create_permuted_program(MD_STR_LIT("CrossLinks"), shaders->cross_links, bond_vert_src, bond_frag_src, str, MD_STR_LIT("#define CHAIN_GAPS 1\n#define CROSS_LINKS 1"))) return handle;
     if (!create_permuted_program(MD_STR_LIT("AromaticRings"), shaders->aromatic_rings, ring_vert_src, ring_frag_src, str, (md_str_t){0})) return handle;
     if (!create_permuted_program(MD_STR_LIT("Ribbons"),   shaders->ribbons,    backbone_vert_src, backbone_frag_src, str, MD_STR_LIT("#define REP_RIBBONS 1"))) return handle;
     if (!create_permuted_program(MD_STR_LIT("Cartoon"),   shaders->cartoon,    backbone_vert_src, backbone_frag_src, str, MD_STR_LIT("#define REP_RIBBONS 0"))) return handle;
@@ -1776,6 +1784,7 @@ void md_gl_shaders_destroy(md_gl_shaders_t handle) {
             if (glIsProgram(shaders->weak_bonds[i].id)) glDeleteProgram(shaders->weak_bonds[i].id);
             if (glIsProgram(shaders->bond_partners[i].id)) glDeleteProgram(shaders->bond_partners[i].id);
             if (glIsProgram(shaders->chain_gaps[i].id)) glDeleteProgram(shaders->chain_gaps[i].id);
+            if (glIsProgram(shaders->cross_links[i].id)) glDeleteProgram(shaders->cross_links[i].id);
             if (glIsProgram(shaders->aromatic_rings[i].id)) glDeleteProgram(shaders->aromatic_rings[i].id);
             if (glIsProgram(shaders->ribbons[i].id))    glDeleteProgram(shaders->ribbons[i].id);
             if (glIsProgram(shaders->cartoon[i].id))    glDeleteProgram(shaders->cartoon[i].id);
@@ -2434,6 +2443,98 @@ static void md_gl_mol_set_chain_gaps(md_gl_mol_t handle, const md_system_t* sys)
     md_temp_end(temp);
 }
 
+// ### CROSS-LINKS ###
+//
+// The cross-links of the strands, drawn by the cartoon and ribbons: the covalent bonds between two residues of protein
+// strands which are not both of their backbones, as a disulfide (SG-SG), an isopeptide (a lysine's NZ to another
+// residue), a thioether. The bond along the chain (C to N) is no cross-link, nor is a bond to a part which is no strand
+// (a glycan, a ligand): those are drawn by licorice and ball and stick only. Each is one entry, u32[8] in
+// GL_BUFFER_CROSS_LINK, for each end (the control point before, the control point, the one after) of the protein
+// backbone at its residue, clamped to the range at its ends, and the bond after the first. bond.vert (CROSS_LINKS)
+// draws it between the points the B-spline of the cartoon passes there. A residue with no cartoon (in a piece of chain
+// too short for one) has none, and its cross-links are not drawn. A cross-link is shown where the control points of its
+// two ends are.
+static void md_gl_mol_set_cross_links(md_gl_mol_t handle, const md_system_t* sys) {
+    molecule_t* mol = mol_lookup(handle.id);
+    if (!mol) {
+        MD_LOG_ERROR("Invalid molecule");
+        return;
+    }
+    gl_buffer_conditional_delete(&mol->buffer[GL_BUFFER_CROSS_LINK]);
+    mol->cross_link_count = 0;
+    blocks_free(&mol->cross_link_blocks);
+    const md_protein_backbone_data_t* bb = sys ? &sys->protein_backbone : NULL;
+    if (!sys || sys->bond.count == 0 || !sys->residue.count || !bb->range.count || !bb->range.offset || !bb->segment.count || !bb->segment.atoms || !bb->segment.res_idx) return;
+    if (sys->atom.count != mol->atom_count) {
+        MD_LOG_ERROR("The system is not the one of the molecule: it has %zu atoms, the molecule %u", sys->atom.count, mol->atom_count);
+        return;
+    }
+
+    md_temp_scope_t temp = md_temp_begin();
+    const size_t res_count = sys->residue.count;
+
+    // The segment of each residue in the protein backbone (-1 for none) and the range of each segment
+    int32_t* res_seg = md_temp_alloc(temp, res_count * sizeof(int32_t));
+    md_memset(res_seg, -1, res_count * sizeof(int32_t));
+    uint32_t* seg_beg = md_temp_alloc(temp, bb->segment.count * sizeof(uint32_t));
+    uint32_t* seg_end = md_temp_alloc(temp, bb->segment.count * sizeof(uint32_t));
+    for (size_t r = 0; r < bb->range.count; ++r) {
+        const uint32_t beg = bb->range.offset[r];
+        const uint32_t end = (uint32_t)MD_MIN(bb->range.offset[r + 1], bb->segment.count);
+        for (uint32_t j = beg; j < end; ++j) {
+            seg_beg[j] = beg;
+            seg_end[j] = end;
+            const int32_t c = bb->segment.res_idx[j];
+            if (0 <= c && (size_t)c < res_count) res_seg[c] = (int32_t)j;
+        }
+    }
+
+    md_array(uint32_t) entries = 0;
+    md_allocator_i* temp_arena = md_temp_allocator(temp);
+    for (size_t b = 0; b < sys->bond.count; ++b) {
+        if (sys->bond.flags && (!md_bond_is_graph(sys->bond.flags[b]) || md_bond_kind(sys->bond.flags[b]) != MD_BOND_KIND_COVALENT)) continue;
+        const md_atom_pair_t pair = sys->bond.pairs[b];
+        if ((size_t)pair.idx[0] >= mol->atom_count || (size_t)pair.idx[1] >= mol->atom_count) continue;
+        const bool backbone_0 = md_atom_flags(&sys->atom, (size_t)pair.idx[0]) & MD_ATOM_FLAG_BACKBONE;
+        const bool backbone_1 = md_atom_flags(&sys->atom, (size_t)pair.idx[1]) & MD_ATOM_FLAG_BACKBONE;
+        if (backbone_0 && backbone_1) continue;
+        const md_residue_idx_t ra = md_system_residue_find_by_atom_idx(sys, (size_t)pair.idx[0]);
+        const md_residue_idx_t rb = md_system_residue_find_by_atom_idx(sys, (size_t)pair.idx[1]);
+        if (ra < 0 || rb < 0 || ra == rb) continue;
+        const int32_t sa = res_seg[ra];
+        const int32_t sb = res_seg[rb];
+        if (sa < 0 || sb < 0) continue;
+        const int32_t s[2] = {sa, sb};
+        uint32_t e[8];
+        for (int k = 0; k < 2; ++k) {
+            const uint32_t j = (uint32_t)s[k];
+            const uint32_t cp = (uint32_t)bb->segment.atoms[j].ca;
+            e[4 * k + 0] = j > seg_beg[j]     ? (uint32_t)bb->segment.atoms[j - 1].ca : cp;
+            e[4 * k + 1] = cp;
+            e[4 * k + 2] = j + 1 < seg_end[j] ? (uint32_t)bb->segment.atoms[j + 1].ca : cp;
+            e[4 * k + 3] = 0;
+        }
+        e[3] = (uint32_t)b;
+        bool valid = true;
+        for (int k = 0; k < 8; ++k) valid &= (k % 4 == 3) || e[k] < mol->atom_count;
+        if (!valid) continue;
+        md_array_push_array(entries, e, 8, temp_arena);
+    }
+
+    const uint32_t count = (uint32_t)(md_array_size(entries) / 8);
+    if (count > 0) {
+        mol->buffer[GL_BUFFER_CROSS_LINK] = gl_buffer_create(count * 8 * sizeof(uint32_t), entries, GL_STATIC_DRAW);
+        mol->cross_link_count = count;
+        // The blocks (MARKS): a cross-link is shown when the control points of its two ends are
+        blocks_init(&mol->cross_link_blocks, count, 2, false);
+        for (uint32_t i = 0; i < count; ++i) {
+            blocks_add(&mol->cross_link_blocks, i, entries[8 * i + 1]);
+            blocks_add(&mol->cross_link_blocks, i, entries[8 * i + 5]);
+        }
+    }
+    md_temp_end(temp);
+}
+
 static const uint32_t backbone_buffers[] = {
     GL_BUFFER_BACKBONE_DATA,
     GL_BUFFER_BACKBONE_SECONDARY_STRUCTURE,
@@ -2614,6 +2715,7 @@ static void mol_init(molecule_t* gl_mol, md_gl_mol_t handle, const md_system_t* 
         md_gl_mol_set_bond_orders(handle, sys, NULL, NULL);
     }
     md_gl_mol_set_chain_gaps(handle, sys);
+    md_gl_mol_set_cross_links(handle, sys);
     md_temp_end(temp_scope);
 }
 
@@ -3062,6 +3164,7 @@ static void mol_release(molecule_t* mol) {
     blocks_free(&mol->ring_blocks);
     blocks_free(&mol->gap_trace_blocks);
     blocks_free(&mol->gap_link_blocks);
+    blocks_free(&mol->cross_link_blocks);
     blocks_free(&mol->slab_blocks);
     blocks_free(&mol->cp_blocks);
     if (mol->scratch_bits) md_free(md_get_heap_allocator(), mol->scratch_bits, MD_DIV_UP(mol->atom_count, 64) * sizeof(uint64_t));
@@ -3438,6 +3541,7 @@ static prim_blocks_t* mol_kind_blocks(molecule_t* mol, int kind) {
     case SUBSET_GAP_TRACE:  return &mol->gap_trace_blocks;
     case SUBSET_GAP_LINK:   return &mol->gap_link_blocks;
     case SUBSET_SLABS:      return &mol->slab_blocks;
+    case SUBSET_CROSS_LINKS: return &mol->cross_link_blocks;
     default: MD_ASSERT(false); return NULL;
     }
 }
@@ -3565,6 +3669,17 @@ static const prim_blocks_t* mol_kind_atoms(molecule_t* mol, int kind) {
         }
         break;
     }
+    case SUBSET_CROSS_LINKS:
+        // Their two control points (GL_BUFFER_CROSS_LINK)
+        if (n == mol->cross_link_count) {
+            uint32_t* entry = md_temp_alloc(temp, 8 * (size_t)n * sizeof(uint32_t));
+            buffer_read_u32(entry, mol->buffer[GL_BUFFER_CROSS_LINK], 8 * (size_t)n);
+            for (uint32_t i = 0; i < n; ++i) {
+                b->atoms[2 * i + 0] = entry[8 * i + 1];
+                b->atoms[2 * i + 1] = entry[8 * i + 5];
+            }
+        }
+        break;
     case SUBSET_SLABS:
         // Their corners (GL_BUFFER_SLAB)
         if (n == mol->slab_count) {
@@ -3729,6 +3844,18 @@ static void bond_params_set_dashes(bond_params_t* params, md_gl_dashes_t dashes,
 
 // The parameters of the gaps of the chains (draw_chain_gaps): a line of the radius with its dashes in proportion,
 // colored as the bonds are, drawn at any length
+// The parameters of the cross-links of the strands (draw_cross_links): a solid line of the radius, each half in the
+// color of its end (MD_GL_BOND_MODE_NEAREST, as a bond), drawn at any length
+static inline bond_params_t cross_link_params(float radius) {
+    bond_params_t params = {
+        .radius = radius,
+        .max_d2 = 3.4e38f,
+        .mode = MD_GL_BOND_MODE_NEAREST,
+        .sharpness = 1.0f,
+    };
+    return params;
+}
+
 static inline bond_params_t chain_gap_params(float radius, int32_t mode, float sharpness, uint32_t uniform_color, uint32_t gap_index_base) {
     bond_params_t params = {
         .radius = radius,
@@ -3784,7 +3911,7 @@ typedef struct {
     uint32_t        pushed;     // LIST_* bits of those pushed
     list_range_t    atoms;      // Marked atoms, or of the subset
     list_range_t    cps;        // Control points of those atoms, in order
-    list_range_t    bonds, partners, rings, gap_trace, gap_link, slabs;    // Blocks with marked atoms, or the primitives of the subset
+    list_range_t    bonds, partners, rings, gap_trace, gap_link, slabs, cross_links;    // Blocks with marked atoms, or the primitives of the subset
     const uint32_t* cp_items;   // The control points of cps, on the CPU
     uint32_t        cp_item_count;
     GLuint          buf;        // The buffer the lists are in: of a subset its own, otherwise 0 for those of the draw
@@ -3799,6 +3926,7 @@ enum {
     LIST_GAP_TRACE = 32,
     LIST_GAP_LINK  = 64,
     LIST_SLABS     = 128,
+    LIST_CROSS_LINKS = 256,
 };
 
 // What md_gl_draw found for an op before drawing it
@@ -4045,7 +4173,8 @@ static list_range_t push_blocks(md_array(uint32_t)* data, const prim_blocks_t* b
 }
 
 // The kind of primitives of a subset each list is of (LIST_* bit i is SUBSET_* list_subset_kind[i]), -1 for the atoms
-static const int list_subset_kind[] = { -1, SUBSET_CPS, SUBSET_BONDS, SUBSET_PARTNERS, SUBSET_RINGS, SUBSET_GAP_TRACE, SUBSET_GAP_LINK, SUBSET_SLABS };
+static const int list_subset_kind[] = { -1, SUBSET_CPS, SUBSET_BONDS, SUBSET_PARTNERS, SUBSET_RINGS, SUBSET_GAP_TRACE, SUBSET_GAP_LINK, SUBSET_SLABS, SUBSET_CROSS_LINKS };
+MD_STATIC_ASSERT(MD_COUNTOF(list_subset_kind) == SUBSET_GPU_LISTS, "A list of the GPU for each kind");
 
 // The lists of a subset which an op needs (LIST_* bits), pushed once per draw
 // The lists of a subset, those of lists (LIST_* bits) which are found, uploaded to its buffer on the GPU one after another
@@ -4110,7 +4239,7 @@ static void subset_lists_need(mol_lists_t* l, uint32_t need) {
     if (found || s->gpu_stale || !s->gpu.id || (todo & ~s->gpu_lists)) {
         subset_upload(s, l->mol, s->gpu_lists | todo);
     }
-    list_range_t* range[SUBSET_GPU_LISTS] = {&l->atoms, &l->cps, &l->bonds, &l->partners, &l->rings, &l->gap_trace, &l->gap_link, &l->slabs};
+    list_range_t* range[SUBSET_GPU_LISTS] = {&l->atoms, &l->cps, &l->bonds, &l->partners, &l->rings, &l->gap_trace, &l->gap_link, &l->slabs, &l->cross_links};
     for (int i = 0; i < SUBSET_GPU_LISTS; ++i) {
         if (todo & (1u << i)) *range[i] = (list_range_t){s->gpu_offset[i], s->gpu_count[i]};
     }
@@ -4159,6 +4288,7 @@ static void mol_lists_need(mol_lists_t* l, uint32_t need, md_array(uint32_t)* da
     if (todo & LIST_GAP_TRACE) l->gap_trace = push_blocks(data, &mol->gap_trace_blocks, m, alloc);
     if (todo & LIST_GAP_LINK)  l->gap_link  = push_blocks(data, &mol->gap_link_blocks, m, alloc);
     if (todo & LIST_SLABS)     l->slabs     = push_blocks(data, &mol->slab_blocks, m, alloc);
+    if (todo & LIST_CROSS_LINKS) l->cross_links = push_blocks(data, &mol->cross_link_blocks, m, alloc);
     l->pushed |= need;
 }
 
@@ -4169,7 +4299,7 @@ static uint32_t op_lists(const md_gl_draw_op_t* op) {
     case MD_GL_REP_LICORICE:        return LIST_BONDS | LIST_PARTNERS | LIST_RINGS | LIST_GAP_LINK;
     case MD_GL_REP_BALL_AND_STICK:  return LIST_ATOMS | LIST_BONDS | LIST_PARTNERS | LIST_RINGS | LIST_GAP_LINK;
     case MD_GL_REP_RIBBONS:
-    case MD_GL_REP_CARTOON:         return LIST_CPS | LIST_GAP_TRACE;
+    case MD_GL_REP_CARTOON:         return LIST_CPS | LIST_GAP_TRACE | LIST_CROSS_LINKS;
     case MD_GL_REP_TUBES:           return LIST_CPS;
     case MD_GL_REP_SLABS:           return LIST_SLABS;
     default:                        return 0;
@@ -4367,6 +4497,7 @@ static bool draw_space_fill(gl_program_t program, const molecule_t* mol, gl_buff
 static bool draw_bonds     (gl_program_t program, const molecule_t* mol, gl_buffer_t atom_color, bond_set_t bonds, const bond_params_t* params, const float viewport_size[2], const draw_range_t* range);
 static bool draw_bond_partners(gl_program_t program, const molecule_t* mol, gl_buffer_t atom_color, const bond_params_t* bond_params, const float viewport_size[2], const draw_range_t* range);
 static bool draw_chain_gaps(gl_program_t program, const molecule_t* mol, gl_buffer_t atom_color, bool trace, const bond_params_t* params, const float viewport_size[2], const draw_range_t* range);
+static bool draw_cross_links(gl_program_t program, const molecule_t* mol, gl_buffer_t atom_color, const bond_params_t* params, const float viewport_size[2], const draw_range_t* range);
 static bool draw_aromatic_rings(gl_program_t program, const molecule_t* mol, gl_buffer_t atom_color, const bond_params_t* bond_params, uint32_t ring_index_base, const float viewport_size[2], const draw_range_t* range);
 static bool draw_backbone  (gl_program_t program, const molecule_t* mol, gl_buffer_t atom_color, uint32_t profile, const float scale[4], const op_prep_t* prep, GLint front_face);
 static bool draw_slabs     (gl_program_t program, const molecule_t* mol, gl_buffer_t atom_color, float radius, float plate, float max_length, uint32_t slab_index_base, const float viewport_size[2], const draw_range_t* range);
@@ -4667,6 +4798,16 @@ void md_gl_draw(const md_gl_draw_args_t* args) {
                 const draw_range_t gap_range = RANGE(gap_trace);
                 draw_chain_gaps(shaders->chain_gaps[program_permutation], mol, rep->atom_color, true, &gap, viewport_size, &gap_range);
             }
+            const bool links = draw_op->type == MD_GL_REP_RIBBONS ? draw_op->args.ribbons.cross_links :
+                               draw_op->type == MD_GL_REP_CARTOON ? draw_op->args.cartoon.cross_links : false;
+            if (links) {
+                // Solid, a little thinner than the coil, each half in the color of its end as a bond is
+                const float radius = draw_op->type == MD_GL_REP_RIBBONS ? CROSS_LINK_RADIUS_TRACE * 0.2f * draw_op->args.ribbons.thickness_scale :
+                                                                          CROSS_LINK_RADIUS_TRACE * 0.2f * profile_scale[0];
+                const bond_params_t link = cross_link_params(radius);
+                const draw_range_t link_range = RANGE(cross_links);
+                draw_cross_links(shaders->cross_links[program_permutation], mol, rep->atom_color, &link, viewport_size, &link_range);
+            }
             break;
         }
         case MD_GL_REP_SLABS: {
@@ -4948,6 +5089,60 @@ static bool draw_chain_gaps(gl_program_t program, const molecule_t* mol, gl_buff
     glUniform2f(glGetUniformLocation(program.id, "u_viewport_size"), viewport_size[0], viewport_size[1]);
 
     issue_quads(program.id, offset, count, range);
+
+    glUseProgram(0);
+
+    glActiveTexture(GL_TEXTURE0);
+    glBindBuffer(GL_ELEMENT_ARRAY_BUFFER, 0);
+    glBindVertexArray(0);
+
+    return true;
+}
+
+// The cross-links of the strands (md_gl_mol_set_cross_links) as solid cylinders between the cartoon at their two
+// residues (bond.vert and bond.frag, CHAIN_GAPS and CROSS_LINKS), one primitive per entry, picking as their bonds
+static bool draw_cross_links(gl_program_t program, const molecule_t* mol, gl_buffer_t atom_color, const bond_params_t* params, const float viewport_size[2], const draw_range_t* range) {
+    MD_ASSERT(mol);
+    MD_ASSERT(params);
+    MD_ASSERT(atom_color.id);
+
+    if (mol->cross_link_count == 0 || !mol->buffer[GL_BUFFER_CROSS_LINK].id || !ctx.quad_index.id || range->inst_count == 0 || (range->masked && range->list.count == 0)) {
+        return false;
+    }
+
+    ubo_write(sizeof(gl_ubo_base_t), sizeof(bond_params_t), params);
+
+    glBindVertexArray(ctx.vao);
+
+    glActiveTexture(GL_TEXTURE0);
+    glBindTexture(GL_TEXTURE_BUFFER, ctx.texture[GL_TEXTURE_BUFFER_0].id);
+    glTexBuffer(GL_TEXTURE_BUFFER, GL_RGB32F, mol->buffer[GL_BUFFER_ATOM_POSITION].id);
+
+    glActiveTexture(GL_TEXTURE1);
+    glBindTexture(GL_TEXTURE_BUFFER, ctx.texture[GL_TEXTURE_BUFFER_1].id);
+    glTexBuffer(GL_TEXTURE_BUFFER, GL_RGB32F, mol->buffer[GL_BUFFER_ATOM_VELOCITY].id);
+
+    glActiveTexture(GL_TEXTURE2);
+    glBindTexture(GL_TEXTURE_BUFFER, ctx.texture[GL_TEXTURE_BUFFER_2].id);
+    glTexBuffer(GL_TEXTURE_BUFFER, GL_R8UI, mol->buffer[GL_BUFFER_ATOM_FLAGS].id);
+
+    glActiveTexture(GL_TEXTURE3);
+    glBindTexture(GL_TEXTURE_BUFFER, ctx.texture[GL_TEXTURE_BUFFER_3].id);
+    glTexBuffer(GL_TEXTURE_BUFFER, GL_RGBA8, atom_color.id);
+
+    glActiveTexture(GL_TEXTURE8);
+    glBindTexture(GL_TEXTURE_BUFFER, ctx.texture[GL_TEXTURE_BUFFER_8].id);
+    glTexBuffer(GL_TEXTURE_BUFFER, GL_RGBA32UI, mol->buffer[GL_BUFFER_CROSS_LINK].id);
+
+    glUseProgram(program.id);
+    glUniform1i(glGetUniformLocation(program.id, "u_buf_atom_pos"),   0);
+    glUniform1i(glGetUniformLocation(program.id, "u_buf_atom_vel"),   1);
+    glUniform1i(glGetUniformLocation(program.id, "u_buf_atom_flags"), 2);
+    glUniform1i(glGetUniformLocation(program.id, "u_buf_atom_color"), 3);
+    glUniform1i(glGetUniformLocation(program.id, "u_buf_gap"),        8);
+    glUniform2f(glGetUniformLocation(program.id, "u_viewport_size"), viewport_size[0], viewport_size[1]);
+
+    issue_quads(program.id, 0, mol->cross_link_count, range);
 
     glUseProgram(0);
 

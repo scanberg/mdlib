@@ -434,6 +434,7 @@ typedef struct md_gl_draw_op_t {
             float width_scale;
             float thickness_scale;
             bool  chain_gaps;       // Show the gaps of the chains (md_gl_mol_set_chain_gaps)
+            bool  cross_links;      // Show the cross-links of the strands, as disulfides (md_gl_mol_set_cross_links)
         } ribbons;
 
         struct {
@@ -441,6 +442,7 @@ typedef struct md_gl_draw_op_t {
             float sheet_scale;
             float helix_scale;
             bool  chain_gaps;       // Show the gaps of the chains (md_gl_mol_set_chain_gaps)
+            bool  cross_links;      // Show the cross-links of the strands, as disulfides (md_gl_mol_set_cross_links)
         } cartoon;
 
         // Dashed cylinders between the atoms, each in the style of its kind (BOND DASHES), relative to the radius. As
@@ -494,7 +496,8 @@ typedef struct md_gl_draw_op_t {
 // The circle of an aromatic ring writes the index of the ring in md_system_t::ring (all of its rings, so the range
 // is md_ring_data_count(&sys->ring) long, of which only the aromatic ones are drawn). The gap of a chain
 // (md_gl_mol_set_chain_gaps) writes the index of the residue before its break (a range of the system's residue
-// count, of which only those with MD_RESIDUE_FLAG_BREAK_AFTER are drawn).
+// count, of which only those with MD_RESIDUE_FLAG_BREAK_AFTER are drawn). A cross-link of the cartoon and ribbons (a
+// disulfide, md_gl_mol_set_cross_links) writes the index of its bond, as the bond does in licorice.
 typedef struct md_gl_picking_offset_t {
     uint32_t atom_base;
     uint32_t bond_base;
