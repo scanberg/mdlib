@@ -35,7 +35,7 @@ typedef struct gpu_view_t {
     uint32_t      dbg_probe;      /* md_render_debug_raster_probe */
     uint32_t      spl_group;      /* md_render_debug_spline_group */
     uint32_t      spl_order;      /* md_render_debug_spline_order: buckets */
-    uint32_t      prefilter;      /* the small elements prefiltered (prefilter_small) */
+    uint32_t      _vpad6;
     uint32_t      _vpad3[2];
 } gpu_view_t;
 _Static_assert(sizeof(gpu_view_t) == 624, "ViewData mirror");
@@ -48,9 +48,11 @@ _Static_assert(sizeof(gpu_view_t) == 624, "ViewData mirror");
    set. Settable for md_render_bench's experiments (md_render_debug.h). */
 static float g_occl_min_px = 2.0f;
 void md_render_debug_occlusion(float min_px) { g_occl_min_px = min_px; }
-/* The visible set's hysteresis: rasters a cluster occluded stays in it (1 to 14). To be measured: 4 keeps a
-   cluster through a 4-offset jitter's sequence (occlusion_under_jitter). */
-static uint32_t g_vis_keep = 4u;
+/* The visible set's hysteresis: rasters an element or cluster occluded stays in it (1 to 14). H1N1 spinning
+   at 2720 x 1344 on Robin's GPU (viamd c750ec6): md_render 27.3 ms at 2, 25.9 at 4, 25.5 at 8 (phase 2 drew
+   687k, 372k, 156k elements; phase 1's hardware spheres 1.09M, 1.10M, 1.19M). At least 4 keeps an element
+   through a 4-offset jitter's sequence (occlusion_under_jitter). */
+static uint32_t g_vis_keep = 8u;
 void md_render_debug_visible_keep(uint32_t rasters) { g_vis_keep = rasters < 1u ? 1u : rasters > 14u ? 14u : rasters; }
 
 /* A probe of the rasters' costs (md_render_debug.h): 1, the spline and
@@ -2387,7 +2389,6 @@ bool md_render_view_draw(md_gpu_stream_t s, md_render_view_t v, const md_render_
         gv.hiz_levels      = v->hiz_levels;
         gv.occlusion       = occlusion ? 1u : 0u;
         gv.compute_raster  = compute ? 1u : 0u;
-        gv.prefilter       = (v->dbg_options & MD_RENDER_DEBUG_NO_PREFILTER) ? 0u : 1u;
         gv.small_px        = v->dbg_small_px > 0.0f ? v->dbg_small_px : DEFAULT_SMALL_PIXELS;
         gv.jitter_px       = fabsf(jx) > fabsf(jy) ? fabsf(jx) : fabsf(jy);
         gv.occl_min_px     = g_occl_min_px;

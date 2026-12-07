@@ -22,21 +22,19 @@ extern "C" {
 /* A view's raster: without occlusion culling, without the compute raster,
    and the compute raster up to small_pixels across (0: md_render.c's
    DEFAULT_SMALL_PIXELS); the K-buffer by its two-pass fallback (32-bit
-   atomics) where the device has the one-pass way (the same layers); the
-   small elements without their prefilter (each pixel its nearest element's
-   alone). The next draw of the view rasterises. */
+   atomics) where the device has the one-pass way (the same layers). The
+   next draw of the view rasterises. */
 enum {
     MD_RENDER_DEBUG_NO_OCCLUSION     = 1u << 0,
     MD_RENDER_DEBUG_NO_COMPUTE_RASTER = 1u << 1,
     MD_RENDER_DEBUG_KBUFFER_SPLIT    = 1u << 2,
-    MD_RENDER_DEBUG_NO_PREFILTER     = 1u << 3,
 };
 void md_render_debug_view(md_render_view_t view, uint32_t options, float small_pixels);
 
 /* Occlusion: the extent under which elements are not tested one by one
    (md_render.c says how it was chosen) */
 void md_render_debug_occlusion(float min_px);
-/* Rasters a cluster found occluded stays in the visible set (1..14; 4) */
+/* Rasters an element or cluster found occluded stays in the visible set (1..14; 8) */
 void md_render_debug_visible_keep(uint32_t rasters);
 /* Pieces per box of a spline part in the hardware raster (above 16: the
    device's), and phase 1's spline boxes in this many buckets of depth,
