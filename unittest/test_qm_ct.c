@@ -22,7 +22,7 @@ static void sym_func(double* out, const double* S, size_t n, double power) {
     double* V = malloc(sizeof(double) * n * n);
     double* w = malloc(sizeof(double) * n);
     memcpy(V, S, sizeof(double) * n * n);
-    md_linalg_sym_eigen(V, w, n);
+    md_linalg_sym_eigen(V, w, n, NULL);
     for (size_t i = 0; i < n; ++i) {
         for (size_t j = 0; j < n; ++j) {
             double acc = 0.0;
@@ -39,7 +39,7 @@ static void random_orthogonal(double* Q, size_t n, unsigned seed) {
     for (size_t i = 0; i < n; ++i) for (size_t j = 0; j <= i; ++j) {
         Q[i * n + j] = Q[j * n + i] = urand(&seed);
     }
-    md_linalg_sym_eigen(Q, w, n);
+    md_linalg_sym_eigen(Q, w, n, NULL);
     free(w);
 }
 

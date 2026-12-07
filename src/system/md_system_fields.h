@@ -30,7 +30,7 @@
     X(residue.flags) X(residue.type_idx) \
     X(residue.type.name) X(residue.type.kind) X(residue.type.monomer) X(residue.type.color) \
     X(chain.id) X(chain.run_offset) X(chain.run) X(chain.res_chain) \
-    X(part.res_offset) X(part.type_idx) X(part.type.id) X(part.type.flags) \
+    X(part.res_offset) X(part.type_idx) X(part.type.id) X(part.type.flags) X(part.strand) \
     X(protein_backbone.range.offset) X(protein_backbone.range.part_idx) X(protein_backbone.segment.atoms) X(protein_backbone.segment.res_idx) \
     X(nucleic_backbone.range.offset) X(nucleic_backbone.range.part_idx) X(nucleic_backbone.segment.atoms) X(nucleic_backbone.segment.res_idx) \
     X(lipid.residue_offset) X(lipid.residue_idx) X(lipid.head_offset) X(lipid.tail_offset) \

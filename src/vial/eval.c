@@ -1802,9 +1802,30 @@ static bool named_set_of(md_vial_named_set_t* ns, md_str_t name, const vial_val_
     return true;
 }
 
+// Why a name the filter reads, which the program publishes, is not one of the filter's names: said in place of E0201
+typedef struct filter_note_t {
+    md_str_t name;
+    char     code[6];
+    char     why[200];
+} filter_note_t;
+
+static void filter_note(filter_note_t** notes, md_allocator_i* arena, md_str_t name, const char code[6], const char* fmt, ...) {
+    if (!notes) return;
+    filter_note_t n = {.name = name};
+    memcpy(n.code, code, 5);
+    va_list args;
+    va_start(args, fmt);
+    vsnprintf(n.why, sizeof(n.why), fmt, args);
+    va_end(args);
+    md_array_push(*notes, n, arena);
+}
+
 // The expression as a statement of its own, with the stored selections and the program's selections as names: its
-// static ones, and the recipes it reads, evaluated at the coordinates given, which make it dynamic
-static md_vial_program_t* filter_compile(md_str_t expr, const md_vial_filter_desc_t* desc, md_allocator_i* arena, bool* reads_recipe) {
+// static ones, and those it reads that are not known when compiling, evaluated: a recipe at the coordinates given,
+// which makes it dynamic, and a static one the check did not compute, such as an array or'ed with an array. Where the
+// program publishes a name it reads that it cannot have, why, into notes.
+static md_vial_program_t* filter_compile(md_str_t expr, const md_vial_filter_desc_t* desc, md_allocator_i* arena, bool* reads_recipe,
+                                         filter_note_t** notes) {
     if (reads_recipe) *reads_recipe = false;
     md_vial_named_set_t* sets = NULL;
     for (size_t i = 0; i < desc->num_sets && desc->sets; ++i) md_array_push(sets, desc->sets[i], arena);
@@ -1813,29 +1834,49 @@ static md_vial_program_t* filter_compile(md_str_t expr, const md_vial_filter_des
         const size_t n = md_vial_outputs(desc->prog, &o);
         const vial_ir_t* ir = md_vial__ir(desc->prog);
         for (size_t i = 0; ir && i < n; ++i) {
-            if (!o[i].selection || (o[i].stage != MD_VIAL_STAGE_STATIC && o[i].stage != MD_VIAL_STAGE_FRAME)) continue;
+            const md_str_t name = o[i].name;
+            const int nl = (int)name.len;
             bool taken = false;
-            for (size_t k = 0; k < md_array_size(sets); ++k) taken |= md_str_eq(sets[k].name, o[i].name);
+            for (size_t k = 0; k < md_array_size(sets); ++k) taken |= md_str_eq(sets[k].name, name);
             if (taken) continue;
+            const bool read = expr_reads(expr, name);
+            if (!o[i].selection) {
+                if (read) filter_note(notes, arena, name, "E0313", "`%.*s` in the script is %s, not a selection", nl, name.ptr, o[i].type);
+                continue;
+            }
+            const bool frame = o[i].stage == MD_VIAL_STAGE_FRAME;
+            if (!frame && o[i].stage != MD_VIAL_STAGE_STATIC) {
+                if (read) filter_note(notes, arena, name, "E0401", "`%.*s` in the script needs the trajectory; a filter picks at one frame", nl, name.ptr);
+                continue;
+            }
             const vial_ssa_t v = md_vial__hover_value(desc->prog, o[i].span.beg, NULL);
-            if (!v || v >= md_array_size(ir->values) || ir->values[v].op == VIAL_IR_NO_OP) continue;
-            if (o[i].stage == MD_VIAL_STAGE_FRAME) {
-                // A recipe: evaluated at the coordinates, only when read
-                if (!desc->state || !expr_reads(expr, o[i].name)) continue;
-                point_t pt;
-                const vial_val_t* rv = point_eval(&pt, desc->prog, desc->sys, desc->run, NULL, 0, 0, desc->state, v, false);
-                md_vial_named_set_t ns;
-                if (rv && named_set_of(&ns, o[i].name, rv, arena, true)) {
-                    md_array_push(sets, ns, arena);
-                    if (reads_recipe) *reads_recipe = true;
-                }
-                point_free(&pt);
+            if (!v || v >= md_array_size(ir->values) || ir->values[v].op == VIAL_IR_NO_OP) {
+                if (read) filter_note(notes, arena, name, "R0103", "`%.*s` in the script could not be evaluated", nl, name.ptr);
                 continue;
             }
             const vial_ir_op_t* op = &ir->ops[ir->values[v].op];
-            if (op->kind != VIAL_IR_CONST) continue;
             md_vial_named_set_t ns;
-            if (named_set_of(&ns, o[i].name, &ir->consts[op->aux], arena, false)) md_array_push(sets, ns, arena);
+            if (!frame && op->kind == VIAL_IR_CONST) {
+                if (named_set_of(&ns, name, &ir->consts[op->aux], arena, false)) md_array_push(sets, ns, arena);
+                continue;
+            }
+            // Not known when compiling: evaluated as the program evaluates it, only when read
+            if (!read) continue;
+            if (frame && !desc->state) {
+                filter_note(notes, arena, name, "E0401", "`%.*s` in the script depends on the coordinates, and there are none", nl, name.ptr);
+                continue;
+            }
+            point_t pt;
+            const vial_val_t* rv = point_eval(&pt, desc->prog, desc->sys, desc->run, NULL, 0, 0, frame ? desc->state : NULL, v, false);
+            if (rv && named_set_of(&ns, name, rv, arena, true)) {
+                md_array_push(sets, ns, arena);
+                if (frame && reads_recipe) *reads_recipe = true;
+            } else if (pt.have_in && pt.in.failed) {
+                filter_note(notes, arena, name, pt.in.error.code, "`%.*s` in the script could not be evaluated: %s", nl, name.ptr, pt.in.error.message);
+            } else {
+                filter_note(notes, arena, name, "R0103", "`%.*s` in the script could not be evaluated", nl, name.ptr);
+            }
+            point_free(&pt);
         }
     }
     const size_t head = sizeof(FILTER_HEAD) - 1;
@@ -1922,6 +1963,36 @@ static uint32_t* filter_pair_flags(const md_system_t* sys, const vial_interp_t* 
     return flags;
 }
 
+// A name the filter reads and does not have (E0201) that the program has something to say of: why the filter cannot
+// read the name the program publishes (notes); that the script, which writes the name, does not compile and so
+// publishes nothing, with its first error; or that the name is private to it. False where it has nothing to say.
+static bool filter_undefined(md_vial_filter_t* out, md_allocator_i* alloc, md_str_t expr, const md_vial_diagnostic_t* d, uint32_t base,
+                             const md_vial_program_t* prog, const filter_note_t* notes) {
+    if (strncmp(d->code, "E0201", 5) || d->span.beg < base || d->span.end > base + expr.len || d->span.end <= d->span.beg) return false;
+    const md_str_t name = {expr.ptr + (d->span.beg - base), d->span.end - d->span.beg};
+    for (size_t i = 0; i < md_array_size(notes); ++i) {
+        if (!md_str_eq(notes[i].name, name)) continue;
+        filter_fail(out, alloc, expr, notes[i].code, d->span, base, "%s", notes[i].why);
+        return true;
+    }
+    if (!prog || !expr_reads(md_vial__src(prog), name)) return false;
+    const int nl = (int)name.len;
+    const md_vial_diagnostic_t* pd;
+    const size_t npd = md_vial_diagnostics(prog, &pd);
+    for (size_t i = 0; i < npd; ++i) {
+        if (pd[i].severity != MD_VIAL_SEVERITY_ERROR) continue;
+        filter_fail(out, alloc, expr, "E0201", d->span, base, "`%.*s` is not defined: the script does not compile (line %u, %.5s: %.*s)", nl, name.ptr,
+            md_vial__line_of(prog, pd[i].span.beg), pd[i].code, (int)pd[i].message.len, pd[i].message.ptr);
+        return true;
+    }
+    if (name.ptr[0] == '_') {
+        filter_fail(out, alloc, expr, "E0201", d->span, base, "`%.*s` is private to the script: filters read its published names, which do not begin with _",
+            nl, name.ptr);
+        return true;
+    }
+    return false;
+}
+
 bool md_vial_filter(md_vial_filter_t* out, md_str_t expr, const md_vial_filter_desc_t* desc, md_allocator_i* alloc) {
     if (!out) return false;
     memset(out, 0, sizeof(*out));
@@ -1931,7 +2002,8 @@ bool md_vial_filter(md_vial_filter_t* out, md_str_t expr, const md_vial_filter_d
     if (md_str_empty(md_str_trim(expr))) return filter_all(out, desc, alloc);
     md_allocator_i* arena = md_arena_allocator_create(md_get_heap_allocator(), MD_MEGABYTES(1));
     bool reads_recipe = false;
-    md_vial_program_t* fp = filter_compile(expr, desc, arena, &reads_recipe);
+    filter_note_t* notes = NULL;
+    md_vial_program_t* fp = filter_compile(expr, desc, arena, &reads_recipe, &notes);
     bool ok = false;
     point_t pt = {0};
     if (!fp) { filter_fail(out, alloc, expr, "E0101", whole, base, "out of memory"); goto done; }
@@ -1940,7 +2012,9 @@ bool md_vial_filter(md_vial_filter_t* out, md_str_t expr, const md_vial_filter_d
         const size_t nd = md_vial_diagnostics(fp, &dg);
         for (size_t i = 0; i < nd; ++i) {
             if (dg[i].severity != MD_VIAL_SEVERITY_ERROR) continue;
-            filter_fail(out, alloc, expr, dg[i].code, dg[i].span, base, "%.*s", (int)dg[i].message.len, dg[i].message.ptr);
+            if (!filter_undefined(out, alloc, expr, &dg[i], base, desc->prog, notes)) {
+                filter_fail(out, alloc, expr, dg[i].code, dg[i].span, base, "%.*s", (int)dg[i].message.len, dg[i].message.ptr);
+            }
             goto done;
         }
     }
@@ -2030,7 +2104,7 @@ bool md_vial_filter_complete(md_vial_completions_t* out, md_str_t expr, uint32_t
     memset(out, 0, sizeof(*out));
     if (!desc || !desc->sys || !alloc || cursor > expr.len) return false;
     md_allocator_i* arena = md_arena_allocator_create(md_get_heap_allocator(), MD_MEGABYTES(1));
-    md_vial_program_t* fp = filter_compile(expr, desc, arena, NULL);
+    md_vial_program_t* fp = filter_compile(expr, desc, arena, NULL, NULL);
     const uint32_t base = (uint32_t)(sizeof(FILTER_HEAD) - 1);
     const bool ok = fp && md_vial_complete(out, fp, base + cursor, alloc);
     if (ok) {

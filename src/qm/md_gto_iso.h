@@ -40,6 +40,7 @@
 #include <md_gto.h>
 
 struct md_allocator_i;
+struct md_gto_dmat_t;
 
 #ifdef __cplusplus
 extern "C" {

@@ -1,7 +1,6 @@
 #pragma once
 
 #include <stdint.h>
-#include <stddef.h>
 #include <stdbool.h>
 
 // md_executor_t: how a procedure of mdlib spreads its work over threads it does not own.

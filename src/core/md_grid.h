@@ -4,10 +4,10 @@
 #include <stddef.h>
 
 typedef struct md_grid_t {
-    md_float3x3_t orientation;     // Orientation of the grid in world space
-    md_float3_t origin;          // Origin of the grid in world units
-    md_float3_t spacing;         // Voxel spacing of the grid in world units
-    int    dim[3];			// Dimensions of the grid in number of voxels
+    md_float3x3_t orientation;  // Orientation of the grid in world space
+    md_float3_t origin;         // Origin of the grid in world units
+    md_float3_t spacing;        // Voxel spacing of the grid in world units
+    int    dim[3];			    // Dimensions of the grid in number of voxels
 } md_grid_t;
 
 #ifdef __cplusplus

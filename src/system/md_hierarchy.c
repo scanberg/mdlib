@@ -158,11 +158,16 @@ static int nucleotide_type(const md_system_t* sys, size_t res_idx) {
 
 // What a part made of the residues in res_range is, from what its residues are. Two or more amino acids
 // (nucleotides) which make up at least half of the residues are a peptide (nucleic acid), which lets the caps of a
-// chain (ACE, NME) and modified residues the names do not cover come along.
+// chain (ACE, NME) and modified residues the names do not cover come along. A segment of a strand (a part on either
+// side of a break of its chain) is one of its polymer with one of them: a residue a crystal structure resolved between
+// two gaps.
 static md_part_kind_t classify_part(const md_system_t* sys, md_urange_t res_range) {
     const size_t n = res_range.end - res_range.beg;
     if (n == 0) return MD_PART_KIND_UNKNOWN;
-    if (n == 1) {
+    const bool segment = (md_system_residue_flags(sys, res_range.beg) & MD_RESIDUE_FLAG_BREAK_BEFORE) ||
+                         (md_system_residue_flags(sys, res_range.end - 1) & MD_RESIDUE_FLAG_BREAK_AFTER);
+    const size_t min_monomers = segment ? 1 : 2;
+    if (n == 1 && !segment) {
         return md_system_residue_kind(sys, res_range.beg) == MD_RESIDUE_KIND_WATER ? MD_PART_KIND_WATER : MD_PART_KIND_NON_POLYMER;
     }
 
@@ -179,10 +184,10 @@ static md_part_kind_t classify_part(const md_system_t* sys, md_urange_t res_rang
         }
     }
 
-    if (num_amino >= 2 && 2 * num_amino >= n) {
+    if (num_amino >= min_monomers && 2 * num_amino >= n) {
         return MD_PART_KIND_PEPTIDE;
     }
-    if (num_nucl >= 2 && 2 * num_nucl >= n) {
+    if (num_nucl >= min_monomers && 2 * num_nucl >= n) {
         if (num_dna == num_nucl) return MD_PART_KIND_DNA;
         if (num_rna == num_nucl) return MD_PART_KIND_RNA;
         return MD_PART_KIND_NUCLEIC;
@@ -207,8 +212,23 @@ void md_part_data_free(md_part_data_t* part, md_allocator_i* alloc) {
     MD_ASSERT(alloc);
     md_array_free(part->res_offset, alloc);
     md_array_free(part->type_idx, alloc);
+    md_array_free(part->strand, alloc);
     md_part_type_data_free(&part->type, alloc);
     md_memset(part, 0, sizeof(*part));
+}
+
+// What an inferred part type says it is: the kind of a polymer or water, the residue names of anything else (the first
+// four, joined, or the first name alone of a longer one). In buf where it is made.
+static md_str_t inferred_part_description(char* buf, size_t cap, const md_system_t* sys, md_part_kind_t kind, md_urange_t residues) {
+    if (md_part_kind_is_polymer(kind) || kind == MD_PART_KIND_WATER) return md_str_from_cstr(md_part_kind_name(kind));
+    if (residues.end - residues.beg > 4) return md_system_residue_name(sys, residues.beg);
+    int len = 0;
+    for (uint32_t c = residues.beg; c < residues.end; ++c) {
+        const md_str_t name = md_system_residue_name(sys, c);
+        len += md_snprintf(buf + len, cap - len, "%s" MD_STR_FMT, c > residues.beg ? "-" : "", MD_STR_ARG(name));
+        len = MD_MIN(len, (int)cap - 1);
+    }
+    return (md_str_t){ buf, (size_t)len };
 }
 
 // The type of a part which is not all of an instance of a given type: one per kind and sequence of residue names. That
@@ -216,7 +236,6 @@ void md_part_data_free(md_part_data_t* part, md_allocator_i* alloc) {
 // residue names of anything else.
 static md_part_type_idx_t inferred_part_type(md_part_type_data_t* types, const md_system_t* sys, md_hashmap32_t* type_of_key, md_urange_t residues, md_allocator_i* alloc) {
     const md_part_kind_t kind = classify_part(sys, residues);
-    const bool polymer = md_part_kind_is_polymer(kind);
 
     uint64_t key = md_hash64(&kind, sizeof(kind), 0);
     for (uint32_t c = residues.beg; c < residues.end; ++c) {
@@ -226,20 +245,7 @@ static md_part_type_idx_t inferred_part_type(md_part_type_data_t* types, const m
     if (found) return (md_part_type_idx_t)*found;
 
     char buf[64];
-    md_str_t desc = {0};
-    if (polymer || kind == MD_PART_KIND_WATER) {
-        desc = md_str_from_cstr(md_part_kind_name(kind));
-    } else if (residues.end - residues.beg <= 4) {
-        int len = 0;
-        for (uint32_t c = residues.beg; c < residues.end; ++c) {
-            const md_str_t name = md_system_residue_name(sys, c);
-            len += md_snprintf(buf + len, sizeof(buf) - len, "%s" MD_STR_FMT, c > residues.beg ? "-" : "", MD_STR_ARG(name));
-            len = MD_MIN(len, (int)sizeof(buf) - 1);
-        }
-        desc = (md_str_t){ buf, (size_t)len };
-    } else {
-        desc = md_system_residue_name(sys, residues.beg);
-    }
+    const md_str_t desc = inferred_part_description(buf, sizeof(buf), sys, kind, residues);
     const md_part_type_idx_t type = md_part_type_data_push(types, MD_STR_LIT(""), md_part_type_flags_set_kind(MD_PART_TYPE_FLAG_INFERRED, kind), desc, alloc);
     md_hashmap_add(type_of_key, key, (uint32_t)type);
     return type;
@@ -291,64 +297,37 @@ bool md_part_infer(md_part_data_t* out, const md_system_t* sys, md_allocator_i* 
         }
     }
 
-    // The spans the parts are found in: the instances, and the residues before the first and after the last, which no
-    // instance holds (all of them in a system without instances). A span which is an instance the data names (an id or
-    // an author id) lets a strand go on over a gap while the numbering does.
-    typedef struct {
-        md_urange_t residues;
-        md_instance_idx_t inst;     // -1 for residues in no instance
-        bool named;
-    } span_t;
-    md_array(span_t) spans = 0;
-    {
-        uint32_t covered = 0;
-        for (size_t i = 0; i < sys->instance.count; ++i) {
-            md_urange_t r = md_system_instance_residue_range(sys, i);
-            r.end = MD_MIN(r.end, (uint32_t)num_res);
-            if (r.beg < covered) r.beg = covered;
-            if (r.beg >= r.end) continue;
-            if (covered < r.beg) {
-                const span_t none = {{covered, r.beg}, -1, false};
-                md_array_push(spans, none, temp_arena);
-            }
-            const bool named = !md_str_empty(md_system_instance_id(sys, i)) || !md_str_empty(md_system_instance_auth_id(sys, i));
-            const span_t span = {r, (md_instance_idx_t)i, named};
-            md_array_push(spans, span, temp_arena);
-            covered = r.end;
-        }
-        if (covered < num_res) {
-            const span_t none = {{covered, (uint32_t)num_res}, -1, false};
-            md_array_push(spans, none, temp_arena);
-        }
+    // The instance of each residue, -1 for one in none: the instances name the parts (their given types), they do not
+    // find them
+    md_instance_idx_t* res_inst = md_temp_alloc_array(temp, md_instance_idx_t, num_res);
+    for (size_t c = 0; c < num_res; ++c) res_inst[c] = -1;
+    for (size_t i = 0; i < sys->instance.count; ++i) {
+        const md_urange_t r = md_system_instance_residue_range(sys, i);
+        for (uint32_t c = r.beg; c < r.end && c < num_res; ++c) res_inst[c] = (md_instance_idx_t)i;
     }
 
     md_hashmap32_t type_of_key = { .allocator = temp_arena };
 
+    // The parts, by the bonds between consecutive residues and what the residues are
     md_array_push(out->res_offset, 0, alloc);
-    for (size_t s = 0; s < md_array_size(spans); ++s) {
-        const span_t span = spans[s];
-        const md_urange_t residues = span.residues;
-        const size_t first_part = md_array_size(out->res_offset) - 1;
-
-        uint32_t beg = residues.beg;
-        bool run_polymer = residue_kind_is_monomer(md_system_residue_kind(sys, beg));
-        for (uint32_t j = residues.beg + 1; j <= residues.end; ++j) {
+    {
+        uint32_t beg = 0;
+        bool run_polymer = residue_kind_is_monomer(md_system_residue_kind(sys, 0));
+        for (uint32_t j = 1; j <= (uint32_t)num_res; ++j) {
             bool goes_on = false;
-            if (j < residues.end) {
+            if (j < num_res) {
                 const md_residue_kind_t kj = md_system_residue_kind(sys, j);
                 const md_residue_kind_t kp = md_system_residue_kind(sys, j - 1);
                 const bool bonded = bitfield_test_bit(bonded_to_prev, j);
                 if (kj == MD_RESIDUE_KIND_WATER || kj == MD_RESIDUE_KIND_ION || kp == MD_RESIDUE_KIND_WATER || kp == MD_RESIDUE_KIND_ION) {
                     goes_on = false;
                 } else if (residue_kind_is_monomer(kj) && kj == kp) {
-                    // A strand, over a gap unless the chain ends there: within an instance the data names while the
-                    // numbering goes on, elsewhere only in a system without bonds while it runs on by one
+                    // A segment of a strand while its backbone is bonded; beads without any bonds while the numbering
+                    // runs on by one. Over a break the strand goes on in the next part (md_part_data_t::strand).
                     if (bonded) {
                         goes_on = true;
-                    } else if (!mdi_polymer_chain_ends_between(sys, j - 1, j)) {
-                        const md_sequence_id_t seq_prev = md_system_residue_seq_id(sys, j - 1);
-                        const md_sequence_id_t seq_j    = md_system_residue_seq_id(sys, j);
-                        goes_on = span.named ? seq_j > seq_prev : (sys->bond.count == 0 && seq_j == seq_prev + 1);
+                    } else if (sys->bond.count == 0 && !mdi_polymer_chain_ends_between(sys, j - 1, j)) {
+                        goes_on = md_system_residue_seq_id(sys, j) == md_system_residue_seq_id(sys, j - 1) + 1;
                     }
                 } else if (!residue_kind_is_monomer(kj) && !run_polymer) {
                     // Of no polymer: on while bonded to a residue of the run (the branches of a glycan)
@@ -364,32 +343,150 @@ bool md_part_infer(md_part_data_t* out, const md_system_t* sys, md_allocator_i* 
             }
             md_array_push(out->res_offset, j, alloc);
             beg = j;
-            if (j < residues.end) run_polymer = residue_kind_is_monomer(md_system_residue_kind(sys, j));
-        }
-
-        // The types: that of the instance where the part is all of it, else an inferred one
-        const size_t end_part = md_array_size(out->res_offset) - 1;
-        const md_part_type_idx_t given = span.inst >= 0 ? md_system_instance_part_type_idx(sys, (size_t)span.inst) : -1;
-        for (size_t p = first_part; p < end_part; ++p) {
-            const md_urange_t r = { out->res_offset[p], out->res_offset[p + 1] };
-            md_part_type_idx_t type = -1;
-            if (given >= 0 && (size_t)given < out->type.count && end_part - first_part == 1) {
-                type = given;
-                if (md_part_type_flags_kind(out->type.flags[type]) == MD_PART_KIND_UNKNOWN) {
-                    // A given type which does not say what it is (a polymer entity without _entity_poly)
-                    out->type.flags[type] = md_part_type_flags_set_kind(out->type.flags[type], classify_part(sys, r));
-                }
-            } else {
-                type = inferred_part_type(&out->type, sys, &type_of_key, r, alloc);
-            }
-            md_array_push(out->type_idx, type, alloc);
+            if (j < num_res) run_polymer = residue_kind_is_monomer(md_system_residue_kind(sys, j));
         }
     }
+
+    // The types: that of the instance which holds all of the part, where it is of the part's kind (or says no kind),
+    // else an inferred one
+    const size_t num_parts = md_array_size(out->res_offset) - 1;
+    for (size_t p = 0; p < num_parts; ++p) {
+        const md_urange_t r = { out->res_offset[p], out->res_offset[p + 1] };
+        const md_instance_idx_t inst = res_inst[r.beg];
+        const md_part_type_idx_t given = (inst >= 0 && res_inst[r.end - 1] == inst) ? md_system_instance_part_type_idx(sys, (size_t)inst) : -1;
+        md_part_type_idx_t type = -1;
+        if (given >= 0 && (size_t)given < out->type.count) {
+            const md_part_kind_t kind = classify_part(sys, r);
+            const md_part_kind_t given_kind = md_part_type_flags_kind(out->type.flags[given]);
+            if (given_kind == MD_PART_KIND_UNKNOWN) {
+                // A given type which does not say what it is (a polymer entity without _entity_poly)
+                out->type.flags[given] = md_part_type_flags_set_kind(out->type.flags[given], kind);
+                type = given;
+            } else if (given_kind == kind || (md_part_kind_is_nucleic_acid(given_kind) && md_part_kind_is_nucleic_acid(kind))) {
+                type = given;
+            }
+        }
+        if (type < 0) type = inferred_part_type(&out->type, sys, &type_of_key, r, alloc);
+        md_array_push(out->type_idx, type, alloc);
+    }
+
+    // The strands: the segments of a polymer joined over the breaks of its chain, consecutive parts
+    md_array_resize(out->strand, num_parts, alloc);
+    out->strand_count = 0;
+    for (size_t p = 0; p < num_parts; ++p) {
+        const md_part_kind_t kind = md_part_type_flags_kind(out->type.flags[out->type_idx[p]]);
+        if (!md_part_kind_is_polymer(kind)) {
+            out->strand[p] = -1;
+            continue;
+        }
+        const uint32_t first = out->res_offset[p];
+        const bool joined = p > 0 && out->strand[p - 1] >= 0 && (md_system_residue_flags(sys, first) & MD_RESIDUE_FLAG_BREAK_BEFORE) &&
+            md_part_kind_is_nucleic_acid(kind) == md_part_kind_is_nucleic_acid(md_part_type_flags_kind(out->type.flags[out->type_idx[p - 1]]));
+        out->strand[p] = joined ? out->strand[p - 1] : (int32_t)out->strand_count++;
+    }
+
     out->count = md_array_size(out->res_offset) - 1;
     MD_ASSERT(md_array_size(out->type_idx) == out->count);
 
     md_temp_end(temp);
     return true;
+}
+
+// The inferred type of a part found after the others (md_system_split_lipid_parts): the one of its kind and description
+// where there is one, else a new one
+static md_part_type_idx_t find_inferred_part_type(md_part_type_data_t* types, const md_system_t* sys, md_urange_t residues, md_allocator_i* alloc) {
+    const md_part_kind_t kind = classify_part(sys, residues);
+    const md_part_type_flags_t flags = md_part_type_flags_set_kind(MD_PART_TYPE_FLAG_INFERRED, kind);
+    char buf[64];
+    const md_str_t desc = inferred_part_description(buf, sizeof(buf), sys, kind, residues);
+    for (size_t t = 0; t < types->count; ++t) {
+        if (types->flags[t] == flags && md_str_eq(types->description[t], desc)) return (md_part_type_idx_t)t;
+    }
+    return md_part_type_data_push(types, MD_STR_LIT(""), flags, desc, alloc);
+}
+
+void md_system_split_lipid_parts(md_system_t* sys) {
+    MD_ASSERT(sys);
+    const size_t num_parts = sys->part.count;
+    const size_t num_res = sys->residue.count;
+    if (sys->lipid.count == 0 || num_parts == 0 || num_res == 0 || md_array_size(sys->ring.rings) == 0) return;
+
+    md_temp_scope_t temp = md_temp_begin();
+    md_allocator_i* temp_arena = md_temp_allocator(temp);
+
+    // The residues of a lipid's core, which hold its tails, and those with a sugar ring
+    uint8_t* core  = md_temp_alloc_zero_array(temp, uint8_t, num_res);
+    uint8_t* sugar = md_temp_alloc_zero_array(temp, uint8_t, num_res);
+    for (size_t t = 0; t < sys->lipid.tail.count; ++t) {
+        for (uint32_t k = sys->lipid.tail.atom_offset[t]; k < sys->lipid.tail.atom_offset[t + 1]; ++k) {
+            const md_residue_idx_t r = md_system_residue_find_by_atom_idx(sys, (size_t)sys->lipid.tail.atom_idx[k]);
+            if (r >= 0) core[r] = 1;
+        }
+    }
+    for (size_t i = 0; i < md_array_size(sys->ring.rings); ++i) {
+        const md_ring_t* ring = &sys->ring.rings[i];
+        if (!(ring->flags & MD_RING_FLAG_SUGAR)) continue;
+        for (uint16_t k = 0; k < ring->count; ++k) {
+            const md_residue_idx_t r = md_system_residue_find_by_atom_idx(sys, (size_t)ring->atoms[k]);
+            if (r >= 0) sugar[r] = 1;
+        }
+    }
+
+    // The parts anew: one which holds a core residue and is no polymer is cut where its residues turn from glycan (a
+    // sugar of no core) to not, or back
+    md_array(uint32_t) offset = 0;
+    md_array(md_part_type_idx_t) type = 0;
+    md_array(int32_t) strand = 0;
+    int32_t* first_of = md_temp_alloc_array(temp, int32_t, num_parts);     // The new index of each part's first piece
+    md_array_push(offset, 0, temp_arena);
+    bool split = false;
+    for (size_t p = 0; p < num_parts; ++p) {
+        const md_urange_t r = md_system_part_residue_range(sys, p);
+        first_of[p] = (int32_t)(md_array_size(offset) - 1);
+        bool holds_core = false;
+        for (uint32_t c = r.beg; c < r.end && !holds_core; ++c) holds_core = core[c] != 0;
+        if (!holds_core || md_part_kind_is_polymer(md_system_part_kind(sys, p))) {
+            md_array_push(offset, r.end, temp_arena);
+            md_array_push(type, sys->part.type_idx[p], temp_arena);
+            md_array_push(strand, md_system_part_strand(sys, p), temp_arena);
+            continue;
+        }
+        uint32_t beg = r.beg;
+        for (uint32_t c = r.beg + 1; c <= r.end; ++c) {
+            const bool cut = c == r.end || ((sugar[c] && !core[c]) != (sugar[c - 1] && !core[c - 1]));
+            if (!cut) continue;
+            const md_urange_t piece = { beg, c };
+            const bool whole = piece.beg == r.beg && piece.end == r.end;
+            md_array_push(offset, c, temp_arena);
+            md_array_push(type, whole ? sys->part.type_idx[p] : find_inferred_part_type(&sys->part.type, sys, piece, md_system_derived_alloc(sys)), temp_arena);
+            md_array_push(strand, -1, temp_arena);
+            split |= !whole;
+            beg = c;
+        }
+    }
+
+    if (split) {
+        md_allocator_i* alloc = md_system_derived_alloc(sys);
+        const size_t count = md_array_size(type);
+        md_array_resize(sys->part.res_offset, count + 1, alloc);
+        md_array_resize(sys->part.type_idx, count, alloc);
+        md_array_resize(sys->part.strand, count, alloc);
+        md_memcpy(sys->part.res_offset, offset, sizeof(uint32_t) * (count + 1));
+        md_memcpy(sys->part.type_idx, type, sizeof(md_part_type_idx_t) * count);
+        md_memcpy(sys->part.strand, strand, sizeof(int32_t) * count);
+        sys->part.count = count;
+        // The backbones are of polymer parts, never split: their indices move
+        for (size_t i = 0; i < sys->protein_backbone.range.count; ++i) {
+            const md_part_idx_t p = sys->protein_backbone.range.part_idx[i];
+            if (p >= 0 && (size_t)p < num_parts) sys->protein_backbone.range.part_idx[i] = first_of[p];
+        }
+        for (size_t i = 0; i < sys->nucleic_backbone.range.count; ++i) {
+            const md_part_idx_t p = sys->nucleic_backbone.range.part_idx[i];
+            if (p >= 0 && (size_t)p < num_parts) sys->nucleic_backbone.range.part_idx[i] = first_of[p];
+        }
+        md_system_topology_changed(sys);
+    }
+    md_temp_end(temp);
 }
 
 // The molecules (md_molecule_data_t) are the connected components of the bond graph, joined where the bonds do not
@@ -554,26 +651,6 @@ static md_array(md_atom_pair_t) synthesize_hierarchy_links(const md_system_t* sy
     return links;
 }
 
-// The atoms which join two residues of a polymer chain over a gap: the C and N of a peptide bond, the O3' and P of a
-// phosphodiester bond (the O5' where the second has no phosphate: the 5' end of a strand, a phosphate not modelled),
-// else the last atom of the first and the first of the second. Never an atom the residues do not have.
-static md_atom_pair_t chain_gap_link(const md_system_t* sys, size_t res_idx) {
-    const md_urange_t range_a = md_system_residue_atom_range(sys, res_idx);
-    const md_urange_t range_b = md_system_residue_atom_range(sys, res_idx + 1);
-    md_atom_pair_t pair = {{ (int32_t)range_a.end - 1, (int32_t)range_b.beg }};
-    md_amino_acid_atoms_t aa_a, aa_b;
-    md_nucleic_acid_atoms_t na_a, na_b;
-    if (mdi_residue_amino_acid_atoms(&aa_a, sys, range_a) && mdi_residue_amino_acid_atoms(&aa_b, sys, range_b)) {
-        if (aa_a.c >= 0) pair.idx[0] = aa_a.c;
-        if (aa_b.n >= 0) pair.idx[1] = aa_b.n;
-    } else if (mdi_residue_nucleotide_atoms(&na_a, sys, range_a) && mdi_residue_nucleotide_atoms(&na_b, sys, range_b)) {
-        if (na_a.o3 >= 0) pair.idx[0] = na_a.o3;
-        if (na_b.p >= 0) pair.idx[1] = na_b.p;
-        else if (na_b.o5 >= 0) pair.idx[1] = na_b.o5;
-    }
-    return pair;
-}
-
 // The links which make a molecule whole where its bonds leave it in pieces (see md_molecule_data_t). The atoms of a
 // residue are of one molecule: an atom which no bond reaches (the virtual site of a TIP4P water, an ion a file names
 // with the residue it sits in) is linked to the first heavy atom of its residue. The residues of a polymer chain are of
@@ -611,39 +688,46 @@ static md_array(md_atom_pair_t) synthesize_molecule_links(const md_system_t* sys
         }
     }
 
-    for (size_t p = 0; p < sys->part.count; ++p) {
-        if (!md_part_kind_is_polymer(md_system_part_kind(sys, p))) continue;
-        const md_urange_t residues = md_system_part_residue_range(sys, p);
-        for (uint32_t ci = residues.beg; ci + 1 < residues.end; ++ci) {
-            const md_urange_t ra = md_system_residue_atom_range(sys, ci);
-            const md_urange_t rb = md_system_residue_atom_range(sys, ci + 1);
-            if (ra.beg >= ra.end || rb.beg >= rb.end || rb.end > atom_count) continue;
-            if (uf_find(set, (int32_t)ra.beg) == uf_find(set, (int32_t)rb.beg)) continue;
-            const md_atom_pair_t pair = chain_gap_link(sys, ci);
-            MD_ASSERT(pair.idx[0] >= 0 && pair.idx[1] >= 0);
-            uf_union(set, pair.idx[0], pair.idx[1]);
-            md_array_push(links, pair, alloc);
-        }
+    // Over the breaks of the chains (CHAIN BREAKS in md_backbone.h), and the residues of a strand of beads without bonds
+    // (md_part_infer joins them by their numbering)
+    for (size_t ci = 0; ci + 1 < sys->residue.count; ++ci) {
+        const bool gap = md_system_residue_flags(sys, ci) & MD_RESIDUE_FLAG_BREAK_AFTER;
+        const md_part_idx_t part = md_system_part_find_by_residue_idx(sys, ci);
+        const bool strand = part >= 0 && part == md_system_part_find_by_residue_idx(sys, ci + 1) && md_part_kind_is_polymer(md_system_part_kind(sys, (size_t)part));
+        if (!gap && !strand) continue;
+        const md_urange_t ra = md_system_residue_atom_range(sys, ci);
+        const md_urange_t rb = md_system_residue_atom_range(sys, ci + 1);
+        if (ra.beg >= ra.end || rb.beg >= rb.end || rb.end > atom_count) continue;
+        if (uf_find(set, (int32_t)ra.beg) == uf_find(set, (int32_t)rb.beg)) continue;
+        const md_atom_pair_t pair = mdi_chain_gap_link(sys, ci);
+        MD_ASSERT(pair.idx[0] >= 0 && pair.idx[1] >= 0);
+        uf_union(set, pair.idx[0], pair.idx[1]);
+        md_array_push(links, pair, alloc);
     }
     link_topology_molecules(sys, set, &links, alloc);
     return links;
 }
 
-// The name of an inferred molecule type: what its parts are ("peptide + NAG-NAG"), or its formula where it has no parts
-// (an XYZ file), C and H first and the other elements by symbol
+// The name of an inferred molecule type: what its parts are ("peptide + NAG-NAG"), a strand once whatever its segments,
+// or its formula where it has no parts (an XYZ file), C and H first and the other elements by symbol
 static void molecule_type_name(char* buf, size_t cap, const md_system_t* sys, const md_part_idx_t* parts, size_t num_parts, const md_molecule_t* mol) {
     MD_ASSERT(cap > 0);
     buf[0] = '\0';
     int len = 0;
     if (num_parts > 0) {
         const size_t MAX_SHOWN = 3;
-        for (size_t i = 0; i < num_parts && i < MAX_SHOWN; ++i) {
+        size_t num_items = 0;
+        for (size_t i = 0; i < num_parts; ++i) {
+            // A segment of the strand of the one before is no item of its own
+            const int32_t strand = md_system_part_strand(sys, (size_t)parts[i]);
+            if (i > 0 && strand >= 0 && strand == md_system_part_strand(sys, (size_t)parts[i - 1])) continue;
+            if (num_items++ >= MAX_SHOWN) continue;
             const md_str_t desc = md_system_part_type_description(sys, (size_t)md_system_part_type_idx(sys, (size_t)parts[i]));
-            len += md_snprintf(buf + len, cap - len, "%s" MD_STR_FMT, i > 0 ? " + " : "", MD_STR_ARG(desc));
+            len += md_snprintf(buf + len, cap - len, "%s" MD_STR_FMT, num_items > 1 ? " + " : "", MD_STR_ARG(desc));
             len = MD_MIN(len, (int)cap - 1);
         }
-        if (num_parts > MAX_SHOWN) {
-            len += md_snprintf(buf + len, cap - len, " + %zu more", num_parts - MAX_SHOWN);
+        if (num_items > MAX_SHOWN) {
+            len += md_snprintf(buf + len, cap - len, " + %zu more", num_items - MAX_SHOWN);
         }
         return;
     }
