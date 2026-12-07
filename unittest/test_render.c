@@ -7538,33 +7538,44 @@ UTEST(render, culling_and_compute_raster_change_nothing) {
     md_render_frame_t f = frame_of(W, H, make_camera(&c), d.b, 2);
     md_render_debug_view(fx.view, 0, 4.0f);
     md_render_stats_t st;
-    /* First raster: no pyramid yet, so nothing is occluded in phase 1 */
+    /* First raster: no visible set yet, so phase 1 draws nothing and phase 2
+       everything (nothing drawn before it to occlude) */
     ASSERT_TRUE(md_render_view_draw(fx.gfx, fx.view, &f, NULL));
     md_gpu_stream_sync(fx.gfx);
     ASSERT_TRUE(md_render_view_stats(fx.view, &st));
     EXPECT_EQ((uint64_t)(d.n_sph + d.n_cap), st.elements);
-    EXPECT_EQ(0u, st.occlusion_retested);
-    if (info.atomic_int64_min_max) EXPECT_GT(st.compute[0], 0u);
+    EXPECT_EQ(0u, st.visible_set);
+    EXPECT_EQ(0u, st.hardware[0] + st.compute[0]);
+    if (info.atomic_int64_min_max) EXPECT_GT(st.compute[1], 0u);
     int covered = 0;
     EXPECT_EQ(0, compare_views(&fx, fx.view, ref, W, H, &covered));
     EXPECT_GT(covered, (int)(W * H / 2));
 
-    /* Second raster of the same scene (the positions announced as changed):
-       phase 1 culls against the first raster's pyramid */
+    /* Second and third rasters of the same scene (the positions announced as
+       changed): the set the first made is everything it drew, on trial; the
+       second keeps what phase 1's pyramid does not occlude, and the third
+       draws that in phase 1 and nothing in phase 2. This scene's clusters
+       are runs of 64, rows across the stack, each seen through some gap in
+       the wall: the cluster level culls few of them, and the elements of a
+       cluster in the set are drawn without a test of their own. (The tiles
+       below cull.) */
+    f.content[MD_RENDER_CONTENT_GEOMETRY]++;
+    ASSERT_TRUE(md_render_view_draw(fx.gfx, fx.view, &f, NULL));
     f.content[MD_RENDER_CONTENT_GEOMETRY]++;
     ASSERT_TRUE(md_render_view_draw(fx.gfx, fx.view, &f, NULL));
     md_gpu_stream_sync(fx.gfx);
     ASSERT_TRUE(md_render_view_stats(fx.view, &st));
-    EXPECT_EQ(2u, st.raster);
+    EXPECT_EQ(3u, st.raster);
+    EXPECT_GT(st.visible_set, 0u);
     EXPECT_TRUE(st.refitted);                             /* the geometry was announced as changed */
-    EXPECT_GT(st.occluded, (d.n_sph + d.n_cap) / 5);       /* much of a 12-deep stack (elements up to 2 px are drawn, not tested) */
+    EXPECT_EQ(0u, st.hardware[1] + st.compute[1]);
     EXPECT_EQ(st.elements, (uint64_t)st.hidden + st.outside + st.occluded + st.hardware[0] + st.hardware[1] + st.compute[0] + st.compute[1]);
     EXPECT_EQ(0, compare_views(&fx, fx.view, ref, W, H, &covered));
-    printf("    elements %llu: outside %u, occluded %u (retested %u), hardware %u + %u, compute %u + %u\n",
-           (unsigned long long)st.elements, st.outside, st.occluded, st.occlusion_retested, st.hardware[0], st.hardware[1], st.compute[0], st.compute[1]);
+    printf("    elements %llu: outside %u, occluded %u (set %u clusters), hardware %u + %u, compute %u + %u\n",
+           (unsigned long long)st.elements, st.outside, st.occluded, st.visible_set, st.hardware[0], st.hardware[1], st.compute[0], st.compute[1]);
 
-    /* The camera moves: the old pyramid is wrong for it. Phase 2 must recover
-       everything phase 1 culled wrongly. */
+    /* The camera moves: the old set is wrong for it. Phase 2 must find
+       everything visible now that it did not hold. */
     md_render_camera_t moved = make_camera(&c);
     moved.view[12] = 2.5f;       /* translate x */
     moved.view[13] = -1.0f;
@@ -7577,7 +7588,7 @@ UTEST(render, culling_and_compute_raster_change_nothing) {
     EXPECT_GT(st.hardware[1] + st.compute[1], 0u);         /* phase 2 found some */
     EXPECT_FALSE(st.refitted);                             /* only the camera moved: bounds kept */
     EXPECT_EQ(0, compare_views(&fx, fx.view, ref, W, H, &covered));
-    printf("    moved:  occluded %u (retested %u), phase 2 drew %u + %u\n", st.occluded, st.occlusion_retested, st.hardware[1], st.compute[1]);
+    printf("    moved:  occluded %u (set %u clusters), phase 2 drew %u + %u\n", st.occluded, st.visible_set, st.hardware[1], st.compute[1]);
 
     /* Explicit clusters over the same spheres, compact this time: 4 x 4 tiles
        of each layer, through an index that orders the spheres tile by tile.
@@ -7599,9 +7610,11 @@ UTEST(render, culling_and_compute_raster_change_nothing) {
         bc[0].cluster_offset = C;
         bc[0].cluster_count  = nc;
         f.batches = bc;
-        ASSERT_TRUE(md_render_view_draw(fx.gfx, fx.view, &f, NULL));     /* new clusters: a refit */
+        ASSERT_TRUE(md_render_view_draw(fx.gfx, fx.view, &f, NULL));     /* new clusters: a refit, the set cleared */
         f.content[MD_RENDER_CONTENT_GEOMETRY]++;
-        ASSERT_TRUE(md_render_view_draw(fx.gfx, fx.view, &f, NULL));     /* with the pyramid */
+        ASSERT_TRUE(md_render_view_draw(fx.gfx, fx.view, &f, NULL));     /* the set: what the first drew */
+        f.content[MD_RENDER_CONTENT_GEOMETRY]++;
+        ASSERT_TRUE(md_render_view_draw(fx.gfx, fx.view, &f, NULL));     /* the set: what is visible */
         md_gpu_stream_sync(fx.gfx);
         ASSERT_TRUE(md_render_view_stats(fx.view, &st));
         EXPECT_EQ(nc + (d.n_cap + 63) / 64, st.clusters);
@@ -7616,20 +7629,24 @@ UTEST(render, culling_and_compute_raster_change_nothing) {
     }
 
     /* Every element tested for occlusion, the tiny ones too (md_render
-       leaves those up to 2 px to its depth test by default): the same image,
-       more occluded */
+       leaves those up to 2 px to its depth test by default): the same image.
+       The elements tested are phase 2's, of clusters the set did not hold:
+       here, after three rasters still, a step aside (few, of these rows). */
     {
-        md_render_debug_occlusion(2.0f, 0.0f);
+        md_render_debug_occlusion(0.0f);
         md_render_view_t vo = md_render_view_create(fx.r, "every element tested");
         md_render_frame_t fo = frame_of(W, H, make_camera(&c), d.b, 2);
         md_render_debug_view(vo, 0, 4.0f);
-        ASSERT_TRUE(md_render_view_draw(fx.gfx, vo, &fo, NULL));
-        fo.content[MD_RENDER_CONTENT_GEOMETRY]++;
+        for (int k = 0; k < 3; ++k) {
+            fo.content[MD_RENDER_CONTENT_GEOMETRY]++;
+            ASSERT_TRUE(md_render_view_draw(fx.gfx, vo, &fo, NULL));
+        }
+        fo.camera = moved;
         ASSERT_TRUE(md_render_view_draw(fx.gfx, vo, &fo, NULL));
         md_gpu_stream_sync(fx.gfx);
         md_render_stats_t so;
         ASSERT_TRUE(md_render_view_stats(vo, &so));
-        EXPECT_GT(so.occluded, (d.n_sph + d.n_cap) / 4);
+        EXPECT_EQ(so.elements, (uint64_t)so.hidden + so.outside + so.occluded + so.hardware[0] + so.hardware[1] + so.compute[0] + so.compute[1]);
         md_render_view_t ro = md_render_view_create(fx.r, "its reference");
         md_render_frame_t fro = fo;
         md_render_debug_view(ro, MD_RENDER_DEBUG_NO_OCCLUSION | MD_RENDER_DEBUG_NO_COMPUTE_RASTER, 0.0f);
@@ -7637,7 +7654,7 @@ UTEST(render, culling_and_compute_raster_change_nothing) {
         EXPECT_EQ(0, compare_views(&fx, vo, ro, W, H, &covered));
         md_render_view_destroy(fx.gfx, vo);
         md_render_view_destroy(fx.gfx, ro);
-        md_render_debug_occlusion(2.0f, 2.0f);
+        md_render_debug_occlusion(2.0f);
     }
 
     /* Jittered: the compute raster tests only the pixels the jittered shape
@@ -7686,14 +7703,11 @@ UTEST(render, culling_and_compute_raster_change_nothing) {
 }
 
 /* Occlusion under a jitter (TAA): rasters that differ only by their subpixel
-   offset sample the pixels elsewhere, so a sample can meet a sphere behind a
-   gap between the last raster's samples, which its pyramid alone would have
-   phase 1 cull, leaving a hole in this raster's pyramid through which phase
-   2 takes everything behind. The pyramid of such rasters keeps the farthest
-   depth of them all (build_hiz): once a still view has had every offset of
-   its sequence, phase 1 finds everything it draws, and phase 2 nothing. A
-   change of camera starts the pyramid again: after a sequence, a view moved
-   culls exactly as one that was always there. */
+   offset sample the pixels elsewhere. Phase 1 draws the visible set, which a
+   jitter does not change; phase 2 tests against that raster's own pyramid.
+   Once a still view has had every offset of its sequence, phase 1 draws
+   everything and phase 2 nothing. After a sequence, a view moved here culls
+   exactly as one that was always here. */
 typedef struct slab_t { md_render_batch_t b; uint32_t n, nc; } slab_t;
 
 /* a slab of NX x NY x NZ overlapping spheres about 3 px across, in clusters of
@@ -7773,7 +7787,7 @@ UTEST(render, occlusion_under_jitter) {
     EXPECT_EQ(0u, expanded2);
     EXPECT_GT(st.occluded, sl.n / 2);
     EXPECT_GT(st.clusters_occluded, sl.nc / 4);
-    printf("    still: occluded %u (retested %u), drawn %u + %u, clusters expanded %u + %u, occluded %u\n", st.occluded, st.occlusion_retested,
+    printf("    still: occluded %u (set %u clusters), drawn %u + %u, clusters expanded %u + %u, occluded %u\n", st.occluded, st.visible_set,
            st.hardware[0] + st.compute[0], st.hardware[1] + st.compute[1], st.clusters_expanded[0], st.clusters_expanded[1], st.clusters_occluded);
 
     /* the same image as without culling, at the same offset */
@@ -7793,13 +7807,13 @@ UTEST(render, occlusion_under_jitter) {
     fa.camera = aside;
     for (int k = 0; k < 4; ++k) { jitter_k(&fa, k); ASSERT_TRUE(raster_stats(&fx, moved, &fa, &st)); }
     md_render_stats_t sm, sh;
-    for (int k = 0; k < 8; ++k) {
+    for (int k = 0; k < 16; ++k) {                 /* past the set's keep of what it no longer sees (VIS_KEEP) */
         jitter_k(&f, k);
         ASSERT_TRUE(raster_stats(&fx, moved, &f, &sm));
         ASSERT_TRUE(raster_stats(&fx, here, &f, &sh));
     }
     EXPECT_EQ(sh.occluded, sm.occluded);
-    EXPECT_EQ(sh.occlusion_retested, sm.occlusion_retested);
+    EXPECT_EQ(sh.visible_set, sm.visible_set);
     EXPECT_EQ(sh.hardware[0] + sh.compute[0], sm.hardware[0] + sm.compute[0]);
     EXPECT_EQ(0u, sm.hardware[1] + sm.compute[1]);
     EXPECT_EQ(sh.clusters_expanded[0], sm.clusters_expanded[0]);

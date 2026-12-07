@@ -30,7 +30,7 @@ typedef struct gpu_view_t {
     float         small_px;
     uint32_t      total_clusters, total_cluster_work, refit_mode;
     float         jitter_px;        /* how far this raster's jitter moves the image: max |jx|, |jy| */
-    float         occl_margin;      /* phase 1: occluded only when nearer by this many radii too */
+    float         _vpad7;
     float         occl_min_px;      /* elements no wider are not tested for occlusion (clusters are) */
     uint32_t      dbg_probe;      /* md_render_debug_raster_probe */
     uint32_t      spl_group;      /* md_render_debug_spline_group */
@@ -40,23 +40,14 @@ typedef struct gpu_view_t {
 } gpu_view_t;
 _Static_assert(sizeof(gpu_view_t) == 624, "ViewData mirror");
 
-/* Occlusion settings, measured on the M4 at 10M atoms (camera moving):
-   - Elements no wider than occl_min_px pixels are not tested one by one
-     (their clusters are). Testing one costs about what drawing it does, and
-     a tiny element rejected against the previous raster's pyramid leaves a
-     hole in phase 1's: one uncovered pixel and the farthest-depth pyramid
-     occludes nothing above it, so phase 2 let through everything behind.
-     Far spacefill 5.4 -> 3.3 ms (phase 2's clusters 110k -> 1.5k); licorice
-     14.8 -> 14.4 moving, 16.8 -> 17.6 still; near unchanged.
-   - Phase 1's test passes what is nearer than the pyramid by fewer than
-     occl_margin radii: elements just behind the front surface draw in phase
-     1, for the same holes. Far 6.2 -> 5.4 ms, near 4.9 -> 4.5 (before the
-     size threshold; beyond 2 radii nothing more).
-   Settable for md_render_bench's experiments (declared there, not in the
-   header). */
-static float g_occl_margin = 2.0f;
+/* Occlusion: elements no wider than occl_min_px pixels are not tested one by
+   one (their clusters are): testing one costs about what drawing it does.
+   Measured on the M4 at 10M atoms when phase 1 still tested against the
+   previous raster's pyramid (far spacefill 5.4 -> 3.3 ms; licorice 14.8 ->
+   14.4 moving, 16.8 -> 17.6 still); to be measured again with the visible
+   set. Settable for md_render_bench's experiments (md_render_debug.h). */
 static float g_occl_min_px = 2.0f;
-void md_render_debug_occlusion(float margin_radii, float min_px) { g_occl_margin = margin_radii; g_occl_min_px = min_px; }
+void md_render_debug_occlusion(float min_px) { g_occl_min_px = min_px; }
 
 /* A probe of the rasters' costs (md_render_debug.h): 1, the spline and
    polygon fragments skip their hit and keep the proxy's depth (what the
@@ -204,7 +195,7 @@ typedef struct gpu_args_t {
 _Static_assert(sizeof(gpu_args_t) == 800, "Args mirror");
 
 typedef struct gpu_lists_t {
-    md_gpu_addr_t cvis, cocc, cst, hw0, hw1, st0, st1, small, occ, counters, vis64, hw2, st2, hw3, st3;
+    md_gpu_addr_t cvis, cst, hw0, hw1, st0, st1, small, counters, vis64, hw2, st2, hw3, st3;
     md_gpu_addr_t hw2b;             /* per hw2 entry, its spline part's record: box, part, pieces' cuts: 20 float4 (SPLINE_RECORD) */
     md_gpu_addr_t hw2g;             /* boxes of groups of the parts' pieces: record << 4 | group, 16 at most a part */
     md_gpu_addr_t tiles;            /* the resolve's 8 x 8 tiles with spline pixels, then those with polygons */
@@ -222,21 +213,24 @@ typedef struct gpu_lists_t {
     uint32_t      sect_cap, _spad;  /* sections hw2s holds */
     md_gpu_addr_t hw2f;             /* the boxes of the parts whose sections hw2s did not hold, as hw2g */
     md_gpu_addr_t cr;               /* blocks of 64 elements of clusters small on screen, for raster_clusters (8 bytes) */
+    md_gpu_addr_t vbits, vin, vout; /* the visible set (vis_mem): an age per cluster work item (4 bits); the last raster's list, this one's */
+    md_gpu_addr_t vin_n, vout_n;    /* their counts, each followed by a grid of a thread an entry (uint4) */
+    uint32_t      vis_cap, _vpad;   /* entries vin and vout each hold */
     md_gpu_addr_t caps;             /* uint32 [L_COUNT]: the entries each list holds (after this in lists_buf);
                                        an append past them is lost, its count kept */
 } gpu_lists_t;
 
 /* The lists (gpu_lists_t.caps; md_render.slang's L_*), in ensure_lists' order */
-enum { L_CVIS, L_COCC, L_CST, L_HW0, L_HW1, L_ST0, L_ST1, L_SMALL, L_OCC, L_HW2, L_ST2, L_HW3, L_ST3, L_HW2B, L_HW2G, L_TILES,
+enum { L_CVIS, L_CST, L_HW0, L_HW1, L_ST0, L_ST1, L_SMALL, L_HW2, L_ST2, L_HW3, L_ST3, L_HW2B, L_HW2G, L_TILES,
        L_HW4, L_ST4, L_TR0, L_TR1, L_TR4, L_HW2F, L_CR, L_COUNT };
 
 /* counters[] (md_render.slang C_*) */
 enum {
-    C_HW1 = 0, C_HW2 = 2, C_ST = 4, C_SMALL1 = 6, C_SMALL2 = 7, C_OCC = 8,
+    C_HW1 = 0, C_HW2 = 2, C_ST = 4, C_SMALL1 = 6, C_SMALL2 = 7,
     C_HIDDEN = 9, C_OUTSIDE = 10, C_OCCLUDED = 11,
-    C_CVIS1 = 12, C_CVIS2 = 13, C_COCC = 14, C_CST = 15,
-    C_CMD = 16, C_STCMD = 32, C_GRID_SMALL = 40, C_GRID_OCC = 48,
-    C_GRID_CVIS = 52, C_GRID_COCC = 60, C_GRID_CST = 64, C_CL_VIS = 72, C_CL_OCC = 74,
+    C_CVIS1 = 12, C_CVIS2 = 13, C_CST = 15,
+    C_CMD = 16, C_STCMD = 32, C_GRID_SMALL = 40,
+    C_GRID_CVIS = 52, C_GRID_CST = 64, C_CL_VIS = 72, C_CL_OCC = 74,
     C_ICMD = 80,      /* md_gpu_draw_indexed_cmd_t: capsules, phase 1 and 2: 80..89 */
     C_STICMD = 90,    /* the state list's capsules: 90..94 */
     C_LOD = 95,       /* elements dropped by their batch's fade */
@@ -265,7 +259,9 @@ enum {
     C_CR1 = 872, C_CR2 = 873,       /* blocks of the clusters small on screen (Lists.cr): phase 1, 2 (with retests) */
     C_CRE1 = 874, C_CRE2 = 875,     /* their elements drawn: phase 1, 2 */
     C_GRID_CR = 876,                /* raster_clusters' grid [phase - 1]: 876, 880 */
-    C_COUNT = 884,
+    C_VNEW = 884,                   /* this raster's visible set (vout), as asked for */
+    C_VSET = 885,                   /* the last raster's, phase 1 drew from */
+    C_COUNT = 888,
 };
 #define IMPLICIT_CLUSTER 64u
 #define CTR(v, i) ((v)->counters + (md_gpu_addr_t)(i) * 4u)
@@ -675,14 +671,18 @@ struct md_render_view {
     size_t              bounds_cap;
     bool                bounds_valid;      /* of the last raster's geometry   */
     bool                state_lists_ok;    /* hold the current state bits     */
-    /* Depth pyramids: hiz the previous raster's, which phase 1 tests against;
-       hiz_cur this raster's after phase 1, which phase 2 tests against;
-       hiz_test the one the cull reads now (one of the two). While the rasters
-       differ only by their jitter, hiz keeps the farthest depth of all of
-       them (build_hiz). */
-    md_gpu_texture_t    hiz, hiz_cur, hiz_test;
+    /* The depth pyramid of phase 1's raster, which phase 2 tests against */
+    md_gpu_texture_t    hiz;
     uint32_t            hiz_w, hiz_h, hiz_levels;
-    bool                hiz_ok;            /* holds the last raster            */
+    /* The visible set (cull_clusters), kept from raster to raster in vis_mem: a header of two uint4 (each list's
+       count and grid, at 0 and 16), the ages (4 bits a cluster; vis_words of them), then the two lists of vis_cap entries (+1
+       spare), the last raster's the one vis_parity names. It holds for the batches whose keys, kinds, counts,
+       clusters and instances vis_sig sums up; vis_seen: the most a raster asked to put in it. */
+    md_gpu_addr_t       vis_mem;
+    size_t              vis_mem_cap;
+    uint32_t            vis_words, vis_cap, vis_parity;
+    uint64_t            vis_sig, vis_seen;
+    bool                vis_ok;
     uint32_t            raster_count;
     bool                moved;          /* of the latest raster: md_render_targets_t.moved */
 
@@ -758,7 +758,7 @@ void md_render_view_destroy(md_gpu_stream_t s, md_render_view_t v) {
     if (v->kbuf)      md_gpu_free(s, v->kbuf);
     if (v->layer_mem) md_gpu_free(s, v->layer_mem);
     if (v->hiz)       md_gpu_texture_destroy(v->hiz);
-    if (v->hiz_cur)   md_gpu_texture_destroy(v->hiz_cur);
+    if (v->vis_mem)   md_gpu_free(s, v->vis_mem);
     for (uint32_t i = 0; i < STAT_SLOTS; ++i) if (v->stats[i].host.gpu) md_gpu_free(s, v->stats[i].host.gpu);
     for (uint32_t i = 0; i < PICK_SLOTS; ++i) free_pick(v, s, &v->picks[i]);
     if (v->batches)      md_free(a, v->batches, v->batch_cap * sizeof(md_render_batch_t));
@@ -1637,7 +1637,7 @@ static gpu_args_t base_args(const md_render_view_t v) {
     a.width   = v->width;
     a.height  = v->height;
     a.lists   = v->lists_buf;
-    if (v->hiz_test) a.hiz = md_gpu_texture_sampled(v->hiz_test);
+    if (v->hiz) a.hiz = md_gpu_texture_sampled(v->hiz);
     return a;
 }
 
@@ -1685,14 +1685,12 @@ static uint64_t list_cap_for(uint64_t worst, uint64_t seen, uint64_t bytes, uint
 static void list_needs(uint64_t out[L_COUNT], const uint32_t* c) {
     memset(out, 0, sizeof(uint64_t) * L_COUNT);
     out[L_CVIS]  = (uint64_t)c[C_CVIS1] + c[C_CVIS2];
-    out[L_COCC]  = c[C_COCC];
     out[L_CST]   = c[C_CST];
     out[L_HW0]   = (uint64_t)c[C_HW1] + c[C_HW2];
     out[L_HW1]   = (uint64_t)c[C_HW1 + 1] + c[C_HW2 + 1];
     out[L_ST0]   = c[C_ST];
     out[L_ST1]   = c[C_ST + 1];
     out[L_SMALL] = (uint64_t)c[C_SMALL1] + c[C_SMALL2];
-    out[L_OCC]   = c[C_OCC];
     out[L_HW2]   = (uint64_t)c[C_HWS1] + c[C_HWS2];
     out[L_ST2]   = c[C_STS];
     out[L_HW3]   = (uint64_t)c[C_HWP1] + c[C_HWP2];
@@ -1716,6 +1714,7 @@ static bool lists_poll(md_render_view_t v) {
         if (!v->stats[i].host.cpu || !md_gpu_sync_is_complete(v->stats[i].sync)) continue;
         const uint32_t* c = (const uint32_t*)v->stats[i].host.cpu;
         if (c[C_SECT] > v->sect_need) v->sect_need = c[C_SECT];
+        if (c[C_VNEW] > v->vis_seen)  v->vis_seen  = c[C_VNEW];
         uint64_t need[L_COUNT];
         list_needs(need, c);
         for (int k = 0; k < L_COUNT; ++k) if (need[k] > v->list_seen[k]) v->list_seen[k] = need[k];
@@ -1725,15 +1724,52 @@ static bool lists_poll(md_render_view_t v) {
     return shrt;
 }
 
+/* The visible set's memory (vis_mem): kept from raster to raster while the
+   cluster work it indexes is the same (the batches' keys, kinds, counts,
+   clusters and instances), else cleared, as it is when made or moved (it
+   grows as a raster asks for more, as the lists do) and after rasters
+   without occlusion. Cleared, phase 1 draws nothing and phase 2 takes
+   everything it does not find occluded behind nothing: a raster then is as
+   one without occlusion, and the next has the set. */
+static bool ensure_vis(md_gpu_stream_t s, md_render_view_t v, const md_render_frame_t* f, uint64_t cwork) {
+    uint64_t sig = 1469598103934665603ull;
+    #define MIX(x) do { sig ^= (uint64_t)(x); sig *= 1099511628211ull; } while (0)
+    for (uint32_t i = 0; i < f->batch_count; ++i) {
+        const md_render_batch_t* b = &f->batches[i];
+        MIX(b->key); MIX(b->kind); MIX(b->count); MIX(batch_clusters(b)); MIX(instance_count(b));
+    }
+    #undef MIX
+    const uint32_t words = (uint32_t)((cwork + 7u) / 8u) + 8u;       /* 4 bits a cluster; and the words a group past the end writes */
+    uint64_t mx;
+    uint64_t cap = list_cap_for(cwork, v->vis_seen, 4u, (uint64_t)v->width * v->height, 0xFFFFFFFEu, &mx);
+    if (cap < v->vis_cap && words == v->vis_words) cap = v->vis_cap;      /* never smaller while it holds */
+    bool reset = !v->vis_ok || sig != v->vis_sig || words != v->vis_words || cap != v->vis_cap;
+    if (words != v->vis_words || cap != v->vis_cap) {
+        const size_t bytes = 256u + (size_t)align_addr((md_gpu_addr_t)words * 4u) + 2u * (size_t)align_addr((cap + 1u) * 4u);
+        if (!gpu_realloc_exact(s, &v->vis_mem, &v->vis_mem_cap, bytes)) return false;
+        v->vis_words = words;
+        v->vis_cap   = (uint32_t)cap;
+    }
+    if (reset) {
+        /* the counts and grids 0, every age 15: none in the set */
+        if (!md_gpu_memset(s, v->vis_mem, 0, 256u)) return false;
+        if (!md_gpu_memset(s, v->vis_mem + 256u, 0xFF, (size_t)words * 4u)) return false;
+        v->vis_sig    = sig;
+        v->vis_parity = 0;
+        v->vis_ok     = true;
+    }
+    return true;
+}
+
 static bool ensure_lists(md_gpu_stream_t s, md_render_view_t v, const uint64_t work[HW_KINDS], uint64_t cwork, uint64_t blocks, bool compute,
                          const uint64_t trw[3], uint32_t kbuf_k) {
     const uint64_t tot = work[0] + work[1];
     /* Cluster entries are 8 bytes, element entries 4 (a global work index).
-       Triangles are retested (occ) but never small */
+       Triangles are never small */
     const uint64_t tiles = (uint64_t)((v->width + 7u) / 8u) * ((v->height + 7u) / 8u);
-    const uint64_t worst[L_COUNT] = { cwork, cwork, cwork, work[0], work[1], work[0], work[1], tot, tot + work[4], work[2], work[2], work[3], work[3], work[2], 16u * work[2],
-                                      (work[2] || work[3]) ? 2u * tiles : 0u, work[4], work[4], trw[0], trw[1], trw[2], 16u * work[2], compute ? 2u * blocks : 0u };
-    const uint32_t esize[L_COUNT] = { 8, 8, 8, 4, 4, 4, 4, 4, 4, 4, 4, 4, 4, 320, 4, 4, 4, 4, 4, 4, 4, 4, 8 };   /* SPLINE_RECORD float4; spline_pieces' 16 */
+    const uint64_t worst[L_COUNT] = { cwork, cwork, work[0], work[1], work[0], work[1], tot, work[2], work[2], work[3], work[3], work[2], 16u * work[2],
+                                      (work[2] || work[3]) ? 2u * tiles : 0u, work[4], work[4], trw[0], trw[1], trw[2], 16u * work[2], compute ? blocks : 0u };
+    const uint32_t esize[L_COUNT] = { 8, 8, 4, 4, 4, 4, 4, 4, 4, 4, 4, 320, 4, 4, 4, 4, 4, 4, 4, 4, 8 };   /* SPLINE_RECORD float4; spline_pieces' 16 */
     const uint64_t npx = (uint64_t)v->width * v->height;
     uint64_t sizes[L_COUNT], mx[L_COUNT];
     for (int i = 0; i < L_COUNT; ++i) {
@@ -1753,7 +1789,7 @@ static bool ensure_lists(md_gpu_stream_t s, md_render_view_t v, const uint64_t w
     memset(&l, 0, sizeof(l));
     uint32_t caps[L_COUNT];
     md_gpu_addr_t o = v->list_mem;
-    md_gpu_addr_t* dst[L_COUNT] = { &l.cvis, &l.cocc, &l.cst, &l.hw0, &l.hw1, &l.st0, &l.st1, &l.small, &l.occ, &l.hw2, &l.st2, &l.hw3, &l.st3, &l.hw2b, &l.hw2g, &l.tiles, &l.hw4, &l.st4,
+    md_gpu_addr_t* dst[L_COUNT] = { &l.cvis, &l.cst, &l.hw0, &l.hw1, &l.st0, &l.st1, &l.small, &l.hw2, &l.st2, &l.hw3, &l.st3, &l.hw2b, &l.hw2g, &l.tiles, &l.hw4, &l.st4,
                                     &l.tr0, &l.tr1, &l.tr4, &l.hw2f, &l.cr };
     for (int i = 0; i < L_COUNT; ++i) {
         *dst[i] = o;
@@ -1762,6 +1798,18 @@ static bool ensure_lists(md_gpu_stream_t s, md_render_view_t v, const uint64_t w
         v->list_max[i] = (uint32_t)mx[i];
     }
     l.tiles_cap = (uint32_t)sizes[L_TILES];
+    /* the visible set (ensure_vis): the last raster's list in, this one's out */
+    {
+        const md_gpu_addr_t bits = v->vis_mem + 256u;
+        const md_gpu_addr_t la   = bits + align_addr((md_gpu_addr_t)v->vis_words * 4u);
+        const md_gpu_addr_t lb   = la + align_addr(((md_gpu_addr_t)v->vis_cap + 1u) * 4u);
+        l.vbits   = bits;
+        l.vin     = v->vis_parity ? lb : la;
+        l.vout    = v->vis_parity ? la : lb;
+        l.vin_n   = v->vis_mem + (v->vis_parity ? 16u : 0u);
+        l.vout_n  = v->vis_mem + (v->vis_parity ? 0u : 16u);
+        l.vis_cap = v->vis_cap;
+    }
     const size_t px = (size_t)v->width * v->height;
     if (kbuf_k) {
         if (!gpu_realloc_exact(s, &v->kbuf, &v->kbuf_cap, px * kbuf_k * 8u)) return false;
@@ -1834,9 +1882,8 @@ static bool ensure_lists(md_gpu_stream_t s, md_render_view_t v, const uint64_t w
 /* Level 0 is half the target, rounded up, down to 1 x 1 */
 static bool ensure_hiz(md_gpu_stream_t s, md_render_view_t v) {
     uint32_t w = (v->width + 1) / 2, h = (v->height + 1) / 2;
-    if (v->hiz && v->hiz_cur && v->hiz_w == w && v->hiz_h == h) return true;
-    if (v->hiz)     md_gpu_texture_destroy(v->hiz);
-    if (v->hiz_cur) md_gpu_texture_destroy(v->hiz_cur);
+    if (v->hiz && v->hiz_w == w && v->hiz_h == h) return true;
+    if (v->hiz) md_gpu_texture_destroy(v->hiz);
     uint32_t levels = 1, m = w > h ? w : h;
     while (m > 1) { m >>= 1; ++levels; }
     md_gpu_texture_desc_t td = {0};
@@ -1848,28 +1895,16 @@ static bool ensure_hiz(md_gpu_stream_t s, md_render_view_t v) {
     td.mip_levels = levels;
     td.label      = "md_render.hiz";
     v->hiz        = md_gpu_texture_create(s, &td);
-    td.label      = "md_render.hiz_cur";
-    v->hiz_cur    = md_gpu_texture_create(s, &td);
-    v->hiz_test   = NULL;
     v->hiz_w      = w;
     v->hiz_h      = h;
     v->hiz_levels = levels;
-    v->hiz_ok     = false;
-    return v->hiz && v->hiz_cur;
+    return v->hiz != NULL;
 }
 
-/* The pyramid of the depth target into dst. accumulate: level 0 keeps the
-   farther of what it held and the target's (each level after is made from
-   the one before), for a raster that differs from the one before only by
-   its jitter. Its samples are elsewhere in the pixels, so a sample may now
-   meet a surface behind a gap between the old ones, which a pyramid of the
-   old samples alone hides: phase 1 would cull it, phase 2 find it drawn by
-   nothing, and through that hole take every element behind it (and, at
-   the coarse levels a cluster is tested at, behind every texel with one).
-   Kept over a jitter sequence, the pyramid holds every sample of it, and
-   a still view culls in phase 1 what it culls without jitter. Only ever
-   farther, so it culls no less safely. */
-static bool build_hiz(md_gpu_stream_t s, md_render_view_t v, md_gpu_texture_t dst, bool accumulate) {
+/* The pyramid of the depth target: each level the farthest depth of the
+   one before (the target's for level 0) */
+static bool build_hiz(md_gpu_stream_t s, md_render_view_t v) {
+    md_gpu_texture_t dst = v->hiz;
     gpu_args_t a = base_args(v);
     uint32_t sw = v->width, sh = v->height, dw = v->hiz_w, dh = v->hiz_h;
     for (uint32_t L = 0; L < v->hiz_levels; ++L) {
@@ -1880,7 +1915,6 @@ static bool build_hiz(md_gpu_stream_t s, md_render_view_t v, md_gpu_texture_t ds
         a.dst     = md_gpu_texture_storage(dst, L);
         a.dst_w   = dw;
         a.dst_h   = dh;
-        a.mode    = (L == 0 && accumulate) ? 1u : 0u;
         if (!md_gpu_launch(s, v->r->k_hiz, md_gpu_grid_for(v->r->k_hiz, dw, dh, 1), &a, sizeof(a))) return false;
         sw = dw; sh = dh;
         dw = dw > 1 ? (dw + 1) / 2 : 1;
@@ -1929,8 +1963,7 @@ static bool run_raster_small(md_gpu_stream_t s, md_render_view_t v, uint32_t pha
     gpu_args_t a = base_args(v);
     a.mode = phase;
     if (!md_gpu_launch_indirect(s, v->r->k_raster_small, CTR(v, C_GRID_SMALL + (phase - 1) * 4), &a, sizeof(a))) return false;
-    /* the small clusters' blocks; phase 2's retests read the previous raster's pyramid (src) beside this one's */
-    if (phase == 2 && v->hiz) a.src = md_gpu_texture_sampled(v->hiz);
+    /* the small clusters' blocks */
     return md_gpu_launch_indirect(s, v->r->k_raster_clusters, CTR(v, C_GRID_CR + (phase - 1) * 4), &a, sizeof(a));
 }
 
@@ -2178,7 +2211,7 @@ bool md_render_view_stats(md_render_view_t v, md_render_stats_t* out) {
     out->compute[1]  = c[C_SMALL2] + c[C_CRE2];
     out->blocks[0]   = c[C_CR1];
     out->blocks[1]   = c[C_CR2];
-    out->occlusion_retested = c[C_OCC];
+    out->visible_set = c[C_VSET];
     out->clusters             = v->stats[best].clusters;
     out->clusters_expanded[0] = c[C_CVIS1];
     out->clusters_expanded[1] = c[C_CVIS2];
@@ -2236,7 +2269,6 @@ bool md_render_view_draw(md_gpu_stream_t s, md_render_view_t v, const md_render_
     change_t c = resized ? CHANGE_RASTER : compare(v, f);
     if (lists_poll(v) && v->has_raster) c = CHANGE_RASTER;     /* a raster lost entries its lists may now hold */
     const bool geometry_same = geometry_unchanged(v, f);
-    const bool jitter_only   = !resized && raster_unchanged(v, f);     /* a raster now differs from the last by its jitter alone */
     const bool state_changed = v->has_raster && f->content[MD_RENDER_CONTENT_STATE] != v->last.content[MD_RENDER_CONTENT_STATE];
     uint32_t samples = f->samples ? f->samples : 1u;
 
@@ -2268,8 +2300,6 @@ bool md_render_view_draw(md_gpu_stream_t s, md_render_view_t v, const md_render_
 
     const bool occlusion = !(v->dbg_options & MD_RENDER_DEBUG_NO_OCCLUSION);
     const bool compute   = !(v->dbg_options & MD_RENDER_DEBUG_NO_COMPUTE_RASTER) && v->r->atomic_int64;
-    bool hiz_valid = false;
-    if (resized) v->hiz_ok = false;
 
     if (raster) {
         /* Jitter, in pixels. Sample 0 is pixel centres, so a view drawn once
@@ -2329,9 +2359,7 @@ bool md_render_view_draw(md_gpu_stream_t s, md_render_view_t v, const md_render_
             gv.near_z = den != 0.0f ? (P[15] - P[14]) / den : 0.0f;
         }
         if (occlusion && !ensure_hiz(s, v)) return false;
-        hiz_valid          = occlusion && v->hiz_ok;
-        v->hiz_test        = v->hiz;               /* phase 1: the previous raster's */
-        gv.hiz_valid       = hiz_valid ? 1u : 0u;
+        gv.hiz_valid       = occlusion ? 1u : 0u;  /* phase 2's tests: phase 1 of this raster built it */
         gv.hiz_w           = v->hiz_w;
         gv.hiz_h           = v->hiz_h;
         gv.hiz_levels      = v->hiz_levels;
@@ -2340,7 +2368,6 @@ bool md_render_view_draw(md_gpu_stream_t s, md_render_view_t v, const md_render_
         gv.prefilter       = (v->dbg_options & MD_RENDER_DEBUG_NO_PREFILTER) ? 0u : 1u;
         gv.small_px        = v->dbg_small_px > 0.0f ? v->dbg_small_px : DEFAULT_SMALL_PIXELS;
         gv.jitter_px       = fabsf(jx) > fabsf(jy) ? fabsf(jx) : fabsf(jy);
-        gv.occl_margin     = g_occl_margin;
         gv.occl_min_px     = g_occl_min_px;
         if (!v->view_buf) v->view_buf = md_gpu_malloc(s, MD_GPU_MEM_DEVICE, 2 * sizeof(gpu_view_t)).gpu;
         if (!v->view_buf) return false;
@@ -2396,6 +2423,7 @@ bool md_render_view_draw(md_gpu_stream_t s, md_render_view_t v, const md_render_
         const md_gpu_addr_t list_mem_before = v->list_mem;
         uint32_t caps_before[L_COUNT];
         memcpy(caps_before, v->list_cap, sizeof(caps_before));
+        if (!ensure_vis(s, v, f, gv.total_cluster_work)) return false;
         if (!ensure_lists(s, v, work, gv.total_cluster_work, blocks, compute, trw, kbuf_k)) return false;
         /* State lists: rebuilt only when the state bits or the geometry
            changed (they do not depend on the camera); their counts and
@@ -2435,9 +2463,17 @@ bool md_render_view_draw(md_gpu_stream_t s, md_render_view_t v, const md_render_
         if ((refit || state_changed) && spl) PASS_DONE("refit heavy");
         v->bounds_valid = true;
 
-        /* Phase 1: clusters, then the elements of the visible ones, against
-           the previous raster's pyramid (when there is one) */
-        if (!pass(s, v, r->k_cull_clusters, 1, gv.total_cluster_work, 0) || !fin(s, v, 11)) return false;
+        /* Phase 1: the clusters of the visible set (cull_clusters), then the
+           elements of those in the frustum; without occlusion, every cluster */
+        if (occlusion) {
+            gpu_args_t a1 = base_args(v);
+            a1.mode = 1;
+            const md_gpu_addr_t vin_n = v->vis_mem + (v->vis_parity ? 16u : 0u);
+            if (!md_gpu_launch_indirect(s, r->k_cull_clusters, vin_n + 4u, &a1, sizeof(a1))) return false;     /* its grid */
+        } else if (!pass(s, v, r->k_cull_clusters, 1, gv.total_cluster_work, 0)) {
+            return false;
+        }
+        if (!fin(s, v, 11)) return false;
         PASS_DONE("clusters1");
         if (!pass(s, v, r->k_cull, 1, 0, C_GRID_CVIS)) return false;
         if (spl) PASS_DONE("cull1");
@@ -2453,36 +2489,26 @@ bool md_render_view_draw(md_gpu_stream_t s, md_render_view_t v, const md_render_
         PASS_DONE("raster1");
 
         if (occlusion) {
-            /* this raster's pyramid: phase 2's, or, without one before it,
-               the next raster's */
-            if (!build_hiz(s, v, hiz_valid ? v->hiz_cur : v->hiz, false)) return false;
-            PASS_DONE("hiz1");
-            if (hiz_valid) {
-                /* Phase 2: the clusters and the elements phase 1 found
-                   occluded, against this raster */
-                v->hiz_test = v->hiz_cur;
-                if (!pass(s, v, r->k_cull_clusters, 2, 0, C_GRID_COCC) || !fin(s, v, 21)) return false;
-                PASS_DONE("clusters2");
-                if (!pass(s, v, r->k_cull, 2, 0, C_GRID_OCC)) return false;
-                PASS_DONE("retest2");
-                if (!pass(s, v, r->k_cull, 4, 0, C_GRID_CVIS + 4)) return false;
-                if (spl) PASS_DONE("cull2");
-                if (spl && !pass(s, v, r->k_cull_heavy, 4, 0, C_GRID_CVIS + 4)) return false;
-                if (has_kind[2] && !pass(s, v, r->k_spline_records, 2, SPLINE_RECORD_GROUPS * CULL_GROUP, 0)) return false;
-                if (!fin(s, v, 22)) return false;
-                if (has_kind[2] && !pass(s, v, r->k_spline_sections, 2, SPLINE_RECORD_GROUPS * CULL_GROUP, 0)) return false;
-                PASS_DONE(spl ? "cull2 heavy" : "cull2");
-                if (compute && !run_raster_small(s, v, 2)) return false;
-                if (compute) PASS_DONE("small2");
-                if (!run_raster(s, v, 2, compute, has_kind)) return false;
-                PASS_DONE("raster2");
-                if (!build_hiz(s, v, v->hiz, jitter_only)) return false;     /* for the next raster */
-                PASS_DONE("hiz2");
-                v->hiz_test = v->hiz;
-            }
-            v->hiz_ok = true;
+            /* phase 1's pyramid, then phase 2: every cluster against it, the
+               set made anew and what it holds now and did not before drawn */
+            if (!build_hiz(s, v)) return false;
+            PASS_DONE("hiz");
+            if (!pass(s, v, r->k_cull_clusters, 2, gv.total_cluster_work, 0) || !fin(s, v, 21)) return false;
+            PASS_DONE("clusters2");
+            if (!pass(s, v, r->k_cull, 4, 0, C_GRID_CVIS + 4)) return false;
+            if (spl) PASS_DONE("cull2");
+            if (spl && !pass(s, v, r->k_cull_heavy, 4, 0, C_GRID_CVIS + 4)) return false;
+            if (has_kind[2] && !pass(s, v, r->k_spline_records, 2, SPLINE_RECORD_GROUPS * CULL_GROUP, 0)) return false;
+            if (!fin(s, v, 22)) return false;
+            if (has_kind[2] && !pass(s, v, r->k_spline_sections, 2, SPLINE_RECORD_GROUPS * CULL_GROUP, 0)) return false;
+            PASS_DONE(spl ? "cull2 heavy" : "cull2");
+            if (compute && !run_raster_small(s, v, 2)) return false;
+            if (compute) PASS_DONE("small2");
+            if (!run_raster(s, v, 2, compute, has_kind)) return false;
+            PASS_DONE("raster2");
+            v->vis_parity ^= 1u;                    /* this raster's set is the next one's */
         } else {
-            v->hiz_ok = false;
+            v->vis_ok = false;                      /* cleared when occlusion is back */
         }
         if (kbuf_k) {
             if (!run_raster_kb(s, v, trw)) return false;

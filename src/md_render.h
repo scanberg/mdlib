@@ -818,7 +818,8 @@ typedef struct md_render_stats_t {
                                       their elements tested and drawn by the compute raster
                                       in place of the element cull: phase 1, phase 2 (with
                                       phase 1's whose occluded elements it tests again) */
-    uint32_t occlusion_retested;   /* elements found occluded in phase 1, tested again */
+    uint32_t visible_set;          /* clusters x instances the last raster found visible,
+                                      which phase 1 drew from (occlusion)           */
     uint32_t clusters;             /* clusters x instances                          */
     uint32_t clusters_expanded[2]; /* whose elements were tested: phase 1, phase 2  */
     uint32_t clusters_occluded;    /* after both phases                             */

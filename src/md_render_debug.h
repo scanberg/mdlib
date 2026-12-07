@@ -33,9 +33,9 @@ enum {
 };
 void md_render_debug_view(md_render_view_t view, uint32_t options, float small_pixels);
 
-/* Occlusion: phase 1's margin in radii, and the extent under which elements
-   are not tested one by one (md_render.c says how they were chosen) */
-void md_render_debug_occlusion(float margin_radii, float min_px);
+/* Occlusion: the extent under which elements are not tested one by one
+   (md_render.c says how it was chosen) */
+void md_render_debug_occlusion(float min_px);
 /* Pieces per box of a spline part in the hardware raster (above 16: the
    device's), and phase 1's spline boxes in this many buckets of depth,
    nearest first (0: the cull's order) */

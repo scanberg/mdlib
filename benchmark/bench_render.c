@@ -1176,13 +1176,12 @@ static int run_gpu(int argc, char** argv) {
         { "licorice thinning into spacefill over 2.5 to 1.25 px/A, near", true, 0.6f, FADE_TO_SPACEFILL },
         { "licorice thinning into spacefill over 2.5 to 1.25 px/A, far",  true, 6.0f, FADE_TO_SPACEFILL },   /* licorice gone by its clusters */
     };
-    /* md_render's occlusion defaults: margin 2 radii, elements up to 2 px
-       untested */
-    const struct { const char* name; uint32_t options; float margin, min_px; } opts[] = {
-        { "all",                     0, 2.0f, 2.0f },
-        { "no occlusion",            MD_RENDER_DEBUG_NO_OCCLUSION, 2.0f, 2.0f },
-        { "no compute raster",       MD_RENDER_DEBUG_NO_COMPUTE_RASTER, 2.0f, 2.0f },
-        { "neither (plain raster)",  MD_RENDER_DEBUG_NO_OCCLUSION | MD_RENDER_DEBUG_NO_COMPUTE_RASTER, 2.0f, 2.0f },
+    /* md_render's occlusion default: elements up to 2 px untested */
+    const struct { const char* name; uint32_t options; float min_px; } opts[] = {
+        { "all",                     0, 2.0f },
+        { "no occlusion",            MD_RENDER_DEBUG_NO_OCCLUSION, 2.0f },
+        { "no compute raster",       MD_RENDER_DEBUG_NO_COMPUTE_RASTER, 2.0f },
+        { "neither (plain raster)",  MD_RENDER_DEBUG_NO_OCCLUSION | MD_RENDER_DEBUG_NO_COMPUTE_RASTER, 2.0f },
     };
 
     for (uint32_t ai = 0; ai < n_atoms; ++ai) {
@@ -1344,10 +1343,10 @@ static int run_gpu(int argc, char** argv) {
             }
             printf("-- %s\n", looks[li].name);
             printf("  %-24s %6s | %17s %17s %17s %17s | %9s %9s %9s %9s %9s %9s | %8s %8s %8s\n", "options", "small", "raster (refit)", "raster (camera)", "resolve", "mask",
-                   "outside", "faded", "occluded", "hw", "compute", "retested", "clusters", "expanded", "c.occl");
+                   "outside", "faded", "occluded", "hw", "compute", "set", "clusters", "expanded", "c.occl");
             for (size_t oi = 0; oi < sizeof(opts) / sizeof(opts[0]); ++oi) {
                 for (uint32_t pi = 0; pi < (opts[oi].options & MD_RENDER_DEBUG_NO_COMPUTE_RASTER ? 1u : n_small); ++pi) {
-                    md_render_debug_occlusion(opts[oi].margin, opts[oi].min_px);
+                    md_render_debug_occlusion(opts[oi].min_px);
                     md_render_view_t v = md_render_view_create(r, "bench");
                     md_render_frame_t f;
                     memset(&f, 0, sizeof(f));
@@ -1381,7 +1380,7 @@ static int run_gpu(int argc, char** argv) {
                     else snprintf(small_s, sizeof(small_s), "%.0f", smalls[pi]);
                     printf("  %-24s %6s | %7.2f / %7.2f %7.2f / %7.2f %7.2f / %7.2f %7.2f / %7.2f | %9u %9u %9u %9u %9u %9u | %8u %8u %8u\n", opts[oi].name, small_s,
                            tr.best, tr.median, tcam.best, tcam.median, tv.best, tv.median, tm.best, tm.median,
-                           st.outside, st.faded, st.occluded, st.hardware[0] + st.hardware[1], st.compute[0] + st.compute[1], st.occlusion_retested,
+                           st.outside, st.faded, st.occluded, st.hardware[0] + st.hardware[1], st.compute[0] + st.compute[1], st.visible_set,
                            st.clusters, st.clusters_expanded[0] + st.clusters_expanded[1], st.clusters_occluded);
                     if (oi == 0 && pi == 0) {
                         /* where a camera raster's time goes, pass by pass (each synced) */
@@ -1397,9 +1396,9 @@ static int run_gpu(int argc, char** argv) {
                         for (uint32_t k = 0; k < prof.n; ++k) printf(" %s %.2f", prof.name[k], prof.ms[k]);
                         md_render_stats_t ps = {0};
                         md_render_view_stats(v, &ps);
-                        printf("\n    by phase: clusters expanded %u + %u, hardware %u + %u, compute %u + %u, occluded %u (retested %u)\n",
+                        printf("\n    by phase: clusters expanded %u + %u, hardware %u + %u, compute %u + %u, occluded %u (set %u clusters)\n",
                                ps.clusters_expanded[0], ps.clusters_expanded[1], ps.hardware[0], ps.hardware[1], ps.compute[0], ps.compute[1],
-                               ps.occluded, ps.occlusion_retested);
+                               ps.occluded, ps.visible_set);
                         /* the same for a raster after a change of positions (the refit
                            and the state lists on top), and for a change of the state
                            bits alone (the selection: their refit, lists and the mask) */
@@ -1431,14 +1430,14 @@ static int run_gpu(int argc, char** argv) {
                                 md_render_view_draw(s, v, &f, NULL);
                                 md_gpu_stream_sync(s);
                                 md_render_view_stats(v, &ps);
-                                printf("    %-22s: clusters %u + %u, hw %u + %u, compute %u + %u, occluded %u (retested %u)\n", step[q],
+                                printf("    %-22s: clusters %u + %u, hw %u + %u, compute %u + %u, occluded %u (set %u clusters)\n", step[q],
                                        ps.clusters_expanded[0], ps.clusters_expanded[1], ps.hardware[0], ps.hardware[1], ps.compute[0], ps.compute[1],
-                                       ps.occluded, ps.occlusion_retested);
+                                       ps.occluded, ps.visible_set);
                             }
                         }
                     }
                     md_render_view_destroy(s, v);
-                    md_render_debug_occlusion(2.0f, 2.0f);
+                    md_render_debug_occlusion(2.0f);
                 }
             }
         }
