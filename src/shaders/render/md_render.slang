@@ -3285,6 +3285,29 @@ bool cluster_small(ViewData v, Batch b, ClusterSphere cs, Bounds bd) {
 
 uint cluster_blocks(uint2 rng) { return (rng.y - rng.x + 63u) / 64u; }
 
+// A cluster no element of which is tested for occlusion: none wider than
+// occl_min_px where it is nearest (cluster_small's measure). Its elements
+// are visible to any test against the pyramid, so a retest of a block of it
+// that phase 1 drew whole tells nothing (cull_clusters, mode 5).
+bool cluster_untested(ViewData v, ClusterSphere cs, Bounds bd) {
+    if (bd.near_clip || bd.outside) return false;
+    float gw = length(float3(v.proj0.w, v.proj1.w, v.proj2.w));
+    float w  = w_clip(v, cs.c) - cs.r * gw;
+    if (w <= 0.0) return false;
+    return (cs.len + 2.0 * cs.pad) / pixel_size(v, w) <= v.occl_min_px;
+}
+
+// Every element of a set entry's block (cnt of them) in the set: phase 1 drew them all
+bool set_block_whole(uint4 a0, uint4 a1, uint cnt, uint keep) {
+    for (uint q = 0u; q < 8u; ++q) {
+        uint4 a  = q < 4u ? a0 : a1;
+        uint  r  = q & 3u;
+        uint  wd = r == 0u ? a.x : r == 1u ? a.y : r == 2u ? a.z : a.w;
+        for (uint j = 0u; j < 8u; ++j) if (q * 8u + j < cnt && ((wd >> (j * 4u)) & 15u) >= keep) return false;
+    }
+    return true;
+}
+
 // mode 1: phase 1, over the visible set's entries (Lists.vin): those in the
 // frustum drawn, their elements in the set; without occlusion, over all
 // cluster work, every cluster in the frustum drawn whole.
@@ -3360,10 +3383,12 @@ void cull_clusters(uint3 tid : SV_DispatchThreadID, uint gi : SV_GroupIndex) {
             if ((b.flags & F_FADE_SHRINK) != 0u) cs.r -= cs.pad * (1.0 - (1.0 - tn.x) * tf.y) * 0.999;
         }
         if (plain) ey |= E_PLAIN;
+        bool untested = false;
         if (cs.count > 0u && faded) {
             out = OUT_LOD;
         } else if (cs.count > 0u) {
             Bounds bd = box_bounds(v, cs);
+            untested = mode == 5u && v.occlusion != 0u && cluster_untested(v, cs, bd);
             if (bd.outside) out = OUT_OUTSIDE;
             else if (mode == 2u && hiz_occluded(v, MD_ARGS.hiz, bd)) out = OUT_OCCLUDED;
             else out = OUT_HW;      // visible: expand
@@ -3405,15 +3430,18 @@ void cull_clusters(uint3 tid : SV_DispatchThreadID, uint gi : SV_GroupIndex) {
             if (gi < 8u && i0 + gi * 8u < n) L.vbits[(i0 >> 3) + gi] = gs_vbits[gi];
             if (was) out = OUT_NONE;                // phase 1 drew it; mode 5 retests it
         } else {
-            // mode 5: the age mode 2 gave its cluster
-            nb = vis ? 1u : 0u;
+            // mode 5: the age mode 2 gave its cluster. A block of a cluster whose elements are never tested,
+            // phase 1 having drawn it whole, has nothing to retest: its elements stay in the set (age 0).
+            uint first = rng.x + blk * 64u;
+            bool whole = untested && valid && set_block_whole(L.vin[3u * k + 1u], L.vin[3u * k + 2u], first < rng.y ? min(rng.y - first, 64u) : 0u, v.vis_keep);
+            nb = vis && !whole ? 1u : 0u;
             bool keep = vis && vis_age(L.vbits, i) < v.vis_keep;
             uint vk   = wave_append(L.counters + C_VNEW, keep);
             if (keep && vk < L.vis_cap) {
                 zb = vk;
                 L.vout[3u * vk] = uint4(i, blk, cluster_blocks(rng), 0u);
-                L.vout[3u * vk + 1u] = uint4(~0u);      // every element out (age 15) until found visible
-                L.vout[3u * vk + 2u] = uint4(~0u);
+                L.vout[3u * vk + 1u] = whole ? uint4(0u) : uint4(~0u);      // else every element out (age 15) until found visible
+                L.vout[3u * vk + 2u] = whole ? uint4(0u) : uint4(~0u);
             } else if (keep) {
                 InterlockedOr(L.vbits[i >> 3], 15u << ((i & 7u) * 4u));     // not held: out of the set
             }
@@ -3539,12 +3567,14 @@ void element_pass<let SPL : int>(BatchData* batches, ViewData v, Lists L, uint p
         joined = SPL == 0 && !state_only && g.ok && b.kind == KIND_SPHERES && b.joint_slot != 0u && test_bit(b.joint_bits, inst * b.count + e);
     }
     uint  out = valid ? OUT_HIDDEN : OUT_NONE;
+    bool  off = false;                  // outside the frustum (not between pixel centres)
     if (g.faded) {
         out = OUT_LOD;
     } else if (g.ok) {
         Bounds bd = geo_bounds(v, g);
         float ext = max(bd.pmax.x - bd.pmin.x, bd.pmax.y - bd.pmin.y) - 2.0;     // without the pad
         int4  rp  = reach_px(v, bd);
+        off = bd.outside;
         if (bd.outside || (!bd.near_clip && ext <= v.small_px && (rp.z < rp.x || rp.w < rp.y))) {
             out = OUT_OUTSIDE;          // off screen, or between pixel centres: no pixel to draw
         } else if (SPL == 0 && !state_only && phase == 2u && v.occlusion != 0u && ext > v.occl_min_px && hiz_occluded(v, MD_ARGS.hiz, bd)) {
@@ -3556,8 +3586,10 @@ void element_pass<let SPL : int>(BatchData* batches, ViewData v, Lists L, uint p
         // in either raster, take its id (capsule_fs, raster_small)
         if (joined && (out == OUT_HW || out == OUT_SMALL)) out = OUT_HIDDEN;
     }
-    // its age in the new set (phase 2); a retest's element phase 1 drew is no more than tested
-    if (!state_only && phase == 2u && valid) elem_age_write(v, L, entry, lane, out == OUT_HW || out == OUT_SMALL);
+    // its age in the new set (phase 2): seen unless occluded, faded or off screen (between pixel centres, a
+    // jitter may put a centre in it; hidden, phase 1 finds it so at the cost of a test); a retest's element phase
+    // 1 drew is no more than tested
+    if (!state_only && phase == 2u && valid) elem_age_write(v, L, entry, lane, out != OUT_OCCLUDED && out != OUT_LOD && !off);
     if (role == ROLE_TEST) out = OUT_NONE;
     if (SPL != 0) {
         bool poly = g.kind == 3u;
@@ -4129,11 +4161,12 @@ void raster_clusters(uint3 gid : SV_GroupID, uint gi : SV_GroupIndex) {
         float4 ga = float4(0.0), gb = float4(0.0);
         uint4  box = uint4(0u, 0u, 1u, 0u);
         uint  role   = e < rng.y ? elem_role(v, L, ent, gi, phase) : ROLE_SKIP;
-        bool  seen   = false;           // visible now, for the set's mask
+        bool  seen   = false;           // seen now, for its age in the set (element_pass)
         if (role != ROLE_SKIP) {
             Geo g = element_geo(v, b, inst, e, (ent.y & 1u) == 0u);
             if (b.opacity <= 0.0) g.ok = false;
-            out = OUT_HIDDEN;
+            out  = OUT_HIDDEN;
+            seen = !g.faded;
             if (g.faded) {
                 out = OUT_LOD;
             } else if (g.ok) {
@@ -4145,7 +4178,7 @@ void raster_clusters(uint3 gid : SV_GroupID, uint gi : SV_GroupIndex) {
                 else out = OUT_SMALL;
                 // a joint drawn by its sticks' round ends is not drawn (element_pass)
                 if (out == OUT_SMALL && b.kind == KIND_SPHERES && b.joint_slot != 0u && test_bit(b.joint_bits, inst * b.count + e)) out = OUT_HIDDEN;
-                seen = out == OUT_SMALL;
+                seen = out != OUT_OCCLUDED && !bd.outside;
                 if (role == ROLE_TEST) out = OUT_NONE;      // phase 1 drew it
                 if (out == OUT_SMALL) cnt = small_prepare(v, b, g, bd, e, small_name_block(ci, gi), W, H, ctiles, counters, ga, gb, box);
             }

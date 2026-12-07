@@ -1730,9 +1730,9 @@ static bool lists_poll(md_render_view_t v) {
 
 /* The visible set's memory (vis_mem): kept from raster to raster while the
    cluster work it indexes is the same (the batches' keys, kinds, counts,
-   clusters and instances), else cleared, as it is when made or moved (it
-   grows as a raster asks for more, as the lists do) and after rasters
-   without occlusion. Cleared, phase 1 draws nothing and phase 2 takes
+   clusters and instances), else cleared, as it is when made and after
+   rasters without occlusion. It grows (at least twice) as a raster asks for
+   more, as the lists do, copied. Cleared, phase 1 draws nothing and phase 2 takes
    everything it does not find occluded behind nothing: a raster then is as
    one without occlusion, and the next has the set. */
 static bool ensure_vis(md_gpu_stream_t s, md_render_view_t v, const md_render_frame_t* f, uint64_t cwork, uint64_t blocks) {
@@ -1746,13 +1746,30 @@ static bool ensure_vis(md_gpu_stream_t s, md_render_view_t v, const md_render_fr
     const uint32_t words = (uint32_t)((cwork + 7u) / 8u) + 8u;       /* 4 bits a cluster; and the words a group past the end writes */
     uint64_t mx;
     uint64_t cap = list_cap_for(blocks, v->vis_seen, 48u, (uint64_t)v->width * v->height, 0xFFFFFFFEu, &mx);
-    if (cap < v->vis_cap && words == v->vis_words) cap = v->vis_cap;      /* never smaller while it holds */
-    bool reset = !v->vis_ok || sig != v->vis_sig || words != v->vis_words || cap != v->vis_cap;
-    if (words != v->vis_words || cap != v->vis_cap) {
-        const size_t bytes = 256u + (size_t)align_addr((md_gpu_addr_t)words * 4u) + 2u * (size_t)align_addr((cap + 1u) * 48u);
-        if (!gpu_realloc_exact(s, &v->vis_mem, &v->vis_mem_cap, bytes)) return false;
-        v->vis_words = words;
-        v->vis_cap   = (uint32_t)cap;
+    const bool same = v->vis_mem && words == v->vis_words;                /* the same cluster work: the ages hold */
+    if (same && cap <= v->vis_cap) cap = v->vis_cap;                      /* never smaller while it holds */
+    if (same && cap > v->vis_cap && cap < 2u * (uint64_t)v->vis_cap) cap = 2u * (uint64_t)v->vis_cap < mx ? 2u * (uint64_t)v->vis_cap : mx;
+    const bool reset = !v->vis_ok || sig != v->vis_sig || !same;
+    if (!same || cap != v->vis_cap) {
+        /* Grown, the set is copied, not cleared: cleared, the next raster takes every cluster in the frustum on
+           trial, which on a large scene asks for more than it held, and it grew again, cleared again (H1N1 in 27
+           images: the culling cycled) */
+        const size_t head  = 256u + (size_t)align_addr((md_gpu_addr_t)words * 4u);
+        const size_t bytes = head + 2u * (size_t)align_addr((cap + 1u) * 48u);
+        const md_gpu_addr_t mem = md_gpu_malloc(s, MD_GPU_MEM_DEVICE, bytes).gpu;
+        if (!mem) return false;
+        if (v->vis_mem && !reset) {
+            const size_t old_list = (size_t)align_addr(((md_gpu_addr_t)v->vis_cap + 1u) * 48u);
+            const size_t new_list = (size_t)align_addr((cap + 1u) * 48u);
+            if (!md_gpu_copy(s, mem, v->vis_mem, head) ||
+                !md_gpu_copy(s, mem + head, v->vis_mem + head, old_list) ||
+                !md_gpu_copy(s, mem + head + new_list, v->vis_mem + head + old_list, old_list)) return false;
+        }
+        if (v->vis_mem) md_gpu_free(s, v->vis_mem);
+        v->vis_mem     = mem;
+        v->vis_mem_cap = bytes;
+        v->vis_words   = words;
+        v->vis_cap     = (uint32_t)cap;
     }
     if (reset) {
         /* the counts and grids 0, every age 15: none in the set */

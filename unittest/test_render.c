@@ -7877,6 +7877,27 @@ UTEST(render, small_clusters_whole) {
     EXPECT_GT(blocks[1], 0ull);
     EXPECT_LT(expanded, (uint64_t)sl.nc);
     EXPECT_GT(occluded, (uint64_t)sl.n);
+
+    /* Farther still, every sphere under occl_min_px (2 px): their clusters'
+       elements are never tested, so a block of the set phase 1 drew whole
+       has no retest, and a still view's phase 2 has no blocks */
+    f.camera = make_camera(&c);
+    f.camera.view[14] -= 25.0f;                         /* 45 to 53 away: 1.3 to 1.5 px */
+    for (int k = 0; k < 8; ++k) {
+        jitter_k(&f, k);
+        f.time = 100 + k;
+        ASSERT_TRUE(raster_stats(&fx, v, &f, &st));
+    }
+    printf("    far, still: blocks %u + %u, set %u\n", st.blocks[0], st.blocks[1], st.visible_set);
+    EXPECT_GT(st.blocks[0], 0u);
+    EXPECT_EQ(0u, st.blocks[1]);
+    EXPECT_EQ(0u, st.hardware[1] + st.compute[1]);
+    {
+        md_render_frame_t fr = f;
+        ASSERT_TRUE(md_render_view_draw(fx.gfx, ref, &fr, NULL));
+        int covered = 0;
+        EXPECT_EQ(0, compare_views(&fx, v, ref, W, H, &covered));
+    }
     md_render_view_destroy(fx.gfx, ref);
     md_render_view_destroy(fx.gfx, v);
     f_close(&fx);
@@ -7930,6 +7951,25 @@ UTEST(render, lists_overflow_recovers) {
     int covered = 0;
     EXPECT_EQ(0, compare_views(&fx, v, ref, W, H, &covered));
     EXPECT_GT(covered, (int)(W * H / 4));
+
+    /* Jittered from here, the visible set grown from 64 entries too: copied
+       as it grows, not cleared (cleared, a raster takes every cluster on
+       trial and asks for more again: the culling cycled), it settles, and
+       phase 2 draws nothing */
+    md_render_frame_t fj = f;
+    fj.jitter = MD_RENDER_JITTER_GIVEN;
+    uint32_t phase2 = 0, set_last = 0, set_changes = 0;
+    for (int k = 0; k < 16; ++k) {
+        jitter_k(&fj, k);
+        fj.time = 1 + k;
+        ASSERT_TRUE(raster_stats(&fx, v, &fj, &st));
+        if (k >= 8) phase2 += st.hardware[1] + st.compute[1];
+        if (k >= 9) set_changes += st.visible_set != set_last;
+        set_last = st.visible_set;
+    }
+    printf("    jittered: set %u, phase 2 drew %u over the last 8, the set changed %u times in 7\n", set_last, phase2, set_changes);
+    EXPECT_EQ(0u, phase2);
+    EXPECT_EQ(0u, set_changes);
     md_render_debug_list_floor(0);
 
     md_render_view_destroy(fx.gfx, v);
