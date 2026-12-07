@@ -44,6 +44,10 @@ void md_render_debug_spline_order(uint32_t buckets);
 /* 1: the spline and polygon fragments skip their hit and keep the proxy's
    depth (wrong pictures: what the vertex stage and the fill cost alone) */
 void md_render_debug_raster_probe(uint32_t mode);
+/* Every cull list sized from this many entries up (as its counts ask), in
+   place of the worst case below a floor of the target's pixels: their
+   overflow, on small scenes. 0: the default. */
+void md_render_debug_list_floor(uint32_t entries);
 /* Called with each pass's name as it is recorded */
 void md_render_debug_pass_hook(void (*hook)(void* user, const char* pass), void* user);
 bool md_render_debug_kernel_info(md_render_ctx_t r, uint32_t i, const char** name, md_gpu_kernel_info_t* info);

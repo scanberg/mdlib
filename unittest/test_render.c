@@ -7814,6 +7814,116 @@ UTEST(render, occlusion_under_jitter) {
     f_close(&fx);
 }
 
+/* Clusters small on screen (cluster_small) drawn whole by the compute
+   raster (raster_clusters): the slab farther off, its spheres 2 to 2.5 px
+   across, so that each is tested for occlusion too (above occl_min_px),
+   seen from a camera stepping sideways under jitter. Each raster is the
+   reference's (no culling, no compute raster) to the pixel; its clusters
+   go to the compute raster as blocks, all but a few never expanded into
+   elements; phase 2 has blocks (clusters occluded before, or phase 1's
+   blocks with an element occluded), and every element is counted once. */
+UTEST(render, small_clusters_whole) {
+    fix_t fx;
+    if (!f_open(&fx)) UTEST_SKIP(f_skip_reason());
+    md_gpu_device_info_t info;
+    md_gpu_device_info(fx.dev, &info);
+    if (!info.atomic_int64) UTEST_SKIP("no 64-bit atomics: no compute raster");
+    const uint32_t W = 320, H = 240;
+    cam_t c = { .tan_half = 0.6f, .aspect = (float)W / H, .n = 0.1f };
+    slab_t sl;
+    slab_scene(&fx, &sl);
+    md_render_view_t v   = md_render_view_create(fx.r, "blocks");
+    md_render_view_t ref = md_render_view_create(fx.r, "no culling");
+    md_render_debug_view(ref, MD_RENDER_DEBUG_NO_OCCLUSION | MD_RENDER_DEBUG_NO_COMPUTE_RASTER, 0.0f);
+    md_render_frame_t f = frame_of(W, H, make_camera(&c), &sl.b, 1);
+    f.jitter = MD_RENDER_JITTER_GIVEN;
+    uint64_t blocks[2] = { 0, 0 }, expanded = 0, drawn = 0, occluded = 0;
+    md_render_stats_t st;
+    for (int k = 0; k < 12; ++k) {
+        f.camera = make_camera(&c);
+        f.camera.view[14] -= 7.0f;                      /* 27 to 35 away */
+        f.camera.view[12] = 0.35f * (float)(k / 4);     /* a step sideways every fourth */
+        jitter_k(&f, k);
+        f.time = k;
+        ASSERT_TRUE(raster_stats(&fx, v, &f, &st));
+        EXPECT_EQ(st.elements, (uint64_t)st.hidden + st.outside + st.occluded + st.faded + st.hardware[0] + st.hardware[1] + st.compute[0] + st.compute[1]);
+        blocks[0] += st.blocks[0];
+        blocks[1] += st.blocks[1];
+        expanded  += st.clusters_expanded[0] + st.clusters_expanded[1];
+        drawn     += st.compute[0] + st.compute[1];
+        occluded  += st.occluded;
+        md_render_frame_t fr = f;
+        ASSERT_TRUE(md_render_view_draw(fx.gfx, ref, &fr, NULL));
+        int covered = 0;
+        EXPECT_EQ(0, compare_views(&fx, v, ref, W, H, &covered));
+        EXPECT_GT(covered, (int)(W * H / 8));
+    }
+    printf("    over 12 rasters: blocks %llu + %llu, clusters expanded %llu (of %u a raster), drawn in compute %llu, occluded %llu\n",
+           (unsigned long long)blocks[0], (unsigned long long)blocks[1], (unsigned long long)expanded, sl.nc,
+           (unsigned long long)drawn, (unsigned long long)occluded);
+    EXPECT_GT(blocks[0], (uint64_t)sl.nc);
+    EXPECT_GT(blocks[1], 0ull);
+    EXPECT_LT(expanded, (uint64_t)sl.nc);
+    EXPECT_GT(occluded, (uint64_t)sl.n);
+    md_render_view_destroy(fx.gfx, ref);
+    md_render_view_destroy(fx.gfx, v);
+    f_close(&fx);
+}
+
+/* The cull lists sized from what a raster asked for, not the worst case
+   (md_render_debug_list_floor: from 64 entries up): the first raster's
+   lists lose entries and say so (dropped), the next draw rasterises again
+   though nothing changed, sized for them, and draws what a view with lists
+   for the worst case draws, in less list memory; then it rests. Twice at
+   most: the clusters a list lost had no elements counted, which the next
+   raster counts. */
+UTEST(render, lists_overflow_recovers) {
+    fix_t fx;
+    if (!f_open(&fx)) UTEST_SKIP(f_skip_reason());
+    const uint32_t W = 320, H = 240;
+    cam_t c = { .tan_half = 0.6f, .aspect = (float)W / H, .n = 0.1f };
+    slab_t sl;
+    slab_scene(&fx, &sl);
+    md_render_frame_t f = frame_of(W, H, make_camera(&c), &sl.b, 1);
+
+    md_render_view_t ref = md_render_view_create(fx.r, "worst case");
+    md_render_stats_t sr;
+    ASSERT_TRUE(raster_stats(&fx, ref, &f, &sr));
+    EXPECT_EQ(0u, (uint32_t)sr.dropped);
+
+    md_render_debug_list_floor(64);
+    md_render_view_t v = md_render_view_create(fx.r, "sized");
+    md_render_status_t status;
+    md_render_stats_t st;
+    ASSERT_TRUE(md_render_view_draw(fx.gfx, v, &f, &status));
+    md_gpu_stream_sync(fx.gfx);
+    ASSERT_TRUE(md_render_view_stats(v, &st));
+    EXPECT_GT(st.dropped, (uint64_t)1000);
+    printf("    first raster: dropped %llu entries, lists %llu KB (worst case %llu KB)\n", (unsigned long long)st.dropped,
+           (unsigned long long)(st.list_bytes >> 10), (unsigned long long)(sr.list_bytes >> 10));
+    int rasters = 1;
+    for (int k = 0; k < 4; ++k) {
+        ASSERT_TRUE(md_render_view_draw(fx.gfx, v, &f, &status));
+        md_gpu_stream_sync(fx.gfx);
+        if (!(status.work & MD_RENDER_WORK_RASTER)) break;
+        rasters++;
+        ASSERT_TRUE(md_render_view_stats(v, &st));
+    }
+    EXPECT_GE(rasters, 2);
+    EXPECT_LE(rasters, 3);
+    EXPECT_EQ(0u, (uint32_t)st.dropped);
+    EXPECT_LT(st.list_bytes, sr.list_bytes);
+    printf("    then: %d rasters, dropped %llu, lists %llu KB\n", rasters, (unsigned long long)st.dropped, (unsigned long long)(st.list_bytes >> 10));
+    int covered = 0;
+    EXPECT_EQ(0, compare_views(&fx, v, ref, W, H, &covered));
+    EXPECT_GT(covered, (int)(W * H / 4));
+    md_render_debug_list_floor(0);
+
+    md_render_view_destroy(fx.gfx, v);
+    md_render_view_destroy(fx.gfx, ref);
+    f_close(&fx);
+}
+
 /* The small elements' prefilter (prefilter_small): a pixel of an element the
    compute raster draws is supersampled against the elements about it. For a
    field of spheres 2 px across in six colours, two layers deep, its colours

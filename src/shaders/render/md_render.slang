@@ -311,7 +311,7 @@ struct ListsData {
     uint*     small;            // primitives for the compute raster
     uint*     occ;              // occluded in phase 1, tested again in phase 2
     uint*     counters;         // see C_* below
-    uint64_t* vis64;            // compute raster: depth << 32 | index into small (30 bits) | a joint's end + 1 << 30
+    uint64_t* vis64;            // compute raster: depth << 32 | what it names (SMALL_BLOCK; 30 bits) | a joint's end + 1 << 30
     uint*     hw2;              // spline parts for the hardware raster (they have no compute raster)
     uint*     st2;              // spline parts with a state bit
     uint*     hw3;              // polygons for the hardware raster (nor have they)
@@ -336,6 +336,10 @@ struct ListsData {
     uint      sect_cap;
     uint      _spad;
     uint*     hw2f;             // the boxes of the parts whose sections hw2s did not hold, as hw2g (spline_full_fs)
+    uint2*    cr;               // blocks of 64 elements of clusters small on screen, for the compute raster whole
+                                // (raster_clusters): a cluster entry, its block << 2 in y, bit 1 a retest's (phase 2)
+    uint*     caps;             // entries each list holds (L_*): an append past it goes to its spare entry at caps[i]
+                                // (every list has one) and is lost, its count kept (md_render.c sizes the next from it)
 };
 
 // The lists as the kernels take them: their record's address, each field read
@@ -379,8 +383,24 @@ struct Lists {
     property float4* hw2s { get { return p->hw2s; } }
     property uint sect_cap { get { return p->sect_cap; } }
     property uint* hw2f { get { return p->hw2f; } }
+    property uint2* cr { get { return p->cr; } }
+    uint cap(uint i) { return p->caps[i]; }
+    // the index an append writes at: its own, or past the list's end its spare entry
+    uint at(uint i, uint k) { return min(k, p->caps[i]); }
 };
 Lists lists_at(ListsData* t) { Lists l; l.p = t; l.counters_ = t->counters; return l; }
+
+// The lists' capacities (ListsData.caps), md_render.c's order
+static const uint L_CVIS = 0u, L_COCC = 1u, L_CST = 2u, L_HW0 = 3u, L_HW1 = 4u, L_ST0 = 5u, L_ST1 = 6u, L_SMALL = 7u, L_OCC = 8u;
+static const uint L_HW2 = 9u, L_ST2 = 10u, L_HW3 = 11u, L_ST3 = 12u, L_HW2B = 13u, L_HW2G = 14u, L_TILES = 15u, L_HW4 = 16u, L_ST4 = 17u;
+static const uint L_TR0 = 18u, L_TR1 = 19u, L_TR4 = 20u, L_HW2F = 21u, L_CR = 22u;
+
+// What of a list's two phases' counts it holds: phase 1's [0, min(c1, cap)),
+// phase 2's after them up to the cap. x: the count, y: the first.
+uint2 held(uint c1, uint c2, uint cap, uint phase) {
+    uint f = min(c1, cap);
+    return phase == 1u ? uint2(f, 0u) : uint2(min(c1 + c2, cap) - f, f);
+}
 
 // counters[]: counts, then the indirect commands made of them
 static const uint C_HW1        = 0;    // + kind index (0 spheres, 1 capsules)
@@ -441,7 +461,12 @@ static const uint C_CMDT       = 840;  // md_gpu_draw_cmd_t, triangles [phase - 
 static const uint C_STCMDT     = 848;  // the state list's triangles: 848..851
 static const uint C_TR         = 852;  // transparent elements: spheres, capsules, triangles (852..854)
 static const uint C_TRCMD      = 856;  // their draws: spheres 856..859, capsules (indexed) 860..864, triangles 868..871
-static const uint C_COUNT      = 872;
+static const uint C_CR1        = 872;  // blocks of clusters small on screen (Lists.cr), phase 1
+static const uint C_CR2        = 873;  // and phase 2 (with phase 1's to retest)
+static const uint C_CRE1       = 874;  // their elements drawn: phase 1
+static const uint C_CRE2       = 875;  // and phase 2
+static const uint C_GRID_CR    = 876;  // raster_clusters' grid [phase - 1], 4 words apart: 876, 880
+static const uint C_COUNT      = 884;
 
 // One argument struct for every entry point (md_gpu shares one root between a
 // draw's two stages, and keeping kernels on it too means one C mirror).
@@ -3067,7 +3092,7 @@ static const uint RF_LANES = 8u;
 uint refit_groups(uint n) { return min((n + 7u) / 8u, 65535u); }
 
 groupshared float4 rf_lo[64];       // xyz: min, w: the largest radius factor
-groupshared float4 rf_hi[64];       // xyz: max
+groupshared float4 rf_hi[64];       // xyz: max, w: the longest element (from its point a to b)
 groupshared uint2  rf_cs[64];       // state bits, visible elements
 
 void refit_body<let SPL : int>(uint3 gid, uint gi) {
@@ -3085,7 +3110,7 @@ void refit_body<let SPL : int>(uint3 gid, uint gi) {
         uint   c     = ic - b.cluster_base;
         valid = valid && (b.flags & F_SHARED) == 0u && kind_taken<SPL>(b.kind);
         float3 lo = float3(3.0e38), hi = float3(-3.0e38);
-        float  fmax = 0.0;
+        float  fmax = 0.0, lmax = 0.0;
         uint   count = 0u, st = 0u;
         if (valid) {
             uint2 rng = cluster_range(b, c);
@@ -3099,12 +3124,13 @@ void refit_body<let SPL : int>(uint3 gid, uint gi) {
                     lo = min(lo, min(l.a, l.b));
                     hi = max(hi, max(l.a, l.b));
                     fmax = max(fmax, l.factor);
+                    lmax = max(lmax, length(l.b - l.a));
                     count += 1u;
                 }
             }
         }
         rf_lo[gi] = float4(lo, fmax);
-        rf_hi[gi] = float4(hi, 0.0);
+        rf_hi[gi] = float4(hi, lmax);
         rf_cs[gi] = uint2(st, count);
         GroupMemoryBarrierWithGroupSync();
         for (uint off = RF_LANES / 2u; off > 0u; off >>= 1u) {
@@ -3113,7 +3139,7 @@ void refit_body<let SPL : int>(uint3 gid, uint gi) {
                 float4 h0 = rf_hi[gi], h1 = rf_hi[gi + off];
                 uint2  c0 = rf_cs[gi], c1 = rf_cs[gi + off];
                 rf_lo[gi] = float4(min(l0.xyz, l1.xyz), max(l0.w, l1.w));
-                rf_hi[gi] = float4(max(h0.xyz, h1.xyz), 0.0);
+                rf_hi[gi] = float4(max(h0.xyz, h1.xyz), max(h0.w, h1.w));
                 rf_cs[gi] = uint2(c0.x | c1.x, c0.y + c1.y);
             }
             GroupMemoryBarrierWithGroupSync();
@@ -3146,6 +3172,7 @@ struct ClusterSphere {
     float3 c;
     float  r;
     float  pad;                 // of r: the style's (scaled with the instance)
+    float  len;                 // its longest element's length, from its point a to b (scaled with the instance)
     uint   count;               // visible elements
 };
 
@@ -3170,8 +3197,28 @@ ClusterSphere cluster_sphere(ViewData v, Batch b, uint inst, uint c) {
     }
     cs.r   = (length(ext) + max(pad, 0.0)) * s;
     cs.pad = max(pad, 0.0) * s;
+    cs.len = hi.w * s;
     return cs;
 }
+
+// A cluster whose every element the compute raster draws: no wider than
+// small_px where it is nearest (its longest, its widest pad), of a kind and
+// style the compute raster draws (spheres; capsules neither dashed nor
+// shaped; opaque), wholly in front of the near plane. Its blocks of 64 go
+// to raster_clusters whole, which tests their elements itself: they take no
+// element list. (The element cull's rule is each element's exact rectangle;
+// this one is coarser, and either raster draws the same pixels.)
+bool cluster_small(ViewData v, Batch b, ClusterSphere cs, Bounds bd) {
+    if (v.compute_raster == 0u || bd.near_clip || bd.outside) return false;
+    if (b.kind != KIND_SPHERES && b.kind != KIND_CAPSULES) return false;
+    if (b.opacity < 1.0 || (b.flags & (F_DASHED | F_SHAPED)) != 0u) return false;
+    float gw = length(float3(v.proj0.w, v.proj1.w, v.proj2.w));
+    float w  = w_clip(v, cs.c) - cs.r * gw;
+    if (w <= 0.0) return false;
+    return (cs.len + 2.0 * cs.pad) / pixel_size(v, w) <= v.small_px;
+}
+
+uint cluster_blocks(uint2 rng) { return (rng.y - rng.x + 63u) / 64u; }
 
 // mode 1: phase 1 over all cluster work. mode 2: phase 2 over the clusters
 // phase 1 found occluded. mode 3: the state pass (clusters with a state bit
@@ -3183,7 +3230,7 @@ void cull_clusters(uint3 tid : SV_DispatchThreadID, uint gi : SV_GroupIndex) {
     ViewData v = a.vd;
     Lists    L = lists_at(a.lists);
     uint mode = a.mode;
-    uint n = mode == 2u ? L.counters[C_COCC] : v.total_cluster_work;
+    uint n = mode == 2u ? min(L.counters[C_COCC], L.cap(L_COCC)) : v.total_cluster_work;
     uint stride = grid_threads(n);
     for (uint i0 = group_start(tid, gi); i0 < n; i0 += stride) {
         uint i = min(i0 + gi, n - 1u);
@@ -3236,16 +3283,17 @@ void cull_clusters(uint3 tid : SV_DispatchThreadID, uint gi : SV_GroupIndex) {
             if (bd.outside) out = OUT_OUTSIDE;
             else if (mode != 3u && v.occlusion != 0u && hiz_occluded(v, MD_ARGS.hiz, bd, mode == 1u)) out = OUT_OCCLUDED;
             else out = OUT_HW;      // visible: expand
+            if (out == OUT_HW && mode != 3u && cluster_small(v, b, cs, bd)) out = OUT_SMALL;   // visible: whole, in compute
         }
         if (mode == 3u) {
             bool want = valid && cs.count > 0u && b.cstate[2u * c] != 0u;
             uint k = wave_append(L.counters + C_CST, want);
-            if (want) L.cst[k] = ent;
+            if (want) L.cst[L.at(L_CST, k)] = ent;
             continue;
         }
         uint vbase = mode == 2u ? L.counters[C_CVIS1] : 0u;
         uint iv = wave_append(L.counters + (mode == 2u ? C_CVIS2 : C_CVIS1), out == OUT_HW);
-        if (out == OUT_HW) L.cvis[vbase + iv] = ent;
+        if (out == OUT_HW) L.cvis[L.at(L_CVIS, vbase + iv)] = ent;
         if (mode == 1u && v.spl_order != 0u) {
             // the visible clusters' depths, for the spline boxes' order
             // (spline_bucket): the nearest as ~bits under max, floats >= 0
@@ -3258,7 +3306,12 @@ void cull_clusters(uint3 tid : SV_DispatchThreadID, uint gi : SV_GroupIndex) {
             }
         }
         uint io = wave_append(L.counters + C_COCC, mode == 1u && out == OUT_OCCLUDED);
-        if (mode == 1u && out == OUT_OCCLUDED) L.cocc[io] = ent;
+        if (mode == 1u && out == OUT_OCCLUDED) L.cocc[L.at(L_COCC, io)] = ent;
+        // a small one's blocks of 64, for raster_clusters
+        uint nb = out == OUT_SMALL ? cluster_blocks(rng) : 0u;
+        uint cb = mode == 2u ? L.counters[C_CR1] : 0u;
+        uint ib = wave_reserve(L.counters + (mode == 2u ? C_CR2 : C_CR1), nb);
+        for (uint j = 0u; j < nb; ++j) L.cr[L.at(L_CR, cb + ib + j)] = uint2(ent.x, ent.y | (j << 2));
 
         wave_add(L.counters + C_HIDDEN, hidden);
         wave_add(L.counters + C_OUTSIDE, out == OUT_OUTSIDE ? cs.count : 0u);
@@ -3325,14 +3378,14 @@ void element_pass<let SPL : int>(BatchData* batches, ViewData v, Lists L, uint p
             bool want = g.ok && g.st != 0u;
             uint is2 = wave_append(L.counters + C_STS, want && !poly);
             uint is3 = wave_append(L.counters + C_STP, want && poly);
-            if (want) { if (poly) L.st3[is3] = ent; else L.st2[is2] = ent; }
+            if (want) { if (poly) L.st3[L.at(L_ST3, is3)] = ent; else L.st2[L.at(L_ST2, is2)] = ent; }
             return;
         }
         uint base2 = phase == 2u ? L.counters[C_HWS1] : 0u;
         uint base3 = phase == 2u ? L.counters[C_HWP1] : 0u;
         uint ih2 = wave_append(L.counters + (phase == 2u ? C_HWS2 : C_HWS1), out == OUT_HW && !poly);
         uint ih3 = wave_append(L.counters + (phase == 2u ? C_HWP2 : C_HWP1), out == OUT_HW && poly);
-        if (out == OUT_HW) { if (poly) L.hw3[base3 + ih3] = ent; else L.hw2[base2 + ih2] = ent; }
+        if (out == OUT_HW) { if (poly) L.hw3[L.at(L_HW3, base3 + ih3)] = ent; else L.hw2[L.at(L_HW2, base2 + ih2)] = ent; }
         // a spline part's record and boxes: spline_records, after this pass
         wave_count(L.counters + C_OUTSIDE, out == OUT_OUTSIDE);
         wave_count(L.counters + C_LOD,     out == OUT_LOD);
@@ -3344,7 +3397,7 @@ void element_pass<let SPL : int>(BatchData* batches, ViewData v, Lists L, uint p
         uint is0 = wave_append(L.counters + C_ST + 0u, want && k == 0u);
         uint is1 = wave_append(L.counters + C_ST + 1u, want && k == 1u);
         uint is4 = wave_append(L.counters + C_STT, want && k == 4u);
-        if (want) { if (k == 0u) L.st0[is0] = ent; else if (k == 4u) L.st4[is4] = ent; else L.st1[is1] = ent; }
+        if (want) { if (k == 0u) L.st0[L.at(L_ST0, is0)] = ent; else if (k == 4u) L.st4[L.at(L_ST4, is4)] = ent; else L.st1[L.at(L_ST1, is1)] = ent; }
         return;
     }
     uint hw_base0 = phase == 2u ? L.counters[C_HW1 + 0u] : 0u;
@@ -3355,20 +3408,20 @@ void element_pass<let SPL : int>(BatchData* batches, ViewData v, Lists L, uint p
     uint ih0 = wave_append(L.counters + c_hw + 0u, ohw && k == 0u);
     uint ih1 = wave_append(L.counters + c_hw + 1u, ohw && k == 1u);
     uint ih4 = wave_append(L.counters + (phase == 2u ? C_HWT2 : C_HWT1), ohw && k == 4u);
-    if (ohw) { if (k == 0u) L.hw0[hw_base0 + ih0] = ent; else if (k == 4u) L.hw4[hw_base4 + ih4] = ent; else L.hw1[hw_base1 + ih1] = ent; }
+    if (ohw) { if (k == 0u) L.hw0[L.at(L_HW0, hw_base0 + ih0)] = ent; else if (k == 4u) L.hw4[L.at(L_HW4, hw_base4 + ih4)] = ent; else L.hw1[L.at(L_HW1, hw_base1 + ih1)] = ent; }
     // the transparent ones: one list a kind over both phases, drawn after them
     bool thw = out == OUT_HW && tr;
     uint it0 = wave_append(L.counters + C_TR + 0u, thw && k == 0u);
     uint it1 = wave_append(L.counters + C_TR + 1u, thw && k == 1u);
     uint it4 = wave_append(L.counters + C_TR + 2u, thw && k == 4u);
-    if (thw) { if (k == 0u) L.tr0[it0] = ent; else if (k == 4u) L.tr4[it4] = ent; else L.tr1[it1] = ent; }
+    if (thw) { if (k == 0u) L.tr0[L.at(L_TR0, it0)] = ent; else if (k == 4u) L.tr4[L.at(L_TR4, it4)] = ent; else L.tr1[L.at(L_TR1, it1)] = ent; }
 
     uint sm_base = phase == 2u ? L.counters[C_SMALL1] : 0u;
     uint ism = wave_append(L.counters + (phase == 2u ? C_SMALL2 : C_SMALL1), out == OUT_SMALL);
-    if (out == OUT_SMALL) L.small[sm_base + ism] = ent;
+    if (out == OUT_SMALL) L.small[L.at(L_SMALL, sm_base + ism)] = ent;
 
     uint ioc = wave_append(L.counters + C_OCC, phase == 1u && out == OUT_OCCLUDED);
-    if (phase == 1u && out == OUT_OCCLUDED) L.occ[ioc] = ent;
+    if (phase == 1u && out == OUT_OCCLUDED) L.occ[L.at(L_OCC, ioc)] = ent;
 
     // hidden elements were counted with their cluster
     wave_count(L.counters + C_OUTSIDE,  out == OUT_OUTSIDE);
@@ -3398,7 +3451,7 @@ void cull_body<let SPL : int>(uint3 tid, uint3 gid, uint gi) {
     uint mode = a.mode;
     if (mode == 2u) {
         if (SPL != 0) return;                               // spline parts and polygons are not in the retest list
-        uint n = L.counters[C_OCC];
+        uint n = min(L.counters[C_OCC], L.cap(L_OCC));
         uint stride = grid_threads(n);
         for (uint i0 = group_start(tid, gi); i0 < n; i0 += stride) {
             uint i = i0 + gi;
@@ -3411,8 +3464,10 @@ void cull_body<let SPL : int>(uint3 tid, uint3 gid, uint gi) {
         return;
     }
     uint2* src  = mode == 3u ? L.cst : L.cvis;
-    uint   base = mode == 4u ? L.counters[C_CVIS1] : 0u;
-    uint   n    = mode == 1u ? L.counters[C_CVIS1] : mode == 4u ? L.counters[C_CVIS2] : L.counters[C_CST];
+    uint2  hc   = mode == 3u ? uint2(min(L.counters[C_CST], L.cap(L_CST)), 0u)
+                             : held(L.counters[C_CVIS1], L.counters[C_CVIS2], L.cap(L_CVIS), mode == 4u ? 2u : 1u);
+    uint   base = hc.y;
+    uint   n    = hc.x;
     uint   span   = cluster_span(n);
     uint   groups = cluster_groups(n);
     if (SPL != 0) {
@@ -3495,8 +3550,9 @@ void spline_records(uint3 tid : SV_DispatchThreadID, uint gi : SV_GroupIndex) {
     Lists    L = lists_at(a.lists);
     uint* counters = L.counters;
     uint  phase = a.mode;
-    uint  lo    = phase == 2u ? counters[C_HWS1] : 0u;
-    uint  hi    = phase == 2u ? lo + counters[C_HWS2] : counters[C_HWS1];
+    uint2 hp    = held(counters[C_HWS1], counters[C_HWS2], L.cap(L_HW2), phase);
+    uint  lo    = hp.y;
+    uint  hi    = hp.y + hp.x;
     bool  order = phase == 1u && v.spl_order != 0u;
     for (uint i0 = lo + group_start(tid, gi); i0 < hi; i0 += 64u * SPLINE_RECORD_GROUPS) {
         uint i  = i0 + gi;
@@ -3528,7 +3584,7 @@ void spline_records(uint3 tid : SV_DispatchThreadID, uint gi : SV_GroupIndex) {
                 // its boxes into the fallback's list, drawn after the others by spline_full_fs
                 uint fbase = phase == 2u ? counters[C_HWSF1] : 0u;
                 uint f     = ((Atomic<uint>*)(counters + (phase == 2u ? C_HWSF2 : C_HWSF1)))->add(ng);
-                for (uint j = 0u; j < ng; ++j) L.hw2f[fbase + f + j] = (i << 4) | j;
+                for (uint j = 0u; j < ng; ++j) L.hw2f[L.at(L_HW2F, fbase + f + j)] = (i << 4) | j;
                 ng = 0u;
             } else if (order) {
                 // its boxes go out by depth (spline_order); here, their count
@@ -3541,7 +3597,7 @@ void spline_records(uint3 tid : SV_DispatchThreadID, uint gi : SV_GroupIndex) {
         if (!order) {
             uint gbase = phase == 2u ? counters[C_HWSG1] : 0u;
             uint ig    = wave_reserve(counters + (phase == 2u ? C_HWSG2 : C_HWSG1), ng);
-            for (uint j = 0u; j < ng; ++j) L.hw2g[gbase + ig + j] = (i << 4) | j;
+            for (uint j = 0u; j < ng; ++j) L.hw2g[L.at(L_HW2G, gbase + ig + j)] = (i << 4) | j;
         }
     }
 }
@@ -3587,13 +3643,14 @@ void cull_heavy(uint3 tid : SV_DispatchThreadID, uint3 gid : SV_GroupID, uint gi
 void finalize(uint3 tid : SV_DispatchThreadID) {
     Args a = MD_ARGS;
     uint* c = a.lists->counters;
+    Lists L = lists_at(a.lists);
     uint mode = a.mode;
     if (mode == 11u || mode == 21u || mode == 31u) {
-        uint n = mode == 11u ? c[C_CVIS1] : mode == 21u ? c[C_CVIS2] : c[C_CST];
+        uint n = mode == 31u ? min(c[C_CST], L.cap(L_CST)) : held(c[C_CVIS1], c[C_CVIS2], L.cap(L_CVIS), mode == 21u ? 2u : 1u).x;
         uint* g = c + (mode == 31u ? C_GRID_CST : C_GRID_CVIS + (mode == 21u ? 4u : 0u));
         g[0] = cluster_groups(n); g[1] = 1u; g[2] = 1u;
         if (mode == 11u) {
-            uint no = c[C_COCC];
+            uint no = min(c[C_COCC], L.cap(L_COCC));
             uint* go = c + C_GRID_COCC;
             go[0] = min((no + 63u) / 64u, 65535u); go[1] = 1u; go[2] = 1u;
         }
@@ -3601,15 +3658,15 @@ void finalize(uint3 tid : SV_DispatchThreadID) {
     }
     if (mode == 32u) {
         uint* sc = c + C_STCMD;
-        sc[0] = 6u; sc[1] = c[C_ST]; sc[2] = 0u; sc[3] = 0u;
+        sc[0] = 6u; sc[1] = min(c[C_ST], L.cap(L_ST0)); sc[2] = 0u; sc[3] = 0u;
         uint* si = c + C_STICMD;                // capsules: indexed, 36 indices over 8 corners
-        si[0] = 6u; si[1] = c[C_ST + 1u]; si[2] = 0u; si[3] = 0u; si[4] = 0u;
+        si[0] = 6u; si[1] = min(c[C_ST + 1u], L.cap(L_ST1)); si[2] = 0u; si[3] = 0u; si[4] = 0u;
         uint* ss = c + C_STICMDS;               // spline parts: the same boxes
-        ss[0] = 36u; ss[1] = c[C_STS]; ss[2] = 0u; ss[3] = 0u; ss[4] = 0u;
+        ss[0] = 36u; ss[1] = min(c[C_STS], L.cap(L_ST2)); ss[2] = 0u; ss[3] = 0u; ss[4] = 0u;
         uint* sp = c + C_STICMDP;               // polygons: boxes too
-        sp[0] = 36u; sp[1] = c[C_STP]; sp[2] = 0u; sp[3] = 0u; sp[4] = 0u;
+        sp[0] = 36u; sp[1] = min(c[C_STP], L.cap(L_ST3)); sp[2] = 0u; sp[3] = 0u; sp[4] = 0u;
         uint* st = c + C_STCMDT;                // triangles: themselves
-        st[0] = 3u; st[1] = c[C_STT]; st[2] = 0u; st[3] = 0u;
+        st[0] = 3u; st[1] = min(c[C_STT], L.cap(L_ST4)); st[2] = 0u; st[3] = 0u;
         return;
     }
     uint phase = mode == 12u ? 1u : 2u;
@@ -3620,57 +3677,69 @@ void finalize(uint3 tid : SV_DispatchThreadID) {
         uint o = 0u, nb = min(a.vd.spl_order, SPLINE_BUCKETS);
         for (uint k = 0u; k < nb; ++k) { c[C_BKO + k] = o; o += c[C_BKT + k]; }
         c[C_HWSG1] = o;
-        c[C_GRID_ORD] = min((c[C_HWS1] + 63u) / 64u, 65535u); c[C_GRID_ORD + 1u] = 1u; c[C_GRID_ORD + 2u] = 1u;
+        c[C_GRID_ORD] = min((min(c[C_HWS1], L.cap(L_HW2)) + 63u) / 64u, 65535u); c[C_GRID_ORD + 1u] = 1u; c[C_GRID_ORD + 2u] = 1u;
     }
+    // each list's part of this phase, of what it holds (held): a draw's instances, its first
+    uint2 h0 = held(c[C_HW1],      c[C_HW2],      L.cap(L_HW0),  phase);
+    uint2 h1 = held(c[C_HW1 + 1u], c[C_HW2 + 1u], L.cap(L_HW1),  phase);
+    uint2 hg = held(c[C_HWSG1],    c[C_HWSG2],    L.cap(L_HW2G), phase);
+    uint2 hf = held(c[C_HWSF1],    c[C_HWSF2],    L.cap(L_HW2F), phase);
+    uint2 hp = held(c[C_HWP1],     c[C_HWP2],     L.cap(L_HW3),  phase);
+    uint2 ht = held(c[C_HWT1],     c[C_HWT2],     L.cap(L_HW4),  phase);
+    uint2 hs = held(c[C_SMALL1],   c[C_SMALL2],   L.cap(L_SMALL), phase);
     uint* cmd = c + C_CMD + (phase - 1u) * 2u * 4u;
     cmd[0] = 6u;
-    cmd[1] = phase == 1u ? c[C_HW1] : c[C_HW2];
+    cmd[1] = h0.x;
     cmd[2] = 0u;
-    cmd[3] = phase == 1u ? 0u : c[C_HW1];
+    cmd[3] = h0.y;
     uint* icmd = c + C_ICMD + (phase - 1u) * 5u;    // capsules: indexed, 36 indices over 8 corners
     icmd[0] = 6u;
-    icmd[1] = phase == 1u ? c[C_HW1 + 1u] : c[C_HW2 + 1u];
+    icmd[1] = h1.x;
     icmd[2] = 0u;
     icmd[3] = 0u;
-    icmd[4] = phase == 1u ? 0u : c[C_HW1 + 1u];
+    icmd[4] = h1.y;
     uint* scmd = c + C_ICMDS + (phase - 1u) * 5u;   // spline parts: the same boxes
     scmd[0] = 36u;
-    scmd[1] = phase == 1u ? c[C_HWSG1] : c[C_HWSG2];    // a box per group of a part's pieces (hw2g)
+    scmd[1] = hg.x;                                 // a box per group of a part's pieces (hw2g)
     scmd[2] = 0u;
     scmd[3] = 0u;
-    scmd[4] = phase == 1u ? 0u : c[C_HWSG1];
+    scmd[4] = hg.y;
     uint* fcmd = c + C_ICMDSF + (phase - 1u) * 5u;  // the spline boxes without sections (hw2f)
     fcmd[0] = 36u;
-    fcmd[1] = phase == 1u ? c[C_HWSF1] : c[C_HWSF2];
+    fcmd[1] = hf.x;
     fcmd[2] = 0u;
     fcmd[3] = 0u;
-    fcmd[4] = phase == 1u ? 0u : c[C_HWSF1];
+    fcmd[4] = hf.y;
     uint* pcmd = c + C_ICMDP + (phase - 1u) * 5u;   // polygons: boxes too
     pcmd[0] = 36u;
-    pcmd[1] = phase == 1u ? c[C_HWP1] : c[C_HWP2];
+    pcmd[1] = hp.x;
     pcmd[2] = 0u;
     pcmd[3] = 0u;
-    pcmd[4] = phase == 1u ? 0u : c[C_HWP1];
+    pcmd[4] = hp.y;
     uint* tcmd = c + C_CMDT + (phase - 1u) * 4u;    // triangles: themselves, three corners each
     tcmd[0] = 3u;
-    tcmd[1] = phase == 1u ? c[C_HWT1] : c[C_HWT2];
+    tcmd[1] = ht.x;
     tcmd[2] = 0u;
-    tcmd[3] = phase == 1u ? 0u : c[C_HWT1];
+    tcmd[3] = ht.y;
     // the transparent ones, of both phases so far: the last phase's are drawn
     uint* r0 = c + C_TRCMD;
-    r0[0] = 6u;  r0[1] = c[C_TR];      r0[2] = 0u; r0[3] = 0u;
+    r0[0] = 6u;  r0[1] = min(c[C_TR], L.cap(L_TR0));      r0[2] = 0u; r0[3] = 0u;
     uint* r1 = c + C_TRCMD + 4u;
-    r1[0] = 6u; r1[1] = c[C_TR + 1u]; r1[2] = 0u; r1[3] = 0u; r1[4] = 0u;
+    r1[0] = 6u; r1[1] = min(c[C_TR + 1u], L.cap(L_TR1)); r1[2] = 0u; r1[3] = 0u; r1[4] = 0u;
     uint* r4 = c + C_TRCMD + 12u;
-    r4[0] = 3u;  r4[1] = c[C_TR + 2u]; r4[2] = 0u; r4[3] = 0u;
-    uint ns = phase == 1u ? c[C_SMALL1] : c[C_SMALL2];
+    r4[0] = 3u;  r4[1] = min(c[C_TR + 2u], L.cap(L_TR4)); r4[2] = 0u; r4[3] = 0u;
+    uint ns = hs.x;
     uint* gs = c + C_GRID_SMALL + (phase - 1u) * 4u;
     gs[0] = min((ns + 63u) / 64u, 65535u); gs[1] = 1u; gs[2] = 1u;
+    // the small clusters' blocks: a group each (phase 2's with phase 1's retests, appended before this)
+    uint nb = held(c[C_CR1], c[C_CR2], L.cap(L_CR), phase).x;
+    uint* gb = c + C_GRID_CR + (phase - 1u) * 4u;
+    gb[0] = min(nb, 65535u); gb[1] = 1u; gb[2] = 1u;
     // The compute raster's merge, drawn when this phase has small elements
     uint* mc = c + C_CMDM + (phase - 1u) * 4u;
-    mc[0] = 3u; mc[1] = ns > 0u ? 1u : 0u; mc[2] = 0u; mc[3] = 0u;
+    mc[0] = 3u; mc[1] = ns + nb > 0u ? 1u : 0u; mc[2] = 0u; mc[3] = 0u;
     if (phase == 1u) {
-        uint no = c[C_OCC];
+        uint no = min(c[C_OCC], L.cap(L_OCC));
         uint* go = c + C_GRID_OCC;
         go[0] = min((no + 63u) / 64u, 65535u); go[1] = 1u; go[2] = 1u;
     }
@@ -3714,8 +3783,106 @@ void atomic_max_u64(uint64_t* p, uint64_t v) {
 // costs an atomic that changes nothing).
 groupshared float4 gs_a[64];        // a, radius
 groupshared float4 gs_b[64];        // b, kind
-groupshared uint4  gs_box[64];      // x0, y0, width, index into the small list
+groupshared uint4  gs_box[64];      // x0, y0, width, what the pixels' entries name (small_name)
 groupshared uint   gs_inc[64];      // inclusive prefix of the pixel counts
+groupshared uint   gs_occ;          // raster_clusters: an element of the block occluded in phase 1
+
+// What a pixel's entry names (vis64's low 32 bits, but for a joint's end in
+// the top two): an index into the small list, or (bit 29) a block of
+// raster_clusters' list << 6 | the element's lane in it (merge_fs)
+static const uint SMALL_BLOCK = 1u << 29;
+uint small_name_block(uint block, uint lane) { return SMALL_BLOCK | (block << 6) | lane; }
+
+// One primitive of the group, its pixels' share made ready: its shape in
+// gs_a, gs_b, its rectangle of pixel centres in gs_box, and their count (the
+// returned value, 0: none). Its 8 x 8 tiles are marked for the resolve
+// (resolve_small), each listed the first time.
+uint small_prepare(ViewData v, Batch b, Geo g, Bounds bd, uint e, uint name, int W, int H, uint* ctiles, uint* counters,
+                   out float4 ga, out float4 gb, out uint4 box) {
+    ga  = float4(0.0);
+    gb  = float4(0.0);
+    box = uint4(0u, 0u, 1u, name);
+    int4 rp = reach_px(v, bd);
+    int2 p0 = max(rp.xy, int2(0));
+    int2 p1 = min(rp.zw, int2(W - 1, H - 1));
+    if (p1.x < p0.x || p1.y < p0.y) return 0u;
+    uint tw = (uint(W) + 7u) / 8u, words = (tw * ((uint(H) + 7u) / 8u) + 31u) / 32u;
+    for (int ty = p0.y >> 3; ty <= (p1.y >> 3); ++ty) {
+        for (int tx = p0.x >> 3; tx <= (p1.x >> 3); ++tx) {
+            uint t   = uint(ty) * tw + uint(tx);
+            uint old = ((Atomic<uint>*)(ctiles + (t >> 5)))->or(1u << (t & 31u));
+            if ((old & (1u << (t & 31u))) == 0u) {
+                uint k = ((Atomic<uint>*)(counters + C_CTILES))->add(1u);
+                ctiles[words + k] = uint(tx) | (uint(ty) << 16);
+            }
+        }
+    }
+    uint w = uint(p1.x - p0.x + 1), h = uint(p1.y - p0.y + 1);
+    box = uint4(uint(p0.x), uint(p0.y), w, name);
+    // a joint capsule's ends at its points (joint_ends): its pixels on their balls are the joints'
+    uint jf = 0u;
+    if (g.kind != 0u && b.joint_slot != 0u) {
+        float3 l0 = load_pos(b, point_of(b, e, 0u, 2u)), l1 = load_pos(b, point_of(b, e, 1u, 2u));
+        bool   split;
+        capsule_images(b, l0, l1, split);
+        jf = joint_ends(b, split);
+    }
+    ga = float4(g.a, g.r);
+    gb = float4(g.b, float(g.kind + 2u * jf));     // w: the kind (0 sphere, 1 capsule), twice the ends
+    return w * h;
+}
+
+// The group's primitives' pixels (small_prepare's, this lane's count cnt)
+// shared out among its 64 threads: a prefix sum of the counts, then a binary
+// search per pixel. Every lane calls it; it ends with the arrays free.
+void small_pixels(ViewData v, uint gi, uint cnt, int W, uint64_t* vis64) {
+    uint* depth_words = (uint*)vis64;
+    gs_inc[gi] = cnt;
+    GroupMemoryBarrierWithGroupSync();
+    for (uint off = 1u; off < 64u; off <<= 1u) {
+        uint x = gi >= off ? gs_inc[gi - off] : 0u;
+        GroupMemoryBarrierWithGroupSync();
+        gs_inc[gi] += x;
+        GroupMemoryBarrierWithGroupSync();
+    }
+    uint total = gs_inc[63];
+    for (uint k = gi; k < total; k += 64u) {
+        uint lo = 0u, hi = 63u;                         // the first e with gs_inc[e] > k
+        while (lo < hi) { uint mid = (lo + hi) >> 1; if (gs_inc[mid] > k) hi = mid; else lo = mid + 1u; }
+        uint  e     = lo;
+        uint  local = k - (e > 0u ? gs_inc[e - 1u] : 0u);
+        uint4 bx    = gs_box[e];
+        uint  x     = bx.x + local % bx.z;
+        uint  y     = bx.y + local / bx.z;
+        float4 ea   = gs_a[e];
+        float4 eb   = gs_b[e];
+        Ray   r = pixel_ray(v, float2(float(x), float(y)) + 0.5);
+        uint  ek = uint(eb.w) & 1u, jf = uint(eb.w) >> 1;
+        float t;
+        if (ek == 0u) t = sphere_hit(r, ea.xyz, ea.w, false);
+        else          t = capsule_hit(r, ea.xyz, eb.xyz, ea.w);
+        if (t < 0.0) continue;
+        float d = clip_depth(v, r.o + r.d * t);
+        uint  tag = 0u;                 // a joint's: its end + 1, in the entry's top bits (merge_fs)
+        if (ek != 0u) {
+            d = capsule_depth(d);
+            // a round end at a joint is its sphere where the sphere would take the pixel (capsule_fs' rule)
+            float3 ph = r.o + r.d * t;
+            float  jr = ea.w * 1.01;
+            for (uint k = 0u; k < 2u && tag == 0u; ++k) {
+                float3 jc = k == 0u ? ea.xyz : eb.xyz;
+                if ((jf & (1u << k)) == 0u || dot(ph - jc, ph - jc) > jr * jr) continue;
+                float ts = sphere_hit(r, jc, ea.w, false);
+                float ds = clip_depth(v, r.o + r.d * ts);
+                if (ts >= 0.0 && ds > d) { d = ds; tag = k + 1u; }
+            }
+        }
+        uint pix = y * uint(W) + x;
+        if (depth_words[2u * pix + 1u] > asuint(d)) continue;      // nearer already there
+        atomic_max_u64(vis64 + pix, (uint64_t(asuint(d)) << 32) | uint64_t(bx.w | (tag << 30)));
+    }
+    GroupMemoryBarrierWithGroupSync();                  // the arrays are free for the next 64
+}
 
 [shader("compute")]
 [numthreads(64, 1, 1)]
@@ -3724,8 +3891,9 @@ void raster_small(uint3 tid : SV_DispatchThreadID, uint gi : SV_GroupIndex) {
     ViewData v = a.vd;
     Lists    L = lists_at(a.lists);
     uint phase = a.mode;
-    uint n     = phase == 1u ? L.counters[C_SMALL1] : L.counters[C_SMALL2];
-    uint base  = phase == 1u ? 0u : L.counters[C_SMALL1];
+    uint2 hs   = held(L.counters[C_SMALL1], L.counters[C_SMALL2], L.cap(L_SMALL), phase);
+    uint n     = hs.x;
+    uint base  = hs.y;
     uint stride = grid_threads(n);
     int  W = int(v.viewport.x), H = int(v.viewport.y);
     // the lists read in the loops, loaded once: their atomics would have them
@@ -3734,7 +3902,6 @@ void raster_small(uint3 tid : SV_DispatchThreadID, uint gi : SV_GroupIndex) {
     uint*     small  = L.small;
     uint*     ctiles = L.ctiles;
     uint*     counters = L.counters;
-    uint* depth_words = (uint*)vis64;
     for (uint i0 = group_start(tid, gi); i0 < n; i0 += stride) {
         uint i   = i0 + gi;
         uint cnt = 0u;
@@ -3745,88 +3912,94 @@ void raster_small(uint3 tid : SV_DispatchThreadID, uint gi : SV_GroupIndex) {
             Elem  el = decode_work(a.batches, v.batch_count, small[idx]);
             Batch b  = batch_at(a.batches, el.slot);
             Geo   g  = element_geo(v, b, el.inst, el.e, fade_again(b, 0u));   // the visibility list
-            if (g.ok) {
-                Bounds bd = geo_bounds(v, g);
-                int4 rp = reach_px(v, bd);
-                int2 p0 = max(rp.xy, int2(0));
-                int2 p1 = min(rp.zw, int2(W - 1, H - 1));
-                if (p1.x >= p0.x && p1.y >= p0.y) {
-                    // its 8 x 8 tiles, for the resolve (resolve_small): each listed the first time it is marked
-                    uint tw = (uint(W) + 7u) / 8u, words = (tw * ((uint(H) + 7u) / 8u) + 31u) / 32u;
-                    for (int ty = p0.y >> 3; ty <= (p1.y >> 3); ++ty) {
-                        for (int tx = p0.x >> 3; tx <= (p1.x >> 3); ++tx) {
-                            uint t   = uint(ty) * tw + uint(tx);
-                            uint old = ((Atomic<uint>*)(ctiles + (t >> 5)))->or(1u << (t & 31u));
-                            if ((old & (1u << (t & 31u))) == 0u) {
-                                uint k = ((Atomic<uint>*)(counters + C_CTILES))->add(1u);
-                                ctiles[words + k] = uint(tx) | (uint(ty) << 16);
-                            }
-                        }
-                    }
-                    uint w = uint(p1.x - p0.x + 1), h = uint(p1.y - p0.y + 1);
-                    cnt = w * h;
-                    box = uint4(uint(p0.x), uint(p0.y), w, idx);
-                    // a joint capsule's ends at its points (joint_ends): its pixels on their balls are the joints'
-                    uint jf = 0u;
-                    if (g.kind != 0u && b.joint_slot != 0u) {
-                        float3 l0 = load_pos(b, point_of(b, el.e, 0u, 2u)), l1 = load_pos(b, point_of(b, el.e, 1u, 2u));
-                        bool   split;
-                        capsule_images(b, l0, l1, split);
-                        jf = joint_ends(b, split);
-                    }
-                    ga  = float4(g.a, g.r);
-                    gb  = float4(g.b, float(g.kind + 2u * jf));     // w: the kind (0 sphere, 1 capsule), twice the ends
-                }
-            }
+            if (g.ok) cnt = small_prepare(v, b, g, geo_bounds(v, g), el.e, idx, W, H, ctiles, counters, ga, gb, box);
         }
         gs_a[gi]   = ga;
         gs_b[gi]   = gb;
         gs_box[gi] = box;
-        gs_inc[gi] = cnt;
+        small_pixels(v, gi, cnt, W, vis64);
+    }
+}
+
+// Blocks of 64 elements of the clusters small on screen (cluster_small;
+// Lists.cr, phase a.mode's), a group each: its lanes test their elements as
+// the element cull would (element_pass: the fade, the frustum, between pixel
+// centres, the pyramid), and draw those it would send to the compute
+// raster, whose pixels the group shares out as raster_small's. They are in
+// no element list. A block of phase 1 with an element occluded goes to
+// phase 2's blocks again (a retest's, bit 1), where those elements alone
+// are tested again, against this raster's pyramid (MD_ARGS.hiz), having
+// been occluded by the previous (MD_ARGS.src) with phase 1's margin.
+[shader("compute")]
+[numthreads(64, 1, 1)]
+void raster_clusters(uint3 gid : SV_GroupID, uint gi : SV_GroupIndex) {
+    Args     a = MD_ARGS;
+    ViewData v = a.vd;
+    Lists    L = lists_at(a.lists);
+    uint  phase = a.mode;
+    uint2 hc    = held(L.counters[C_CR1], L.counters[C_CR2], L.cap(L_CR), phase);
+    uint  rbase = L.counters[C_CR1];            // phase 1's retests: after phase 1's blocks
+    int   W = int(v.viewport.x), H = int(v.viewport.y);
+    uint64_t* vis64    = L.vis64;
+    uint2*    cr       = L.cr;
+    uint*     ctiles   = L.ctiles;
+    uint*     counters = L.counters;
+    for (uint bi = gid.x; bi < hc.x; bi += 65535u) {   // uniform over the group
+        if (gi == 0u) gs_occ = 0u;
         GroupMemoryBarrierWithGroupSync();
-        for (uint off = 1u; off < 64u; off <<= 1u) {
-            uint x = gi >= off ? gs_inc[gi - off] : 0u;
-            GroupMemoryBarrierWithGroupSync();
-            gs_inc[gi] += x;
-            GroupMemoryBarrierWithGroupSync();
-        }
-        uint total = gs_inc[63];
-        for (uint k = gi; k < total; k += 64u) {
-            uint lo = 0u, hi = 63u;                         // the first e with gs_inc[e] > k
-            while (lo < hi) { uint mid = (lo + hi) >> 1; if (gs_inc[mid] > k) hi = mid; else lo = mid + 1u; }
-            uint  e     = lo;
-            uint  local = k - (e > 0u ? gs_inc[e - 1u] : 0u);
-            uint4 bx    = gs_box[e];
-            uint  x     = bx.x + local % bx.z;
-            uint  y     = bx.y + local / bx.z;
-            float4 ea   = gs_a[e];
-            float4 eb   = gs_b[e];
-            Ray   r = pixel_ray(v, float2(float(x), float(y)) + 0.5);
-            uint  ek = uint(eb.w) & 1u, jf = uint(eb.w) >> 1;
-            float t;
-            if (ek == 0u) t = sphere_hit(r, ea.xyz, ea.w, false);
-            else          t = capsule_hit(r, ea.xyz, eb.xyz, ea.w);
-            if (t < 0.0) continue;
-            float d = clip_depth(v, r.o + r.d * t);
-            uint  tag = 0u;                 // a joint's: its end + 1, in the entry's top bits (merge_fs)
-            if (ek != 0u) {
-                d = capsule_depth(d);
-                // a round end at a joint is its sphere where the sphere would take the pixel (capsule_fs' rule)
-                float3 ph = r.o + r.d * t;
-                float  jr = ea.w * 1.01;
-                for (uint k = 0u; k < 2u && tag == 0u; ++k) {
-                    float3 jc = k == 0u ? ea.xyz : eb.xyz;
-                    if ((jf & (1u << k)) == 0u || dot(ph - jc, ph - jc) > jr * jr) continue;
-                    float ts = sphere_hit(r, jc, ea.w, false);
-                    float ds = clip_depth(v, r.o + r.d * ts);
-                    if (ts >= 0.0 && ds > d) { d = ds; tag = k + 1u; }
+        uint  ci     = hc.y + bi;
+        uint2 ent    = cr[ci];
+        uint  slot   = (ent.y >> 20) - 1u;
+        Batch b      = batch_at(a.batches, slot);
+        uint  inst   = ent.x / max(b.cluster_count, 1u);
+        uint2 rng    = cluster_range(b, ent.x - inst * b.cluster_count);
+        bool  retest = (ent.y & 2u) != 0u;
+        uint  e      = rng.x + ((ent.y >> 2) & 0x3FFFFu) * 64u + gi;
+        uint  out    = OUT_NONE;
+        uint  cnt    = 0u;
+        float4 ga = float4(0.0), gb = float4(0.0);
+        uint4  box = uint4(0u, 0u, 1u, 0u);
+        if (e < rng.y) {
+            Geo g = element_geo(v, b, inst, e, (ent.y & 1u) == 0u);
+            if (b.opacity <= 0.0) g.ok = false;
+            out = OUT_HIDDEN;
+            if (g.faded) {
+                out = OUT_LOD;
+            } else if (g.ok) {
+                Bounds bd  = geo_bounds(v, g);
+                float  ext = max(bd.pmax.x - bd.pmin.x, bd.pmax.y - bd.pmin.y) - 2.0;     // without the pad
+                int4   rp  = reach_px(v, bd);
+                bool   test = v.occlusion != 0u && ext > v.occl_min_px;
+                if (bd.outside || (!bd.near_clip && ext <= v.small_px && (rp.z < rp.x || rp.w < rp.y))) {
+                    out = OUT_OUTSIDE;
+                } else if (retest && !(test && hiz_occluded(v, MD_ARGS.src, bd, true))) {
+                    out = OUT_NONE;             // drawn in phase 1
+                } else if (test && hiz_occluded(v, MD_ARGS.hiz, bd, phase == 1u && !retest)) {
+                    out = OUT_OCCLUDED;
+                } else {
+                    out = OUT_SMALL;
                 }
+                // a joint drawn by its sticks' round ends is not drawn (element_pass)
+                if (out == OUT_SMALL && b.kind == KIND_SPHERES && b.joint_slot != 0u && test_bit(b.joint_bits, inst * b.count + e)) out = OUT_HIDDEN;
+                if (out == OUT_SMALL) cnt = small_prepare(v, b, g, bd, e, small_name_block(ci, gi), W, H, ctiles, counters, ga, gb, box);
             }
-            uint pix = y * uint(W) + x;
-            if (depth_words[2u * pix + 1u] > asuint(d)) continue;      // nearer already there
-            atomic_max_u64(vis64 + pix, (uint64_t(asuint(d)) << 32) | uint64_t(bx.w | (tag << 30)));
+            if (retest && out != OUT_SMALL && out != OUT_OCCLUDED) out = OUT_NONE;    // counted in phase 1
         }
-        GroupMemoryBarrierWithGroupSync();                  // the arrays are free for the next 64
+        if (phase == 1u && out == OUT_OCCLUDED) gs_occ = 1u;
+        // each element counted once: where its fate is decided (phase 1's occluded in phase 2)
+        wave_count(counters + C_OUTSIDE,  out == OUT_OUTSIDE);
+        wave_count(counters + C_LOD,      out == OUT_LOD);
+        wave_count(counters + C_OCCLUDED, phase == 2u && out == OUT_OCCLUDED);
+        wave_count(counters + (phase == 1u ? C_CRE1 : C_CRE2), out == OUT_SMALL);
+        gs_a[gi]   = ga;
+        gs_b[gi]   = gb;
+        gs_box[gi] = box;
+        GroupMemoryBarrierWithGroupSync();
+        if (gi == 0u && gs_occ != 0u) {
+            uint k = ((Atomic<uint>*)(counters + C_CR2))->add(1u);
+            cr[L.at(L_CR, rbase + k)] = uint2(ent.x, ent.y | 2u);
+        }
+        small_pixels(v, gi, cnt, W, vis64);
     }
 }
 
@@ -3875,10 +4048,20 @@ MergeOut merge_fs(FullV i) {
     o.color  = float4(0.0);
     o.motion = float2(0.0);
     o.depth  = asfloat(uint(val >> 32));
-    // the small list's index, and a joint's end + 1 in its top bits (raster_small)
+    // the small list's index or a block's and lane (small_name_block), and a joint's end + 1 in its top bits
     uint lo  = uint(val & 0xFFFFFFFFull);
     uint tag = lo >> 30;
-    Elem el  = decode_work(a.batches, a.vd.batch_count, a.lists->small[lo & 0x3FFFFFFFu]);
+    Elem el;
+    if ((lo & SMALL_BLOCK) != 0u) {
+        uint2 ent = a.lists->cr[(lo >> 6) & 0x7FFFFFu];
+        el.slot   = (ent.y >> 20) - 1u;
+        uint  cc  = max(a.batches[el.slot].cluster_count, 1u);
+        el.inst   = ent.x / cc;
+        Batch cb  = batch_at(a.batches, el.slot);
+        el.e      = cluster_range(cb, ent.x - el.inst * cc).x + ((ent.y >> 2) & 0x3FFFFu) * 64u + (lo & 63u);
+    } else {
+        el = decode_work(a.batches, a.vd.batch_count, a.lists->small[lo & 0x1FFFFFFFu]);
+    }
     o.id     = elem_id(a.batches, el);
     if (tag != 0u) {
         Batch b  = batch_at(a.batches, el.slot);
@@ -5682,14 +5865,14 @@ void spline_order(uint3 tid : SV_DispatchThreadID, uint gi : SV_GroupIndex) {
     Args     a = MD_ARGS;
     ViewData v = a.vd;
     Lists    L = lists_at(a.lists);
-    uint     n = L.counters[C_HWS1];
+    uint     n = min(L.counters[C_HWS1], L.cap(L_HW2));
     for (uint i = tid.x; i < n; i += 65535u * 64u) {
         float4* rc = L.hw2b + SPLINE_RECORD * i;
         if (asuint(rc[3].w) == ~0u) continue;           // no sections: its boxes are the fallback's (spline_records)
         uint ng = spline_groups(v, asuint(rc[0].w));
         uint bk = asuint(rc[2].w);
         uint at = ((Atomic<uint>*)(L.counters + C_BKO + bk))->add(ng);
-        for (uint j = 0u; j < ng; ++j) L.hw2g[at + j] = (i << 4) | j;
+        for (uint j = 0u; j < ng; ++j) L.hw2g[L.at(L_HW2G, at + j)] = (i << 4) | j;
     }
 }
 

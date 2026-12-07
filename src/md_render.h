@@ -814,12 +814,19 @@ typedef struct md_render_stats_t {
     uint32_t occluded;             /* by the depth pyramid, after both phases       */
     uint32_t hardware[2];          /* rasterised in hardware: phase 1, phase 2      */
     uint32_t compute[2];           /* rasterised in compute:  phase 1, phase 2      */
+    uint32_t blocks[2];            /* blocks of 64 elements of clusters small on screen,
+                                      their elements tested and drawn by the compute raster
+                                      in place of the element cull: phase 1, phase 2 (with
+                                      phase 1's whose occluded elements it tests again) */
     uint32_t occlusion_retested;   /* elements found occluded in phase 1, tested again */
     uint32_t clusters;             /* clusters x instances                          */
     uint32_t clusters_expanded[2]; /* whose elements were tested: phase 1, phase 2  */
     uint32_t clusters_occluded;    /* after both phases                             */
     bool     refitted;             /* the cluster bounds were refitted              */
     uint32_t raster;               /* which raster of the view these are from (1..) */
+    uint64_t dropped;              /* list entries past what the lists held (lost; the
+                                      next raster's are sized for them, up to a ceiling) */
+    uint64_t list_bytes;           /* the cull lists' memory                        */
 } md_render_stats_t;
 
 bool md_render_view_stats(md_render_view_t view, md_render_stats_t* out_stats);
