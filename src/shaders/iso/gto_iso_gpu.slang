@@ -268,6 +268,10 @@ uint iso_group_prefix(bool flag, uint tid, uint group_size, out uint total) {
 // beyond 65535 groups (node_index undoes it)
 // ------------------------------------------------------------------------------------------
 
+// The item of a thread of a 64-wide kernel launched over isog_items (md_gto_iso_gpu.inl): its groups in
+// rows of 65535 (a grid's x is at most that), so that past 4194240 items (vertices, quads) it still runs
+uint item_1d(uint3 tid) { return tid.x + tid.y * (65535u * 64u); }
+
 [shader("compute")]
 [numthreads(1, 1, 1)]
 void iso_grid(uint3 tid : SV_DispatchThreadID) {
@@ -798,8 +802,9 @@ uint hash_u32(uint x) {
 [numthreads(64, 1, 1)]
 void iso_hash(uint3 tid : SV_DispatchThreadID) {
     IsoArgs a = MD_ARGS;
-    if (tid.x >= a.count || a.bricks[tid.x].w == 0u) return;      // a rejected sibling
-    uint key = brick_key(a.bricks[tid.x].xyz);
+    uint b = item_1d(tid);
+    if (b >= a.count || a.bricks[b].w == 0u) return;      // a rejected sibling
+    uint key = brick_key(a.bricks[b].xyz);
     uint slot = hash_u32(key) & a.hash_mask;
     for (uint probe = 0u; probe <= a.hash_mask; ++probe) {
         uint prev;
@@ -812,7 +817,7 @@ void iso_hash(uint3 tid : SV_DispatchThreadID) {
             InterlockedOr(a.hash_keys[slot], 0u, now);
             if (now != 0u) { prev = now == key ? 0u : now; break; }
         }
-        if (prev == 0u || prev == key) { a.hash_vals[slot] = tid.x; return; }
+        if (prev == 0u || prev == key) { a.hash_vals[slot] = b; return; }
         slot = (slot + 1u) & a.hash_mask;
     }
     InterlockedAdd(a.counters[3], 1u);
@@ -1111,7 +1116,7 @@ void iso_comp_corners(uint3 gid : SV_GroupID, uint tid : SV_GroupIndex) {
 [numthreads(64, 1, 1)]
 void iso_comp_vertices(uint3 tid : SV_DispatchThreadID) {
     IsoArgs a = MD_ARGS;
-    uint v = tid.x;
+    uint v = item_1d(tid);
     if (v >= a.count || a.vdone[v] != 0u) return;
     float4 p[COMP_MAX];
     [ForceUnroll] for (int i = 0; i < COMP_MAX; ++i) {
@@ -2161,7 +2166,9 @@ void gemm_wide<let F : int, Mem : IGcMem, let VERT : int, let V2 : int>(uint3 gi
 
 #define D_LS 2048                        // shells in the local list (more: corners and vertices split the group, the octree keeps the node)
 #define D_CH 16                          // AOs per chunk
-groupshared uint  d_ent[D_LS];           // the local list: shells reaching the box, in order: shell | first local AO << 16
+#define D_SHB 18                         // bits of a d_ent for its shell: up to 262143 shells; the first local AO above
+#define D_LAO ((1u << (32 - D_SHB)) - 1u)  // the most local AOs a list may have (16383; more: as an overflow)
+groupshared uint  d_ent[D_LS];           // the local list: shells reaching the box, in order: shell | first local AO << D_SHB
 groupshared uint  d_nsh;                 // shells listed
 groupshared uint  d_atot;                // A, the local AOs
 groupshared uint  d_ovf;                 // the list overflowed
@@ -2169,21 +2176,23 @@ groupshared uint  d_any;
 groupshared uint  d_rs[16];              // the D form's ranges of rows still to do: first | end << 16
 groupshared uint  d_rn;
 
-uint d_sh(uint i)  { return d_ent[i] & 0xFFFFu; }
-uint d_off(uint i) { return i < d_nsh ? d_ent[i] >> 16 : d_atot; }
+uint d_sh(uint i)  { return d_ent[i] & ((1u << D_SHB) - 1u); }
+uint d_loc(uint i) { return d_ent[i] >> D_SHB; }
+uint d_off(uint i) { return i < d_nsh ? d_loc(i) : d_atot; }
 
 // The local shell holding local AO la (first AOs ascending)
 uint d_find(uint la) {
     uint lo = 0u, hi = d_nsh;                           // d_off(lo) <= la < d_off(hi)
     while (hi - lo > 1u) {
         uint mid = (lo + hi) >> 1;
-        if ((d_ent[mid] >> 16) <= la) lo = mid; else hi = mid;
+        if (d_loc(mid) <= la) lo = mid; else hi = mid;
     }
     return lo;
 }
 
 // The local list for the box, the shells reaching it within r^2 cutoff * reach (all threads of a
-// group of G_GROUP, or gs; barriers inside). An overflow sets d_ovf and keeps the first D_LS.
+// group of G_GROUP, or gs; barriers inside). More than D_LS shells, or more than D_LAO local AOs, is
+// an overflow: d_ovf set, and the list (d_ent, d_atot) not to be read.
 void d_list(float3 lo, float3 hi, uint tid, float reach) { d_list_gs(lo, hi, tid, reach, uint(G_GROUP)); }
 
 void d_list_gs(float3 lo, float3 hi, uint tid, float reach, uint gs) {
@@ -2197,15 +2206,15 @@ void d_list_gs(float3 lo, float3 hi, uint tid, float reach, uint gs) {
         uint pre = iso_group_prefix_sum(in ? (1u | (sh.info.y << 16)) : 0u, tid, gs, tot);
         if (in) {
             uint at = nsh + (pre & 0xFFFFu);
-            if (at < uint(D_LS)) d_ent[at] = s | ((nao + (pre >> 16)) << 16);
+            if (at < uint(D_LS)) d_ent[at] = s | (min(nao + (pre >> 16), D_LAO) << D_SHB);
         }
         nsh += tot & 0xFFFFu;
         nao += tot >> 16;
     }
     if (tid == 0u) {
         d_nsh = min(nsh, uint(D_LS));
-        d_ovf = nsh > uint(D_LS) ? 1u : 0u;
-        d_atot = nsh > uint(D_LS) ? (d_ent[D_LS - 1] >> 16) + a.shells[d_ent[D_LS - 1] & 0xFFFFu].info.y : nao;
+        d_ovf = nsh > uint(D_LS) || nao > D_LAO ? 1u : 0u;
+        d_atot = nao;
     }
     GroupMemoryBarrierWithGroupSync();
 }
@@ -2256,7 +2265,7 @@ uint2 dq_span(uint q, uint nq) {
     uint last = d_nsh - 1u;
     if (q + 1u < nq) {
         uint i1 = dq_first(q + 1u);
-        last = (d_ent[i1] >> 16) == (q + 1u) * uint(D_CH) ? i1 - 1u : i1;
+        last = d_loc(i1) == (q + 1u) * uint(D_CH) ? i1 - 1u : i1;
     }
     return uint2(i0, last - i0 + 1u);
 }
@@ -2266,7 +2275,7 @@ void dq_table(uint tid, uint gs, uint nq) {
     for (uint k = tid; k < (nq + 1u) / 2u; k += gs) dq_tab[k] = 0u;
     GroupMemoryBarrierWithGroupSync();
     for (uint i = tid; i < d_nsh; i += gs) {
-        uint off = d_ent[i] >> 16, end = d_off(i + 1u);
+        uint off = d_loc(i), end = d_off(i + 1u);
         uint q = (off + uint(D_CH) - 1u) / uint(D_CH);    // a shell holds at most 15 AOs: one multiple of 16 at most
         if (q * uint(D_CH) < end) InterlockedOr(dq_tab[q >> 1], i << ((q & 1u) * 16u));
     }
@@ -2283,7 +2292,7 @@ void dq_stage(uint q, uint nq, uint buf, uint tid) {
         if (tid < sp.y) {
             uint li = sp.x + tid;
             IsoShell sh = a.shells[d_sh(li)];
-            int rb = int(d_ent[li] >> 16) - int(la0);
+            int rb = int(d_loc(li)) - int(la0);
             uint np = sh.info.z, nc = sh.info.y;
             bool fits = np <= uint(DQ_PMAX);
             uint s = buf * uint(D_CH) + tid;
@@ -2316,8 +2325,8 @@ void dq_cols(uint J, uint par, uint tid, uint nc) {
     uint ao = INVALID;
     if (la < d_atot) {
         uint i = dq_first(la / uint(D_CH));
-        while (i + 1u < d_nsh && (d_ent[i + 1u] >> 16) <= la) ++i;
-        ao = a.shells[d_sh(i)].info2.x + (la - (d_ent[i] >> 16));
+        while (i + 1u < d_nsh && d_loc(i + 1u) <= la) ++i;
+        ao = a.shells[d_sh(i)].info2.x + (la - d_loc(i));
     }
     dq_jao[par * 128u + t] = ao;
 }
@@ -3053,7 +3062,7 @@ void iso_project_list_f1(uint3 gid : SV_GroupID, uint tid : SV_GroupIndex) {
 [numthreads(64, 1, 1)]
 void iso_points_load(uint3 tid : SV_DispatchThreadID) {
     IsoArgs a = MD_ARGS;
-    uint i = tid.x;
+    uint i = item_1d(tid);
     if (i >= a.count) return;
     if ((a.mode & 1u) != 0u) {
         uint o = i * a.pts_stride;
@@ -3068,7 +3077,7 @@ void iso_points_load(uint3 tid : SV_DispatchThreadID) {
 [numthreads(64, 1, 1)]
 void iso_points_store(uint3 tid : SV_DispatchThreadID) {
     IsoArgs a = MD_ARGS;
-    uint i = tid.x;
+    uint i = item_1d(tid);
     if (i >= a.count) return;
     a.pval[i] = a.vval[i].w;
 }
@@ -3079,7 +3088,7 @@ void iso_points_store(uint3 tid : SV_DispatchThreadID) {
 [numthreads(64, 1, 1)]
 void iso_eval_orbital(uint3 tid : SV_DispatchThreadID) {
     IsoArgs a = MD_ARGS;
-    uint v = tid.x;
+    uint v = item_1d(tid);
     if (v >= a.count || a.vdone[v] != 0u) return;
     float3 p = a.vpos[v].xyz;
     IsoField fd = a.fields[a.vinfo[v].z];
@@ -3280,7 +3289,7 @@ void iso_quads(uint3 gid : SV_GroupID, uint tid : SV_GroupIndex) {
 [numthreads(64, 1, 1)]
 void iso_newton(uint3 tid : SV_DispatchThreadID) {
     IsoArgs a = MD_ARGS;
-    uint v = tid.x;
+    uint v = item_1d(tid);
     if (v >= a.count) return;
     bool normals = a.mode == 1u;
     if (!normals && a.vdone[v] != 0u) return;
@@ -3320,7 +3329,7 @@ void iso_newton(uint3 tid : SV_DispatchThreadID) {
 [numthreads(64, 1, 1)]
 void iso_relax(uint3 tid : SV_DispatchThreadID) {
     IsoArgs a = MD_ARGS;
-    uint v = tid.x;
+    uint v = item_1d(tid);
     if (v >= a.count) return;
     uint4 vi = a.vinfo[v];
     uint b = vi.x, f = vi.z, s = vi.w;
@@ -3372,7 +3381,7 @@ uint vertex_bucket(uint v) { uint4 vi = MD_ARGS.vinfo[v]; return vi.z * 2u + vi.
 [numthreads(64, 1, 1)]
 void iso_bucket_count(uint3 tid : SV_DispatchThreadID) {
     IsoArgs a = MD_ARGS;
-    uint i = tid.x;
+    uint i = item_1d(tid);
     uint nq = min(a.counters[1], a.cap);     // the quads made (cap: their room)
     if (i < a.count) InterlockedAdd(a.bucket[vertex_bucket(i)], 1u);
     if (i < nq)      InterlockedAdd(a.bucket[32u + vertex_bucket(a.quads[i].x)], 1u);
@@ -3393,7 +3402,7 @@ void iso_bucket_scan(uint3 tid : SV_DispatchThreadID) {
 [numthreads(64, 1, 1)]
 void iso_bucket_vertices(uint3 tid : SV_DispatchThreadID) {
     IsoArgs a = MD_ARGS;
-    uint v = tid.x;
+    uint v = item_1d(tid);
     if (v >= a.count) return;
     uint nv;
     InterlockedAdd(a.bucket[128u + vertex_bucket(v)], 1u, nv);
@@ -3407,7 +3416,7 @@ void iso_bucket_vertices(uint3 tid : SV_DispatchThreadID) {
 [numthreads(64, 1, 1)]
 void iso_bucket_triangles(uint3 tid : SV_DispatchThreadID) {
     IsoArgs a = MD_ARGS;
-    uint i = tid.x;
+    uint i = item_1d(tid);
     if (i >= min(a.counters[1], a.cap)) return;
     uint4 q = a.quads[i];
     uint nq;

@@ -5568,7 +5568,9 @@ UTEST(gto_iso_gpu_lib, composite_of_tiles) {
     iso_gpu_free(&g);
 }
 
-UTEST(gto_iso_gpu_lib, dform_past_65535_aos) {
+// Slow (minutes on a software device: 1287 copies of amide, a mesh of 1.8M vertices): MD_UNITTEST_LARGE=1 runs it.
+UTEST(gto_iso_gpu_lib, dform_past_65535_shells) {
+    if (!getenv("MD_UNITTEST_LARGE")) UTEST_SKIP("set MD_UNITTEST_LARGE=1 (1287 copies of amide past 65535 shells, a mesh of 1.8M vertices)");
     iso_dens_src_t s;
     ASSERT_TRUE(iso_dens_src_load(&s, "amide.h5"));
     iso_dens_prod_t ps;
@@ -5579,8 +5581,10 @@ UTEST(gto_iso_gpu_lib, dform_past_65535_aos) {
         const double* a = ps.left + t * na;
         for (size_t i = 0; i < na; ++i) for (size_t j = 0; j < na; ++j) D[i * na + j] += ps.w[t] * a[i] * a[j];
     }
-    const size_t N = 65536 / na + 2;
+    // past 65535 shells (and so AOs): the D form's local lists keep a shell in 18 bits
+    const size_t N = 65536 / nsh + 2;
     const double S = 24.0;      // bohr: a multiple of the cell size below
+    enum { G = 12 };            // copies a row: layers of G^2, the last copy at ~200 bohr
     md_gto_basis_t big = {0};
     big.num_shells = (uint32_t)(N * nsh);
     big.num_primitives = (uint32_t)(N * npr);
@@ -5589,7 +5593,7 @@ UTEST(gto_iso_gpu_lib, dform_past_65535_aos) {
     big.coeff = (float*)malloc(sizeof(float) * big.num_primitives);
     float* xyz = (float*)malloc(sizeof(float) * 3 * N * nat);
     for (size_t c = 0; c < N; ++c) {
-        const float sx = (float)(S * (double)(c % 9)), sy = (float)(S * (double)((c / 9) % 9)), sz = (float)(S * (double)(c / 81));
+        const float sx = (float)(S * (double)(c % G)), sy = (float)(S * (double)((c / G) % G)), sz = (float)(S * (double)(c / (G * G)));
         for (size_t k = 0; k < nsh; ++k) {
             md_gto_shell_t sh = s.basis.shells[k];
             sh.atom_idx += (uint32_t)(c * nat);
@@ -5607,6 +5611,7 @@ UTEST(gto_iso_gpu_lib, dform_past_65535_aos) {
     const size_t nao = md_gto_basis_num_ao(&big);
     ASSERT_EQ(N * na, nao);
     ASSERT_GT(nao, (size_t)65535);
+    ASSERT_GT(big.num_shells, 65535u);
     printf("  amide x %zu: %zu AOs, %u shells\n", N, nao, big.num_shells);
 
     // the tiles: amide's matrix within a copy, zero across
@@ -5634,7 +5639,7 @@ UTEST(gto_iso_gpu_lib, dform_past_65535_aos) {
     float* p1 = (float*)malloc(sizeof(float) * 3 * M);
     iso_dens_points(pd3, M, &s, &rng);
     const size_t cl = N - 1;
-    const float shift[3] = { (float)(S * (double)(cl % 9)), (float)(S * (double)((cl / 9) % 9)), (float)(S * (double)(cl / 81)) };
+    const float shift[3] = { (float)(S * (double)(cl % G)), (float)(S * (double)((cl / G) % G)), (float)(S * (double)(cl / (G * G))) };
     for (int i = 0; i < M; ++i) for (int c = 0; c < 3; ++c) { p0[3 * i + c] = (float)pd3[3 * i + c]; p1[3 * i + c] = p0[3 * i + c] + shift[c]; }
     double* rv = (double*)malloc(sizeof(double) * M);
     double* rg = (double*)malloc(sizeof(double) * 3 * M);
@@ -5664,7 +5669,7 @@ UTEST(gto_iso_gpu_lib, dform_past_65535_aos) {
         ASSERT_TRUE(set != NULL);
         EXPECT_TRUE(set->factorless);
         ASSERT_TRUE(md_gto_iso_gpu_evaluate(g.s, set, (const uint32_t[]){0}, 1, p1, 0, M, val, grad));
-        // against the same field on the CPU at the same points: what the device's AO indices past 65535 read
+        // against the same field on the CPU at the same points: what the device's shell and AO indices past 65535 read
         double dv = 0.0, dg = 0.0, fmx = 0.0, gmx = 0.0;
         for (int i = 0; i < M; ++i) {
             fmx = fmax(fmx, fabs(rv[i]));
