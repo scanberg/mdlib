@@ -6868,6 +6868,85 @@ UTEST(render, motion_from_velocity) {
     f_close(&fx);
 }
 
+/* A spline's motion along it is the curve's of its control points' moves (the
+   same weights), not a part's control point's: a tube along x whose control
+   points move in y in proportion to their x (a shear: linear, which the
+   B-spline reproduces) has a motion along its centre row that is linear in
+   x, without the steps at the parts' joints a move per part made (each
+   part's step the moves' difference, 0.25 x 0.5 = 0.125 units, about 1.6 px
+   here) */
+static float half_to_float(uint32_t h);
+
+UTEST(render, spline_motion_continuous) {
+    fix_t fx;
+    if (!f_open(&fx)) UTEST_SKIP(f_skip_reason());
+    const uint32_t W = 160, H = 48;
+    cam_t c = { .tan_half = 0.4f, .aspect = (float)W / H, .n = 0.1f };
+    enum { N = 10 };
+    float    pos[3 * N];
+    uint32_t vel[2 * N];
+    uint32_t index[N];
+    for (int k = 0; k < N; ++k) {
+        pos[3 * k + 0] = (float)k - 4.5f;
+        pos[3 * k + 1] = 0.0f;
+        pos[3 * k + 2] = -10.0f;
+        const float v[3] = { 0.0f, 0.5f * pos[3 * k + 0], 0.0f };
+        md_render_pack_velocity(v, vel + 2 * k);
+        index[k] = (uint32_t)k;
+    }
+    index[0] |= MD_RENDER_SPLINE_FIRST;
+    index[N - 1] |= MD_RENDER_SPLINE_LAST;
+    md_render_batch_t b = {0};
+    b.key = 3; b.kind = MD_RENDER_SPLINES; b.count = N; b.points.count = N;
+    md_gpu_addr_t P = f_buf(&fx, pos, sizeof(pos));
+    b.points.position = P;
+    b.points.velocity = f_buf(&fx, vel, sizeof(vel));
+    b.index = f_buf(&fx, index, sizeof(index));
+    b.style.splines.radius = 0.4f;
+    md_render_frame_t f = frame_of(W, H, make_camera(&c), &b, 1);
+    f.time = 0.0;
+    ASSERT_TRUE(md_render_view_draw(fx.gfx, fx.view, &f, NULL));
+    const double dt = 0.25;
+    for (int k = 0; k < N; ++k) pos[3 * k + 1] += (float)(0.5 * pos[3 * k + 0] * dt);
+    md_gpu_upload(fx.gfx, P, pos, sizeof(pos));
+    f.content[MD_RENDER_CONTENT_GEOMETRY]++;
+    f.time = dt;
+    ASSERT_TRUE(md_render_view_draw(fx.gfx, fx.view, &f, NULL));
+    md_render_targets_t tg = md_render_view_targets(fx.view);
+    uint16_t* mo = malloc(W * H * 4);
+    uint32_t* id = malloc(W * H * 8);
+    ASSERT_TRUE(f_read(&fx, tg.motion, mo, W * H * 4) && f_read(&fx, tg.id, id, W * H * 8));
+    /* column by column, the motion's y over the tube's pixels there, averaged
+       (a cross section is symmetric about its centre line) */
+    double my[W];
+    int    have[W];
+    for (uint32_t x = 0; x < W; ++x) {
+        double sum = 0.0;
+        int    cnt = 0;
+        for (uint32_t y = 0; y < H; ++y) {
+            if (!id[2 * (y * W + x) + 1]) continue;
+            sum += half_to_float(mo[2 * (y * W + x) + 1]);
+            cnt++;
+        }
+        have[x] = cnt >= 4;
+        my[x]   = cnt ? sum / cnt : 0.0;
+    }
+    /* linear in x: the second differences of the run, against the step a part's move made */
+    double worst = 0.0;
+    int    n = 0;
+    for (uint32_t x = 1; x + 1 < W; ++x) {
+        if (!have[x - 1] || !have[x] || !have[x + 1]) continue;
+        worst = fmax(worst, fabs(my[x + 1] - 2.0 * my[x] + my[x - 1]));
+        n++;
+    }
+    const double step_px = 0.25 * 0.5 / 10.0 / c.tan_half * 0.5 * H;
+    printf("    %d columns; worst second difference %.3f px (a part's step was %.2f px)\n", n, worst, step_px);
+    EXPECT_GT(n, (int)(W / 4));
+    EXPECT_LT(worst, 0.2 * step_px);           /* a move per part: 0.78 px here */
+    free(mo); free(id);
+    f_close(&fx);
+}
+
 /* The motion of a pixel is that of the surface that makes the most of it: a
    moving transparent sphere in front of a still opaque one has its own motion
    where it is nearly opaque (0.8 of the pixel against 0.2 behind it), and

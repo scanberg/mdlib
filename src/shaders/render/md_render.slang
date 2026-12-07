@@ -1186,7 +1186,15 @@ struct SplineCtl {
     uint   im, ip;                      // the index entries of e - 1, e + 1 (0 past an end)
 };
 
-SplineCtl spline_controls(Batch b, uint e, uint ie) {
+// A control point where it was vdt ago (its velocity's): 0, where it is
+float3 spline_ctl_pos(Batch b, uint i, float vdt) {
+    return vdt != 0.0 ? load_pos(b, i) - load_vel(b, i) * vdt : load_pos(b, i);
+}
+
+SplineCtl spline_controls(Batch b, uint e, uint ie) { return spline_controls_at(b, e, ie, 0.0); }
+
+// The control points of e's part, as they were vdt ago (spline_ctl_pos)
+SplineCtl spline_controls_at(Batch b, uint e, uint ie, float vdt) {
     SplineCtl k;
     k.hp = (ie & SPLINE_FIRST) == 0u;
     k.hn = (ie & SPLINE_LAST) == 0u;
@@ -1198,22 +1206,22 @@ SplineCtl spline_controls(Batch b, uint e, uint ie) {
     uint imm = 0u, ipp = 0u;
     if (k.hpp) imm = b.index[k.hpp ? e - 2u : e];
     if (k.hnn) ipp = b.index[k.hnn ? e + 2u : e];
-    k.p2 = load_pos(b, ie & SPLINE_POINT);
+    k.p2 = spline_ctl_pos(b, ie & SPLINE_POINT, vdt);
     k.p0 = k.p1 = k.p3 = k.p4 = float3(0.0);
-    if (k.hp) k.p1 = load_pos(b, k.im & SPLINE_POINT);
-    if (k.hn) k.p3 = load_pos(b, k.ip & SPLINE_POINT);
+    if (k.hp) k.p1 = spline_ctl_pos(b, k.im & SPLINE_POINT, vdt);
+    if (k.hn) k.p3 = spline_ctl_pos(b, k.ip & SPLINE_POINT, vdt);
     if (!k.hp) k.p1 = 2.0 * k.p2 - k.p3;
     if (!k.hn) k.p3 = 2.0 * k.p2 - k.p1;
-    if (k.hpp) k.p0 = load_pos(b, imm & SPLINE_POINT);
+    if (k.hpp) k.p0 = spline_ctl_pos(b, imm & SPLINE_POINT, vdt);
     else       k.p0 = 2.0 * k.p1 - k.p2;
-    if (k.hnn) k.p4 = load_pos(b, ipp & SPLINE_POINT);
+    if (k.hnn) k.p4 = spline_ctl_pos(b, ipp & SPLINE_POINT, vdt);
     else       k.p4 = 2.0 * k.p3 - k.p2;
     if ((b.flags & F_SPL_THROUGH) != 0u) {
         bool   hppp = k.hpp && (imm & SPLINE_FIRST) == 0u;
         bool   hnnn = k.hnn && (ipp & SPLINE_LAST) == 0u;
         float3 m3 = float3(0.0), n3 = float3(0.0);
-        if (hppp) m3 = load_pos(b, b.index[hppp ? e - 3u : e] & SPLINE_POINT);
-        if (hnnn) n3 = load_pos(b, b.index[hnnn ? e + 3u : e] & SPLINE_POINT);
+        if (hppp) m3 = spline_ctl_pos(b, b.index[hppp ? e - 3u : e] & SPLINE_POINT, vdt);
+        if (hnnn) n3 = spline_ctl_pos(b, b.index[hnnn ? e + 3u : e] & SPLINE_POINT, vdt);
         float3 c2 = (k.hp && k.hn)  ? (8.0 * k.p2 - k.p1 - k.p3) / 6.0 : k.p2;
         float3 c1 = (k.hp && k.hpp) ? (8.0 * k.p1 - k.p0 - k.p2) / 6.0 : k.p1;
         float3 c3 = (k.hn && k.hnn) ? (8.0 * k.p3 - k.p2 - k.p4) / 6.0 : k.p3;
@@ -1339,6 +1347,27 @@ float3 spline_centre(SplinePart sp, float u) {
     SplineWeights k = spline_weights(u);
     float3 q0 = k.lo ? sp.p0 : sp.p1, q1 = k.lo ? sp.p1 : sp.p2, q2 = k.lo ? sp.p2 : sp.p3, q3 = k.lo ? sp.p3 : sp.p4;
     return q0 * k.b0 + q1 * k.b1 + q2 * k.b2 + q3 * k.b3;
+}
+
+// The u of the curve's point nearest p within the part's range: the nearest
+// of a few samples, refined by Newton steps on the squared distance
+float spline_nearest_u(SplinePart sp, float3 p) {
+    float bu = sp.u0, bd = 3.0e38;
+    for (uint i = 0u; i <= 8u; ++i) {
+        float  u = lerp(sp.u0, sp.u1, float(i) / 8.0);
+        float3 d = spline_centre(sp, u) - p;
+        float  dd = dot(d, d);
+        if (dd < bd) { bd = dd; bu = u; }
+    }
+    float h = (sp.u1 - sp.u0) / 64.0;
+    for (uint it = 0u; it < 3u; ++it) {
+        float3 c  = spline_centre(sp, bu);
+        float3 t  = (spline_centre(sp, bu + h) - spline_centre(sp, bu - h)) / (2.0 * h);
+        float3 cc = (spline_centre(sp, bu + h) - 2.0 * c + spline_centre(sp, bu - h)) / (h * h);
+        float  g  = dot(c - p, t), gg = dot(t, t) + dot(c - p, cc);
+        if (gg > 1e-12) bu = clamp(bu - g / gg, sp.u0, sp.u1);
+    }
+    return bu;
 }
 
 SplineSection spline_section(SplinePart sp, float u) {
@@ -5243,10 +5272,20 @@ Hit eval_hit<let SPL : int>(ViewData v, BatchData* batches, uint2 idv, float2 pi
             h.p_view = r.o + r.d * sh.t;
             h.n_view = sh.n;
         }
-        uint   pi  = b.index[h.element] & SPLINE_POINT;
-        float3 lc  = load_pos(b, pi);
-        float3 cw  = mulp(T, lc);
-        float3 cwp = mulp(Tp, lc - load_vel(b, pi) * v.dt);
+        // its move: the curve's at the hit's u, of the control points' moves
+        // (the same weights), continuous along the spline where one move per
+        // part (its control point's) cut steps into the motion at the joints
+        uint       ie  = b.index[h.element];
+        uint       pi  = ie & SPLINE_POINT;
+        SplinePart sv  = spline_part(v, b, h.instance, h.element, false);
+        float      u   = sv.ok ? spline_nearest_u(sv, h.p_view) : 0.0;
+        SplineCtl  kc  = spline_controls_at(b, h.element, ie, 0.0);
+        SplineCtl  kp  = spline_controls_at(b, h.element, ie, v.dt);
+        SplinePart lc  = sv, lp = sv;
+        lc.p0 = kc.p0; lc.p1 = kc.p1; lc.p2 = kc.p2; lc.p3 = kc.p3; lc.p4 = kc.p4;
+        lp.p0 = kp.p0; lp.p1 = kp.p1; lp.p2 = kp.p2; lp.p3 = kp.p3; lp.p4 = kp.p4;
+        float3 cw  = mulp(T, spline_centre(lc, u));
+        float3 cwp = mulp(Tp, spline_centre(lp, u));
         h.p_world  = mulp(M(v, inv_view), h.p_view);
         h.p_world_prev = h.p_world - (cw - cwp);
         h.attr     = attr_of(b, pi);
