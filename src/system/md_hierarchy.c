@@ -708,21 +708,26 @@ static md_array(md_atom_pair_t) synthesize_molecule_links(const md_system_t* sys
     return links;
 }
 
-// The name of an inferred molecule type: what its parts are ("peptide + NAG-NAG"), or its formula where it has no parts
-// (an XYZ file), C and H first and the other elements by symbol
+// The name of an inferred molecule type: what its parts are ("peptide + NAG-NAG"), a strand once whatever its segments,
+// or its formula where it has no parts (an XYZ file), C and H first and the other elements by symbol
 static void molecule_type_name(char* buf, size_t cap, const md_system_t* sys, const md_part_idx_t* parts, size_t num_parts, const md_molecule_t* mol) {
     MD_ASSERT(cap > 0);
     buf[0] = '\0';
     int len = 0;
     if (num_parts > 0) {
         const size_t MAX_SHOWN = 3;
-        for (size_t i = 0; i < num_parts && i < MAX_SHOWN; ++i) {
+        size_t num_items = 0;
+        for (size_t i = 0; i < num_parts; ++i) {
+            // A segment of the strand of the one before is no item of its own
+            const int32_t strand = md_system_part_strand(sys, (size_t)parts[i]);
+            if (i > 0 && strand >= 0 && strand == md_system_part_strand(sys, (size_t)parts[i - 1])) continue;
+            if (num_items++ >= MAX_SHOWN) continue;
             const md_str_t desc = md_system_part_type_description(sys, (size_t)md_system_part_type_idx(sys, (size_t)parts[i]));
-            len += md_snprintf(buf + len, cap - len, "%s" MD_STR_FMT, i > 0 ? " + " : "", MD_STR_ARG(desc));
+            len += md_snprintf(buf + len, cap - len, "%s" MD_STR_FMT, num_items > 1 ? " + " : "", MD_STR_ARG(desc));
             len = MD_MIN(len, (int)cap - 1);
         }
-        if (num_parts > MAX_SHOWN) {
-            len += md_snprintf(buf + len, cap - len, " + %zu more", num_parts - MAX_SHOWN);
+        if (num_items > MAX_SHOWN) {
+            len += md_snprintf(buf + len, cap - len, " + %zu more", num_items - MAX_SHOWN);
         }
         return;
     }

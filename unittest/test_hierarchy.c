@@ -1137,6 +1137,20 @@ UTEST(hierarchy, molecule_type_inferred) {
     }
 
     {
+        // A strand of two segments over its gap (tubulin's chain A, 38 to 46) is one strand to the name of its molecule:
+        // "peptide", not "peptide + peptide"
+        md_system_t sys = {.alloc = alloc};
+        md_system_state_t state = { .alloc = alloc };
+        ASSERT_TRUE(md_pdb_system_init_from_file(&sys, &state, MD_STR_LIT(MD_UNITTEST_DATA_DIR "/tubulin-A-B.pdb"), NULL));
+        ASSERT_TRUE(md_system_infer(&sys, &state, NULL));
+        ASSERT_EQ(md_system_part_strand(&sys, 0), md_system_part_strand(&sys, 1));
+        const md_molecule_idx_t m = md_system_molecule_find_by_atom_idx(&sys, md_system_part_atom_range(&sys, 0).beg);
+        ASSERT_GE(m, 0);
+        EXPECT_EQ(m, md_system_molecule_find_by_atom_idx(&sys, md_system_part_atom_range(&sys, 1).beg));
+        EXPECT_TRUE(md_str_eq(md_system_molecule_type_name(&sys, (size_t)md_system_molecule_type_idx(&sys, (size_t)m)), MD_STR_LIT("peptide")));
+    }
+
+    {
         // No residues, no parts: the type is named by the formula
         md_system_t sys = {.alloc = alloc};
         md_system_state_t state = { .alloc = alloc };
