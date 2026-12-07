@@ -14,6 +14,8 @@
 extern "C" {
 #endif
 
+struct md_executor_t;
+
 // Eigendecomposition of a real symmetric n x n matrix, in place (the LAPACK dsyev contract).
 //
 // a:      n * n doubles. In: the symmetric matrix (as it is symmetric, its storage order does not
@@ -31,13 +33,9 @@ extern "C" {
 // 2 MB per thread.
 // About 0.27 s for n = 1000 and 1.9 s for n = 2000 on one core of a 2.1 GHz Xeon (AVX2), within
 // 1.5x of OpenBLAS dsyevd; the textbook method this replaced (EISPACK tred2/tql2) took 1.4 s and 12 s.
-bool md_linalg_sym_eigen(double* a, double* eigval, size_t n);
-
-struct md_executor_t;
-
-// The same, its loops spread over an executor (md_executor.h; NULL runs them on the calling thread).
+// Its loops spread over an executor (md_executor.h; NULL runs them on the calling thread).
 // The result does not depend on the executor or its number of threads: it is the same, bit for bit.
-bool md_linalg_sym_eigen_ex(double* a, double* eigval, size_t n, const struct md_executor_t* executor);
+bool md_linalg_sym_eigen(double* a, double* eigval, size_t n, const struct md_executor_t* executor);
 
 // C = alpha op(A) op(B) + beta C, column major (the BLAS dgemm contract): op(A) = A or A^T is m x k,
 // op(B) = B or B^T is k x n, C is m x n; lda, ldb, ldc the distances between columns. beta = 0 ignores

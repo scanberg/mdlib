@@ -4468,7 +4468,7 @@ static void vial_ir__shape_weights(const md_system_t* sys, const float* xyz, siz
         for (int a = 0; a < 3; ++a) for (int b = 0; b < 3; ++b) M[3 * a + b] += m * (xyz[3 * i + a] - c[a]) * (xyz[3 * i + b] - c[b]) / wsum;
     }
     if (rg) *rg = sqrt(M[0] + M[4] + M[8]);     // the radius of gyration is the root of the tensor's trace
-    md_linalg_sym_eigen(M, l, 3);     // ascending
+    md_linalg_sym_eigen(M, l, 3, NULL);     // ascending
     const double t = l[0] + l[1] + l[2];
     out[0] = (l[2] - l[1]) / t;
     out[1] = 2.0 * (l[1] - l[0]) / t;

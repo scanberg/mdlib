@@ -79,7 +79,7 @@ bool md_qm_lowdin_orbitals(double* out, const double* C, size_t num_mo, size_t n
     }
 
     // G = V diag(w) V^T, eigenvector j as row j of G afterwards
-    if (!md_linalg_sym_eigen_ex(G, w, M, ex)) {
+    if (!md_linalg_sym_eigen(G, w, M, ex)) {
         MD_LOG_ERROR("Lowdin orbitals: the eigendecomposition did not converge");
         goto done;
     }
@@ -252,7 +252,7 @@ size_t md_qm_ct_block_nto(double* out_weight, double* out_hole_coef, double* out
     for (size_t k = 0; k < K; ++k) s[k] = lambda[k] > 0.0 ? sqrt(lambda[k]) : 0.0;
 
     md_memcpy(Q, hole_block_a, sizeof(double) * K * K);
-    if (!md_linalg_sym_eigen(Q, e, K)) goto done;
+    if (!md_linalg_sym_eigen(Q, e, K, NULL)) goto done;
 
     // the hole block's range: eigenvalues above round off of its largest
     const double e_max = e[K - 1];
@@ -288,7 +288,7 @@ size_t md_qm_ct_block_nto(double* out_weight, double* out_hole_coef, double* out
             Mm[q * r + p] = acc;
         }
     }
-    if (!md_linalg_sym_eigen(Mm, sig2, r)) goto done;
+    if (!md_linalg_sym_eigen(Mm, sig2, r, NULL)) goto done;
 
     double total = 0.0;
     for (size_t j = 0; j < r; ++j) total += MD_MAX(0.0, sig2[j]);

@@ -5457,7 +5457,7 @@ static bool vlx_nto_compute(double* lambda, double* hole, double* particle, size
 		for (size_t j = 0; j < n; ++j) gram[i * n + j] = gram[i * n4 + j];
 	}
 
-	if (!md_linalg_sym_eigen(gram, d, n)) {
+	if (!md_linalg_sym_eigen(gram, d, n, NULL)) {
 		MD_LOG_ERROR("Natural transition orbitals of state %u: the eigensolver did not converge", state + 1);
 		goto done;
 	}
