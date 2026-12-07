@@ -508,6 +508,14 @@ UTEST(lipid, molecule_of_several_residues) {
     EXPECT_EQ(2, (int)sys.lipid.tail.count);
     EXPECT_TRUE(lipid_invariants_hold(&sys));
     for (size_t c = 0; c < 4; ++c) EXPECT_EQ(MD_RESIDUE_KIND_LIPID, md_system_residue_kind(&sys, c));
+    // One part: its head group, a residue of its own, is no sugar, and stays with its lipid (md_system_split_lipid_parts)
+    {
+        md_part_data_t parts = {0};
+        ASSERT_TRUE(md_part_infer(&parts, &sys, md_system_derived_alloc(&sys)));
+        sys.part = parts;
+    }
+    md_system_split_lipid_parts(&sys);
+    EXPECT_EQ(1u, (unsigned)md_system_part_count(&sys));
 
     md_system_state_t st = { .alloc = alloc };
     md_system_state_init(&st, sys.atom.count);
@@ -888,6 +896,22 @@ UTEST(lipid, glycolipid_of_several_residues) {
     int num_sets = 0;
     EXPECT_EQ(38u + 11u, lipid_selection_atoms(&sys, alloc, &num_sets));
     EXPECT_EQ(1, num_sets);
+    // Two parts, as md_system_infer splits them after the lipids: the ceramide, the lipid's core, and the glycan, its
+    // sugars from the glucose on. The glucose is of the lipid's head and of the glycan both: a selection of the lipid
+    // holds it, the parts split there. Inferred alone the parts are one, all three residues bonded.
+    {
+        md_part_data_t parts = {0};
+        ASSERT_TRUE(md_part_infer(&parts, &sys, md_system_derived_alloc(&sys)));
+        sys.part = parts;
+    }
+    ASSERT_EQ(1u, (unsigned)md_system_part_count(&sys));
+    md_system_split_lipid_parts(&sys);
+    ASSERT_EQ(2u, (unsigned)md_system_part_count(&sys));
+    EXPECT_EQ(0u, md_system_part_residue_range(&sys, 0).beg);
+    EXPECT_EQ(1u, md_system_part_residue_range(&sys, 0).end);
+    EXPECT_EQ(3u, md_system_part_residue_range(&sys, 1).end);
+    EXPECT_TRUE(md_str_eq(md_system_part_type_description(&sys, (size_t)md_system_part_type_idx(&sys, 1)), MD_STR_LIT("BGLC-BGAL")));
+    EXPECT_EQ(-1, md_system_part_strand(&sys, 1));
 
     // The same again
     ASSERT_TRUE(test_infer_lipids(&sys));

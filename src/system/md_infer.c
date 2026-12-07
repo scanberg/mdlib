@@ -278,6 +278,8 @@ static bool infer_layer(md_system_t* sys, const md_executor_t* executor) {
         md_lipid_infer(&lipids, sys, alloc);
         sys->lipid = lipids;
         md_system_infer_lipid_kinds(sys);
+        // The glycan of a glycolipid a part apart from its lipid, now that the lipids are known
+        md_system_split_lipid_parts(sys);
         PROFILE_STEP("lipids");
     }
 

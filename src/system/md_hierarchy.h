@@ -248,7 +248,7 @@ typedef struct md_chain_data_t {
 //     part on either side: the segments are parts, the strand is all of them (strand). Without bonds at all (beads of a
 //     coarse grained system read without a topology), consecutive numbers join the residues of a strand.
 //   - Residues of no polymer are one part while each is bonded to one of it: a glycan tree, a lipid of several residues;
-//     but a lipid and what is bonded to its core (the glycan of a glycolipid) are parts apart (md_system_split_lipid_parts).
+//     but the glycan of a glycolipid is a part apart from its lipid (md_system_split_lipid_parts).
 //     A coordination bond between residues joins none: a metal is a part of its own, as each ion and water is.
 // They are derived from the bonds, the breaks and the kinds of the residues (md_part_infer). A part within an instance
 // of a given part type (an mmCIF entity) of its kind is of that type: the instances name the parts; any other is of
@@ -454,17 +454,23 @@ md_molecule_type_idx_t md_molecule_type_data_push(md_molecule_type_data_t* type,
 // the ids; whatever changes the instances after infers them again.
 bool md_chain_infer(md_chain_data_t* out, const struct md_system_t* sys, md_allocator_i* alloc);
 
-// The parts of the system (md_part_data_t) and their types from its instances, its bonds and the kinds
-// of its residues. A part never reaches over an instance; a system without instances is one span to divide. A strand
-// goes on over a gap (two consecutive residues of it not bonded) within one instance the data names (an id or an author
-// id: an asym, a chain of a PDB file; not a molecule of a topology) while the sequence ids increase, and elsewhere in
-// a system without bonds while they are consecutive, unless the chain ends there (CHAIN BREAKS). A part which is
-// all of an instance with a given part type is of that type; the others are of inferred types
-// (MD_PART_TYPE_FLAG_INFERRED), one per kind and sequence of residue names, after the types the system was given (those of the last inference are not
-// carried over).
-// A given type of unknown kind is classified from its first part. md_system_infer gives them the system
-// (after the bonds); whatever changes the instances, the bonds or the kinds infers them again.
+// The parts of the system (md_part_data_t) and their types from its bonds, the breaks of its chains
+// (md_system_infer_chain_gaps) and the kinds of its residues: runs of residues bonded together, by what they are. The
+// instances find no part; they name them: a part within an instance with a given part type of its kind is of that
+// type, the others are of inferred types (MD_PART_TYPE_FLAG_INFERRED), one per kind and sequence of residue names,
+// after the types the system was given (those of the last inference are not carried over). A given type of unknown kind
+// is classified from its first part. The strands (md_part_data_t::strand) are the segments joined over the breaks.
+// Without any bonds the residues of a strand of beads go on while their numbers are consecutive. md_system_infer gives
+// them the system (after the bonds and the breaks); whatever changes the instances, the bonds or the kinds infers them
+// again.
 bool md_part_infer(md_part_data_t* out, const struct md_system_t* sys, md_allocator_i* alloc);
+
+// Splits the glycans off the lipids, in the system's parts (after md_lipid_infer): in a part which holds a lipid, the
+// residues with a sugar ring (MD_RING_FLAG_SUGAR) which are not of its core (the residues which hold its tails) are a
+// part of their own, as the sugars of a glycolipid from its ceramide, the Kdo and further sugars of a lipid A from
+// its glucosamines. A head group of a residue of its own which is no sugar (the PC of a lyso PC) stays with its lipid.
+// The parts after are renumbered, and the parts of the backbone ranges with them.
+void md_system_split_lipid_parts(struct md_system_t* sys);
 
 // The molecules of the system (md_molecule_data_t), see there for what holds one together.
 // For coarse grained systems (any particle a bead, md_system_is_coarse_grained), beads the bonds leave disconnected are
