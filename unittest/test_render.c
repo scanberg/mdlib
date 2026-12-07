@@ -6877,10 +6877,11 @@ UTEST(render, motion_from_velocity) {
    here) */
 static float half_to_float(uint32_t h);
 
+#define W 160
+#define H 48
 UTEST(render, spline_motion_continuous) {
     fix_t fx;
     if (!f_open(&fx)) UTEST_SKIP(f_skip_reason());
-    const uint32_t W = 160, H = 48;
     cam_t c = { .tan_half = 0.4f, .aspect = (float)W / H, .n = 0.1f };
     enum { N = 10 };
     float    pos[3 * N];
@@ -6946,6 +6947,8 @@ UTEST(render, spline_motion_continuous) {
     free(mo); free(id);
     f_close(&fx);
 }
+#undef W
+#undef H
 
 /* The motion of a pixel is that of the surface that makes the most of it: a
    moving transparent sphere in front of a still opaque one has its own motion
