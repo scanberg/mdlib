@@ -69,8 +69,8 @@ UTEST(backbone, caps_are_of_their_strand) {
     md_vm_arena_destroy(alloc);
 }
 
-// A coarse grained strand numbered over a gap, without bonds, in a chain the file names: one part, and so one molecule
-// (the hierarchy links follow the part, not the numbering), as every part is within one molecule
+// A coarse grained strand numbered over a gap, without bonds, in a chain the file names: without bonds nothing tells
+// that residues are missing (no label of the data joins a strand), so two strands, each a part and a molecule
 UTEST(backbone, coarse_grained_strand_over_a_gap) {
     md_allocator_i* alloc = md_vm_arena_create(MD_GIGABYTES(1));
     md_str_writer_t sb = md_str_writer_create(alloc);
@@ -87,9 +87,11 @@ UTEST(backbone, coarse_grained_strand_over_a_gap) {
     ASSERT_TRUE(md_system_infer(&sys, &state, NULL));
     EXPECT_TRUE(md_system_is_coarse_grained(&sys));
     EXPECT_VALID_SYSTEM(&sys);
-    ASSERT_EQ(1u, md_system_part_count(&sys));
+    ASSERT_EQ(2u, md_system_part_count(&sys));
     EXPECT_EQ(MD_PART_KIND_PEPTIDE, md_system_part_kind(&sys, 0));
-    EXPECT_EQ(1u, md_system_molecule_count(&sys));
+    EXPECT_EQ(MD_PART_KIND_PEPTIDE, md_system_part_kind(&sys, 1));
+    EXPECT_EQ(2u, (unsigned)md_system_strand_count(&sys));
+    EXPECT_EQ(2u, md_system_molecule_count(&sys));
     md_vm_arena_destroy(alloc);
 }
 

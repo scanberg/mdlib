@@ -475,7 +475,7 @@ UTEST_F(vial_check, set_indexing_and_labels) {
     EXPECT_TYPE_ON(T, "n = count(residue[0])\n", 1, "int, static = 8");
     EXPECT_TYPE_ON(T, "c = count(residue(id=1..3, chain='A'))\n", 1, "int[3], static");
     EXPECT_TYPE_ON(T, "l = label(chain)[1]\n", 1, "str, static = 'B'");
-    EXPECT_TYPE_ON(T, "l = label(part)[2]\n", 1, "str, static = 'GTP501/A'");
+    EXPECT_TYPE_ON(T, "l = label(part)[3]\n", 1, "str, static = 'GTP501/A'");
     EXPECT_TYPE_ON(T, "l = label(part)[0]\n", 1, "str, static = 'peptide/A'");
     EXPECT_TYPE_ON(T, "l = label(residue(chain='B'))[-1]\n", 1, "str, static = 'HOH603/B'");
     EXPECT_DIAGS_ON(T, "l = label(particle(name='MG'))\n", "E0316 1: `label` takes a dimension of set, which has 0\n");
@@ -520,7 +520,7 @@ UTEST_F(vial_check, selector_diagnostics) {
     EXPECT_DIAGS_ON(T, "r = residue(ss='H')\n", "E0206 1: 'H' is no secondary structure; the secondary structures are helix, "
         "helix_alpha, helix_310, helix_pi, sheet, bridge, turn, bend and coil\n");
     // A part's name is its type's description, as an mmCIF entity's; a PDB file gives none, and its parts are named by their kinds
-    EXPECT_TYPE_ON(T, "p = part('peptide')\n", 1, "set[2], static");
+    EXPECT_TYPE_ON(T, "p = part('peptide')\n", 1, "set[3], static");
     EXPECT_TYPE_ON(T, "p = polymer(name='peptide')\n", 1, "set[2], static");
     EXPECT_DIAGS_ON(T, "p = part(name='Tubulin*')\n", "W0601 1: `part(name='Tubulin*')` matches nothing in its scope\n");
     EXPECT_DIAGS_ON(T, "r = residue(kind='amino')\n",

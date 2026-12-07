@@ -564,8 +564,10 @@ UTEST(hierarchy, part_and_part_type) {
         EXPECT_EQ(num_nucleotides, 0);
 
         ASSERT_TRUE(test_infer_parts(&sys));
+        // Chain A's strand is two segments over its gap (38 to 46, the loop of alpha tubulin), each a part of a type
+        // of its own, as the types of strands are by their sequences
         static const struct { md_part_kind_t kind; const char* desc; } types[] = {
-            {MD_PART_KIND_PEPTIDE, "peptide"}, {MD_PART_KIND_PEPTIDE, "peptide"}, {MD_PART_KIND_NON_POLYMER, "GTP"}, {MD_PART_KIND_NON_POLYMER, "MG"},
+            {MD_PART_KIND_PEPTIDE, "peptide"}, {MD_PART_KIND_PEPTIDE, "peptide"}, {MD_PART_KIND_PEPTIDE, "peptide"}, {MD_PART_KIND_NON_POLYMER, "GTP"}, {MD_PART_KIND_NON_POLYMER, "MG"},
             {MD_PART_KIND_NON_POLYMER, "SO4"}, {MD_PART_KIND_WATER, "water"}, {MD_PART_KIND_NON_POLYMER, "GDP"}, {MD_PART_KIND_NON_POLYMER, "VLB"},
         };
         ASSERT_EQ(md_system_part_type_count(&sys), MD_COUNTOF(types));
@@ -574,18 +576,20 @@ UTEST(hierarchy, part_and_part_type) {
             EXPECT_TRUE(md_str_eq(md_system_part_type_description(&sys, i), md_str_from_cstr(types[i].desc)));
         }
 
-        // The strands, then the parts of chain A, of chain B and of chain C: the two SO4 and the five waters of chain A
-        // are parts of their own
-        static const struct { const char* chain; int type; } parts[] = {
-            {"A", 0}, {"B", 1},
-            {"A", 2}, {"A", 3}, {"A", 4}, {"A", 4}, {"A", 5}, {"A", 5}, {"A", 5}, {"A", 5}, {"A", 5},
-            {"B", 6}, {"B", 4}, {"B", 5}, {"B", 5}, {"B", 5},
-            {"C", 7},
+        // The segments of the strands, then the parts of chain A, of chain B and of chain C: the two SO4 and the five
+        // waters of chain A are parts of their own
+        static const struct { const char* chain; int type; int strand; } parts[] = {
+            {"A", 0, 0}, {"A", 1, 0}, {"B", 2, 1},
+            {"A", 3, -1}, {"A", 4, -1}, {"A", 5, -1}, {"A", 5, -1}, {"A", 6, -1}, {"A", 6, -1}, {"A", 6, -1}, {"A", 6, -1}, {"A", 6, -1},
+            {"B", 7, -1}, {"B", 5, -1}, {"B", 6, -1}, {"B", 6, -1}, {"B", 6, -1},
+            {"C", 8, -1},
         };
         ASSERT_EQ(md_system_part_count(&sys), MD_COUNTOF(parts));
+        EXPECT_EQ(2u, (unsigned)md_system_strand_count(&sys));
         for (size_t i = 0; i < MD_COUNTOF(parts); ++i) {
             EXPECT_TRUE(md_str_eq(part_chain_id(&sys, i), md_str_from_cstr(parts[i].chain)));
             EXPECT_EQ(md_system_part_type_idx(&sys, i), parts[i].type);
+            EXPECT_EQ(md_system_part_strand(&sys, i), parts[i].strand);
         }
     }
 

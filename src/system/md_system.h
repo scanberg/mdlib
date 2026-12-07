@@ -483,6 +483,19 @@ static inline md_part_kind_t md_system_part_kind(const md_system_t* sys, size_t 
     return type_idx >= 0 ? md_system_part_type_kind(sys, (size_t)type_idx) : MD_PART_KIND_UNKNOWN;
 }
 
+// The strands of the polymers (md_part_data_t::strand): each is one or more consecutive parts, its segments, joined over
+// the breaks of the chain
+static inline size_t md_system_strand_count(const md_system_t* sys) {
+    MD_ASSERT(sys);
+    return sys->part.strand_count;
+}
+
+// The strand the part is a segment of, as polymer[i] counts them, -1 for a part which is none
+static inline int32_t md_system_part_strand(const md_system_t* sys, size_t part_idx) {
+    MD_ASSERT(sys);
+    return (sys->part.strand && part_idx < sys->part.count) ? sys->part.strand[part_idx] : -1;
+}
+
 static inline size_t md_system_molecule_count(const md_system_t* sys) {
     MD_ASSERT(sys);
     return sys->molecule.count;

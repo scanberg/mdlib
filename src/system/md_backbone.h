@@ -178,12 +178,22 @@ bool md_system_infer_residue_flags(struct md_system_t* sys, const struct md_syst
 // side. A crystal structure rarely has the hydrogens and often leaves out the OXT, so the ends of the pieces of a
 // broken chain look like termini to the classification of the residues: the residues on either side of a break lose
 // the terminal flags it gave them (MD_RESIDUE_FLAG_TERMINAL_BEG, _END, and those of their atoms).
-// The bonds decide, not the sequence numbers: an insertion code (52, 52A) or numbering that skips (antibodies, the
-// chymotrypsin numbering of proteases) does not break a chain whose backbone is bonded, and numbering that runs on
-// does not join one whose backbone is not. Atoms without bonds (a structure file read without inferring them) have no
-// backbones to break; beads without bonds are linked by consecutive sequence numbers. md_system_infer marks the residues on either side of each break,
-// MD_RESIDUE_FLAG_BREAK_AFTER the one before it and MD_RESIDUE_FLAG_BREAK_BEFORE the one after it, and ends the
-// backbone ranges there (md_protein_backbone_data_t, md_nucleic_backbone_data_t).
+// The bonds decide first: an insertion code (52, 52A) or numbering that skips (antibodies, the chymotrypsin numbering of
+// proteases) does not break a chain whose backbone is bonded. Where the backbone is not bonded, a break is residues
+// missing, which only the numbering and the coordinates can tell: the numbering skips (residues are missing by it),
+// and the ends are within reach of the residues missing (3.8 Å each of a peptide chain, 7.5 Å of a nucleic acid,
+// counting one more), and no boundary of the units the data gives lies between them (a TER, a change of chain id or
+// of segment, another asym): the data says the polymer ends there. Numbering that runs on over an unbonded backbone is
+// two chains, not a break. No label of the data joins two pieces, and none splits what is bonded. Atoms without bonds
+// (a structure file read without inferring them) have no breaks. md_system_infer_chain_gaps marks the residues on either side of each break,
+// MD_RESIDUE_FLAG_BREAK_AFTER the one before it and MD_RESIDUE_FLAG_BREAK_BEFORE the one after it; the backbone ranges
+// end there (md_protein_backbone_data_t, md_nucleic_backbone_data_t), a strand of a polymer goes on over it in two
+// parts (md_part_data_t::strand), and its molecule is linked over it (md_molecule_data_t).
+
+// Finds the breaks of the chains of the system (CHAIN BREAKS above) from its bonds, residue kinds and numbering and the
+// coordinates of state, and marks them (md_system_set_chain_breaks). Requires the bonds and the classification of the
+// residues (md_system_infer_residue_flags); before the parts, the molecules and the backbones, which read the breaks.
+bool md_system_infer_chain_gaps(struct md_system_t* sys, const struct md_system_state_t* state);
 
 // The atoms a link over the break after the residue res_idx (MD_RESIDUE_FLAG_BREAK_AFTER) would join: the C and
 // the N of a peptide bond, the O3' and the P of a phosphodiester bond, the backbone beads of coarse grained residues.
@@ -251,8 +261,8 @@ bool md_system_state_backbone_compute(struct md_system_state_t* state, const str
 
 // ### INFERENCE ###
 
-// The backbones of the system (md_protein_backbone_data_t, md_nucleic_backbone_data_t) and the breaks of its chains:
-// ranges of at least 3 residues along each chain of a polymer, ending where the chain breaks (CHAIN BREAKS above).
+// The backbones of the system (md_protein_backbone_data_t, md_nucleic_backbone_data_t): ranges of at least 3 residues
+// along each chain of a polymer, ending where the chain breaks (CHAIN BREAKS above) or its backbone is not linked.
 //   ATOMS  From the covalent bonds alone, whatever the atoms and residues are called (BACKBONES FROM THE BONDS in
 //          md_backbone.c): an atomistic system without bonds has no backbones. A segment is of the residue of its CA (C4')
 //          where the system has residues, a range of the part of its residues.
@@ -261,13 +271,10 @@ bool md_system_state_backbone_compute(struct md_system_state_t* state, const str
 //          consecutive sequence numbers.
 // The ranges come in the order of their first atom. Requires the bonds and the roles of the atoms
 // (md_system_infer_residue_flags), and the parts for the beads. Into out (allocated with alloc); the system is read
-// and never written. md_system_infer (after the parts) gives the system the backbones
-// and marks the breaks (md_system_set_chain_breaks).
+// and never written. md_system_infer (after the parts) gives the system the backbones.
 typedef struct md_backbone_data_t {
     md_protein_backbone_data_t protein;
     md_nucleic_backbone_data_t nucleic;
-    size_t num_breaks;
-    md_residue_idx_t* breaks;       // [num_breaks] The residues after which a chain breaks, ascending
 } md_backbone_data_t;
 
 bool md_backbone_infer(md_backbone_data_t* out, const struct md_system_t* sys, struct md_allocator_i* alloc);

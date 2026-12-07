@@ -235,22 +235,33 @@ typedef struct md_chain_data_t {
     md_chain_idx_t* res_chain;      // [residue count] The chain of each residue, -1 for one in none
 } md_chain_data_t;
 
-// Part: one polymer strand, one glycan tree, one ligand, one lipid, one ion or one water: the parts the molecules are
-// built of, each a run of consecutive residues, within one instance where the system has instances. A molecule may hold several (a
-// glycoprotein, a strand and its glycans; the two strands of a duplex a topology gives as one molecule type), a
-// chain likewise (a strand and the ligands and waters filed under its id). Every part is within one molecule.
-//   - A polymer strand goes on over a gap (residues missing from a crystal structure) and ends where the chemistry says
-//     the chain does (CHAIN BREAKS in md_backbone.h). A residue of no polymer bonded to it in the run (a cap, a modified
-//     residue) is of it. A bond from a side chain (a disulfide, a glycosylation) joins no parts.
-//   - Residues of no polymer are one part while each is bonded to one of it: a glycan tree, a lipid of several residues.
+// Part: a piece of a molecule by its chemistry: one segment of a polymer strand, one glycan tree, one ligand, one lipid,
+// one ion or one water, each a run of consecutive residues bonded together. A molecule may hold several (a
+// glycoprotein, a strand and its glycans; a glycolipid, its lipid and its glycan; the two strands of a duplex a topology
+// gives as one molecule type). Every part is within one molecule. The labels of the data (chain ids, asyms, the
+// instances) find no part: they name the residues, they do not say what is bonded. Their one say is where a polymer
+// ends between pieces nothing bonds: no strand goes on over a boundary of the instances (a TER).
+//   - A segment of a strand is a run of residues of a polymer whose backbones are bonded. A residue of no polymer
+//     bonded into it by its backbone (a cap, a modified residue) is of it. A bond from a side chain (a disulfide, a
+//     glycosylation) joins no parts.
+//   - A strand goes on over a break, residues missing from a crystal structure (CHAIN BREAKS in md_backbone.h), as a
+//     part on either side: the segments are parts, the strand is all of them (strand). Without bonds at all (beads of a
+//     coarse grained system read without a topology), consecutive numbers join the residues of a strand.
+//   - Residues of no polymer are one part while each is bonded to one of it: a glycan tree, a lipid of several residues;
+//     but a lipid and what is bonded to its core (the glycan of a glycolipid) are parts apart (md_system_split_lipid_parts).
 //     A coordination bond between residues joins none: a metal is a part of its own, as each ion and water is.
-// They are derived from the instances, the bonds and the kinds of the residues (md_part_infer). A part
-// which is all of its instance is of the instance's part type; any other is of an inferred one.
+// They are derived from the bonds, the breaks and the kinds of the residues (md_part_infer). A part within an instance
+// of a given part type (an mmCIF entity) of its kind is of that type: the instances name the parts; any other is of
+// an inferred one.
 typedef struct md_part_data_t {
     size_t count;
     uint32_t* res_offset;               // [count + 1]
     md_part_type_idx_t* type_idx;       // [count]
     md_part_type_data_t type;
+    // The strand of a polymer each part is a segment of, as polymer[i] counts them: the segments of a strand are
+    // consecutive parts, joined over the breaks between them. -1 for a part which is no segment of a polymer.
+    int32_t* strand;                    // [count]
+    size_t strand_count;
 } md_part_data_t;
 
 // Molecule: one molecule of the system, molecule() of the script. A connected component of the graph of the
