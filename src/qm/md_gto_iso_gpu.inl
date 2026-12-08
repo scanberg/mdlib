@@ -272,6 +272,10 @@ static bool isog_kernels_make(void) {
     return true;
 }
 
+const char* md_gto_iso_gpu_revision(void) {
+    return ISOG_REVISION;
+}
+
 void md_gto_iso_gpu_shutdown(void) {
     for (int i = 0; i < ISOG_K_COUNT; ++i) {
         if (isog_k[i]) { md_gpu_kernel_destroy(isog_k[i]); isog_k[i] = NULL; }

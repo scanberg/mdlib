@@ -256,6 +256,9 @@ void md_gto_iso_mesh_free(md_gto_iso_mesh_t* mesh);
 void md_gto_iso_gpu_initialize(md_gpu_device_t device);
 void md_gto_iso_gpu_shutdown(void);
 
+// The GPU extraction's revision (bumped with every change to its kernels or how they run), for benchmarks to print
+const char* md_gto_iso_gpu_revision(void);
+
 typedef struct md_gto_iso_gpu_set_t md_gto_iso_gpu_set_t;
 
 // A field may be given more than once (one density at several iso values): its copies share their
