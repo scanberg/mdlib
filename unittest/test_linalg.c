@@ -54,7 +54,7 @@ UTEST(linalg, sym_eigen_random) {
         sym_random(A, n, 17u + (unsigned)n);
         memcpy(V, A, sizeof(double) * n * n);
 
-        ASSERT_TRUE(md_linalg_sym_eigen(V, w, n));
+        ASSERT_TRUE(md_linalg_sym_eigen(V, w, n, NULL));
         for (size_t j = 1; j < n; ++j) {
             EXPECT_LE(w[j - 1], w[j]);
         }
@@ -75,7 +75,7 @@ UTEST(linalg, sym_eigen_degenerate) {
     double w[N];
     for (int i = 0; i < N; ++i) A[i * N + i] = (i % 3 == 0) ? 2.0 : -1.0;
     memcpy(V, A, sizeof(V));
-    ASSERT_TRUE(md_linalg_sym_eigen(V, w, N));
+    ASSERT_TRUE(md_linalg_sym_eigen(V, w, N, NULL));
     for (int i = 0; i < 6; ++i) EXPECT_NEAR(w[i], -1.0, 1.0e-14);
     for (int i = 6; i < N; ++i) EXPECT_NEAR(w[i],  2.0, 1.0e-14);
     double re, ro;
@@ -85,16 +85,16 @@ UTEST(linalg, sym_eigen_degenerate) {
 
     // zero matrix
     memset(V, 0, sizeof(V));
-    ASSERT_TRUE(md_linalg_sym_eigen(V, w, N));
+    ASSERT_TRUE(md_linalg_sym_eigen(V, w, N, NULL));
     for (int i = 0; i < N; ++i) EXPECT_EQ(w[i], 0.0);
 }
 
 UTEST(linalg, sym_eigen_rejects) {
     double w[1];
-    EXPECT_FALSE(md_linalg_sym_eigen(NULL, w, 1));
+    EXPECT_FALSE(md_linalg_sym_eigen(NULL, w, 1, NULL));
     double a[1] = { 3.0 };
-    EXPECT_FALSE(md_linalg_sym_eigen(a, w, 0));
-    ASSERT_TRUE(md_linalg_sym_eigen(a, w, 1));
+    EXPECT_FALSE(md_linalg_sym_eigen(a, w, 0, NULL));
+    ASSERT_TRUE(md_linalg_sym_eigen(a, w, 1, NULL));
     EXPECT_EQ(w[0], 3.0);
     EXPECT_EQ(a[0], 1.0);
 }
@@ -150,7 +150,7 @@ UTEST(linalg, sym_eigen_hard_spectra) {
         }
         sym_with_spectrum(A, n, lam, 99u + (unsigned)kind);
         memcpy(V, A, sizeof(double) * n * n);
-        ASSERT_TRUE(md_linalg_sym_eigen(V, w, n));
+        ASSERT_TRUE(md_linalg_sym_eigen(V, w, n, NULL));
         for (size_t j = 1; j < n; ++j) EXPECT_LE(w[j - 1], w[j]);
         double re, ro;
         residuals(&re, &ro, A, V, w, n);
@@ -190,8 +190,8 @@ UTEST(linalg, sym_eigen_executor_is_bitwise) {
         double* wb = malloc(sizeof(double) * n);
         sym_random(A, n, 5u + (unsigned)n);
         memcpy(B, A, sizeof(double) * n * n);
-        ASSERT_TRUE(md_linalg_sym_eigen_ex(A, wa, n, NULL));
-        ASSERT_TRUE(md_linalg_sym_eigen_ex(B, wb, n, &ex));
+        ASSERT_TRUE(md_linalg_sym_eigen(A, wa, n, NULL));
+        ASSERT_TRUE(md_linalg_sym_eigen(B, wb, n, &ex));
         EXPECT_EQ(0, memcmp(A, B, sizeof(double) * n * n));
         EXPECT_EQ(0, memcmp(wa, wb, sizeof(double) * n));
         free(A); free(B); free(wa); free(wb);
@@ -204,10 +204,10 @@ UTEST(linalg, sym_eigen_rejects_nonfinite) {
     double* w = malloc(sizeof(double) * n);
     sym_random(A, n, 3u);
     A[7 * n + 11] = A[11 * n + 7] = NAN;
-    EXPECT_FALSE(md_linalg_sym_eigen(A, w, n));
+    EXPECT_FALSE(md_linalg_sym_eigen(A, w, n, NULL));
     sym_random(A, n, 3u);
     A[0] = INFINITY;
-    EXPECT_FALSE(md_linalg_sym_eigen(A, w, n));
+    EXPECT_FALSE(md_linalg_sym_eigen(A, w, n, NULL));
     free(A); free(w);
 }
 
@@ -245,7 +245,7 @@ UTEST(linalg, report) {
         for (int r = 0; r < (n >= 2000 ? 1 : 3); ++r) {
             memcpy(V, M, sizeof(double) * n * n);
             const md_tick_t t0 = md_tick_now();
-            ASSERT_TRUE(md_linalg_sym_eigen(V, w, n));
+            ASSERT_TRUE(md_linalg_sym_eigen(V, w, n, NULL));
             best = fmin(best, md_tick_to_seconds(md_tick_now() - t0));
         }
         // spot check: a few eigenpairs

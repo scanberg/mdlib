@@ -174,8 +174,15 @@ static bool infer_layer(md_system_t* sys, const md_executor_t* executor) {
     if (md_system_infer_elastic_bonds(sys)) md_system_infer_residue_flags(sys, state);
     PROFILE_STEP("residue flags");
 
-    // The parts before the molecules: a molecule holds its polymer strands whole (synthesize_molecule_links). They are
-    // found from the instances the data gives, the bonds and the classified residues, which the molecules do not change.
+    // The breaks of the polymer chains, residues missing between two of a chain (CHAIN BREAKS in md_backbone.h): by the
+    // bonds, the numbering and the coordinates, before what reads them: the strands of the parts, the links of the
+    // molecules over them, the backbones
+    md_system_infer_chain_gaps(sys, state);
+    PROFILE_STEP("chain gaps");
+
+    // The parts before the molecules: the strands of the polymers and what else is bonded, by the bonds and the
+    // classified residues alone (md_part_infer), which the molecules do not change. The chains are labels the data gives
+    // the residues, which no part or molecule is found by.
     {
         md_chain_data_t chains = {0};
         md_chain_infer(&chains, sys, alloc);
@@ -259,8 +266,6 @@ static bool infer_layer(md_system_t* sys, const md_executor_t* executor) {
                 sys->protein_backbone = br.backbone_data.protein;
                 sys->nucleic_backbone = br.backbone_data.nucleic;
             }
-            md_system_set_chain_breaks(sys, br.backbone_data.breaks, br.backbone_data.num_breaks);
-            if (!side_by_side) md_array_free(br.backbone_data.breaks, alloc);
         }
         for (int i = 0; i < 3; ++i) if (br.alloc[i] != alloc) md_arena_allocator_destroy(br.alloc[i]);
         md_temp_end(temp);
@@ -273,6 +278,8 @@ static bool infer_layer(md_system_t* sys, const md_executor_t* executor) {
         md_lipid_infer(&lipids, sys, alloc);
         sys->lipid = lipids;
         md_system_infer_lipid_kinds(sys);
+        // The glycan of a glycolipid a part apart from its lipid, now that the lipids are known
+        md_system_split_lipid_parts(sys);
         PROFILE_STEP("lipids");
     }
 

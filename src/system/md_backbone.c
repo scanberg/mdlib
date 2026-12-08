@@ -1259,7 +1259,7 @@ bool md_system_infer_residue_flags(md_system_t* sys, const md_system_state_t* st
     md_array(int) ambigous_amino_acid_indices = 0;
     md_array(int) ambigous_nucleotide_indices = 0;
 
-    // What the classification finds is found anew: the flags it sets are cleared first (the breaks are the backbones')
+    // What the classification finds is found anew: the flags it sets are cleared first (the breaks are md_system_infer_chain_gaps')
     for (size_t i = 0; i < sys->residue.count; ++i) {
         sys->residue.flags[i] = (md_residue_flags_t)((uint32_t)sys->residue.flags[i] & ~(uint32_t)(MD_RESIDUE_FLAG_RESOLVED | MD_RESIDUE_FLAG_TERMINAL_BEG | MD_RESIDUE_FLAG_TERMINAL_END));
     }
@@ -1495,22 +1495,6 @@ bool mdi_polymer_chain_ends_between(const md_system_t* sys, size_t a, size_t b) 
     return false;
 }
 
-// Marks the break between the consecutive residues a and b = a + 1 of a chain. The chain goes on past the break, so
-// neither residue ends it: what the classification took for a terminus there (the carboxyl group of a residue whose
-// successor is missing, the amino group of one whose predecessor is, a hydroxyl on either side of a nucleic acid
-// break) is not one, and loses its terminal flags.
-// A break of the chain between the residues a and b = a + 1 (CHAIN BREAKS in md_backbone.h)
-static int cmp_residue_idx(const void* a, const void* b) {
-    const md_residue_idx_t x = *(const md_residue_idx_t*)a, y = *(const md_residue_idx_t*)b;
-    return (x > y) - (x < y);
-}
-
-static void mark_chain_break(md_backbone_data_t* out, size_t a, size_t b, md_allocator_i* alloc) {
-    MD_ASSERT(b == a + 1);
-    (void)b;
-    md_array_push(out->breaks, (md_residue_idx_t)a, alloc);
-}
-
 size_t md_system_protein_segment_atoms(md_atom_idx_t out[], size_t cap, const md_system_t* sys, size_t seg_idx) {
     MD_ASSERT(sys);
     const md_protein_backbone_data_t* bb = &sys->protein_backbone;
@@ -1677,38 +1661,6 @@ static void commit_backbone_chains(md_backbone_data_t* out, const md_system_t* s
     }
 }
 
-// Marks the chain breaks between consecutive residues of a part which are not linked, unless the chain ends there
-// (CHAIN BREAKS in md_backbone.h). Both are residues of the chains which are of the polymer: in a part of its kind (a
-// peptide, a nucleic acid), or on a chain of at least min_length residues where the residues are not classified (a
-// LAMMPS molecule of residues named "MOL"). The groups which match without being residues (N7-C5-C6=O6 of a guanine)
-// are neither.
-static void mark_backbone_chain_breaks(md_backbone_data_t* out, const md_system_t* sys, const backbone_chains_t* ch, const int32_t* unit_res, size_t min_length, md_temp_scope_t temp, md_allocator_i* alloc) {
-    if (sys->residue.count < 2 || sys->part.count == 0) return;
-    uint32_t* chain_len = md_temp_alloc_array(temp, uint32_t, MD_MAX(1, ch->num));
-    for (size_t c = 0; c < ch->num_chains; ++c) {
-        for (uint32_t j = ch->begin[c]; j < ch->begin[c + 1]; ++j) chain_len[ch->order[j]] = ch->begin[c + 1] - ch->begin[c];
-    }
-    int32_t* res_unit = md_temp_alloc_array(temp, int32_t, sys->residue.count);
-    md_memset(res_unit, -1, sizeof(int32_t) * sys->residue.count);
-    for (size_t u = 0; u < ch->num; ++u) {
-        const md_residue_idx_t r = unit_res[u];
-        if (r < 0) continue;
-        const md_part_idx_t part = residue_part(sys, r);
-        const md_part_kind_t kind = part >= 0 ? md_system_part_kind(sys, (size_t)part) : MD_PART_KIND_UNKNOWN;
-        const bool polymer = ch->aa ? kind == MD_PART_KIND_PEPTIDE : md_part_kind_is_nucleic_acid(kind);
-        if (polymer || chain_len[u] >= min_length) res_unit[r] = (int32_t)u;
-    }
-    for (size_t r = 0; r + 1 < sys->residue.count; ++r) {
-        const int32_t u = res_unit[r];
-        const int32_t v = res_unit[r + 1];
-        if (u < 0 || v < 0 || ch->next[u] == v) continue;
-        const md_part_idx_t part = residue_part(sys, (md_residue_idx_t)r);
-        if (part < 0 || part != residue_part(sys, (md_residue_idx_t)(r + 1))) continue;
-        const bool ends = ch->aa ? protein_chain_ends_between(sys, r, r + 1, &ch->aa[u], &ch->aa[v]) : nucleic_chain_ends_between(sys, &ch->na[u], &ch->na[v]);
-        if (!ends) mark_chain_break(out, r, r + 1, alloc);
-    }
-}
-
 // Orders the ranges of the backbone by the first atom of each (CA or C4'): those found from the bonds and the traces
 // of the beads, which come from two passes, as the residues are along each chain
 #define SORT_BACKBONE_RANGES(NAME, BB_T, ATOM_T, KEY)                                                                       \
@@ -1764,13 +1716,11 @@ bool md_backbone_infer(md_backbone_data_t* out, const md_system_t* sys, md_alloc
         if (protein_chains_from_roles(&prot, sys, temp_scope)) {
             const int32_t* unit_res = chain_units_residue(sys, &prot, temp_scope);
             commit_backbone_chains(out, sys, &prot, unit_res, MIN_BACKBONE_LENGTH, temp_scope, alloc);
-            mark_backbone_chain_breaks(out, sys, &prot, unit_res, MIN_BACKBONE_LENGTH, temp_scope, alloc);
         }
         backbone_chains_t nucl = {0};
         if (nucleic_chains_from_roles(&nucl, sys, temp_scope)) {
             const int32_t* unit_res = chain_units_residue(sys, &nucl, temp_scope);
             commit_backbone_chains(out, sys, &nucl, unit_res, MIN_BACKBONE_LENGTH, temp_scope, alloc);
-            mark_backbone_chain_breaks(out, sys, &nucl, unit_res, MIN_BACKBONE_LENGTH, temp_scope, alloc);
         }
         md_vm_arena_set_pos_back(temp_arena, temp_pos);
     }
@@ -1807,7 +1757,6 @@ bool md_backbone_infer(md_backbone_data_t* out, const md_system_t* sys, md_alloc
                             // md_util.h), where the beads are not bonded, whatever the sequence numbers say
                             const md_amino_acid_atoms_t prev = *md_array_last(backbone_atoms);
                             if (!protein_trace_linked(sys, &prev, &atoms, seq_id == prev_seq_id + 1)) {
-                                mark_chain_break(out, res_idx - 1, res_idx, alloc);
                                 flush_protein_backbone_segment(backbone_atoms, &res_base, part_idx, &out->protein, alloc, MIN_BACKBONE_LENGTH);
                             }
                         }
@@ -1852,9 +1801,6 @@ bool md_backbone_infer(md_backbone_data_t* out, const md_system_t* sys, md_alloc
                             // begins one
                             const md_nucleic_acid_atoms_t prev = *md_array_last(backbone_atoms);
                             if (!nucleic_beads_linked(sys, &prev, &atoms, seq_id == prev_seq_id + 1)) {
-                                if (!nucleic_chain_ends_between(sys, &prev, &atoms)) {
-                                    mark_chain_break(out, (size_t)res_idx - 1, (size_t)res_idx, alloc);
-                                }
                                 flush_nucleic_backbone_segment(backbone_atoms, &res_base, part_idx, &out->nucleic, alloc, MIN_BACKBONE_LENGTH);
                             }
                         }
@@ -1892,17 +1838,6 @@ bool md_backbone_infer(md_backbone_data_t* out, const md_system_t* sys, md_alloc
     }
     out->nucleic.segment.count = md_array_size(out->nucleic.segment.atoms);
 
-    // The breaks, each once and in order of the residues
-    const size_t num_breaks = md_array_size(out->breaks);
-    if (num_breaks > 1) {
-        qsort(out->breaks, num_breaks, sizeof(md_residue_idx_t), cmp_residue_idx);
-        size_t w = 1;
-        for (size_t k = 1; k < num_breaks; ++k) {
-            if (out->breaks[k] != out->breaks[w - 1]) out->breaks[w++] = out->breaks[k];
-        }
-        md_array_shrink(out->breaks, w);
-    }
-    out->num_breaks = md_array_size(out->breaks);
 
     md_temp_end(temp_scope);
     return true;
@@ -1919,7 +1854,6 @@ void md_backbone_data_free(md_backbone_data_t* bb, md_allocator_i* alloc) {
     md_array_free(bb->nucleic.range.part_idx, alloc);
     md_array_free(bb->nucleic.segment.atoms, alloc);
     md_array_free(bb->nucleic.segment.res_idx, alloc);
-    md_array_free(bb->breaks, alloc);
     md_memset(bb, 0, sizeof(*bb));
 }
 
@@ -1953,4 +1887,101 @@ void md_system_set_chain_breaks(md_system_t* sys, const md_residue_idx_t breaks[
         }
     }
     md_system_topology_changed(sys);
+}
+
+// The atoms which would join two residues of a polymer chain over a gap: the C and N of a peptide bond, the O3' and P
+// of a phosphodiester bond (the O5' where the second has no phosphate), else the backbone beads of the two (the first
+// atom of each with MD_ATOM_FLAG_BACKBONE), else the last atom of the first and the first of the second. Never an atom
+// the residues do not have.
+md_atom_pair_t mdi_chain_gap_link(const md_system_t* sys, size_t res_idx) {
+    const md_urange_t range_a = md_system_residue_atom_range(sys, res_idx);
+    const md_urange_t range_b = md_system_residue_atom_range(sys, res_idx + 1);
+    md_atom_pair_t pair = {{ (int32_t)range_a.end - 1, (int32_t)range_b.beg }};
+    md_amino_acid_atoms_t aa_a, aa_b;
+    md_nucleic_acid_atoms_t na_a, na_b;
+    if (mdi_residue_amino_acid_atoms(&aa_a, sys, range_a) && mdi_residue_amino_acid_atoms(&aa_b, sys, range_b)) {
+        if (aa_a.c >= 0) pair.idx[0] = aa_a.c;
+        if (aa_b.n >= 0) pair.idx[1] = aa_b.n;
+    } else if (mdi_residue_nucleotide_atoms(&na_a, sys, range_a) && mdi_residue_nucleotide_atoms(&na_b, sys, range_b)) {
+        if (na_a.o3 >= 0) pair.idx[0] = na_a.o3;
+        if (na_b.p >= 0) pair.idx[1] = na_b.p;
+        else if (na_b.o5 >= 0) pair.idx[1] = na_b.o5;
+    } else {
+        for (uint32_t i = range_a.beg; i < range_a.end; ++i) {
+            if (md_atom_flags(&sys->atom, i) & MD_ATOM_FLAG_BACKBONE) { pair.idx[0] = (int32_t)i; break; }
+        }
+        for (uint32_t i = range_b.beg; i < range_b.end; ++i) {
+            if (md_atom_flags(&sys->atom, i) & MD_ATOM_FLAG_BACKBONE) { pair.idx[1] = (int32_t)i; break; }
+        }
+    }
+    return pair;
+}
+
+// How far the ends of a gap may be apart for each residue it spans, the missing ones and one: a residue spans 3.8 Å of
+// a peptide chain (CA to CA), up to about 7.5 Å of a nucleic acid (P to P, stretched)
+#define GAP_REACH_AMINO_ACID 3.8f
+#define GAP_REACH_NUCLEOTIDE 7.5f
+
+bool md_system_infer_chain_gaps(md_system_t* sys, const md_system_state_t* state) {
+    MD_ASSERT(sys);
+    const size_t num_res = sys->residue.count;
+    const bool coords = state && state->xyz && state->num_atoms >= sys->atom.count;
+    if (num_res < 2 || sys->bond.count == 0 || !coords || !sys->residue.seq_id) {
+        md_system_set_chain_breaks(sys, NULL, 0);
+        return true;
+    }
+
+    md_temp_scope_t temp = md_temp_begin();
+    md_allocator_i* temp_arena = md_temp_allocator(temp);
+
+    // The residues bonded to the one before them, by any bond of the graph but a coordination bond
+    uint64_t* bonded_to_prev = make_bitfield(num_res, temp_arena);
+    md_residue_idx_t* atom_res = md_temp_alloc_array(temp, md_residue_idx_t, MD_MAX(1, sys->atom.count));
+    md_memset(atom_res, -1, sizeof(md_residue_idx_t) * sys->atom.count);
+    for (size_t c = 0; c < num_res; ++c) {
+        const md_urange_t r = md_system_residue_atom_range(sys, c);
+        for (uint32_t a = r.beg; a < r.end && a < sys->atom.count; ++a) atom_res[a] = (md_residue_idx_t)c;
+    }
+    for (size_t b = 0; b < sys->bond.count; ++b) {
+        if (sys->bond.flags && (!md_bond_is_graph(sys->bond.flags[b]) || md_bond_kind(sys->bond.flags[b]) == MD_BOND_KIND_COORDINATE)) continue;
+        const md_atom_pair_t pair = sys->bond.pairs[b];
+        if ((size_t)pair.idx[0] >= sys->atom.count || (size_t)pair.idx[1] >= sys->atom.count) continue;
+        const md_residue_idx_t x = atom_res[pair.idx[0]];
+        const md_residue_idx_t y = atom_res[pair.idx[1]];
+        if (x >= 0 && y >= 0 && (x - y == 1 || y - x == 1)) bitfield_set_bit(bonded_to_prev, MD_MAX(x, y));
+    }
+
+    // The unit of each residue as the data gives it (an instance: a run of one chain id a TER ends, a segment, an asym),
+    // -1 for one in none. A boundary of the units keeps two pieces apart: the data says the polymer ends there. It is
+    // the one thing a label of the data decides here, and only for pieces nothing bonds.
+    md_instance_idx_t* res_inst = md_temp_alloc_array(temp, md_instance_idx_t, num_res);
+    for (size_t c = 0; c < num_res; ++c) res_inst[c] = -1;
+    for (size_t i = 0; i < sys->instance.count; ++i) {
+        const md_urange_t ir = md_system_instance_residue_range(sys, i);
+        for (uint32_t c = ir.beg; c < ir.end && c < num_res; ++c) res_inst[c] = (md_instance_idx_t)i;
+    }
+
+    md_array(md_residue_idx_t) gaps = 0;
+    for (size_t r = 0; r + 1 < num_res; ++r) {
+        const md_residue_kind_t ka = md_system_residue_kind(sys, r);
+        const md_residue_kind_t kb = md_system_residue_kind(sys, r + 1);
+        if (ka != kb || (ka != MD_RESIDUE_KIND_AMINO_ACID && ka != MD_RESIDUE_KIND_NUCLEOTIDE)) continue;
+        if (bitfield_test_bit(bonded_to_prev, (int64_t)r + 1)) continue;
+        if (res_inst[r] != res_inst[r + 1]) continue;
+        // Residues missing by the numbering, which nothing else tells
+        const int64_t missing = (int64_t)md_system_residue_seq_id(sys, r + 1) - (int64_t)md_system_residue_seq_id(sys, r) - 1;
+        if (missing < 1) continue;
+        if (mdi_polymer_chain_ends_between(sys, r, r + 1)) continue;
+        // Within reach of the residues missing
+        const md_atom_pair_t link = mdi_chain_gap_link(sys, r);
+        md_float3_t d = md_float3_sub(md_state_coord(state, (size_t)link.idx[1]), md_state_coord(state, (size_t)link.idx[0]));
+        if (md_system_state_has_unitcell(state)) md_geom_min_image(d.elem, 0, 1, &state->unitcell);
+        const float reach = (ka == MD_RESIDUE_KIND_AMINO_ACID ? GAP_REACH_AMINO_ACID : GAP_REACH_NUCLEOTIDE) * (float)(missing + 1);
+        if (md_float3_dot(d, d) > reach * reach) continue;
+        md_array_push(gaps, (md_residue_idx_t)r, temp_arena);
+    }
+    md_system_set_chain_breaks(sys, gaps, md_array_size(gaps));
+
+    md_temp_end(temp);
+    return true;
 }

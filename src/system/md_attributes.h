@@ -79,6 +79,18 @@ typedef enum md_attribute_flags_t {
     // one per group: verified on create and replace (a numeric attribute, and no other of its group flagged). Not
     // inherited by an alias, which is in another group, or a second name in the same one.
     MD_ATTRIBUTE_FLAG_PRINCIPAL = 4,
+
+    // EXTENSIVE: each value is a TOTAL of what its index stands for, adding up over them - a tessera's GOSTSHYP energy or
+    // charge, an atom's mass - rather than a density or an intensive property of it (an energy per area, a decay
+    // length). A statement about the data: what spreads values over a space (a surface coloured by its tesserae) takes
+    // only the intensive, as the pattern of a total is that of the sizes it is of. Numeric; not checked otherwise.
+    MD_ATTRIBUTE_FLAG_EXTENSIVE = 8,
+
+    // SAMPLING: each value is about how its index SAMPLES something continuous - a tessera's quadrature weight, its
+    // switching, the exponent its Gaussian is given from its area - rather than a value of what is sampled. A statement
+    // about the data: what spreads values over a space (a surface coloured by its tesserae) leaves these out, as their
+    // pattern is that of the discretization and not of the surface. Numeric; not checked otherwise.
+    MD_ATTRIBUTE_FLAG_SAMPLING = 16,
 } md_attribute_flags_t;
 
 // LAYOUT. Two independent things:

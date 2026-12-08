@@ -952,7 +952,7 @@ static bool la_dc_rec(double* d, const double* e, double* Z, size_t m, la_dc_t* 
     return la_dc_merge(d, Z, m, k, beta, w);
 }
 
-bool md_linalg_sym_eigen_ex(double* a, double* eigval, size_t n, const struct md_executor_t* executor) {
+bool md_linalg_sym_eigen(double* a, double* eigval, size_t n, const struct md_executor_t* executor) {
     if (!a || !eigval || n == 0) return false;
     if (n == 1) {
         eigval[0] = a[0];
@@ -1035,8 +1035,4 @@ bool md_linalg_sym_eigen_ex(double* a, double* eigval, size_t n, const struct md
 done:
     md_free(heap, mem, bytes);
     return ok;
-}
-
-bool md_linalg_sym_eigen(double* a, double* eigval, size_t n) {
-    return md_linalg_sym_eigen_ex(a, eigval, n, NULL);
 }

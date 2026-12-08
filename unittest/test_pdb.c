@@ -11,6 +11,7 @@
 #include <md_run.h>
 #include <md_infer.h>
 #include <md_attributes.h>
+#include <core/md_writer.h>
 #include <core/md_arena_allocator.h>
 #include <core/md_file.h>
 #include <core/md_vec_math.h>
@@ -754,8 +755,8 @@ UTEST(pdb, numbering_jump_is_no_break) {
     md_vm_arena_destroy(alloc);
 }
 
-// Two residues cut out of the chain: a break after the fourth residue, whether the numbering skips them or runs on. The
-// chain is one instance with two backbone ranges, and neither side of the break is a terminus.
+// Two residues cut out of the chain, which the numbering skips: a break after the fourth residue. The chain is one
+// instance with two backbone ranges, one strand of two parts, and neither side of the break is a terminus.
 static void expect_break_after_fourth(int* utest_result, const md_system_t* sys) {
     ASSERT_EQ((size_t)8, sys->residue.count);
     EXPECT_EQ((size_t)1, sys->instance.count);
@@ -766,6 +767,9 @@ static void expect_break_after_fourth(int* utest_result, const md_system_t* sys)
     }
     EXPECT_FALSE(md_system_residue_flags(sys, 3) & MD_RESIDUE_FLAG_TERMINAL_END);
     EXPECT_FALSE(md_system_residue_flags(sys, 4) & MD_RESIDUE_FLAG_TERMINAL_BEG);
+    ASSERT_EQ((size_t)2, md_system_part_count(sys));
+    EXPECT_EQ(md_system_part_strand(sys, 0), md_system_part_strand(sys, 1));
+    EXPECT_EQ((size_t)1, md_system_strand_count(sys));
 
     ASSERT_EQ((size_t)2, sys->protein_backbone.range.count);
     EXPECT_EQ(0u, sys->protein_backbone.range.offset[0]);
@@ -780,6 +784,8 @@ static void expect_break_after_fourth(int* utest_result, const md_system_t* sys)
     EXPECT_FALSE(md_system_chain_break_atoms(atoms, sys, 4));
 }
 
+// Residues missing from a strand whose numbering runs on over them: nothing tells that residues are missing, so the
+// unbonded backbone ends one strand and begins another (CHAIN BREAKS in md_backbone.h), two parts and no break
 UTEST(pdb, chain_break_numbering_runs_on) {
     md_allocator_i* alloc = md_vm_arena_create(MD_GIGABYTES(1));
     const peptide_pick_t pick[] = {
@@ -788,7 +794,12 @@ UTEST(pdb, chain_break_numbering_runs_on) {
     md_system_t sys = {.alloc = alloc};
     md_system_state_t state = {.alloc = alloc};
     ASSERT_TRUE(load_peptide(&sys, &state, pick, MD_COUNTOF(pick), alloc));
-    expect_break_after_fourth(utest_result, &sys);
+    for (size_t i = 0; i < sys.residue.count; ++i) {
+        EXPECT_EQ(0u, (unsigned)(md_system_residue_flags(&sys, i) & (MD_RESIDUE_FLAG_BREAK_BEFORE | MD_RESIDUE_FLAG_BREAK_AFTER)));
+    }
+    ASSERT_EQ(2u, (unsigned)md_system_part_count(&sys));
+    EXPECT_EQ(4u, md_system_part_residue_range(&sys, 1).beg);
+    EXPECT_EQ(2u, (unsigned)md_system_strand_count(&sys));
 
     // The backbones of atoms are found from their bonds alone: without bonds there are none, and no breaks
     // (none given, and every atom's bonds given complete: none inferred)
@@ -988,6 +999,40 @@ UTEST(pdb, blocks_and_pieces) {
     md_vm_arena_destroy(alloc);
 }
 
+// A label of the data never splits what is bonded: a peptide whose chain id changes halfway, with a TER between, is one
+// strand of one part and one molecule while its backbone is bonded across. Two units the data gives, one structure.
+UTEST(pdb, labels_do_not_split_a_bonded_strand) {
+    md_allocator_i* alloc = md_vm_arena_create(MD_GIGABYTES(1));
+    const peptide_pick_t pick[] = {
+        {0, 1, 0, NULL}, {1, 2, 0, NULL}, {2, 3, 0, NULL}, {3, 4, 0, NULL}, {4, 5, 0, NULL}, {5, 6, 0, NULL}, {6, 7, 0, NULL}, {7, 8, 0, NULL},
+    };
+    const md_str_t text = peptide_pdb(alloc, pick, MD_COUNTOF(pick));
+    // The last four residues of chain B, after a TER: column 22 of their records
+    char* buf = (char*)text.ptr;
+    md_str_writer_t sb = md_str_writer_create(alloc);
+    size_t line = 0;
+    for (size_t i = 0; i < text.len; ++line) {
+        size_t j = i;
+        while (j < text.len && buf[j] != '\n') ++j;
+        if (line >= 16) buf[i + 21] = 'B';
+        if (line == 16) md_str_writer_push_cstr(&sb, "TER\n");
+        md_str_writer_push_cstrl(&sb, buf + i, j + 1 - i);
+        i = j + 1;
+    }
+    md_system_t sys = {.alloc = alloc};
+    md_system_state_t state = {.alloc = alloc};
+    ASSERT_TRUE(md_pdb_system_init_from_str(&sys, &state, md_str_writer_to_str(&sb), NULL));
+    ASSERT_TRUE(md_system_infer(&sys, &state, NULL));
+    ASSERT_EQ((size_t)8, sys.residue.count);
+    EXPECT_EQ((size_t)2, sys.instance.count);
+    EXPECT_EQ((size_t)2, md_system_chain_count(&sys));
+    EXPECT_EQ((size_t)1, md_system_part_count(&sys));
+    EXPECT_EQ((size_t)1, md_system_strand_count(&sys));
+    EXPECT_EQ((size_t)1, md_system_molecule_count(&sys));
+    EXPECT_EQ((size_t)0, count_residues_with(&sys, MD_RESIDUE_FLAG_BREAK_BEFORE | MD_RESIDUE_FLAG_BREAK_AFTER));
+    md_vm_arena_destroy(alloc);
+}
+
 // A TER record ends a chain, also the three letters alone and also between two chains of the same id: the segments of
 // an EM structure (T4SS, chain J of segment Z and of segment ZA) are two units, with no break of a chain between them
 UTEST(pdb, ter_ends_the_unit) {
@@ -1024,6 +1069,40 @@ UTEST(pdb, ter_ends_the_unit) {
         EXPECT_EQ((size_t)0, count_residues_with(&sys, MD_RESIDUE_FLAG_BREAK_BEFORE | MD_RESIDUE_FLAG_BREAK_AFTER));
         md_atom_idx_t atoms[2];
         EXPECT_FALSE(md_system_chain_break_atoms(atoms, &sys, 1));
+    }
+    md_vm_arena_destroy(alloc);
+}
+
+// Segments (columns 73 to 76): CHARMM, NAMD and VMD write each molecule of a system under a segment id of its own and give
+// it the segment id's first letter as its chain id. A segment of one lipid followed by another of the same letter that
+// begins with the same residue (POPC 1) is two residues, and two chains, as a TER record between them would make it;
+// residues of the same fields in one segment stay one. A blank segment id is one segment (most files).
+UTEST(pdb, segments_end_residues_and_units) {
+    md_allocator_i* alloc = md_vm_arena_create(MD_GIGABYTES(1));
+    const md_str_t text = MD_STR_LIT(
+        "ATOM      1  P   POPCA   1       0.000   0.000   0.000  1.00  0.00      AHQH P\n"
+        "ATOM      2  C21 POPCA   1       1.000   0.000   0.000  1.00  0.00      AHQH C\n"
+        "ATOM      3  C31 POPCA   1       2.000   0.000   0.000  1.00  0.00      AHQH C\n"
+        "ATOM      4  P   POPCA   1     500.000   0.000   0.000  1.00  0.00      AIVV P\n"
+        "ATOM      5  C21 POPCA   1     501.000   0.000   0.000  1.00  0.00      AIVV C\n"
+        "ATOM      6  C31 POPCA   1     502.000   0.000   0.000  1.00  0.00      AIVV C\n"
+        "ATOM      7  P   POPCA   2     510.000   0.000   0.000  1.00  0.00      AIVV P\n"
+        "ATOM      8  C21 POPCA   2     511.000   0.000   0.000  1.00  0.00      AIVV C\n"
+        "ATOM      9  C31 POPCA   2     512.000   0.000   0.000  1.00  0.00      AIVV C\n"
+        "END\n");
+    {
+        md_system_t sys = {.alloc = alloc};
+        md_system_state_t st = {.alloc = alloc};
+        ASSERT_TRUE(md_pdb_system_init_from_str(&sys, &st, text, NULL));
+        ASSERT_EQ((size_t)9, sys.atom.count);
+        ASSERT_EQ((size_t)3, sys.residue.count);
+        EXPECT_EQ(0u, sys.residue.atom_offset[0]);
+        EXPECT_EQ(3u, sys.residue.atom_offset[1]);
+        EXPECT_EQ(6u, sys.residue.atom_offset[2]);
+        ASSERT_EQ((size_t)2, sys.instance.count);
+        EXPECT_EQ(1u, sys.instance.res_offset[1]);
+        EXPECT_TRUE(md_str_eq(md_system_instance_auth_id(&sys, 0), MD_STR_LIT("A")));
+        EXPECT_TRUE(md_str_eq(md_system_instance_auth_id(&sys, 1), MD_STR_LIT("A")));
     }
     md_vm_arena_destroy(alloc);
 }

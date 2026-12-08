@@ -442,8 +442,11 @@ UTEST(match, symmetry) {
     // pair of methyls doubles the ways it fits its own atoms (2^40 and more), and it is found once
     const md_system_t* tub = get_sys(SYS_TUBULIN);
     md_allocator_i* alloc = md_get_heap_allocator();
-    const uint32_t res_beg = tub->part.res_offset[0];
-    ASSERT_LE(res_beg + 160, tub->part.res_offset[1]);
+    // The first part of 160 residues: chain A's strand is two segments over its gap, the first of 38
+    size_t part = 0;
+    while (part < tub->part.count && tub->part.res_offset[part + 1] - tub->part.res_offset[part] < 160) ++part;
+    ASSERT_LT(part, tub->part.count);
+    const uint32_t res_beg = tub->part.res_offset[part];
     const uint32_t beg = tub->residue.atom_offset[res_beg];
     const uint32_t end = tub->residue.atom_offset[res_beg + 160];
     md_array(int32_t) ref = 0;

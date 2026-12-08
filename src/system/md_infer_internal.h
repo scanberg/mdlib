@@ -221,6 +221,8 @@ md_atom_idx_t mdi_bonded_atom_with(const md_system_t* sys, md_atom_idx_t a, md_a
 bool mdi_residue_amino_acid_atoms(md_amino_acid_atoms_t* out, const md_system_t* sys, md_urange_t range);
 bool mdi_residue_nucleotide_atoms(md_nucleic_acid_atoms_t* out, const md_system_t* sys, md_urange_t range);
 bool mdi_polymer_chain_ends_between(const md_system_t* sys, size_t a, size_t b);
+// The atoms a link over a gap after residue res_idx joins (md_backbone.c): C and N, O3' and P, backbone beads
+md_atom_pair_t mdi_chain_gap_link(const md_system_t* sys, size_t res_idx);
 
 // md_martini.c
 const martini_db_bead_t* mdi_martini_db_bead(const martini_db_residue_t* res, size_t k);

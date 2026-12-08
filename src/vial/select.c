@@ -1540,11 +1540,25 @@ vial_sets_t* vial_select(vial_sys_t* s, const vial_select_t* q, md_allocator_i* 
         return out;
     }
 
-    // The units, each with its particles inside the scope
+    // The units, each with its particles inside the scope. polymer() takes the strands, each one or more consecutive
+    // parts, its segments over the breaks of its chain (md_part_data_t::strand): a unit of the strand is its first part
+    const bool strands = q->level == VIAL_LEVEL_PART && q->particle_kind;
+    uint32_t* strand_part = NULL;   // [strand + 1] its first part, and the end of the last
     uint32_t num_units = 0;
+    if (strands) {
+        const uint32_t num_strands = (uint32_t)md_system_strand_count(s->sys);
+        strand_part = md_alloc(alloc, (num_strands + 1) * sizeof(uint32_t));
+        for (uint32_t p = 0, k = 0; p < s->num_parts && k <= num_strands; ++p) {
+            const int32_t st = md_system_part_strand(s->sys, p);
+            if (st < 0) continue;
+            if ((uint32_t)st == k) strand_part[k++] = p;
+            if ((uint32_t)st + 1 == k) strand_part[k] = p + 1;
+        }
+        num_units = num_strands;
+    }
     switch (q->level) {
     case VIAL_LEVEL_RESIDUE:  num_units = s->num_res; break;
-    case VIAL_LEVEL_PART:     num_units = s->num_parts; break;
+    case VIAL_LEVEL_PART:     if (!strands) num_units = s->num_parts; break;
     case VIAL_LEVEL_MOLECULE: num_units = s->num_mols; need_mols(s); break;
     case VIAL_LEVEL_CHAIN:    num_units = s->num_chains; need_chains(s); break;
     case VIAL_LEVEL_TAIL:     need_tails(s); num_units = s->num_tails; break;
@@ -1564,7 +1578,16 @@ vial_sets_t* vial_select(vial_sys_t* s, const vial_select_t* q, md_allocator_i* 
         uint32_t size = 0;
         switch (q->level) {
         case VIAL_LEVEL_RESIDUE:  pass = residue_passes(s, q, u);  size = (uint32_t)md_system_residue_atom_count(s->sys, u); break;
-        case VIAL_LEVEL_PART:     pass = part_passes(s, q, u);     { const md_urange_t r = md_system_part_atom_range(s->sys, u); size = r.end - r.beg; } break;
+        case VIAL_LEVEL_PART:
+            if (strands) {
+                pass = part_passes(s, q, strand_part[u]);
+                size = md_system_part_atom_range(s->sys, strand_part[u + 1] - 1).end - md_system_part_atom_range(s->sys, strand_part[u]).beg;
+            } else {
+                pass = part_passes(s, q, u);
+                const md_urange_t r = md_system_part_atom_range(s->sys, u);
+                size = r.end - r.beg;
+            }
+            break;
         case VIAL_LEVEL_MOLECULE: pass = molecule_passes(s, q, u); size = s->mol_offset[u + 1] - s->mol_offset[u]; break;
         case VIAL_LEVEL_CHAIN:    pass = chain_passes(s, q, u);    size = s->chain_offset[u + 1] - s->chain_offset[u]; break;
         case VIAL_LEVEL_TAIL:     pass = true;                     size = s->tail_offset[u + 1] - s->tail_offset[u]; break;
@@ -1591,7 +1614,16 @@ vial_sets_t* vial_select(vial_sys_t* s, const vial_select_t* q, md_allocator_i* 
         uint32_t beg = 0, end = 0;
         switch (q->level) {
         case VIAL_LEVEL_RESIDUE: { const md_urange_t r = md_system_residue_atom_range(s->sys, u); beg = r.beg; end = r.end; break; }
-        case VIAL_LEVEL_PART:    { const md_urange_t r = md_system_part_atom_range(s->sys, u); beg = r.beg; end = r.end; break; }
+        case VIAL_LEVEL_PART:
+            if (strands) {
+                beg = md_system_part_atom_range(s->sys, strand_part[u]).beg;
+                end = md_system_part_atom_range(s->sys, strand_part[u + 1] - 1).end;
+            } else {
+                const md_urange_t r = md_system_part_atom_range(s->sys, u);
+                beg = r.beg;
+                end = r.end;
+            }
+            break;
         case VIAL_LEVEL_MOLECULE: list = s->mol_atoms; beg = s->mol_offset[u]; end = s->mol_offset[u + 1]; break;
         case VIAL_LEVEL_CHAIN:    list = s->chain_atoms; beg = s->chain_offset[u]; end = s->chain_offset[u + 1]; break;
         case VIAL_LEVEL_TAIL:     list = s->tail_atoms; beg = s->tail_offset[u]; end = s->tail_offset[u + 1]; break;
@@ -1610,7 +1642,7 @@ vial_sets_t* vial_select(vial_sys_t* s, const vial_select_t* q, md_allocator_i* 
             out->idx[w++] = a;
         }
         if (w == mark || !hit) { w = mark; continue; }    // outside the scope, or not containing
-        out->unit[n] = u;
+        out->unit[n] = strands ? strand_part[u] : u;
         out->offset[++n] = w;
     }
     #undef IN_SCOPE

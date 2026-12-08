@@ -8,7 +8,7 @@ Examples run on two structures from mdlib's test data, and each example line end
 
 | Name | File | What it holds |
 | --- | --- | --- |
-| T | `test_data/tubulin-A-B.pdb` (PDB 4EB6) | Tubulin with vinblastine, X-ray, no hydrogens. Chain A: 433 amino acids numbered 1–440 with 39–45 missing; GTP 501, MG 502, SO4 503 and 504, waters 601–605. Chain B: 432 amino acids numbered 1–442 with 45–46 and 361–368 missing; GDP 501, SO4 502, waters 601–603. Chain C: vinblastine, VLB 503. Some residues have alternate locations. 17 parts: two peptide strands, six ligands, one ion and eight waters, each part its own molecule |
+| T | `test_data/tubulin-A-B.pdb` (PDB 4EB6) | Tubulin with vinblastine, X-ray, no hydrogens. Chain A: 433 amino acids numbered 1–440 with 39–45 missing; GTP 501, MG 502, SO4 503 and 504, waters 601–605. Chain B: 432 amino acids numbered 1–442, skipping 45–46 and 361–368 as alpha tubulin's numbering does, its backbone bonded across; GDP 501, SO4 502, waters 601–603. Chain C: vinblastine, VLB 503. Some residues have alternate locations. 18 parts: two peptide strands, chain A's in two segments over its gap, six ligands, one ion and eight waters; 17 molecules |
 | P | `test_data/1ALA-560ns.pdb` | A 15-residue alanine peptide with hydrogens: 153 particles, 38 frames. The file gives no chain ids, so P has no chains; its strand is one part and one molecule |
 
 A comment above each example names its structure: `# on T` or `# on P`.
@@ -264,7 +264,7 @@ _d     = distance(near.com, ca[0])                     # -> float[?] Å, frame
 
 ## Selectors, keywords and scope
 
-A system is built of particles, residues, parts and molecules, each nested in the next. A part is one polymer strand, one glycan tree, one ligand, one lipid, one ion or one water; a strand goes on over a gap and ends where the chemistry says it does. A molecule is what the bonds hold together, and with a topology it is the topology's molecule, so a glycoprotein is one molecule of several parts. A chain is not a level of it: it is the author's chain id, a label that the data files particles of any level under, and it is never inferred. Where the data gives no chain ids, as in a GRO file or a PDB file written by a simulation, the system has no chains, and a strand is found as a part.
+A system is built of particles, residues, parts and molecules, each nested in the next. A part is a piece of a molecule by its bonds: one segment of a polymer strand, one glycan tree, one ligand, one lipid, one ion or one water. A strand goes on over a gap, residues missing between two that the bonds do not join, as two parts, its segments, and ends where the chemistry says it does; `polymer` is the strand whole. A molecule is what the bonds hold together, and with a topology it is the topology's molecule, so a glycoprotein is one molecule of several parts. A chain is not a level of it: it is the author's chain id, a label that the data files particles of any level under, and it is never inferred. Where the data gives no chain ids, as in a GRO file or a PDB file written by a simulation, the system has no chains, and a strand is found as a part.
 
 `particle()` returns one set; the grouping selectors return one set per unit. A selector written without parentheses means all its units, and every selector searches its scope. A selector is narrowed in two ways, which differ at the edges of a set: `residue(s)` is every residue that holds a particle of `s`, whole, and `s.residue` is every residue within `s`, each with only the particles it shares with `s`. See Scope.
 
@@ -275,8 +275,8 @@ Names are singular, as every function's is, whatever the shape of what they give
 | `particle(...)` | `set` | an atom, a bead or a virtual site; given sets or arrays of sets, it merges them |
 | `atom(...)`, `bead(...)` | `set` | `particle(kind='atom')`, `particle(kind='bead')` |
 | `residue(...)` | `set[n]`, one per residue | a residue |
-| `part(...)` | `set[n]`, one per part | a polymer strand, glycan tree, ligand, lipid, ion or water |
-| `polymer(...)` | `set[n]`, one per strand | `part(kind='polymer')`: a polymer strand, the part of a peptide, a nucleic acid or another polymer. Its own name as `atom` is `particle`'s, so positions count among strands: `polymer[1]` is the second strand where `part[1]` may be a ligand. Where a chain is a label of the data, a strand is the structure |
+| `part(...)` | `set[n]`, one per part | a piece of a molecule by its bonds: a segment of a polymer strand, a glycan tree, a ligand, a lipid, an ion or a water. A strand broken by residues missing from a crystal structure is a part on either side of the break |
+| `polymer(...)` | `set[n]`, one per strand | a polymer strand whole: its segments, the parts of a peptide, a nucleic acid or another polymer joined over the breaks of its chain. Its own name as `atom` is `particle`'s, so positions count among strands: `polymer[1]` is the second strand where `part[1]` may be a segment or a ligand. Where a chain is a label of the data, a strand is the structure |
 | `tail(...)` | `set[n]`, one per tail | a tail of a lipid: an acyl, alkyl or sphingoid chain, or the ring skeleton of a sterol, with its branches and hydrogens; labelled by its number in its lipid, `tail2/DPPC1` |
 | `head(...)` | `set[n]`, one per head | a head of a lipid: a connected part of what is not a tail, with its hydrogens; a lipid has one, a bolalipid two. `particle(head) or particle(tail)` is every lipid whose anatomy is known, which a lipid by name in a system without bonds is not. Labelled `head1/DPPC1` |
 | `ring(...)` | `set[n]`, one per ring | a ring of the bonds, 3 to 7 atoms, the smallest rings: naphthalene has two. Fused rings share particles. Labelled by its number in the residue it starts in, `ring2/TRP5` |
@@ -395,7 +395,7 @@ both   = count(atom(role='main' and 'side'))               # warning W0601 -> 0:
 end_5  = count(atom(role='5_terminus'))                    # warning W0601 -> 0: P is a peptide
 ```
 
-A residue's roles are its ends, the residues with a free end of a strand: `'n_terminus'` and `'c_terminus'` an amino acid's free amino and carboxyl ends, `'5_terminus'` and `'3_terminus'` a nucleotide's free 5' and 3' ends, `'terminus'` either. A strand that goes on over a gap, residues missing from the file between two that the bonds do not join, has no end there: the residues on either side have a `gap=`, `'before'` the first after it and `'after'` the last before it. `resolved=False` is an amino acid or a nucleotide known by its name whose backbone was not found, as of a residue the file holds a few atoms of; its particles have none of the roles above. These are what viamd's tooltip of a residue lists, as a script writes them.
+A residue's roles are its ends, the residues with a free end of a strand: `'n_terminus'` and `'c_terminus'` an amino acid's free amino and carboxyl ends, `'5_terminus'` and `'3_terminus'` a nucleotide's free 5' and 3' ends, `'terminus'` either. A strand that goes on over a gap, residues missing from the file between two that the bonds do not join (the numbering skips them, and the two ends are within their reach), has no end there: the residues on either side have a `gap=`, `'before'` the first after it and `'after'` the last before it. `resolved=False` is an amino acid or a nucleotide known by its name whose backbone was not found, as of a residue the file holds a few atoms of; its particles have none of the roles above. These are what viamd's tooltip of a residue lists, as a script writes them.
 
 A residue of a protein backbone has its secondary structure in each frame, as DSSP assigns it from the frame's coordinates (md\_dssp\_compute): `'helix_alpha'`, `'helix_310'` and `'helix_pi'` the helices, `'sheet'` a strand of a ladder and `'bridge'` an isolated bridge, `'turn'`, `'bend'` and `'coil'` the rest. `'helix'` is any of the three helices, as `'covalent'` is a group of bonds, so `ss='helix' and not 'helix_pi'` is the alpha and 3-10 helices. A residue of no protein backbone, a water or a nucleotide, has none, so `ss=not 'helix'` never reaches it. The words are DSSP's states by name, not its letters. viamd's tooltip of a residue shows its `ss` of the coordinates shown, and the state the cartoon draws where that differs, as the cartoon smooths the states over frames.
 
@@ -403,7 +403,7 @@ A residue of a protein backbone has its secondary structure in each frame, as DS
 # on T
 ends   = residue(role='terminus')                          # -> set[4]: two strands, two ends each
 n_ends = residue(role='n_terminus')                        # -> set[2]
-gap_b  = residue(gap='before')                             # -> set[1]: chain B's strand goes on over its gap
+gap_b  = residue(gap='before')                             # -> set[1]: chain A's strand goes on over its gap
 sides  = residue(gap='before' or 'after')                  # -> set[2]: the residues on either side of it
 whole  = count(residue(resolved=True))                     # -> 865: every amino acid
 part_r = residue(resolved=False)                           # warning W0601: T has no unresolved residue
@@ -529,11 +529,11 @@ both   = residue(id=501)                                # -> set[2]: GTP in A, G
 p501   = particle(resid=501)                         # warning W0602: the merge would hide two chains
 wat    = residue(kind='water')                       # -> set[8]
 so4    = residue('SO4')                              # -> set[3]
-n_part = len(part)                                   # -> 17: two strands, six ligands, one ion, eight waters
-str_   = part(kind='polymer')                        # -> set[2]: chain B's strand goes on over its gap
-strand = polymer                                     # -> set[2]: the same strands, part narrowed to them
+n_part = len(part)                                   # -> 18: two strands in three segments, six ligands, one ion, eight waters
+str_   = part(kind='polymer')                        # -> set[3]: the segments; chain A's strand is two over its gap
+strand = polymer                                     # -> set[2]: the strands whole, each its segments
 sb     = polymer(chain='B')                          # -> set[1]
-second = polymer[1]                                  # -> set: chain B's strand; part[1] is a ligand
+second = polymer[1]                                  # -> set: chain B's strand; part[1] is chain A's second segment
 not_p  = polymer(kind='ligand')                      # error E0206: a ligand is not a polymer
 aro    = ring(kind='aromatic')                       # -> set[n]
 pl     = planarity(aro)                              # -> float[n] Å, frame: how far each is from flat, RMS
@@ -550,7 +550,7 @@ cut    = particle(name='CA', chain='A').residue      # -> set[433]: the same res
 flat   = ring(kind='flat')                           # error E0206
 lig    = part(kind='ligand')                         # -> set[6]: GTP, three SO4, GDP and VLB
 so4_p  = part('SO4')                                 # -> set[3]: named by their residues, as T gives no descriptions
-pep    = part('peptide')                             # -> set[2]: a strand by its kind
+pep    = part('peptide')                             # -> set[3]: the segments of the strands by their kind
 mol    = molecule(part(kind='peptide'))              # -> set[2]: the molecules the strands are in
 n_mol  = len(molecule)                               # -> 17
 first5 = residue[0:5]                                # -> set[5]

@@ -1540,16 +1540,19 @@ UTEST(vlx, response_vectors_chunked_are_read_through_hdf5) {
 // ---------------------------------------------------------------------------
 
 // The orbitals as read every way against 'ref', the whole matrix (num_mo x num_ao), when given; the whole read
-// otherwise. Returns the whole matrix (heap), for a caller to compare files with.
-static double* vlx_test_check_orbitals(int32_t* utest_result, const vlx_test_t* t, const double* ref) {
+// otherwise. Hands back the whole matrix (heap) in *out_whole, for a caller to compare files with; NULL when it could
+// not be read. A helper using utest's EXPECT_* must return void: the macros hold a bare 'return;'.
+static void vlx_test_check_orbitals(int32_t* utest_result, double** out_whole, const vlx_test_t* t, const double* ref) {
+	*out_whole = NULL;
 	const md_attribute_t* c = qm_test_attr(t, MD_STR_LIT("orbital/alpha/coefficient"));
 	if (!c || c->data != NULL || c->format.rank != 2) {
 		EXPECT_TRUE(c != NULL && c->data == NULL && c->format.rank == 2);
-		return NULL;
+		return;
 	}
 	const uint32_t nm = c->format.shape[0], na = c->format.shape[1];
 	const md_attributes_t* table = &t->sys.attributes;
 	double* whole = (double*)malloc(sizeof(double) * nm * na);
+	*out_whole = whole;
 	EXPECT_EQ(md_attribute_extract_f64(whole, (size_t)nm * na, table, c, md_attribute_slice_all(), md_unit_none()), (size_t)nm * na);
 	if (ref) {
 		EXPECT_EQ(0, memcmp(whole, ref, sizeof(double) * nm * na));
@@ -1578,7 +1581,6 @@ static double* vlx_test_check_orbitals(int32_t* utest_result, const vlx_test_t* 
 	// past the end: refused
 	EXPECT_EQ(0u, md_attribute_extract_f64(row, (size_t)2 * na, table, c, md_attribute_slice_rows(nm - 1, 2), md_unit_none()));
 	free(row);
-	return whole;
 }
 
 UTEST(vlx, orbitals_are_read_on_demand) {
@@ -1586,7 +1588,8 @@ UTEST(vlx, orbitals_are_read_on_demand) {
 	for (int f = 0; f < 3; ++f) {
 		vlx_test_t t = {0};
 		ASSERT_TRUE(vlx_test_load(&t, md_str_from_cstr(files[f]), MD_MEGABYTES(64)));
-		double* whole = vlx_test_check_orbitals(utest_result, &t, NULL);
+		double* whole = NULL;
+		vlx_test_check_orbitals(utest_result, &whole, &t, NULL);
 		EXPECT_TRUE(whole != NULL);
 		// a restricted calculation's beta orbitals are alpha's, by a second name
 		const md_attribute_t* b = qm_test_attr(&t, MD_STR_LIT("orbital/beta/coefficient"));
@@ -1602,8 +1605,9 @@ UTEST(vlx, orbitals_chunked_are_read_through_hdf5) {
 	ASSERT_TRUE(vlx_test_write_chunked_h5(plain_path, chunk_path, "scf/C_alpha"));
 	vlx_test_t plain = {0}, chunked = {0};
 	const bool loaded = vlx_test_load(&plain, plain_path, MD_MEGABYTES(16)) && vlx_test_load(&chunked, chunk_path, MD_MEGABYTES(16));
-	double* ref = loaded ? vlx_test_check_orbitals(utest_result, &plain, NULL) : NULL;
-	double* got = ref ? vlx_test_check_orbitals(utest_result, &chunked, ref) : NULL;
+	double* ref = NULL, *got = NULL;
+	if (loaded) vlx_test_check_orbitals(utest_result, &ref, &plain, NULL);
+	if (ref)    vlx_test_check_orbitals(utest_result, &got, &chunked, ref);
 	remove(chunk_path.ptr);
 	EXPECT_TRUE(loaded && ref && got);
 	free(ref);
@@ -1620,9 +1624,10 @@ UTEST(vlx, orbitals_follow_a_rewritten_file) {
 	ASSERT_TRUE(vlx_test_write_chunked_h5(plain_path, copy_path, "scf/S"));   // a copy, its orbitals as they were
 	vlx_test_t t = {0};
 	const bool loaded = vlx_test_load(&t, copy_path, MD_MEGABYTES(16));
-	double* before = loaded ? vlx_test_check_orbitals(utest_result, &t, NULL) : NULL;
+	double* before = NULL, *after = NULL;
+	if (loaded) vlx_test_check_orbitals(utest_result, &before, &t, NULL);
 	const bool rewritten = loaded && vlx_test_write_chunked_h5(plain_path, copy_path, "scf/C_alpha");
-	double* after = rewritten && before ? vlx_test_check_orbitals(utest_result, &t, before) : NULL;
+	if (rewritten && before) vlx_test_check_orbitals(utest_result, &after, &t, before);
 	remove(copy_path.ptr);
 	EXPECT_TRUE(loaded && rewritten && before && after);
 	free(before);
