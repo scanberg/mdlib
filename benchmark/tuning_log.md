@@ -18,6 +18,11 @@ side by side.
 | 3 | be5e8eb2 + patch | small_pixels: row and column of a candidate by a float divide and an exact correction, not integer / and % | - | p1 6.86 -> 6.67 (in the slow-clock period; about -0.15 at full clock?) | - | not run | not yet: small; to remeasure on power |
 | 4 | e7b74681 | small_prepare's pixel box: the exact rectangle moved by the jitter (jx, jy, in ViewData's pad words), not widened by max(jx, jy) on all sides | 14.90 -> 14.27 | p1 4.77 -> 4.20, p2 3.54 -> 3.52 | unchanged in kind (they drift run to run) | 80/82* | yes |
 
+| 5 | e7b74681 + patch | statistics (outside, faded, occluded, drawn) a byte each, one wave sum each to groupshared, one atomic a counter a group (between barriers; then after the pixel loop) | - | p1 4.19 -> 4.36; after the pixels 4.19 -> 4.29 | - | 80/82* | no: slower both ways. R1's 0.35 ms was not the atomics (see below) |
+| 6 | e7b74681 + patch | phase 2: the THIN fade (key, key's point, its attribute) only for spheres still drawn after the tests; outside or occluded the lane's outcome is the same | - | p2 3.50 -> 3.54 | faded 1.12M -> 0.78M, occluded up as much | render.fade_thin_hands_over fails | no |
+| 7 | e7b74681 + patch | the pixel loop reads the view from the argument buffer (constant) instead of the kernel's copy | - | p1 4.20 -> 4.19 | - | not run | no: no change |
+| 8 | (this commit) | change 3 again, on power | - | p1 4.20 -> 4.13, 4.26 -> 4.19, 4.18 -> 4.11 | - | 80/82* | yes |
+
 \* render.depth_only and render.mol_clusters_follow_the_solvent fail at cae175c3 already, the same way.
 
 ## Where raster_clusters_spheres' time goes (be5e8eb2)
@@ -50,3 +55,32 @@ the candidates.
   Xcode's pipeline statistics can tell.
 - xctrace's GPU counters instrument records only "RT Unit Active" without a template that names a
   counter set (Performance Limiters). That template has to be saved from Instruments' GUI.
+
+## Occupancy (on power, e7b74681)
+
+raster_clusters_spheres is latency-bound. More groupshared memory a group (an unused array, so
+fewer groups fit a core) slows it from a knee on. Below that knee something else, presumably
+registers, sets its occupancy:
+
+| groupshared a group | p1 | p2 |
+|---|---|---|
+| 2.6 KB (as it is) | 4.20 | 3.51 |
+| 4.6 KB | 4.22 | 3.51 |
+| 6.7 KB | 4.65 | 3.79 |
+| 8.8 KB | 6.00 | 4.88 |
+| 10.8 KB | 7.63 | 6.20 |
+
+The changes that only removed or added code moved its time more than their work would
+explain: R1 (no statistics) -0.35 ms, the fade off -0.13 / -0.26 ms, while changes 5 and 6
+added code that rarely runs and were slower. That fits a register count that sets the
+occupancy. Next: the register count and spills of raster_clusters_spheres from an Xcode
+capture, to see whether a register or two less would let more groups fit a core.
+
+## Pipeline (to discuss)
+
+raster1 and raster2 (0.46 + 0.72 ms on H1N1 with nothing drawn in hardware) are the loads, clears
+and stores of the four colour targets and depth at 2720 x 1340. That is about 32 B a pixel each
+way, bandwidth alone. An indirect draw with a count of 0 does not spare a pass those, and
+the CPU cannot know the lists are empty. Options: the pyramid built from vis64 and phase 1's
+hardware draws, so that raster1 needs no merge or colour; or one hardware pass after phase 2,
+with phase 1's hardware draws into depth alone.
