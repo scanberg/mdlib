@@ -4006,6 +4006,7 @@ groupshared float4 gs_a[64];        // a, radius
 groupshared float4 gs_b[64];        // b, kind
 groupshared uint4  gs_box[64];      // x0, y0, width, what the pixels' entries name (small_name)
 groupshared uint   gs_inc[64];      // inclusive prefix of the pixel counts
+groupshared float  gs_dn[64];       // the depth of its nearest point (Bounds.dnear): a pixel holding a nearer one is skipped
 
 // What a pixel's entry names (vis64's low 32 bits, but for a joint's end in
 // the top two): an index into the small list, or (bit 29) a block of
@@ -4121,6 +4122,9 @@ void small_pixels(ViewData v, uint gi, uint cnt, int W, uint64_t* vis64) {
         uint4 bx    = gs_box[e];
         uint  x     = bx.x + local % bx.z;
         uint  y     = bx.y + local / bx.z;
+        uint  pix   = y * uint(W) + x;
+        uint  held  = depth_words[2u * pix + 1u];      // a plain read: a stale value only costs work that changes nothing
+        if (held > asuint(gs_dn[e])) continue;         // nearer than any of it already there: no hit to find
         float4 ea   = gs_a[e];
         float4 eb   = gs_b[e];
         Ray   r = pixel_ray(v, float2(float(x), float(y)) + 0.5);
@@ -4144,8 +4148,7 @@ void small_pixels(ViewData v, uint gi, uint cnt, int W, uint64_t* vis64) {
                 if (ts >= 0.0 && ds > d) { d = ds; tag = k + 1u; }
             }
         }
-        uint pix = y * uint(W) + x;
-        if (depth_words[2u * pix + 1u] > asuint(d)) continue;      // nearer already there
+        if (held > asuint(d)) continue;                            // nearer already there
         if ((v.dbg_probe & 4u) != 0u) continue;                    // probe: no atomics
         atomic_max_u64(vis64 + pix, (uint64_t(asuint(d)) << 32) | uint64_t(bx.w | (tag << 30)));
     }
@@ -4176,15 +4179,21 @@ void raster_small(uint3 tid : SV_DispatchThreadID, uint gi : SV_GroupIndex) {
         uint idx = base + i;
         float4 ga = float4(0.0), gb = float4(0.0);
         uint4  box = uint4(0u, 0u, 1u, idx);
+        float  dn  = 1.0;
         if (i < n) {
             Elem  el = decode_work(a.batches, v.batch_count, small[idx]);
             Batch b  = batch_at(a.batches, el.slot);
             Geo   g  = element_geo(v, b, el.inst, el.e, fade_again(b, 0u));   // the visibility list
-            if (g.ok) cnt = small_prepare(v, b, g, geo_bounds(v, g), el.e, idx, W, H, ga, gb, box);
+            if (g.ok) {
+                Bounds bd = geo_bounds(v, g);
+                cnt = small_prepare(v, b, g, bd, el.e, idx, W, H, ga, gb, box);
+                dn  = bd.near_clip ? 1.0 : bd.dnear;
+            }
         }
         gs_a[gi]   = ga;
         gs_b[gi]   = gb;
         gs_box[gi] = box;
+        gs_dn[gi]  = dn;
         if (small_tiles(gi, cnt, W, H, ctiles, counters) && (v.dbg_probe & 2u) == 0u) small_pixels(v, gi, cnt, W, vis64);
     }
 }
@@ -4223,6 +4232,7 @@ void raster_clusters(uint3 gid : SV_GroupID, uint gi : SV_GroupIndex) {
         uint  cnt    = 0u;
         float4 ga = float4(0.0), gb = float4(0.0);
         uint4  box = uint4(0u, 0u, 1u, 0u);
+        float  dn  = 1.0;
         uint  role   = e < rng.y ? elem_role(v, L, ent, gi, phase) : ROLE_SKIP;
         bool  seen   = false;           // seen now, for its age in the set (element_pass)
         if (role != ROLE_SKIP) {
@@ -4243,7 +4253,10 @@ void raster_clusters(uint3 gid : SV_GroupID, uint gi : SV_GroupIndex) {
                 if (out == OUT_SMALL && b.kind == KIND_SPHERES && b.joint_slot != 0u && test_bit(b.joint_bits, inst * b.count + e)) out = OUT_HIDDEN;
                 seen = out != OUT_OCCLUDED && !bd.outside;
                 if (role == ROLE_TEST) out = OUT_NONE;      // phase 1 drew it
-                if (out == OUT_SMALL) cnt = small_prepare(v, b, g, bd, e, small_name_block(ci, gi), W, H, ga, gb, box);
+                if (out == OUT_SMALL) {
+                    cnt = small_prepare(v, b, g, bd, e, small_name_block(ci, gi), W, H, ga, gb, box);
+                    dn  = bd.near_clip ? 1.0 : bd.dnear;
+                }
             }
             if (role == ROLE_TEST && out != OUT_NONE) out = OUT_NONE;
         }
@@ -4255,6 +4268,7 @@ void raster_clusters(uint3 gid : SV_GroupID, uint gi : SV_GroupIndex) {
         gs_a[gi]   = ga;
         gs_b[gi]   = gb;
         gs_box[gi] = box;
+        gs_dn[gi]  = dn;
         if (small_tiles(gi, cnt, W, H, ctiles, counters) && (v.dbg_probe & 2u) == 0u) small_pixels(v, gi, cnt, W, vis64);    // a block tested alone: no pixels
     }
 }
