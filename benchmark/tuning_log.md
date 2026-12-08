@@ -36,6 +36,10 @@ side by side.
 | 17 | 02938665 | the per-element test back for drawing; the set keeps an occluded element when its wave of 32 has 4 or more seen | overview 13.48 -> 12.11, close-up 18.56 -> 18.65 (thresholds 8: 12.48 / 18.65, 16: 13.07 / 18.58) | - | - | 80/82* | yes |
 | 18 | 02938665 + patch | element_geo_k (spheres): the fade before the position, a faded element loading none | - | p1 3.50 -> 3.52, p2 2.53 -> 2.57 | - | not run | no |
 
+| 19 | 504729c3 | hardware spheres: the quad a triangle strip of 4 vertices, not a list of 6 (sphere_vs ran its whole set-up at each) | close-up 19.54 -> 16.94; overview 12.15 -> 12.10 | - | - | 80/82*, gpu_render all | yes |
+| 20 | 73f2d328 | sphere_fs reads cv_prev's columns from the arguments; 12 floats fewer a vertex | close-up 16.52 -> 15.18 | - | - | 80/82*, gpu_render all | yes |
+| 21 | (this commit) | the sphere's finished colour packed RGBA8 in a uint (exact: forward_matches_resolve colour 0 off); 3 floats fewer | close-up 15.14 -> 14.64 | - | - | 80/82*, gpu_render all | yes |
+
 \* render.depth_only and render.mol_clusters_follow_the_solvent fail at cae175c3 already, the same way.
 
 ## Where raster_clusters_spheres' time goes (be5e8eb2)
@@ -129,3 +133,12 @@ peak. Reordering it (change 18) does not lower it. The 16 B are common to all fo
 `--zoom` moves the camera toward the view's pivot, the capsid's centre on H1N1: above about 2 the
 camera is inside. `--zoom 2` is the close-up, just outside (0.41M spheres drawn in hardware, 0.2M in
 compute). There, the hardware spheres cost most of the frame (18.6 ms).
+
+## Hardware spheres (a first pass)
+
+On the M4 Pro a hardware sphere's cost follows from its vertex stage and how much it outputs, not from
+its fragments. sphere_fs declares [[depth(less)]] (early depth rejection is possible). The three
+changes above took the close-up (--zoom 2) from 19.54 to 14.64 ms. Left: 18 floats of output a
+vertex (pos, sph, idv, state, pcen, jit), and the vertex stage still runs a sphere's whole set-up 4
+times. Capsules (capsule_vs/fs) have the same cv_prev outputs and colour; H1N1 draws none, so they
+are untouched and unmeasured.
