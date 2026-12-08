@@ -218,7 +218,8 @@ typedef struct gpu_lists_t {
     md_gpu_addr_t hw2s;             /* the spline parts' sections (spline_records): SPLINE_SECTION float4 each */
     uint32_t      sect_cap, _spad;  /* sections hw2s holds */
     md_gpu_addr_t hw2f;             /* the boxes of the parts whose sections hw2s did not hold, as hw2g */
-    md_gpu_addr_t cr;               /* blocks of 64 elements of clusters small on screen, for raster_clusters (8 bytes) */
+    md_gpu_addr_t cr;               /* blocks of 64 spheres of clusters small on screen, for raster_clusters_spheres (16 bytes) */
+    md_gpu_addr_t crc;              /* and of capsules, for raster_clusters_capsules */
     md_gpu_addr_t vbits, vin, vout; /* the visible set (vis_mem): an age per cluster work item (4 bits); the last raster's list, this one's */
     md_gpu_addr_t vin_n, vout_n;    /* their counts, each followed by a grid of a thread an entry (uint4) */
     uint32_t      vis_cap, _vpad;   /* entries vin and vout each hold */
@@ -228,7 +229,7 @@ typedef struct gpu_lists_t {
 
 /* The lists (gpu_lists_t.caps; md_render.slang's L_*), in ensure_lists' order */
 enum { L_CVIS, L_CST, L_HW0, L_HW1, L_ST0, L_ST1, L_SMALL, L_HW2, L_ST2, L_HW3, L_ST3, L_HW2B, L_HW2G, L_TILES,
-       L_HW4, L_ST4, L_TR0, L_TR1, L_TR4, L_HW2F, L_CR, L_COUNT };
+       L_HW4, L_ST4, L_TR0, L_TR1, L_TR4, L_HW2F, L_CR, L_CRC, L_COUNT };
 
 /* counters[] (md_render.slang C_*) */
 enum {
@@ -264,10 +265,12 @@ enum {
     C_TRCMD = 856,                  /* their draws: spheres 856..859, capsules (indexed) 860..864, triangles 868..871 */
     C_CR1 = 872, C_CR2 = 873,       /* blocks of the clusters small on screen (Lists.cr): phase 1, 2 (with retests) */
     C_CRE1 = 874, C_CRE2 = 875,     /* their elements drawn: phase 1, 2 */
-    C_GRID_CR = 876,                /* raster_clusters' grid [phase - 1]: 876, 880 */
+    C_GRID_CR = 876,                /* raster_clusters_spheres' grid [phase - 1]: 876, 880 */
     C_VNEW = 884,                   /* this raster's visible set (vout), as asked for */
     C_VSET = 885,                   /* the last raster's, phase 1 drew from */
-    C_COUNT = 888,
+    C_CRC1 = 886, C_CRC2 = 887,     /* blocks of the clusters of capsules small on screen (Lists.crc): phase 1, 2 */
+    C_GRID_CRC = 888,               /* raster_clusters_capsules' grid [phase - 1]: 888, 892 */
+    C_COUNT = 896,
 };
 #define IMPLICIT_CLUSTER 64u
 #define CTR(v, i) ((v)->counters + (md_gpu_addr_t)(i) * 4u)
@@ -311,7 +314,7 @@ struct md_render {
     /* depth-only frames': no colour attachment (triangles: no fragment stage) */
     md_gpu_pipeline_t sphere_depth, capsule_depth, spline_depth, polygon_depth, triangle_depth, merge_depth;
     md_gpu_pipeline_t spline_full, spline_full_depth;   /* the parts without sections (hw2f): spline_full_fs */
-    md_gpu_kernel_t   k_resolve, k_mask_visible, k_export, k_pick, k_cull, k_finalize, k_raster_small, k_raster_clusters, k_hiz, k_refit, k_cull_clusters;
+    md_gpu_kernel_t   k_resolve, k_mask_visible, k_export, k_pick, k_cull, k_finalize, k_raster_small, k_raster_spheres, k_raster_capsules, k_hiz, k_refit, k_cull_clusters;
     md_gpu_kernel_t   k_joints, k_resolve_small;
     md_gpu_kernel_t   k_resolve_layers;
     /* the heavy twins (md_render.slang, kind_taken): run only for frames with splines or polygons */
@@ -449,8 +452,9 @@ md_render_ctx_t md_render_create(md_gpu_device_t device, const md_render_desc_t*
     kd = md_shader_md_render_resolve_layers_kernel(); r->k_resolve_layers = md_gpu_kernel_create(device, &kd);
     if (r->atomic_int64) {
         kd = md_shader_md_render_raster_small_kernel(); r->k_raster_small = md_gpu_kernel_create(device, &kd);
-        kd = md_shader_md_render_raster_clusters_kernel(); r->k_raster_clusters = md_gpu_kernel_create(device, &kd);
-        if (!r->k_raster_small || !r->k_raster_clusters) r->atomic_int64 = false;
+        kd = md_shader_md_render_raster_clusters_spheres_kernel();  r->k_raster_spheres  = md_gpu_kernel_create(device, &kd);
+        kd = md_shader_md_render_raster_clusters_capsules_kernel(); r->k_raster_capsules = md_gpu_kernel_create(device, &kd);
+        if (!r->k_raster_small || !r->k_raster_spheres || !r->k_raster_capsules) r->atomic_int64 = false;
     }
 
     if (!r->sphere_vis || !r->sphere_mask || !r->capsule_vis || !r->capsule_mask || !r->spline_vis || !r->spline_mask ||
@@ -510,7 +514,8 @@ void md_render_destroy(md_render_ctx_t r) {
     if (r->k_joints)       md_gpu_kernel_destroy(r->k_joints);
     if (r->k_resolve_small) md_gpu_kernel_destroy(r->k_resolve_small);
     if (r->k_raster_small) md_gpu_kernel_destroy(r->k_raster_small);
-    if (r->k_raster_clusters) md_gpu_kernel_destroy(r->k_raster_clusters);
+    if (r->k_raster_spheres)  md_gpu_kernel_destroy(r->k_raster_spheres);
+    if (r->k_raster_capsules) md_gpu_kernel_destroy(r->k_raster_capsules);
     if (r->k_hiz)          md_gpu_kernel_destroy(r->k_hiz);
     if (r->k_refit)        md_gpu_kernel_destroy(r->k_refit);
     if (r->k_cull_clusters) md_gpu_kernel_destroy(r->k_cull_clusters);
@@ -1710,6 +1715,7 @@ static void list_needs(uint64_t out[L_COUNT], const uint32_t* c) {
     out[L_TR4]   = c[C_TR + 2];
     out[L_HW2F]  = (uint64_t)c[C_HWSF1] + c[C_HWSF2];
     out[L_CR]    = (uint64_t)c[C_CR1] + c[C_CR2];
+    out[L_CRC]   = (uint64_t)c[C_CRC1] + c[C_CRC2];
 }
 
 /* The counts of the rasters whose stats have come back: the most each list
@@ -1792,14 +1798,15 @@ static bool ensure_lists(md_gpu_stream_t s, md_render_view_t v, const uint64_t w
     const uint64_t tiles = (uint64_t)((v->width + 7u) / 8u) * ((v->height + 7u) / 8u);
     /* the cull's entries: blocks, phase 1's and phase 2's retests of the same */
     const uint64_t worst[L_COUNT] = { 2u * blocks_all, blocks_all, work[0], work[1], work[0], work[1], tot, work[2], work[2], work[3], work[3], work[2], 16u * work[2],
-                                      (work[2] || work[3]) ? 2u * tiles : 0u, work[4], work[4], trw[0], trw[1], trw[2], 16u * work[2], compute ? 2u * blocks : 0u };
-    const uint32_t esize[L_COUNT] = { 16, 16, 4, 4, 4, 4, 4, 4, 4, 4, 4, 320, 4, 4, 4, 4, 4, 4, 4, 4, 16 };   /* SPLINE_RECORD float4; spline_pieces' 16 */
+                                      (work[2] || work[3]) ? 2u * tiles : 0u, work[4], work[4], trw[0], trw[1], trw[2], 16u * work[2], compute ? 2u * blocks : 0u,
+                                      compute ? 2u * blocks : 0u };
+    const uint32_t esize[L_COUNT] = { 16, 16, 4, 4, 4, 4, 4, 4, 4, 4, 4, 320, 4, 4, 4, 4, 4, 4, 4, 4, 16, 16 };   /* SPLINE_RECORD float4; spline_pieces' 16 */
     const uint64_t npx = (uint64_t)v->width * v->height;
     uint64_t sizes[L_COUNT], mx[L_COUNT];
     for (int i = 0; i < L_COUNT; ++i) {
         /* the compute raster names a pixel's element by its index in the small list (29 bits), or by its block's
-           in Lists.cr (23) and its lane (small_name_block) */
-        const uint64_t hard = i == L_SMALL ? 0x1FFFFFFFu : i == L_CR ? 0x7FFFFFu : 0xFFFFFFFEu;
+           (23) and its lane (small_name_block): a block of Lists.crc past Lists.cr and its spare, the two in 23 bits */
+        const uint64_t hard = i == L_SMALL ? 0x1FFFFFFFu : i == L_CR ? 0x6FFFFFu : i == L_CRC ? 0xFFFFEu : 0xFFFFFFFEu;
         sizes[i] = list_cap_for(worst[i], v->list_seen[i], esize[i], npx, hard, &mx[i]);
     }
     /* the tiles are the target's; the spline parts' records go with their list, sized for both */
@@ -1814,7 +1821,7 @@ static bool ensure_lists(md_gpu_stream_t s, md_render_view_t v, const uint64_t w
     uint32_t caps[L_COUNT];
     md_gpu_addr_t o = v->list_mem;
     md_gpu_addr_t* dst[L_COUNT] = { &l.cvis, &l.cst, &l.hw0, &l.hw1, &l.st0, &l.st1, &l.small, &l.hw2, &l.st2, &l.hw3, &l.st3, &l.hw2b, &l.hw2g, &l.tiles, &l.hw4, &l.st4,
-                                    &l.tr0, &l.tr1, &l.tr4, &l.hw2f, &l.cr };
+                                    &l.tr0, &l.tr1, &l.tr4, &l.hw2f, &l.cr, &l.crc };
     for (int i = 0; i < L_COUNT; ++i) {
         *dst[i] = o;
         o += align_addr((sizes[i] + 1) * esize[i]);
@@ -1987,8 +1994,9 @@ static bool run_raster_small(md_gpu_stream_t s, md_render_view_t v, uint32_t pha
     gpu_args_t a = base_args(v);
     a.mode = phase;
     if (!md_gpu_launch_indirect(s, v->r->k_raster_small, CTR(v, C_GRID_SMALL + (phase - 1) * 4), &a, sizeof(a))) return false;
-    /* the small clusters' blocks */
-    return md_gpu_launch_indirect(s, v->r->k_raster_clusters, CTR(v, C_GRID_CR + (phase - 1) * 4), &a, sizeof(a));
+    /* the small clusters' blocks: spheres', capsules' (each kernel of its kind alone: md_render.slang, raster_clusters_k) */
+    return md_gpu_launch_indirect(s, v->r->k_raster_spheres, CTR(v, C_GRID_CR + (phase - 1) * 4), &a, sizeof(a)) &&
+           md_gpu_launch_indirect(s, v->r->k_raster_capsules, CTR(v, C_GRID_CRC + (phase - 1) * 4), &a, sizeof(a));
 }
 
 /* Phase 1 clears; phase 2 adds. The compute raster's result goes in first, as
@@ -2233,8 +2241,8 @@ bool md_render_view_stats(md_render_view_t v, md_render_stats_t* out) {
     out->hardware[1] = c[C_HW2] + c[C_HW2 + 1] + c[C_HWS2] + c[C_HWP2] + c[C_HWT2];
     out->compute[0]  = c[C_SMALL1] + c[C_CRE1];
     out->compute[1]  = c[C_SMALL2] + c[C_CRE2];
-    out->blocks[0]   = c[C_CR1];
-    out->blocks[1]   = c[C_CR2];
+    out->blocks[0]   = c[C_CR1] + c[C_CRC1];
+    out->blocks[1]   = c[C_CR2] + c[C_CRC2];
     out->visible_set = c[C_VSET];
     out->clusters             = v->stats[best].clusters;
     out->clusters_expanded[0] = c[C_CVIS1];
@@ -2811,7 +2819,7 @@ bool md_render_debug_kernel_info(md_render_ctx_t r, uint32_t i, const char** nam
     if (!r) return false;
     const struct { const char* n; md_gpu_kernel_t k; } ks[] = {
         { "refit", r->k_refit }, { "cull_clusters", r->k_cull_clusters }, { "cull", r->k_cull }, { "finalize", r->k_finalize },
-        { "raster_small", r->k_raster_small }, { "raster_clusters", r->k_raster_clusters }, { "hiz", r->k_hiz }, { "resolve", r->k_resolve },
+        { "raster_small", r->k_raster_small }, { "raster_clusters_spheres", r->k_raster_spheres }, { "raster_clusters_capsules", r->k_raster_capsules }, { "hiz", r->k_hiz }, { "resolve", r->k_resolve },
         { "mask_visible", r->k_mask_visible }, { "export_targets", r->k_export }, { "pick", r->k_pick },
         { "refit_heavy", r->k_refit_heavy }, { "cull_heavy", r->k_cull_heavy }, { "resolve_heavy", r->k_resolve_heavy }, { "resolve_poly", r->k_resolve_poly }, { "spline_order", r->k_spline_order }, { "spline_records", r->k_spline_records }, { "spline_sections", r->k_spline_sections },
     };
