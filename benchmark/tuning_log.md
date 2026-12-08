@@ -30,6 +30,12 @@ side by side.
 | 12 | (this commit) | V3: the lists (vis64, cr, ctiles, counters) loaded at their use from the arguments, not held through the block | - | p1 4.10 -> 3.99 / 4.11 -> 4.00, p2 3.48 -> 3.40 / 3.50 -> 3.41 | - | 80/82* | yes. Registers: to read (Xcode) |
 | 13 | V3 + patch | V4: the Lists wrapper for elem_role / elem_age_write likewise | - | p1 4.00 -> 4.01, p2 3.41 -> 3.42 | - | not run | no |
 
+| 14 | 8e856e1f + patch | VC / VE again at 110 registers: the view from the arguments in the pixel loop / everywhere | - | p1 4.04 -> 4.01, 3.99 -> 4.01; p2 noise | - | not run | no |
+| 15 | 43a1023e | raster_clusters_k: no per-element pyramid test, every element of a kept cluster in the set | overview 13.50 -> 11.93; close-up (--zoom 2) 18.73 -> 20.37 | overview p1 3.98 -> 4.29, p2 3.40 -> 1.36 | overview: set 203k -> 103k blocks, clusters occluded 92k -> 197k; close-up: phase 1 compute 0.19M -> 1.87M | 80/82* | replaced by 17 |
+| 16 | 43a1023e + patch | element_pass: occluded hardware elements kept in the set (the same idea, for the hardware cull) | close-up 19.5 -> 25.5 | - | hardware 459k -> 843k a frame | not run | no: a hardware sphere costs ~12 ns hidden or not |
+| 17 | 02938665 | the per-element test back for drawing; the set keeps an occluded element when its wave of 32 has 4 or more seen | overview 13.48 -> 12.11, close-up 18.56 -> 18.65 (thresholds 8: 12.48 / 18.65, 16: 13.07 / 18.58) | - | - | 80/82* | yes |
+| 18 | 02938665 + patch | element_geo_k (spheres): the fade before the position, a faded element loading none | - | p1 3.50 -> 3.52, p2 2.53 -> 2.57 | - | not run | no |
+
 \* render.depth_only and render.mol_clusters_follow_the_solvent fail at cae175c3 already, the same way.
 
 ## Where raster_clusters_spheres' time goes (be5e8eb2)
@@ -110,3 +116,16 @@ block costs.
 __GPU_STATS_MD and __GPU_REMARKS_MD come out empty. There is no disassembler for agx3, and I found no
 option or AGC_* variable that prints the "[Performance Stats] ... Registers" line the plugin carries.
 Registers still come from Xcode.
+
+## Registers (Robin's readings, Xcode)
+
+raster_clusters_spheres: 126 and 16 B spilled at 1e7c741d; 110 and 16 B at c834102c (change 12). On
+c834102c with one part left out (diagnostic builds, wrong pictures): without the fade 98, without
+the pixel loop 112, without phase 2's pyramid test 118, all still 16 B spilled. The fade holds the
+peak. Reordering it (change 18) does not lower it. The 16 B are common to all four.
+
+## Views
+
+`--zoom` moves the camera toward the view's pivot, the capsid's centre on H1N1: above about 2 the
+camera is inside. `--zoom 2` is the close-up, just outside (0.41M spheres drawn in hardware, 0.2M in
+compute). There, the hardware spheres cost most of the frame (18.6 ms).
