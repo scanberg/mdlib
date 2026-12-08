@@ -26,6 +26,10 @@ side by side.
 | 9 | 1e7c741d + patch | statistics packed a byte each into one wave sum, the first lane's atomics (no groupshared) | - | p1 4.12 -> 4.11, p2 3.49 -> 3.53 (R1, none at all, on the same runs: p1 3.94, p2 3.32) | - | not run | no: the statistics' 0.35 ms is in having them at all, not in how they are counted |
 | 10 | 1e7c741d + patch | raster_clusters: G groups taking blocks in turn (finalize launches min(blocks, G), the kernel strides by G) in place of a group a block | - | G 4096: p1 4.13 -> 4.27; G 16384: p1 4.13 -> 4.17; p2 the same (quiet GPU) | - | not run | no: the launch limiter (below) is not lifted by fewer, longer groups |
 
+| 11 | 3838c9ba + patch | V1: hiz_occluded's level size in closed form (no loop) | - | p1 4.10 -> 4.12, p2 3.48 -> 3.45 | - | not run | no: within noise |
+| 12 | (this commit) | V3: the lists (vis64, cr, ctiles, counters) loaded at their use from the arguments, not held through the block | - | p1 4.10 -> 3.99 / 4.11 -> 4.00, p2 3.48 -> 3.40 / 3.50 -> 3.41 | - | 80/82* | yes. Registers: to read (Xcode) |
+| 13 | V3 + patch | V4: the Lists wrapper for elem_role / elem_age_write likewise | - | p1 4.00 -> 4.01, p2 3.41 -> 3.42 | - | not run | no |
+
 \* render.depth_only and render.mol_clusters_follow_the_solvent fail at cae175c3 already, the same way.
 
 ## Where raster_clusters_spheres' time goes (be5e8eb2)
@@ -98,3 +102,11 @@ Conditional Limiter 46% (67% of the ALU instructions are integer/conditional), A
 the launch limiter go together, and launching fewer groups that each take many blocks (change
 10) did not help. So the lever left is registers (occupancy) and the integer and control work a
 block costs.
+
+## Reading registers offline (tried, not found)
+
+`applegpu-nt -arch applegpu_g16s -platform_version macos 27.0 27.1 -N <pipelines.mtlp-json> <lib.metallib> -o out`
+(or `metal-tt`) makes the M4 Pro's native code offline. The Mach-O it holds has __GPU_METADATA, and
+__GPU_STATS_MD and __GPU_REMARKS_MD come out empty. There is no disassembler for agx3, and I found no
+option or AGC_* variable that prints the "[Performance Stats] ... Registers" line the plugin carries.
+Registers still come from Xcode.
