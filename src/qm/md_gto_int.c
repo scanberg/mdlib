@@ -8,6 +8,7 @@
 #include <core/md_hash.h>
 #include <core/md_log.h>
 #include <core/md_os.h>
+#include <core/md_parse.h>
 #include <core/md_grid.h>
 
 #include <math.h>
@@ -291,7 +292,7 @@ static void gto_int_hermite_E(gto_int_E_t E, int la, int lb, double p, double PA
 // which is what the opening criterion bounds.
 //
 // The tree: an octree over the gaussians' centres and the points, split at the centre of the
-// bounding box until a node holds GTO_INT_FAR_LEAF members (or cannot be split: all at one place,
+// bounding box until a node holds gto_int_far_leaf() members (or cannot be split: all at one place,
 // as the products of two primitives of one atom are). Breadth first, so that siblings are
 // contiguous and a parent comes before its children; the items are partitioned in place, so that
 // a node's members are one run of item[]. Leaves' multipoles are summed from their members and
@@ -301,7 +302,21 @@ static const double gto_int_far_T[MD_GTO_INT_MAX_ORDER + 1] = { 14.2, 17.8, 20.9
 // opening distance is where the first term left out, at most this (see gto_int_far_field_build)
 #define GTO_INT_FAR_TOL        1.0e-5
 #define GTO_INT_FAR_MIN_ORDER  6
-#define GTO_INT_FAR_LEAF       32
+// Leaves of up to 128 members: as accurate as any (the error estimate decides where a node's multipoles
+// stand for it, whatever its size), and on a def2-SVPD helicene 38% less memory than leaves of 32
+// (multipoles were half of it, a node per 7 gaussians) for no more work per point (3.52M vs 3.69M).
+// MD_GTO_INT_FAR_LEAF overrides it (8 - 4096), read once: TEMPORARY, to time 128 against 256 on devices.
+#define GTO_INT_FAR_LEAF       128u
+static uint32_t gto_int_far_leaf(void) {
+    static uint32_t leaf = 0;
+    if (!leaf) {
+        const char* e = md_os_env_get("MD_GTO_INT_FAR_LEAF");
+        const int64_t v = e ? md_parse_int(md_str_from_cstr(e)) : 0;
+        leaf = (v >= 8 && v <= 4096) ? (uint32_t)v : GTO_INT_FAR_LEAF;
+        if (e) MD_LOG_INFO("md_gto_int: the far field's leaves hold up to %u members (MD_GTO_INT_FAR_LEAF=%s)", leaf, e);
+    }
+    return leaf;
+}
 #define GTO_INT_FAR_MAX_DEPTH  32
 #define GTO_INT_FAR_STACK      (GTO_INT_FAR_MAX_DEPTH * 8 + 8)
 
@@ -420,7 +435,7 @@ static bool gto_int_far_field_build(md_gto_int_charges_t* q, double theta, md_al
         md_memcpy(nodes[ni].center, O, sizeof(O));
 
         const bool splittable = (hi[0] > lo[0] || hi[1] > lo[1] || hi[2] > lo[2]);
-        if (end - beg <= GTO_INT_FAR_LEAF || !splittable || depth[ni] >= GTO_INT_FAR_MAX_DEPTH) continue;
+        if (end - beg <= gto_int_far_leaf() || !splittable || depth[ni] >= GTO_INT_FAR_MAX_DEPTH) continue;
 
         // Partition into the octants about O (a stable counting sort), one child per non-empty one
         uint32_t count[8] = {0};

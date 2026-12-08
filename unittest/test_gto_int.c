@@ -1292,8 +1292,8 @@ UTEST(gto_int, benchmark) {
     t0 = md_tick_now();
     ASSERT_TRUE(md_gto_int_charges_init(&far, &cd, heap));
     const double t_far = md_tick_to_seconds(md_tick_now() - t0);
-    printf("  distribution: %u gaussians, built in %.2f s; with the far field (%u nodes) in %.2f s; work per point %llu, exactly %llu\n",
-           far.num_gaussians, t_exact, far.num_nodes, t_far,
+    printf("  distribution: %u gaussians, built in %.2f s; with the far field (%u nodes, %.1f gaussians a node) in %.2f s; work per point %llu, exactly %llu\n",
+           far.num_gaussians, t_exact, far.num_nodes, far.num_gaussians / (double)MD_MAX(far.num_nodes, 1u), t_far,
            (unsigned long long)md_gto_int_charges_work_per_point(&far), (unsigned long long)md_gto_int_charges_work_per_point(&exact));
 
     // the grid: the atoms' box and 6 bohr, 0.4 bohr voxels; the band: 2.5 - 4.5 bohr from the nearest atom
