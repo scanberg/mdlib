@@ -4259,14 +4259,12 @@ void raster_clusters_k<let K : int>(uint3 gid, uint gi) {
                                  : held(L.counters[C_CRC1], L.counters[C_CRC2], L.cap(L_CRC), phase);
     uint  nbase = K == K_SPHERES ? 0u : L.cap(L_CR) + 1u;
     int   W = int(v.viewport.x), H = int(v.viewport.y);
-    uint64_t* vis64    = L.vis64;
-    uint4*    cr       = K == K_SPHERES ? L.cr : L.crc;
-    uint*     ctiles   = L.ctiles;
-    uint*     counters = L.counters;
+    // the lists where they are used, from the arguments (constant): held through the
+    // block they were registers of their own (H1N1: the loop runs once a group)
     if (phase == 2u && (v.dbg_probe & 8u) != 0u) return;    // probe: no phase 2 here
     for (uint bi = gid.x; bi < hc.x; bi += 65535u) {   // uniform over the group
         uint  ci     = hc.y + bi;
-        uint4 ent    = cr[ci];
+        uint4 ent    = (K == K_SPHERES ? lists_at(MD_ARGS.lists).cr : lists_at(MD_ARGS.lists).crc)[ci];
         uint  slot   = (ent.y >> 20) - 1u;
         Batch b      = batch_at(a.batches, slot);
         uint  inst   = ent.x / max(b.cluster_count, 1u);
@@ -4305,15 +4303,19 @@ void raster_clusters_k<let K : int>(uint3 gid, uint gi) {
             if (role == ROLE_TEST && out != OUT_NONE) out = OUT_NONE;
         }
         if (phase == 2u && e < rng.y) elem_age_write(v, L, ent, gi, seen);
-        wave_count(counters + C_OUTSIDE,  out == OUT_OUTSIDE);
-        wave_count(counters + C_LOD,      out == OUT_LOD);
-        wave_count(counters + C_OCCLUDED, out == OUT_OCCLUDED);
-        wave_count(counters + (phase == 1u ? C_CRE1 : C_CRE2), out == OUT_SMALL);
+        {
+            uint* counters = lists_at(MD_ARGS.lists).counters;
+            wave_count(counters + C_OUTSIDE,  out == OUT_OUTSIDE);
+            wave_count(counters + C_LOD,      out == OUT_LOD);
+            wave_count(counters + C_OCCLUDED, out == OUT_OCCLUDED);
+            wave_count(counters + (phase == 1u ? C_CRE1 : C_CRE2), out == OUT_SMALL);
+        }
         gs_a[gi]   = ga;
         gs_b[gi]   = gb;
         gs_box[gi] = box;
         gs_dn[gi]  = dn;
-        if (small_tiles(gi, cnt, W, H, ctiles, counters) && (v.dbg_probe & 2u) == 0u) small_pixels<K>(v, gi, cnt, W, vis64);    // a block tested alone: no pixels
+        if (small_tiles(gi, cnt, W, H, lists_at(MD_ARGS.lists).ctiles, lists_at(MD_ARGS.lists).counters) && (v.dbg_probe & 2u) == 0u)
+            small_pixels<K>(v, gi, cnt, W, lists_at(MD_ARGS.lists).vis64);    // a block tested alone: no pixels
     }
 }
 
