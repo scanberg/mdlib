@@ -226,22 +226,26 @@ typedef struct md_mtl_prof_t {
     uint64_t ticks;                         /* counted: the GPU's timestamp ticks, seconds once calibrated */
     bool     counted;
     bool     skipped;                       /* not one of the sample (md_gpu_stream_profile_sample): handed over untimed */
+    bool     fenced;                        /* counted after a barrier (md_mtl_prof_barrier): from the later of its end and the start */
 } md_mtl_prof_t;
 
 /* Where the device samples timestamps at stage boundaries (Apple GPUs), each
-   operation is an encoder of its own in the stream's command buffer, its
-   start and end sampled into `samples` at 2 i and 2 i + 1 (record i), and no
-   submission of its own: the operations' times without the submissions'
-   cost. Elsewhere a submission each, timed by GPUStartTime and GPUEndTime. */
+   timed operation is an encoder of its own in the stream's command buffer, its
+   start and end sampled into `samples` at 3 i + 1 and 3 i + 2 (record i; 3 i
+   the end of its barrier, md_mtl_prof_barrier), and no submission of its own:
+   the operations' times without the submissions' cost. Elsewhere a submission
+   each, timed by GPUStartTime and GPUEndTime. */
 typedef struct md_mtl_prof_ring_t {
     int32_t       refs;                     /* __atomic */
     __unsafe_unretained id<MTLCounterSampleBuffer> samples;    /* nil: submissions */
+    __unsafe_unretained id<MTLBuffer> scratch;                 /* 4 bytes the barriers write */
     md_mtl_prof_t rec[MD_MTL_PROF_RING];
 } md_mtl_prof_ring_t;
 
 static void md_mtl_prof_release(md_mtl_prof_ring_t* r) {
     if (r && __atomic_sub_fetch(&r->refs, 1, __ATOMIC_ACQ_REL) == 0) {
         MD_MTL_RELEASE(r->samples);
+        MD_MTL_RELEASE(r->scratch);
         md_free(md_get_heap_allocator(), r, sizeof(*r));
     }
 }
@@ -254,6 +258,7 @@ typedef struct md_gpu_stream {
     bool                 prof_on;
     uint32_t             prof_tag;
     uint32_t             prof_one_in;     /* md_gpu_stream_profile_sample: about one operation in so many timed; 0, 1 all */
+    bool                 prof_fenced;     /* the open encoder's operation has its barrier (md_mtl_prof_barrier) */
     uint64_t             prof_head, prof_tail;     /* the records not taken */
     uint64_t             enc_samples;     /* the open (or last closed) encoder samples for record enc_samples - 1; 0 none */
     md_tick_t            cal_tick;        /* the timestamps' calibration: the CPU's tick and the GPU's timestamp */
@@ -888,8 +893,38 @@ static bool md_mtl_prof_needs_own(md_gpu_stream_t s) {
     return md_mtl_prof_counting(s) && s->enc_samples != s->prof_head + 1u;
 }
 
+/* The start sample of record prof_head; its end is the next, its barrier's the one before */
 static NSUInteger md_mtl_prof_sample(md_gpu_stream_t s) {
-    return 2u * (NSUInteger)(s->prof_head % MD_MTL_PROF_RING);
+    return 3u * (NSUInteger)(s->prof_head % MD_MTL_PROF_RING) + 1u;
+}
+
+/* Before a timed operation's encoder where most operations are not timed (md_gpu_stream_profile_sample): an
+   encoder that waits for everything before it and samples its end. The GPU starts an encoder while the one before
+   it still runs (M4: a timed hiz_reduce, its encoder after the untimed ones, 4.5 ms where it takes 0.01); from the
+   later of the barrier's end and its own start, the timed operation's time is its own work. Timing every operation,
+   each encoder before a timed one is itself timed, which waits as well. */
+static void md_mtl_prof_barrier(md_gpu_stream_t s) {
+    s->prof_fenced = false;
+    if (s->prof_one_in <= 1u || !s->prof->scratch) return;
+    if (@available(macOS 11.0, iOS 14.0, *)) {
+        @autoreleasepool {
+            MTLBlitPassDescriptor* bd = [MTLBlitPassDescriptor blitPassDescriptor];
+            MTLBlitPassSampleBufferAttachmentDescriptor* sa = bd.sampleBufferAttachments[0];
+            sa.sampleBuffer              = s->prof->samples;
+            sa.startOfEncoderSampleIndex = MTLCounterDontSample;
+            sa.endOfEncoderSampleIndex   = md_mtl_prof_sample(s) - 1u;
+            id<MTLBlitCommandEncoder> enc = [s->cmd blitCommandEncoderWithDescriptor:bd];
+            if (!enc) return;
+            if (s->fence_valid) [enc waitForFence:s->fence];
+            [enc fillBuffer:s->prof->scratch range:NSMakeRange(0, 4) value:0];
+            if (s->fence) {
+                [enc updateFence:s->fence];
+                s->fence_valid = true;
+            }
+            [enc endEncoding];
+            s->prof_fenced = true;
+        }
+    }
 }
 
 static id<MTLComputeCommandEncoder> md_mtl_compute_encoder(md_gpu_stream_t s) {
@@ -918,6 +953,7 @@ static id<MTLComputeCommandEncoder> md_mtl_compute_encoder(md_gpu_stream_t s) {
         id<MTLComputeCommandEncoder> enc = nil;
         s->enc_samples = 0;
         if (md_mtl_prof_counting(s)) {
+            md_mtl_prof_barrier(s);
             if (@available(macOS 11.0, iOS 14.0, *)) {
                 MTLComputePassDescriptor* pd = [MTLComputePassDescriptor computePassDescriptor];
                 pd.dispatchType = concurrent ? MTLDispatchTypeConcurrent : MTLDispatchTypeSerial;
@@ -949,6 +985,7 @@ static id<MTLBlitCommandEncoder> md_mtl_blit_encoder(md_gpu_stream_t s) {
         id<MTLBlitCommandEncoder> enc = nil;
         s->enc_samples = 0;
         if (md_mtl_prof_counting(s)) {
+            md_mtl_prof_barrier(s);
             if (@available(macOS 11.0, iOS 14.0, *)) {
                 MTLBlitPassDescriptor* bd = [MTLBlitPassDescriptor blitPassDescriptor];
                 MTLBlitPassSampleBufferAttachmentDescriptor* sa = bd.sampleBufferAttachments[0];
@@ -989,6 +1026,8 @@ static void md_mtl_prof_op(md_gpu_stream_t s, const char* name) {
     r->tag     = s->prof_tag;
     r->counted = counted;
     r->skipped = !selected;
+    r->fenced  = counted && s->prof_fenced;
+    s->prof_fenced = false;
     r->ticks   = 0;
     if (!selected) {
         /* not of the sample: named and counted, not timed, no encoder or submission of its own */
@@ -1008,12 +1047,16 @@ static void md_mtl_prof_op(md_gpu_stream_t s, const char* name) {
                 q->seconds = -1.0;
                 if (@available(macOS 11.0, iOS 14.0, *)) {
                     @autoreleasepool {
-                        NSData* d = [ring->samples resolveCounterRange:NSMakeRange(2u * i, 2u)];
-                        if (d && d.length >= 2u * sizeof(MTLCounterResultTimestamp)) {
-                            const MTLCounterResultTimestamp* ts = (const MTLCounterResultTimestamp*)d.bytes;
-                            if (ts[0].timestamp != MTLCounterErrorValue && ts[1].timestamp != MTLCounterErrorValue &&
-                                ts[1].timestamp >= ts[0].timestamp) {
-                                q->ticks   = ts[1].timestamp - ts[0].timestamp;
+                        /* its barrier's end (fenced), its start, its end */
+                        const NSUInteger k = q->fenced ? 0u : 1u;
+                        NSData* d = [ring->samples resolveCounterRange:NSMakeRange(3u * i + k, 3u - k)];
+                        if (d && d.length >= (3u - k) * sizeof(MTLCounterResultTimestamp)) {
+                            const MTLCounterResultTimestamp* rs = (const MTLCounterResultTimestamp*)d.bytes;
+                            const uint64_t tb = k ? MTLCounterErrorValue : rs[0].timestamp;
+                            const uint64_t t1 = rs[1u - k].timestamp, t2 = rs[2u - k].timestamp;
+                            const uint64_t t0 = tb != MTLCounterErrorValue && tb > t1 ? tb : t1;
+                            if (t1 != MTLCounterErrorValue && t2 != MTLCounterErrorValue && t2 >= t0) {
+                                q->ticks   = t2 - t0;
                                 q->seconds = 0.0;
                             }
                         }
@@ -1305,7 +1348,7 @@ static void md_mtl_prof_counters(md_gpu_stream_t s) {
             MTLCounterSampleBufferDescriptor* sd = [MTLCounterSampleBufferDescriptor new];
             sd.counterSet  = set;
             sd.storageMode = MTLStorageModeShared;
-            sd.sampleCount = 2u * MD_MTL_PROF_RING;
+            sd.sampleCount = 3u * MD_MTL_PROF_RING;
             NSError* err = nil;
             id<MTLCounterSampleBuffer> sb = [d newCounterSampleBufferWithDescriptor:sd error:&err];
             MD_MTL_DROP_NEW(sd);
@@ -1316,6 +1359,9 @@ static void md_mtl_prof_counters(md_gpu_stream_t s) {
             }
             MD_MTL_OWN(sb);
             s->prof->samples = sb;
+            id<MTLBuffer> scratch = [d newBufferWithLength:4 options:MTLResourceStorageModePrivate];
+            if (scratch) MD_MTL_OWN(scratch);
+            s->prof->scratch = scratch;
             MTLTimestamp cpu = 0, gpu = 0;
             [d sampleTimestamps:&cpu gpuTimestamp:&gpu];
             s->cal_tick    = md_tick_now();
@@ -3050,6 +3096,7 @@ bool md_gpu_render_begin(md_gpu_stream_t s, const md_gpu_render_desc_t* desc) {
         }
         s->enc_samples = 0;
         if (md_mtl_prof_counting(s)) {
+            md_mtl_prof_barrier(s);
             if (@available(macOS 11.0, iOS 14.0, *)) {
                 /* from the start of its vertex stage to the end of its fragment stage */
                 MTLRenderPassSampleBufferAttachmentDescriptor* sa = rp.sampleBufferAttachments[0];
