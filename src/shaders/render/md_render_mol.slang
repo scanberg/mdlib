@@ -123,7 +123,8 @@ struct Args {
     uint* lip_tubes;            // the sterols' slabs: per control point its point | flags
     uint* lip_side;             // the point its axis points at (UINT32_MAX: none)
     uint* lip_axis;             // float4: its axis (md_render's)
-    uint* res_offset;           // the residues' points: each one's first static point, [res_count + 1]
+    uint* res_offset;           // the residues' points: each one's first static point, [res_split + 1]; then the groups'
+                                // points' likewise, [res_count - res_split + 1]
     uint  stride;
     uint  n_mol;
     uint  cells;
@@ -168,7 +169,7 @@ struct Args {
     uint  vel_derive;           // sol_velocity: the velocities from the positions (velocity_dt)
     float vel_inv_dt;           // 1 / velocity_dt
     uint  vel_instance;         // the topology's instance: the stamp a last update's copy carries
-    uint  _vpad;
+    uint  res_split;            // the residues' points before the groups' (residues: res_offset's second array)
     uint* atom_point;           // sol_atom_point: per atom of the system, its point
 };
 MD_SHADER_ARGS(Args);
@@ -939,13 +940,13 @@ void derive(uint3 tid : SV_DispatchThreadID) {
     }
 }
 
-// The residues' points (md_render_mol_topo_t): each the centroid of its run
-// of static points, at their images nearest the first's where the update has
-// a cell (as derive), with the radius of the sphere of their volume as its
-// w: sqrt(5/3 Rg^2 + mean r^2), Rg the centres' radius of gyration, r the
-// points' radii (the caller's, or their types'); its velocity their mean.
-// Written after the derived points. A thread a residue: its points are
-// consecutive, and the next thread's follow them.
+// The residues' and groups' points (md_render_mol_topo_t): each the centroid
+// of its run of static points, at their images nearest the first's where the
+// update has a cell (as derive), with the radius of the sphere of their
+// projected area as its w (below; a ball's sqrt(5/3 Rg^2 + mean r^2), r the
+// points' radii, the caller's or their types'); its velocity their mean.
+// Written after the derived points. A thread a point: the residues' points
+// are consecutive, the groups' follow them.
 //
 // A sphere more than RES_SPREAD times that of n points packed (their rms
 // radius times the cube root of n) stands for no residue: what a file calls
@@ -967,14 +968,16 @@ void residues(uint3 tid : SV_DispatchThreadID) {
     cell.r  = float3(0.0);
     if (a.der_cell != 0u) cell = cell_p(a.der_cell == 1u ? a.fpar0 : a.fpar1);
     for (uint k = tid.x; k < n; k += grid_threads(n)) {
-        uint   p0  = a.res_offset[k], p1 = a.res_offset[k + 1u];
+        uint   j   = k < a.res_split ? k : k + 1u;     // the groups' offsets follow the residues' [res_split + 1]
+        uint   p0  = a.res_offset[j], p1 = a.res_offset[j + 1u];
         float3 ref = ld3(a.points, 4u * p0);
-        float3 s = float3(0.0), v = float3(0.0);
-        float  s2 = 0.0, r2 = 0.0;
+        float3 s = float3(0.0), v = float3(0.0), sd = float3(0.0), so = float3(0.0);
+        float  r2 = 0.0;
         for (uint p = p0; p < p1; ++p) {
             float3 d = mi(cell, ld3(a.points, 4u * p) - ref);
             s  += d;
-            s2 += dot(d, d);
+            sd += d * d;
+            so += d.xxy * d.yzz;
             uint  w = a.points[4u * p + 3u];
             uint  t = w;
             float r = a.has_radius != 0u ? asfloat(w) : (t < a.type_count ? asfloat(a.type_radius[t]) : 0.0);
@@ -986,7 +989,16 @@ void residues(uint3 tid : SV_DispatchThreadID) {
         }
         float  inv = 1.0 / float(max(p1 - p0, 1u));
         float3 m   = s * inv;
-        float  rad = sqrt(max(5.0 / 3.0 * (s2 * inv - dot(m, m)), 0.0) + r2 * inv);
+        // The sphere of the projected area of the atoms' ellipsoid, the
+        // atoms' radius in each axis: the ellipsoid of a uniform density with
+        // the covariance C + r^2/5 has the semi-axes a_i^2 = 5 l_i, its mean
+        // projection about pi sqrt((a^2b^2 + b^2c^2 + c^2a^2) / 3), from the
+        // second invariant of the covariance. A ball's is 5/3 tr(C) + r^2,
+        // an elongated piece's less than that, its area's.
+        float3 cd  = max(sd * inv - m * m, float3(0.0)) + r2 * inv / 5.0;
+        float3 co  = so * inv - m.xxy * m.yzz;
+        float  i2  = cd.x * cd.y + cd.x * cd.z + cd.y * cd.z - dot(co, co);
+        float  rad = sqrt(5.0 * sqrt(max(i2, 0.0) / 3.0));
         if (rad > RES_SPREAD * sqrt(r2 * inv) * pow(float(max(p1 - p0, 1u)), 1.0 / 3.0)) rad = 0.0;
         uint   q   = a.atom_count + a.der_count + k;
         store_point(a.points, q, asuint(ref + m), asuint(rad));

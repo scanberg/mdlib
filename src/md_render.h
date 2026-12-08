@@ -503,13 +503,15 @@ typedef struct md_render_color_t {
    md_render_stats_t.faded.
    Keyed (SPHERES and CAPSULES): `key` gives each point another point of the
    batch's that stands for it (a group's centroid for its members), and that
-   point decides its fade: its depth how far through the bands, its attribute
-   what THIN hashes. A group fades as one, and a batch of the stand-ins
-   themselves (unkeyed, over the same positions and attributes, with the same
-   instances) fading the other way across the same band draws exactly the
-   groups the keyed batch leaves out: a level of detail. A capsule is kept
-   while both its ends are (each by its own key), and SHRINK scales it by the
-   smaller of their factors. Clusters are dropped by the bounds of their
+   point decides its fade across `out`: its depth how far through the band,
+   its attribute what THIN hashes. Across `in` each point is its own. A
+   group fades out as one, and a batch of the stand-ins themselves (over the
+   same positions and attributes, with the same instances) fading in across
+   the same band draws exactly the groups the keyed batch leaves out: a level
+   of detail. A batch of stand-ins may itself be keyed to coarser ones across
+   its `out`: a level between two. A capsule is kept while both its ends are
+   (each by its own key), and SHRINK scales it by the smaller of their
+   factors. Clusters are dropped by the bounds of their
    visible elements: every key point must lie within them (a group's
    centroid does, when its whole group is in the cluster). */
 enum {

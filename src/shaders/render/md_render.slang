@@ -1142,12 +1142,20 @@ bool fade_keeps(float2 t, uint attr) {
     float h = float(fade_hash(attr) >> 8) * (1.0 / 16777216.0);
     return h >= t.x && h < t.y;
 }
+// ... the far band by one attribute, the near band by another (keyed: the key point's, the point's own)
+bool fade_keeps2(float2 t, uint attr_out, uint attr_in) {
+    float ho = float(fade_hash(attr_out) >> 8) * (1.0 / 16777216.0);
+    float hi = float(fade_hash(attr_in) >> 8) * (1.0 / 16777216.0);
+    return ho >= t.x && hi < t.y;
+}
 
-// Keyed (md_render_fade_t.key): the point that stands for point pi, whose
-// depth decides how far through the bands it is and whose attribute THIN
-// hashes; unkeyed, pi itself. Spheres take their depth here whether keyed or
-// not, so a keyed batch and one of the stand-ins themselves compute it with
-// the same instructions from the same position: the same t to the bit.
+// Keyed (md_render_fade_t.key): the point that stands for point pi in the
+// far band, whose depth decides how far through it pi is and whose attribute
+// THIN hashes there; unkeyed, pi itself. The near band is pi's own. Spheres
+// take their depths here whether keyed or not, so a keyed batch and one of
+// the stand-ins themselves compute them with the same instructions from the
+// same positions: the same t to the bit. (A level between two: in by its
+// own, out by its stand-in's.)
 // Whether a stage after the cull applies the fade again: for the state lists
 // (listed without it: the mask's raster drops the faded) always; for the
 // visibility lists only where it scales (SHRINK), as THIN only drops and the
@@ -1162,6 +1170,12 @@ uint fade_point(Batch b, uint pi) {
 }
 float fade_depth(ViewData v, Batch b, Mat T, uint kp) {
     return -mulp(M(v, view), mulp(T, load_pos(b, kp))).z;
+}
+// How far through its far band (by its key point kp) and its near band (by itself) point pi is
+float2 fade_ts_keyed(ViewData v, Batch b, Mat T, uint pi, uint kp) {
+    float2 tk = fade_ts(b, fade_depth(v, b, T, kp));
+    if (kp == pi || (b.flags & F_FADE_IN) == 0u) return tk;
+    return float2(tk.x, fade_ts(b, fade_depth(v, b, T, pi)).y);
 }
 
 // ---------------------------------------------------------------------------
@@ -1995,9 +2009,9 @@ Geo element_geo(ViewData v, Batch b, uint inst, uint e, bool fade) {
         g.b  = g.a;
         if (fade && (b.flags & F_FADE) != 0u && g.r > 0.0) {
             uint   kp = fade_point(b, pi);
-            float2 t  = fade_ts(b, fade_depth(v, b, T, kp));
+            float2 t  = fade_ts_keyed(v, b, T, pi, kp);
             if ((b.flags & F_FADE_SHRINK) != 0u) g.r *= fade_size(t);
-            g.faded = g.r <= 0.0 || ((b.flags & F_FADE_THIN) != 0u && !fade_keeps(t, attr_of(b, kp)));
+            g.faded = g.r <= 0.0 || ((b.flags & F_FADE_THIN) != 0u && !fade_keeps2(t, attr_of(b, kp), ai));
         }
     } else if (b.kind == KIND_CAPSULES) {
         uint p0 = point_of(b, e, 0u, 2u);
@@ -2021,10 +2035,10 @@ Geo element_geo(ViewData v, Batch b, uint inst, uint e, bool fade) {
         if (fade && (b.flags & F_FADE) != 0u && g.r > 0.0) {
             if ((b.flags & F_FADE_KEY) != 0u) {                  // each end by its own key
                 uint   k0 = fade_point(b, p0), k1 = fade_point(b, p1);
-                float2 t0 = fade_ts(b, fade_depth(v, b, T, k0));
-                float2 t1 = fade_ts(b, fade_depth(v, b, T, k1));
+                float2 t0 = fade_ts_keyed(v, b, T, p0, k0);
+                float2 t1 = fade_ts_keyed(v, b, T, p1, k1);
                 if ((b.flags & F_FADE_SHRINK) != 0u) g.r *= min(fade_size(t0), fade_size(t1));
-                g.faded = g.r <= 0.0 || ((b.flags & F_FADE_THIN) != 0u && !(fade_keeps(t0, attr_of(b, k0)) && fade_keeps(t1, attr_of(b, k1))));
+                g.faded = g.r <= 0.0 || ((b.flags & F_FADE_THIN) != 0u && !(fade_keeps2(t0, attr_of(b, k0), a0) && fade_keeps2(t1, attr_of(b, k1), a1)));
             } else {
                 float2 t = fade_ts(b, -0.5 * (g.a.z + g.b.z));  // the midpoint
                 if ((b.flags & F_FADE_SHRINK) != 0u) g.r *= fade_size(t);
@@ -5500,7 +5514,7 @@ Hit eval_hit<let SPL : int>(ViewData v, BatchData* batches, uint2 idv, float2 pi
         float3 cwp = mulp(Tp, lc - load_vel(b, pi) * v.dt);
         float3 c   = mulp(M(v, view), cw);
         float  rad = sphere_radius(b, pi) * s;
-        if ((b.flags & F_FADE) != 0u && (b.flags & F_FADE_SHRINK) != 0u) rad *= fade_size(fade_ts(b, fade_depth(v, b, T, fade_point(b, pi))));   // as element_geo
+        if ((b.flags & F_FADE) != 0u && (b.flags & F_FADE_SHRINK) != 0u) rad *= fade_size(fade_ts_keyed(v, b, T, pi, fade_point(b, pi)));   // as element_geo
         float  t   = sphere_hit(r, c, rad, true);
         h.p_view   = r.o + r.d * t;
         h.n_view   = normalize(h.p_view - c);
@@ -5530,7 +5544,7 @@ Hit eval_hit<let SPL : int>(ViewData v, BatchData* batches, uint2 idv, float2 pi
         bool   dashed = (b.flags & F_DASHED) != 0u && dash_trim(b, p0, p1, s, rad, qa, qb);
         if ((b.flags & F_FADE) != 0u && (b.flags & F_FADE_SHRINK) != 0u) {     // as element_geo
             if ((b.flags & F_FADE_KEY) != 0u)
-                rad *= min(fade_size(fade_ts(b, fade_depth(v, b, T, fade_point(b, p0)))), fade_size(fade_ts(b, fade_depth(v, b, T, fade_point(b, p1)))));
+                rad *= min(fade_size(fade_ts_keyed(v, b, T, p0, fade_point(b, p0))), fade_size(fade_ts_keyed(v, b, T, p1, fade_point(b, p1))));
             else
                 rad *= fade_size(fade_ts(b, -0.5 * (qa.z + qb.z)));
         }

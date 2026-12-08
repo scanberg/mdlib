@@ -22,6 +22,7 @@
 
 /* The bonds' groups are the kinds' three bits (MD_RENDER_MOL_BOND_KIND) */
 _Static_assert(MD_BOND_FLAG_KIND_MASK == (MD_RENDER_MOL_BOND_KIND_COUNT - 1) << 5, "md_bond_kind_t is no longer bits 5-7");
+_Static_assert(MD_RENDER_MOL_PART_GROUPS < MD_RENDER_MOL_PART_HALF, "the parts run into PART_HALF");
 #define COVALENT MD_RENDER_MOL_BOND_KIND(MD_BOND_KIND_COVALENT)
 
 /* md_gl's BOND DASHES, and the ionic and halogen bonds between them */
@@ -41,6 +42,7 @@ static uint64_t align256(uint64_t x) { return (x + 255u) & ~(uint64_t)255u; }
 #define CLUSTER     64u     /* atoms or bonds per static cluster, at most       */
 #define RESIDUE_PIECE_SPLIT 16u /* a residue of more heavy atoms (or beads) than this is cut into pieces, a point each, */
 #define RESIDUE_PIECE_HEAVY 10u /* ... of at most this many (an amino acid's 4 to 14 stay whole) */
+#define GROUP_POINTS 8u         /* residue points a group point stands for, at most (the level after them) */
 #define CELL_ATOMS  48u     /* grid capacity: one cell per this many small atoms (the
                                kernels aim at 64 per cell, so about 3/4 are used) */
 
@@ -53,7 +55,7 @@ typedef struct topo_layout_t {
     uint64_t backbone_index, backbone_segment, backbone_carbonyl, backbone_chain;
     uint64_t nucleic_index, nucleic_segment, nucleic_face;
     uint64_t derived_offset, derived_member, derived_weight, derived_radius;
-    uint64_t residue_point_offset, residue_point_residue, residue_cluster_offset, residue_key;
+    uint64_t residue_point_offset, residue_point_residue, residue_cluster_offset, residue_key, group_cluster_offset, group_key;
     uint64_t ring_points[MD_RENDER_MOL_RING_SIZES], ring_segment[MD_RENDER_MOL_RING_SIZES], stick_points, stick_segment;
     uint64_t gap_points, gap_residue;
     uint64_t single_bonds;
@@ -494,7 +496,7 @@ static dyn_layout_t dyn_layout(uint32_t n_sys, uint32_t n_atoms, uint32_t n_smal
 }
 
 static dyn_layout_t dyn_of(const md_render_mol_topo_t* t) {
-    return dyn_layout(t->atom_count, t->point_count, t->small_atom_count, t->small_molecule_count, t->small_bond_count, t->grid_cells, t->backbone_count, t->nucleic_count, t->derived_count, t->orders.order_count[0], t->orders.partner_count, t->lipid_tube_count[2], t->residue_point_count);
+    return dyn_layout(t->atom_count, t->point_count, t->small_atom_count, t->small_molecule_count, t->small_bond_count, t->grid_cells, t->backbone_count, t->nucleic_count, t->derived_count, t->orders.order_count[0], t->orders.partner_count, t->lipid_tube_count[2], t->residue_point_count + t->group_point_count);
 }
 
 /* The frames block: each slot's parameters (32 words), the slots' frames
@@ -1128,7 +1130,8 @@ bool md_render_mol_plan(md_render_mol_plan_t* out, const md_system_t* sys, const
     uint32_t* rp_atom = md_temp_alloc(temp, ((size_t)static_atoms + 1) * 4u);
     uint32_t* rp_key  = md_temp_alloc(temp, ((size_t)static_atoms + 1) * 4u);
     uint32_t* rc_off  = md_temp_alloc(temp, ((size_t)static_atoms + 2) * 4u);
-    if (!res_of || !rp_off || !rp_res || !rp_atom || !rp_key || !rc_off) return false;
+    int32_t*  rc_mv   = md_temp_alloc(temp, ((size_t)static_atoms + 2) * 4u);     /* a residue cluster's molecule */
+    if (!res_of || !rp_off || !rp_res || !rp_atom || !rp_key || !rc_off || !rc_mv) return false;
     for (uint32_t i = 0; i < n; ++i) res_of[i] = UINT32_MAX;
     for (size_t r = 0; r < R->count; ++r) {
         uint32_t e = R->atom_offset[r + 1] < n ? R->atom_offset[r + 1] : n;
@@ -1211,7 +1214,7 @@ bool md_render_mol_plan(md_render_mol_plan_t* out, const md_system_t* sys, const
                 }
                 const uint32_t rep = ca != UINT32_MAX ? ca : carbon != UINT32_MAX ? carbon : heavy != UINT32_MAX ? heavy : order[k];
                 const int32_t mol = mol_of[order[k]];
-                if (mol != rc_mol || rc_fill == CLUSTER) { rc_off[n_rc++] = n_rp; rc_fill = 0; rc_mol = mol; }
+                if (mol != rc_mol || rc_fill == CLUSTER) { rc_mv[n_rc] = mol; rc_off[n_rc++] = n_rp; rc_fill = 0; rc_mol = mol; }
                 rc_fill++;
                 for (uint32_t j = k; j < e; ++j) rp_key[j] = n_rp;     /* plus the first residue point, below */
                 rp_off[n_rp]  = k;
@@ -1227,6 +1230,43 @@ bool md_render_mol_plan(md_render_mol_plan_t* out, const md_system_t* sys, const
     if (2u * n_rp > static_atoms) { n_rp = n_rc = 0; rp_off[0] = rc_off[0] = 0; }    /* hardly fewer than the atoms: none */
     T->residue_point_count   = n_rp;
     T->residue_cluster_count = n_rc;
+
+    /* The groups' points, the level after the residues': each residue
+       cluster's points (consecutive, of one molecule) in runs of up to
+       GROUP_POINTS, about equal, a point each over their atoms (consecutive
+       too: the runs' of their residue points). A group never crosses a
+       residue cluster, so a residue point's group point lies within its
+       cluster's bounds (md_render_fade_t.key). Their clusters: the groups of
+       consecutive residue clusters of a molecule, up to CLUSTER. gp_key
+       gives each residue point its group's. */
+    uint32_t* gp_off   = md_temp_alloc(temp, ((size_t)n_rp + 2) * 4u);     /* first static point (atom offset) */
+    uint32_t* gp_first = md_temp_alloc(temp, ((size_t)n_rp + 2) * 4u);     /* first residue point */
+    uint32_t* gp_key   = md_temp_alloc(temp, ((size_t)n_rp + 1) * 4u);
+    uint32_t* gc_off   = md_temp_alloc(temp, ((size_t)n_rc + 2) * 4u);
+    if (!gp_off || !gp_first || !gp_key || !gc_off) return false;
+    uint32_t n_gp = 0, n_gc = 0;
+    {
+        int32_t  gc_mol = -2;
+        uint32_t gc_fill = 0;
+        for (uint32_t c = 0; c < n_rc; ++c) {
+            const uint32_t a = rc_off[c], m = rc_off[c + 1] - a, ng = (m + GROUP_POINTS - 1u) / GROUP_POINTS;
+            if (rc_mv[c] != gc_mol || gc_fill + ng > CLUSTER) { gc_off[n_gc++] = n_gp; gc_fill = 0; gc_mol = rc_mv[c]; }
+            gc_fill += ng;
+            for (uint32_t g = 0; g < ng; ++g) {
+                const uint32_t s0 = a + m * g / ng, s1 = a + m * (g + 1u) / ng;
+                gp_first[n_gp] = s0;
+                gp_off[n_gp]   = rp_off[s0];
+                for (uint32_t r = s0; r < s1; ++r) gp_key[r] = n_gp;
+                n_gp++;
+            }
+        }
+        gp_off[n_gp]   = rp_off[n_rp];
+        gp_first[n_gp] = n_rp;
+        gc_off[n_gc]   = n_gp;
+    }
+    if (2u * n_gp > n_rp) { n_gp = n_gc = 0; gp_off[0] = rp_off[n_rp]; gc_off[0] = 0; }      /* hardly fewer than the residues': none */
+    T->group_point_count   = n_gp;
+    T->group_cluster_count = n_gc;
 
     /* Small molecules: their atoms by molecule (slot order, the first is the
        one the grid places), and their covalent bonds */
@@ -1767,7 +1807,7 @@ bool md_render_mol_plan(md_render_mol_plan_t* out, const md_system_t* sys, const
     L.state               = o; o = align256(o + 4u);            /* the regroups' count: word 0 */
     L.atom_type           = o; o = align256(o + ((uint64_t)n + 1) / 2 * 4u);
     L.type_radius         = o; o = align256(o + ((uint64_t)sys->atom.type.count + 1) * 4u);
-    L.atom_order          = o; o = align256(o + ((uint64_t)n_res + n_der + n_rp) * 4u);
+    L.atom_order          = o; o = align256(o + ((uint64_t)n_res + n_der + n_rp + n_gp) * 4u);
     L.point_type          = o; o = align256(o + (uint64_t)n_res * 4u);
     L.mixed_point         = o; o = align256(o + (uint64_t)n * 4u);
     const uint32_t rwords = (n + 31) / 32;
@@ -1804,10 +1844,12 @@ bool md_render_mol_plan(md_render_mol_plan_t* out, const md_system_t* sys, const
     L.derived_member      = o; o = align256(o + (uint64_t)n_dmem * 4u);
     L.derived_weight      = o; o = align256(o + (uint64_t)n_dmem * 4u);
     L.derived_radius      = o; o = align256(o + (uint64_t)n_der * 4u);
-    L.residue_point_offset   = o; o = align256(o + ((uint64_t)n_rp + 1u) * 4u);
-    L.residue_point_residue  = o; o = align256(o + (uint64_t)n_rp * 4u);
+    L.residue_point_offset   = o; o = align256(o + ((uint64_t)n_rp + 1u + n_gp + 1u) * 4u);    /* the groups' after */
+    L.residue_point_residue  = o; o = align256(o + ((uint64_t)n_rp + n_gp) * 4u);
     L.residue_cluster_offset = o; o = align256(o + ((uint64_t)n_rc + 1u) * 4u);
     L.residue_key            = o; o = align256(o + (n_rp ? (uint64_t)static_atoms * 4u : 0u));
+    L.group_cluster_offset   = o; o = align256(o + ((uint64_t)n_gc + 1u) * 4u);
+    L.group_key              = o; o = align256(o + (n_gp ? (uint64_t)n_rp * 4u : 0u));
     L.small_tables = o; o += small_mols ? SL.size : 0;
     L.size = o ? o : 256;
 
@@ -1830,6 +1872,19 @@ bool md_render_mol_plan(md_render_mol_plan_t* out, const md_system_t* sys, const
     if (n_rp) {
         uint32_t* key = (uint32_t*)(img + L.residue_key);       /* the residue's point: after the atoms' and the derived */
         for (uint32_t k = 0; k < static_atoms; ++k) key[k] = n_res + n_der + rp_key[k];
+    }
+    memcpy(img + L.group_cluster_offset, gc_off, ((size_t)n_gc + 1u) * 4u);
+    if (n_gp) {
+        /* the groups' points after the residues': their atom (their first residue point's), their offsets
+           after the residues' (the update's kernel reads them on, res_split), their residue (their first's) */
+        uint32_t* ord = (uint32_t*)(img + L.atom_order) + n_res + n_der + n_rp;
+        uint32_t* off = (uint32_t*)(img + L.residue_point_offset) + n_rp + 1u;
+        uint32_t* rr  = (uint32_t*)(img + L.residue_point_residue) + n_rp;
+        for (uint32_t g = 0; g < n_gp; ++g) { ord[g] = rp_atom[gp_first[g]]; rr[g] = rp_res[gp_first[g]]; }
+        memcpy(off, gp_off, ((size_t)n_gp + 1u) * 4u);
+        /* each residue point's group point, as the residues' batch indexes its points (from its first): after them */
+        uint32_t* key = (uint32_t*)(img + L.group_key);
+        for (uint32_t k = 0; k < n_rp; ++k) key[k] = n_rp + gp_key[k];
     }
     {
         /* each point's type (and flags: none yet), in point order: what the
@@ -1933,8 +1988,8 @@ bool md_render_mol_plan(md_render_mol_plan_t* out, const md_system_t* sys, const
     }
 
     T->size                = L.size;
-    T->dynamic_size           = dyn_layout(n, n_res, small_atoms, small_mols, small_bonds, cells, n_cp, n_na, n_der, oh.n_ord[0], oh.n_prt, n_slab, n_rp).size;
-    T->dynamic_size_velocity  = dyn_layout(n, n_res, small_atoms, small_mols, small_bonds, cells, n_cp, n_na, n_der, oh.n_ord[0], oh.n_prt, n_slab, n_rp).size_velocity;
+    T->dynamic_size           = dyn_layout(n, n_res, small_atoms, small_mols, small_bonds, cells, n_cp, n_na, n_der, oh.n_ord[0], oh.n_prt, n_slab, n_rp + n_gp).size;
+    T->dynamic_size_velocity  = dyn_layout(n, n_res, small_atoms, small_mols, small_bonds, cells, n_cp, n_na, n_der, oh.n_ord[0], oh.n_prt, n_slab, n_rp + n_gp).size_velocity;
     T->resident            = L.resident;
     T->regroups            = L.state;
     T->atom_type           = L.atom_type;
@@ -1974,6 +2029,8 @@ bool md_render_mol_plan(md_render_mol_plan_t* out, const md_system_t* sys, const
     T->residue_point_residue  = L.residue_point_residue;
     T->residue_cluster_offset = L.residue_cluster_offset;
     T->residue_key            = L.residue_key;
+    T->group_cluster_offset   = L.group_cluster_offset;
+    T->group_key              = L.group_key;
     T->small_tables        = small_mols ? L.small_tables : 0;
     #undef RES
     #undef BA
@@ -2034,6 +2091,8 @@ bool md_render_mol_write(md_gpu_stream_t s, md_render_mol_topo_t* out, const md_
     out->residue_point_residue  = base + plan->layout.residue_point_residue;
     out->residue_cluster_offset = base + plan->layout.residue_cluster_offset;
     out->residue_key            = base + plan->layout.residue_key;
+    out->group_cluster_offset   = base + plan->layout.group_cluster_offset;
+    out->group_key              = base + plan->layout.group_key;
     out->small_tables        = plan->layout.small_molecule_count ? base + plan->layout.small_tables : 0;
     if (content) content[MD_RENDER_CONTENT_GEOMETRY]++;
     return true;
@@ -2274,7 +2333,7 @@ typedef struct gpu_mol_args_t {
     uint32_t dbg, na_count, der_count, der_cell, ord_count, prt_count, lip_count, res_count;
     uint32_t vel_derive;
     float    vel_inv_dt;
-    uint32_t vel_instance, _vpad;
+    uint32_t vel_instance, res_split;
     md_gpu_addr_t atom_point;
 } gpu_mol_args_t;
 _Static_assert(sizeof(gpu_mol_args_t) == 67 * 8 + 52 * 4, "gpu_mol_args_t mirrors Args");
@@ -2431,7 +2490,8 @@ static void base_args(gpu_mol_args_t* a, const md_render_mol_topo_t* topo, md_gp
     a->der_radius          = topo->derived_radius;
     a->der_count           = topo->derived_count;
     a->res_offset          = topo->residue_point_offset;
-    a->res_count           = topo->residue_point_count;
+    a->res_count           = topo->residue_point_count + topo->group_point_count;
+    a->res_split           = topo->residue_point_count;
     a->ord_points          = topo->orders.order_atoms;
     a->ord_ref             = topo->orders.order_ref;
     a->ord_count           = topo->orders.order_count[0];
@@ -2646,7 +2706,7 @@ static bool update_impl(md_render_mol_ctx_t r, md_gpu_stream_t s, const md_rende
             a.der_cell = 1u;
         }
         if (topo->derived_count)       ok = launch(s, r->k_derive, groups_for(topo->derived_count, 64), &a, hook, user, "derived");
-        if (ok && topo->residue_point_count) ok = launch(s, r->k_residues, groups_for(topo->residue_point_count, 64), &a, hook, user, "residues");
+        if (ok && topo->residue_point_count) ok = launch(s, r->k_residues, groups_for(topo->residue_point_count + topo->group_point_count, 64), &a, hook, user, "residues");
     }
     if (ok && topo->backbone_count) {
         /* The backbone's axes, from the copy just gathered; whether each is
@@ -3157,7 +3217,7 @@ static md_render_points_t atom_points(const md_render_mol_topo_t* topo, md_gpu_a
     const dyn_layout_t D = dyn_of(topo);
     md_render_points_t p;
     memset(&p, 0, sizeof(p));
-    p.count           = topo->point_count + topo->derived_count + topo->residue_point_count;
+    p.count           = topo->point_count + topo->derived_count + topo->residue_point_count + topo->group_point_count;
     p.position        = dynamic + D.points;
     p.stride          = 16;
     p.radius          = dynamic + D.points + 12;
@@ -3383,7 +3443,7 @@ static uint32_t emit_batches(const md_render_mol_topo_t* topo, md_gpu_addr_t dyn
     base.fade            = rep->fade;
     base.fade.key        = 0;                   /* keys are the topology's (spacefill's residues) */
 
-    bool  spheres = false, sticks = false, residues = false;   /* residues: spacefill's level of detail */
+    bool  spheres = false, sticks = false, residues = false, groups = false;   /* spacefill's levels of detail */
     float sphere_scale = 0.0f, sphere_add = 0.0f, stick_radius = 0.0f, spread = 0.0f;   /* spread: the multiple bonds' (0: none) */
     md_render_sphere_style_t dash_ends = { 0.0f, 0.0f };     /* the spheres the dashes run between */
     uint32_t kinds = rep->bond_kinds;
@@ -3422,11 +3482,19 @@ static uint32_t emit_batches(const md_render_mol_topo_t* topo, md_gpu_addr_t dyn
             MD_LOG_ERROR("md_render_mol: spacefill with residues fades by THIN only");
             return 0;
         }
-        if (rep->fade.mode && ((rep->fade.in[0] > 0.0f && rep->fade.in[1] < band[0]) || (rep->fade.out[0] > 0.0f && band[1] < rep->fade.out[0]))) {
-            MD_LOG_ERROR("md_render_mol: spacefill's residues band must lie between its fade's `in` and `out` bands");
+        const float* gband = rep->params.spacefill.groups;
+        const bool   gset  = gband[0] != 0.0f || gband[1] != 0.0f;
+        if (gset && !(gband[0] > gband[1] && gband[1] > 0.0f && gband[0] <= band[1])) {
+            MD_LOG_ERROR("md_render_mol: spacefill's groups band is {start, end} with residues' end >= start > end > 0 (got {%g, %g})", gband[0], gband[1]);
+            return 0;
+        }
+        const float last = gset ? gband[1] : band[1];
+        if (rep->fade.mode && ((rep->fade.in[0] > 0.0f && rep->fade.in[1] < band[0]) || (rep->fade.out[0] > 0.0f && last < rep->fade.out[0]))) {
+            MD_LOG_ERROR("md_render_mol: spacefill's residues (and groups) bands must lie between its fade's `in` and `out` bands");
             return 0;
         }
         residues = topo->residue_point_count != 0;
+        groups   = residues && gset && topo->group_point_count != 0;
         break;
     }
     case MD_RENDER_MOL_REP_LICORICE:
@@ -3706,7 +3774,25 @@ static uint32_t emit_batches(const md_render_mol_topo_t* topo, md_gpu_addr_t dyn
             br.fade = b.fade;                          /* the representation's `out` */
             br.fade.mode = MD_RENDER_FADE_THIN;
             memcpy(br.fade.in, rep->params.spacefill.residues, sizeof(br.fade.in));
-            put(out, cap, &n, &br);
+            if (groups) {
+                /* the groups' level: the residues' spheres keyed by their group's point thinning out across its band
+                   (each by its own across theirs), the groups' spheres, a batch over the tail after them, thinning
+                   in across it, the representation's `out` on them */
+                md_render_batch_t bg = br;
+                bg.key   = (rep->key << 8) | MD_RENDER_MOL_PART_GROUPS;
+                bg.count = topo->group_point_count;
+                bg.id    = topo->residue_point_residue + (md_gpu_addr_t)topo->residue_point_count * 4u;
+                move_points(&bg.points, topo->residue_point_count);
+                bg.cluster_offset = topo->group_cluster_offset;
+                bg.cluster_count  = topo->group_cluster_count;
+                memcpy(bg.fade.in, rep->params.spacefill.groups, sizeof(bg.fade.in));
+                memcpy(br.fade.out, rep->params.spacefill.groups, sizeof(br.fade.out));
+                br.fade.key = topo->group_key;
+                put(out, cap, &n, &br);
+                put(out, cap, &n, &bg);
+            } else {
+                put(out, cap, &n, &br);
+            }
         }
     }
     return n;
@@ -3782,7 +3868,7 @@ bool md_render_mol_decode_pick(const md_render_pick_t* pick, md_render_mol_hit_t
         hit->atom = pick->attr;
         return true;
     }
-    if (part == MD_RENDER_MOL_PART_RESIDUES && pick->kind == MD_RENDER_SPHERES) {
+    if ((part == MD_RENDER_MOL_PART_RESIDUES || part == MD_RENDER_MOL_PART_GROUPS) && pick->kind == MD_RENDER_SPHERES) {
         hit->kind    = pick->id != UINT32_MAX ? MD_RENDER_MOL_HIT_RESIDUE : MD_RENDER_MOL_HIT_ATOM;   /* an atom of none: itself */
         hit->residue = pick->id;
         hit->atom    = pick->attr;

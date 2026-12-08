@@ -8997,6 +8997,31 @@ UTEST(render, mol_residue_points_of_lipids) {
     f_close(&fx);
 }
 
+/* The update's sphere over the atoms order[p0, p1) (md_render_mol.slang,
+   residues): the centroid, and the radius of the projected area of the
+   ellipsoid of the covariance with the atoms' radius in each axis; 0 when
+   spread wider than a residue could be. */
+static double fit_sphere_cpu(const md_system_t* sys, const md_system_state_t* state, const uint32_t* order, uint32_t p0, uint32_t p1, double c[3]) {
+    const uint32_t m = p1 - p0;
+    double s[3] = { 0, 0, 0 }, sd[3] = { 0, 0, 0 }, so[3] = { 0, 0, 0 }, r2 = 0;
+    const float* ref = &state->xyz[order[p0]].x;
+    for (uint32_t q = p0; q < p1; ++q) {
+        const float* x = &state->xyz[order[q]].x;
+        double d[3] = { x[0] - ref[0], x[1] - ref[1], x[2] - ref[2] };
+        for (int j = 0; j < 3; ++j) { s[j] += d[j]; sd[j] += d[j] * d[j]; }
+        so[0] += d[0] * d[1]; so[1] += d[0] * d[2]; so[2] += d[1] * d[2];
+        const double r = sys->atom.type.radius[sys->atom.type_idx[order[q]]];
+        r2 += r * r;
+    }
+    double mm[3], cd[3], co[3];
+    for (int j = 0; j < 3; ++j) { mm[j] = s[j] / m; cd[j] = fmax(sd[j] / m - mm[j] * mm[j], 0.0) + r2 / m / 5.0; c[j] = ref[j] + mm[j]; }
+    co[0] = so[0] / m - mm[0] * mm[1]; co[1] = so[1] / m - mm[0] * mm[2]; co[2] = so[2] / m - mm[1] * mm[2];
+    const double i2 = cd[0] * cd[1] + cd[0] * cd[2] + cd[1] * cd[2] - co[0] * co[0] - co[1] * co[1] - co[2] * co[2];
+    double rad = sqrt(5.0 * sqrt(fmax(i2, 0.0) / 3.0));
+    if (rad > 4.0 * sqrt(r2 / m) * cbrt((double)m)) rad = 0.0;      /* spread: no residue (md_render_mol.slang) */
+    return rad;
+}
+
 UTEST(render, mol_spacefill_residues) {
     fix_t fx;
     if (!f_open(&fx)) UTEST_SKIP(f_skip_reason());
@@ -9076,22 +9101,9 @@ UTEST(render, mol_spacefill_residues) {
         free(blk);
         double worst_c = 0, worst_r = 0;
         for (uint32_t k = 0; k < n_rp; ++k) {
-            const uint32_t p0 = rp_off[k], p1 = rp_off[k + 1], m = p1 - p0;
-            double s[3] = { 0, 0, 0 }, s2 = 0, r2 = 0;
-            const float* ref = &state.xyz[order[p0]].x;
-            for (uint32_t q = p0; q < p1; ++q) {
-                const float* x = &state.xyz[order[q]].x;
-                double d[3] = { x[0] - ref[0], x[1] - ref[1], x[2] - ref[2] };
-                for (int j = 0; j < 3; ++j) s[j] += d[j];
-                s2 += d[0] * d[0] + d[1] * d[1] + d[2] * d[2];
-                const double r = sys.atom.type.radius[sys.atom.type_idx[order[q]]];
-                r2 += r * r;
-            }
-            double c[3], cc = 0;
-            for (int j = 0; j < 3; ++j) { c[j] = s[j] / m; cc += c[j] * c[j]; }
-            double rad = sqrt(5.0 / 3.0 * fmax(s2 / m - cc, 0.0) + r2 / m);
-            if (rad > 4.0 * sqrt(r2 / m) * cbrt((double)m)) rad = 0.0;      /* spread: no residue (md_render_mol.slang) */
-            for (int j = 0; j < 3; ++j) worst_c = fmax(worst_c, fabs(ref[j] + c[j] - rp[4 * k + j]));
+            double c[3];
+            const double rad = fit_sphere_cpu(&sys, &state, order, rp_off[k], rp_off[k + 1], c);
+            for (int j = 0; j < 3; ++j) worst_c = fmax(worst_c, fabs(c[j] - rp[4 * k + j]));
             worst_r = fmax(worst_r, fabs(rad - rp[4 * k + 3]));
         }
         EXPECT_LT(worst_c, 1e-4);
@@ -9231,6 +9243,212 @@ UTEST(render, mol_spacefill_residues) {
 
     md_render_view_destroy(fx.gfx, ref);
     free(order); free(rp_off); free(rp_res); free(key); free(rp); free(d); free(bits);
+    md_gpu_free(fx.gfx, P);
+    md_gpu_free(fx.gfx, dyn);
+    md_gpu_free(fx.gfx, topo.base);
+    md_render_mol_destroy(kernels);
+    md_system_free(&sys);
+    f_close(&fx);
+}
+
+/* The groups' level after the residues' (1a64): groups of up to 8
+   consecutive residue points within a residue cluster, each over their
+   atoms, fitted by the update as the residues' are; across the groups band
+   (all residues their spheres), the residues' spheres hand over to the
+   groups', group by group, without holes or doubles: the same image as the
+   residues' and groups' spheres drawn with the visibility the THIN hashes
+   give, no fade. The groups' spheres (of their atoms' projected area, not
+   their extent: 8 residues of a strand are long) from far cover about what
+   the atoms do. */
+UTEST(render, mol_spacefill_groups) {
+    fix_t fx;
+    if (!f_open(&fx)) UTEST_SKIP(f_skip_reason());
+    md_allocator_i* alloc = md_vm_arena_create(MD_GIGABYTES(1));
+    md_system_t sys = { .alloc = alloc };
+    md_system_state_t state = { .alloc = alloc };
+    ASSERT_TRUE(load_system(&sys, &state, MD_UNITTEST_DATA_DIR "/1a64.pdb"));
+    const uint32_t n = (uint32_t)sys.atom.count;
+    uint64_t content[MD_RENDER_CONTENT_COUNT] = {0};
+    md_temp_scope_t temp = md_temp_begin();
+    md_render_mol_plan_t plan;
+    ASSERT_TRUE(md_render_mol_plan(&plan, &sys, NULL, temp));
+    const md_render_mol_topo_t* T = &plan.layout;
+    const uint32_t n_rp = T->residue_point_count, n_gp = T->group_point_count, first = T->point_count + T->derived_count;
+    ASSERT_GT(n_gp, 0u);
+    EXPECT_GE(n_gp, n_rp / 8u);
+    EXPECT_LE(n_gp, n_rp / 2u);
+    uint32_t* order = malloc((first + n_rp + n_gp) * 4);
+    uint32_t* off   = malloc((n_rp + 1 + n_gp + 1) * 4);
+    uint32_t* gkey  = malloc(n_rp * 4);
+    uint32_t* rcof  = malloc((T->residue_cluster_count + 1) * 4);
+    uint32_t* gcof  = malloc((T->group_cluster_count + 1) * 4);
+    memcpy(order, (const uint8_t*)plan.data + T->atom_order, (first + n_rp + n_gp) * 4);
+    memcpy(off,   (const uint8_t*)plan.data + T->residue_point_offset, (n_rp + 1 + n_gp + 1) * 4);
+    memcpy(gkey,  (const uint8_t*)plan.data + T->group_key, n_rp * 4);
+    memcpy(rcof,  (const uint8_t*)plan.data + T->residue_cluster_offset, (T->residue_cluster_count + 1) * 4);
+    memcpy(gcof,  (const uint8_t*)plan.data + T->group_cluster_offset, (T->group_cluster_count + 1) * 4);
+    const uint32_t* goff = off + n_rp + 1;
+    {
+        /* each residue point within its group's atoms, the group of up to 8 within one residue cluster; the groups'
+           atoms the residues' end to end; the group clusters up to 64 */
+        int bad = 0;
+        uint32_t most = 0;
+        EXPECT_EQ(off[0], goff[0]);
+        EXPECT_EQ(off[n_rp], goff[n_gp]);
+        for (uint32_t k = 0; k < n_rp && bad < 5; ++k) {
+            const uint32_t g = gkey[k] - n_rp;
+            if (g >= n_gp || off[k] < goff[g] || off[k + 1] > goff[g + 1]) { bad++; printf("    residue point %u not in its group %u\n", k, g); }
+        }
+        uint32_t c = 0;
+        for (uint32_t g = 0; g < n_gp && bad < 5; ++g) {
+            uint32_t members = 0, k0 = UINT32_MAX;
+            for (uint32_t k = 0; k < n_rp; ++k) if (gkey[k] == n_rp + g) { members++; if (k0 == UINT32_MAX) k0 = k; }
+            most = MD_MAX(most, members);
+            while (c + 1 < T->residue_cluster_count && rcof[c + 1] <= k0) ++c;
+            if (k0 + members > rcof[c + 1]) { bad++; printf("    group %u across residue cluster %u\n", g, c); }
+            if (order[first + n_rp + g] != order[first + k0]) { bad++; printf("    group %u not its first residue's atom\n", g); }
+        }
+        EXPECT_EQ(0, bad);
+        EXPECT_LE(most, 8u);
+        for (uint32_t k = 0; k < T->group_cluster_count; ++k) EXPECT_LE(gcof[k + 1] - gcof[k], 64u);
+        EXPECT_EQ(n_gp, gcof[T->group_cluster_count]);
+        printf("    %u residue points, %u groups (up to %u residue points each) in %u clusters\n", n_rp, n_gp, most, T->group_cluster_count);
+    }
+    md_gpu_mem_t mem = md_gpu_malloc(fx.gfx, MD_GPU_MEM_DEVICE, plan.size);
+    md_render_mol_topo_t topo;
+    ASSERT_TRUE(md_render_mol_write(fx.gfx, &topo, &plan, mem.gpu, content));
+    md_temp_end(temp);
+    md_gpu_addr_t P = md_gpu_malloc(fx.gfx, MD_GPU_MEM_DEVICE, (size_t)n * 12).gpu;
+    ASSERT_TRUE(md_render_mol_upload_state(fx.gfx, P, &state, content));
+    md_render_mol_atoms_t atoms = {0};
+    atoms.position = P;
+    md_render_mol_ctx_t kernels = md_render_mol_create(fx.dev, NULL);
+    ASSERT_TRUE(kernels != NULL);
+    md_gpu_addr_t dyn = md_gpu_malloc(fx.gfx, MD_GPU_MEM_DEVICE, topo.dynamic_size).gpu;
+    ASSERT_TRUE(md_render_mol_update(kernels, fx.gfx, &topo, dyn, &atoms, 0, content));
+    md_gpu_stream_sync(fx.gfx);
+
+    /* the groups' points against the host's */
+    float* gp = malloc(n_gp * 16);
+    {
+        uint8_t* blk = read_block(&fx, dyn + (uint64_t)(first + n_rp) * 16u, (uint64_t)n_gp * 16u);
+        ASSERT_TRUE(blk != NULL);
+        memcpy(gp, blk, n_gp * 16);
+        free(blk);
+        double worst_c = 0, worst_r = 0;
+        for (uint32_t g = 0; g < n_gp; ++g) {
+            double c[3];
+            const double rad = fit_sphere_cpu(&sys, &state, order, goff[g], goff[g + 1], c);
+            for (int j = 0; j < 3; ++j) worst_c = fmax(worst_c, fabs(c[j] - gp[4 * g + j]));
+            worst_r = fmax(worst_r, fabs(rad - gp[4 * g + 3]));
+        }
+        EXPECT_LT(worst_c, 1e-4);
+        EXPECT_LT(worst_r, 1e-4);
+        printf("    group centroids within %.2g A, radii within %.2g A of the host's\n", worst_c, worst_r);
+    }
+
+    md_render_mol_rep_t rep = {0};
+    rep.key  = 7;
+    rep.type = MD_RENDER_MOL_REP_SPACEFILL;
+    rep.params.spacefill.radius_scale = 1.0f;
+    rep.params.spacefill.residues[0] = 1e6f; rep.params.spacefill.residues[1] = 1e5f;   /* every residue its sphere */
+    rep.color.mode = MD_RENDER_COLOR_UNIFORM;
+    rep.color.uniform = 0xFF8080FFu;
+    md_render_batch_t b[5];
+
+    const uint32_t W = 160, H = 120;
+    cam_t c = { .tan_half = 0.5f, .aspect = (float)W / H, .n = 1.0f };
+    md_render_camera_t cam = make_camera(&c);
+    double ctr[3] = { 0, 0, 0 }, zmax = -1e30;
+    const uint32_t n_static = T->point_count - T->small_atom_count;
+    for (uint32_t q = 0; q < n_static; ++q) for (int j = 0; j < 3; ++j) ctr[j] += (&state.xyz[order[q]].x)[j] / n_static;
+    for (uint32_t i = 0; i < n; ++i) zmax = fmax(zmax, state.xyz[i].z);
+    cam.view[12] = (float)-ctr[0]; cam.view[13] = (float)-ctr[1]; cam.view[14] = (float)-(zmax + 40.0);
+    const float px = fabsf(cam.proj[5]) * 0.5f * (float)H;
+    float* d = malloc(n_gp * 4);
+    float dmin = 1e30f, dmax = 0;
+    for (uint32_t g = 0; g < n_gp; ++g) {
+        d[g] = -(gp[4 * g + 2] + cam.view[14]);
+        dmin = fminf(dmin, d[g]); dmax = fmaxf(dmax, d[g]);
+    }
+    float band[2] = { px / (dmin + 0.3f * (dmax - dmin)), px / (dmin + 0.7f * (dmax - dmin)) };
+    const uint32_t words = (n + 31) / 32;
+    uint32_t* bits = malloc(2 * words * 4);
+    md_gpu_addr_t VR = f_buf(&fx, NULL, words * 4), VG = f_buf(&fx, NULL, words * 4);
+    uint32_t to_group = 0;
+    for (int tries = 0; ; ++tries) {
+        float ab[2];
+        fade_ab(band, px, false, ab);
+        double margin = 1e30;
+        memset(bits, 0, 2 * words * 4);
+        for (uint32_t k = 0; k < n_rp; ++k) { const uint32_t ra = order[first + k]; bits[ra / 32] |= 1u << (ra % 32); }
+        to_group = 0;
+        for (uint32_t g = 0; g < n_gp; ++g) {
+            const uint32_t ga = order[first + n_rp + g];
+            const float t = fade_t_cpu(ab, d[g]), h = fade_h_cpu(ga);
+            if (t > 0.0f && t < 1.0f) margin = fmin(margin, fabs((double)h - t));
+            if (h < t) {
+                to_group++;
+                for (uint32_t k = 0; k < n_rp; ++k) if (gkey[k] == n_rp + g) { const uint32_t ra = order[first + k]; bits[ra / 32] &= ~(1u << (ra % 32)); }
+                bits[words + ga / 32] |= 1u << (ga % 32);
+            }
+        }
+        if (margin >= 1e-4 || tries > 200) break;
+        band[1] *= 0.9993f;
+    }
+    md_gpu_upload(fx.gfx, VR, bits, words * 4);
+    md_gpu_upload(fx.gfx, VG, bits + words, words * 4);
+    memcpy(rep.params.spacefill.groups, band, sizeof(band));
+    const uint32_t nb = md_render_mol_emit(&topo, dyn, &atoms, &rep, b, 5);
+    ASSERT_EQ(4u, nb);
+    EXPECT_EQ((uint64_t)7 << 8 | MD_RENDER_MOL_PART_RESIDUES, b[2].key);
+    EXPECT_EQ((uint64_t)7 << 8 | MD_RENDER_MOL_PART_GROUPS, b[3].key);
+    EXPECT_EQ(n_gp, b[3].count);
+    EXPECT_EQ(topo.group_key, b[2].fade.key);
+    /* the residues' and the groups' spheres alone (every atom past the residues band): the reference's with the
+       visibility of the hashes and no fade */
+    md_render_batch_t lv[2] = { b[2], b[3] }, rr[2] = { b[2], b[3] };
+    for (int k = 0; k < 2; ++k) memset(&rr[k].fade, 0, sizeof(rr[k].fade));
+    rr[0].points.visible[0] = VR;
+    rr[1].points.visible[0] = VG;
+    md_render_view_t ref = md_render_view_create(fx.r, "visibility bits");
+    md_render_frame_t f  = frame_of(W, H, cam, lv, 2);
+    md_render_frame_t fr = frame_of(W, H, cam, rr, 2);
+    memcpy(f.content, content, sizeof(content));
+    memcpy(fr.content, content, sizeof(content));
+    ASSERT_TRUE(md_render_view_draw(fx.gfx, ref, &fr, NULL));
+    ASSERT_TRUE(md_render_view_draw(fx.gfx, fx.view, &f, NULL));
+    md_gpu_stream_sync(fx.gfx);
+    int covered = 0;
+    EXPECT_EQ(0, compare_views(&fx, fx.view, ref, W, H, &covered));
+    EXPECT_GT(to_group, n_gp / 10);
+    EXPECT_LT(to_group, n_gp - n_gp / 10);
+    printf("    band %.2f .. %.2f px/A: %u of %u groups as their sphere, %d pixels covered\n", band[0], band[1], to_group, n_gp, covered);
+
+    /* from far, every group its sphere: they cover about what the atoms do */
+    rep.params.spacefill.groups[0] = 1e5f; rep.params.spacefill.groups[1] = 1e4f;
+    ASSERT_EQ(4u, md_render_mol_emit(&topo, dyn, &atoms, &rep, b, 5));
+    memset(&rep.params.spacefill, 0, sizeof(rep.params.spacefill));
+    rep.params.spacefill.radius_scale = 1.0f;
+    md_render_batch_t only[2] = { b[3], b[0] };
+    ASSERT_EQ(1u, md_render_mol_emit(&topo, dyn, &atoms, &rep, &only[1], 1));
+    only[1].count = n_static;
+    only[1].cluster_count = topo.atom_cluster_count - topo.grid_cells;
+    cam.view[14] = (float)-(zmax + 250.0);
+    for (int k = 0; k < 2; ++k) {
+        md_render_frame_t fo = frame_of(W, H, cam, &only[k], 1);
+        memcpy(fo.content, content, sizeof(content));
+        fo.content[MD_RENDER_CONTENT_GEOMETRY] += 1 + k;
+        ASSERT_TRUE(md_render_view_draw(fx.gfx, k ? ref : fx.view, &fo, NULL));
+    }
+    md_gpu_stream_sync(fx.gfx);
+    const int cov_g = count_covered(&fx, fx.view, W, H), cov_atoms = count_covered(&fx, ref, W, H);
+    EXPECT_GT(cov_atoms, 200);
+    EXPECT_NEAR(1.0, (double)cov_g / cov_atoms, 0.15);
+    printf("    from %.0f A: the groups' spheres cover %d pixels, their atoms %d\n", zmax + 250.0 - ctr[2], cov_g, cov_atoms);
+
+    md_render_view_destroy(fx.gfx, ref);
+    free(order); free(off); free(gkey); free(rcof); free(gcof); free(gp); free(d); free(bits);
     md_gpu_free(fx.gfx, P);
     md_gpu_free(fx.gfx, dyn);
     md_gpu_free(fx.gfx, topo.base);
