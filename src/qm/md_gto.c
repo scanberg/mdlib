@@ -1290,6 +1290,7 @@ struct md_gto_gpu_dmat {
     md_gpu_addr_t tao, map, tiles, items, cols_buf;
     md_gpu_addr_t P, w;                     // the orbitals of md_gto_gpu_dmat_build, grown as needed
     size_t        P_cap, w_cap;             // floats
+    bool          pattern_shared;           // tao, map, items and cols_buf are another dmat's (md_gto_gpu_dmat_create_like)
 };
 
 // The device side of dm, whose pattern (dm->pat) is made: its tables uploaded on stream, its tiles zero. False when out
@@ -1381,7 +1382,30 @@ md_gto_gpu_dmat_t md_gto_gpu_dmat_create_like(md_gpu_stream_t stream, md_gto_gpu
         MD_LOG_ERROR("md_gto_gpu_dmat_create_like: invalid arguments");
         return NULL;
     }
-    return gto_dmat_create_pattern(stream, &like->pat, "md_gto_gpu_dmat_create_like");
+    md_gto_gpu_dmat_t dm = (md_gto_gpu_dmat_t)calloc(1, sizeof(struct md_gto_gpu_dmat));
+    if (!dm) return NULL;
+    // the host pattern copied (what same_pattern and the builds read), the device's read where like has it
+    if (!md_gto_dmat_init_like(&dm->pat, &like->pat, md_get_heap_allocator())) {
+        free(dm);
+        return NULL;
+    }
+    dm->num_ao = like->num_ao;
+    dm->nt = like->nt;
+    dm->num_tiles = like->num_tiles;
+    dm->num_items = like->num_items;
+    dm->tao = like->tao;
+    dm->map = like->map;
+    dm->items = like->items;
+    dm->cols_buf = like->cols_buf;
+    dm->pattern_shared = true;
+    const size_t n = 256 * (size_t)MD_MAX(1, dm->num_tiles);
+    dm->tiles = md_gpu_malloc(stream, MD_GPU_MEM_DEVICE, sizeof(float) * n).gpu;
+    if (!dm->tiles || !md_gpu_memset(stream, dm->tiles, 0, sizeof(float) * n)) {
+        MD_LOG_ERROR("md_gto_gpu_dmat_create_like: out of memory");
+        md_gto_gpu_dmat_destroy(stream, dm);
+        return NULL;
+    }
+    return dm;
 }
 
 md_gto_gpu_dmat_t md_gto_gpu_dmat_upload(md_gpu_stream_t stream, const md_gto_dmat_t* src) {
@@ -1413,10 +1437,12 @@ md_gto_gpu_dmat_t md_gto_gpu_dmat_upload(md_gpu_stream_t stream, const md_gto_dm
 
 void md_gto_gpu_dmat_destroy(md_gpu_stream_t stream, md_gto_gpu_dmat_t dm) {
     if (!dm) return;
-    md_gpu_free(stream, dm->tao);
-    md_gpu_free(stream, dm->map);
-    md_gpu_free(stream, dm->items);
-    md_gpu_free(stream, dm->cols_buf);
+    if (!dm->pattern_shared) {
+        md_gpu_free(stream, dm->tao);
+        md_gpu_free(stream, dm->map);
+        md_gpu_free(stream, dm->items);
+        md_gpu_free(stream, dm->cols_buf);
+    }
     md_gpu_free(stream, dm->tiles);
     md_gpu_free(stream, dm->P);
     md_gpu_free(stream, dm->w);

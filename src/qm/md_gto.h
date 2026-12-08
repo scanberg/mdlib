@@ -382,8 +382,9 @@ typedef struct md_gto_gpu_dmat_desc_t {
 
 md_gto_gpu_dmat_t md_gto_gpu_dmat_create(md_gpu_stream_t stream, const md_gto_gpu_dmat_desc_t* desc);
 
-// A dmat of like's pattern (copied), its tiles zero: for another density to be built into the same pattern, so that
-// what reads both reads one pattern (md_gto_iso_gpu_set_create).
+// A dmat of like's pattern, its tiles zero: for another density to be built into the same pattern, so that what reads
+// both reads one pattern (md_gto_iso_gpu_set_create). It reads like's pattern on the device where it is (the map of
+// tile pairs alone is nt^2 entries, 1 GB at 260k AOs) and allocates only its tiles: like must outlive it.
 md_gto_gpu_dmat_t md_gto_gpu_dmat_create_like(md_gpu_stream_t stream, md_gto_gpu_dmat_t like);
 
 // The copy of tiles built on the host (md_gto_dmat_build): their pattern, and their values in float, uploaded on

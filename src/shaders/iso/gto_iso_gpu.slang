@@ -121,7 +121,7 @@ struct IsoArgs {
     float*    fn_tail;        // per function: bound of what the shells dropped from a box can add
     uint*     plist;          // corners: the lattice points to evaluate, brick << 7 | point
     float*    wts;            // canon: per field 3 x fn_stride weights: w a, w a^2, w a b (a even, b = a + 1)
-    float*    dmat;           // dform: num_dmat symmetric matrices [num_ao][num_ao], with the AO normalization
+    uint64_t* dmat_at;        // dform: per matrix the address of its tiles (256 floats per entry of dm_map): dmat_of
     uint*     fdmat;          // dform: per field, its matrix
     float*    drs;            // dform: per matrix and AO mu, sum over nu of |D_mu nu| / |nrm_nu| (the octree's tails)
     float4*   dprop;          // dform: per matrix: (2 eps)^2 sum |D raw|, 4 eps, positive semidefinite (1), -
@@ -129,11 +129,11 @@ struct IsoArgs {
     uint*     bstate;         // flood: per brick, the round it was evaluated in (1, 2, ...), FLOOD_NONE not (yet)
     uint      group_base;     // a launch in chunks: the first group of this one (node_index adds it)
     uint      grid_max;       // iso_grid: at most this many groups from group_base on (0: no chunks)
-    // dform: the matrices in tiles (md_gto_gpu_dmat): dmat holds num_dmat pools of dm_pool floats, one pattern for
-    // all (dm_tao, dm_map, tiles of 16 per edge, dm_nt per edge), without the AO normalizations (dform_at applies them)
+    // dform: the matrices in tiles (md_gto_gpu_dmat): matrix u's at dmat_at[u] (read with dmat_of), one pattern for all
+    // (dm_tao, dm_map, tiles of 16 per edge, dm_nt per edge), without the AO normalizations (dform_at applies them)
     uint      _pad1;
     uint      dm_nt;
-    uint      dm_pool;
+    uint      _pad7;
     uint      _pad2;
     uint*     dm_tao;         // per AO: its tiled index
     uint*     dm_map;         // [dm_nt][dm_nt], I <= J: the tile pair's pool entry, INVALID where not kept
@@ -157,6 +157,9 @@ struct IsoArgs {
     uint      _pad6;
 };
 MD_SHADER_ARGS(IsoArgs);
+
+// Matrix u's tiles (a table of addresses: the matrices are where their owners keep them, isog_dmat_tiles)
+float* dmat_of(uint u) { return (float*)(MD_ARGS_PTR->dmat_at[u]); }
 
 // Element (i, j) of a D-form matrix, with the AO normalizations: D the matrix's pool of tiles, as IsoArgs describes it
 float dform_at(float* D, uint* tao, uint* map, uint nt, float* nrm, uint i, uint j) {
@@ -2436,7 +2439,7 @@ struct IsoDformStager<let VERT : int, Mem : IGcMem> : IGemmStager {
             cta = ca != INVALID ? a.dm_tao[ca] : 0u;
             cnrm = ca != INVALID ? a.ao_nrm[ca] : 0.0;
         }
-        float* Du = a.dmat + u * a.dm_pool;
+        float* Du = dmat_of(u);
         [ForceUnroll] for (int i = 0; i < 8; ++i) {
             uint r = buf * uint(D_CH) + tid / TC + 2u * uint(i);
             bool ok = fac != 0.0 && dq_rao[r] != INVALID && ca != INVALID;
@@ -2808,7 +2811,7 @@ void iso_octree_dform(uint3 gid : SV_GroupID, uint tid : SV_GroupIndex) {
         }
         float sm[7] = {0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0}; // rho_c, sum |pc| ga, sum |g| dev, sum dev ga, sum dev h, m^T |D| m, sum m rs
         if (!ovf) {
-            float* D = a.dmat + u * a.dm_pool;
+            float* D = dmat_of(u);
             for (uint pb = 0u; pb < nb; ++pb) {
                 uint la0 = pb * uint(OD_BLK) + tid, la1 = la0 + uint(G_GROUP);
                 float4 m0 = la0 < A ? od_ao(la0, lo, hi, cen) : float4(0.0);
@@ -3446,7 +3449,7 @@ void iso_dmat_rows(uint3 gid : SV_GroupID, uint tid : SV_GroupIndex) {
     uint nt = a.dm_nt;
     uint ti = a.dm_tao[i];
     uint I = ti >> 4, r = ti & 15u;
-    float* T = a.dmat + u * a.dm_pool;
+    float* T = dmat_of(u);
     float sum = 0.0;
     for (uint J = 0u; J < nt; ++J) {
         uint e = a.dm_map[min(I, J) * nt + max(I, J)];
