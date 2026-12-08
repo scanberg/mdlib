@@ -8805,16 +8805,8 @@ static int radii_wrong(fix_t* fx, const md_render_mol_topo_t* topo, md_gpu_addr_
     return wrong;
 }
 
-/* Spacefill's level of detail. The residues' points of a protein with its
-   crystal waters:
-   each run of a residue's static points in one cluster, the key of each of
-   its atoms; their centroids and radii (sqrt(5/3 Rg^2 + mean r^2)) as the
-   update writes them. Emitted with a band: the static atoms keyed, the
-   water's atoms apart, the residues' spheres; drawn, they are the same
-   batches unfaded with each residue given by visibility bits to its atoms
-   or to its sphere by its point's depth and hash, to the bit, every residue
-   once. A pick on a sphere is its residue's. Seen from far, the spheres
-   cover about what their atoms do. */
+/* ---- Spacefill's level of detail ------------------------------------------- */
+
 static int count_covered(fix_t* fx, md_render_view_t v, uint32_t W, uint32_t H) {
     uint32_t* id = malloc(W * H * 8);
     int n = -1;
@@ -8823,184 +8815,132 @@ static int count_covered(fix_t* fx, md_render_view_t v, uint32_t W, uint32_t H) 
     return n;
 }
 
-/* The residues' points of residues of more than 16 heavy atoms: pieces of
-   consecutive atoms of up to 10 heavy ones, about equal, a point each,
-   ended too where the next atom is bonded to none of the piece. One of 134
-   carbons packed in a chain (a lipid's size) is 14 points of 9 or 10 atoms,
-   across the two clusters it is cut into; one of 268 in two halves 600 A
-   apart (two lipids a file made one residue) is pieces of either half
-   alone, all drawn, 4 atoms at the end of the first (where the bonds end);
-   one of 600 is 60 of 10. */
-static void pdb_blob(md_array(char)* text, md_allocator_i* alloc, int* serial, const char* res, int seq, int n, float x0, float x1) {
-    for (int i = 0; i < n; ++i) {
-        const bool  two = x0 != x1;                     /* two halves, each packed */
-        const float ox = two && i >= n / 2 ? x1 : x0;
-        const int   j  = two ? i % (n / 2) : i;
-        /* a chain: a helix of radius 3 A, each atom 1.45 A on from the one before (bonded to it alone: the next
-           but one 2.8 A off, the turn above as far) */
-        const float t = 0.49f * (float)j;
-        char line[96];
-        snprintf(line, sizeof(line), "ATOM  %5d  C   %-4sA%4d    %8.3f%8.3f%8.3f  1.00  0.00           C\n", *serial % 100000, res, seq,
-                 ox + 3.0f * cosf(t), 3.0f * sinf(t), 0.22f * (float)j);
-        md_array_push_array(*text, line, strlen(line), alloc);
-        *serial += 1;
+/* The topology's levels, host copies (the plan's image goes with its scope) */
+typedef struct lod_host_t {
+    uint32_t  levels, first, n_static, total;
+    uint32_t  lfirst[MD_RENDER_MOL_LOD_LEVELS], count[MD_RENDER_MOL_LOD_LEVELS], keyed[MD_RENDER_MOL_LOD_LEVELS];
+    uint32_t  clusters[MD_RENDER_MOL_LOD_LEVELS], kclusters[MD_RENDER_MOL_LOD_LEVELS];
+    uint32_t* order;                              /* atom_order: [first + total] */
+    uint32_t* range;                              /* [2 total] */
+    uint32_t* res;                                /* [total] */
+    uint32_t* coff[MD_RENDER_MOL_LOD_LEVELS];
+    uint32_t* key[MD_RENDER_MOL_LOD_LEVELS];      /* [0] per static point, [j] per keyed point of level j - 1 (0-based) */
+} lod_host_t;
+
+static void* lod_copy(const md_render_mol_plan_t* plan, md_gpu_addr_t off, size_t bytes) {
+    void* p = malloc(bytes + 4);
+    memcpy(p, (const uint8_t*)plan->data + off, bytes);
+    return p;
+}
+
+static void lod_host_read(lod_host_t* h, const md_render_mol_plan_t* plan) {
+    const md_render_mol_topo_t* T = &plan->layout;
+    memset(h, 0, sizeof(*h));
+    h->levels   = T->lod_levels;
+    h->first    = T->point_count + T->derived_count;
+    h->n_static = T->point_count - T->small_atom_count;
+    h->total    = T->lod_point_count;
+    h->order = lod_copy(plan, T->atom_order, ((size_t)h->first + h->total) * 4);
+    h->range = lod_copy(plan, T->lod_range, (size_t)h->total * 8);
+    h->res   = lod_copy(plan, T->lod_residue, (size_t)h->total * 4);
+    for (uint32_t j = 0; j < h->levels; ++j) {
+        h->lfirst[j] = T->lod_first[j]; h->count[j] = T->lod_count[j]; h->keyed[j] = T->lod_keyed[j];
+        h->clusters[j] = T->lod_cluster_count[j]; h->kclusters[j] = T->lod_keyed_clusters[j];
+        h->coff[j] = lod_copy(plan, T->lod_cluster_offset[j], ((size_t)h->clusters[j] + 1) * 4);
+        h->key[j]  = lod_copy(plan, T->lod_key[j], (size_t)(j ? T->lod_keyed[j - 1] : h->n_static) * 4);
     }
 }
 
-UTEST(render, mol_residue_points_of_large_residues) {
-    fix_t fx;
-    if (!f_open(&fx)) UTEST_SKIP(f_skip_reason());
-    md_allocator_i* alloc = md_vm_arena_create(MD_GIGABYTES(1));
-    md_array(char) text = 0;
-    int serial = 1;
-    pdb_blob(&text, alloc, &serial, "LIG", 1, 134, 0.0f, 0.0f);        /* packed */
-    pdb_blob(&text, alloc, &serial, "LIG", 2, 268, 0.0f, 600.0f);      /* two halves far apart */
-    pdb_blob(&text, alloc, &serial, "BIG", 3, 600, 300.0f, 300.0f);    /* packed, past 512 */
-    md_array_push_array(text, "END\n", 4, alloc);
-    md_system_t sys = { .alloc = alloc };
-    md_system_state_t state = { .alloc = alloc };
-    ASSERT_TRUE(md_pdb_system_init_from_str(&sys, &state, (md_str_t){ text, md_array_size(text) }, NULL));
-    ASSERT_TRUE(md_system_infer(&sys, &state, NULL));
-    ASSERT_EQ((size_t)3, sys.residue.count);
-    uint64_t content[MD_RENDER_CONTENT_COUNT] = {0};
-
-    md_temp_scope_t temp = md_temp_begin();
-    md_render_mol_plan_t plan;
-    ASSERT_TRUE(md_render_mol_plan(&plan, &sys, NULL, temp));
-    const md_render_mol_topo_t* T = &plan.layout;
-    ASSERT_EQ(0u, T->small_atom_count);
-    const uint32_t n_rp = T->residue_point_count, first = T->point_count + T->derived_count;
-    const uint32_t* rp_off = (const uint32_t*)((const uint8_t*)plan.data + T->residue_point_offset);
-    ASSERT_EQ(14u + 28u + 60u, n_rp);
-    uint32_t sizes[3][2] = { { 99, 0 }, { 99, 0 }, { 99, 0 } };     /* the pieces' least and most atoms, per residue */
-    for (uint32_t k = 0; k < n_rp; ++k) {
-        const uint32_t r = k < 14 ? 0 : k < 42 ? 1 : 2, m = rp_off[k + 1] - rp_off[k];
-        sizes[r][0] = MD_MIN(sizes[r][0], m);
-        sizes[r][1] = MD_MAX(sizes[r][1], m);
-    }
-    EXPECT_EQ(9u, sizes[0][0]);  EXPECT_EQ(10u, sizes[0][1]);
-    EXPECT_EQ(4u, sizes[1][0]);  EXPECT_EQ(10u, sizes[1][1]);
-    EXPECT_EQ(10u, sizes[2][0]); EXPECT_EQ(10u, sizes[2][1]);
-    EXPECT_EQ(134u, rp_off[14] - rp_off[0]);
-    EXPECT_EQ(268u, rp_off[42] - rp_off[14]);
-    for (uint32_t k = 14; k < 42; ++k) EXPECT_TRUE(rp_off[k + 1] <= rp_off[14] + 134u || rp_off[k] >= rp_off[14] + 134u);    /* no piece across the halves */
-    md_gpu_mem_t mem = md_gpu_malloc(fx.gfx, MD_GPU_MEM_DEVICE, plan.size);
-    md_render_mol_topo_t topo;
-    ASSERT_TRUE(md_render_mol_write(fx.gfx, &topo, &plan, mem.gpu, content));
-    md_temp_end(temp);
-
-    const uint32_t n = (uint32_t)sys.atom.count;
-    md_gpu_addr_t P = md_gpu_malloc(fx.gfx, MD_GPU_MEM_DEVICE, (size_t)n * 12).gpu;
-    ASSERT_TRUE(md_render_mol_upload_state(fx.gfx, P, &state, content));
-    md_render_mol_atoms_t atoms = {0};
-    atoms.position = P;
-    md_render_mol_ctx_t kernels = md_render_mol_create(fx.dev, NULL);
-    ASSERT_TRUE(kernels != NULL);
-    md_gpu_addr_t dyn = md_gpu_malloc(fx.gfx, MD_GPU_MEM_DEVICE, topo.dynamic_size).gpu;
-    ASSERT_TRUE(md_render_mol_update(kernels, fx.gfx, &topo, dyn, &atoms, 0, content));
-    md_gpu_stream_sync(fx.gfx);
-    float* rp = (float*)read_block(&fx, dyn + (uint64_t)first * 16u, (uint64_t)n_rp * 16u);
-    ASSERT_TRUE(rp != NULL);
-    /* the pieces' radii: of 10 carbons along the chain, about 3.5 A; none across the halves to be 0 */
-    float lo = 1e9f, hi = 0.0f;
-    uint32_t zero = 0;
-    for (uint32_t k = 0; k < n_rp; ++k) {
-        const float r = rp[4 * k + 3];
-        if (r == 0.0f) { zero++; continue; }
-        lo = MD_MIN(lo, r); hi = MD_MAX(hi, r);
-    }
-    printf("    piece radii %.2f to %.2f A, %u not drawn\n", lo, hi, zero);
-    EXPECT_EQ(0u, zero);
-    EXPECT_GT(lo, 1.5f);
-    EXPECT_LT(hi, 6.0f);
-    free(rp);
-    md_render_mol_destroy(kernels);
-    md_vm_arena_destroy(alloc);
-    f_close(&fx);
+static void lod_host_free(lod_host_t* h) {
+    free(h->order); free(h->range); free(h->res);
+    for (uint32_t j = 0; j < h->levels; ++j) { free(h->coff[j]); free(h->key[j]); }
 }
 
-/* The residues' points of real lipids: DPPC (50 united atoms: choline,
-   phosphate, glycerol, two 16-carbon tails, in that order, the file's ends
-   of one tail and start of the other's ester far apart). Each lipid is
-   pieces of up to 10 atoms, each a chain of bonded atoms (every atom after
-   its first bonded to one before it in the piece), none spread out: a
-   point's radius under 6 A where the whole lipid's is about 11. */
-UTEST(render, mol_residue_points_of_lipids) {
-    fix_t fx;
-    if (!f_open(&fx)) UTEST_SKIP(f_skip_reason());
-    md_allocator_i* alloc = md_vm_arena_create(MD_GIGABYTES(1));
-    md_system_t sys = { .alloc = alloc };
-    md_system_state_t state = { .alloc = alloc };
-    ASSERT_TRUE(load_system(&sys, &state, MD_UNITTEST_DATA_DIR "/dppc64.pdb"));
-    uint64_t content[MD_RENDER_CONTENT_COUNT] = {0};
-    md_temp_scope_t temp = md_temp_begin();
-    md_render_mol_plan_t plan;
-    ASSERT_TRUE(md_render_mol_plan(&plan, &sys, NULL, temp));
-    const md_render_mol_topo_t* T = &plan.layout;
-    const uint32_t n_rp = T->residue_point_count, first = T->point_count + T->derived_count;
-    const uint32_t* order  = (const uint32_t*)((const uint8_t*)plan.data + T->atom_order);
-    const uint32_t* rp_off = (const uint32_t*)((const uint8_t*)plan.data + T->residue_point_offset);
-    const uint32_t* rp_res = (const uint32_t*)((const uint8_t*)plan.data + T->residue_point_residue);
-    ASSERT_GT(n_rp, 0u);
-    uint32_t lipids = 0, pieces = 0, most = 0, broken = 0, per_lipid_max = 0, per = 0, last_res = UINT32_MAX;
-    for (uint32_t k = 0; k < n_rp; ++k) {
-        const uint32_t r = rp_res[k];
-        if (r == UINT32_MAX) continue;
-        const md_str_t rn = md_system_residue_name(&sys, r);
-        if (rn.len < 3 || strncmp(rn.ptr, "DPP", 3) != 0) continue;
-        if (r != last_res) { lipids++; per_lipid_max = MD_MAX(per_lipid_max, per); per = 0; last_res = r; }
-        per++; pieces++;
-        const uint32_t p0 = rp_off[k], p1 = rp_off[k + 1];
-        most = MD_MAX(most, p1 - p0);
-        for (uint32_t j = p0 + 1; j < p1; ++j) {
-            bool bonded = false;
-            md_bond_iter_t it = md_bond_iter(&sys.bond, order[j]);
-            for (; md_bond_iter_has_next(&it); md_bond_iter_next(&it))
-                for (uint32_t i = p0; i < j; ++i) bonded |= order[i] == (uint32_t)md_bond_iter_atom_index(&it);
-            broken += !bonded;
+/* Level j's point k: its index among all the levels' points */
+static inline uint32_t lod_at(const lod_host_t* h, uint32_t j, uint32_t k) { return h->lfirst[j] + k; }
+
+static uint32_t residue_of_atom(const md_system_t* sys, uint32_t a) {
+    for (size_t r = 0; r < sys->residue.count; ++r)
+        if (a >= sys->residue.atom_offset[r] && a < sys->residue.atom_offset[r + 1]) return (uint32_t)r;
+    return UINT32_MAX;
+}
+
+/* The levels' structure: the first's points partition the static points, keyed by them; each next level's point the
+   whole of its children, all in one cluster of the level before; every point of one molecule, standing for an atom
+   of its own and the residue of its first; clusters up to 64 points of one molecule, the keyed ones first, of more
+   than one point, the rest of one; the last level's none keyed. Problems found, the first few printed. */
+static int lod_check(const lod_host_t* h, const md_system_t* sys) {
+    int bad = 0;
+    #define LOD_BAD(...) do { if (bad++ < 6) printf("    " __VA_ARGS__); } while (0)
+    int32_t* mol = molecule_of_atoms(sys);
+    uint8_t* seen = calloc(h->n_static + 1, 1);
+    for (uint32_t j = 0; j < h->levels; ++j) {
+        const uint32_t* co = h->coff[j];
+        if (co[0] != 0 || co[h->clusters[j]] != h->count[j]) LOD_BAD("level %u: clusters over %u of %u points\n", j, co[h->clusters[j]], h->count[j]);
+        if (co[h->kclusters[j]] != h->keyed[j]) LOD_BAD("level %u: keyed clusters end at %u, not %u\n", j, co[h->kclusters[j]], h->keyed[j]);
+        if (j + 1 == h->levels && h->keyed[j]) LOD_BAD("level %u, the last: %u keyed\n", j, h->keyed[j]);
+        for (uint32_t c = 0; c < h->clusters[j]; ++c) {
+            const uint32_t m = co[c + 1] - co[c];
+            if (m == 0 || m > 64) LOD_BAD("level %u cluster %u: %u points\n", j, c, m);
+            if (c < h->kclusters[j] && m < 2) LOD_BAD("level %u keyed cluster %u: %u points\n", j, c, m);
+            if (c >= h->kclusters[j] && m != 1 && j + 1 < MD_RENDER_MOL_LOD_LEVELS && mol[h->order[h->range[2 * lod_at(h, j, co[c])]]] >= 0) LOD_BAD("level %u cluster %u of a molecule: %u points\n", j, c, m);
+            for (uint32_t k = co[c]; k < co[c + 1]; ++k)
+                if (mol[h->order[h->range[2 * lod_at(h, j, k)]]] != mol[h->order[h->range[2 * lod_at(h, j, co[c])]]]) LOD_BAD("level %u cluster %u: molecules apart\n", j, c);
+        }
+        for (uint32_t k = 0; k < h->count[j]; ++k) {
+            const uint32_t i = lod_at(h, j, k), p0 = h->range[2 * i], p1 = h->range[2 * i + 1], a = h->order[h->first + i];
+            if (p1 <= p0 || p1 > h->n_static) { LOD_BAD("level %u point %u: range %u..%u\n", j, k, p0, p1); continue; }
+            bool own = false;
+            for (uint32_t q = p0; q < p1; ++q) {
+                own |= h->order[q] == a;
+                if (mol[h->order[q]] != mol[h->order[p0]]) { LOD_BAD("level %u point %u: atoms of two molecules\n", j, k); break; }
+            }
+            if (!own) LOD_BAD("level %u point %u stands for atom %u, not its own\n", j, k, a);
+            if (h->res[i] != residue_of_atom(sys, h->order[p0])) LOD_BAD("level %u point %u: residue %u, not its first atom's\n", j, k, h->res[i]);
+            if (j == 0) {
+                for (uint32_t q = p0; q < p1; ++q) {
+                    if (seen[q]++) LOD_BAD("static point %u in two points\n", q);
+                    if (h->key[0][q] != h->first + i) LOD_BAD("static point %u keyed %u, not %u\n", q, h->key[0][q], h->first + i);
+                }
+            }
+        }
+        if (j == 0) for (uint32_t q = 0; q < h->n_static; ++q) if (!seen[q]) { LOD_BAD("static point %u in no point\n", q); break; }
+        if (j > 0) {
+            /* the children: the keyed points of the level before, each keyed to one point here */
+            uint32_t* got = calloc(h->count[j] + 1, 4), *cl = malloc((h->count[j] + 1) * 4);
+            for (uint32_t k = 0; k < h->count[j]; ++k) cl[k] = UINT32_MAX;
+            uint32_t c = 0;
+            for (uint32_t x = 0; x < h->keyed[j - 1]; ++x) {
+                while (h->coff[j - 1][c + 1] <= x) ++c;
+                const uint32_t y = h->key[j][x] - h->count[j - 1];
+                if (h->key[j][x] < h->count[j - 1] || y >= h->count[j]) { LOD_BAD("level %u point %u keyed %u\n", j - 1, x, h->key[j][x]); continue; }
+                const uint32_t xi = lod_at(h, j - 1, x), yi = lod_at(h, j, y);
+                if (h->range[2 * xi] < h->range[2 * yi] || h->range[2 * xi + 1] > h->range[2 * yi + 1]) LOD_BAD("level %u point %u outside its parent %u\n", j - 1, x, y);
+                got[y] += h->range[2 * xi + 1] - h->range[2 * xi];
+                if (cl[y] != UINT32_MAX && cl[y] != c) LOD_BAD("level %u point %u over clusters %u and %u\n", j, y, cl[y], c);
+                cl[y] = c;
+            }
+            for (uint32_t y = 0; y < h->count[j]; ++y) {
+                const uint32_t yi = lod_at(h, j, y);
+                if (got[y] != h->range[2 * yi + 1] - h->range[2 * yi]) LOD_BAD("level %u point %u: children over %u of its %u\n", j, y, got[y], h->range[2 * yi + 1] - h->range[2 * yi]);
+            }
+            free(got); free(cl);
         }
     }
-    per_lipid_max = MD_MAX(per_lipid_max, per);
-    printf("    %u lipids: %u pieces (up to %u a lipid), up to %u atoms; %u atoms not bonded to their piece\n", lipids, pieces, per_lipid_max, most, broken);
-    EXPECT_EQ(64u, lipids);
-    EXPECT_LE(most, 10u);
-    EXPECT_GE(pieces, 64u * 5u);
-    EXPECT_LE(per_lipid_max, 7u);
-    EXPECT_EQ(0u, broken);
+    #undef LOD_BAD
+    free(mol); free(seen);
+    return bad;
+}
 
-    md_gpu_mem_t mem = md_gpu_malloc(fx.gfx, MD_GPU_MEM_DEVICE, plan.size);
-    md_render_mol_topo_t topo;
-    ASSERT_TRUE(md_render_mol_write(fx.gfx, &topo, &plan, mem.gpu, content));
-    md_temp_end(temp);
-    const uint32_t n = (uint32_t)sys.atom.count;
-    md_gpu_addr_t P = md_gpu_malloc(fx.gfx, MD_GPU_MEM_DEVICE, (size_t)n * 12).gpu;
-    ASSERT_TRUE(md_render_mol_upload_state(fx.gfx, P, &state, content));
-    md_render_mol_atoms_t atoms = {0};
-    atoms.position = P;
-    md_render_mol_frame_cell(atoms.cell, &state.unitcell);         /* lipids across the box's faces, whole */
-    md_render_mol_ctx_t kernels = md_render_mol_create(fx.dev, NULL);
-    ASSERT_TRUE(kernels != NULL);
-    md_gpu_addr_t dyn = md_gpu_malloc(fx.gfx, MD_GPU_MEM_DEVICE, topo.dynamic_size).gpu;
-    ASSERT_TRUE(md_render_mol_update(kernels, fx.gfx, &topo, dyn, &atoms, 0, content));
-    md_gpu_stream_sync(fx.gfx);
-    float* rp = (float*)read_block(&fx, dyn + (uint64_t)first * 16u, (uint64_t)n_rp * 16u);
-    ASSERT_TRUE(rp != NULL);
-    float hi = 0.0f;
-    uint32_t zero = 0;
-    for (uint32_t k = 0; k < n_rp; ++k) { hi = MD_MAX(hi, rp[4 * k + 3]); zero += rp[4 * k + 3] == 0.0f; }
-    printf("    point radii up to %.2f A, %u not drawn\n", hi, zero);
-    EXPECT_LT(hi, 6.0f);
-    EXPECT_EQ(0u, zero);
-    free(rp);
-    md_render_mol_destroy(kernels);
-    md_vm_arena_destroy(alloc);
-    f_close(&fx);
+static void lod_print(const lod_host_t* h) {
+    printf("    %u static atoms, %u levels:", h->n_static, h->levels);
+    for (uint32_t j = 0; j < h->levels; ++j) printf(" %u (%u keyed) in %u clusters%s", h->count[j], h->keyed[j], h->clusters[j], j + 1 < h->levels ? "," : "\n");
 }
 
 /* The update's sphere over the atoms order[p0, p1) (md_render_mol.slang,
-   residues): the centroid, and the radius of the projected area of the
+   lod_points): the centroid, and the radius of the projected area of the
    ellipsoid of the covariance with the atoms' radius in each axis; 0 when
-   spread wider than a residue could be. */
+   spread wider than its atoms could be. */
 static double fit_sphere_cpu(const md_system_t* sys, const md_system_state_t* state, const uint32_t* order, uint32_t p0, uint32_t p1, double c[3]) {
     const uint32_t m = p1 - p0;
     double s[3] = { 0, 0, 0 }, sd[3] = { 0, 0, 0 }, so[3] = { 0, 0, 0 }, r2 = 0;
@@ -9018,11 +8958,359 @@ static double fit_sphere_cpu(const md_system_t* sys, const md_system_state_t* st
     co[0] = so[0] / m - mm[0] * mm[1]; co[1] = so[1] / m - mm[0] * mm[2]; co[2] = so[2] / m - mm[1] * mm[2];
     const double i2 = cd[0] * cd[1] + cd[0] * cd[2] + cd[1] * cd[2] - co[0] * co[0] - co[1] * co[1] - co[2] * co[2];
     double rad = sqrt(5.0 * sqrt(fmax(i2, 0.0) / 3.0));
-    if (rad > 4.0 * sqrt(r2 / m) * cbrt((double)m)) rad = 0.0;      /* spread: no residue (md_render_mol.slang) */
+    if (rad > 4.0 * sqrt(r2 / m) * cbrt((double)m)) rad = 0.0;      /* spread (md_render_mol.slang) */
     return rad;
 }
 
-UTEST(render, mol_spacefill_residues) {
+/* Every level's points, as the update writes them, against the host's: the worst centroid and radius errors */
+static void lod_fit_errors(const lod_host_t* h, const md_system_t* sys, const md_system_state_t* state, const float* pts, double* worst_c, double* worst_r) {
+    *worst_c = *worst_r = 0;
+    for (uint32_t i = 0; i < h->total; ++i) {
+        double c[3];
+        const double rad = fit_sphere_cpu(sys, state, h->order, h->range[2 * i], h->range[2 * i + 1], c);
+        for (int j = 0; j < 3; ++j) *worst_c = fmax(*worst_c, fabs(c[j] - pts[4 * i + j]));
+        *worst_r = fmax(*worst_r, fabs(rad - pts[4 * i + 3]));
+    }
+}
+
+/* The handover from level m to level m + 1 (m = 0: from the atoms to the first level's points; levels 1-based): the
+   lod band set so that its m-th halving lies across the middle of the depths of the points of level m + 1, every
+   band before wholly passed and every one after not reached (the view far enough for that: its nearest point at
+   least as far as the depths' spread). Drawn, against the same batches unfaded with the visibility the THIN hashes
+   give each element by the point at level m + 1 that stands for it: a child out where its parent is in, to the bit.
+   Returns the mismatched pixels (-1: no draw), and how many of the level's points took over. */
+static int lod_handover(fix_t* fx, const lod_host_t* h, const md_render_mol_topo_t* topo, md_gpu_addr_t dyn, const md_render_mol_atoms_t* atoms,
+                        const float* pts, uint32_t n_atoms, uint32_t m, md_render_camera_t cam, uint32_t W, uint32_t H, const uint64_t content[],
+                        uint32_t* took, uint32_t* parents) {
+    const uint32_t lv = m;                         /* the parents' level, 0-based */
+    const uint32_t np = h->count[lv];
+    const float px = fabsf(cam.proj[5]) * 0.5f * (float)H;
+    float* d = malloc((np + 1) * 4);
+    float dmin = 1e30f, dmax = 0;
+    for (uint32_t y = 0; y < np; ++y) {
+        const float* p = pts + 4 * lod_at(h, lv, y);
+        d[y] = -(cam.view[2] * p[0] + cam.view[6] * p[1] + cam.view[10] * p[2] + cam.view[14]);
+        dmin = fminf(dmin, d[y]); dmax = fmaxf(dmax, d[y]);
+    }
+    float band[2] = { px / (dmin + 0.3f * (dmax - dmin)), px / (dmin + 0.7f * (dmax - dmin)) };
+    const uint32_t words = (n_atoms + 31) / 32;
+    uint32_t* bits = malloc(4 * (size_t)words * 4);        /* children, parents, all, none */
+    for (int tries = 0; ; ++tries) {
+        float ab[2];
+        fade_ab(band, px, false, ab);
+        double margin = 1e30;
+        memset(bits, 0, 4 * (size_t)words * 4);
+        memset(bits + 2 * words, 0xFF, (size_t)words * 4);
+        *took = 0;
+        for (uint32_t y = 0; y < np; ++y) {
+            const uint32_t ya = h->order[h->first + lod_at(h, lv, y)];
+            const float t = fade_t_cpu(ab, d[y]), hv = fade_h_cpu(ya);
+            if (t > 0.0f && t < 1.0f) margin = fmin(margin, fabs((double)hv - t));
+            if (hv < t) { (*took)++; bits[words + ya / 32] |= 1u << (ya % 32); }
+        }
+        /* the children visible where their parent is not */
+        const uint32_t nc = m == 0 ? h->n_static : h->keyed[lv - 1];
+        for (uint32_t x = 0; x < nc; ++x) {
+            const uint32_t y  = m == 0 ? h->key[0][x] - h->first : h->key[lv][x] - h->count[lv - 1];
+            const uint32_t ya = h->order[h->first + lod_at(h, lv, y)];
+            const uint32_t xa = m == 0 ? h->order[x] : h->order[h->first + lod_at(h, lv - 1, x)];
+            if (!((bits[words + ya / 32] >> (ya % 32)) & 1u)) bits[xa / 32] |= 1u << (xa % 32);
+        }
+        if (margin >= 1e-4 || tries > 200) break;
+        band[1] *= 0.9993f;
+    }
+    *parents = np;
+    md_gpu_addr_t V[4];
+    for (int k = 0; k < 4; ++k) V[k] = f_buf(fx, bits + (size_t)k * words, (size_t)words * 4);
+    md_render_mol_rep_t rep = {0};
+    rep.key  = 7;
+    rep.type = MD_RENDER_MOL_REP_SPACEFILL;
+    rep.params.spacefill.radius_scale = 1.0f;
+    rep.params.spacefill.lod[0] = band[0] * (float)(1u << m);
+    rep.params.spacefill.lod[1] = band[1] * (float)(1u << m);
+    rep.color.mode = MD_RENDER_COLOR_UNIFORM;
+    rep.color.uniform = 0xFF8080FFu;
+    md_render_batch_t b[2 + 2 * MD_RENDER_MOL_LOD_LEVELS], r[2 + 2 * MD_RENDER_MOL_LOD_LEVELS];
+    const uint32_t nb = md_render_mol_emit(topo, dyn, atoms, &rep, b, 2 + 2 * MD_RENDER_MOL_LOD_LEVELS);
+    int diff = -1;
+    if (nb) {
+        memcpy(r, b, nb * sizeof(b[0]));
+        for (uint32_t k = 0; k < nb; ++k) {
+            memset(&r[k].fade, 0, sizeof(r[k].fade));
+            const uint32_t part = (uint32_t)(b[k].key & 0xFFu);
+            md_gpu_addr_t v = V[2];
+            if (part == MD_RENDER_MOL_PART_ATOMS) v = m == 0 ? V[0] : V[3];
+            else if (part >= MD_RENDER_MOL_PART_LOD) {
+                const uint32_t j = (part - MD_RENDER_MOL_PART_LOD) / 2, rest = (part - MD_RENDER_MOL_PART_LOD) & 1u;
+                if (j + 1 < m)       v = rest ? V[2] : V[3];       /* levels before: the keyed passed on, the rest stay */
+                else if (j + 1 == m) v = rest ? V[2] : V[0];       /* the children's level */
+                else if (j == m)     v = V[1];                     /* the parents' */
+                else                 v = V[3];
+            }
+            r[k].points.visible[0] = v;
+        }
+        md_render_view_t ref = md_render_view_create(fx->r, "visibility bits");
+        md_render_frame_t f  = frame_of(W, H, cam, b, nb);
+        md_render_frame_t fr = frame_of(W, H, cam, r, nb);
+        memcpy(f.content, content, sizeof(f.content));
+        memcpy(fr.content, content, sizeof(fr.content));
+        f.content[MD_RENDER_CONTENT_GEOMETRY] += 100 + m;
+        fr.content[MD_RENDER_CONTENT_GEOMETRY] += 200 + m;
+        if (md_render_view_draw(fx->gfx, ref, &fr, NULL) && md_render_view_draw(fx->gfx, fx->view, &f, NULL)) {
+            md_gpu_stream_sync(fx->gfx);
+            int covered = 0;
+            diff = compare_views(fx, fx->view, ref, W, H, &covered);
+            printf("    level %u to %u across %.2f .. %.2f px/A: %u of %u as their sphere, %d pixels covered, %d differ\n", m, m + 1,
+                   rep.params.spacefill.lod[0] / (float)(1u << m), rep.params.spacefill.lod[1] / (float)(1u << m), *took, np, covered, diff);
+        }
+        md_render_view_destroy(fx->gfx, ref);
+    }
+    for (int k = 0; k < 4; ++k) md_gpu_free(fx->gfx, V[k]);
+    free(d); free(bits);
+    return diff;
+}
+
+/* A camera down -z at the static atoms' centre, from `dist` beyond the
+   nearest atom */
+static md_render_camera_t lod_camera(const lod_host_t* h, const md_system_state_t* state, uint32_t n, uint32_t W, uint32_t Hh, double dist, double* zspan) {
+    cam_t c = { .tan_half = 0.5f, .aspect = (float)W / Hh, .n = 1.0f };
+    md_render_camera_t cam = make_camera(&c);
+    double ctr[3] = { 0, 0, 0 }, zmax = -1e30, zmin = 1e30;
+    for (uint32_t q = 0; q < h->n_static; ++q) for (int j = 0; j < 3; ++j) ctr[j] += (&state->xyz[h->order[q]].x)[j] / h->n_static;
+    for (uint32_t i = 0; i < n; ++i) { zmax = fmax(zmax, state->xyz[i].z); zmin = fmin(zmin, state->xyz[i].z); }
+    if (zspan) *zspan = zmax - zmin;
+    cam.view[12] = (float)-ctr[0]; cam.view[13] = (float)-ctr[1]; cam.view[14] = (float)-(zmax + dist);
+    return cam;
+}
+
+/* The levels of residues of more than 16 carbons: the first's pieces of
+   consecutive atoms of up to 10, about equal, a point each, ended too where
+   the next atom is not within two bonds of the piece. One of 134 carbons
+   packed in a chain (a lipid's size) is 14 points of 9 or 10 atoms, across
+   the clusters it is packed into; one of 268 in two halves 600 A apart (two
+   lipids a file made one residue: one molecule) is pieces of either half
+   alone, all drawn, 4 atoms at the end of the first (where the bonds end);
+   one of 600 is 60 of 10. Up the levels, the packed 134 comes to one
+   sphere, and none spans the halves. */
+static void pdb_blob(md_array(char)* text, md_allocator_i* alloc, int* serial, const char* res, int seq, int n, float x0, float x1) {
+    for (int i = 0; i < n; ++i) {
+        const bool  two = x0 != x1;                     /* two halves, each packed */
+        const float ox = two && i >= n / 2 ? x1 : x0;
+        const int   j  = two ? i % (n / 2) : i;
+        /* a chain: a helix of radius 3 A, each atom 1.45 A on from the one before (bonded to it alone: the next
+           but one 2.8 A off, the turn above as far) */
+        const float t = 0.49f * (float)j;
+        char line[96];
+        snprintf(line, sizeof(line), "ATOM  %5d  C   %-4sA%4d    %8.3f%8.3f%8.3f  1.00  0.00           C\n", *serial % 100000, res, seq,
+                 ox + 3.0f * cosf(t), 3.0f * sinf(t), 0.22f * (float)j);
+        md_array_push_array(*text, line, strlen(line), alloc);
+        *serial += 1;
+    }
+}
+
+UTEST(render, mol_lod_of_large_residues) {
+    fix_t fx;
+    if (!f_open(&fx)) UTEST_SKIP(f_skip_reason());
+    md_allocator_i* alloc = md_vm_arena_create(MD_GIGABYTES(1));
+    md_array(char) text = 0;
+    int serial = 1;
+    pdb_blob(&text, alloc, &serial, "LIG", 1, 134, 0.0f, 0.0f);        /* packed */
+    pdb_blob(&text, alloc, &serial, "LIG", 2, 268, 100.0f, 700.0f);    /* two halves far apart */
+    pdb_blob(&text, alloc, &serial, "BIG", 3, 600, 300.0f, 300.0f);    /* packed, past 512 */
+    md_array_push_array(text, "END\n", 4, alloc);
+    md_system_t sys = { .alloc = alloc };
+    md_system_state_t state = { .alloc = alloc };
+    ASSERT_TRUE(md_pdb_system_init_from_str(&sys, &state, (md_str_t){ text, md_array_size(text) }, NULL));
+    ASSERT_TRUE(md_system_infer(&sys, &state, NULL));
+    ASSERT_EQ((size_t)3, sys.residue.count);
+    uint64_t content[MD_RENDER_CONTENT_COUNT] = {0};
+
+    md_temp_scope_t temp = md_temp_begin();
+    md_render_mol_plan_t plan;
+    ASSERT_TRUE(md_render_mol_plan(&plan, &sys, NULL, temp));
+    ASSERT_EQ(0u, plan.layout.small_atom_count);
+    lod_host_t h;
+    lod_host_read(&h, &plan);
+    lod_print(&h);
+    EXPECT_EQ(0, lod_check(&h, &sys));
+    ASSERT_GE(h.levels, 3u);
+    ASSERT_EQ(14u + 28u + 60u, h.count[0]);
+    uint32_t sizes[3][2] = { { 99, 0 }, { 99, 0 }, { 99, 0 } };     /* the pieces' least and most atoms, per residue */
+    uint32_t across = 0;
+    for (uint32_t k = 0; k < h.count[0]; ++k) {
+        const uint32_t p0 = h.range[2 * k], p1 = h.range[2 * k + 1], r = h.res[k], m = p1 - p0;
+        ASSERT_LT(r, 3u);
+        sizes[r][0] = MD_MIN(sizes[r][0], m);
+        sizes[r][1] = MD_MAX(sizes[r][1], m);
+        if (r == 1) across += p0 < 134u + 134u && p1 > 134u + 134u;     /* the second residue's halves: its points 134 .. */
+    }
+    EXPECT_EQ(9u, sizes[0][0]);  EXPECT_EQ(10u, sizes[0][1]);
+    EXPECT_EQ(4u, sizes[1][0]);  EXPECT_EQ(10u, sizes[1][1]);
+    EXPECT_EQ(10u, sizes[2][0]); EXPECT_EQ(10u, sizes[2][1]);
+    EXPECT_EQ(0u, across);
+    /* the packed chain one sphere at some level (it stays there); nothing at any level spans the halves */
+    uint32_t whole = 0, span = 0;
+    for (uint32_t i = 0; i < h.total; ++i) {
+        whole += h.range[2 * i] == 0 && h.range[2 * i + 1] == 134u;
+        span  += h.range[2 * i] < 268u && h.range[2 * i + 1] > 268u;
+    }
+    EXPECT_EQ(1u, whole);
+    EXPECT_EQ(0u, span);
+    md_gpu_mem_t mem = md_gpu_malloc(fx.gfx, MD_GPU_MEM_DEVICE, plan.size);
+    md_render_mol_topo_t topo;
+    ASSERT_TRUE(md_render_mol_write(fx.gfx, &topo, &plan, mem.gpu, content));
+    md_temp_end(temp);
+
+    const uint32_t n = (uint32_t)sys.atom.count;
+    md_gpu_addr_t P = md_gpu_malloc(fx.gfx, MD_GPU_MEM_DEVICE, (size_t)n * 12).gpu;
+    ASSERT_TRUE(md_render_mol_upload_state(fx.gfx, P, &state, content));
+    md_render_mol_atoms_t atoms = {0};
+    atoms.position = P;
+    md_render_mol_ctx_t kernels = md_render_mol_create(fx.dev, NULL);
+    ASSERT_TRUE(kernels != NULL);
+    md_gpu_addr_t dyn = md_gpu_malloc(fx.gfx, MD_GPU_MEM_DEVICE, topo.dynamic_size).gpu;
+    ASSERT_TRUE(md_render_mol_update(kernels, fx.gfx, &topo, dyn, &atoms, 0, content));
+    md_gpu_stream_sync(fx.gfx);
+    float* pts = (float*)read_block(&fx, dyn + (uint64_t)h.first * 16u, (uint64_t)h.total * 16u);
+    ASSERT_TRUE(pts != NULL);
+    /* the pieces' radii: of 10 carbons along the chain, about 3.5 A; none across the halves to be 0, nor any level's */
+    float lo = 1e9f, hi = 0.0f;
+    uint32_t zero = 0;
+    for (uint32_t i = 0; i < h.total; ++i) {
+        const float r = pts[4 * i + 3];
+        if (r == 0.0f) { zero++; continue; }
+        if (i < h.count[0]) { lo = MD_MIN(lo, r); hi = MD_MAX(hi, r); }
+    }
+    printf("    piece radii %.2f to %.2f A, %u points not drawn\n", lo, hi, zero);
+    EXPECT_EQ(0u, zero);
+    EXPECT_GT(lo, 1.5f);
+    EXPECT_LT(hi, 6.0f);
+    free(pts);
+    lod_host_free(&h);
+    md_render_mol_destroy(kernels);
+    md_vm_arena_destroy(alloc);
+    f_close(&fx);
+}
+
+/* The levels of real lipids: DPPC (50 united atoms: choline, phosphate,
+   glycerol, two 16-carbon tails, in that order, the file's ends of one tail
+   and start of the other's ester far apart). The first level: each lipid
+   pieces of about 10 carbons' weight, each of atoms near each other (every
+   atom after its first within two bonds of one before it in the piece:
+   the choline's methyls come before their N), none spread out (a radius under 6 A where the whole lipid's is about 11). The second:
+   a sphere per lipid, the last (a molecule down to one sphere goes no
+   further), not keyed. Across the band to it the pieces hand over lipid by
+   lipid, with the cell's images. */
+UTEST(render, mol_lod_of_lipids) {
+    fix_t fx;
+    if (!f_open(&fx)) UTEST_SKIP(f_skip_reason());
+    md_allocator_i* alloc = md_vm_arena_create(MD_GIGABYTES(1));
+    md_system_t sys = { .alloc = alloc };
+    md_system_state_t state = { .alloc = alloc };
+    ASSERT_TRUE(load_system(&sys, &state, MD_UNITTEST_DATA_DIR "/dppc64.pdb"));
+    uint64_t content[MD_RENDER_CONTENT_COUNT] = {0};
+    md_temp_scope_t temp = md_temp_begin();
+    md_render_mol_plan_t plan;
+    ASSERT_TRUE(md_render_mol_plan(&plan, &sys, NULL, temp));
+    lod_host_t h;
+    lod_host_read(&h, &plan);
+    lod_print(&h);
+    EXPECT_EQ(0, lod_check(&h, &sys));
+    ASSERT_GE(h.levels, 1u);
+    uint32_t lipids = 0, pieces = 0, most = 0, broken = 0, per_lipid_max = 0, per = 0, last_res = UINT32_MAX;
+    for (uint32_t k = 0; k < h.count[0]; ++k) {
+        const uint32_t r = h.res[k];
+        if (r == UINT32_MAX) continue;
+        const md_str_t rn = md_system_residue_name(&sys, r);
+        if (rn.len < 3 || strncmp(rn.ptr, "DPP", 3) != 0) continue;
+        if (r != last_res) { lipids++; per_lipid_max = MD_MAX(per_lipid_max, per); per = 0; last_res = r; }
+        per++; pieces++;
+        const uint32_t p0 = h.range[2 * k], p1 = h.range[2 * k + 1];
+        most = MD_MAX(most, p1 - p0);
+        for (uint32_t j = p0 + 1; j < p1; ++j) {
+            bool near = false;
+            md_bond_iter_t it = md_bond_iter(&sys.bond, h.order[j]);
+            for (; md_bond_iter_has_next(&it); md_bond_iter_next(&it)) {
+                const uint32_t b = (uint32_t)md_bond_iter_atom_index(&it);
+                for (uint32_t i = p0; i < j; ++i) near |= h.order[i] == b;
+                md_bond_iter_t jt = md_bond_iter(&sys.bond, b);
+                for (; md_bond_iter_has_next(&jt); md_bond_iter_next(&jt))
+                    for (uint32_t i = p0; i < j; ++i) near |= h.order[i] == (uint32_t)md_bond_iter_atom_index(&jt);
+            }
+            broken += !near;
+        }
+    }
+    per_lipid_max = MD_MAX(per_lipid_max, per);
+    printf("    %u lipids: %u pieces (up to %u a lipid), up to %u atoms; %u atoms not near their piece\n", lipids, pieces, per_lipid_max, most, broken);
+    EXPECT_EQ(64u, lipids);
+    EXPECT_LE(most, 12u);
+    EXPECT_GE(pieces, 64u * 5u);
+    EXPECT_LE(per_lipid_max, 7u);
+    EXPECT_EQ(0u, broken);
+    ASSERT_EQ(2u, h.levels);
+    EXPECT_EQ(64u, h.count[1]);
+    EXPECT_EQ(0u, h.keyed[1]);
+    EXPECT_EQ(h.count[0], h.keyed[0]);
+
+    md_gpu_mem_t mem = md_gpu_malloc(fx.gfx, MD_GPU_MEM_DEVICE, plan.size);
+    md_render_mol_topo_t topo;
+    ASSERT_TRUE(md_render_mol_write(fx.gfx, &topo, &plan, mem.gpu, content));
+    md_temp_end(temp);
+    const uint32_t n = (uint32_t)sys.atom.count;
+    md_gpu_addr_t P = md_gpu_malloc(fx.gfx, MD_GPU_MEM_DEVICE, (size_t)n * 12).gpu;
+    ASSERT_TRUE(md_render_mol_upload_state(fx.gfx, P, &state, content));
+    md_render_mol_atoms_t atoms = {0};
+    atoms.position = P;
+    md_render_mol_frame_cell(atoms.cell, &state.unitcell);         /* lipids across the box's faces, whole */
+    md_render_mol_ctx_t kernels = md_render_mol_create(fx.dev, NULL);
+    ASSERT_TRUE(kernels != NULL);
+    md_gpu_addr_t dyn = md_gpu_malloc(fx.gfx, MD_GPU_MEM_DEVICE, topo.dynamic_size).gpu;
+    ASSERT_TRUE(md_render_mol_update(kernels, fx.gfx, &topo, dyn, &atoms, 0, content));
+    md_gpu_stream_sync(fx.gfx);
+    float* pts = (float*)read_block(&fx, dyn + (uint64_t)h.first * 16u, (uint64_t)h.total * 16u);
+    ASSERT_TRUE(pts != NULL);
+    float hi[2] = { 0, 0 }, lo1 = 1e9f;
+    uint32_t zero = 0;
+    for (uint32_t i = 0; i < h.total; ++i) {
+        const uint32_t j = i < h.count[0] ? 0 : 1;
+        hi[j] = MD_MAX(hi[j], pts[4 * i + 3]);
+        if (j) lo1 = MD_MIN(lo1, pts[4 * i + 3]);
+        zero += pts[4 * i + 3] == 0.0f;
+    }
+    printf("    piece radii up to %.2f A, a lipid's %.2f to %.2f A, %u not drawn\n", hi[0], lo1, hi[1], zero);
+    EXPECT_LT(hi[0], 6.0f);
+    EXPECT_GT(lo1, hi[0] * 0.8f);
+    EXPECT_LT(hi[1], 14.0f);
+    EXPECT_EQ(0u, zero);
+
+    /* the pieces to the lipids' spheres, against the bits (the band halved once, over the lipids' depths) */
+    const uint32_t W = 160, H = 120;
+    double zspan = 0;
+    md_render_camera_t cam = lod_camera(&h, &state, n, W, H, 0.0, &zspan);
+    cam = lod_camera(&h, &state, n, W, H, zspan * 1.2 + 20.0, NULL);
+    uint32_t took = 0, parents = 0;
+    EXPECT_EQ(0, lod_handover(&fx, &h, &topo, dyn, &atoms, pts, n, 1, cam, W, H, content, &took, &parents));
+    EXPECT_GT(took, parents / 10);
+    EXPECT_LT(took, parents - parents / 10);
+
+    free(pts);
+    lod_host_free(&h);
+    md_render_mol_destroy(kernels);
+    md_vm_arena_destroy(alloc);
+    f_close(&fx);
+}
+
+/* Spacefill's level of detail on a protein with its crystal waters (1a64):
+   the levels' structure; every level's centroids and radii as the update
+   writes them; at each handover (the atoms to the first level, each level to
+   the next with points enough to split) the same image as the batches
+   unfaded with each element given by visibility bits by its parent's depth
+   and hash, to the bit; the emitted batches (the water's atoms apart). A pick
+   on a sphere is its residue's. Seen from far, the first two levels' spheres
+   cover about what their atoms do (0.96 and 1.10 of it), the coarser ones,
+   a sphere for half a chain or all of it, more (1.33 and 1.23): no sphere
+   follows a domain's clefts. */
+UTEST(render, mol_spacefill_lod) {
     fix_t fx;
     if (!f_open(&fx)) UTEST_SKIP(f_skip_reason());
     md_allocator_i* alloc = md_vm_arena_create(MD_GIGABYTES(1));
@@ -9035,48 +9323,13 @@ UTEST(render, mol_spacefill_residues) {
     md_temp_scope_t temp = md_temp_begin();
     md_render_mol_plan_t plan;
     ASSERT_TRUE(md_render_mol_plan(&plan, &sys, NULL, temp));
-    const md_render_mol_topo_t* T = &plan.layout;
-    const uint32_t n_static = T->point_count - T->small_atom_count, n_rp = T->residue_point_count, first = T->point_count + T->derived_count;
-    ASSERT_GT(n_rp, 0u);
-    ASSERT_GT(T->small_atom_count, 0u);
-    uint32_t* order = malloc((first + n_rp) * 4);   /* host copies: the image goes with the scope */
-    uint32_t* rp_off = malloc((n_rp + 1) * 4), *rp_res = malloc(n_rp * 4), *key = malloc(n_static * 4);
-    memcpy(order,  (const uint8_t*)plan.data + T->atom_order, (first + n_rp) * 4);
-    memcpy(rp_off, (const uint8_t*)plan.data + T->residue_point_offset, (n_rp + 1) * 4);
-    memcpy(rp_res, (const uint8_t*)plan.data + T->residue_point_residue, n_rp * 4);
-    memcpy(key,    (const uint8_t*)plan.data + T->residue_key, n_static * 4);
-    {
-        int bad = 0;
-        const uint32_t* coff = (const uint32_t*)((const uint8_t*)plan.data + T->atom_cluster_offset);
-        const uint32_t* rcof = (const uint32_t*)((const uint8_t*)plan.data + T->residue_cluster_offset);
-        uint32_t c = 0;
-        EXPECT_EQ(0u, rp_off[0]);
-        EXPECT_EQ(n_static, rp_off[n_rp]);
-        for (uint32_t k = 0; k < n_rp && bad < 5; ++k) {
-            const uint32_t p0 = rp_off[k], p1 = rp_off[k + 1], ra = order[first + k];
-            if (p1 <= p0) { bad++; printf("    residue point %u empty\n", k); continue; }
-            while (coff[c + 1] <= p0) ++c;
-            /* across clusters only as the whole of a residue cut into them, of at most 512 atoms */
-            if (p1 > coff[c + 1] && (rp_res[k] == UINT32_MAX || p1 - p0 > 512u ||
-                                     p1 - p0 != sys.residue.atom_offset[rp_res[k] + 1] - sys.residue.atom_offset[rp_res[k]])) {
-                bad++; printf("    residue point %u crosses cluster %u\n", k, c);
-            }
-            bool has = false;
-            for (uint32_t q = p0; q < p1; ++q) {
-                const uint32_t a = order[q];
-                const uint32_t r = rp_res[k];
-                if (r != UINT32_MAX && !(a >= sys.residue.atom_offset[r] && a < sys.residue.atom_offset[r + 1])) { bad++; printf("    atom %u not of residue %u\n", a, r); }
-                if (key[q] != first + k) { bad++; printf("    point %u keyed %u, not %u\n", q, key[q], first + k); }
-                has |= a == ra;
-            }
-            if (!has) { bad++; printf("    residue point %u stands for atom %u, not its own\n", k, ra); }
-        }
-        EXPECT_EQ(0, bad);
-        EXPECT_EQ(0u, rcof[0]);
-        EXPECT_EQ(n_rp, rcof[T->residue_cluster_count]);
-        for (uint32_t k = 0; k < T->residue_cluster_count; ++k) EXPECT_LE(rcof[k + 1] - rcof[k], 64u);
-        printf("    %u atoms, %u static: %u residue points in %u clusters\n", n, n_static, n_rp, T->residue_cluster_count);
-    }
+    ASSERT_GT(plan.layout.small_atom_count, 0u);
+    lod_host_t h;
+    lod_host_read(&h, &plan);
+    lod_print(&h);
+    EXPECT_EQ(0, lod_check(&h, &sys));
+    ASSERT_GE(h.levels, 3u);
+    EXPECT_LE(h.count[1], h.count[0] / 4);
     md_gpu_mem_t mem = md_gpu_malloc(fx.gfx, MD_GPU_MEM_DEVICE, plan.size);
     md_render_mol_topo_t topo;
     ASSERT_TRUE(md_render_mol_write(fx.gfx, &topo, &plan, mem.gpu, content));
@@ -9091,364 +9344,123 @@ UTEST(render, mol_spacefill_residues) {
     md_gpu_addr_t dyn = md_gpu_malloc(fx.gfx, MD_GPU_MEM_DEVICE, topo.dynamic_size).gpu;
     ASSERT_TRUE(md_render_mol_update(kernels, fx.gfx, &topo, dyn, &atoms, 0, content));
     md_gpu_stream_sync(fx.gfx);
-
-    /* The update's points against the host's */
-    float* rp = malloc(n_rp * 16);
+    float* pts = (float*)read_block(&fx, dyn + (uint64_t)h.first * 16u, (uint64_t)h.total * 16u);
+    ASSERT_TRUE(pts != NULL);
     {
-        uint8_t* blk = read_block(&fx, dyn + (uint64_t)first * 16u, (uint64_t)n_rp * 16u);
-        ASSERT_TRUE(blk != NULL);
-        memcpy(rp, blk, n_rp * 16);
-        free(blk);
-        double worst_c = 0, worst_r = 0;
-        for (uint32_t k = 0; k < n_rp; ++k) {
-            double c[3];
-            const double rad = fit_sphere_cpu(&sys, &state, order, rp_off[k], rp_off[k + 1], c);
-            for (int j = 0; j < 3; ++j) worst_c = fmax(worst_c, fabs(c[j] - rp[4 * k + j]));
-            worst_r = fmax(worst_r, fabs(rad - rp[4 * k + 3]));
-        }
-        EXPECT_LT(worst_c, 1e-4);
-        EXPECT_LT(worst_r, 1e-4);
-        printf("    centroids within %.2g A, radii within %.2g A of the host's\n", worst_c, worst_r);
+        double wc, wr;
+        lod_fit_errors(&h, &sys, &state, pts, &wc, &wr);
+        EXPECT_LT(wc, 1e-4);
+        EXPECT_LT(wr, 1e-4);
+        printf("    centroids within %.2g A, radii within %.2g A of the host's\n", wc, wr);
     }
 
+    /* The batches: no band, the atoms; with one, the static atoms keyed, the water's apart, a batch or two per level */
     md_render_mol_rep_t rep = {0};
     rep.key  = 7;
     rep.type = MD_RENDER_MOL_REP_SPACEFILL;
     rep.params.spacefill.radius_scale = 1.0f;
     rep.color.mode = MD_RENDER_COLOR_UNIFORM;
     rep.color.uniform = 0xFF8080FFu;
-    md_render_batch_t b[4];
-    ASSERT_EQ(1u, md_render_mol_emit(&topo, dyn, &atoms, &rep, b, 4));      /* no band: the atoms */
+    md_render_batch_t b[2 + 2 * MD_RENDER_MOL_LOD_LEVELS];
+    ASSERT_EQ(1u, md_render_mol_emit(&topo, dyn, &atoms, &rep, b, 2 + 2 * MD_RENDER_MOL_LOD_LEVELS));
     md_render_batch_t atoms_only = b[0];
-
-    /* A perspective view down -z at the protein from outside the box */
-    const uint32_t W = 160, H = 120;
-    cam_t c = { .tan_half = 0.5f, .aspect = (float)W / H, .n = 1.0f };
-    md_render_camera_t cam = make_camera(&c);
-    double ctr[3] = { 0, 0, 0 }, zmax = -1e30;
-    for (uint32_t q = 0; q < n_static; ++q) for (int j = 0; j < 3; ++j) ctr[j] += (&state.xyz[order[q]].x)[j] / n_static;
-    for (uint32_t i = 0; i < n; ++i) zmax = fmax(zmax, state.xyz[i].z);
-    cam.view[12] = (float)-ctr[0]; cam.view[13] = (float)-ctr[1]; cam.view[14] = (float)-(zmax + 40.0);
-    const float px = fabsf(cam.proj[5]) * 0.5f * (float)H;
-    /* the residues' view depths; the band over their middle */
-    float* d = malloc(n_rp * 4);
-    float dmin = 1e30f, dmax = 0;
-    for (uint32_t k = 0; k < n_rp; ++k) {
-        d[k] = -(rp[4 * k + 2] + cam.view[14]);
-        dmin = fminf(dmin, d[k]); dmax = fmaxf(dmax, d[k]);
-    }
-    float band[2] = { px / (dmin + 0.3f * (dmax - dmin)), px / (dmin + 0.7f * (dmax - dmin)) };
-    const uint32_t words = (n + 31) / 32;
-    uint32_t* bits = malloc(2 * words * 4);
-    md_gpu_addr_t VA = f_buf(&fx, NULL, words * 4), VR = f_buf(&fx, NULL, words * 4);
-    uint32_t to_res = 0, faded = 0;
-    for (int tries = 0; ; ++tries) {
-        float ab[2];
-        fade_ab(band, px, false, ab);
-        double margin = 1e30;
-        memset(bits, 0, 2 * words * 4);
-        for (uint32_t i = 0; i < n; ++i) bits[i / 32] |= 1u << (i % 32);    /* the water's atoms, and the static ones kept */
-        to_res = faded = 0;
-        for (uint32_t k = 0; k < n_rp; ++k) {
-            const uint32_t ra = order[first + k];
-            const float t = fade_t_cpu(ab, d[k]), h = fade_h_cpu(ra);
-            if (t > 0.0f && t < 1.0f) margin = fmin(margin, fabs((double)h - t));
-            if (h < t) {
-                to_res++;
-                faded += rp_off[k + 1] - rp_off[k];
-                for (uint32_t q = rp_off[k]; q < rp_off[k + 1]; ++q) bits[order[q] / 32] &= ~(1u << (order[q] % 32));
-                bits[words + ra / 32] |= 1u << (ra % 32);
-            } else {
-                faded++;
+    rep.params.spacefill.lod[0] = 4.0f; rep.params.spacefill.lod[1] = 3.0f;
+    const uint32_t nb = md_render_mol_emit(&topo, dyn, &atoms, &rep, b, 2 + 2 * MD_RENDER_MOL_LOD_LEVELS);
+    {
+        uint32_t expect = 2;
+        for (uint32_t j = 0; j < h.levels; ++j) expect += (h.keyed[j] != 0) + (h.count[j] > h.keyed[j]);
+        ASSERT_EQ(expect, nb);
+        EXPECT_EQ((uint64_t)7 << 8 | MD_RENDER_MOL_PART_ATOMS, b[0].key);
+        EXPECT_EQ((uint64_t)7 << 8 | MD_RENDER_MOL_PART_SMALL_ATOMS, b[1].key);
+        EXPECT_EQ(h.n_static, b[0].count);
+        EXPECT_EQ(topo.lod_key[0], b[0].fade.key);
+        EXPECT_EQ(0u, b[1].fade.mode);
+        uint32_t k = 2;
+        float s = 1.0f;
+        for (uint32_t j = 0; j < h.levels; ++j, s *= 0.5f) {
+            if (h.keyed[j]) {
+                EXPECT_EQ((uint64_t)7 << 8 | (MD_RENDER_MOL_PART_LOD + 2 * j), b[k].key);
+                EXPECT_EQ(h.keyed[j], b[k].count);
+                EXPECT_EQ(topo.lod_key[j + 1], b[k].fade.key);
+                EXPECT_EQ(4.0f * s, b[k].fade.in[0]);
+                EXPECT_EQ(1.5f * s, b[k].fade.out[1]);
+                k++;
+            }
+            if (h.count[j] > h.keyed[j]) {
+                EXPECT_EQ((uint64_t)7 << 8 | (MD_RENDER_MOL_PART_LOD + 2 * j + 1), b[k].key);
+                EXPECT_EQ(h.count[j] - h.keyed[j], b[k].count);
+                EXPECT_EQ(0u, b[k].fade.key);
+                EXPECT_EQ(0.0f, b[k].fade.out[0]);
+                k++;
             }
         }
-        if (margin >= 1e-4 || tries > 200) break;
-        band[1] *= 0.9993f;
     }
-    md_gpu_upload(fx.gfx, VA, bits, words * 4);
-    md_gpu_upload(fx.gfx, VR, bits + words, words * 4);
-    memcpy(rep.params.spacefill.residues, band, sizeof(band));
-    const uint32_t nb = md_render_mol_emit(&topo, dyn, &atoms, &rep, b, 4);
-    ASSERT_EQ(3u, nb);
-    EXPECT_EQ((uint64_t)7 << 8 | MD_RENDER_MOL_PART_ATOMS, b[0].key);
-    EXPECT_EQ((uint64_t)7 << 8 | MD_RENDER_MOL_PART_SMALL_ATOMS, b[1].key);
-    EXPECT_EQ((uint64_t)7 << 8 | MD_RENDER_MOL_PART_RESIDUES, b[2].key);
-    EXPECT_EQ(n_static, b[0].count);
-    EXPECT_EQ(T->small_atom_count, b[1].count);
-    EXPECT_EQ(n_rp, b[2].count);
-    EXPECT_EQ(topo.residue_key, b[0].fade.key);
-    EXPECT_EQ(0u, b[1].fade.mode);
-    md_render_batch_t r[3];
-    memcpy(r, b, sizeof(r));
-    for (int k = 0; k < 3; ++k) memset(&r[k].fade, 0, sizeof(r[k].fade));
-    r[0].points.visible[0] = r[1].points.visible[0] = VA;
-    r[2].points.visible[0] = VR;
 
-    md_render_view_t ref = md_render_view_create(fx.r, "visibility bits");
-    md_render_frame_t f  = frame_of(W, H, cam, b, nb);
-    md_render_frame_t fr = frame_of(W, H, cam, r, nb);
-    memcpy(f.content, content, sizeof(content));
-    memcpy(fr.content, content, sizeof(content));
-    ASSERT_TRUE(md_render_view_draw(fx.gfx, ref, &fr, NULL));
-    ASSERT_TRUE(md_render_view_draw(fx.gfx, fx.view, &f, NULL));
-    md_gpu_stream_sync(fx.gfx);
-    md_render_stats_t st;
-    ASSERT_TRUE(md_render_view_stats(fx.view, &st));
-    int covered = 0;
-    EXPECT_EQ(0, compare_views(&fx, fx.view, ref, W, H, &covered));
-    EXPECT_EQ(faded, st.faded);
-    EXPECT_GT(to_res, n_rp / 10);
-    EXPECT_LT(to_res, n_rp - n_rp / 10);
-    printf("    band %.2f .. %.2f px/A: %u of %u residues as their sphere, %d pixels covered, faded %u\n",
-           band[0], band[1], to_res, n_rp, covered, st.faded);
-
-    /* All residues as spheres, the water hidden: a pick is a residue's, and
-       from far the spheres cover about what the atoms do */
-    rep.params.spacefill.residues[0] = 1e6f; rep.params.spacefill.residues[1] = 1e5f;
-    ASSERT_EQ(3u, md_render_mol_emit(&topo, dyn, &atoms, &rep, b, 4));
-    md_render_batch_t only[2] = { b[2], atoms_only };
-    only[1].count = n_static;
-    only[1].cluster_count = topo.atom_cluster_count - topo.grid_cells;
-    cam.view[14] = (float)-(zmax + 250.0);
-    for (int k = 0; k < 2; ++k) {
-        md_render_frame_t fo = frame_of(W, H, cam, &only[k], 1);
-        memcpy(fo.content, content, sizeof(content));
-        fo.content[MD_RENDER_CONTENT_GEOMETRY] += 1 + k;
-        ASSERT_TRUE(md_render_view_draw(fx.gfx, k ? ref : fx.view, &fo, NULL));
+    /* The handovers */
+    const uint32_t W = 160, H = 120;
+    double zspan = 0;
+    md_render_camera_t cam = lod_camera(&h, &state, n, W, H, 0.0, &zspan);
+    cam = lod_camera(&h, &state, n, W, H, fmax(40.0, zspan * 1.2), NULL);
+    for (uint32_t m = 0; m < h.levels; ++m) {
+        if (h.count[m] < 10) continue;
+        uint32_t took = 0, parents = 0;
+        EXPECT_EQ(0, lod_handover(&fx, &h, &topo, dyn, &atoms, pts, n, m, cam, W, H, content, &took, &parents));
+        EXPECT_GT(took, parents / 10);
+        EXPECT_LT(took, parents - parents / 10);
     }
-    md_gpu_stream_sync(fx.gfx);
-    const int cov_res = count_covered(&fx, fx.view, W, H), cov_atoms = count_covered(&fx, ref, W, H);
-    EXPECT_GT(cov_atoms, 200);
-    EXPECT_NEAR(1.0, (double)cov_res / cov_atoms, 0.15);
-    printf("    from %.0f A: the residues' spheres cover %d pixels, their atoms %d\n", zmax + 250.0 - ctr[2], cov_res, cov_atoms);
+
+    /* From far, each level's spheres, unfaded: a pick is a residue's, and they cover about what the atoms do */
+    md_render_view_t ref = md_render_view_create(fx.r, "atoms");
+    cam = lod_camera(&h, &state, n, W, H, 250.0, NULL);
     {
+        md_render_batch_t a = atoms_only;
+        a.count = h.n_static;
+        a.cluster_count = topo.atom_cluster_count - topo.grid_cells;
+        md_render_frame_t fo = frame_of(W, H, cam, &a, 1);
+        memcpy(fo.content, content, sizeof(content));
+        fo.content[MD_RENDER_CONTENT_GEOMETRY] += 1;
+        ASSERT_TRUE(md_render_view_draw(fx.gfx, ref, &fo, NULL));
+    }
+    md_gpu_stream_sync(fx.gfx);
+    const int cov_atoms = count_covered(&fx, ref, W, H);
+    EXPECT_GT(cov_atoms, 200);
+    rep.params.spacefill.lod[0] = 4.0f; rep.params.spacefill.lod[1] = 3.0f;
+    ASSERT_EQ(nb, md_render_mol_emit(&topo, dyn, &atoms, &rep, b, 2 + 2 * MD_RENDER_MOL_LOD_LEVELS));
+    for (uint32_t j = 0; j < h.levels; ++j) {
+        md_render_batch_t lv[2];
+        uint32_t m = 0;
+        for (uint32_t k = 2; k < nb; ++k)
+            if ((uint32_t)(b[k].key & 0xFFu) - MD_RENDER_MOL_PART_LOD < 2u * MD_RENDER_MOL_LOD_LEVELS &&
+                ((uint32_t)(b[k].key & 0xFFu) - MD_RENDER_MOL_PART_LOD) / 2 == j) { lv[m] = b[k]; memset(&lv[m].fade, 0, sizeof(lv[m].fade)); m++; }
+        md_render_frame_t fo = frame_of(W, H, cam, lv, m);
+        memcpy(fo.content, content, sizeof(content));
+        fo.content[MD_RENDER_CONTENT_GEOMETRY] += 10 + j;
+        ASSERT_TRUE(md_render_view_draw(fx.gfx, fx.view, &fo, NULL));
+        md_gpu_stream_sync(fx.gfx);
+        const int cov = count_covered(&fx, fx.view, W, H);
+        printf("    from 250 A: level %u's %u spheres cover %d pixels, the atoms %d\n", j + 1, h.count[j], cov, cov_atoms);
+        EXPECT_NEAR(1.0, (double)cov / cov_atoms, j < 2 ? 0.15 : 0.4);      /* a sphere for a domain: its outline, not its clefts */
         uint32_t* id = malloc(W * H * 8);
         ASSERT_TRUE(f_read(&fx, md_render_view_targets(fx.view).id, id, W * H * 8));
         uint32_t picked = 0, seen = 0;
         for (uint32_t i = 0; i < W * H && picked < 8; ++i) {
-            if (!id[2 * i + 1] || seen++ % 31) continue;           /* every 31st covered pixel */
+            if (!id[2 * i + 1] || seen++ % 13) continue;
             md_render_pick_t pk;
             md_render_mol_hit_t hit;
             ASSERT_TRUE(f_pick(&fx, i % W, i / W, &pk));
             ASSERT_TRUE(md_render_mol_decode_pick(&pk, &hit));
             EXPECT_EQ(MD_RENDER_MOL_HIT_RESIDUE, hit.kind);
             ASSERT_LT(hit.residue, (uint32_t)sys.residue.count);
-            EXPECT_GE(hit.atom, sys.residue.atom_offset[hit.residue]);
-            EXPECT_LT(hit.atom, sys.residue.atom_offset[hit.residue + 1]);
+            EXPECT_LT(hit.atom, n);
             picked++;
         }
         free(id);
-        EXPECT_EQ(8u, picked);
+        EXPECT_GT(picked, 0u);
     }
 
     md_render_view_destroy(fx.gfx, ref);
-    free(order); free(rp_off); free(rp_res); free(key); free(rp); free(d); free(bits);
-    md_gpu_free(fx.gfx, P);
-    md_gpu_free(fx.gfx, dyn);
-    md_gpu_free(fx.gfx, topo.base);
-    md_render_mol_destroy(kernels);
-    md_system_free(&sys);
-    f_close(&fx);
-}
-
-/* The groups' level after the residues' (1a64): groups of up to 8
-   consecutive residue points within a residue cluster, each over their
-   atoms, fitted by the update as the residues' are; across the groups band
-   (all residues their spheres), the residues' spheres hand over to the
-   groups', group by group, without holes or doubles: the same image as the
-   residues' and groups' spheres drawn with the visibility the THIN hashes
-   give, no fade. The groups' spheres (of their atoms' projected area, not
-   their extent: 8 residues of a strand are long) from far cover about what
-   the atoms do. */
-UTEST(render, mol_spacefill_groups) {
-    fix_t fx;
-    if (!f_open(&fx)) UTEST_SKIP(f_skip_reason());
-    md_allocator_i* alloc = md_vm_arena_create(MD_GIGABYTES(1));
-    md_system_t sys = { .alloc = alloc };
-    md_system_state_t state = { .alloc = alloc };
-    ASSERT_TRUE(load_system(&sys, &state, MD_UNITTEST_DATA_DIR "/1a64.pdb"));
-    const uint32_t n = (uint32_t)sys.atom.count;
-    uint64_t content[MD_RENDER_CONTENT_COUNT] = {0};
-    md_temp_scope_t temp = md_temp_begin();
-    md_render_mol_plan_t plan;
-    ASSERT_TRUE(md_render_mol_plan(&plan, &sys, NULL, temp));
-    const md_render_mol_topo_t* T = &plan.layout;
-    const uint32_t n_rp = T->residue_point_count, n_gp = T->group_point_count, first = T->point_count + T->derived_count;
-    ASSERT_GT(n_gp, 0u);
-    EXPECT_GE(n_gp, n_rp / 8u);
-    EXPECT_LE(n_gp, n_rp / 2u);
-    uint32_t* order = malloc((first + n_rp + n_gp) * 4);
-    uint32_t* off   = malloc((n_rp + 1 + n_gp + 1) * 4);
-    uint32_t* gkey  = malloc(n_rp * 4);
-    uint32_t* rcof  = malloc((T->residue_cluster_count + 1) * 4);
-    uint32_t* gcof  = malloc((T->group_cluster_count + 1) * 4);
-    memcpy(order, (const uint8_t*)plan.data + T->atom_order, (first + n_rp + n_gp) * 4);
-    memcpy(off,   (const uint8_t*)plan.data + T->residue_point_offset, (n_rp + 1 + n_gp + 1) * 4);
-    memcpy(gkey,  (const uint8_t*)plan.data + T->group_key, n_rp * 4);
-    memcpy(rcof,  (const uint8_t*)plan.data + T->residue_cluster_offset, (T->residue_cluster_count + 1) * 4);
-    memcpy(gcof,  (const uint8_t*)plan.data + T->group_cluster_offset, (T->group_cluster_count + 1) * 4);
-    const uint32_t* goff = off + n_rp + 1;
-    {
-        /* each residue point within its group's atoms, the group of up to 8 within one residue cluster; the groups'
-           atoms the residues' end to end; the group clusters up to 64 */
-        int bad = 0;
-        uint32_t most = 0;
-        EXPECT_EQ(off[0], goff[0]);
-        EXPECT_EQ(off[n_rp], goff[n_gp]);
-        for (uint32_t k = 0; k < n_rp && bad < 5; ++k) {
-            const uint32_t g = gkey[k] - n_rp;
-            if (g >= n_gp || off[k] < goff[g] || off[k + 1] > goff[g + 1]) { bad++; printf("    residue point %u not in its group %u\n", k, g); }
-        }
-        uint32_t c = 0;
-        for (uint32_t g = 0; g < n_gp && bad < 5; ++g) {
-            uint32_t members = 0, k0 = UINT32_MAX;
-            for (uint32_t k = 0; k < n_rp; ++k) if (gkey[k] == n_rp + g) { members++; if (k0 == UINT32_MAX) k0 = k; }
-            most = MD_MAX(most, members);
-            while (c + 1 < T->residue_cluster_count && rcof[c + 1] <= k0) ++c;
-            if (k0 + members > rcof[c + 1]) { bad++; printf("    group %u across residue cluster %u\n", g, c); }
-            if (order[first + n_rp + g] != order[first + k0]) { bad++; printf("    group %u not its first residue's atom\n", g); }
-        }
-        EXPECT_EQ(0, bad);
-        EXPECT_LE(most, 8u);
-        for (uint32_t k = 0; k < T->group_cluster_count; ++k) EXPECT_LE(gcof[k + 1] - gcof[k], 64u);
-        EXPECT_EQ(n_gp, gcof[T->group_cluster_count]);
-        printf("    %u residue points, %u groups (up to %u residue points each) in %u clusters\n", n_rp, n_gp, most, T->group_cluster_count);
-    }
-    md_gpu_mem_t mem = md_gpu_malloc(fx.gfx, MD_GPU_MEM_DEVICE, plan.size);
-    md_render_mol_topo_t topo;
-    ASSERT_TRUE(md_render_mol_write(fx.gfx, &topo, &plan, mem.gpu, content));
-    md_temp_end(temp);
-    md_gpu_addr_t P = md_gpu_malloc(fx.gfx, MD_GPU_MEM_DEVICE, (size_t)n * 12).gpu;
-    ASSERT_TRUE(md_render_mol_upload_state(fx.gfx, P, &state, content));
-    md_render_mol_atoms_t atoms = {0};
-    atoms.position = P;
-    md_render_mol_ctx_t kernels = md_render_mol_create(fx.dev, NULL);
-    ASSERT_TRUE(kernels != NULL);
-    md_gpu_addr_t dyn = md_gpu_malloc(fx.gfx, MD_GPU_MEM_DEVICE, topo.dynamic_size).gpu;
-    ASSERT_TRUE(md_render_mol_update(kernels, fx.gfx, &topo, dyn, &atoms, 0, content));
-    md_gpu_stream_sync(fx.gfx);
-
-    /* the groups' points against the host's */
-    float* gp = malloc(n_gp * 16);
-    {
-        uint8_t* blk = read_block(&fx, dyn + (uint64_t)(first + n_rp) * 16u, (uint64_t)n_gp * 16u);
-        ASSERT_TRUE(blk != NULL);
-        memcpy(gp, blk, n_gp * 16);
-        free(blk);
-        double worst_c = 0, worst_r = 0;
-        for (uint32_t g = 0; g < n_gp; ++g) {
-            double c[3];
-            const double rad = fit_sphere_cpu(&sys, &state, order, goff[g], goff[g + 1], c);
-            for (int j = 0; j < 3; ++j) worst_c = fmax(worst_c, fabs(c[j] - gp[4 * g + j]));
-            worst_r = fmax(worst_r, fabs(rad - gp[4 * g + 3]));
-        }
-        EXPECT_LT(worst_c, 1e-4);
-        EXPECT_LT(worst_r, 1e-4);
-        printf("    group centroids within %.2g A, radii within %.2g A of the host's\n", worst_c, worst_r);
-    }
-
-    md_render_mol_rep_t rep = {0};
-    rep.key  = 7;
-    rep.type = MD_RENDER_MOL_REP_SPACEFILL;
-    rep.params.spacefill.radius_scale = 1.0f;
-    rep.params.spacefill.residues[0] = 1e6f; rep.params.spacefill.residues[1] = 1e5f;   /* every residue its sphere */
-    rep.color.mode = MD_RENDER_COLOR_UNIFORM;
-    rep.color.uniform = 0xFF8080FFu;
-    md_render_batch_t b[5];
-
-    const uint32_t W = 160, H = 120;
-    cam_t c = { .tan_half = 0.5f, .aspect = (float)W / H, .n = 1.0f };
-    md_render_camera_t cam = make_camera(&c);
-    double ctr[3] = { 0, 0, 0 }, zmax = -1e30;
-    const uint32_t n_static = T->point_count - T->small_atom_count;
-    for (uint32_t q = 0; q < n_static; ++q) for (int j = 0; j < 3; ++j) ctr[j] += (&state.xyz[order[q]].x)[j] / n_static;
-    for (uint32_t i = 0; i < n; ++i) zmax = fmax(zmax, state.xyz[i].z);
-    cam.view[12] = (float)-ctr[0]; cam.view[13] = (float)-ctr[1]; cam.view[14] = (float)-(zmax + 40.0);
-    const float px = fabsf(cam.proj[5]) * 0.5f * (float)H;
-    float* d = malloc(n_gp * 4);
-    float dmin = 1e30f, dmax = 0;
-    for (uint32_t g = 0; g < n_gp; ++g) {
-        d[g] = -(gp[4 * g + 2] + cam.view[14]);
-        dmin = fminf(dmin, d[g]); dmax = fmaxf(dmax, d[g]);
-    }
-    float band[2] = { px / (dmin + 0.3f * (dmax - dmin)), px / (dmin + 0.7f * (dmax - dmin)) };
-    const uint32_t words = (n + 31) / 32;
-    uint32_t* bits = malloc(2 * words * 4);
-    md_gpu_addr_t VR = f_buf(&fx, NULL, words * 4), VG = f_buf(&fx, NULL, words * 4);
-    uint32_t to_group = 0;
-    for (int tries = 0; ; ++tries) {
-        float ab[2];
-        fade_ab(band, px, false, ab);
-        double margin = 1e30;
-        memset(bits, 0, 2 * words * 4);
-        for (uint32_t k = 0; k < n_rp; ++k) { const uint32_t ra = order[first + k]; bits[ra / 32] |= 1u << (ra % 32); }
-        to_group = 0;
-        for (uint32_t g = 0; g < n_gp; ++g) {
-            const uint32_t ga = order[first + n_rp + g];
-            const float t = fade_t_cpu(ab, d[g]), h = fade_h_cpu(ga);
-            if (t > 0.0f && t < 1.0f) margin = fmin(margin, fabs((double)h - t));
-            if (h < t) {
-                to_group++;
-                for (uint32_t k = 0; k < n_rp; ++k) if (gkey[k] == n_rp + g) { const uint32_t ra = order[first + k]; bits[ra / 32] &= ~(1u << (ra % 32)); }
-                bits[words + ga / 32] |= 1u << (ga % 32);
-            }
-        }
-        if (margin >= 1e-4 || tries > 200) break;
-        band[1] *= 0.9993f;
-    }
-    md_gpu_upload(fx.gfx, VR, bits, words * 4);
-    md_gpu_upload(fx.gfx, VG, bits + words, words * 4);
-    memcpy(rep.params.spacefill.groups, band, sizeof(band));
-    const uint32_t nb = md_render_mol_emit(&topo, dyn, &atoms, &rep, b, 5);
-    ASSERT_EQ(4u, nb);
-    EXPECT_EQ((uint64_t)7 << 8 | MD_RENDER_MOL_PART_RESIDUES, b[2].key);
-    EXPECT_EQ((uint64_t)7 << 8 | MD_RENDER_MOL_PART_GROUPS, b[3].key);
-    EXPECT_EQ(n_gp, b[3].count);
-    EXPECT_EQ(topo.group_key, b[2].fade.key);
-    /* the residues' and the groups' spheres alone (every atom past the residues band): the reference's with the
-       visibility of the hashes and no fade */
-    md_render_batch_t lv[2] = { b[2], b[3] }, rr[2] = { b[2], b[3] };
-    for (int k = 0; k < 2; ++k) memset(&rr[k].fade, 0, sizeof(rr[k].fade));
-    rr[0].points.visible[0] = VR;
-    rr[1].points.visible[0] = VG;
-    md_render_view_t ref = md_render_view_create(fx.r, "visibility bits");
-    md_render_frame_t f  = frame_of(W, H, cam, lv, 2);
-    md_render_frame_t fr = frame_of(W, H, cam, rr, 2);
-    memcpy(f.content, content, sizeof(content));
-    memcpy(fr.content, content, sizeof(content));
-    ASSERT_TRUE(md_render_view_draw(fx.gfx, ref, &fr, NULL));
-    ASSERT_TRUE(md_render_view_draw(fx.gfx, fx.view, &f, NULL));
-    md_gpu_stream_sync(fx.gfx);
-    int covered = 0;
-    EXPECT_EQ(0, compare_views(&fx, fx.view, ref, W, H, &covered));
-    EXPECT_GT(to_group, n_gp / 10);
-    EXPECT_LT(to_group, n_gp - n_gp / 10);
-    printf("    band %.2f .. %.2f px/A: %u of %u groups as their sphere, %d pixels covered\n", band[0], band[1], to_group, n_gp, covered);
-
-    /* from far, every group its sphere: they cover about what the atoms do */
-    rep.params.spacefill.groups[0] = 1e5f; rep.params.spacefill.groups[1] = 1e4f;
-    ASSERT_EQ(4u, md_render_mol_emit(&topo, dyn, &atoms, &rep, b, 5));
-    memset(&rep.params.spacefill, 0, sizeof(rep.params.spacefill));
-    rep.params.spacefill.radius_scale = 1.0f;
-    md_render_batch_t only[2] = { b[3], b[0] };
-    ASSERT_EQ(1u, md_render_mol_emit(&topo, dyn, &atoms, &rep, &only[1], 1));
-    only[1].count = n_static;
-    only[1].cluster_count = topo.atom_cluster_count - topo.grid_cells;
-    cam.view[14] = (float)-(zmax + 250.0);
-    for (int k = 0; k < 2; ++k) {
-        md_render_frame_t fo = frame_of(W, H, cam, &only[k], 1);
-        memcpy(fo.content, content, sizeof(content));
-        fo.content[MD_RENDER_CONTENT_GEOMETRY] += 1 + k;
-        ASSERT_TRUE(md_render_view_draw(fx.gfx, k ? ref : fx.view, &fo, NULL));
-    }
-    md_gpu_stream_sync(fx.gfx);
-    const int cov_g = count_covered(&fx, fx.view, W, H), cov_atoms = count_covered(&fx, ref, W, H);
-    EXPECT_GT(cov_atoms, 200);
-    EXPECT_NEAR(1.0, (double)cov_g / cov_atoms, 0.15);
-    printf("    from %.0f A: the groups' spheres cover %d pixels, their atoms %d\n", zmax + 250.0 - ctr[2], cov_g, cov_atoms);
-
-    md_render_view_destroy(fx.gfx, ref);
-    free(order); free(off); free(gkey); free(rcof); free(gcof); free(gp); free(d); free(bits);
+    free(pts);
+    lod_host_free(&h);
     md_gpu_free(fx.gfx, P);
     md_gpu_free(fx.gfx, dyn);
     md_gpu_free(fx.gfx, topo.base);

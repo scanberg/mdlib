@@ -13,8 +13,9 @@
 //     --fade MODE S0 S1    the last --rep fades out across scales S0 > S1 (pixels per A),
 //                          MODE thin, shrink or both
 //     --fade-in MODE S0 S1 the last --rep fades in across S0 > S1
-//     --residues S0 S1     the last --rep (spacefill) hands its atoms over to a sphere per
-//                          residue across S0 > S1 (pixels per A)
+//     --lod S0 S1          the last --rep (spacefill) hands its atoms over to its level of
+//                          detail across S0 > S1 >= S0 / 2 (pixels per A), each level
+//                          across the band halved
 //     --view NAME          front, back, side, top or iso; repeatable (default front)
 //     --zoom Z             camera distance, 1 = the scene just fits (default 1)
 //     --replicate N        N x N x N copies along the cell (its box, or the bounds), as instances
@@ -250,10 +251,10 @@ static int run(int argc, char** argv) {
             band[0] = (float)atof(argv[i + 2]);
             band[1] = (float)atof(argv[i + 3]);
             i += 3;
-        } else if (!strcmp(a, "--residues") && i + 2 < argc) {
+        } else if (!strcmp(a, "--lod") && i + 2 < argc) {
             if (sd.rep_count == 0) { fprintf(stderr, "%s before any --rep\n", a); return 2; }
-            sd.reps[sd.rep_count - 1].residues[0] = (float)atof(argv[++i]);
-            sd.reps[sd.rep_count - 1].residues[1] = (float)atof(argv[++i]);
+            sd.reps[sd.rep_count - 1].lod[0] = (float)atof(argv[++i]);
+            sd.reps[sd.rep_count - 1].lod[1] = (float)atof(argv[++i]);
         } else { fprintf(stderr, "unknown option '%s'\n", a); return 2; }
     }
     if (n_views == 0) views[n_views++] = "front";

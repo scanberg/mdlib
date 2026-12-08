@@ -33,8 +33,9 @@ lifetime:
   * Clusters (md_render's first level of culling) come with the topology:
     the atoms and the bonds are stored in cluster order, and emit hands that
     order and the cluster offsets to md_render. Bonded structures are cut
-    into whole residues, packed up to 64 atoms and never across molecules,
-    once. Small molecules (solvent, ions: at most MD_RENDER_MOL_SMALL atoms)
+    into whole residues (a heavy one into the pieces of the level of
+    detail, see the topology), packed up to 64 atoms and never across
+    molecules, once. Small molecules (solvent, ions: at most MD_RENDER_MOL_SMALL atoms)
     diffuse, so their clusters are cells of a grid, rebuilt on the GPU by
     md_render_mol_update when the caller asks:
 
@@ -181,6 +182,9 @@ extern const md_render_mol_bond_style_t md_render_mol_bond_styles[MD_RENDER_MOL_
    every update instead of by the topology once */
 #define MD_RENDER_MOL_SMALL 16
 
+/* Levels of spacefill's level of detail, at most (md_render_mol_topo_t) */
+#define MD_RENDER_MOL_LOD_LEVELS 4
+
 /* The cartoon's rings of nucleotides: 3 .. 7 atoms (MD_RING_MAX_SIZE), a
    batch for each size there is */
 #define MD_RENDER_MOL_RING_SIZES 5
@@ -274,7 +278,7 @@ typedef struct md_render_mol_topo_t {
     md_gpu_addr_t point_type;              /* uint32 [point_count]: the point's particle
                                               type (the radius table's index)           */
     md_gpu_addr_t atom_order;              /* uint32 [point_count + derived_count +
-                                              residue_point_count + group_point_count]:
+                                              lod_point_count]:
                                               point -> atom (the other way: invert it; a
                                               map kept from atom to point would cost every
                                               regroup a write scattered over all of it);
@@ -400,57 +404,70 @@ typedef struct md_render_mol_topo_t {
     md_gpu_addr_t derived_radius;          /* internal: float per derived point, the w
                                               it is written with (a sphere's radius)    */
 
-    /* The residues' points, spacefill's level of detail (its `residues`
-       band): a point per residue's static atoms (across the clusters a
-       residue of more than 64 is cut into), or, a residue of more than 16
-       heavy atoms (a lipid; not an amino acid), a point per piece of it of
-       consecutive atoms, up to 10 heavy ones each (an atom of no residue
-       alone), written
-       by every update after the derived points: points point_count +
-       derived_count + k. At the centroid of its atoms (their images nearest
-       the first's, as the derived points take theirs), its w the radius of
-       the sphere of their projected area: of the ellipsoid of the centres'
-       covariance C with the atoms' mean r^2 (at scale 1) in each axis, whose
-       semi-axes a_i^2 = 5 l_i of C + r^2/5, its mean projection about
-       pi sqrt((a^2b^2 + b^2c^2 + c^2a^2)/3) (a ball's sqrt(5/3 Rg^2 + r^2),
-       an elongated piece's less); 0, and not
-       drawn, where that is more than 4 times the radius of its atoms packed
-       (rms r times the cube root of their count): atoms far apart, which a
-       file called one residue. Each stands
-       for an atom (atom_order): its CA, else its first carbon, else its
-       first heavy atom (or bead), else its first: coloured by element, a
-       carbon's grey is the colour nearest a residue's on average. A filter
-       of side chains leaves an amino acid's sphere out. None where they
-       would be more than half the atoms (a system without residues).
-       residue_key gives each static atom's point (points
-       0 .. point_count - small_atom_count - 1) the point of its residue:
-       the key of the atoms' fade (md_render_fade_t.key), so each residue
-       hands over whole. */
-    uint32_t      residue_point_count;
-    md_gpu_addr_t residue_point_offset;    /* internal: uint32 [count + 1], the first
-                                              static point of each                    */
-    md_gpu_addr_t residue_point_residue;   /* uint32 per residue point: its index in
-                                              sys->residue, UINT32_MAX for none (the
-                                              pick's id)                               */
-    uint32_t      residue_cluster_count;   /* up to 64 consecutive, within a molecule  */
-    md_gpu_addr_t residue_cluster_offset;  /* uint32 [residue_cluster_count + 1]       */
-    md_gpu_addr_t residue_key;             /* uint32 per static point                  */
-
-    /* The groups' points, the level after the residues': a point per run of
-       up to 8 consecutive residue points of a residue cluster (so of one
-       molecule), over their atoms, as the residues' (centroid, the radius of
-       their projected area; 0 where spread too far), written after the residues':
-       points point_count + derived_count + residue_point_count + k. Each
-       stands for its first residue point's atom (atom_order) and residue (in
-       residue_point_residue after the residues'). group_key gives each
-       residue point the point of its group, as the residues' batch numbers
-       its points (from its first: residue_point_count + g): the key of their
-       fade, so each group hands over whole. None where they would be more
-       than half the residues' points. */
-    uint32_t      group_point_count;
-    uint32_t      group_cluster_count;     /* up to 64 consecutive, within a molecule  */
-    md_gpu_addr_t group_cluster_offset;    /* uint32 [group_cluster_count + 1]         */
-    md_gpu_addr_t group_key;               /* uint32 per residue point                 */
+    /* Spacefill's level of detail (its `lod` band): levels of spheres,
+       each over runs of the static atoms of one molecule, each level
+       coarser than the one before, written by every update after the
+       derived points (level j's point k is point point_count +
+       derived_count + lod_first[j] + k). At the centroid of its atoms
+       (their images nearest the first's, as the derived points take
+       theirs), its w the radius of the sphere of their projected area: of
+       the ellipsoid of the centres' covariance C with the atoms' mean r^2
+       (at scale 1) in each axis, whose semi-axes a_i^2 = 5 l_i of C +
+       r^2/5, its mean projection about pi sqrt((a^2b^2 + b^2c^2 +
+       c^2a^2)/3) (a ball's sqrt(5/3 Rg^2 + r^2), an elongated piece's
+       less); 0, and not drawn, where that is more than 4 times the radius
+       of its atoms packed (rms r times the cube root of their count): atoms
+       far apart, which a file called one molecule.
+         The first level runs over the atoms in their order within each
+       atom cluster: a residue (its atoms of one molecule), or a molecule's
+       run of atoms of no residue, is a sphere while it weighs at most
+       16, where an atom weighs its volume in carbons ((r / 1.7)^3) and a
+       hydrogen nothing (an amino acid's 3 to 12, a sugar's); a heavier one
+       is cut into pieces of consecutive atoms, about equal and at most 10
+       each (a lipid's head, its glycerol, its tails a few carbons at a
+       time; a molecule of no residues, a few atoms at a time), a piece also
+       ending where the next heavy atom is not within two bonds of it, a
+       hydrogen going with the heavy atom before it. Consecutive light ones
+       of a molecule, bonded, merge up to 10 (a glycine and its neighbour).
+       Each next level runs over the points of the one before, a cluster's
+       at a time: up to 8 consecutive, about equal, ending where the next is
+       not within two bonds of the run. A cluster of one point (a molecule down to
+       one sphere) has none at the next: its point stays, at every distance
+       past its level. Up to MD_RENDER_MOL_LOD_LEVELS levels, while there
+       are clusters of more than one; none at all where the first would be
+       more than half the atoms (a system without bonds).
+         A point stands for an atom (atom_order): the first's of its first
+       residue (or piece) the CA, else its first carbon, else its first
+       heavy atom (or bead), else its first: coloured by element, a carbon's
+       grey is the colour nearest a residue's mix on average. A filter of
+       side chains leaves an amino acid's sphere out. Its id (lod_residue)
+       the residue of its first atom, UINT32_MAX for none: the pick's
+       (MD_RENDER_MOL_HIT_RESIDUE).
+         Each level's points: first those of clusters of more than one
+       (lod_keyed of them, in lod_keyed_clusters), each with a point at the
+       next level that stands for it, then the rest. lod_key[0] gives each
+       static atom's point (points 0 .. point_count - small_atom_count - 1)
+       its first level's point, and lod_key[j] each of level j's first
+       lod_keyed[j - 1] points its point at level j + 1, as the batch of its
+       own level numbers the points (from its first: lod_count[j - 1] + k):
+       the key of their fade (md_render_fade_t.key), so each hands over
+       whole. A point never spans clusters of the level before, so its key
+       point lies within their bounds. */
+    uint32_t      lod_levels;                                   /* 0: none            */
+    uint32_t      lod_point_count;                              /* all levels'        */
+    uint32_t      lod_first[MD_RENDER_MOL_LOD_LEVELS];
+    uint32_t      lod_count[MD_RENDER_MOL_LOD_LEVELS];
+    uint32_t      lod_keyed[MD_RENDER_MOL_LOD_LEVELS];          /* 0 at the last      */
+    uint32_t      lod_cluster_count[MD_RENDER_MOL_LOD_LEVELS];  /* up to 64 consecutive,
+                                                                   within a molecule   */
+    uint32_t      lod_keyed_clusters[MD_RENDER_MOL_LOD_LEVELS];
+    md_gpu_addr_t lod_cluster_offset[MD_RENDER_MOL_LOD_LEVELS]; /* uint32 [count + 1] */
+    md_gpu_addr_t lod_key[MD_RENDER_MOL_LOD_LEVELS];            /* uint32: [0] per static
+                                                                   point, [j] per keyed
+                                                                   point of level j    */
+    md_gpu_addr_t lod_range;               /* internal: uint2 per point, its static
+                                              points [begin, end)                       */
+    md_gpu_addr_t lod_residue;             /* uint32 per point                          */
 
     /* The small molecules, regrouped by md_render_mol_update */
     uint32_t      small_molecule_count;
@@ -830,18 +847,17 @@ typedef struct md_render_mol_rep_t {
     uint64_t                 key;
     md_render_mol_rep_type_t type;
     union {
-        /* residues: {start, end} in pixels per Angstrom (as the fade's
-           bands), across which the atoms (those not of small molecules) hand
-           over to a sphere per residue (the topology's residue points),
-           residue by residue, by THIN: the far level of detail; their
-           colour, visibility, selection and pick their residue's atom's
-           (MD_RENDER_MOL_HIT_RESIDUE). {0, 0}: atoms throughout. groups:
-           likewise farther, the residues' spheres to a sphere per group of
-           them (the topology's group points), picked as their first
-           residue; {0, 0}: none (and none without residues). The
-           representation's own fade goes on: its `in` on the atoms, its
-           `out` on the last level's spheres, THIN only. */
-        struct { float radius_scale; float residues[2]; float groups[2]; } spacefill;
+        /* lod: {start, end} in pixels per Angstrom (as the fade's bands),
+           across which the atoms (those not of small molecules) hand over
+           to the first level of the topology's spheres (its level of
+           detail), each sphere whole, by THIN; level j + 1's to level j +
+           2's across the band halved j + 1 times (each level's spheres
+           about twice the radius of the last's). Their colour, visibility,
+           selection and pick their atom's (MD_RENDER_MOL_HIT_RESIDUE).
+           {0, 0}: atoms throughout. The representation's own fade goes on:
+           its `in` on the atoms, its `out` on the spheres of every level
+           that stand in for no coarser ones, THIN only. */
+        struct { float radius_scale; float lod[2]; } spacefill;
         struct { float radius; } licorice;
         struct { float ball_scale; float stick_radius; } ball_and_stick;
         struct { float radius; } bonds;
@@ -947,15 +963,16 @@ enum {
     MD_RENDER_MOL_PART_PARTNER  = MD_RENDER_MOL_PART_AROMATIC + 2 * MD_RENDER_MOL_RING_SIZES,  /* the partners */
     MD_RENDER_MOL_PART_LIPID_SPHERES,                           /* + 0 always, 1 the split heads' variant */
     MD_RENDER_MOL_PART_LIPID_TUBES = MD_RENDER_MOL_PART_LIPID_SPHERES + 2,  /* + 0 chains, 1 ring systems, 2 slabs */
-    MD_RENDER_MOL_PART_RESIDUES = MD_RENDER_MOL_PART_LIPID_TUBES + 3,       /* spacefill's residues' spheres */
-    MD_RENDER_MOL_PART_SMALL_ATOMS,     /* spacefill's atoms of small molecules, apart with residues */
+    MD_RENDER_MOL_PART_SMALL_ATOMS = MD_RENDER_MOL_PART_LIPID_TUBES + 3,
+                                        /* spacefill's atoms of small molecules, apart with a level of detail */     /* spacefill's atoms of small molecules, apart with residues */
     MD_RENDER_MOL_PART_PAIRS,           /* + MD_RENDER_MOL_BOND_KIND: the caller's pairs, the frame's own bonds */
     MD_RENDER_MOL_PART_FRAME_ORDERS = MD_RENDER_MOL_PART_PAIRS + MD_RENDER_MOL_BOND_KIND_COUNT,
                                         /* + (part - MD_RENDER_MOL_PART_DOUBLE) for DOUBLE to PARTNER:
                                            the orders of the frame's own bonds (md_render_mol_bonds_t) */
     MD_RENDER_MOL_PART_FRAME_SINGLE = MD_RENDER_MOL_PART_FRAME_ORDERS + MD_RENDER_MOL_PART_PARTNER + 1 - MD_RENDER_MOL_PART_DOUBLE,
                                         /* without bond_orders, its doubles and triples as one stick */
-    MD_RENDER_MOL_PART_GROUPS,          /* spacefill's groups' spheres (after the residues') */
+    MD_RENDER_MOL_PART_LOD,             /* + 2 level + 1 for those standing in for no coarser: spacefill's
+                                           level of detail (MD_RENDER_MOL_LOD_LEVELS) */
     /* | a capsule part: its second halves across the periodic boundary (in a
        periodic cell every capsule part but the gaps is between the points'
        nearest images, drawn whole or in halves by two batches: the part
@@ -991,8 +1008,9 @@ typedef enum md_render_mol_hit_kind_t {
     MD_RENDER_MOL_HIT_LIPID,       /* a lipid's sphere or tube: atom, the one its
                                       point stands for (a head's heaviest, a tail's
                                       spine atom)                                     */
-    MD_RENDER_MOL_HIT_RESIDUE,     /* a residue's sphere (spacefill's `residues`):
-                                      residue, and the atom it stands for            */
+    MD_RENDER_MOL_HIT_RESIDUE,     /* a sphere of spacefill's level of detail: the
+                                      residue of its first atom, and the atom it
+                                      stands for (of none: HIT_ATOM, that atom)      */
     MD_RENDER_MOL_HIT_PAIR,        /* a stick of PAIRS: `bond` its pair_id (or its
                                       index within its kind); a frame's own bond
                                       (md_render_mol_bonds_t), its stick, multiple

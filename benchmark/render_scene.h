@@ -30,7 +30,7 @@ typedef struct scene_rep_t {
     md_render_mol_rep_type_t type;
     float                    param;      /* < 0: the type's default */
     md_render_fade_t         fade;
-    float                    residues[2];
+    float                    lod[2];
 } scene_rep_t;
 
 typedef struct scene_desc_t {
@@ -274,7 +274,7 @@ static inline bool scene_upload(scene_t* sc, const scene_desc_t* d, md_gpu_strea
         switch (rep.type) {
         case MD_RENDER_MOL_REP_SPACEFILL:
             rep.params.spacefill.radius_scale = p >= 0 ? p : 1.0f;
-            memcpy(rep.params.spacefill.residues, reps[k].residues, sizeof(reps[k].residues));
+            memcpy(rep.params.spacefill.lod, reps[k].lod, sizeof(reps[k].lod));
             break;
         case MD_RENDER_MOL_REP_LICORICE:       rep.params.licorice.radius = p >= 0 ? p : 0.2f; break;
         case MD_RENDER_MOL_REP_BALL_AND_STICK: rep.params.ball_and_stick.ball_scale = p >= 0 ? p : 0.3f; rep.params.ball_and_stick.stick_radius = 0.12f; break;

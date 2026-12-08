@@ -1655,8 +1655,9 @@ static int run_heavy(int argc, char** argv) {
                "bond orders: %u double, %u triple, %u ring circles, %u partners\n",
                scenes[si].name, scenes[si].file, n, (size_t)(sys.bond.count + sys.bond.interaction_count), topo.backbone_count, topo.backbone_chain_count,
                topo.nucleic_count, lipids, lip_tubes, topo.orders.order_count[0], topo.orders.order_count[1], aromatic, topo.orders.partner_count);
-        printf("    spacefill's residues: %u points for %u atoms not of small molecules (%u of small molecules)\n",
-               topo.residue_point_count, topo.point_count - topo.small_atom_count, topo.small_atom_count);
+        printf("    spacefill's level of detail: %u levels (", topo.lod_levels);
+        for (uint32_t j = 0; j < topo.lod_levels; ++j) printf("%s%u", j ? ", " : "", topo.lod_count[j]);
+        printf(" points) for %u atoms not of small molecules (%u of small molecules)\n", topo.point_count - topo.small_atom_count, topo.small_atom_count);
         /* The per-frame update of this one copy (the copies share it) */
         {
             double* tu = malloc(reps * sizeof(double));
@@ -1724,8 +1725,8 @@ static int run_heavy(int argc, char** argv) {
                     rep.atom_color = CC;
                     break;
                 case HV_SPACEFILL_RESIDUES:
-                    rep.params.spacefill.residues[0] = 1.5f;
-                    rep.params.spacefill.residues[1] = 0.75f;
+                    rep.params.spacefill.lod[0] = 1.5f;
+                    rep.params.spacefill.lod[1] = 0.75f;
                     /* fall through */
                 case HV_SPACEFILL:
                     rep.type = MD_RENDER_MOL_REP_SPACEFILL;

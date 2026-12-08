@@ -123,8 +123,7 @@ struct Args {
     uint* lip_tubes;            // the sterols' slabs: per control point its point | flags
     uint* lip_side;             // the point its axis points at (UINT32_MAX: none)
     uint* lip_axis;             // float4: its axis (md_render's)
-    uint* res_offset;           // the residues' points: each one's first static point, [res_split + 1]; then the groups'
-                                // points' likewise, [res_count - res_split + 1]
+    uint* lod_range;            // the level of detail's points: uint2 each, its static points [begin, end)
     uint  stride;
     uint  n_mol;
     uint  cells;
@@ -165,11 +164,11 @@ struct Args {
     uint  ord_count;            // double bonds
     uint  prt_count;            // partners
     uint  lip_count;            // control points of the sterols' slabs
-    uint  res_count;            // the residues' points
+    uint  lod_count;            // the level of detail's points
     uint  vel_derive;           // sol_velocity: the velocities from the positions (velocity_dt)
     float vel_inv_dt;           // 1 / velocity_dt
     uint  vel_instance;         // the topology's instance: the stamp a last update's copy carries
-    uint  res_split;            // the residues' points before the groups' (residues: res_offset's second array)
+    uint  _lpad;
     uint* atom_point;           // sol_atom_point: per atom of the system, its point
 };
 MD_SHADER_ARGS(Args);
@@ -940,36 +939,34 @@ void derive(uint3 tid : SV_DispatchThreadID) {
     }
 }
 
-// The residues' and groups' points (md_render_mol_topo_t): each the centroid
-// of its run of static points, at their images nearest the first's where the
-// update has a cell (as derive), with the radius of the sphere of their
-// projected area as its w (below; a ball's sqrt(5/3 Rg^2 + mean r^2), r the
-// points' radii, the caller's or their types'); its velocity their mean.
-// Written after the derived points. A thread a point: the residues' points
-// are consecutive, the groups' follow them.
+// The level of detail's points (md_render_mol_topo_t: lod_*): each the
+// centroid of its run of static points, at their images nearest the first's
+// where the update has a cell (as derive), with the radius of the sphere of
+// their projected area as its w (below; a ball's sqrt(5/3 Rg^2 + mean r^2), r
+// the points' radii, the caller's or their types'); its velocity their mean.
+// Written after the derived points, every level's. A thread a point.
 //
 // A sphere more than RES_SPREAD times that of n points packed (their rms
-// radius times the cube root of n) stands for no residue: what a file calls
-// one is atoms far apart (two lipids of two segments made one by a PDB
-// reader that ignored the segment id were a sphere of 297 A). Its w is 0, so
-// it is not drawn: where its atoms hand over, a hole of a residue, not a
-// sphere over what is there. A lipid comes to 1.6 on the median, a residue
-// of a protein below 1.5.
+// radius times the cube root of n) stands for nothing: what a file calls one
+// residue or molecule is atoms far apart (two lipids of two segments made one
+// by a PDB reader that ignored the segment id were a sphere of 297 A). Its w
+// is 0, so it is not drawn: where its atoms hand over, a hole, not a sphere
+// over what is there. The projected area's radius grows as the root of a
+// rod's length, not as its length: a chain stretched out stays well inside.
 static const float RES_SPREAD = 4.0;
 
 [shader("compute")]
 [numthreads(64, 1, 1)]
-void residues(uint3 tid : SV_DispatchThreadID) {
+void lod_points(uint3 tid : SV_DispatchThreadID) {
     Args a = MD_ARGS;
-    uint n = a.res_count;
+    uint n = a.lod_count;
     bool vel = a.has_velocity != 0u || a.has_fvel != 0u;
     CellP cell;
     cell.ax = cell.bx = cell.by = cell.cx = cell.cy = cell.cz = 0.0;
     cell.r  = float3(0.0);
     if (a.der_cell != 0u) cell = cell_p(a.der_cell == 1u ? a.fpar0 : a.fpar1);
     for (uint k = tid.x; k < n; k += grid_threads(n)) {
-        uint   j   = k < a.res_split ? k : k + 1u;     // the groups' offsets follow the residues' [res_split + 1]
-        uint   p0  = a.res_offset[j], p1 = a.res_offset[j + 1u];
+        uint   p0  = a.lod_range[2u * k], p1 = a.lod_range[2u * k + 1u];
         float3 ref = ld3(a.points, 4u * p0);
         float3 s = float3(0.0), v = float3(0.0), sd = float3(0.0), so = float3(0.0);
         float  r2 = 0.0;
