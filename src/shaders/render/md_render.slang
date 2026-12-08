@@ -4245,14 +4245,17 @@ void raster_small(uint3 tid : SV_DispatchThreadID, uint gi : SV_GroupIndex) {
 // lane's part as element_pass's (elem_role): phase 1 draws those in the set
 // entry, a retest tests those and draws the others; phase 2 writes their ages
 // in the new set (elem_age_write).
-// Not against the pyramid one by one, as element_pass does: the cluster was
-// tested, and an element of it is drawn (its pixels' depth pre-check costs
-// little where it is hidden) and stays in the set. Tested, only the elements
-// seen stayed in the set, about 15 a block of 64 on H1N1, and phase 1 drew a
-// surface full of holes, whose pyramid occluded half the clusters it does
-// whole: there the per-element test cost 1.5 ms a frame (13.55 -> 12.04 ms;
-// phase 2 3.42 -> 1.38 ms, phase 1 4.01 -> 4.31 ms drawing 5.2M spheres for
-// 3.0M, the set 199k -> 101k blocks, clusters occluded 92k -> 197k).
+// Phase 2 tests each element against the pyramid as element_pass does, and
+// draws those not behind it, but the set keeps more than those seen: a wave
+// of 32 elements with 4 seen or more is of a surface, and keeps them all.
+// With only those seen kept (about 15 a block of 64 on H1N1's overview),
+// phase 1 drew a surface full of holes, whose pyramid occluded half the
+// clusters a whole one does (one empty pixel makes every coarser texel above
+// it far). With every element of a kept cluster in the set, the overview
+// gained 1.6 ms but a close-up lost 1.6 ms, phase 1 drawing 1.9M spheres the
+// capsid's large ones hide. H1N1 (frame ms, overview / close-up at --zoom 2):
+// each element as seen 13.48 / 18.56, all 11.98 / 20.32, by waves of 4 of
+// 32: 12.11 / 18.65 (8: 12.48 / 18.65, 16: 13.07 / 18.58).
 // Of one kind, K_SPHERES (Lists.cr) or K_CAPSULES (Lists.crc), the cull
 // having put each block in its kind's list: the other kind's code and the
 // general one's left out, the registers this kernel takes are those of its
@@ -4285,6 +4288,7 @@ void raster_clusters_k<let K : int>(uint3 gid, uint gi) {
         float  dn  = 1.0;
         uint  role   = e < rng.y ? elem_role(v, L, ent, gi, phase) : ROLE_SKIP;
         bool  seen   = false;           // seen now, for its age in the set (element_pass)
+        bool  occl   = false;           // found behind the pyramid
         if (role != ROLE_SKIP) {
             Geo g = element_geo_k<K>(v, b, inst, e, (ent.y & 1u) == 0u);
             if (b.opacity <= 0.0) g.ok = false;
@@ -4297,10 +4301,11 @@ void raster_clusters_k<let K : int>(uint3 gid, uint gi) {
                 float  ext = max(bd.pmax.x - bd.pmin.x, bd.pmax.y - bd.pmin.y) - 2.0;     // without the pad
                 int4   rp  = reach_px(v, bd);
                 if (bd.outside || (!bd.near_clip && ext <= v.small_px && (rp.z < rp.x || rp.w < rp.y))) out = OUT_OUTSIDE;
+                else if (phase == 2u && v.occlusion != 0u && ext > v.occl_min_px && hiz_occluded(v, MD_ARGS.hiz, bd)) { out = OUT_OCCLUDED; occl = true; }
                 else out = OUT_SMALL;
                 // a joint drawn by its sticks' round ends is not drawn (element_pass)
                 if (out == OUT_SMALL && K == K_SPHERES && b.joint_slot != 0u && test_bit(b.joint_bits, inst * b.count + e)) out = OUT_HIDDEN;
-                seen = !bd.outside;
+                seen = !bd.outside && !occl;
                 if (role == ROLE_TEST) out = OUT_NONE;      // phase 1 drew it
                 if (out == OUT_SMALL) {
                     cnt = small_prepare(v, b, g, bd, e, small_name_block(nbase + ci, gi), W, H, ga, gb, box);
@@ -4309,11 +4314,15 @@ void raster_clusters_k<let K : int>(uint3 gid, uint gi) {
             }
             if (role == ROLE_TEST && out != OUT_NONE) out = OUT_NONE;
         }
+        // A wave of a surface (4 of its 32 seen or more) keeps its occluded elements in the set
+        // too, a wave of hidden ones only those seen (see above).
+        if (WaveActiveCountBits(seen) >= 4u && occl) seen = true;
         if (phase == 2u && e < rng.y) elem_age_write(v, L, ent, gi, seen);
         {
             uint* counters = lists_at(MD_ARGS.lists).counters;
             wave_count(counters + C_OUTSIDE,  out == OUT_OUTSIDE);
             wave_count(counters + C_LOD,      out == OUT_LOD);
+            wave_count(counters + C_OCCLUDED, out == OUT_OCCLUDED);
             wave_count(counters + (phase == 1u ? C_CRE1 : C_CRE2), out == OUT_SMALL);
         }
         gs_a[gi]   = ga;
