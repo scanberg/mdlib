@@ -3949,7 +3949,7 @@ void finalize(uint3 tid : SV_DispatchThreadID) {
     cmd[1] = h0.x;
     cmd[2] = 0u;
     cmd[3] = h0.y;
-    uint* icmd = c + C_ICMD + (phase - 1u) * 5u;    // capsules: indexed, 36 indices over 8 corners
+    uint* icmd = c + C_ICMD + (phase - 1u) * 5u;    // capsules: indexed, a quad (6 indices over 4 corners)
     icmd[0] = 6u;
     icmd[1] = h1.x;
     icmd[2] = 0u;
@@ -4541,8 +4541,7 @@ SphereV sphere_vs(uint vid : SV_VertexID, uint iid : SV_InstanceID,
     uint  pi = point_of(b, el.e, 0u, 1u);
     float3 lc = load_pos(b, pi);
     float3 dw = mulp(load_transform(b.transforms, el.inst), lc) - mulp(load_transform(b.transforms_prev, el.inst), lc - load_vel(b, pi) * v.dt);
-    { float4 fc = round(saturate(finish_color(attr_color(b, attr_of(b, pi)).rgb, color_desat(b, el.e), b.tint, b.unlit != 0u)) * 255.0);
-      o.color = uint(fc.x) | (uint(fc.y) << 8) | (uint(fc.z) << 16) | (uint(fc.w) << 24); }
+    o.color = pack_target_rgba8(finish_color(attr_color(b, attr_of(b, pi)).rgb, color_desat(b, el.e), b.tint, b.unlit != 0u));
     Mat cp = M(v, cv_prev);
     o.pcen = mul4(cp, float4(c, 1.0)) - prev_offset(v, dw);
     o.jit = to_pixels(v, mul4(M(v, proj), float4(c, 1.0))) - to_pixels(v, mul4(M(v, proj_cur), float4(c, 1.0)));
@@ -4612,7 +4611,7 @@ ShadedOut sphere_fs(SphereV i) {
     ShadedOut o;
     o.id     = i.idv;
     o.n      = oct_encode(normalize(p - i.sph.xyz));
-    o.color  = float4(float(i.color & 0xFFu), float((i.color >> 8) & 0xFFu), float((i.color >> 16) & 0xFFu), float(i.color >> 24)) * (1.0 / 255.0);
+    o.color  = unpack_rgba8(i.color);
     float3 dp = p - i.sph.xyz;
     // cv_prev's columns from the arguments (constant), not through the vertex stage: 12 floats less a vertex
     float4 prev = i.pcen + v.cv_prev0 * dp.x + v.cv_prev1 * dp.y + v.cv_prev2 * dp.z;
@@ -4655,26 +4654,22 @@ struct CapsuleV {
     nointerpolation uint   state : STATE;
     nointerpolation float4 fa    : FA;      // the whole's ends (Geo.fa, fb), w: the sharpness of its two colours' edge
     nointerpolation float4 fb    : FB;      // w: its desaturation (color_desat)
-    nointerpolation float4 c0    : COLORA;  // the ends' colours, finished (finish_color)
-    nointerpolation float4 c1    : COLORB;
+    nointerpolation uint   c0    : COLORA;  // the ends' colours, finished (finish_color), as the RGBA8 target takes them
+    nointerpolation uint   c1    : COLORB;
     nointerpolation uint2  raw   : RAW;     // and as they are (packed), for the blend between them
     // Its motion (capsule_fs) as a sphere's (SphereV): a point p where it was is d0 + C3 (p - pa) - k d1, k along
     // the whole (capsule_param), without the view's matrices per fragment
     nointerpolation float4 d0    : DPREVA;  // pa where it was: in the previous raster's clip space, the first end's move taken off
     nointerpolation float4 d1    : DPREVB;  // the second end's move less the first's (prev_offset)
-    nointerpolation float4 cx    : CPX;     // cv_prev's first three columns
-    nointerpolation float4 cy    : CPY;
-    nointerpolation float4 cz    : CPZ;
     nointerpolation float2 jit   : JIT;     // the jitter (pixels), as SphereV's
     // Joints (Batch.joint_slot): the ids its round ends pick as, the first's and the second's (its own where an end
     // is not a joint)
     nointerpolation uint4  jid   : JID;
 };
 
-// The box around a capsule: drawn indexed (md_render.c holds the 36 indices,
-// 12 triangles counter-clockwise seen from outside), so the vertex id is the
-// corner c = (c & 1, c >> 1 & 1, c >> 2 & 1) in the capsule's frame
-// (u, v, axis), and each corner is shaded once.
+// A capsule's quad in the image plane (capsule_quad_corner): drawn indexed
+// (md_render.c's quad_idx, 6 indices over 4 corners), so each corner is
+// shaded once.
 
 [shader("vertex")]
 CapsuleV capsule_vs(uint vid : SV_VertexID, uint iid : SV_InstanceID,
@@ -4692,12 +4687,11 @@ CapsuleV capsule_vs(uint vid : SV_VertexID, uint iid : SV_InstanceID,
     o.state = 0u;
     o.fa    = float4(0.0);
     o.fb    = float4(0.0);
-    o.c0    = float4(0.0);
-    o.c1    = float4(0.0);
+    o.c0    = 0u;
+    o.c1    = 0u;
     o.raw   = uint2(0u);
     o.d0    = float4(0.0);
     o.d1    = float4(0.0);
-    o.cx = o.cy = o.cz = float4(0.0);
     o.jit   = float2(0.0);
     o.jid   = uint4(0u);
 
@@ -4738,14 +4732,13 @@ CapsuleV capsule_vs(uint vid : SV_VertexID, uint iid : SV_InstanceID,
     o.fa  = float4(g.fa, saturate(b.sharpness));
     o.fb  = float4(g.fb, ds);
     o.raw = uint2(r0, r1);
-    o.c0  = finish_color(unpack_rgba8(r0).rgb, ds, b.tint, b.unlit != 0u);
-    o.c1  = finish_color(unpack_rgba8(r1).rgb, ds, b.tint, b.unlit != 0u);
+    o.c0  = pack_target_rgba8(finish_color(unpack_rgba8(r0).rgb, ds, b.tint, b.unlit != 0u));
+    o.c1  = pack_target_rgba8(finish_color(unpack_rgba8(r1).rgb, ds, b.tint, b.unlit != 0u));
     float4 m0 = prev_offset(v, mulp(T, l0) - mulp(Tp, l0 - load_vel(b, p0) * v.dt));
     float4 m1 = prev_offset(v, mulp(T, l1) - mulp(Tp, l1 - load_vel(b, p1) * v.dt));
     Mat cp = M(v, cv_prev);
     o.d0  = mul4(cp, float4(g.a, 1.0)) - m0;
     o.d1  = m1 - m0;
-    o.cx = cp.c0; o.cy = cp.c1; o.cz = cp.c2;
     o.jit = to_pixels(v, mul4(M(v, proj), float4(g.a, 1.0))) - to_pixels(v, mul4(M(v, proj_cur), float4(g.a, 1.0)));
     return o;
 }
@@ -4987,7 +4980,7 @@ ShadedOut capsule_fs(CapsuleV i) {
     // between them made as the resolve makes it, where there is one
     float  k  = capsule_param(p, i.fa.xyz, i.fb.xyz);
     float  kk = saturate((k - 0.5) / max(1.0 - i.fa.w, 1e-3) + 0.5);
-    float4 c  = kk <= 0.0 ? i.c0 : i.c1;
+    float4 c  = unpack_rgba8(kk <= 0.0 ? i.c0 : i.c1);
     if (kk > 0.0 && kk < 1.0) {
         Batch b = batch_at(MD_ARGS.batches, (i.idv.y >> 20) - 1u);
         c = finish_color(lerp(unpack_rgba8(i.raw.x), unpack_rgba8(i.raw.y), kk).rgb, i.fb.w, b.tint, b.unlit != 0u);
@@ -4997,7 +4990,7 @@ ShadedOut capsule_fs(CapsuleV i) {
     o.n      = oct_encode(n);
     o.color  = c;
     float3 dp   = p - i.pa.xyz;
-    float4 prev = i.d0 + i.cx * dp.x + i.cy * dp.y + i.cz * dp.z - i.d1 * k;
+    float4 prev = i.d0 + v.cv_prev0 * dp.x + v.cv_prev1 * dp.y + v.cv_prev2 * dp.z - i.d1 * k;     // cv_prev's columns: the arguments' (constant)
     o.motion = (i.pos.xy - i.jit) - to_pixels(v, prev);
     o.depth  = ja || jb ? clip_depth(v, p) : capsule_depth(clip_depth(v, p));
     return o;
@@ -5040,9 +5033,6 @@ struct SplineV {
     // view's matrices per fragment: the centroid where it was (the corners' mean move taken off), cv_prev's first
     // three columns and the jitter
     nointerpolation float4 pcen  : PCEN;
-    nointerpolation float4 cx    : CPX;
-    nointerpolation float4 cy    : CPY;
-    nointerpolation float4 cz    : CPZ;
     nointerpolation float2 jit   : JIT;
     nointerpolation uint4  col0  : COLA;    // its corners' colours (packed, as they are; POLY_MAX), and its desaturation
     nointerpolation uint4  col1  : COLB;
@@ -5068,7 +5058,7 @@ SplineV spline_vs(uint vid : SV_VertexID, uint iid : SV_InstanceID,
     o.idv   = uint2(0u);
     o.state = 0u;
     o.rec   = 0u;
-    o.pcen = o.cx = o.cy = o.cz = float4(0.0);
+    o.pcen = float4(0.0);
     o.jit  = float2(0.0);
     o.col0 = o.col1 = uint4(0u);
     o.desat = 0.0;
@@ -5184,7 +5174,7 @@ SplineV polygon_vs(uint vid : SV_VertexID, uint iid : SV_InstanceID,
     o.idv   = uint2(0u);
     o.state = 0u;
     o.rec   = 0u;
-    o.pcen = o.cx = o.cy = o.cz = float4(0.0);
+    o.pcen = float4(0.0);
     o.jit  = float2(0.0);
     o.col0 = o.col1 = uint4(0u);
     o.desat = 0.0;
@@ -5210,7 +5200,6 @@ SplineV polygon_vs(uint vid : SV_VertexID, uint iid : SV_InstanceID,
     }
     Mat cp = M(v, cv_prev);
     o.pcen = mul4(cp, float4(pp.c, 1.0)) - prev_offset(v, dm / float(max(pp.n, 1u)));
-    o.cx = cp.c0; o.cy = cp.c1; o.cz = cp.c2;
     o.jit = to_pixels(v, mul4(M(v, proj), float4(pp.c, 1.0))) - to_pixels(v, mul4(M(v, proj_cur), float4(pp.c, 1.0)));
     uint cc[POLY_MAX];
     [ForceUnroll] for (uint k = 0u; k < POLY_MAX; ++k) cc[k] = k < pp.n ? attr_color_packed(b, attr_of(b, point_of(b, el.e, k, pp.n))) : 0u;
@@ -5277,7 +5266,7 @@ ShadedOut polygon_fs(SplineV i) {
     o.n      = oct_encode(ph.n);
     o.color  = finish_color(c.rgb, i.desat, b.tint, b.unlit != 0u);
     float3 dp   = pv - pp.c;
-    float4 prev = i.pcen + i.cx * dp.x + i.cy * dp.y + i.cz * dp.z;
+    float4 prev = i.pcen + v.cv_prev0 * dp.x + v.cv_prev1 * dp.y + v.cv_prev2 * dp.z;     // cv_prev's columns: the arguments' (constant)
     o.motion = (i.pos.xy - i.jit) - to_pixels(v, prev);
     o.depth  = capsule_depth(clip_depth(v, pv));
     return o;
@@ -5539,6 +5528,13 @@ struct Hit {
 
 float4 unpack_rgba8(uint c) {
     return float4(float(c & 0xFFu), float((c >> 8) & 0xFFu), float((c >> 16) & 0xFFu), float(c >> 24)) / 255.0;
+}
+
+// A finished colour (finish_color) as the RGBA8 colour target stores it, for a vertex stage to pass in one word,
+// not four (unpack_rgba8 gives the same bytes back to the target: render.forward_matches_resolve)
+uint pack_target_rgba8(float4 c) {
+    float4 q = round(saturate(c) * 255.0);
+    return uint(q.x) | (uint(q.y) << 8) | (uint(q.z) << 16) | (uint(q.w) << 24);
 }
 
 float4 attr_color(Batch b, uint ai) { return unpack_rgba8(attr_color_packed(b, ai)); }
