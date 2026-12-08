@@ -20,16 +20,21 @@ extern "C" {
 /* ---- md_render ---------------------------------------------------------------- */
 
 /* A view's raster: without occlusion culling, without the compute raster,
-   and the compute raster up to small_pixels across (0: md_render.c's
-   DEFAULT_SMALL_PIXELS); the K-buffer by its two-pass fallback (32-bit
+   and the compute raster up to small_pixels across (0: the device's
+   default, md_render.c's small_pixels_for); the K-buffer by its two-pass fallback (32-bit
    atomics) where the device has the one-pass way (the same layers). The
    next draw of the view rasterises. */
 enum {
     MD_RENDER_DEBUG_NO_OCCLUSION     = 1u << 0,
     MD_RENDER_DEBUG_NO_COMPUTE_RASTER = 1u << 1,
     MD_RENDER_DEBUG_KBUFFER_SPLIT    = 1u << 2,
+    /* the visible set's spheres and capsules kept while the pyramid finds them
+       visible, as its other kinds are, not by the pixels they win (won_aged) */
+    MD_RENDER_DEBUG_PYRAMID_AGES     = 1u << 3,
 };
 void md_render_debug_view(md_render_view_t view, uint32_t options, float small_pixels);
+/* The compute raster's boundary the view uses: small_pixels, or the device's default */
+float md_render_debug_small_px(md_render_view_t view);
 
 /* Occlusion: the extent under which elements are not tested one by one
    (md_render.c says how it was chosen) */

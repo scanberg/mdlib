@@ -35,7 +35,7 @@ typedef struct gpu_view_t {
     uint32_t      dbg_probe;      /* md_render_debug_raster_probe */
     uint32_t      spl_group;      /* md_render_debug_spline_group */
     uint32_t      spl_order;      /* md_render_debug_spline_order: buckets */
-    uint32_t      _vpad6;
+    uint32_t      vis_won;        /* the set's opaque spheres and capsules kept by the pixels they won (won_aged) */
     uint32_t      _vpad3[2];
 } gpu_view_t;
 _Static_assert(sizeof(gpu_view_t) == 624, "ViewData mirror");
@@ -225,6 +225,7 @@ typedef struct gpu_lists_t {
     uint32_t      vis_cap, _vpad;   /* entries vin and vout each hold */
     md_gpu_addr_t caps;             /* uint32 [L_COUNT]: the entries each list holds (after this in lists_buf);
                                        an append past them is lost, its count kept */
+    md_gpu_addr_t won;              /* a bit per global work index, and 3 words past: won a pixel (vis_won_pixels) */
 } gpu_lists_t;
 
 /* The lists (gpu_lists_t.caps; md_render.slang's L_*), in ensure_lists' order */
@@ -285,8 +286,12 @@ enum {
    again, where the hardware raster's are shaded by it), so it pays where the hardware raster's quads are mostly empty:
    on the GTX 1060, 6 cost a licorice close-up of 6ncl 1 ms and kept the occlusion off for its spacefill whole (its
    small atoms untested, its measure weighing them light), 2 cost its licorice whole 3 ms; 3 is near the best of
-   either in each. Devices without 64-bit atomics have no compute raster (the HD 530). */
-#define DEFAULT_SMALL_PIXELS 3.0f
+   either in each. Devices without 64-bit atomics have no compute raster (the HD 530). On the M4 (b456345b, H1N1
+   whole at 2720 x 1344) a sphere costs its hardware raster ~12 ns from 2 to 8 px, the compute raster ~2.3 ns:
+   4 px took 18.6 ms of GPU, 8 px 13.8 (nothing larger in that view); Apple's default is 8. */
+static float small_pixels_for(uint32_t vendor_id) {
+    return vendor_id == 0x106Bu ? 8.0f : 3.0f;
+}
 
 /* A hook after each pass of a draw, for md_render_bench's per-pass profile
    (it syncs the stream in the hook). Not in the header: a debugging aid, set
@@ -316,6 +321,7 @@ struct md_render {
     md_gpu_pipeline_t spline_full, spline_full_depth;   /* the parts without sections (hw2f): spline_full_fs */
     md_gpu_kernel_t   k_resolve, k_mask_visible, k_export, k_pick, k_cull, k_finalize, k_raster_small, k_raster_spheres, k_raster_capsules, k_hiz, k_refit, k_cull_clusters;
     md_gpu_kernel_t   k_joints, k_resolve_small;
+    md_gpu_kernel_t   k_won_pixels, k_won_ages;   /* the visible set's ages from the pixels won (vis_won_*) */
     md_gpu_kernel_t   k_resolve_layers;
     /* the heavy twins (md_render.slang, kind_taken): run only for frames with splines or polygons */
     md_gpu_kernel_t   k_refit_heavy, k_cull_heavy, k_resolve_heavy, k_resolve_poly, k_spline_order;
@@ -433,6 +439,8 @@ md_render_ctx_t md_render_create(md_gpu_device_t device, const md_render_desc_t*
     md_gpu_kernel_desc_t kd;
     kd = md_shader_md_render_resolve_kernel();      r->k_resolve      = md_gpu_kernel_create(device, &kd);
     kd = md_shader_md_render_mask_visible_kernel(); r->k_mask_visible = md_gpu_kernel_create(device, &kd);
+    kd = md_shader_md_render_vis_won_pixels_kernel(); r->k_won_pixels = md_gpu_kernel_create(device, &kd);
+    kd = md_shader_md_render_vis_won_ages_kernel(); r->k_won_ages     = md_gpu_kernel_create(device, &kd);
     kd = md_shader_md_render_export_targets_kernel(); r->k_export     = md_gpu_kernel_create(device, &kd);
     kd = md_shader_md_render_pick_kernel();         r->k_pick         = md_gpu_kernel_create(device, &kd);
     kd = md_shader_md_render_cull_kernel();         r->k_cull         = md_gpu_kernel_create(device, &kd);
@@ -461,7 +469,7 @@ md_render_ctx_t md_render_create(md_gpu_device_t device, const md_render_desc_t*
         !r->polygon_vis || !r->polygon_mask || !r->triangle_vis || !r->triangle_mask || !r->merge ||
         !r->sphere_depth || !r->capsule_depth || !r->spline_depth || !r->spline_full || !r->spline_full_depth || !r->polygon_depth || !r->triangle_depth || !r->merge_depth ||
         !r->k_resolve_layers ||
-        !r->k_resolve || !r->k_mask_visible || !r->k_export || !r->k_pick || !r->k_cull || !r->k_finalize || !r->k_joints || !r->k_resolve_small || !r->k_hiz || !r->k_refit || !r->k_cull_clusters ||
+        !r->k_resolve || !r->k_mask_visible || !r->k_won_pixels || !r->k_won_ages || !r->k_export || !r->k_pick || !r->k_cull || !r->k_finalize || !r->k_joints || !r->k_resolve_small || !r->k_hiz || !r->k_refit || !r->k_cull_clusters ||
         !r->k_refit_heavy || !r->k_cull_heavy || !r->k_resolve_heavy || !r->k_resolve_poly || !r->k_spline_order || !r->k_spline_records || !r->k_spline_sections) {
         MD_LOG_ERROR("md_render: pipeline or kernel creation failed: %s", md_gpu_last_error());
         md_render_destroy(r);
@@ -506,6 +514,8 @@ void md_render_destroy(md_render_ctx_t r) {
     if (r->k_spline_sections) md_gpu_kernel_destroy(r->k_spline_sections);
     if (r->k_resolve)      md_gpu_kernel_destroy(r->k_resolve);
     if (r->k_mask_visible) md_gpu_kernel_destroy(r->k_mask_visible);
+    if (r->k_won_pixels)   md_gpu_kernel_destroy(r->k_won_pixels);
+    if (r->k_won_ages)     md_gpu_kernel_destroy(r->k_won_ages);
     if (r->k_export)       md_gpu_kernel_destroy(r->k_export);
     if (r->k_pick)         md_gpu_kernel_destroy(r->k_pick);
     if (r->merge)          md_gpu_pipeline_destroy(r->merge);
@@ -667,6 +677,8 @@ struct md_render_view {
        they were last marked for (joints_mark) */
     md_gpu_addr_t       ctile_mem;         /* Lists.ctiles */
     size_t              ctile_cap;
+    md_gpu_addr_t       won_mem;           /* Lists.won */
+    size_t              won_cap, won_bytes;
     md_gpu_addr_t       joint_buf;
     size_t              joint_cap;
     uint32_t            joint_words;
@@ -733,6 +745,11 @@ void md_render_debug_view(md_render_view_t v, uint32_t options, float small_pixe
     v->dbg_small_px = small_pixels;
 }
 
+float md_render_debug_small_px(md_render_view_t v) {
+    if (!v) return 0.0f;
+    return v->dbg_small_px > 0.0f ? v->dbg_small_px : small_pixels_for(v->r->vendor_id);
+}
+
 static void destroy_targets(md_render_view_t v) {
     md_gpu_texture_t* ts[] = { &v->t.depth, &v->t.id, &v->t.color, &v->t.normal, &v->t.motion, &v->t.mask };
     for (size_t i = 0; i < sizeof(ts) / sizeof(ts[0]); ++i) {
@@ -766,6 +783,7 @@ void md_render_view_destroy(md_gpu_stream_t s, md_render_view_t v) {
     if (v->vis64)     md_gpu_free(s, v->vis64);
     if (v->joint_buf) md_gpu_free(s, v->joint_buf);
     if (v->ctile_mem) md_gpu_free(s, v->ctile_mem);
+    if (v->won_mem)   md_gpu_free(s, v->won_mem);
     if (v->kbuf)      md_gpu_free(s, v->kbuf);
     if (v->layer_mem) md_gpu_free(s, v->layer_mem);
     if (v->hiz)       md_gpu_texture_destroy(v->hiz);
@@ -1865,6 +1883,10 @@ static bool ensure_lists(md_gpu_stream_t s, md_render_view_t v, const uint64_t w
         if (!gpu_realloc(s, &v->ctile_mem, &v->ctile_cap, (words + (size_t)tiles) * 4u)) return false;
         l.ctiles = v->ctile_mem;
     }
+    /* the pixels won: a bit per global work index (ViewData.total_work), and 3 words past for vis_won_ages' reads */
+    v->won_bytes = (((size_t)v->vd.total_work + 31u) / 32u + 3u) * 4u;
+    if (!gpu_realloc(s, &v->won_mem, &v->won_cap, v->won_bytes)) return false;
+    l.won = v->won_mem;
     v->t.layers       = kbuf_k ? v->layer_mem : 0;
     v->t.layer_count  = kbuf_k;
     v->t.layer_stride = kbuf_k ? (uint32_t)px : 0;
@@ -2152,6 +2174,16 @@ static const char* run_resolve(md_gpu_stream_t s, md_render_view_t v, const md_r
     return last ? last : "";
 }
 
+/* The visible set's ages from the ids after phase 2 (vis_won_pixels, vis_won_ages): the pixels' elements marked,
+   then each entry of the new set its elements' ages from the marks */
+static bool run_won(md_gpu_stream_t s, md_render_view_t v) {
+    gpu_args_t a = base_args(v);
+    if (!md_gpu_memset(s, v->won_mem, 0, v->won_bytes)) return false;
+    if (!md_gpu_launch(s, v->r->k_won_pixels, md_gpu_grid_for(v->r->k_won_pixels, v->width, v->height, 1), &a, sizeof(a))) return false;
+    const md_gpu_addr_t vout_n = v->vis_mem + (v->vis_parity ? 0u : 16u);
+    return md_gpu_launch_indirect(s, v->r->k_won_ages, vout_n + 4u, &a, sizeof(a));
+}
+
 /* The visible part from the ids; the hidden part by rasterising the state
    lists of the cull without a depth test, so it costs as much as the
    selection and not the system. That raster is of the view unjittered (the
@@ -2397,7 +2429,8 @@ bool md_render_view_draw(md_gpu_stream_t s, md_render_view_t v, const md_render_
         gv.hiz_levels      = v->hiz_levels;
         gv.occlusion       = occlusion ? 1u : 0u;
         gv.compute_raster  = compute ? 1u : 0u;
-        gv.small_px        = v->dbg_small_px > 0.0f ? v->dbg_small_px : DEFAULT_SMALL_PIXELS;
+        gv.vis_won         = occlusion && !f->depth_only && !(v->dbg_options & MD_RENDER_DEBUG_PYRAMID_AGES) ? 1u : 0u;
+        gv.small_px        = md_render_debug_small_px(v);
         gv.jitter_px       = fabsf(jx) > fabsf(jy) ? fabsf(jx) : fabsf(jy);
         gv.occl_min_px     = g_occl_min_px;
         gv.vis_keep        = g_vis_keep;
@@ -2550,6 +2583,8 @@ bool md_render_view_draw(md_gpu_stream_t s, md_render_view_t v, const md_render_
             if (compute) PASS_DONE("small2");
             if (!run_raster(s, v, 2, compute, has_kind)) return false;
             PASS_DONE("raster2");
+            if (gv.vis_won && !run_won(s, v)) return false;
+            if (gv.vis_won) PASS_DONE("won");
             v->vis_parity ^= 1u;                    /* this raster's set is the next one's */
         } else {
             v->vis_ok = false;                      /* cleared when occlusion is back */
@@ -2820,7 +2855,8 @@ bool md_render_debug_kernel_info(md_render_ctx_t r, uint32_t i, const char** nam
     const struct { const char* n; md_gpu_kernel_t k; } ks[] = {
         { "refit", r->k_refit }, { "cull_clusters", r->k_cull_clusters }, { "cull", r->k_cull }, { "finalize", r->k_finalize },
         { "raster_small", r->k_raster_small }, { "raster_clusters_spheres", r->k_raster_spheres }, { "raster_clusters_capsules", r->k_raster_capsules }, { "hiz", r->k_hiz }, { "resolve", r->k_resolve },
-        { "mask_visible", r->k_mask_visible }, { "export_targets", r->k_export }, { "pick", r->k_pick },
+        { "mask_visible", r->k_mask_visible }, { "vis_won_pixels", r->k_won_pixels }, { "vis_won_ages", r->k_won_ages },
+        { "export_targets", r->k_export }, { "pick", r->k_pick },
         { "refit_heavy", r->k_refit_heavy }, { "cull_heavy", r->k_cull_heavy }, { "resolve_heavy", r->k_resolve_heavy }, { "resolve_poly", r->k_resolve_poly }, { "spline_order", r->k_spline_order }, { "spline_records", r->k_spline_records }, { "spline_sections", r->k_spline_sections },
     };
     if (i >= sizeof(ks) / sizeof(ks[0])) return false;
