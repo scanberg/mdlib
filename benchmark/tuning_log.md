@@ -23,7 +23,7 @@ side by side.
 | 7 | e7b74681 + patch | the pixel loop reads the view from the argument buffer (constant) instead of the kernel's copy | - | p1 4.20 -> 4.19 | - | not run | no: no change |
 | 8 | (this commit) | change 3 again, on power | - | p1 4.20 -> 4.13, 4.26 -> 4.19, 4.18 -> 4.11 | - | 80/82* | yes |
 
-| 9 | 1e7c741d + patch | statistics packed a byte each into one wave sum, the first lane's atomics (no groupshared) | - | not measured: a viamd ran under Xcode at the same time | - | - | open: to rerun |
+| 9 | 1e7c741d + patch | statistics packed a byte each into one wave sum, the first lane's atomics (no groupshared) | - | p1 4.12 -> 4.11, p2 3.49 -> 3.53 (R1, none at all, on the same runs: p1 3.94, p2 3.32) | - | not run | no: the statistics' 0.35 ms is in having them at all, not in how they are counted |
 | 10 | 1e7c741d + patch | raster_clusters: G groups taking blocks in turn (finalize launches min(blocks, G), the kernel strides by G) in place of a group a block | - | G 4096: p1 4.13 -> 4.27; G 16384: p1 4.13 -> 4.17; p2 the same (quiet GPU) | - | not run | no: the launch limiter (below) is not lifted by fewer, longer groups |
 
 \* render.depth_only and render.mol_clusters_follow_the_solvent fail at cae175c3 already, the same way.
