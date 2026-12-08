@@ -40,6 +40,8 @@ side by side.
 | 20 | 73f2d328 | sphere_fs reads cv_prev's columns from the arguments; 12 floats fewer a vertex | close-up 16.52 -> 15.18 | - | - | 80/82*, gpu_render all | yes |
 | 21 | (this commit) | the sphere's finished colour packed RGBA8 in a uint (exact: forward_matches_resolve colour 0 off); 3 floats fewer | close-up 15.14 -> 14.64 | - | - | 80/82*, gpu_render all | yes |
 
+| 22 | (this commit) | capsules and polygons: cv_prev's columns from the arguments (12 floats fewer a vertex; SplineV too); a capsule's two end colours packed RGBA8 (6 fewer) | md_render_bench licorice, near: camera raster 16.47 -> 12.39 (best), raster1 ~15 -> ~10 | - | - | 80/82*, gpu_render all | yes |
+
 \* render.depth_only and render.mol_clusters_follow_the_solvent fail at cae175c3 already, the same way.
 
 ## Where raster_clusters_spheres' time goes (be5e8eb2)
@@ -140,5 +142,5 @@ On the M4 Pro a hardware sphere's cost follows from its vertex stage and how muc
 its fragments. sphere_fs declares [[depth(less)]] (early depth rejection is possible). The three
 changes above took the close-up (--zoom 2) from 19.54 to 14.64 ms. Left: 18 floats of output a
 vertex (pos, sph, idv, state, pcen, jit), and the vertex stage still runs a sphere's whole set-up 4
-times. Capsules (capsule_vs/fs) have the same cv_prev outputs and colour; H1N1 draws none, so they
-are untouched and unmeasured.
+times. Capsules: the same two output cuts (change 22). A capsule's proxy is already a 4-corner image-plane quad
+(capsule_quad_corner, indexed); the 8-corner box with 36 indices is the splines' and polygons'.
