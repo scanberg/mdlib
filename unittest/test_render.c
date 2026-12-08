@@ -8823,19 +8823,25 @@ static int count_covered(fix_t* fx, md_render_view_t v, uint32_t W, uint32_t H) 
     return n;
 }
 
-/* The residues' points of residues larger than a cluster: one of 134 atoms
-   packed (a lipid's size) is one point over the two clusters it is cut
-   into; one of 268 in two halves 600 A apart (two lipids a file made one
-   residue) is one point, of radius 0, not drawn; one of 600 (past 512) a
-   point per cluster's piece of it */
+/* The residues' points of residues of more than 16 heavy atoms: pieces of
+   consecutive atoms of up to 10 heavy ones, about equal, a point each,
+   ended too where the next atom is bonded to none of the piece. One of 134
+   carbons packed in a chain (a lipid's size) is 14 points of 9 or 10 atoms,
+   across the two clusters it is cut into; one of 268 in two halves 600 A
+   apart (two lipids a file made one residue) is pieces of either half
+   alone, all drawn, 4 atoms at the end of the first (where the bonds end);
+   one of 600 is 60 of 10. */
 static void pdb_blob(md_array(char)* text, md_allocator_i* alloc, int* serial, const char* res, int seq, int n, float x0, float x1) {
     for (int i = 0; i < n; ++i) {
         const bool  two = x0 != x1;                     /* two halves, each packed */
         const float ox = two && i >= n / 2 ? x1 : x0;
         const int   j  = two ? i % (n / 2) : i;
+        /* a chain: a helix of radius 3 A, each atom 1.45 A on from the one before (bonded to it alone: the next
+           but one 2.8 A off, the turn above as far) */
+        const float t = 0.49f * (float)j;
         char line[96];
         snprintf(line, sizeof(line), "ATOM  %5d  C   %-4sA%4d    %8.3f%8.3f%8.3f  1.00  0.00           C\n", *serial % 100000, res, seq,
-                 ox + 1.3f * (float)(j % 6), 1.3f * (float)((j / 6) % 6), 1.3f * (float)(j / 36));
+                 ox + 3.0f * cosf(t), 3.0f * sinf(t), 0.22f * (float)j);
         md_array_push_array(*text, line, strlen(line), alloc);
         *serial += 1;
     }
@@ -8865,10 +8871,19 @@ UTEST(render, mol_residue_points_of_large_residues) {
     ASSERT_EQ(0u, T->small_atom_count);
     const uint32_t n_rp = T->residue_point_count, first = T->point_count + T->derived_count;
     const uint32_t* rp_off = (const uint32_t*)((const uint8_t*)plan.data + T->residue_point_offset);
-    ASSERT_EQ(2u + 10u, n_rp);              /* 134, 268, then 600 in 9 x 64 + 24 */
-    EXPECT_EQ(134u, rp_off[1] - rp_off[0]);
-    EXPECT_EQ(268u, rp_off[2] - rp_off[1]);
-    for (uint32_t k = 2; k < n_rp; ++k) EXPECT_EQ(k + 1 < n_rp ? 64u : 24u, rp_off[k + 1] - rp_off[k]);
+    ASSERT_EQ(14u + 28u + 60u, n_rp);
+    uint32_t sizes[3][2] = { { 99, 0 }, { 99, 0 }, { 99, 0 } };     /* the pieces' least and most atoms, per residue */
+    for (uint32_t k = 0; k < n_rp; ++k) {
+        const uint32_t r = k < 14 ? 0 : k < 42 ? 1 : 2, m = rp_off[k + 1] - rp_off[k];
+        sizes[r][0] = MD_MIN(sizes[r][0], m);
+        sizes[r][1] = MD_MAX(sizes[r][1], m);
+    }
+    EXPECT_EQ(9u, sizes[0][0]);  EXPECT_EQ(10u, sizes[0][1]);
+    EXPECT_EQ(4u, sizes[1][0]);  EXPECT_EQ(10u, sizes[1][1]);
+    EXPECT_EQ(10u, sizes[2][0]); EXPECT_EQ(10u, sizes[2][1]);
+    EXPECT_EQ(134u, rp_off[14] - rp_off[0]);
+    EXPECT_EQ(268u, rp_off[42] - rp_off[14]);
+    for (uint32_t k = 14; k < 42; ++k) EXPECT_TRUE(rp_off[k + 1] <= rp_off[14] + 134u || rp_off[k] >= rp_off[14] + 134u);    /* no piece across the halves */
     md_gpu_mem_t mem = md_gpu_malloc(fx.gfx, MD_GPU_MEM_DEVICE, plan.size);
     md_render_mol_topo_t topo;
     ASSERT_TRUE(md_render_mol_write(fx.gfx, &topo, &plan, mem.gpu, content));
@@ -8886,11 +8901,96 @@ UTEST(render, mol_residue_points_of_large_residues) {
     md_gpu_stream_sync(fx.gfx);
     float* rp = (float*)read_block(&fx, dyn + (uint64_t)first * 16u, (uint64_t)n_rp * 16u);
     ASSERT_TRUE(rp != NULL);
-    printf("    radii: packed 134 %.2f A, two halves %.2f A, the 600's pieces %.2f to %.2f A\n", rp[3], rp[7], rp[11], rp[4 * (n_rp - 1) + 3]);
-    EXPECT_GT(rp[3], 4.0f);
-    EXPECT_LT(rp[3], 12.0f);
-    EXPECT_EQ(0.0f, rp[7]);
-    for (uint32_t k = 2; k < n_rp; ++k) EXPECT_GT(rp[4 * k + 3], 1.0f);
+    /* the pieces' radii: of 10 carbons along the chain, about 3.5 A; none across the halves to be 0 */
+    float lo = 1e9f, hi = 0.0f;
+    uint32_t zero = 0;
+    for (uint32_t k = 0; k < n_rp; ++k) {
+        const float r = rp[4 * k + 3];
+        if (r == 0.0f) { zero++; continue; }
+        lo = MD_MIN(lo, r); hi = MD_MAX(hi, r);
+    }
+    printf("    piece radii %.2f to %.2f A, %u not drawn\n", lo, hi, zero);
+    EXPECT_EQ(0u, zero);
+    EXPECT_GT(lo, 1.5f);
+    EXPECT_LT(hi, 6.0f);
+    free(rp);
+    md_render_mol_destroy(kernels);
+    md_vm_arena_destroy(alloc);
+    f_close(&fx);
+}
+
+/* The residues' points of real lipids: DPPC (50 united atoms: choline,
+   phosphate, glycerol, two 16-carbon tails, in that order, the file's ends
+   of one tail and start of the other's ester far apart). Each lipid is
+   pieces of up to 10 atoms, each a chain of bonded atoms (every atom after
+   its first bonded to one before it in the piece), none spread out: a
+   point's radius under 6 A where the whole lipid's is about 11. */
+UTEST(render, mol_residue_points_of_lipids) {
+    fix_t fx;
+    if (!f_open(&fx)) UTEST_SKIP(f_skip_reason());
+    md_allocator_i* alloc = md_vm_arena_create(MD_GIGABYTES(1));
+    md_system_t sys = { .alloc = alloc };
+    md_system_state_t state = { .alloc = alloc };
+    ASSERT_TRUE(load_system(&sys, &state, MD_UNITTEST_DATA_DIR "/dppc64.pdb"));
+    uint64_t content[MD_RENDER_CONTENT_COUNT] = {0};
+    md_temp_scope_t temp = md_temp_begin();
+    md_render_mol_plan_t plan;
+    ASSERT_TRUE(md_render_mol_plan(&plan, &sys, NULL, temp));
+    const md_render_mol_topo_t* T = &plan.layout;
+    const uint32_t n_rp = T->residue_point_count, first = T->point_count + T->derived_count;
+    const uint32_t* order  = (const uint32_t*)((const uint8_t*)plan.data + T->atom_order);
+    const uint32_t* rp_off = (const uint32_t*)((const uint8_t*)plan.data + T->residue_point_offset);
+    const uint32_t* rp_res = (const uint32_t*)((const uint8_t*)plan.data + T->residue_point_residue);
+    ASSERT_GT(n_rp, 0u);
+    uint32_t lipids = 0, pieces = 0, most = 0, broken = 0, per_lipid_max = 0, per = 0, last_res = UINT32_MAX;
+    for (uint32_t k = 0; k < n_rp; ++k) {
+        const uint32_t r = rp_res[k];
+        if (r == UINT32_MAX) continue;
+        const md_str_t rn = md_system_residue_name(&sys, r);
+        if (rn.len < 3 || strncmp(rn.ptr, "DPP", 3) != 0) continue;
+        if (r != last_res) { lipids++; per_lipid_max = MD_MAX(per_lipid_max, per); per = 0; last_res = r; }
+        per++; pieces++;
+        const uint32_t p0 = rp_off[k], p1 = rp_off[k + 1];
+        most = MD_MAX(most, p1 - p0);
+        for (uint32_t j = p0 + 1; j < p1; ++j) {
+            bool bonded = false;
+            md_bond_iter_t it = md_bond_iter(&sys.bond, order[j]);
+            for (; md_bond_iter_has_next(&it); md_bond_iter_next(&it))
+                for (uint32_t i = p0; i < j; ++i) bonded |= order[i] == (uint32_t)md_bond_iter_atom_index(&it);
+            broken += !bonded;
+        }
+    }
+    per_lipid_max = MD_MAX(per_lipid_max, per);
+    printf("    %u lipids: %u pieces (up to %u a lipid), up to %u atoms; %u atoms not bonded to their piece\n", lipids, pieces, per_lipid_max, most, broken);
+    EXPECT_EQ(64u, lipids);
+    EXPECT_LE(most, 10u);
+    EXPECT_GE(pieces, 64u * 5u);
+    EXPECT_LE(per_lipid_max, 7u);
+    EXPECT_EQ(0u, broken);
+
+    md_gpu_mem_t mem = md_gpu_malloc(fx.gfx, MD_GPU_MEM_DEVICE, plan.size);
+    md_render_mol_topo_t topo;
+    ASSERT_TRUE(md_render_mol_write(fx.gfx, &topo, &plan, mem.gpu, content));
+    md_temp_end(temp);
+    const uint32_t n = (uint32_t)sys.atom.count;
+    md_gpu_addr_t P = md_gpu_malloc(fx.gfx, MD_GPU_MEM_DEVICE, (size_t)n * 12).gpu;
+    ASSERT_TRUE(md_render_mol_upload_state(fx.gfx, P, &state, content));
+    md_render_mol_atoms_t atoms = {0};
+    atoms.position = P;
+    md_render_mol_frame_cell(atoms.cell, &state.unitcell);         /* lipids across the box's faces, whole */
+    md_render_mol_ctx_t kernels = md_render_mol_create(fx.dev, NULL);
+    ASSERT_TRUE(kernels != NULL);
+    md_gpu_addr_t dyn = md_gpu_malloc(fx.gfx, MD_GPU_MEM_DEVICE, topo.dynamic_size).gpu;
+    ASSERT_TRUE(md_render_mol_update(kernels, fx.gfx, &topo, dyn, &atoms, 0, content));
+    md_gpu_stream_sync(fx.gfx);
+    float* rp = (float*)read_block(&fx, dyn + (uint64_t)first * 16u, (uint64_t)n_rp * 16u);
+    ASSERT_TRUE(rp != NULL);
+    float hi = 0.0f;
+    uint32_t zero = 0;
+    for (uint32_t k = 0; k < n_rp; ++k) { hi = MD_MAX(hi, rp[4 * k + 3]); zero += rp[4 * k + 3] == 0.0f; }
+    printf("    point radii up to %.2f A, %u not drawn\n", hi, zero);
+    EXPECT_LT(hi, 6.0f);
+    EXPECT_EQ(0u, zero);
     free(rp);
     md_render_mol_destroy(kernels);
     md_vm_arena_destroy(alloc);

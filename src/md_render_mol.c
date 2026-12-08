@@ -39,7 +39,8 @@ const md_render_mol_bond_style_t md_render_mol_bond_styles[MD_RENDER_MOL_BOND_KI
 static uint64_t align256(uint64_t x) { return (x + 255u) & ~(uint64_t)255u; }
 
 #define CLUSTER     64u     /* atoms or bonds per static cluster, at most       */
-#define RESIDUE_POINT_MAX 512u  /* a residue's atoms one residue point up to this many, past it one per cluster's run */
+#define RESIDUE_PIECE_SPLIT 16u /* a residue of more heavy atoms (or beads) than this is cut into pieces, a point each, */
+#define RESIDUE_PIECE_HEAVY 10u /* ... of at most this many (an amino acid's 4 to 14 stay whole) */
 #define CELL_ATOMS  48u     /* grid capacity: one cell per this many small atoms (the
                                kernels aim at 64 per cell, so about 3/4 are used) */
 
@@ -1135,19 +1136,25 @@ bool md_render_mol_plan(md_render_mol_plan_t* out, const md_system_t* sys, const
     }
     uint32_t n_rp = 0, n_rc = 0;
     {
-        /* A residue's static atoms are consecutive in cluster order, also one
-           of more than CLUSTER across the clusters it was cut into
-           (pack_unit): one point stands for all of them, up to
-           RESIDUE_POINT_MAX (a point of each cut made one of a lipid's 134
-           atoms cut 64/64/6 out of the ends of both its tails, up to 19 A
-           where the whole lipid's is 10.9 on the median); a larger residue
-           (none of chemistry: a file's merging of many) one per cluster's
-           run of it */
+        /* A residue's static atoms are consecutive in cluster order (in the
+           file's order), also one of more than CLUSTER across the clusters it
+           was cut into (pack_unit). One point stands for a residue of up to
+           RESIDUE_PIECE_SPLIT heavy atoms (or beads): an amino acid, a sugar.
+           A larger one is cut into pieces of consecutive atoms, about equal
+           in heavy atoms and at most RESIDUE_PIECE_HEAVY, a point each: a
+           lipid's head, its glycerol, its tails a few carbons at a time. One
+           sphere for a whole lipid (10.9 A on the median, from 1.7 A atoms)
+           popped from its atoms to a ball; a file's merging of many residues
+           into one is pieces of it too. A piece also ends where the next
+           heavy atom is bonded to none of it, so that a point stands for
+           atoms joined to each other. A hydrogen goes with the heavy atom
+           before it. */
         int32_t  rc_mol = -2;
         uint32_t rc_fill = 0;
         {
-            uint32_t run_end = 0;           /* the end of the residue's run k is in, and whether it is cut by cluster */
-            bool     run_cut = false;
+            uint32_t run_end = 0;           /* the end of the residue's run k is in, */
+            uint32_t left_heavy = 0;        /* its heavy atoms still to come, */
+            bool     pieced = false;        /* and whether it is cut into pieces */
             for (uint32_t k = 0; k < static_atoms; ) {
                 const uint32_t res = res_of[order[k]];
                 uint32_t e = k + 1;
@@ -1155,9 +1162,34 @@ bool md_render_mol_plan(md_render_mol_plan_t* out, const md_system_t* sys, const
                     if (k >= run_end) {
                         run_end = k + 1;
                         while (run_end < static_atoms && res_of[order[run_end]] == res) ++run_end;
-                        run_cut = run_end - k > RESIDUE_POINT_MAX;
+                        left_heavy = 0;
+                        for (uint32_t j = k; j < run_end; ++j) left_heavy += md_atom_atomic_number(&sys->atom, order[j]) != 1;
+                        pieced = left_heavy > RESIDUE_PIECE_SPLIT;
                     }
-                    e = run_cut ? MD_MIN(run_end, coff[cl_of[order[k]] + 1]) : run_end;
+                    /* this piece: its share of the heavy atoms left (up to the residue's end in one piece), and the
+                       hydrogens after its last; cut short where the next heavy atom is bonded to none of its own
+                       (the file's order going back along the molecule: from the end of a lipid's tail to its
+                       glycerol), where the atoms have bonds */
+                    const uint32_t left_pieces = (left_heavy + RESIDUE_PIECE_HEAVY - 1u) / RESIDUE_PIECE_HEAVY;
+                    const uint32_t want = pieced && left_pieces > 1u ? (left_heavy + left_pieces - 1u) / left_pieces : UINT32_MAX;
+                    uint32_t h = 0;
+                    for (e = k; e < run_end; ++e) {
+                        const uint32_t a = order[e];
+                        if (md_atom_atomic_number(&sys->atom, a) == 1) continue;
+                        if (h == want) break;
+                        if (h > 0) {
+                            bool bonded = false, any = false;
+                            md_bond_iter_t it = md_bond_iter(&sys->bond, (size_t)a);
+                            for (; md_bond_iter_has_next(&it) && !bonded; md_bond_iter_next(&it)) {
+                                const uint32_t b = (uint32_t)md_bond_iter_atom_index(&it);
+                                any = true;
+                                for (uint32_t j = k; j < e && !bonded; ++j) bonded = order[j] == b;
+                            }
+                            if (any && !bonded) break;
+                        }
+                        h++;
+                    }
+                    left_heavy -= MD_MIN(h, left_heavy);
                 }
                 /* its atom: the CA, else its first carbon, else its first
                    heavy atom (or bead), else its first. Coloured by element,

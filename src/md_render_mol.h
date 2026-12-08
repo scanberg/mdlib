@@ -401,9 +401,11 @@ typedef struct md_render_mol_topo_t {
                                               it is written with (a sphere's radius)    */
 
     /* The residues' points, spacefill's level of detail (its `residues`
-       band): a point per residue's static atoms (up to 512 of them, across
-       the clusters a residue of more than 64 is cut into; a larger one, a
-       point per cluster's piece of it; an atom of no residue alone), written
+       band): a point per residue's static atoms (across the clusters a
+       residue of more than 64 is cut into), or, a residue of more than 16
+       heavy atoms (a lipid; not an amino acid), a point per piece of it of
+       consecutive atoms, up to 10 heavy ones each (an atom of no residue
+       alone), written
        by every update after the derived points: points point_count +
        derived_count + k. At the centroid of its atoms (their images nearest
        the first's, as the derived points take theirs), its w the radius of
