@@ -46,6 +46,7 @@
 // Bits 16..23, for a split: the children that still need an evaluation (child_excluded below).
 
 #include "../md_gpu.slang"
+#include "../gto/gto_dmat_common.slang"
 
 #define LMAX    4
 #define KA      7       // 1D derivative orders 0..6 (centre values to 5, sups 3..6)
@@ -155,7 +156,7 @@ struct RootArgs {
     float*    ep;               // EP_W * 8 * num_batches, by field
     uint*     outcome;          // 8 * num_batches, then chunk_seq
     uint*     ao_order;         // ao_main's group -> batch, largest batches first
-    uint*     dm_map;           // dm_nt x dm_nt, I <= J: the entry of tile pair (I, J) in D, DM_NONE where it is not kept
+    uint*     dm_map;           // the entries of the tile pairs (I, J), I <= J, in D, in two levels (gto_dmat_entry)
     TracePath* tr_paths;
     TraceSlot* tr_slots;
     uint*     tr_queue;         // [0] the next path to take, [1] paths ended
@@ -171,7 +172,7 @@ MD_SHADER_ARGS(RootArgs);
 // D between the AOs of tiled indices ti and tj (md_gto_gpu_dmat's layout, as gto_dmat_at): 0 for a pair not kept
 float dm_at(float* D, uint* map, uint nt, uint ti, uint tj) {
     const uint lo = min(ti, tj), hi = max(ti, tj);
-    const uint e = map[(lo >> 4) * nt + (hi >> 4)];
+    const uint e = gto_dmat_entry(map, nt, lo >> 4, hi >> 4);
     return e == DM_NONE ? 0.0 : D[e * 256u + (lo & 15u) * 16u + (hi & 15u)];
 }
 #define args (*md_root.args)

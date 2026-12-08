@@ -59,7 +59,7 @@
 #include <string.h>
 
 // Bumped with every change to this program's measurement or output
-#define MD_GTO_GEMM_BENCH_REV "gemm-bench r8 (the reference kernels gone: each output checked against the CPU at sampled voxels; r7: the kernels pruned)"
+#define MD_GTO_GEMM_BENCH_REV "gemm-bench r9 (the tiles' revision and index size printed; r8: the reference kernels gone: each output checked against the CPU at sampled voxels; r7: the kernels pruned)"
 
 #define ANGSTROM_TO_BOHR 1.8897261246257702
 #define MAX_REPS 32
@@ -385,8 +385,8 @@ static void bench_grid(md_gpu_stream_t st, const src_t* s, const md_grid_t* grid
         if (kind == KIND_DMAT) {
             md_gto_gpu_dmat_info_t di;
             md_gto_gpu_dmat_info(&di, g.dmat[0]);
-            printf("    (dmat: %zu orbitals, %zu of %zu tile pairs; times: the build's GPU time)\n",
-                   s->num_occ, di.num_tiles, di.num_tiles_total);
+            printf("    (dmat: %zu orbitals, %zu of %zu tile pairs, their index %.2f MB; times: the build's GPU time)\n",
+                   s->num_occ, di.num_tiles, di.num_tiles_total, (double)di.index_bytes / 1.0e6);
         }
         double base_ms = 0.0;
         for (int ai = 0; ai < num_algos; ++ai) {
@@ -492,6 +492,11 @@ int main(int argc, char** argv) {
 #endif
     printf("md_gto_gemm_bench %s, mdlib %s\n", MD_GTO_GEMM_BENCH_REV, MD_BENCH_SOURCE_REV);
     printf("  %s\n  %s\n  %s\n", MD_GTO_GPU_GEMM_CORE_REVISION, MD_GTO_GPU_GEMM_PIECES_REVISION, MD_GTO_GPU_PLANE_REVISION);
+    {
+        md_gto_gpu_dmat_info_t ri;
+        md_gto_gpu_dmat_info(&ri, NULL);    // the revision is the build's, with or without a dmat
+        printf("  tiles %s\n", ri.revision ? ri.revision : "?");
+    }
     printf("build %s | GPU %s%s (driver %s)%s\n", build, di.name, di.is_discrete ? "" : " (integrated)", di.driver,
            di.type == MD_GPU_DEVICE_TYPE_CPU ? " -- a CPU emulation: correctness only, these times mean nothing" : "");
     if (getenv("MD_GTO_GEMM_PROFILE")) printf("MD_GTO_GEMM_PROFILE is set: every GEMM pass is waited for, so the GEMM totals are slower than normal\n");

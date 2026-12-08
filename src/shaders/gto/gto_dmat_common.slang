@@ -4,14 +4,26 @@
 #ifndef GTO_DMAT_COMMON_SLANG
 #define GTO_DMAT_COMMON_SLANG
 
-// Element (i, j) of a matrix in tiles (md_gto_gpu_dmat): AO a sits at tiled index tao[a]; the tile pair
-// (I, J), I <= J, of tiles of 16 is entry map[I * nt + J] of the pool (16 x 16 floats, row a, column c at
-// 16 a + c), or 0xFFFFFFFF where it is not kept (zero: no point has both AOs above the cutoff).
+// A matrix in tiles (md_gto_gpu_dmat): AO a sits at tiled index tao[a], in tile tao[a] >> 4 of nt (tiles of 16). The
+// tile pairs (I, J), I <= J, kept are entries of the pool (16 x 16 floats, row a, column c at 16 a + c), the others
+// zero (no point has both AOs above the cutoff). Which entry, in two levels (md_gto.c, gto_dmat_index): map holds
+// first one word per pair of blocks of 16 x 16 tiles (nb = ceil(nt / 16) per edge, block I >> 4 by J >> 4), the
+// offset in map of that block pair's 256 words (row I & 15, column J & 15) or none, and after them those words, the
+// entries or none. Linear in the tiles kept, where a table of every pair (nt^2 words) is 1 GB at 260k AOs.
 #define GTO_DMAT_NONE 0xFFFFFFFFu
+
+// The entry of tile pair (I, J), I <= J, or GTO_DMAT_NONE
+uint gto_dmat_entry(uint* map, uint nt, uint I, uint J) {
+    uint nb = (nt + 15u) >> 4;
+    uint t = map[(I >> 4) * nb + (J >> 4)];
+    return t == GTO_DMAT_NONE ? GTO_DMAT_NONE : map[t + (I & 15u) * 16u + (J & 15u)];
+}
+
+// Element (i, j)
 float gto_dmat_at(uint* tao, uint* map, float* tiles, uint nt, uint i, uint j) {
     uint ti = tao[i], tj = tao[j];
     uint lo = min(ti, tj), hi = max(ti, tj);
-    uint e = map[(lo >> 4) * nt + (hi >> 4)];
+    uint e = gto_dmat_entry(map, nt, lo >> 4, hi >> 4);
     return e == GTO_DMAT_NONE ? 0.0f : tiles[e * 256u + (lo & 15u) * 16u + (hi & 15u)];
 }
 

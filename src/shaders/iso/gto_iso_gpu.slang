@@ -40,6 +40,7 @@
 //   iso_points_load the points as vertices of one field; iso_points_store their values from vval
 
 #include "../md_gpu.slang"
+#include "../gto/gto_dmat_common.slang"
 
 struct IsoShell {
     float4 c;       // xyz centre, w: r^2 beyond which every AO of the shell is below the evaluation epsilon
@@ -136,7 +137,7 @@ struct IsoArgs {
     uint      _pad7;
     uint      _pad2;
     uint*     dm_tao;         // per AO: its tiled index
-    uint*     dm_map;         // [dm_nt][dm_nt], I <= J: the tile pair's pool entry, INVALID where not kept
+    uint*     dm_map;         // the tile pairs' pool entries, I <= J, in two levels (gto_dmat_entry)
     float*    dm_rows;        // iso_dmat_rows: per matrix and AO, sum over nu of |D_mu nu|
     // iso_points_load, iso_points_store (md_gto_iso_gpu_evaluate_launch): the caller's points and values
     float*    pts;            // point i at pts[i * pts_stride], float xyz
@@ -165,8 +166,8 @@ float* dmat_of(uint u) { return (float*)(MD_ARGS_PTR->dmat_at[u]); }
 float dform_at(float* D, uint* tao, uint* map, uint nt, float* nrm, uint i, uint j) {
     uint ti = tao[i], tj = tao[j];
     uint lo = min(ti, tj), hi = max(ti, tj);
-    uint e = map[(lo >> 4) * nt + (hi >> 4)];
-    return e == 0xFFFFFFFFu ? 0.0 : D[e * 256u + (lo & 15u) * 16u + (hi & 15u)] * nrm[i] * nrm[j];
+    uint e = gto_dmat_entry(map, nt, lo >> 4, hi >> 4);
+    return e == GTO_DMAT_NONE ? 0.0 : D[e * 256u + (lo & 15u) * 16u + (hi & 15u)] * nrm[i] * nrm[j];
 }
 
 static const uint  INVALID = 0xFFFFFFFFu;
@@ -2447,8 +2448,8 @@ struct IsoDformStager<let VERT : int, Mem : IGcMem> : IGemmStager {
             if (ok) {
                 uint ti = dq_rtao[r];
                 uint lo = min(ti, cta), hi = max(ti, cta);
-                uint e = a.dm_map[(lo >> 4) * a.dm_nt + (hi >> 4)];
-                if (e != 0xFFFFFFFFu) v = fac * Du[e * 256u + (lo & 15u) * 16u + (hi & 15u)] * dq_rnrm[r] * cnrm;
+                uint e = gto_dmat_entry(a.dm_map, a.dm_nt, lo >> 4, hi >> 4);
+                if (e != GTO_DMAT_NONE) v = fac * Du[e * 256u + (lo & 15u) * 16u + (hi & 15u)] * dq_rnrm[r] * cnrm;
             }
             Mem::st4c(uint(GK * 32) + (tid >> 2) + (TC / 2u) * uint(i), tid & 3u, v);
         }
@@ -3439,7 +3440,7 @@ void iso_bucket_triangles(uint3 tid : SV_DispatchThreadID) {
 // The D form's matrices in tiles: per matrix (gid.y) and AO mu, sum over nu of |D_mu nu| (dm_rows), and the octree's
 // tails drs = |nrm_mu| times that (as the dense form's: sum over nu of |D_mu nu nrm_mu nrm_nu| / |nrm_nu|), raised
 // by 1e-3 for the float sum's rounding. A tile pair (I, J), I <= J, holds rows of I, columns of J; a diagonal one
-// its upper triangle.
+// its upper triangle. The tiles J of row and column I by the index's blocks: of those, only the kept block pairs'.
 [shader("compute")] [numthreads(64, 1, 1)]
 void iso_dmat_rows(uint3 gid : SV_GroupID, uint tid : SV_GroupIndex) {
     IsoArgs a = MD_ARGS;
@@ -3451,9 +3452,13 @@ void iso_dmat_rows(uint3 gid : SV_GroupID, uint tid : SV_GroupIndex) {
     uint I = ti >> 4, r = ti & 15u;
     float* T = dmat_of(u);
     float sum = 0.0;
-    for (uint J = 0u; J < nt; ++J) {
-        uint e = a.dm_map[min(I, J) * nt + max(I, J)];
-        if (e == INVALID) continue;
+    uint nb = (nt + 15u) >> 4, bI = I >> 4;
+    for (uint bJ = 0u; bJ < nb; ++bJ) {
+      uint top = a.dm_map[min(bI, bJ) * nb + max(bI, bJ)];
+      if (top == GTO_DMAT_NONE) continue;
+      for (uint J = bJ * 16u; J < min(bJ * 16u + 16u, nt); ++J) {
+        uint e = a.dm_map[top + (min(I, J) & 15u) * 16u + (max(I, J) & 15u)];
+        if (e == GTO_DMAT_NONE) continue;
         float* t = T + e * 256u;
         if (J > I) {
             for (uint c = 0u; c < 16u; ++c) sum += abs(t[r * 16u + c]);
@@ -3462,6 +3467,7 @@ void iso_dmat_rows(uint3 gid : SV_GroupID, uint tid : SV_GroupIndex) {
         } else {
             for (uint c = 0u; c < 16u; ++c) sum += abs(c >= r ? t[r * 16u + c] : t[c * 16u + r]);
         }
+      }
     }
     a.dm_rows[u * a.num_ao + i] = sum;
     a.drs[u * a.num_ao + i] = abs(a.ao_nrm[i]) * sum * 1.001;

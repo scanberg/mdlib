@@ -3021,7 +3021,7 @@ typedef struct cpg_gpu_args_t {
     md_gpu_addr_t ep;
     md_gpu_addr_t outcome;
     md_gpu_addr_t ao_order;
-    md_gpu_addr_t dm_map;       // dm_nt x dm_nt, I <= J: the entry of tile pair (I, J) in D, 0xFFFFFFFF where it is not kept
+    md_gpu_addr_t dm_map;       // the entries of the tile pairs (I, J), I <= J, in D, in two levels (gto_dmat_common.slang)
     md_gpu_addr_t tr_paths;
     md_gpu_addr_t tr_slots;
     md_gpu_addr_t tr_queue;

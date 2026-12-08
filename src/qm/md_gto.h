@@ -417,10 +417,12 @@ typedef struct md_gto_gpu_dmat_info_t {
     size_t num_tiles;        // tile pairs kept
     size_t num_tiles_total;  // tile pairs in the triangle
     double cutoff, margin;   // of the pattern (md_gto_gpu_dmat_desc_t)
-    size_t bytes;            // device memory: tiles, map and tables (not the orbital scratch)
+    size_t bytes;            // device memory: tiles, index and tables (not the orbital scratch)
+    size_t index_bytes;      // of which the tile pairs' index (two levels, gto_dmat_common.slang)
     const char* revision;    // of the build (gto_dmat.slang), for measurements: bumped with every change to it
 } md_gto_gpu_dmat_info_t;
 
+// dmat NULL: the revision alone, the rest zero
 void md_gto_gpu_dmat_info(md_gto_gpu_dmat_info_t* out, md_gto_gpu_dmat_t dmat);
 
 // Where a dmat is on the device, for the kernels of other modules that read it (as gto_dmat_common.slang's
