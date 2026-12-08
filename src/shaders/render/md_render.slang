@@ -58,7 +58,7 @@ struct ViewData {
     uint   dbg_probe;           // md_render_debug_raster_probe (1: spline and polygon fragments skip their hit; 2, 4, 8: the compute raster's)
     uint   spl_group;           // pieces per box of a spline part in the hardware raster; 0: one box the part (md_render_debug_spline_group)
     uint   spl_order;           // phase 1's spline boxes drawn nearest first in so many depth buckets (spline_bucket); 0: the cull's order
-    uint   won_first;           // phase 1's compute raster in two: the last raster's winners (Lists.won), then the rest
+    uint   _vpad6;
     uint   _vpad4, _vpad5;
 };
 
@@ -361,7 +361,6 @@ struct ListsData {
     uint      _vpad;
     uint*     caps;             // entries each list holds (L_*): an append past it goes to its spare entry at caps[i]
                                 // (every list has one) and is lost, its count kept (md_render.c sizes the next from it)
-    uint*     won;              // a bit per global work index: the element won a pixel of the last raster (vis_won_pixels)
 };
 
 // The lists as the kernels take them: their record's address, each field read
@@ -411,7 +410,6 @@ struct Lists {
     property uint* vin_n { get { return p->vin_n; } }
     property uint* vout_n { get { return p->vout_n; } }
     property uint vis_cap { get { return p->vis_cap; } }
-    property uint* won { get { return p->won; } }
     uint cap(uint i) { return p->caps[i]; }
     // the index an append writes at: its own, or past the list's end its spare entry
     uint at(uint i, uint k) { return min(k, p->caps[i]); }
@@ -4230,14 +4228,6 @@ void raster_small(uint3 tid : SV_DispatchThreadID, uint gi : SV_GroupIndex) {
 // are in no element list. Each lane's part as element_pass's (elem_role):
 // phase 1 draws those in the set entry, a retest tests those and draws the
 // others; phase 2 writes their ages in the new set (elem_age_write).
-// Phase 1 may come in two dispatches (ViewData.won_first, Args.list 1 and
-// 2): the elements that won a pixel of the last raster, then the rest of
-// the set, against the first's depth. The set holds what the pyramid finds
-// visible, which for small atoms is a layer or two under the surface (H1N1
-// on the M4: 3M drawn of which ~0.4M won a pixel); drawn first into an empty
-// buffer, every pixel of them was a hit and an atomic, behind the winners
-// most pixels are rejected on the depth before the hit. The same elements,
-// the same image and pyramid: the order alone.
 // Of one kind, K_SPHERES (Lists.cr) or K_CAPSULES (Lists.crc), the cull
 // having put each block in its kind's list: the other kind's code and the
 // general one's left out, the registers this kernel takes are those of its
@@ -4248,8 +4238,6 @@ void raster_clusters_k<let K : int>(uint3 gid, uint gi) {
     ViewData v = a.vd;
     Lists    L = lists_at(a.lists);
     uint  phase = a.mode;
-    uint  part  = phase == 1u ? a.list : 0u;    // 1: phase 1's winners of the last raster alone, 2: the rest; 0: all
-    uint* won   = L.won;
     uint2 hc    = K == K_SPHERES ? held(L.counters[C_CR1], L.counters[C_CR2], L.cap(L_CR), phase)
                                  : held(L.counters[C_CRC1], L.counters[C_CRC2], L.cap(L_CRC), phase);
     uint  nbase = K == K_SPHERES ? 0u : L.cap(L_CR) + 1u;
@@ -4273,11 +4261,6 @@ void raster_clusters_k<let K : int>(uint3 gid, uint gi) {
         uint4  box = uint4(0u, 0u, 1u, 0u);
         float  dn  = 1.0;
         uint  role   = e < rng.y ? elem_role(v, L, ent, gi, phase) : ROLE_SKIP;
-        if (part != 0u && role == ROLE_DRAW) {
-            // phase 1 in two (won_first): the last raster's winners, then the rest behind them
-            uint g = b.work_offset + inst * b.count + e;
-            if ((((won[g >> 5] >> (g & 31u)) & 1u) != 0u) != (part == 1u)) role = ROLE_SKIP;
-        }
         bool  seen   = false;           // seen now, for its age in the set (element_pass)
         if (role != ROLE_SKIP) {
             Geo g = element_geo_k<K>(v, b, inst, e, (ent.y & 1u) == 0u);
@@ -6060,28 +6043,6 @@ uint elem_state(Batch b, uint e) {
         st = st_meet(attr_state(b, attr_of(b, point_of(b, e, 0u, 2u))), attr_state(b, attr_of(b, point_of(b, e, 1u, 2u))));
     }
     return st;
-}
-
-// The elements that won a pixel of this raster, for the next one's phase 1
-// order (won_first): each pixel's element of a sphere or capsule batch
-// marked in Lists.won (cleared before), a bit per global work index. Only
-// the order depends on them: stale bits (a resize, other batches) cost
-// time, never pixels.
-[shader("compute")]
-[numthreads(8, 8, 1)]
-void vis_won_pixels(uint3 tid : SV_DispatchThreadID) {
-    Args a = MD_ARGS;
-    if (tid.x >= a.width || tid.y >= a.height) return;
-    uint2 idv   = a.id.Load(int3(int2(tid.xy), 0));
-    uint  slot1 = idv.y >> 20;
-    if (slot1 == 0u) return;
-    Batch b = batch_at(a.batches, slot1 - 1u);
-    if (b.kind != KIND_SPHERES && b.kind != KIND_CAPSULES) return;
-    uint  g   = b.work_offset + idv.x;      // its global work index: the id's linear one fits 32 bits as the work does
-    uint* wd  = a.lists->won + (g >> 5);
-    uint  bit = 1u << (g & 31u);
-    if ((*wd & bit) != 0u) return;          // a plain read: a neighbour's pixel set it (stale, an atomic that changes nothing)
-    ((Atomic<uint>*)wd)->or(bit);
 }
 
 // The visible part of the masks, from the ids: r state 0, b state 1. The

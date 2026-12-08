@@ -7903,54 +7903,6 @@ UTEST(render, small_clusters_whole) {
     f_close(&fx);
 }
 
-/* Phase 1's compute raster in two (ViewData.won_first): the last raster's
-   winners, then the rest of the set behind them. The order alone: the same
-   counts and the same image as one dispatch (MD_RENDER_DEBUG_PHASE1_UNORDERED),
-   raster after raster, the slab's small spheres stepping sideways under
-   jitter as in small_clusters_whole. */
-UTEST(render, phase1_order_changes_nothing) {
-    fix_t fx;
-    if (!f_open(&fx)) UTEST_SKIP(f_skip_reason());
-    md_gpu_device_info_t info;
-    md_gpu_device_info(fx.dev, &info);
-    if (!info.atomic_int64) UTEST_SKIP("no 64-bit atomics: no compute raster");
-    const uint32_t W = 320, H = 240;
-    cam_t c = { .tan_half = 0.6f, .aspect = (float)W / H, .n = 0.1f };
-    slab_t sl;
-    slab_scene(&fx, &sl);
-    md_render_view_t vo = md_render_view_create(fx.r, "ordered");
-    md_render_view_t vu = md_render_view_create(fx.r, "unordered");
-    md_render_debug_view(vu, MD_RENDER_DEBUG_PHASE1_UNORDERED, 0.0f);
-    md_render_frame_t f = frame_of(W, H, make_camera(&c), &sl.b, 1);
-    f.jitter = MD_RENDER_JITTER_GIVEN;
-    md_render_stats_t so, su;
-    uint64_t drawn1 = 0;
-    for (int k = 0; k < 12; ++k) {
-        f.camera = make_camera(&c);
-        f.camera.view[14] -= 7.0f;                      /* 27 to 35 away: 2 to 2.5 px */
-        f.camera.view[12] = 0.35f * (float)(k / 4);     /* a step sideways every fourth */
-        jitter_k(&f, k);
-        f.time = k;
-        ASSERT_TRUE(raster_stats(&fx, vo, &f, &so));
-        ASSERT_TRUE(raster_stats(&fx, vu, &f, &su));
-        EXPECT_EQ(su.compute[0], so.compute[0]);
-        EXPECT_EQ(su.compute[1], so.compute[1]);
-        EXPECT_EQ(su.occluded, so.occluded);
-        EXPECT_EQ(su.blocks[0], so.blocks[0]);
-        EXPECT_EQ(su.blocks[1], so.blocks[1]);
-        EXPECT_EQ(su.visible_set, so.visible_set);
-        int covered = 0;
-        EXPECT_EQ(0, compare_views(&fx, vo, vu, W, H, &covered));
-        EXPECT_GT(covered, (int)(W * H / 8));
-        drawn1 += so.compute[0];
-    }
-    EXPECT_GT(drawn1, 0ull);
-    printf("    phase 1 drew %llu over 12 rasters, the same in both orders\n", (unsigned long long)drawn1);
-    md_render_view_destroy(fx.gfx, vu);
-    md_render_view_destroy(fx.gfx, vo);
-    f_close(&fx);
-}
-
 /* The cull lists sized from what a raster asked for, not the worst case
    (md_render_debug_list_floor: from 64 entries up): the first raster's
    lists lose entries and say so (dropped), the next draw rasterises again
