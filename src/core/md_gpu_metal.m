@@ -216,6 +216,10 @@ static void md_mtl_timing_release(md_mtl_timing_t* t) {
    own, held like md_mtl_timing_t by the stream and by every handler not yet
    run. */
 #define MD_MTL_PROF_RING 4096u
+/* The timestamps' ring (md_mtl_prof_ring_t.samples): three a record, of the records in flight. Smaller than the
+   records': a sample buffer is at most 32 KB (M4 Pro: 4096 timestamps); 3 x 4096 made none, and every timed
+   operation a submission of its own, timed with whatever else the GPU ran beside it. */
+#define MD_MTL_PROF_SAMPLE_RING 1024u
 
 typedef struct md_mtl_prof_t {
     char     name[48];
@@ -895,7 +899,7 @@ static bool md_mtl_prof_needs_own(md_gpu_stream_t s) {
 
 /* The start sample of record prof_head; its end is the next, its barrier's the one before */
 static NSUInteger md_mtl_prof_sample(md_gpu_stream_t s) {
-    return 3u * (NSUInteger)(s->prof_head % MD_MTL_PROF_RING) + 1u;
+    return 3u * (NSUInteger)(s->prof_head % MD_MTL_PROF_SAMPLE_RING) + 1u;
 }
 
 /* Before a timed operation's encoder where most operations are not timed (md_gpu_stream_profile_sample): an
@@ -1049,7 +1053,7 @@ static void md_mtl_prof_op(md_gpu_stream_t s, const char* name) {
                     @autoreleasepool {
                         /* its barrier's end (fenced), its start, its end */
                         const NSUInteger k = q->fenced ? 0u : 1u;
-                        NSData* d = [ring->samples resolveCounterRange:NSMakeRange(3u * i + k, 3u - k)];
+                        NSData* d = [ring->samples resolveCounterRange:NSMakeRange(3u * (i % MD_MTL_PROF_SAMPLE_RING) + k, 3u - k)];
                         if (d && d.length >= (3u - k) * sizeof(MTLCounterResultTimestamp)) {
                             const MTLCounterResultTimestamp* rs = (const MTLCounterResultTimestamp*)d.bytes;
                             const uint64_t tb = k ? MTLCounterErrorValue : rs[0].timestamp;
@@ -1348,7 +1352,7 @@ static void md_mtl_prof_counters(md_gpu_stream_t s) {
             MTLCounterSampleBufferDescriptor* sd = [MTLCounterSampleBufferDescriptor new];
             sd.counterSet  = set;
             sd.storageMode = MTLStorageModeShared;
-            sd.sampleCount = 3u * MD_MTL_PROF_RING;
+            sd.sampleCount = 3u * MD_MTL_PROF_SAMPLE_RING;
             NSError* err = nil;
             id<MTLCounterSampleBuffer> sb = [d newCounterSampleBufferWithDescriptor:sd error:&err];
             MD_MTL_DROP_NEW(sd);
@@ -1371,14 +1375,16 @@ static void md_mtl_prof_counters(md_gpu_stream_t s) {
     }
 }
 
-/* The nanoseconds a GPU tick, from the GPU's clock against md_tick_now since the first sample, once 50 ms apart: 0
-   before */
+/* The nanoseconds a GPU tick, from the GPU's clock against md_tick_now since the first sample, again each time
+   once 50 ms apart. The first time sooner than that: the clocks 2 ms apart, waited for here, so that a caller
+   taking its timings at once (a test) has them; the later times refine it. */
 static double md_mtl_prof_ns_per_tick(md_gpu_stream_t s) {
     if (@available(macOS 11.0, iOS 14.0, *)) {
+        if (s->ns_per_tick <= 0.0) while (md_tick_to_nanoseconds(md_tick_now() - s->cal_tick) < 2.0e6) {}
         MTLTimestamp cpu = 0, gpu = 0;
         [s->device->device sampleTimestamps:&cpu gpuTimestamp:&gpu];
         const double ns = md_tick_to_nanoseconds(md_tick_now() - s->cal_tick);
-        if (ns >= 5.0e7 && gpu > s->cal_gpu) s->ns_per_tick = ns / (double)(gpu - s->cal_gpu);
+        if ((ns >= 5.0e7 || s->ns_per_tick <= 0.0) && gpu > s->cal_gpu) s->ns_per_tick = ns / (double)(gpu - s->cal_gpu);
     }
     return s->ns_per_tick;
 }
@@ -1411,6 +1417,10 @@ size_t md_gpu_stream_profile_take(md_gpu_stream_t s, md_gpu_timing_t* out, size_
     while (n < cap && s->prof_tail < s->prof_head) {
         md_mtl_prof_t* r = &s->prof->rec[s->prof_tail % MD_MTL_PROF_RING];
         const uint64_t v = __atomic_load_n(&r->value, __ATOMIC_RELAXED);
+        /* its command buffer done (the timeline signalled: a caller that synced) and its handler about to publish
+           it: waited for, or a caller taking its timings right after a sync would have them one call late */
+        while (__atomic_load_n(&r->done, __ATOMIC_ACQUIRE) != v && (uint64_t)s->timeline.signaledValue >= v &&
+               __atomic_load_n(&r->value, __ATOMIC_RELAXED) == v) {}
         if (__atomic_load_n(&r->done, __ATOMIC_ACQUIRE) != v) break;           /* still running, or its handler is */
         if (r->counted && ns_per_tick <= 0.0) break;                            /* the ticks' length not known yet */
         s->prof_tail++;
