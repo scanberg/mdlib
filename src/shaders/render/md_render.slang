@@ -4015,9 +4015,9 @@ uint small_name_block(uint block, uint lane) { return SMALL_BLOCK | (block << 6)
 
 // One primitive of the group, its pixels' share made ready: its shape in
 // gs_a, gs_b, its rectangle of pixel centres in gs_box, and their count (the
-// returned value, 0: none). Its 8 x 8 tiles are marked for the resolve
-// (resolve_small), each listed the first time.
-uint small_prepare(ViewData v, Batch b, Geo g, Bounds bd, uint e, uint name, int W, int H, uint* ctiles, uint* counters,
+// returned value, 0: none). Its 8 x 8 tiles are marked for the resolve by the
+// group (small_tiles).
+uint small_prepare(ViewData v, Batch b, Geo g, Bounds bd, uint e, uint name, int W, int H,
                    out float4 ga, out float4 gb, out uint4 box) {
     ga  = float4(0.0);
     gb  = float4(0.0);
@@ -4026,17 +4026,6 @@ uint small_prepare(ViewData v, Batch b, Geo g, Bounds bd, uint e, uint name, int
     int2 p0 = max(rp.xy, int2(0));
     int2 p1 = min(rp.zw, int2(W - 1, H - 1));
     if (p1.x < p0.x || p1.y < p0.y) return 0u;
-    uint tw = (uint(W) + 7u) / 8u, words = (tw * ((uint(H) + 7u) / 8u) + 31u) / 32u;
-    for (int ty = p0.y >> 3; ty <= (p1.y >> 3); ++ty) {
-        for (int tx = p0.x >> 3; tx <= (p1.x >> 3); ++tx) {
-            uint t   = uint(ty) * tw + uint(tx);
-            uint old = ((Atomic<uint>*)(ctiles + (t >> 5)))->or(1u << (t & 31u));
-            if ((old & (1u << (t & 31u))) == 0u) {
-                uint k = ((Atomic<uint>*)(counters + C_CTILES))->add(1u);
-                ctiles[words + k] = uint(tx) | (uint(ty) << 16);
-            }
-        }
-    }
     uint w = uint(p1.x - p0.x + 1), h = uint(p1.y - p0.y + 1);
     box = uint4(uint(p0.x), uint(p0.y), w, name);
     // a joint capsule's ends at its points (joint_ends): its pixels on their balls are the joints'
@@ -4050,6 +4039,64 @@ uint small_prepare(ViewData v, Batch b, Geo g, Bounds bd, uint e, uint name, int
     ga = float4(g.a, g.r);
     gb = float4(g.b, float(g.kind + 2u * jf));     // w: the kind (0 sphere, 1 capsule), twice the ends
     return w * h;
+}
+
+// An 8 x 8 tile of the compute raster's marked for the resolve (resolve_small), listed the first time
+void small_mark(uint tx, uint ty, int W, int H, uint* ctiles, uint* counters) {
+    uint tw = (uint(W) + 7u) / 8u, words = (tw * ((uint(H) + 7u) / 8u) + 31u) / 32u;
+    uint t   = ty * tw + tx;
+    uint old = ((Atomic<uint>*)(ctiles + (t >> 5)))->or(1u << (t & 31u));
+    if ((old & (1u << (t & 31u))) == 0u) {
+        uint k = ((Atomic<uint>*)(counters + C_CTILES))->add(1u);
+        ctiles[words + k] = tx | (ty << 16);
+    }
+}
+
+// The group's primitives' tiles (their rectangles in gs_box, this lane's
+// count cnt) marked: where they lie within 16 x 16 tiles, as a mask in
+// groupshared memory first and then each tile once; else each primitive's
+// own. A primitive's tiles were each an atomic of its own on words its
+// neighbours in the group shared. Whether the group has any pixels, the same
+// in every lane. Every lane calls it; it ends with the arrays free.
+groupshared uint gs_tbox[4];        // the tiles' union: x0, y0, x1, y1
+groupshared uint gs_tmask[8];       // 16 x 16 tiles from (x0, y0)
+
+bool small_tiles(uint gi, uint cnt, int W, int H, uint* ctiles, uint* counters) {
+    if (gi == 0u) { gs_tbox[0] = 0xFFFFFFFFu; gs_tbox[1] = 0xFFFFFFFFu; gs_tbox[2] = 0u; gs_tbox[3] = 0u; }
+    if (gi < 8u) gs_tmask[gi] = 0u;
+    GroupMemoryBarrierWithGroupSync();
+    uint4 bx  = gs_box[gi];
+    uint  tx0 = bx.x >> 3, ty0 = bx.y >> 3;
+    uint  tx1 = cnt > 0u ? (bx.x + bx.z - 1u) >> 3 : 0u, ty1 = cnt > 0u ? (bx.y + cnt / bx.z - 1u) >> 3 : 0u;
+    if (cnt > 0u) {
+        InterlockedMin(gs_tbox[0], tx0);
+        InterlockedMin(gs_tbox[1], ty0);
+        InterlockedMax(gs_tbox[2], tx1);
+        InterlockedMax(gs_tbox[3], ty1);
+    }
+    GroupMemoryBarrierWithGroupSync();
+    uint ux0 = gs_tbox[0], uy0 = gs_tbox[1];
+    bool any   = ux0 != 0xFFFFFFFFu;
+    bool local = any && gs_tbox[2] - ux0 < 16u && gs_tbox[3] - uy0 < 16u;
+    if (cnt > 0u) {
+        for (uint ty = ty0; ty <= ty1; ++ty) {
+            for (uint tx = tx0; tx <= tx1; ++tx) {
+                if (local) {
+                    uint bit = (ty - uy0) * 16u + (tx - ux0);
+                    InterlockedOr(gs_tmask[bit >> 5], 1u << (bit & 31u));
+                } else {
+                    small_mark(tx, ty, W, H, ctiles, counters);
+                }
+            }
+        }
+    }
+    GroupMemoryBarrierWithGroupSync();
+    if (local) {
+        for (uint bit = gi; bit < 256u; bit += 64u)
+            if (((gs_tmask[bit >> 5] >> (bit & 31u)) & 1u) != 0u) small_mark(ux0 + (bit & 15u), uy0 + (bit >> 4), W, H, ctiles, counters);
+    }
+    GroupMemoryBarrierWithGroupSync();                  // the arrays are free for the next 64
+    return any;
 }
 
 // The group's primitives' pixels (small_prepare's, this lane's count cnt)
@@ -4132,12 +4179,12 @@ void raster_small(uint3 tid : SV_DispatchThreadID, uint gi : SV_GroupIndex) {
             Elem  el = decode_work(a.batches, v.batch_count, small[idx]);
             Batch b  = batch_at(a.batches, el.slot);
             Geo   g  = element_geo(v, b, el.inst, el.e, fade_again(b, 0u));   // the visibility list
-            if (g.ok) cnt = small_prepare(v, b, g, geo_bounds(v, g), el.e, idx, W, H, ctiles, counters, ga, gb, box);
+            if (g.ok) cnt = small_prepare(v, b, g, geo_bounds(v, g), el.e, idx, W, H, ga, gb, box);
         }
         gs_a[gi]   = ga;
         gs_b[gi]   = gb;
         gs_box[gi] = box;
-        small_pixels(v, gi, cnt, W, vis64);
+        if (small_tiles(gi, cnt, W, H, ctiles, counters)) small_pixels(v, gi, cnt, W, vis64);
     }
 }
 
@@ -4194,7 +4241,7 @@ void raster_clusters(uint3 gid : SV_GroupID, uint gi : SV_GroupIndex) {
                 if (out == OUT_SMALL && b.kind == KIND_SPHERES && b.joint_slot != 0u && test_bit(b.joint_bits, inst * b.count + e)) out = OUT_HIDDEN;
                 seen = out != OUT_OCCLUDED && !bd.outside;
                 if (role == ROLE_TEST) out = OUT_NONE;      // phase 1 drew it
-                if (out == OUT_SMALL) cnt = small_prepare(v, b, g, bd, e, small_name_block(ci, gi), W, H, ctiles, counters, ga, gb, box);
+                if (out == OUT_SMALL) cnt = small_prepare(v, b, g, bd, e, small_name_block(ci, gi), W, H, ga, gb, box);
             }
             if (role == ROLE_TEST && out != OUT_NONE) out = OUT_NONE;
         }
@@ -4206,7 +4253,7 @@ void raster_clusters(uint3 gid : SV_GroupID, uint gi : SV_GroupIndex) {
         gs_a[gi]   = ga;
         gs_b[gi]   = gb;
         gs_box[gi] = box;
-        small_pixels(v, gi, cnt, W, vis64);
+        if (small_tiles(gi, cnt, W, H, ctiles, counters)) small_pixels(v, gi, cnt, W, vis64);    // a block tested alone: no pixels
     }
 }
 
