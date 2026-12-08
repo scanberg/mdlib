@@ -59,7 +59,7 @@ struct ViewData {
     uint   spl_group;           // pieces per box of a spline part in the hardware raster; 0: one box the part (md_render_debug_spline_group)
     uint   spl_order;           // phase 1's spline boxes drawn nearest first in so many depth buckets (spline_bucket); 0: the cull's order
     uint   _vpad6;
-    uint   _vpad4, _vpad5;
+    float  jitter_x, jitter_y;  // the jitter itself: pixels move by (jitter_x, jitter_y), y down (small_prepare)
 };
 
 Mat mat_of(float4 a, float4 b, float4 c, float4 d) { Mat m; m.c0 = a; m.c1 = b; m.c2 = c; m.c3 = d; return m; }
@@ -2873,6 +2873,18 @@ int4 reach_px(ViewData v, Bounds bd) {
     return int4(int2(ceil(lo - 0.5)), int2(floor(hi - 0.5)));
 }
 
+// The pixel centres this raster's rays can find it at: the exact rectangle
+// moved by the jitter, which is a translation of the image (md_render.c),
+// and a hair for rounding. reach_px widens it by the jitter's largest
+// component on every side instead, as the cull's tests take any raster's: on
+// H1N1 the boxes of the compute raster held some 2 pixels in 3 more.
+int4 reach_px_jittered(ViewData v, Bounds bd) {
+    float2 j  = float2(v.jitter_x, v.jitter_y);
+    float2 lo = bd.pmin + 0.95 + j;
+    float2 hi = bd.pmax - 0.95 + j;
+    return int4(int2(ceil(lo - 0.5)), int2(floor(hi - 0.5)));
+}
+
 // ---------------------------------------------------------------------------
 // Cull
 //
@@ -4045,7 +4057,7 @@ uint small_prepare(ViewData v, Batch b, Geo g, Bounds bd, uint e, uint name, int
     ga  = float4(0.0);
     gb  = float4(0.0);
     box = uint4(0u, 0u, 1u, name);
-    int4 rp = reach_px(v, bd);
+    int4 rp = reach_px_jittered(v, bd);
     int2 p0 = max(rp.xy, int2(0));
     int2 p1 = min(rp.zw, int2(W - 1, H - 1));
     if (p1.x < p0.x || p1.y < p0.y) return 0u;

@@ -36,7 +36,7 @@ typedef struct gpu_view_t {
     uint32_t      spl_group;      /* md_render_debug_spline_group */
     uint32_t      spl_order;      /* md_render_debug_spline_order: buckets */
     uint32_t      _vpad6;
-    uint32_t      _vpad3[2];
+    float         jitter_x, jitter_y; /* the jitter itself: pixels move by (jitter_x, jitter_y), y down (small_prepare) */
 } gpu_view_t;
 _Static_assert(sizeof(gpu_view_t) == 624, "ViewData mirror");
 
@@ -2408,6 +2408,8 @@ bool md_render_view_draw(md_gpu_stream_t s, md_render_view_t v, const md_render_
         gv.compute_raster  = compute ? 1u : 0u;
         gv.small_px        = md_render_debug_small_px(v);
         gv.jitter_px       = fabsf(jx) > fabsf(jy) ? fabsf(jx) : fabsf(jy);
+        gv.jitter_x        = jx;
+        gv.jitter_y        = jy;
         gv.occl_min_px     = g_occl_min_px;
         gv.vis_keep        = g_vis_keep;
         if (!v->view_buf) v->view_buf = md_gpu_malloc(s, MD_GPU_MEM_DEVICE, 2 * sizeof(gpu_view_t)).gpu;
