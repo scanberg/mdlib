@@ -4154,8 +4154,13 @@ void small_pixels<let K : int>(ViewData v, uint gi, uint cnt, int W, uint64_t* v
         uint  e     = lo;
         uint  local = k - (e > 0u ? gs_inc[e - 1u] : 0u);
         uint4 bx    = gs_box[e];
-        uint  x     = bx.x + local % bx.z;
-        uint  y     = bx.y + local / bx.z;
+        // its row by a float divide: integer division is a routine on the M4 (0.07 ms of
+        // phase 1 on H1N1); exact but for at most one either way at these sizes, corrected
+        uint  row   = uint(float(local) / float(bx.z));
+        row        -= row * bx.z > local ? 1u : 0u;
+        row        += local - row * bx.z >= bx.z ? 1u : 0u;
+        uint  x     = bx.x + (local - row * bx.z);
+        uint  y     = bx.y + row;
         uint  pix   = y * uint(W) + x;
         uint  held  = depth_words[2u * pix + 1u];      // a plain read: a stale value only costs work that changes nothing
         if (held > asuint(gs_dn[e])) continue;         // nearer than any of it already there: no hit to find
