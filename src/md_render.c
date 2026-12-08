@@ -333,12 +333,20 @@ struct md_render {
 /* PIPE_VIS: the ids and the heavy kinds' normals; PIPE_SHADED: all four
    targets (spheres and capsules shade in the raster, ShadedOut) */
 enum { PIPE_VIS, PIPE_SHADED, PIPE_MASK, PIPE_KB, PIPE_DEPTH };
+static md_gpu_pipeline_t make_pipeline_topo(md_gpu_device_t dev, md_gpu_shader_t vs, md_gpu_shader_t fs, int kind, const char* label, md_gpu_topology_t topology);
 static md_gpu_pipeline_t make_pipeline(md_gpu_device_t dev, md_gpu_shader_t vs, md_gpu_shader_t fs, int kind, const char* label) {
+    return make_pipeline_topo(dev, vs, fs, kind, label, MD_GPU_TOPOLOGY_TRIANGLES);
+}
+/* The spheres' quads as strips of 4 (sphere_vs): a list of 6 ran the vertex stage 6 times a sphere */
+static md_gpu_pipeline_t make_sphere_pipeline(md_gpu_device_t dev, md_gpu_shader_t vs, md_gpu_shader_t fs, int kind, const char* label) {
+    return make_pipeline_topo(dev, vs, fs, kind, label, MD_GPU_TOPOLOGY_TRIANGLE_STRIP);
+}
+static md_gpu_pipeline_t make_pipeline_topo(md_gpu_device_t dev, md_gpu_shader_t vs, md_gpu_shader_t fs, int kind, const char* label, md_gpu_topology_t topology) {
     const bool mask = kind == PIPE_MASK;
     md_gpu_pipeline_desc_t pd = {0};
     pd.vertex       = vs;
     pd.fragment     = fs;
-    pd.topology     = MD_GPU_TOPOLOGY_TRIANGLES;
+    pd.topology     = topology;
     pd.color_count  = 1;
     pd.depth_format = MD_GPU_FORMAT_D32_FLOAT;
     pd.label        = label;
@@ -395,8 +403,8 @@ md_render_ctx_t md_render_create(md_gpu_device_t device, const md_render_desc_t*
     r->dev   = device;
     r->alloc = alloc;
 
-    r->sphere_vis   = make_pipeline(device, md_shader_md_render_sphere_vs_shader(),  md_shader_md_render_sphere_fs_shader(),       PIPE_SHADED, "md_render.sphere");
-    r->sphere_mask  = make_pipeline(device, md_shader_md_render_sphere_vs_shader(),  md_shader_md_render_sphere_mask_fs_shader(),  PIPE_MASK, "md_render.sphere_mask");
+    r->sphere_vis   = make_sphere_pipeline(device, md_shader_md_render_sphere_vs_shader(),  md_shader_md_render_sphere_fs_shader(),       PIPE_SHADED, "md_render.sphere");
+    r->sphere_mask  = make_sphere_pipeline(device, md_shader_md_render_sphere_vs_shader(),  md_shader_md_render_sphere_mask_fs_shader(),  PIPE_MASK, "md_render.sphere_mask");
     r->capsule_vis  = make_pipeline(device, md_shader_md_render_capsule_vs_shader(), md_shader_md_render_capsule_fs_shader(),      PIPE_SHADED, "md_render.capsule");
     r->capsule_mask = make_pipeline(device, md_shader_md_render_capsule_vs_shader(), md_shader_md_render_capsule_mask_fs_shader(), PIPE_MASK, "md_render.capsule_mask");
     r->spline_vis   = make_pipeline(device, md_shader_md_render_spline_vs_shader(),  md_shader_md_render_spline_fs_shader(),       PIPE_VIS,  "md_render.spline");
@@ -407,7 +415,7 @@ md_render_ctx_t md_render_create(md_gpu_device_t device, const md_render_desc_t*
     r->triangle_mask = make_pipeline(device, md_shader_md_render_triangle_vs_shader(), md_shader_md_render_triangle_mask_fs_shader(), PIPE_MASK, "md_render.triangle_mask");
     r->merge        = make_pipeline(device, md_shader_md_render_merge_vs_shader(),   md_shader_md_render_merge_fs_shader(),        PIPE_SHADED, "md_render.merge");
     const md_gpu_shader_t no_fs = {0};
-    r->sphere_depth   = make_pipeline(device, md_shader_md_render_sphere_vs_shader(),   md_shader_md_render_sphere_depth_fs_shader(),  PIPE_DEPTH, "md_render.sphere_depth");
+    r->sphere_depth   = make_sphere_pipeline(device, md_shader_md_render_sphere_vs_shader(),   md_shader_md_render_sphere_depth_fs_shader(),  PIPE_DEPTH, "md_render.sphere_depth");
     r->capsule_depth  = make_pipeline(device, md_shader_md_render_capsule_vs_shader(),  md_shader_md_render_capsule_depth_fs_shader(), PIPE_DEPTH, "md_render.capsule_depth");
     r->spline_depth   = make_pipeline(device, md_shader_md_render_spline_vs_shader(),   md_shader_md_render_spline_depth_fs_shader(),  PIPE_DEPTH, "md_render.spline_depth");
     r->spline_full    = make_pipeline(device, md_shader_md_render_spline_vs_shader(),   md_shader_md_render_spline_full_fs_shader(),   PIPE_VIS,   "md_render.spline_full");
@@ -419,7 +427,7 @@ md_render_ctx_t md_render_create(md_gpu_device_t device, const md_render_desc_t*
     r->atomic_int64_fetch = info.atomic_int64 && info.fragment_stores;
     r->fragment_stores    = info.fragment_stores;
     if (r->fragment_stores) {
-        r->sphere_kb2   = make_pipeline(device, md_shader_md_render_sphere_vs_shader(),   md_shader_md_render_sphere_kb2_fs_shader(),   PIPE_KB, "md_render.sphere_kb2");
+        r->sphere_kb2   = make_sphere_pipeline(device, md_shader_md_render_sphere_vs_shader(),   md_shader_md_render_sphere_kb2_fs_shader(),   PIPE_KB, "md_render.sphere_kb2");
         r->capsule_kb2  = make_pipeline(device, md_shader_md_render_capsule_vs_shader(),  md_shader_md_render_capsule_kb2_fs_shader(),  PIPE_KB, "md_render.capsule_kb2");
         r->triangle_kb2 = make_pipeline(device, md_shader_md_render_triangle_vs_shader(), md_shader_md_render_triangle_kb2_fs_shader(), PIPE_KB, "md_render.triangle_kb2");
         if (!r->sphere_kb2 || !r->capsule_kb2 || !r->triangle_kb2) r->fragment_stores = r->atomic_int64_fetch = false;
@@ -427,7 +435,7 @@ md_render_ctx_t md_render_create(md_gpu_device_t device, const md_render_desc_t*
     if (r->atomic_int64_fetch) {
         /* the K-buffer's cascade needs the 64-bit maximum that returns the
            old value; without it no transparency (yet: TRANSPARENCY) */
-        r->sphere_kb   = make_pipeline(device, md_shader_md_render_sphere_vs_shader(),   md_shader_md_render_sphere_kb_fs_shader(),   PIPE_KB, "md_render.sphere_kb");
+        r->sphere_kb   = make_sphere_pipeline(device, md_shader_md_render_sphere_vs_shader(),   md_shader_md_render_sphere_kb_fs_shader(),   PIPE_KB, "md_render.sphere_kb");
         r->capsule_kb  = make_pipeline(device, md_shader_md_render_capsule_vs_shader(),  md_shader_md_render_capsule_kb_fs_shader(),  PIPE_KB, "md_render.capsule_kb");
         r->triangle_kb = make_pipeline(device, md_shader_md_render_triangle_vs_shader(), md_shader_md_render_triangle_kb_fs_shader(), PIPE_KB, "md_render.triangle_kb");
         if (!r->sphere_kb || !r->capsule_kb || !r->triangle_kb) r->atomic_int64_fetch = false;

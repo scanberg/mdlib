@@ -3915,7 +3915,7 @@ void finalize(uint3 tid : SV_DispatchThreadID) {
     }
     if (mode == 32u) {
         uint* sc = c + C_STCMD;
-        sc[0] = 6u; sc[1] = min(c[C_ST], L.cap(L_ST0)); sc[2] = 0u; sc[3] = 0u;
+        sc[0] = 4u; sc[1] = min(c[C_ST], L.cap(L_ST0)); sc[2] = 0u; sc[3] = 0u;
         uint* si = c + C_STICMD;                // capsules: indexed, 36 indices over 8 corners
         si[0] = 6u; si[1] = min(c[C_ST + 1u], L.cap(L_ST1)); si[2] = 0u; si[3] = 0u; si[4] = 0u;
         uint* ss = c + C_STICMDS;               // spline parts: the same boxes
@@ -3945,7 +3945,7 @@ void finalize(uint3 tid : SV_DispatchThreadID) {
     uint2 ht = held(c[C_HWT1],     c[C_HWT2],     L.cap(L_HW4),  phase);
     uint2 hs = held(c[C_SMALL1],   c[C_SMALL2],   L.cap(L_SMALL), phase);
     uint* cmd = c + C_CMD + (phase - 1u) * 2u * 4u;
-    cmd[0] = 6u;
+    cmd[0] = 4u;                                    // spheres: a strip of 4 (sphere_vs)
     cmd[1] = h0.x;
     cmd[2] = 0u;
     cmd[3] = h0.y;
@@ -3980,7 +3980,7 @@ void finalize(uint3 tid : SV_DispatchThreadID) {
     tcmd[3] = ht.y;
     // the transparent ones, of both phases so far: the last phase's are drawn
     uint* r0 = c + C_TRCMD;
-    r0[0] = 6u;  r0[1] = min(c[C_TR], L.cap(L_TR0));      r0[2] = 0u; r0[3] = 0u;
+    r0[0] = 4u;  r0[1] = min(c[C_TR], L.cap(L_TR0));      r0[2] = 0u; r0[3] = 0u;
     uint* r1 = c + C_TRCMD + 4u;
     r1[0] = 6u; r1[1] = min(c[C_TR + 1u], L.cap(L_TR1)); r1[2] = 0u; r1[3] = 0u; r1[4] = 0u;
     uint* r4 = c + C_TRCMD + 12u;
@@ -4531,15 +4531,8 @@ SphereV sphere_vs(uint vid : SV_VertexID, uint iid : SV_InstanceID,
     float3 up = abs(dir.y) < 0.99 ? float3(0.0, 1.0, 0.0) : float3(1.0, 0.0, 0.0);
     float3 u  = normalize(cross(up, dir));
     float3 w  = cross(dir, u);
-    float2 k;
-    switch (corner) {
-    case 0u: k = float2(-1.0, -1.0); break;
-    case 1u: k = float2( 1.0, -1.0); break;
-    case 2u: k = float2( 1.0,  1.0); break;
-    case 3u: k = float2(-1.0, -1.0); break;
-    case 4u: k = float2( 1.0,  1.0); break;
-    default: k = float2(-1.0,  1.0); break;
-    }
+    // a strip of 4 (its pipelines' topology, finalize's counts): the vertex stage runs 4 times a sphere, not 6
+    float2 k = float2((corner & 1u) != 0u ? 1.0 : -1.0, (corner & 2u) != 0u ? 1.0 : -1.0);
     float3 p = np + (u * k.x + w * k.y) * qr;
 
     o.pos   = mul4(M(v, proj), float4(p, 1.0));
