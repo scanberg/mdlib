@@ -352,6 +352,7 @@ typedef struct md_gpu_kernel {
     uint32_t group_size[3];
     uint32_t args_size;
     uint32_t arg_buffer_index;   /* from binding reflection; see the note above */
+    uint32_t args_cb_index;      /* the argument block itself, in the constant address space (MD_ARGS); UINT32_MAX none */
     char     label[64];
 } md_gpu_kernel;
 
@@ -361,6 +362,7 @@ typedef struct md_gpu_pipeline {
     MTLPrimitiveType  primitive;
     uint32_t          vs_root;          /* buffer index of the root, or UINT32_MAX */
     uint32_t          fs_root;
+    uint32_t          vs_args, fs_args; /* of the argument block itself (MD_ARGS, constant), or UINT32_MAX */
     uint32_t          color_count;
     md_gpu_format_t   color[MD_GPU_MAX_COLOR_TARGETS];
     md_gpu_format_t   depth;
@@ -2270,17 +2272,40 @@ static id<MTLFunction> md_mtl_new_function(id<MTLLibrary> lib, const char* entry
     return spec;
 }
 
-/* A kernel takes exactly one buffer -- the root -- so the first buffer binding
-   reflection reports is the one wanted. */
-static uint32_t md_mtl_reflect_arg_buffer_index(MTLComputePipelineReflection* refl, const char* label) {
-    if (refl) {
-        for (id<MTLBinding> b in refl.bindings) {
-            if (b.type == MTLBindingTypeBuffer) return (uint32_t)b.index;
-        }
-        return MD_MTL_ARG_BUFFER_INDEX;
+/* A kernel's buffers, by reflection: the root (a pointer to the argument
+   block: MD_ARGS_PTR, MD_ARGS_AT) and the argument block itself in the
+   constant address space (MD_ARGS: md_gpu.slang's md_args_ub), the one a
+   name of md_args_ub, the other any other buffer. Either may be absent (a
+   kernel that reads its arguments only one way); UINT32_MAX then.
+
+   Why the block itself: Slang's copy of the struct out of a device pointer
+   is one the compiler cannot defer past the kernel's own device writes (they
+   may alias it), so it loads every member read at the top and keeps it, an
+   800-byte struct's worth in md_render's kernels (192 registers and spills
+   on an M4). From constant memory it loads them where they are read. */
+static bool md_mtl_is_args_binding(id<MTLBinding> b) {
+    return b.type == MTLBindingTypeBuffer && [b.name hasPrefix:@"md_args_ub"];
+}
+
+static void md_mtl_reflect_args(NSArray<id<MTLBinding>>* bindings, uint32_t* root, uint32_t* args) {
+    *root = UINT32_MAX;
+    *args = UINT32_MAX;
+    for (id<MTLBinding> b in bindings) {
+        if (b.type != MTLBindingTypeBuffer) continue;
+        if (md_mtl_is_args_binding(b)) { if (*args == UINT32_MAX) *args = (uint32_t)b.index; }
+        else if (*root == UINT32_MAX) *root = (uint32_t)b.index;
     }
-    MD_LOG_DEBUG("md_gpu: no binding reflection for kernel '%s', assuming buffer(%d)",
-                 label ? label : "kernel", MD_MTL_ARG_BUFFER_INDEX);
+}
+
+static uint32_t md_mtl_reflect_arg_buffer_index(MTLComputePipelineReflection* refl, const char* label, uint32_t* args_cb) {
+    if (refl) {
+        uint32_t root;
+        md_mtl_reflect_args(refl.bindings, &root, args_cb);
+        return root != UINT32_MAX ? root : MD_MTL_ARG_BUFFER_INDEX;
+    }
+    MD_LOG_DEBUG("md_gpu: no binding reflection for kernel '%s', assuming buffer(%d) and the block at buffer(%d)",
+                 label ? label : "kernel", MD_MTL_ARG_BUFFER_INDEX, MD_MTL_ARG_BUFFER_INDEX + 1);
+    *args_cb = MD_MTL_ARG_BUFFER_INDEX + 1;
     return MD_MTL_ARG_BUFFER_INDEX;
 }
 
@@ -2322,7 +2347,7 @@ static md_gpu_kernel_t md_mtl_kernel_from_library(md_gpu_device_t dev, id<MTLLib
     k->group_size[1]    = group_size[1];
     k->group_size[2]    = group_size[2];
     k->args_size        = args_size;
-    k->arg_buffer_index = md_mtl_reflect_arg_buffer_index(refl, label);
+    k->arg_buffer_index = md_mtl_reflect_arg_buffer_index(refl, label, &k->args_cb_index);
     md_snprintf(k->label, sizeof(k->label), "%s", label);
     return k;
 }
@@ -2419,6 +2444,22 @@ static bool md_mtl_root_cell(md_gpu_stream_t s, uint64_t args_addr, id<MTLBuffer
     return true;
 }
 
+/* Where an argument block lies, as a buffer and offset (the constant binding
+   of MD_ARGS): in one of the stream's arena pages (a copy), else in the
+   device's memory (the _at forms' blocks). */
+static bool md_mtl_args_span(md_gpu_stream_t s, uint64_t addr, uint64_t size, md_mtl_span_t* out, const char* what) {
+    for (size_t i = 0; i < s->arena.pages.size; ++i) {
+        const md_mtl_page_t* p = s->arena.pages.data[i];
+        if (addr >= p->address && addr + size <= p->address + p->capacity) {
+            md_memset(out, 0, sizeof(*out));
+            out->buffer = p->buffer;
+            out->offset = addr - p->address;
+            return true;
+        }
+    }
+    return md_mtl_resolve(s->device, addr, size, out, what);
+}
+
 /* The caller's struct copied into the arena; 0 for an empty one. */
 static bool md_mtl_args_copy(md_gpu_stream_t s, uint32_t expected, const void* args, size_t args_size,
                              uint64_t* out_addr, const char* what, const char* name) {
@@ -2429,7 +2470,8 @@ static bool md_mtl_args_copy(md_gpu_stream_t s, uint32_t expected, const void* a
     if (args_size == 0) return true;
     if (!args) return md_gpu_fail("%s: '%s': null args with non-zero size", what, name);
     void* host;
-    if (!md_mtl_arena_alloc(s, args_size, MD_MTL_ARG_ALIGN, out_addr, &host, NULL, NULL)) return false;
+    /* 256: a constant buffer's offset on every GPU Metal runs (MD_ARGS binds the block itself so) */
+    if (!md_mtl_arena_alloc(s, args_size, 256u, out_addr, &host, NULL, NULL)) return false;
     md_memcpy(host, args, args_size);
     return true;
 }
@@ -2466,11 +2508,16 @@ static bool md_mtl_dispatch(md_gpu_stream_t s, md_gpu_kernel_t k, uint64_t args_
     uint64_t root_off = 0;
     if (args_addr && !md_mtl_root_cell(s, args_addr, &root_buf, &root_off)) return false;
 
+    md_mtl_span_t blk = { 0 };
+    if (args_addr && k->args_cb_index != UINT32_MAX &&
+        !md_mtl_args_span(s, args_addr, k->args_size ? k->args_size : 1, &blk, k->label)) return false;
+
     id<MTLComputeCommandEncoder> enc = md_mtl_compute_encoder(s);
     if (!enc) return false;
     md_mtl_declare_residency(s->device, &s->declared_res, enc, nil);
     [enc setComputePipelineState:k->pso];
     if (root_buf) [enc setBuffer:root_buf offset:root_off atIndex:k->arg_buffer_index];
+    if (blk.buffer) [enc setBuffer:blk.buffer offset:blk.offset atIndex:k->args_cb_index];      /* MD_ARGS, constant */
     MTLSize tg = MTLSizeMake(k->group_size[0], k->group_size[1], k->group_size[2]);
     if (indirect) {
         [enc dispatchThreadgroupsWithIndirectBuffer:indirect->buffer indirectBufferOffset:indirect->offset threadsPerThreadgroup:tg];
@@ -2630,12 +2677,7 @@ static MTLBlendOperation md_mtl_blend_op(md_gpu_blend_op_t op, bool* ok) {
 
 /* The first buffer a stage binds is its root; with MD_SHADER_ARGS it is the
    only one. UINT32_MAX when the stage binds none (no argument struct). */
-static uint32_t md_mtl_reflect_root(NSArray<id<MTLBinding>>* bindings) {
-    for (id<MTLBinding> b in bindings) {
-        if (b.type == MTLBindingTypeBuffer) return (uint32_t)b.index;
-    }
-    return UINT32_MAX;
-}
+
 
 static void md_mtl_pipeline_free(md_gpu_pipeline_t p) {
     MD_MTL_RELEASE(p->pso);
@@ -2699,6 +2741,8 @@ md_gpu_pipeline_t md_gpu_pipeline_create(md_gpu_device_t dev, const md_gpu_pipel
     p->args_size   = vs_args ? vs_args : fs_args;
     p->vs_root     = UINT32_MAX;
     p->fs_root     = UINT32_MAX;
+    p->vs_args     = UINT32_MAX;
+    p->fs_args     = UINT32_MAX;
     md_snprintf(p->label, sizeof(p->label), "%s", label);
 
     bool ok = true;
@@ -2758,14 +2802,16 @@ md_gpu_pipeline_t md_gpu_pipeline_create(md_gpu_device_t dev, const md_gpu_pipel
                     MD_MTL_OWN(pso);
                     p->pso = pso;
                     if (refl) {
-                        p->vs_root = md_mtl_reflect_root(refl.vertexBindings);
-                        p->fs_root = md_mtl_reflect_root(refl.fragmentBindings);
+                        md_mtl_reflect_args(refl.vertexBindings, &p->vs_root, &p->vs_args);
+                        md_mtl_reflect_args(refl.fragmentBindings, &p->fs_root, &p->fs_args);
                     }
                     /* Without reflection, assume what Slang emits for a file
-                       with one MD_SHADER_ARGS root. */
+                       with one MD_SHADER_ARGS: the root, the block after it. */
                     if (!refl) {
                         p->vs_root = vs_args ? MD_MTL_ARG_BUFFER_INDEX : UINT32_MAX;
                         p->fs_root = fs_args ? MD_MTL_ARG_BUFFER_INDEX : UINT32_MAX;
+                        p->vs_args = vs_args ? MD_MTL_ARG_BUFFER_INDEX + 1 : UINT32_MAX;
+                        p->fs_args = fs_args ? MD_MTL_ARG_BUFFER_INDEX + 1 : UINT32_MAX;
                     }
                 }
             }
@@ -3141,6 +3187,13 @@ static bool md_mtl_draw_bind(md_gpu_stream_t s, md_gpu_pipeline_t p, uint64_t ar
         if (!md_mtl_root_cell(s, args_addr, &root_buf, &root_off)) return false;
         if (p->vs_root != UINT32_MAX) [enc setVertexBuffer:root_buf offset:root_off atIndex:p->vs_root];
         if (p->fs_root != UINT32_MAX) [enc setFragmentBuffer:root_buf offset:root_off atIndex:p->fs_root];
+        if (p->vs_args != UINT32_MAX || p->fs_args != UINT32_MAX) {
+            /* the block itself, in the constant address space (MD_ARGS) */
+            md_mtl_span_t blk;
+            if (!md_mtl_args_span(s, args_addr, p->args_size ? p->args_size : 1, &blk, "draw arguments")) return false;
+            if (p->vs_args != UINT32_MAX) [enc setVertexBuffer:blk.buffer offset:blk.offset atIndex:p->vs_args];
+            if (p->fs_args != UINT32_MAX) [enc setFragmentBuffer:blk.buffer offset:blk.offset atIndex:p->fs_args];
+        }
     }
     return true;
 }

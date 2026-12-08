@@ -161,14 +161,32 @@ def msl_arg_struct_names(structs):
     return names
 
 
+ENTRY_BUF_RE = re.compile(r'(\w+)\s+constant\s*\*\s*(\w+)\s*\[\[buffer\(\d+\)\]\]')
+
+
 def msl_root_arg_struct(text, structs):
-    """The argument struct proper: the pointee of the root struct that the
-    kernel receives as `Root constant* x [[buffer(N)]]`. None if not found."""
-    m = re.search(r'(\w+)\s+constant\s*\*\s*\w+\s*\[\[buffer\(\d+\)\]\]', text)
-    if not m or m.group(1) not in structs:
-        return None
-    p = re.search(r'^\s*(\w+)\s+(?:device|constant)\s*\*\s*\w+\s*;', structs[m.group(1)], re.M)
-    return p.group(1) if p else None
+    """The argument struct proper: the block itself where the entry point takes
+    it as md_args_ub (`Args constant* md_args_ub_N [[buffer(N)]]`, MD_ARGS),
+    else the pointee of the root struct it takes as `Root constant* x
+    [[buffer(N)]]`. None if not found."""
+    params = ENTRY_BUF_RE.findall(text)
+    for ty, name in params:
+        if name.startswith('md_args_ub') and ty in structs:
+            return ty
+    for ty, name in params:
+        if ty in structs:
+            p = re.search(r'^\s*(\w+)\s+(?:device|constant)\s*\*\s*\w+\s*;', structs[ty], re.M)
+            if p:
+                return p.group(1)
+    return None
+
+
+def msl_root_struct(text):
+    """The root's type (a pointer to the argument struct), where the entry point takes one"""
+    for ty, name in ENTRY_BUF_RE.findall(text):
+        if not name.startswith('md_args_ub'):
+            return ty
+    return None
 
 
 def base_name(name):
@@ -338,8 +356,9 @@ def check_entry(src_name, entry, raster, spv, msl):
     if not raster and local is None:
         return [f"{src_name}:{entry}: no LocalSize in the SPIR-V; is [numthreads] missing?"], None, 0
     root_args = msl_root_arg_struct(msl, structs)
-    rm = re.search(r'(\w+)\s+constant\s*\*\s*\w+\s*\[\[buffer\(\d+\)\]\]', msl)
-    root_struct = rm.group(1) if rm else None
+    if root_args:
+        targets.add(root_args)              # the block itself, where no struct points at it (md_args_ub)
+    root_struct = msl_root_struct(msl)
     if not targets:
         if not raster:            # a vertex or fragment stage may take no arguments
             problems.append(f"{src_name}:{entry}: no argument struct found in the generated MSL")

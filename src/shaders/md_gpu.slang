@@ -153,19 +153,22 @@ export T getDescriptorFromHandle<T>(DescriptorHandle<T> handle) where T : IOpaqu
 // the file -- kernel, vertex or fragment -- reads the same root, which is how
 // a draw's vertex and fragment stages share one argument struct.
 //
-// On Vulkan the struct is also a uniform buffer (md_args_ub, set 1, pushed by
-// md_gpu with each launch and draw over the struct where it lies), and MD_ARGS
-// reads it: the uniform path (NVIDIA's constant banks) rather than loads
-// through the root pointer, which Slang makes of every member a kernel reads,
-// at its top, and the driver keeps (md_gpu_bench; md_post's present spent 0.45
-// ms of a 2248x1152 frame in them on a GTX 1060). Its layout is the pointer's
-// (ScalarDataLayout: the scalar, natural one). Metal reads through the root,
-// which it binds in its constant address space.
+// The struct is also a constant buffer, md_args_ub, the block itself where it
+// lies, and MD_ARGS reads that: on Vulkan a uniform buffer (set 1, pushed by
+// md_gpu with each launch and draw), on Metal a buffer in its constant
+// address space (bound by md_gpu with each, at the index reflection gives
+// md_args_ub). A copy out of the root's device pointer, the way it was, is
+// one the compiler cannot defer past the kernel's own device writes (they may
+// alias it): it loads every member the kernel reads at its top and keeps it
+// to the end (md_gpu_bench; md_post's present spent 0.45 ms of a 2248x1152
+// frame in them on a GTX 1060, and an M4 gave md_render's kernels, an
+// 800-byte struct, 192 registers and spills). Its layout is the pointer's
+// (ScalarDataLayout: the scalar, natural one).
 #define MD_SHADER_ARGS(T)                                    \
     struct MdGpuRoot { T* args; };                           \
     [[vk::push_constant]] ConstantBuffer<MdGpuRoot> md_root; \
     [[vk::binding(0, 1)]] ConstantBuffer<T, ScalarDataLayout> md_args_ub; \
-    T md_args_value() { __target_switch { case spirv: return md_args_ub; default: return *md_root.args; } }
+    T md_args_value() { return md_args_ub; }
 
 // The previous name, kept until callers have moved.
 #define MD_KERNEL_ARGS(T) MD_SHADER_ARGS(T)
