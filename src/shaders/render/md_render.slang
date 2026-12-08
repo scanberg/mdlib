@@ -4476,7 +4476,7 @@ struct SphereV {
     nointerpolation float4 sph   : SPH;     // view-space centre, radius
     nointerpolation uint2  idv   : IDV;
     nointerpolation uint   state : STATE;
-    nointerpolation float4 color : COLOR;   // finished (finish_color): what the colour target takes
+    nointerpolation uint   color : COLOR;   // finished (finish_color), as the RGBA8 colour target takes it
     // Its motion (sphere_fs), from these rather than from the view's matrices: those are read through a pointer, and a
     // fragment's matrix multiplies by them cost the 1060 3.1 ms of a 5.7 ms spacefill close-up
     nointerpolation float4 pcen  : PCEN;    // the centre where it was: in the previous raster's clip space, its move taken off
@@ -4493,7 +4493,7 @@ SphereV sphere_vs(uint vid : SV_VertexID, uint iid : SV_InstanceID,
     o.sph   = float4(0.0);
     o.idv   = uint2(0u);
     o.state = 0u;
-    o.color = float4(0.0);
+    o.color = 0u;
     o.pcen = float4(0.0);
     o.jit = float2(0.0);
 
@@ -4541,7 +4541,8 @@ SphereV sphere_vs(uint vid : SV_VertexID, uint iid : SV_InstanceID,
     uint  pi = point_of(b, el.e, 0u, 1u);
     float3 lc = load_pos(b, pi);
     float3 dw = mulp(load_transform(b.transforms, el.inst), lc) - mulp(load_transform(b.transforms_prev, el.inst), lc - load_vel(b, pi) * v.dt);
-    o.color = finish_color(attr_color(b, attr_of(b, pi)).rgb, color_desat(b, el.e), b.tint, b.unlit != 0u);
+    { float4 fc = round(saturate(finish_color(attr_color(b, attr_of(b, pi)).rgb, color_desat(b, el.e), b.tint, b.unlit != 0u)) * 255.0);
+      o.color = uint(fc.x) | (uint(fc.y) << 8) | (uint(fc.z) << 16) | (uint(fc.w) << 24); }
     Mat cp = M(v, cv_prev);
     o.pcen = mul4(cp, float4(c, 1.0)) - prev_offset(v, dw);
     o.jit = to_pixels(v, mul4(M(v, proj), float4(c, 1.0))) - to_pixels(v, mul4(M(v, proj_cur), float4(c, 1.0)));
@@ -4611,7 +4612,7 @@ ShadedOut sphere_fs(SphereV i) {
     ShadedOut o;
     o.id     = i.idv;
     o.n      = oct_encode(normalize(p - i.sph.xyz));
-    o.color  = i.color;
+    o.color  = float4(float(i.color & 0xFFu), float((i.color >> 8) & 0xFFu), float((i.color >> 16) & 0xFFu), float(i.color >> 24)) * (1.0 / 255.0);
     float3 dp = p - i.sph.xyz;
     // cv_prev's columns from the arguments (constant), not through the vertex stage: 12 floats less a vertex
     float4 prev = i.pcen + v.cv_prev0 * dp.x + v.cv_prev1 * dp.y + v.cv_prev2 * dp.z;
