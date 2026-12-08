@@ -1,0 +1,52 @@
+# md_render tuning log (M4 Pro, H1N1)
+
+H1N1 workspace, 14M atoms, `viamd --bench h1n1.via --size 1360x694 --warmup 100 --frames 300 --spin 0.06`
+(2720 x 1340 rendered). The frame column is `--gpu-times off`, median of 3, A B alternating. Kernel times
+are from every GPU operation timed (local diagnostic: `VIAMD_GPU_SAMPLE=1`, the raw samples dumped per
+frame), median over 200 frames, two runs each: raster_clusters_spheres split into its two calls,
+phase 1 (p1) and phase 2 (p2). Those runs repeat to about ±0.01 ms. The frame times carry more noise.
+
+**The Mac was on battery for all of these runs** (no low power mode). The clocks dropped by about 40%
+for a while in the middle (one run of the base at p1 6.9 ms against 4.75). Only compare numbers taken
+side by side.
+
+| # | revision (mdlib) | change | frame ms (base -> change) | kernels that moved (ms) | counts | tests | kept |
+|---|---|---|---|---|---|---|---|
+| 0 | cae175c3 -> be5e8eb2 | GPU timestamps: sample buffer 3 x 4096 timestamps (98 KB) over the M4 Pro's 32 KB limit, so none was made. Every timed op was a command buffer of its own, timed with whatever ran beside it. Samples now in a ring of 1024 ops. Calibration and a race on taking timings fixed along with it. | 16.1 -> 14.7 (GPU times on) | kernels' sum 112.4 -> 13.8 in the frame; hiz_reduce 38.7 -> 0.09, raster_clusters_capsules (no capsules) 9.7 -> 0 | - | render 80/82*, gpu, gpu_render all | yes |
+| 1 | be5e8eb2 + patch | small_pixels' prefix sum by wave sums: 2 barriers in place of 13 | 14.38 -> 14.20 (noise) | p1 4.55-4.59 -> 4.55-4.56, p2 same | - | 80/82* | no: no measurable change. The barriers are not the cost. |
+| 2 | be5e8eb2 + patch | small_mark: a plain read of the tile's bit before the atomic OR | - | p1 4.74 -> 4.74, p2 3.52 -> 3.53 | - | 80/82* | no: no change. See the probes below: the marks cost 0.4 ms, but not in contention. |
+| 3 | be5e8eb2 + patch | small_pixels: row and column of a candidate by a float divide and an exact correction, not integer / and % | - | p1 6.86 -> 6.67 (in the slow-clock period; about -0.15 at full clock?) | - | not run | not yet: small; to remeasure on power |
+| 4 | e7b74681 | small_prepare's pixel box: the exact rectangle moved by the jitter (jx, jy, in ViewData's pad words), not widened by max(jx, jy) on all sides | 14.90 -> 14.27 | p1 4.77 -> 4.20, p2 3.54 -> 3.52 | unchanged in kind (they drift run to run) | 80/82* | yes |
+
+\* render.depth_only and render.mol_clusters_follow_the_solvent fail at cae175c3 already, the same way.
+
+## Where raster_clusters_spheres' time goes (be5e8eb2)
+
+p1 4.75 ms: ~200k blocks, ~3.0M spheres drawn. p2 3.52 ms: ~210k blocks, ~0.15-0.2M drawn; it retests
+~12.6M elements (the visible set's blocks) and finds ~10.5M of them occluded one by one.
+
+I measured each part by leaving it out, where that leaves the work unchanged (R), or by doing it twice, where a second
+time is harmless (D):
+
+| probe | p1 | p2 |
+|---|---|---|
+| R1: no statistics wave_counts (4 counters, an atomic per wave each) | -0.18 | -0.17 |
+| R2: no tile marks for the resolve (small_mark) | -0.31 | -0.10 |
+| D1: elem_age_write twice (atomic AND per lane) | - | +0.20 |
+| D2: small_pixels twice (the atomic max is idempotent) | +2.18 | +0.13 |
+| D3: element set-up + bounds + pyramid test once more (a neighbour: cache-warm, an underestimate) | +0.55 | +0.90 |
+
+Phase 1's pixels (a diagnostic count, per frame): ~45M candidate pixel centres in the boxes, 12.7M (28%)
+past the depth pre-check, 5.9M hits, 5.5M atomics. So the pixel loop's ~2.2 ms goes mostly on candidates that
+the pre-check throws away: the binary search, the divide, and a device read for each. Change 4 cut
+the candidates.
+
+## Notes
+
+- The bookkeeping atomics (statistics, tile marks, ages) are ~1 ms of the 8.3. Contention is not the cost
+  (change 2). The likely cost is the latency of an atomic that returns a value, held at the next barrier.
+- `ViewData` reaches the pixel loop as a `thread*` to a copy the kernel makes at entry
+  (`Args_0 _S244 = md_args_value_0(...)` in the generated Metal). Whether that costs registers, only
+  Xcode's pipeline statistics can tell.
+- xctrace's GPU counters instrument records only "RT Unit Active" without a template that names a
+  counter set (Performance Limiters). That template has to be saved from Instruments' GUI.
