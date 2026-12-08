@@ -516,10 +516,14 @@ bool md_gpu_sync_gpu_seconds(md_gpu_sync_t sync, double* seconds);
    Vulkan: a timestamp after each operation. An operation's time runs from the
    end of the one before it in its command buffer (or the buffer's start) to
    its own end: the barrier before it counts to it, and in EXPLICIT ordering,
-   where operations may overlap, it is the time it added. Metal: each
-   operation is a submission of its own while the stream profiles, timed from
-   its start to its end on the GPU, so the submissions' own cost counts to
-   small ones. Where the queue cannot time (md_gpu_device_info_t.timestamps)
+   where operations may overlap, it is the time it added. Metal: where the
+   device samples timestamps at stage boundaries (Apple GPUs), each operation
+   is an encoder of its own while the stream profiles, timed from its start to
+   its end on the GPU, the GPU's ticks calibrated against md_tick_now (the
+   first timings come once that has run 50 ms); the gaps between encoders
+   count to none. Elsewhere each operation is a submission of its own, so the
+   submissions' own cost counts to small ones (an M4's frame of 6.9 ms took
+   19.8 so). Where the queue cannot time (md_gpu_device_info_t.timestamps)
    nothing is timed. Profiling off, a stream records as it did before. */
 
 typedef struct md_gpu_timing_t {

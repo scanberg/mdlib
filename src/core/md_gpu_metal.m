@@ -222,16 +222,27 @@ typedef struct md_mtl_prof_t {
     uint32_t tag;
     uint64_t value;                         /* __atomic */
     uint64_t done;                          /* __atomic */
-    double   seconds;
+    double   seconds;                       /* < 0: not timed */
+    uint64_t ticks;                         /* counted: the GPU's timestamp ticks, seconds once calibrated */
+    bool     counted;
 } md_mtl_prof_t;
 
+/* Where the device samples timestamps at stage boundaries (Apple GPUs), each
+   operation is an encoder of its own in the stream's command buffer, its
+   start and end sampled into `samples` at 2 i and 2 i + 1 (record i), and no
+   submission of its own: the operations' times without the submissions'
+   cost. Elsewhere a submission each, timed by GPUStartTime and GPUEndTime. */
 typedef struct md_mtl_prof_ring_t {
     int32_t       refs;                     /* __atomic */
+    __unsafe_unretained id<MTLCounterSampleBuffer> samples;    /* nil: submissions */
     md_mtl_prof_t rec[MD_MTL_PROF_RING];
 } md_mtl_prof_ring_t;
 
 static void md_mtl_prof_release(md_mtl_prof_ring_t* r) {
-    if (r && __atomic_sub_fetch(&r->refs, 1, __ATOMIC_ACQ_REL) == 0) md_free(md_get_heap_allocator(), r, sizeof(*r));
+    if (r && __atomic_sub_fetch(&r->refs, 1, __ATOMIC_ACQ_REL) == 0) {
+        MD_MTL_RELEASE(r->samples);
+        md_free(md_get_heap_allocator(), r, sizeof(*r));
+    }
 }
 
 typedef struct md_gpu_stream {
@@ -242,6 +253,10 @@ typedef struct md_gpu_stream {
     bool                 prof_on;
     uint32_t             prof_tag;
     uint64_t             prof_head, prof_tail;     /* the records not taken */
+    uint64_t             enc_samples;     /* the open (or last closed) encoder samples for record enc_samples - 1; 0 none */
+    md_tick_t            cal_tick;        /* the timestamps' calibration: the CPU's tick and the GPU's timestamp */
+    uint64_t             cal_gpu;         /* at the first sample, and the nanoseconds a GPU tick, once known */
+    double               ns_per_tick;
     char                 pass_label[48];
     __unsafe_unretained id<MTLCommandQueue>          queue;
     __unsafe_unretained id<MTLSharedEvent>           timeline;
@@ -847,6 +862,15 @@ static bool md_mtl_not_in_pass(md_gpu_stream_t s, const char* what) {
     return md_gpu_fail("%s: stream '%s' is inside a render pass; call md_gpu_render_end first", what, s->label);
 }
 
+/* Whether the next encoder samples the timestamps of the operation it is for (md_mtl_prof_ring_t), and where */
+static bool md_mtl_prof_counting(md_gpu_stream_t s) {
+    return s->prof_on && s->prof && s->prof->samples && s->timing;
+}
+
+static NSUInteger md_mtl_prof_sample(md_gpu_stream_t s) {
+    return 2u * (NSUInteger)(s->prof_head % MD_MTL_PROF_RING);
+}
+
 static id<MTLComputeCommandEncoder> md_mtl_compute_encoder(md_gpu_stream_t s) {
     if (!md_mtl_not_in_pass(s, "operation")) return nil;
     if (!md_mtl_stream_ensure_cmd(s)) return nil;
@@ -870,8 +894,21 @@ static id<MTLComputeCommandEncoder> md_mtl_compute_encoder(md_gpu_stream_t s) {
        execution order, which is how this backend once landed 6 of 40
        dependent dispatches -- so md_gpu_barrier checks which this is. */
     @autoreleasepool {
-        id<MTLComputeCommandEncoder> enc = concurrent ? [s->cmd computeCommandEncoderWithDispatchType:MTLDispatchTypeConcurrent]
-                                                      : [s->cmd computeCommandEncoder];
+        id<MTLComputeCommandEncoder> enc = nil;
+        s->enc_samples = 0;
+        if (md_mtl_prof_counting(s)) {
+            if (@available(macOS 11.0, iOS 14.0, *)) {
+                MTLComputePassDescriptor* pd = [MTLComputePassDescriptor computePassDescriptor];
+                pd.dispatchType = concurrent ? MTLDispatchTypeConcurrent : MTLDispatchTypeSerial;
+                MTLComputePassSampleBufferAttachmentDescriptor* sa = pd.sampleBufferAttachments[0];
+                sa.sampleBuffer              = s->prof->samples;
+                sa.startOfEncoderSampleIndex = md_mtl_prof_sample(s);
+                sa.endOfEncoderSampleIndex   = md_mtl_prof_sample(s) + 1u;
+                enc = [s->cmd computeCommandEncoderWithDescriptor:pd];
+                s->enc_samples = enc ? s->prof_head + 1u : 0u;
+            }
+        }
+        if (!enc) enc = concurrent ? [s->cmd computeCommandEncoderWithDispatchType:MTLDispatchTypeConcurrent] : [s->cmd computeCommandEncoder];
         if (!enc) { md_gpu_fail("computeCommandEncoder failed"); return nil; }
         MD_MTL_RETAIN(enc);
         if (s->fence_valid) [enc waitForFence:s->fence];
@@ -888,7 +925,20 @@ static id<MTLBlitCommandEncoder> md_mtl_blit_encoder(md_gpu_stream_t s) {
     if (s->blit_enc) return s->blit_enc;
     md_mtl_close_encoder(s, true);
     @autoreleasepool {
-        id<MTLBlitCommandEncoder> enc = [s->cmd blitCommandEncoder];
+        id<MTLBlitCommandEncoder> enc = nil;
+        s->enc_samples = 0;
+        if (md_mtl_prof_counting(s)) {
+            if (@available(macOS 11.0, iOS 14.0, *)) {
+                MTLBlitPassDescriptor* bd = [MTLBlitPassDescriptor blitPassDescriptor];
+                MTLBlitPassSampleBufferAttachmentDescriptor* sa = bd.sampleBufferAttachments[0];
+                sa.sampleBuffer              = s->prof->samples;
+                sa.startOfEncoderSampleIndex = md_mtl_prof_sample(s);
+                sa.endOfEncoderSampleIndex   = md_mtl_prof_sample(s) + 1u;
+                enc = [s->cmd blitCommandEncoderWithDescriptor:bd];
+                s->enc_samples = enc ? s->prof_head + 1u : 0u;
+            }
+        }
+        if (!enc) enc = [s->cmd blitCommandEncoder];
         if (!enc) { md_gpu_fail("blitCommandEncoder failed"); return nil; }
         MD_MTL_RETAIN(enc);
         if (s->fence_valid) [enc waitForFence:s->fence];
@@ -899,20 +949,52 @@ static id<MTLBlitCommandEncoder> md_mtl_blit_encoder(md_gpu_stream_t s) {
 
 static bool md_mtl_stream_submit(md_gpu_stream_t s);
 
-/* While the stream profiles: the operation just recorded, `name`, is ended as
-   a submission of its own, its GPU time to be taken */
+/* While the stream profiles: the operation just recorded, `name`, is ended,
+   its GPU time to be taken: its encoder closed, its samples (md_mtl_prof_t)
+   resolved once the command buffer completes; or, where its encoder did not
+   sample, as a submission of its own */
 static void md_mtl_prof_op(md_gpu_stream_t s, const char* name) {
     if (!s->prof_on || !s->prof || !s->timing || !s->cmd || !s->has_work) return;
     md_mtl_prof_ring_t* ring = s->prof;
+    const bool counted = ring->samples != nil && s->enc_samples == s->prof_head + 1u;
+    if (counted) md_mtl_close_encoder(s, true);         /* its end sampled; the next operation an encoder of its own */
+    s->enc_samples = 0;
     if (s->prof_head - s->prof_tail >= MD_MTL_PROF_RING) s->prof_tail++;     /* the oldest, not taken: dropped */
     const uint32_t i = (uint32_t)(s->prof_head++ % MD_MTL_PROF_RING);
     md_mtl_prof_t* r = &ring->rec[i];
     const uint64_t v = s->next_value;
     md_snprintf(r->name, sizeof(r->name), "%s", name ? name : "operation");
-    r->tag = s->prof_tag;
+    r->tag     = s->prof_tag;
+    r->counted = counted;
+    r->ticks   = 0;
     __atomic_store_n(&r->done, 0, __ATOMIC_RELAXED);
     __atomic_store_n(&r->value, v, __ATOMIC_RELEASE);
     __atomic_add_fetch(&ring->refs, 1, __ATOMIC_RELAXED);
+    if (counted) {
+        [s->cmd addCompletedHandler:^(id<MTLCommandBuffer> cb) {
+            (void)cb;
+            md_mtl_prof_t* q = &ring->rec[i];
+            if (__atomic_load_n(&q->value, __ATOMIC_ACQUIRE) == v) {
+                q->seconds = -1.0;
+                if (@available(macOS 11.0, iOS 14.0, *)) {
+                    @autoreleasepool {
+                        NSData* d = [ring->samples resolveCounterRange:NSMakeRange(2u * i, 2u)];
+                        if (d && d.length >= 2u * sizeof(MTLCounterResultTimestamp)) {
+                            const MTLCounterResultTimestamp* ts = (const MTLCounterResultTimestamp*)d.bytes;
+                            if (ts[0].timestamp != MTLCounterErrorValue && ts[1].timestamp != MTLCounterErrorValue &&
+                                ts[1].timestamp >= ts[0].timestamp) {
+                                q->ticks   = ts[1].timestamp - ts[0].timestamp;
+                                q->seconds = 0.0;
+                            }
+                        }
+                    }
+                }
+                __atomic_store_n(&q->done, v, __ATOMIC_RELEASE);
+            }
+            md_mtl_prof_release(ring);
+        }];
+        return;
+    }
     [s->cmd addCompletedHandler:^(id<MTLCommandBuffer> cb) {
         md_mtl_prof_t* q = &ring->rec[i];
         if (__atomic_load_n(&q->value, __ATOMIC_ACQUIRE) == v) {
@@ -1178,6 +1260,53 @@ bool md_gpu_sync_gpu_seconds(md_gpu_sync_t sync, double* seconds) {
     return true;
 }
 
+/* The timestamps' sample buffer (md_mtl_prof_ring_t), where the device samples them at stage boundaries, and the
+   calibration's first sample: the GPU's ticks against the CPU's, their unit whatever it is */
+static void md_mtl_prof_counters(md_gpu_stream_t s) {
+    if (@available(macOS 11.0, iOS 14.0, *)) {
+        id<MTLDevice> d = s->device->device;
+        if (![d supportsCounterSampling:MTLCounterSamplingPointAtStageBoundary]) return;
+        @autoreleasepool {
+            id<MTLCounterSet> set = nil;
+            for (id<MTLCounterSet> cs in d.counterSets) {
+                if ([cs.name isEqualToString:MTLCommonCounterSetTimestamp]) { set = cs; break; }
+            }
+            if (!set) return;
+            MTLCounterSampleBufferDescriptor* sd = [MTLCounterSampleBufferDescriptor new];
+            sd.counterSet  = set;
+            sd.storageMode = MTLStorageModeShared;
+            sd.sampleCount = 2u * MD_MTL_PROF_RING;
+            NSError* err = nil;
+            id<MTLCounterSampleBuffer> sb = [d newCounterSampleBufferWithDescriptor:sd error:&err];
+            MD_MTL_DROP_NEW(sd);
+            if (!sb) {
+                MD_LOG_DEBUG("md_gpu: stream '%s' profiles by submissions: no timestamp sample buffer (%s)", s->label,
+                             err ? err.localizedDescription.UTF8String : "?");
+                return;
+            }
+            MD_MTL_OWN(sb);
+            s->prof->samples = sb;
+            MTLTimestamp cpu = 0, gpu = 0;
+            [d sampleTimestamps:&cpu gpuTimestamp:&gpu];
+            s->cal_tick    = md_tick_now();
+            s->cal_gpu     = gpu;
+            s->ns_per_tick = 0.0;
+        }
+    }
+}
+
+/* The nanoseconds a GPU tick, from the GPU's clock against md_tick_now since the first sample, once 50 ms apart: 0
+   before */
+static double md_mtl_prof_ns_per_tick(md_gpu_stream_t s) {
+    if (@available(macOS 11.0, iOS 14.0, *)) {
+        MTLTimestamp cpu = 0, gpu = 0;
+        [s->device->device sampleTimestamps:&cpu gpuTimestamp:&gpu];
+        const double ns = md_tick_to_nanoseconds(md_tick_now() - s->cal_tick);
+        if (ns >= 5.0e7 && gpu > s->cal_gpu) s->ns_per_tick = ns / (double)(gpu - s->cal_gpu);
+    }
+    return s->ns_per_tick;
+}
+
 void md_gpu_stream_profile(md_gpu_stream_t s, bool on) {
     if (!s) return;
     if (on && !s->prof) {
@@ -1186,6 +1315,7 @@ void md_gpu_stream_profile(md_gpu_stream_t s, bool on) {
         if (!s->prof) { md_gpu_fail("out of memory"); return; }
         md_memset(s->prof, 0, sizeof(*s->prof));
         s->prof->refs = 1;
+        md_mtl_prof_counters(s);
     }
     s->prof_on = on;
 }
@@ -1196,17 +1326,19 @@ void md_gpu_stream_profile_tag(md_gpu_stream_t s, uint32_t tag) {
 
 size_t md_gpu_stream_profile_take(md_gpu_stream_t s, md_gpu_timing_t* out, size_t cap) {
     if (!s || !s->prof || !out) return 0;
+    const double ns_per_tick = s->prof->samples ? md_mtl_prof_ns_per_tick(s) : 0.0;
     size_t n = 0;
     while (n < cap && s->prof_tail < s->prof_head) {
         md_mtl_prof_t* r = &s->prof->rec[s->prof_tail % MD_MTL_PROF_RING];
         const uint64_t v = __atomic_load_n(&r->value, __ATOMIC_RELAXED);
         if (__atomic_load_n(&r->done, __ATOMIC_ACQUIRE) != v) break;           /* still running, or its handler is */
+        if (r->counted && ns_per_tick <= 0.0) break;                            /* the ticks' length not known yet */
         s->prof_tail++;
         if (r->seconds < 0.0) continue;
         md_gpu_timing_t* o = &out[n++];
         md_memcpy(o->name, r->name, sizeof(o->name));
         o->tag     = r->tag;
-        o->seconds = r->seconds;
+        o->seconds = r->counted ? (double)r->ticks * ns_per_tick * 1.0e-9 : r->seconds;
     }
     return n;
 }
@@ -2837,6 +2969,19 @@ bool md_gpu_render_begin(md_gpu_stream_t s, const md_gpu_render_desc_t* desc) {
             da.loadAction  = md_mtl_load_action(a->load);
             da.storeAction = a->store == MD_GPU_STORE_DISCARD ? MTLStoreActionDontCare : MTLStoreActionStore;
             da.clearDepth  = a->clear_depth;
+        }
+        s->enc_samples = 0;
+        if (md_mtl_prof_counting(s)) {
+            if (@available(macOS 11.0, iOS 14.0, *)) {
+                /* from the start of its vertex stage to the end of its fragment stage */
+                MTLRenderPassSampleBufferAttachmentDescriptor* sa = rp.sampleBufferAttachments[0];
+                sa.sampleBuffer               = s->prof->samples;
+                sa.startOfVertexSampleIndex   = md_mtl_prof_sample(s);
+                sa.endOfVertexSampleIndex     = MTLCounterDontSample;
+                sa.startOfFragmentSampleIndex = MTLCounterDontSample;
+                sa.endOfFragmentSampleIndex   = md_mtl_prof_sample(s) + 1u;
+                s->enc_samples = s->prof_head + 1u;
+            }
         }
         id<MTLRenderCommandEncoder> enc = [s->cmd renderCommandEncoderWithDescriptor:rp];
         if (!enc) return md_gpu_fail("renderCommandEncoderWithDescriptor failed on stream '%s'", s->label);
