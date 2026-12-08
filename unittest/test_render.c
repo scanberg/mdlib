@@ -8005,7 +8005,9 @@ UTEST(render, lists_overflow_recovers) {
     /* Jittered from here, the visible set grown from 64 entries too: copied
        as it grows, not cleared (cleared, a raster takes every cluster on
        trial and asks for more again: the culling cycled), it settles, and
-       phase 2 draws nothing */
+       phase 2 draws nothing (the set's ages by the pyramid: by the pixels
+       won, phase 2 draws what passes the pyramid and won none) */
+    md_render_debug_view(v, MD_RENDER_DEBUG_PYRAMID_AGES, 0.0f);
     md_render_frame_t fj = f;
     fj.jitter = MD_RENDER_JITTER_GIVEN;
     uint32_t phase2 = 0, set_last = 0, set_changes = 0;
@@ -10433,6 +10435,12 @@ UTEST(render, mol_pairs_draw_what_bonds_draw) {
     cam.view[12] = -0.5f * (lo[0] + hi[0]); cam.view[13] = -0.5f * (lo[1] + hi[1]); cam.view[14] = -(hi[2] + 40.0f);
     md_render_view_t vb = md_render_view_create(fx.r, "bonds");
     ASSERT_TRUE(vb != NULL);
+    /* The set's ages by the pyramid in both: where two sticks' round ends meet at an atom they are the same surface,
+       each pixel a tie the hardware raster gives to the one drawn later. With the ages by the pixels won, which of a
+       view's elements phase 2 draws (later) follows that view's own last image, and the two views' ties went
+       apart (4 pixels of another motion, the same depth). */
+    md_render_debug_view(fx.view, MD_RENDER_DEBUG_PYRAMID_AGES, 0.0f);
+    md_render_debug_view(vb, MD_RENDER_DEBUG_PYRAMID_AGES, 0.0f);
     float* dp = malloc(W * H * 4); float* db = malloc(W * H * 4);
     uint32_t* mp = malloc(W * H * 4); uint32_t* mb = malloc(W * H * 4);
 
