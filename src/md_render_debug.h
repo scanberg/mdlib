@@ -41,8 +41,12 @@ void md_render_debug_visible_keep(uint32_t rasters);
    nearest first (0: the cull's order) */
 void md_render_debug_spline_group(uint32_t pieces);
 void md_render_debug_spline_order(uint32_t buckets);
-/* 1: the spline and polygon fragments skip their hit and keep the proxy's
-   depth (wrong pictures: what the vertex stage and the fill cost alone) */
+/* Wrong pictures, for what parts cost alone, or'ed: 1 the spline and
+   polygon fragments skip their hit and keep the proxy's depth (what the
+   vertex stage and the fill cost); the compute raster 2 draws no pixels (its
+   elements culled, tested and set up), 4 tests its pixels but writes none
+   (no atomics), 8 does nothing of raster_clusters' in phase 2 (the retests
+   and the new) */
 void md_render_debug_raster_probe(uint32_t mode);
 /* Every cull list sized from this many entries up (as its counts ask), in
    place of the worst case below a floor of the target's pixels: their

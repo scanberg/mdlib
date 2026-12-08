@@ -55,7 +55,7 @@ struct ViewData {
     float  jitter_px;           // how far this raster's jitter moves the image (pixels)
     uint   vis_keep;            // the visible set's hysteresis: rasters a cluster occluded stays (cull_clusters)
     float  occl_min_px;         // elements no wider are not tested for occlusion
-    uint   dbg_probe;           // md_render_debug_raster_probe (1: spline and polygon fragments skip their hit)
+    uint   dbg_probe;           // md_render_debug_raster_probe (1: spline and polygon fragments skip their hit; 2, 4, 8: the compute raster's)
     uint   spl_group;           // pieces per box of a spline part in the hardware raster; 0: one box the part (md_render_debug_spline_group)
     uint   spl_order;           // phase 1's spline boxes drawn nearest first in so many depth buckets (spline_bucket); 0: the cull's order
     uint   _vpad6;
@@ -4146,6 +4146,7 @@ void small_pixels(ViewData v, uint gi, uint cnt, int W, uint64_t* vis64) {
         }
         uint pix = y * uint(W) + x;
         if (depth_words[2u * pix + 1u] > asuint(d)) continue;      // nearer already there
+        if ((v.dbg_probe & 4u) != 0u) continue;                    // probe: no atomics
         atomic_max_u64(vis64 + pix, (uint64_t(asuint(d)) << 32) | uint64_t(bx.w | (tag << 30)));
     }
     GroupMemoryBarrierWithGroupSync();                  // the arrays are free for the next 64
@@ -4184,7 +4185,7 @@ void raster_small(uint3 tid : SV_DispatchThreadID, uint gi : SV_GroupIndex) {
         gs_a[gi]   = ga;
         gs_b[gi]   = gb;
         gs_box[gi] = box;
-        if (small_tiles(gi, cnt, W, H, ctiles, counters)) small_pixels(v, gi, cnt, W, vis64);
+        if (small_tiles(gi, cnt, W, H, ctiles, counters) && (v.dbg_probe & 2u) == 0u) small_pixels(v, gi, cnt, W, vis64);
     }
 }
 
@@ -4209,6 +4210,7 @@ void raster_clusters(uint3 gid : SV_GroupID, uint gi : SV_GroupIndex) {
     uint4*    cr       = L.cr;
     uint*     ctiles   = L.ctiles;
     uint*     counters = L.counters;
+    if (phase == 2u && (v.dbg_probe & 8u) != 0u) return;    // probe: no phase 2 here
     for (uint bi = gid.x; bi < hc.x; bi += 65535u) {   // uniform over the group
         uint  ci     = hc.y + bi;
         uint4 ent    = cr[ci];
@@ -4253,7 +4255,7 @@ void raster_clusters(uint3 gid : SV_GroupID, uint gi : SV_GroupIndex) {
         gs_a[gi]   = ga;
         gs_b[gi]   = gb;
         gs_box[gi] = box;
-        if (small_tiles(gi, cnt, W, H, ctiles, counters)) small_pixels(v, gi, cnt, W, vis64);    // a block tested alone: no pixels
+        if (small_tiles(gi, cnt, W, H, ctiles, counters) && (v.dbg_probe & 2u) == 0u) small_pixels(v, gi, cnt, W, vis64);    // a block tested alone: no pixels
     }
 }
 
