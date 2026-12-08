@@ -62,8 +62,12 @@ entry there and a re-run of cmake. Slang is compiled at build time; the generate
   - Hardware raster: sphere impostors (`sphere_vs`/`sphere_fs` and their depth/mask twins), capsules, splines.
   - Cull: `cull_clusters` (clusters, the visible set), `cull`/`element_pass` (elements), `finalize` (indirect args).
   - Visible set: phase 1 draws what the last rasters saw, `hiz_reduce` builds a depth pyramid of it, phase 2 tests
-    everything else against it. Spheres and capsules stay in the set by the pixels they won
-    (`won_aged`, `vis_won_pixels`, `vis_won_ages`); `MD_RENDER_DEBUG_PYRAMID_AGES` gives the older rule.
+    everything else against it. Phase 1's compute raster comes in two dispatches: the elements that won a pixel of
+    the last raster (`vis_won_pixels` marks them in `Lists.won`), then the rest of the set behind them
+    (`ViewData.won_first`; `MD_RENDER_DEBUG_PHASE1_UNORDERED` gives one dispatch).
+  - Tried and dropped: keeping only the winners in the visible set. Phase 1 then leaves pinholes, and one empty pixel
+    makes every coarser pyramid texel above it far: on H1N1 clusters occluded fell from 82k to 255, phase 2 drew
+    4.3M, the frame went 14.8 -> 18.9 ms. A sparse phase 1 is a bad occluder.
 - `ext/mdlib/src/md_render.c`: the passes' order per frame (`md_render_view_draw`, `run_raster`,
   `run_raster_small`, `run_won`, `run_resolve`), list sizing, the C mirrors of the shader structs (`gpu_view_t`,
   `gpu_args_t`, `gpu_lists_t`: change both sides together; the build checks the layouts).
@@ -87,8 +91,8 @@ ext/mdlib/build-tune/bin/md_unittest --filter='render.*'
 ```
 
 On the M4 this runs on the real GPU. The tests compare rasters with culling and the compute raster against a
-reference without them, pixel for pixel (ids and depths): `culling_and_compute_raster_change_nothing` (and its
-`_pyramid_ages` twin), `occlusion_under_jitter`, `small_clusters_whole`, `jitter_given` and the rest. All must
+reference without them, pixel for pixel (ids and depths): `culling_and_compute_raster_change_nothing`,
+`occlusion_under_jitter`, `small_clusters_whole`, `phase1_order_changes_nothing`, `jitter_given` and the rest. All must
 pass. A faster subset while iterating: `--filter='render.culling*'`, `--filter='render.occlusion*'`,
 `--filter='render.small*'`; the whole suite before each commit. Never change a test's expectation to make a change
 pass without telling Robin why the old expectation no longer holds.
@@ -108,7 +112,7 @@ build-tune/bin/viamd --bench <h1n1.via> --warmup 100 --frames 300 --spin 0.06 --
 
 `build-tune/bin/viamd --bench` without a workspace prints every option. The ones that matter here:
 `--small-px` (compute raster up to this size; the device default is 8 on Apple), `--lod-px` (spacefill level of
-detail, default 2), `--vis-keep`, `--pixel-ages on|off`, `--occlusion`, `--compute-raster`, `--probe`.
+detail, default 2), `--vis-keep`, `--winners-first on|off`, `--occlusion`, `--compute-raster`, `--probe`.
 
 - `--gpu-times off` is the truth: the frame as a user gets it. Judge every change on it.
 - `--gpu-times on` times about one GPU operation in 16 (each timed one gets an encoder of its own; timing them all
@@ -135,7 +139,7 @@ Keep a log in your branch (`benchmark/tuning_log.md` in mdlib) with one row per 
 frame ms (`--gpu-times off`, median of 3), the kernels' ms that moved (`--gpu-times on`), the raster's counts if
 they moved, tests, kept or reverted, and why. Robin reads this; write it for him, plainly.
 
-## Where things stand (mdlib b456345b + the visible set by pixels won)
+## Where things stand
 
 H1N1 whole, 14M atoms, 2720 x 1344, M4, spinning, no level of detail:
 
@@ -148,11 +152,12 @@ H1N1 whole, 14M atoms, 2720 x 1344, M4, spinning, no level of detail:
 | 6 px | 14.2 ms |
 | 7 px | 14.3 ms |
 
-At 8 px (sampled times, before the pixel-won visible set): `raster_clusters_spheres` 8.1 ms, the hardware passes
-(`raster1` + `raster2`) 1.2 ms with nothing drawn in them, md_compose 1.7 ms, md_post 1.15 ms, `cull_clusters`
-0.34 ms, `resolve_small` 0.3 ms, `mask_visible` 0.2 ms. Phase 1 drew 3.1M spheres of 14M, phase 2 0.46M. The
-visible set by pixels won is meant to cut phase 1 to about what the image shows (on a test scene: 226 drawn where
-8628 were). Measure it first, `--pixel-ages on` against `off`, and report before going further.
+At 8 px with level of detail at 2 px (mdlib f0096a65, the old visible set): 14.8 ms a frame. Per kernel (timed, at
+8 px): `raster_clusters_spheres` 8.1 ms, the hardware passes (`raster1` + `raster2`) 1.2 ms with nothing drawn in
+them, md_compose 1.7 ms, md_post 1.15 ms, `cull_clusters` 0.34 ms, `resolve_small` 0.3 ms, `mask_visible` 0.2 ms.
+Phase 1 draws 3.0M spheres of 14.9M, of which ~0.42M won a pixel; phase 2 0.18M. Winners first is meant to turn
+most of the other 2.6M spheres' pixels into a depth read and a compare. Measure it first, `--winners-first on`
+against `off`, and report before going further.
 
 A hardware sphere costs ~12 ns from 2 to 8 px on the M4 whatever its size (per primitive, not per pixel); a
 compute one ~2.3 ns. Where hardware starts to win above 8 px is not measured: zoom in (atoms 10 to 40 px) and sweep

@@ -7520,27 +7520,9 @@ static int compare_views(fix_t* fx, md_render_view_t a, md_render_view_t b, uint
     return compare_views_ex(fx, a, b, W, H, covered, false);
 }
 
-static int cmp_u64(const void* a, const void* b) {
-    const uint64_t x = *(const uint64_t*)a, y = *(const uint64_t*)b;
-    return x < y ? -1 : x > y;
-}
-
-/* The elements a view's image shows: its distinct ids (0 on failure) */
-static uint32_t distinct_ids(fix_t* fx, md_render_view_t v, uint32_t W, uint32_t H) {
-    uint64_t* id = malloc((size_t)W * H * 8);
-    uint32_t n = 0;
-    if (f_read(fx, md_render_view_targets(v).id, id, W * H * 8)) {
-        qsort(id, (size_t)W * H, 8, cmp_u64);
-        for (uint32_t i = 0; i < W * H; ++i) n += id[i] != 0 && (i == 0 || id[i] != id[i - 1]);
-    }
-    free(id);
-    return n;
-}
-
-/* opt: the set's ages by the pixels won (0) or by the pyramid (MD_RENDER_DEBUG_PYRAMID_AGES) */
-static void culling_case(int* utest_result, uint32_t opt) {
+UTEST(render, culling_and_compute_raster_change_nothing) {
     fix_t fx;
-    if (!f_open(&fx)) { printf("    skipped: %s\n", f_skip_reason()); return; }
+    if (!f_open(&fx)) UTEST_SKIP(f_skip_reason());
     md_gpu_device_info_t info;
     md_gpu_device_info(fx.dev, &info);
     const uint32_t W = 160, H = 120;
@@ -7554,7 +7536,7 @@ static void culling_case(int* utest_result, uint32_t opt) {
     ASSERT_TRUE(md_render_view_draw(fx.gfx, ref, &fr, NULL));
 
     md_render_frame_t f = frame_of(W, H, make_camera(&c), d.b, 2);
-    md_render_debug_view(fx.view, opt, 4.0f);
+    md_render_debug_view(fx.view, 0, 4.0f);
     md_render_stats_t st;
     /* First raster: no visible set yet, so phase 1 draws nothing and phase 2
        everything (nothing drawn before it to occlude) */
@@ -7572,9 +7554,7 @@ static void culling_case(int* utest_result, uint32_t opt) {
     /* Second and third rasters of the same scene (the positions announced as
        changed): the set the first made is everything it drew, on trial; the
        second keeps what phase 1's pyramid does not occlude, and the third
-       draws that in phase 1 and, the ages by the pyramid, nothing in phase 2
-       (by the pixels won, phase 2 draws what passes the pyramid and won
-       none). This scene's clusters
+       draws that in phase 1 and nothing in phase 2. This scene's clusters
        are runs of 64, rows across the stack, each seen through some gap in
        the wall: the cluster level culls few of them, and the elements of a
        cluster in the set are drawn without a test of their own. (The tiles
@@ -7588,11 +7568,7 @@ static void culling_case(int* utest_result, uint32_t opt) {
     EXPECT_EQ(3u, st.raster);
     EXPECT_GT(st.visible_set, 0u);
     EXPECT_TRUE(st.refitted);                             /* the geometry was announced as changed */
-    if (opt & MD_RENDER_DEBUG_PYRAMID_AGES) EXPECT_EQ(0u, st.hardware[1] + st.compute[1]);
-    const uint32_t shown = distinct_ids(&fx, fx.view, W, H);
-    EXPECT_GT(shown, 0u);
-    EXPECT_LE(shown, st.hardware[0] + st.compute[0]);     /* what the image shows phase 1 drew (the scene still) */
-    printf("    the image shows %u elements\n", shown);
+    EXPECT_EQ(0u, st.hardware[1] + st.compute[1]);
     EXPECT_EQ(st.elements, (uint64_t)st.hidden + st.outside + st.occluded + st.hardware[0] + st.hardware[1] + st.compute[0] + st.compute[1]);
     EXPECT_EQ(0, compare_views(&fx, fx.view, ref, W, H, &covered));
     printf("    elements %llu: outside %u, occluded %u (set %u clusters), hardware %u + %u, compute %u + %u\n",
@@ -7660,7 +7636,7 @@ static void culling_case(int* utest_result, uint32_t opt) {
         md_render_debug_occlusion(0.0f);
         md_render_view_t vo = md_render_view_create(fx.r, "every element tested");
         md_render_frame_t fo = frame_of(W, H, make_camera(&c), d.b, 2);
-        md_render_debug_view(vo, opt, 4.0f);
+        md_render_debug_view(vo, 0, 4.0f);
         for (int k = 0; k < 3; ++k) {
             fo.content[MD_RENDER_CONTENT_GEOMETRY]++;
             ASSERT_TRUE(md_render_view_draw(fx.gfx, vo, &fo, NULL));
@@ -7688,7 +7664,7 @@ static void culling_case(int* utest_result, uint32_t opt) {
         md_render_view_t rj = md_render_view_create(fx.r, "jittered reference");
         md_render_frame_t fj = frame_of(W, H, make_camera(&c), d.b, 2);
         fj.jitter = MD_RENDER_JITTER_ALWAYS;
-        md_render_debug_view(vj, opt, 4.0f);
+        md_render_debug_view(vj, 0, 4.0f);
         md_render_frame_t fjr = fj;
         md_render_debug_view(rj, MD_RENDER_DEBUG_NO_OCCLUSION | MD_RENDER_DEBUG_NO_COMPUTE_RASTER, 0.0f);
         for (int k = 0; k < 5; ++k) {
@@ -7724,14 +7700,6 @@ static void culling_case(int* utest_result, uint32_t opt) {
     free(m); free(sel);
     md_render_view_destroy(fx.gfx, ref);
     f_close(&fx);
-}
-
-UTEST(render, culling_and_compute_raster_change_nothing) {
-    culling_case(utest_result, 0u);
-}
-
-UTEST(render, culling_and_compute_raster_change_nothing_pyramid_ages) {
-    culling_case(utest_result, MD_RENDER_DEBUG_PYRAMID_AGES);
 }
 
 /* Occlusion under a jitter (TAA): rasters that differ only by their subpixel
@@ -7801,75 +7769,60 @@ UTEST(render, occlusion_under_jitter) {
     slab_scene(&fx, &sl);
     md_render_camera_t aside = make_camera(&c);
     aside.view[12] = 6.0f;          /* the slab off to the right: the left of the pyramid empty */
+
+    md_render_view_t v = md_render_view_create(fx.r, "jittered");
+    md_render_frame_t f = frame_of(W, H, make_camera(&c), &sl.b, 1);
+    f.jitter = MD_RENDER_JITTER_GIVEN;
+    md_render_stats_t st;
+    uint32_t phase2 = 0;
+    for (int k = 0; k < 16; ++k) {
+        jitter_k(&f, k);
+        ASSERT_TRUE(raster_stats(&fx, v, &f, &st));
+        EXPECT_EQ((uint32_t)k + 1, st.raster);
+        EXPECT_EQ(st.elements, (uint64_t)st.hidden + st.outside + st.occluded + st.hardware[0] + st.hardware[1] + st.compute[0] + st.compute[1]);
+        if (k >= 8) phase2 += st.hardware[1] + st.compute[1];      /* every offset of the sequence seen twice */
+    }
+    EXPECT_EQ(0u, phase2);
+    EXPECT_GT(st.occluded, sl.n * 3 / 4);
+    EXPECT_GT(st.clusters_occluded, sl.nc / 2);
+    printf("    still: occluded %u (set %u clusters), drawn %u + %u, clusters expanded %u + %u, occluded %u\n", st.occluded, st.visible_set,
+           st.hardware[0] + st.compute[0], st.hardware[1] + st.compute[1], st.clusters_expanded[0], st.clusters_expanded[1], st.clusters_occluded);
+
+    /* the same image as without culling, at the same offset */
     md_render_view_t ref = md_render_view_create(fx.r, "no culling");
     md_render_debug_view(ref, MD_RENDER_DEBUG_NO_OCCLUSION | MD_RENDER_DEBUG_NO_COMPUTE_RASTER, 0.0f);
+    md_render_frame_t fr = f;
+    ASSERT_TRUE(md_render_view_draw(fx.gfx, ref, &fr, NULL));
+    int covered = 0;
+    EXPECT_EQ(0, compare_views(&fx, v, ref, W, H, &covered));
+    EXPECT_GT(covered, (int)(W * H / 4));
 
-    /* The set's ages by the pyramid (MD_RENDER_DEBUG_PYRAMID_AGES): still, phase 2 draws nothing. By the pixels won
-       (the default): phase 1 draws fewer, what made the image, and phase 2 what passes the pyramid without a pixel
-       (every element still counted once) */
-    uint32_t drawn1[2] = { 0, 0 };
-    for (int m = 0; m < 2; ++m) {
-        const uint32_t opt = m == 0 ? MD_RENDER_DEBUG_PYRAMID_AGES : 0u;
-        md_render_view_t v = md_render_view_create(fx.r, "jittered");
-        md_render_debug_view(v, opt, 0.0f);
-        md_render_frame_t f = frame_of(W, H, make_camera(&c), &sl.b, 1);
-        f.jitter = MD_RENDER_JITTER_GIVEN;
-        md_render_stats_t st;
-        uint32_t phase2 = 0;
-        for (int k = 0; k < 16; ++k) {
-            jitter_k(&f, k);
-            ASSERT_TRUE(raster_stats(&fx, v, &f, &st));
-            EXPECT_EQ((uint32_t)k + 1, st.raster);
-            EXPECT_EQ(st.elements, (uint64_t)st.hidden + st.outside + st.occluded + st.hardware[0] + st.hardware[1] + st.compute[0] + st.compute[1]);
-            if (k >= 8) phase2 += st.hardware[1] + st.compute[1];      /* every offset of the sequence seen twice */
-        }
-        if (m == 0) EXPECT_EQ(0u, phase2);
-        EXPECT_GT(st.occluded, sl.n * 3 / 4);
-        EXPECT_GT(st.clusters_occluded, sl.nc / 2);
-        drawn1[m] = st.hardware[0] + st.compute[0];
-        printf("    still, ages by the %s: occluded %u (set %u clusters), drawn %u + %u, clusters expanded %u + %u, occluded %u\n",
-               m == 0 ? "pyramid" : "pixels", st.occluded, st.visible_set, st.hardware[0] + st.compute[0], st.hardware[1] + st.compute[1],
-               st.clusters_expanded[0], st.clusters_expanded[1], st.clusters_occluded);
-
-        /* the same image as without culling, at the same offset */
-        md_render_frame_t fr = f;
-        ASSERT_TRUE(md_render_view_draw(fx.gfx, ref, &fr, NULL));
-        int covered = 0;
-        EXPECT_EQ(0, compare_views(&fx, v, ref, W, H, &covered));
-        EXPECT_GT(covered, (int)(W * H / 4));
-
-        /* From aside to here: a view that was aside, and one always here, after
-           a sequence the same */
-        md_render_view_t moved = md_render_view_create(fx.r, "moved");
-        md_render_view_t here  = md_render_view_create(fx.r, "here");
-        md_render_debug_view(moved, opt, 0.0f);
-        md_render_debug_view(here, opt, 0.0f);
-        md_render_frame_t fa = f;
-        fa.camera = aside;
-        for (int k = 0; k < 4; ++k) { jitter_k(&fa, k); ASSERT_TRUE(raster_stats(&fx, moved, &fa, &st)); }
-        md_render_stats_t sm, sh;
-        for (int k = 0; k < 16; ++k) {                 /* past the set's keep of what it no longer sees (VIS_KEEP) */
-            jitter_k(&f, k);
-            ASSERT_TRUE(raster_stats(&fx, moved, &f, &sm));
-            ASSERT_TRUE(raster_stats(&fx, here, &f, &sh));
-        }
-        EXPECT_EQ(sh.occluded, sm.occluded);
-        EXPECT_EQ(sh.visible_set, sm.visible_set);
-        EXPECT_EQ(sh.hardware[0] + sh.compute[0], sm.hardware[0] + sm.compute[0]);
-        EXPECT_EQ(sh.hardware[1] + sh.compute[1], sm.hardware[1] + sm.compute[1]);
-        if (m == 0) EXPECT_EQ(0u, sm.hardware[1] + sm.compute[1]);
-        EXPECT_EQ(sh.clusters_expanded[0], sm.clusters_expanded[0]);
-        fr = f;
-        ASSERT_TRUE(md_render_view_draw(fx.gfx, ref, &fr, NULL));
-        EXPECT_EQ(0, compare_views(&fx, moved, ref, W, H, &covered));
-
-        md_render_view_destroy(fx.gfx, here);
-        md_render_view_destroy(fx.gfx, moved);
-        md_render_view_destroy(fx.gfx, v);
+    /* From aside to here: a view that was aside, and one always here, after
+       a sequence the same */
+    md_render_view_t moved = md_render_view_create(fx.r, "moved");
+    md_render_view_t here  = md_render_view_create(fx.r, "here");
+    md_render_frame_t fa = f;
+    fa.camera = aside;
+    for (int k = 0; k < 4; ++k) { jitter_k(&fa, k); ASSERT_TRUE(raster_stats(&fx, moved, &fa, &st)); }
+    md_render_stats_t sm, sh;
+    for (int k = 0; k < 16; ++k) {                 /* past the set's keep of what it no longer sees (VIS_KEEP) */
+        jitter_k(&f, k);
+        ASSERT_TRUE(raster_stats(&fx, moved, &f, &sm));
+        ASSERT_TRUE(raster_stats(&fx, here, &f, &sh));
     }
-    EXPECT_LT(drawn1[1], drawn1[0] * 2 / 3);
+    EXPECT_EQ(sh.occluded, sm.occluded);
+    EXPECT_EQ(sh.visible_set, sm.visible_set);
+    EXPECT_EQ(sh.hardware[0] + sh.compute[0], sm.hardware[0] + sm.compute[0]);
+    EXPECT_EQ(0u, sm.hardware[1] + sm.compute[1]);
+    EXPECT_EQ(sh.clusters_expanded[0], sm.clusters_expanded[0]);
+    fr = f;
+    ASSERT_TRUE(md_render_view_draw(fx.gfx, ref, &fr, NULL));
+    EXPECT_EQ(0, compare_views(&fx, moved, ref, W, H, &covered));
 
+    md_render_view_destroy(fx.gfx, here);
+    md_render_view_destroy(fx.gfx, moved);
     md_render_view_destroy(fx.gfx, ref);
+    md_render_view_destroy(fx.gfx, v);
     f_close(&fx);
 }
 
@@ -7927,10 +7880,7 @@ UTEST(render, small_clusters_whole) {
 
     /* Farther still, every sphere under occl_min_px (2 px): their clusters'
        elements are never tested, so a block of the set phase 1 drew whole
-       has no retest, and a still view's phase 2 has no blocks. With the
-       ages by the pyramid (MD_RENDER_DEBUG_PYRAMID_AGES): by the pixels won,
-       the set's blocks hold elements that won none, which phase 2 draws. */
-    md_render_debug_view(v, MD_RENDER_DEBUG_PYRAMID_AGES, 0.0f);
+       has no retest, and a still view's phase 2 has no blocks */
     f.camera = make_camera(&c);
     f.camera.view[14] -= 25.0f;                         /* 45 to 53 away: 1.3 to 1.5 px */
     for (int k = 0; k < 8; ++k) {
@@ -7950,6 +7900,54 @@ UTEST(render, small_clusters_whole) {
     }
     md_render_view_destroy(fx.gfx, ref);
     md_render_view_destroy(fx.gfx, v);
+    f_close(&fx);
+}
+
+/* Phase 1's compute raster in two (ViewData.won_first): the last raster's
+   winners, then the rest of the set behind them. The order alone: the same
+   counts and the same image as one dispatch (MD_RENDER_DEBUG_PHASE1_UNORDERED),
+   raster after raster, the slab's small spheres stepping sideways under
+   jitter as in small_clusters_whole. */
+UTEST(render, phase1_order_changes_nothing) {
+    fix_t fx;
+    if (!f_open(&fx)) UTEST_SKIP(f_skip_reason());
+    md_gpu_device_info_t info;
+    md_gpu_device_info(fx.dev, &info);
+    if (!info.atomic_int64) UTEST_SKIP("no 64-bit atomics: no compute raster");
+    const uint32_t W = 320, H = 240;
+    cam_t c = { .tan_half = 0.6f, .aspect = (float)W / H, .n = 0.1f };
+    slab_t sl;
+    slab_scene(&fx, &sl);
+    md_render_view_t vo = md_render_view_create(fx.r, "ordered");
+    md_render_view_t vu = md_render_view_create(fx.r, "unordered");
+    md_render_debug_view(vu, MD_RENDER_DEBUG_PHASE1_UNORDERED, 0.0f);
+    md_render_frame_t f = frame_of(W, H, make_camera(&c), &sl.b, 1);
+    f.jitter = MD_RENDER_JITTER_GIVEN;
+    md_render_stats_t so, su;
+    uint64_t drawn1 = 0;
+    for (int k = 0; k < 12; ++k) {
+        f.camera = make_camera(&c);
+        f.camera.view[14] -= 7.0f;                      /* 27 to 35 away: 2 to 2.5 px */
+        f.camera.view[12] = 0.35f * (float)(k / 4);     /* a step sideways every fourth */
+        jitter_k(&f, k);
+        f.time = k;
+        ASSERT_TRUE(raster_stats(&fx, vo, &f, &so));
+        ASSERT_TRUE(raster_stats(&fx, vu, &f, &su));
+        EXPECT_EQ(su.compute[0], so.compute[0]);
+        EXPECT_EQ(su.compute[1], so.compute[1]);
+        EXPECT_EQ(su.occluded, so.occluded);
+        EXPECT_EQ(su.blocks[0], so.blocks[0]);
+        EXPECT_EQ(su.blocks[1], so.blocks[1]);
+        EXPECT_EQ(su.visible_set, so.visible_set);
+        int covered = 0;
+        EXPECT_EQ(0, compare_views(&fx, vo, vu, W, H, &covered));
+        EXPECT_GT(covered, (int)(W * H / 8));
+        drawn1 += so.compute[0];
+    }
+    EXPECT_GT(drawn1, 0ull);
+    printf("    phase 1 drew %llu over 12 rasters, the same in both orders\n", (unsigned long long)drawn1);
+    md_render_view_destroy(fx.gfx, vu);
+    md_render_view_destroy(fx.gfx, vo);
     f_close(&fx);
 }
 
@@ -8005,9 +8003,7 @@ UTEST(render, lists_overflow_recovers) {
     /* Jittered from here, the visible set grown from 64 entries too: copied
        as it grows, not cleared (cleared, a raster takes every cluster on
        trial and asks for more again: the culling cycled), it settles, and
-       phase 2 draws nothing (the set's ages by the pyramid: by the pixels
-       won, phase 2 draws what passes the pyramid and won none) */
-    md_render_debug_view(v, MD_RENDER_DEBUG_PYRAMID_AGES, 0.0f);
+       phase 2 draws nothing */
     md_render_frame_t fj = f;
     fj.jitter = MD_RENDER_JITTER_GIVEN;
     uint32_t phase2 = 0, set_last = 0, set_changes = 0;
@@ -10435,12 +10431,6 @@ UTEST(render, mol_pairs_draw_what_bonds_draw) {
     cam.view[12] = -0.5f * (lo[0] + hi[0]); cam.view[13] = -0.5f * (lo[1] + hi[1]); cam.view[14] = -(hi[2] + 40.0f);
     md_render_view_t vb = md_render_view_create(fx.r, "bonds");
     ASSERT_TRUE(vb != NULL);
-    /* The set's ages by the pyramid in both: where two sticks' round ends meet at an atom they are the same surface,
-       each pixel a tie the hardware raster gives to the one drawn later. With the ages by the pixels won, which of a
-       view's elements phase 2 draws (later) follows that view's own last image, and the two views' ties went
-       apart (4 pixels of another motion, the same depth). */
-    md_render_debug_view(fx.view, MD_RENDER_DEBUG_PYRAMID_AGES, 0.0f);
-    md_render_debug_view(vb, MD_RENDER_DEBUG_PYRAMID_AGES, 0.0f);
     float* dp = malloc(W * H * 4); float* db = malloc(W * H * 4);
     uint32_t* mp = malloc(W * H * 4); uint32_t* mb = malloc(W * H * 4);
 

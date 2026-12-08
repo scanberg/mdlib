@@ -58,7 +58,7 @@ struct ViewData {
     uint   dbg_probe;           // md_render_debug_raster_probe (1: spline and polygon fragments skip their hit; 2, 4, 8: the compute raster's)
     uint   spl_group;           // pieces per box of a spline part in the hardware raster; 0: one box the part (md_render_debug_spline_group)
     uint   spl_order;           // phase 1's spline boxes drawn nearest first in so many depth buckets (spline_bucket); 0: the cull's order
-    uint   vis_won;             // the set's elements of the kinds the ids name kept by the pixels they won (won_aged)
+    uint   won_first;           // phase 1's compute raster in two: the last raster's winners (Lists.won), then the rest
     uint   _vpad4, _vpad5;
 };
 
@@ -305,8 +305,7 @@ Batch batch_at(BatchData* t, uint i) { Batch b; b.p = t + i; b.kind_ = b.p->kind
 //   w  the set entry (Lists.vin) it was drawn from in phase 1, whose ages
 //      say which of its elements phase 1 drew; ~0: all
 // Set entries (vin, vout): three uint4 each, the cluster work item, the
-// block, the cluster's blocks when it entered and the entry of the set
-// before that it came from (~0: none), then an age of 4 bits per element (8 a word): rasters since it was
+// block and the cluster's blocks when it entered, then an age of 4 bits per element (8 a word): rasters since it was
 // last visible, 15 for out (elem_role). Element entries: the
 // element's global work index (its batch's work_offset plus instance *
 // count + element; decode_work), half the size of an id.
@@ -362,7 +361,7 @@ struct ListsData {
     uint      _vpad;
     uint*     caps;             // entries each list holds (L_*): an append past it goes to its spare entry at caps[i]
                                 // (every list has one) and is lost, its count kept (md_render.c sizes the next from it)
-    uint*     won;              // a bit per global work index: the element won a pixel of this raster (vis_won_pixels)
+    uint*     won;              // a bit per global work index: the element won a pixel of the last raster (vis_won_pixels)
 };
 
 // The lists as the kernels take them: their record's address, each field read
@@ -3447,7 +3446,7 @@ void cull_clusters(uint3 tid : SV_DispatchThreadID, uint gi : SV_GroupIndex) {
             uint vb = wave_reserve(L.counters + C_VNEW, nb);
             if (nb > 0u && vb + nb <= L.vis_cap) {
                 zb = vb;
-                for (uint j = 0u; j < nb; ++j) { L.vout[3u * (vb + j)] = uint4(i, j, nb, ~0u); L.vout[3u * (vb + j) + 1u] = uint4(~0u); L.vout[3u * (vb + j) + 2u] = uint4(~0u); }
+                for (uint j = 0u; j < nb; ++j) { L.vout[3u * (vb + j)] = uint4(i, j, nb, 0u); L.vout[3u * (vb + j) + 1u] = uint4(~0u); L.vout[3u * (vb + j) + 2u] = uint4(~0u); }
             } else if (!was) {
                 na = 15u;
             }
@@ -3468,7 +3467,7 @@ void cull_clusters(uint3 tid : SV_DispatchThreadID, uint gi : SV_GroupIndex) {
             uint vk   = wave_append(L.counters + C_VNEW, keep);
             if (keep && vk < L.vis_cap) {
                 zb = vk;
-                L.vout[3u * vk] = uint4(i, blk, cluster_blocks(rng), k);
+                L.vout[3u * vk] = uint4(i, blk, cluster_blocks(rng), 0u);
                 L.vout[3u * vk + 1u] = whole ? uint4(0u) : uint4(~0u);      // else every element out (age 15) until found visible
                 L.vout[3u * vk + 2u] = whole ? uint4(0u) : uint4(~0u);
             } else if (keep) {
@@ -3505,7 +3504,7 @@ void cull_clusters(uint3 tid : SV_DispatchThreadID, uint gi : SV_GroupIndex) {
             uint xk = wave_reserve(L.counters + C_CRC2, hw || sph ? 0u : nx);
             for (uint j = 0u; j < nx; ++j) {
                 uint bj = sblocks + j;
-                if (held_x) { L.vout[3u * (xb + j)] = uint4(i, bj, cluster_blocks(rng), ~0u); L.vout[3u * (xb + j) + 1u] = uint4(~0u); L.vout[3u * (xb + j) + 2u] = uint4(~0u); }
+                if (held_x) { L.vout[3u * (xb + j)] = uint4(i, bj, cluster_blocks(rng), 0u); L.vout[3u * (xb + j) + 1u] = uint4(~0u); L.vout[3u * (xb + j) + 2u] = uint4(~0u); }
                 uint4 en = uint4(local, (ey & ~E_RETEST) | (bj << 2), held_x ? xb + j : ~0u, ~0u);
                 if (hw)       L.cvis[L.at(L_CVIS, vbase + xv + j)] = en;
                 else if (sph) L.cr[L.at(L_CR, cbase + xc + j)] = en;
@@ -3565,22 +3564,8 @@ uint elem_role(ViewData v, Lists L, uint4 ent, uint lane, uint phase) {
     return (ent.y & E_RETEST) != 0u && in_set ? ROLE_TEST : ROLE_DRAW;
 }
 
-// Whether an element's age is whether it won a pixel (vis_won_ages), not
-// whether it passed the pyramid: opaque spheres and capsules, whose ids the
-// raster writes, in a view with ids. The pyramid's test is conservative: of
-// the small atoms of a protein's surface it passed those a layer or two
-// below it (H1N1 whole at 2720 x 1344 on the M4: 3.1M drawn by phase 1,
-// every pixel of each hit and an atomic in the compute raster, of 14M), and
-// they stayed in the set. Kept by their pixels, phase 1 draws what made the
-// last image; the rest is phase 2's, against phase 1's depth, where the
-// compute raster rejects a pixel on its nearest depth before the hit. A
-// retest's element phase 1 drew is not tested again (ROLE_TEST: skipped).
-bool won_aged(ViewData v, Batch b) {
-    return v.vis_won != 0u && (b.kind == KIND_SPHERES || b.kind == KIND_CAPSULES) && b.opacity >= 1.0;
-}
-
 // An element's age in its new set entry (vout; ~0: none): 0 visible now, else
-// one more than in the old (vin; 15 without one). Not of won_aged batches. Found against a pyramid of
+// one more than in the old (vin; 15 without one). Found against a pyramid of
 // nothing (the set was empty), on trial as its cluster (cull_clusters): out
 // after one raster not visible. The new entry's ages start at 15, so an AND
 // writes it.
@@ -3595,7 +3580,6 @@ void elem_age_write(ViewData v, Lists L, uint4 ent, uint lane, bool visible) {
 
 void element_pass<let SPL : int>(BatchData* batches, ViewData v, Lists L, uint phase, bool state_only, bool valid, uint slot, uint inst, uint e, bool plain,
                                  uint role, uint4 entry, uint lane) {
-    if (role == ROLE_TEST && won_aged(v, batch_at(batches, slot))) role = ROLE_SKIP;    // its age is its pixels'
     if (role == ROLE_SKIP) valid = false;
     Geo   g;
     g.ok = false; g.faded = false; g.kind = 0u; g.st = 0u; g.a = float3(0.0); g.b = float3(0.0); g.r = 0.0; g.rr = float2(0.0);
@@ -3603,10 +3587,8 @@ void element_pass<let SPL : int>(BatchData* batches, ViewData v, Lists L, uint p
     bool hw_only = false;               // triangles, dashed or shaped capsules: no compute raster
     bool tr = false;                    // transparent: the K-buffer's lists
     bool joined = false;                // a joint whose stick's round end is drawn (joints)
-    bool aged = false;                  // its age is the pixels it wins (won_aged)
     if (valid) {
         Batch b = batch_at(batches, slot);
-        aged = won_aged(v, b);
         ent = b.work_offset + inst * b.count + e;
         tr  = b.opacity < 1.0;
         hw_only = tr || b.kind == KIND_TRIANGLES || (b.flags & (F_DASHED | F_SHAPED)) != 0u;
@@ -3642,7 +3624,7 @@ void element_pass<let SPL : int>(BatchData* batches, ViewData v, Lists L, uint p
     // its age in the new set (phase 2): seen unless occluded, faded or off screen (between pixel centres, a
     // jitter may put a centre in it; hidden, phase 1 finds it so at the cost of a test); a retest's element phase
     // 1 drew is no more than tested
-    if (!state_only && phase == 2u && valid && !aged) elem_age_write(v, L, entry, lane, out != OUT_OCCLUDED && out != OUT_LOD && !off);
+    if (!state_only && phase == 2u && valid) elem_age_write(v, L, entry, lane, out != OUT_OCCLUDED && out != OUT_LOD && !off);
     if (role == ROLE_TEST) out = OUT_NONE;
     if (SPL != 0) {
         bool poly = g.kind == 3u;
@@ -4248,6 +4230,14 @@ void raster_small(uint3 tid : SV_DispatchThreadID, uint gi : SV_GroupIndex) {
 // are in no element list. Each lane's part as element_pass's (elem_role):
 // phase 1 draws those in the set entry, a retest tests those and draws the
 // others; phase 2 writes their ages in the new set (elem_age_write).
+// Phase 1 may come in two dispatches (ViewData.won_first, Args.list 1 and
+// 2): the elements that won a pixel of the last raster, then the rest of
+// the set, against the first's depth. The set holds what the pyramid finds
+// visible, which for small atoms is a layer or two under the surface (H1N1
+// on the M4: 3M drawn of which ~0.4M won a pixel); drawn first into an empty
+// buffer, every pixel of them was a hit and an atomic, behind the winners
+// most pixels are rejected on the depth before the hit. The same elements,
+// the same image and pyramid: the order alone.
 // Of one kind, K_SPHERES (Lists.cr) or K_CAPSULES (Lists.crc), the cull
 // having put each block in its kind's list: the other kind's code and the
 // general one's left out, the registers this kernel takes are those of its
@@ -4258,6 +4248,8 @@ void raster_clusters_k<let K : int>(uint3 gid, uint gi) {
     ViewData v = a.vd;
     Lists    L = lists_at(a.lists);
     uint  phase = a.mode;
+    uint  part  = phase == 1u ? a.list : 0u;    // 1: phase 1's winners of the last raster alone, 2: the rest; 0: all
+    uint* won   = L.won;
     uint2 hc    = K == K_SPHERES ? held(L.counters[C_CR1], L.counters[C_CR2], L.cap(L_CR), phase)
                                  : held(L.counters[C_CRC1], L.counters[C_CRC2], L.cap(L_CRC), phase);
     uint  nbase = K == K_SPHERES ? 0u : L.cap(L_CR) + 1u;
@@ -4281,7 +4273,11 @@ void raster_clusters_k<let K : int>(uint3 gid, uint gi) {
         uint4  box = uint4(0u, 0u, 1u, 0u);
         float  dn  = 1.0;
         uint  role   = e < rng.y ? elem_role(v, L, ent, gi, phase) : ROLE_SKIP;
-        if (role == ROLE_TEST && won_aged(v, b)) role = ROLE_SKIP;      // its age is its pixels' (won_aged): no retest
+        if (part != 0u && role == ROLE_DRAW) {
+            // phase 1 in two (won_first): the last raster's winners, then the rest behind them
+            uint g = b.work_offset + inst * b.count + e;
+            if ((((won[g >> 5] >> (g & 31u)) & 1u) != 0u) != (part == 1u)) role = ROLE_SKIP;
+        }
         bool  seen   = false;           // seen now, for its age in the set (element_pass)
         if (role != ROLE_SKIP) {
             Geo g = element_geo_k<K>(v, b, inst, e, (ent.y & 1u) == 0u);
@@ -4308,7 +4304,7 @@ void raster_clusters_k<let K : int>(uint3 gid, uint gi) {
             }
             if (role == ROLE_TEST && out != OUT_NONE) out = OUT_NONE;
         }
-        if (phase == 2u && e < rng.y && !won_aged(v, b)) elem_age_write(v, L, ent, gi, seen);
+        if (phase == 2u && e < rng.y) elem_age_write(v, L, ent, gi, seen);
         wave_count(counters + C_OUTSIDE,  out == OUT_OUTSIDE);
         wave_count(counters + C_LOD,      out == OUT_LOD);
         wave_count(counters + C_OCCLUDED, out == OUT_OCCLUDED);
@@ -6066,12 +6062,11 @@ uint elem_state(Batch b, uint e) {
     return st;
 }
 
-// The visible set's ages from the pixels won (won_aged), after phase 2's
-// raster: each pixel's element marked in Lists.won (cleared before), then
-// each entry of the new set its elements' ages, 0 where won, else one more
-// than in the entry it came from (15 without one). A pixel of a joint's end
-// names the joint, which is never drawn: a capsule seen only there leaves
-// the set and is phase 2's.
+// The elements that won a pixel of this raster, for the next one's phase 1
+// order (won_first): each pixel's element of a sphere or capsule batch
+// marked in Lists.won (cleared before), a bit per global work index. Only
+// the order depends on them: stale bits (a resize, other batches) cost
+// time, never pixels.
 [shader("compute")]
 [numthreads(8, 8, 1)]
 void vis_won_pixels(uint3 tid : SV_DispatchThreadID) {
@@ -6081,56 +6076,12 @@ void vis_won_pixels(uint3 tid : SV_DispatchThreadID) {
     uint  slot1 = idv.y >> 20;
     if (slot1 == 0u) return;
     Batch b = batch_at(a.batches, slot1 - 1u);
-    if (!won_aged(a.vd, b)) return;
+    if (b.kind != KIND_SPHERES && b.kind != KIND_CAPSULES) return;
     uint  g   = b.work_offset + idv.x;      // its global work index: the id's linear one fits 32 bits as the work does
     uint* wd  = a.lists->won + (g >> 5);
     uint  bit = 1u << (g & 31u);
     if ((*wd & bit) != 0u) return;          // a plain read: a neighbour's pixel set it (stale, an atomic that changes nothing)
     ((Atomic<uint>*)wd)->or(bit);
-}
-
-[shader("compute")]
-[numthreads(64, 1, 1)]
-void vis_won_ages(uint3 tid : SV_DispatchThreadID, uint gi : SV_GroupIndex) {
-    Args     a = MD_ARGS;
-    ViewData v = a.vd;
-    Lists    L = lists_at(a.lists);
-    uint  n   = min(L.vout_n[0], L.vis_cap);
-    uint* won = L.won;
-    for (uint k = tid.x; k < n; k += grid_threads(n)) {
-        uint4 se   = L.vout[3u * k];
-        uint  slot = find_batch_cluster_work(a.batches, v.batch_count, se.x);
-        Batch b    = batch_at(a.batches, slot);
-        if (!won_aged(v, b)) continue;
-        uint  local = se.x - b.cluster_work_offset;
-        uint  inst  = local / max(b.cluster_count, 1u);
-        uint2 rng   = cluster_range(b, local - inst * b.cluster_count);
-        uint  first = rng.x + se.y * 64u;
-        uint  cnt   = first < rng.y ? min(rng.y - first, 64u) : 0u;
-        // the block's 64 bits (its elements' global work indices are consecutive)
-        uint  g0 = b.work_offset + inst * b.count + first;
-        uint  w0 = g0 >> 5, sh = g0 & 31u;
-        uint  x0 = won[w0], x1 = won[w0 + 1u], x2 = won[w0 + 2u];
-        uint2 wb = sh == 0u ? uint2(x0, x1) : uint2((x0 >> sh) | (x1 << (32u - sh)), (x1 >> sh) | (x2 << (32u - sh)));
-        uint4 o0 = se.w == ~0u ? uint4(~0u) : L.vin[3u * se.w + 1u];
-        uint4 o1 = se.w == ~0u ? uint4(~0u) : L.vin[3u * se.w + 2u];
-        uint  nw[8];
-        for (uint q = 0u; q < 8u; ++q) {
-            uint4 oq  = q < 4u ? o0 : o1;
-            uint  r   = q & 3u;
-            uint  old = r == 0u ? oq.x : r == 1u ? oq.y : r == 2u ? oq.z : oq.w;
-            uint  b8  = ((q < 4u ? wb.x : wb.y) >> (r * 8u)) & 0xFFu;
-            uint  out = 0u;
-            for (uint j = 0u; j < 8u; ++j) {
-                uint lane = q * 8u + j;
-                uint age  = lane >= cnt ? 15u : ((b8 >> j) & 1u) != 0u ? 0u : min(((old >> (j * 4u)) & 15u) + 1u, 15u);
-                out |= age << (j * 4u);
-            }
-            nw[q] = out;
-        }
-        L.vout[3u * k + 1u] = uint4(nw[0], nw[1], nw[2], nw[3]);
-        L.vout[3u * k + 2u] = uint4(nw[4], nw[5], nw[6], nw[7]);
-    }
 }
 
 // The visible part of the masks, from the ids: r state 0, b state 1. The
