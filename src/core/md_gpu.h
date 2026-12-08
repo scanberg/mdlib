@@ -529,13 +529,23 @@ bool md_gpu_sync_gpu_seconds(md_gpu_sync_t sync, double* seconds);
 typedef struct md_gpu_timing_t {
     char     name[48];
     uint32_t tag;
-    double   seconds;
+    double   seconds;                   /* < 0: not timed, not of the sample (md_gpu_stream_profile_sample) */
 } md_gpu_timing_t;
 
 void md_gpu_stream_profile(md_gpu_stream_t stream, bool on);
 
 /* Recorded with each operation that follows (0 at first) */
 void md_gpu_stream_profile_tag(md_gpu_stream_t stream, uint32_t tag);
+
+/* Where timing an operation changes what is timed, about one operation in
+   `one_in` is timed (0 or 1, the default: all), chosen by a hash of its
+   index in the stream; the others are handed over by name with seconds < 0,
+   recorded as they would be without profiling. A caller's estimate of an
+   operation's time per frame: its timed calls' mean times its calls. Metal:
+   an encoder of its own each (Apple GPUs; ~150 a frame of viamd's took 9 ms
+   of a 14.4 ms frame on an M4) or a submission each. Vulkan: all timed, a
+   timestamp costs next to nothing. */
+void md_gpu_stream_profile_sample(md_gpu_stream_t stream, uint32_t one_in);
 
 /* The timings of the operations not taken before whose submissions have
    completed, oldest first, at most `cap` of them: how many were written to

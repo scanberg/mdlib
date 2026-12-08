@@ -225,6 +225,7 @@ typedef struct md_mtl_prof_t {
     double   seconds;                       /* < 0: not timed */
     uint64_t ticks;                         /* counted: the GPU's timestamp ticks, seconds once calibrated */
     bool     counted;
+    bool     skipped;                       /* not one of the sample (md_gpu_stream_profile_sample): handed over untimed */
 } md_mtl_prof_t;
 
 /* Where the device samples timestamps at stage boundaries (Apple GPUs), each
@@ -252,6 +253,7 @@ typedef struct md_gpu_stream {
     md_mtl_prof_ring_t*  prof;            /* made the first time the stream profiles */
     bool                 prof_on;
     uint32_t             prof_tag;
+    uint32_t             prof_one_in;     /* md_gpu_stream_profile_sample: about one operation in so many timed; 0, 1 all */
     uint64_t             prof_head, prof_tail;     /* the records not taken */
     uint64_t             enc_samples;     /* the open (or last closed) encoder samples for record enc_samples - 1; 0 none */
     md_tick_t            cal_tick;        /* the timestamps' calibration: the CPU's tick and the GPU's timestamp */
@@ -864,9 +866,26 @@ static bool md_mtl_not_in_pass(md_gpu_stream_t s, const char* what) {
     return md_gpu_fail("%s: stream '%s' is inside a render pass; call md_gpu_render_end first", what, s->label);
 }
 
+/* Whether the operation to be recorded next (record prof_head) is timed: all, or where sampled, those whose
+   index hashes to 0 modulo prof_one_in. A hash and not every n-th: a frame of a fixed number of operations
+   would time the same ones frame after frame. */
+static bool md_mtl_prof_selected(md_gpu_stream_t s) {
+    if (s->prof_one_in <= 1u) return true;
+    uint64_t z = s->prof_head + 0x9E3779B97F4A7C15ull;     /* splitmix64's finaliser */
+    z = (z ^ (z >> 30)) * 0xBF58476D1CE4E5B9ull;
+    z = (z ^ (z >> 27)) * 0x94D049BB133111EBull;
+    z ^= z >> 31;
+    return z % s->prof_one_in == 0u;
+}
+
 /* Whether the next encoder samples the timestamps of the operation it is for (md_mtl_prof_ring_t), and where */
 static bool md_mtl_prof_counting(md_gpu_stream_t s) {
-    return s->prof_on && s->prof && s->prof->samples && s->timing;
+    return s->prof_on && s->prof && s->prof->samples && s->timing && md_mtl_prof_selected(s);
+}
+
+/* An open encoder that cannot take the next operation: it is timed, and the encoder was not opened for it */
+static bool md_mtl_prof_needs_own(md_gpu_stream_t s) {
+    return md_mtl_prof_counting(s) && s->enc_samples != s->prof_head + 1u;
 }
 
 static NSUInteger md_mtl_prof_sample(md_gpu_stream_t s) {
@@ -877,7 +896,7 @@ static id<MTLComputeCommandEncoder> md_mtl_compute_encoder(md_gpu_stream_t s) {
     if (!md_mtl_not_in_pass(s, "operation")) return nil;
     if (!md_mtl_stream_ensure_cmd(s)) return nil;
     const bool concurrent = s->ordering == MD_GPU_ORDER_EXPLICIT;
-    if (s->compute_enc && s->compute_concurrent == concurrent) {
+    if (s->compute_enc && s->compute_concurrent == concurrent && !md_mtl_prof_needs_own(s)) {
         /* Memory freed and reused within this stream: the old users may still
            be running beside the new ones in a concurrent encoder. */
         if (s->force_barrier && concurrent) [s->compute_enc memoryBarrierWithScope:MTLBarrierScopeBuffers | MTLBarrierScopeTextures];
@@ -924,7 +943,7 @@ static id<MTLComputeCommandEncoder> md_mtl_compute_encoder(md_gpu_stream_t s) {
 static id<MTLBlitCommandEncoder> md_mtl_blit_encoder(md_gpu_stream_t s) {
     if (!md_mtl_not_in_pass(s, "operation")) return nil;
     if (!md_mtl_stream_ensure_cmd(s)) return nil;
-    if (s->blit_enc) return s->blit_enc;
+    if (s->blit_enc && !md_mtl_prof_needs_own(s)) return s->blit_enc;
     md_mtl_close_encoder(s, true);
     @autoreleasepool {
         id<MTLBlitCommandEncoder> enc = nil;
@@ -958,7 +977,8 @@ static bool md_mtl_stream_submit(md_gpu_stream_t s);
 static void md_mtl_prof_op(md_gpu_stream_t s, const char* name) {
     if (!s->prof_on || !s->prof || !s->timing || !s->cmd || !s->has_work) return;
     md_mtl_prof_ring_t* ring = s->prof;
-    const bool counted = ring->samples != nil && s->enc_samples == s->prof_head + 1u;
+    const bool selected = md_mtl_prof_selected(s);
+    const bool counted  = selected && ring->samples != nil && s->enc_samples == s->prof_head + 1u;
     if (counted) md_mtl_close_encoder(s, true);         /* its end sampled; the next operation an encoder of its own */
     s->enc_samples = 0;
     if (s->prof_head - s->prof_tail >= MD_MTL_PROF_RING) s->prof_tail++;     /* the oldest, not taken: dropped */
@@ -968,7 +988,15 @@ static void md_mtl_prof_op(md_gpu_stream_t s, const char* name) {
     md_snprintf(r->name, sizeof(r->name), "%s", name ? name : "operation");
     r->tag     = s->prof_tag;
     r->counted = counted;
+    r->skipped = !selected;
     r->ticks   = 0;
+    if (!selected) {
+        /* not of the sample: named and counted, not timed, no encoder or submission of its own */
+        r->seconds = -1.0;
+        __atomic_store_n(&r->value, v, __ATOMIC_RELAXED);
+        __atomic_store_n(&r->done, v, __ATOMIC_RELEASE);
+        return;
+    }
     __atomic_store_n(&r->done, 0, __ATOMIC_RELAXED);
     __atomic_store_n(&r->value, v, __ATOMIC_RELEASE);
     __atomic_add_fetch(&ring->refs, 1, __ATOMIC_RELAXED);
@@ -1326,6 +1354,10 @@ void md_gpu_stream_profile_tag(md_gpu_stream_t s, uint32_t tag) {
     if (s) s->prof_tag = tag;
 }
 
+void md_gpu_stream_profile_sample(md_gpu_stream_t s, uint32_t one_in) {
+    if (s) s->prof_one_in = one_in;
+}
+
 size_t md_gpu_stream_profile_take(md_gpu_stream_t s, md_gpu_timing_t* out, size_t cap) {
     if (!s || !s->prof || !out) return 0;
     const double ns_per_tick = s->prof->samples ? md_mtl_prof_ns_per_tick(s) : 0.0;
@@ -1336,11 +1368,11 @@ size_t md_gpu_stream_profile_take(md_gpu_stream_t s, md_gpu_timing_t* out, size_
         if (__atomic_load_n(&r->done, __ATOMIC_ACQUIRE) != v) break;           /* still running, or its handler is */
         if (r->counted && ns_per_tick <= 0.0) break;                            /* the ticks' length not known yet */
         s->prof_tail++;
-        if (r->seconds < 0.0) continue;
+        if (r->seconds < 0.0 && !r->skipped) continue;                         /* its timing failed */
         md_gpu_timing_t* o = &out[n++];
         md_memcpy(o->name, r->name, sizeof(o->name));
         o->tag     = r->tag;
-        o->seconds = r->counted ? (double)r->ticks * ns_per_tick * 1.0e-9 : r->seconds;
+        o->seconds = r->skipped ? -1.0 : r->counted ? (double)r->ticks * ns_per_tick * 1.0e-9 : r->seconds;
     }
     return n;
 }

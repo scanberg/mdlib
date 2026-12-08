@@ -2798,6 +2798,12 @@ void md_gpu_stream_profile_tag(md_gpu_stream_t s, uint32_t tag) {
     if (s) s->prof_tag = tag;
 }
 
+/* A timestamp after each operation costs nothing here: every operation is timed */
+void md_gpu_stream_profile_sample(md_gpu_stream_t s, uint32_t one_in) {
+    (void)s;
+    (void)one_in;
+}
+
 size_t md_gpu_stream_profile_take(md_gpu_stream_t s, md_gpu_timing_t* out, size_t cap) {
     if (!s || !s->prof || !out) return 0;
     const uint64_t done = md_vk_stream_completed(s);
