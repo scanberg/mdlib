@@ -23,6 +23,9 @@ side by side.
 | 7 | e7b74681 + patch | the pixel loop reads the view from the argument buffer (constant) instead of the kernel's copy | - | p1 4.20 -> 4.19 | - | not run | no: no change |
 | 8 | (this commit) | change 3 again, on power | - | p1 4.20 -> 4.13, 4.26 -> 4.19, 4.18 -> 4.11 | - | 80/82* | yes |
 
+| 9 | 1e7c741d + patch | statistics packed a byte each into one wave sum, the first lane's atomics (no groupshared) | - | not measured: a viamd ran under Xcode at the same time | - | - | open: to rerun |
+| 10 | 1e7c741d + patch | raster_clusters: G groups taking blocks in turn (finalize launches min(blocks, G), the kernel strides by G) in place of a group a block | - | G 4096: p1 4.13 -> 4.27; G 16384: p1 4.13 -> 4.17; p2 the same (quiet GPU) | - | not run | no: the launch limiter (below) is not lifted by fewer, longer groups |
+
 \* render.depth_only and render.mol_clusters_follow_the_solvent fail at cae175c3 already, the same way.
 
 ## Where raster_clusters_spheres' time goes (be5e8eb2)
@@ -84,3 +87,14 @@ way, bandwidth alone. An indirect draw with a count of 0 does not spare a pass t
 the CPU cannot know the lists are empty. Options: the pyramid built from vis64 and phase 1's
 hardware draws, so that raster1 needs no merge or colour; or one hardware pass after phase 2,
 with phase 1's hardware draws into depth alone.
+
+## Xcode's counters (Robin's capture, HEAD 1e7c741d)
+
+raster_clusters_spheres: 126 registers, 16 bytes spilled. Phase 2's compute encoder, which holds it,
+hiz_reduce and the cull: Compute Shader Launch Limiter 95% (utilization 0.7%), Kernel Occupancy
+26.7% (occupancy manager's target 30%), Instruction Throughput Limiter 54%, Integer and
+Conditional Limiter 46% (67% of the ALU instructions are integer/conditional), ALU utilization
+29%, L1 / last level cache / MMU limiters 6 / 3 / 1%. It is not bound by memory. Low occupancy and
+the launch limiter go together, and launching fewer groups that each take many blocks (change
+10) did not help. So the lever left is registers (occupancy) and the integer and control work a
+block costs.
