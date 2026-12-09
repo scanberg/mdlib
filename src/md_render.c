@@ -1432,6 +1432,34 @@ static change_t compare(const md_render_view_t v, const md_render_frame_t* f) {
 
 /* The cluster bounds of the last raster hold for this frame: same batches
    (but for colours and instance transforms) and no geometry announced */
+/* The geometry as it was but for the batches' coordinate sets: which set each instance reads, the sets' bases (the
+   data at each address as it was, the content unchanged). The bounds are refitted (the sets' bounds), but nothing that
+   depends on the elements alone is redone: the state lists (an entry per instance's cluster and block, whatever set it
+   reads) and the joints, but for a periodic capsule batch's sets changed (which ends are joints: where its points are;
+   *joints set). False when nothing changed. */
+static bool geometry_sets_only(const md_render_view_t v, const md_render_frame_t* f, bool* joints) {
+    *joints = false;
+    if (!v->has_raster || !v->bounds_valid) return false;
+    if (f->batch_count != v->last.batch_count) return false;
+    if (f->content[MD_RENDER_CONTENT_GEOMETRY] != v->last.content[MD_RENDER_CONTENT_GEOMETRY]) return false;
+    bool any = false;
+    for (uint32_t i = 0; i < f->batch_count; ++i) {
+        md_render_batch_t x, y;
+        canonical_geometry(&x, &f->batches[i]);
+        canonical_geometry(&y, &v->batches[i]);
+        memset(&x.fade, 0, sizeof(x.fade));
+        memset(&y.fade, 0, sizeof(y.fade));
+        if (x.coord_set_count != y.coord_set_count || x.coord_set_bytes != y.coord_set_bytes) {
+            if (f->batches[i].kind == MD_RENDER_CAPSULES && (v->table[i].flags & F_PERIODIC)) *joints = true;
+            any = true;
+        }
+        x.coord_set_count = y.coord_set_count = 0;
+        x.coord_set_bytes = y.coord_set_bytes = 0;
+        if (memcmp(&x, &y, sizeof(x)) != 0) return false;
+    }
+    return any;
+}
+
 static bool geometry_unchanged(const md_render_view_t v, const md_render_frame_t* f) {
     if (!v->has_raster || !v->bounds_valid) return false;
     if (f->batch_count != v->last.batch_count) return false;
@@ -1752,18 +1780,50 @@ static bool joints_resolve(md_gpu_stream_t s, md_render_view_t v, const md_rende
 
 /* The joints' spheres marked where a capsule of theirs ends: cleared, then each joint capsule batch's shown capsules
    (the joints kernel). After the geometry or the joints changed. */
-static bool joints_mark(md_gpu_stream_t s, md_render_view_t v, const md_render_frame_t* f) {
+/* A batch's coordinate sets other than the last raster's (v->batches: the frame before it is remembered) */
+static bool sets_changed(const md_render_view_t v, const md_render_frame_t* f, uint32_t i) {
+    if (i >= v->last.batch_count) return true;
+    md_render_batch_t x, y;
+    canonical_geometry(&x, &f->batches[i]);
+    canonical_geometry(&y, &v->batches[i]);
+    return x.coord_set_count != y.coord_set_count || x.coord_set_bytes != y.coord_set_bytes;
+}
+
+/* sets_only: the joints of the spheres batches whose capsule batches' sets changed (geometry_sets_only), the rest kept */
+static bool joints_mark(md_gpu_stream_t s, md_render_view_t v, const md_render_frame_t* f, bool sets_only) {
     if (!v->joint_words) return true;
-    if (!md_gpu_memset(s, v->joint_buf, 0, (size_t)v->joint_words * 4u)) return false;
+    uint32_t* redo = NULL;      /* sets_only: per batch, 1 a spheres batch whose bits are marked anew */
+    if (sets_only) {
+        redo = md_alloc(v->r->alloc, (size_t)f->batch_count * 4u);
+        if (!redo) return false;
+        memset(redo, 0, (size_t)f->batch_count * 4u);
+        for (uint32_t i = 0; i < f->batch_count; ++i) {
+            if (f->batches[i].kind == MD_RENDER_CAPSULES && v->table[i].joint_slot && sets_changed(v, f, i)) redo[v->table[i].joint_slot - 1u] = 1u;
+        }
+        bool ok = true;
+        for (uint32_t j = 0; j < f->batch_count && ok; ++j) {
+            if (!redo[j]) continue;
+            const uint64_t words = (batch_work(&f->batches[j]) + 31u) / 32u;
+            ok = md_gpu_memset(s, v->table[j].joint_bits, 0, (size_t)words * 4u);
+        }
+        if (!ok) { md_free(v->r->alloc, redo, (size_t)f->batch_count * 4u); return false; }
+    } else if (!md_gpu_memset(s, v->joint_buf, 0, (size_t)v->joint_words * 4u)) {
+        return false;
+    }
     for (uint32_t i = 0; i < f->batch_count; ++i) {
         if (f->batches[i].kind != MD_RENDER_CAPSULES || !v->table[i].joint_slot) continue;
+        if (redo && !redo[v->table[i].joint_slot - 1u]) continue;
         const uint64_t n = batch_work(&f->batches[i]);
         if (!n) continue;
         gpu_args_t a = base_args(v);
         a.mode = i;
         const uint32_t groups = (uint32_t)((n + 63u) / 64u);
-        if (!md_gpu_launch(s, v->r->k_joints, md_gpu_grid(groups < 65535u ? groups : 65535u, 1, 1), &a, sizeof(a))) return false;
+        if (!md_gpu_launch(s, v->r->k_joints, md_gpu_grid(groups < 65535u ? groups : 65535u, 1, 1), &a, sizeof(a))) {
+            if (redo) md_free(v->r->alloc, redo, (size_t)f->batch_count * 4u);
+            return false;
+        }
     }
+    if (redo) md_free(v->r->alloc, redo, (size_t)f->batch_count * 4u);
     return true;
 }
 
@@ -2679,6 +2739,8 @@ bool md_render_view_draw(md_gpu_stream_t s, md_render_view_t v, const md_render_
     change_t c = resized ? CHANGE_RASTER : compare(v, f);
     if (lists_poll(v) && v->has_raster) c = CHANGE_RASTER;     /* a raster lost entries its lists may now hold */
     const bool geometry_same = geometry_unchanged(v, f);
+    bool sets_joints = false;
+    const bool sets_only     = !geometry_same && geometry_sets_only(v, f, &sets_joints);     /* before the tables are this frame's */
     const bool state_changed = v->has_raster && f->content[MD_RENDER_CONTENT_STATE] != v->last.content[MD_RENDER_CONTENT_STATE];
     uint32_t samples = f->samples ? f->samples : 1u;
 
@@ -2843,7 +2905,7 @@ bool md_render_view_draw(md_gpu_stream_t s, md_render_view_t v, const md_render_
         /* State lists: rebuilt only when the state bits or the geometry
            changed (they do not depend on the camera); their counts and
            commands survive the counters' reset otherwise */
-        const bool state_lists = refit || state_changed || !v->state_lists_ok || v->list_mem != list_mem_before ||
+        const bool state_lists = (refit && !sets_only) || state_changed || !v->state_lists_ok || v->list_mem != list_mem_before ||
                                  memcmp(caps_before, v->list_cap, sizeof(caps_before)) != 0;     /* moved, or held fewer */
         if (state_lists) {
             md_gpu_memset(s, v->counters, 0, C_COUNT * 4u);
@@ -2858,8 +2920,8 @@ bool md_render_view_draw(md_gpu_stream_t s, md_render_view_t v, const md_render_
             }
             if (w < C_COUNT) md_gpu_memset(s, CTR(v, w), 0, (C_COUNT - w) * 4u);
         }
-        if (refit || v->joints_dirty) {
-            if (!joints_mark(s, v, f)) return false;
+        if ((refit && (!sets_only || sets_joints)) || v->joints_dirty) {
+            if (!joints_mark(s, v, f, sets_only && !v->joints_dirty)) return false;
             v->joints_dirty = false;
         }
         if (compute) {
