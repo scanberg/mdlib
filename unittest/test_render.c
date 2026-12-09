@@ -6966,6 +6966,18 @@ UTEST(render, attr_offset_per_instance) {
     EXPECT_EQ(0u, AT(-1.0) & 0xFFu);
     EXPECT_NE(0u, AT(1.0) & 0xFFu);
 
+    /* Attributes 0 and 1 hidden (the first instance's, all of it): the second instance drawn whole (its clusters'
+       visibility its own attributes', not the first's) */
+    b.points.marks = 0;
+    vis = 0xCu;
+    b.points.visible[0] = f_buf(&fx, &vis, sizeof(vis));
+    ASSERT_TRUE(md_render_view_draw(fx.gfx, fx.view, &f, NULL));
+    ASSERT_TRUE(f_read(&fx, md_render_view_targets(fx.view).color, col, W * H * 4));
+    EXPECT_FALSE(near_rgba(colors[0], AT(-3.0)));
+    EXPECT_FALSE(near_rgba(colors[1], AT(-1.0)));
+    EXPECT_TRUE(near_rgba(colors[2], AT(1.0)));
+    EXPECT_TRUE(near_rgba(colors[3], AT(3.0)));
+
     /* Without the offsets: both instances read attributes 0 and 1 */
     b.attr_offset = 0;
     b.points.visible[0] = 0;
