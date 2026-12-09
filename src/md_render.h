@@ -617,6 +617,23 @@ typedef struct md_render_batch_t {
        and possibly marked. 0: none. */
     md_gpu_addr_t      attr_offset;
 
+    /* Coordinate sets: the instances of one batch over conformations of
+       their own (a template's molecules, some drawn from their own
+       coordinates). Instance i reads coord_set_base[coord_set[i]] where the
+       batch reads coord_set_base[0]: each of its addresses of the points'
+       positions, velocities and radii, the splines' axes, the capsules'
+       sides and the triangles' normals that lies within coord_set_base[0]
+       .. + coord_set_bytes is read that far past it in the instance's set
+       (the same layout in every set; the bases 16-byte aligned). The
+       clusters' bounds and states are each set's, refitted from it.
+       coord_set: uint32 per instance (transform_count), copied at the call;
+       coord_set_base: [coord_set_count], copied at the call. 0 sets: none,
+       the batch's own addresses for every instance. */
+    const uint32_t*      coord_set;
+    const md_gpu_addr_t* coord_set_base;
+    uint32_t             coord_set_count;
+    uint64_t             coord_set_bytes;
+
     md_render_fade_t   fade;
 } md_render_batch_t;
 

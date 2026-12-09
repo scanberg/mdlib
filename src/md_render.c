@@ -150,6 +150,13 @@ enum {
 /* The record's kind word: the kind, and whether the instances have attribute offsets (attr_offset), which every
    access of a batch reads (md_render.slang, batch_at) and the flags have no room for */
 #define KIND_ATTR_OFFSET 0x80000000u
+#define KIND_COORD_SETS  0x40000000u     /* the instances read coordinate sets (coord_set) */
+#define SM_POSITION   1u
+#define SM_VELOCITY   2u
+#define SM_RADIUS     4u
+#define SM_SPL_AXIS   8u
+#define SM_CAP_SIDE   16u
+#define SM_TRI_NORMAL 32u
 
 typedef struct gpu_batch_t {
     uint32_t      kind, count, instance_count, flags;
@@ -190,9 +197,11 @@ typedef struct gpu_batch_t {
     uint32_t      joint_slot;                                     /* CAPSULES: their joints' batch + 1; SPHERES: 1, joints (joint_bits) */
     uint32_t      spl_base;                                       /* SPLINES: its parts' first entry in Lists.smap (of the splines' work) */
     md_gpu_addr_t attr_offset;                                    /* uint32 per instance, added to its attribute indices (KIND_ATTR_OFFSET) */
-    uint32_t      _apad0, _apad1;                                 /* to the record's alignment (16, tint) */
+    uint32_t      set_count, set_mask;                            /* coordinate sets (KIND_COORD_SETS): how many, the fields they move (SM_*) */
+    md_gpu_addr_t coord_set;                                      /* uint32 per instance: its set */
+    md_gpu_addr_t set_delta;                                      /* int32 per set: its base less set 0's, in 16 bytes */
 } gpu_batch_t;
-_Static_assert(sizeof(gpu_batch_t) == 448, "Batch mirror");
+_Static_assert(sizeof(gpu_batch_t) == 464, "Batch mirror");
 
 typedef struct gpu_args_t {
     md_gpu_addr_t        view;
@@ -728,6 +737,8 @@ struct md_render_view {
     uint32_t            batch_buf_cap;
     md_gpu_addr_t       xform_buf;         /* current then previous per batch  */
     size_t              xform_buf_cap;     /* bytes                            */
+    md_gpu_addr_t       sets_buf;          /* per batch with coordinate sets: its sets' deltas, its instances' sets */
+    size_t              sets_buf_cap;
     gpu_batch_t*        table;             /* host copy of the batch table     */
 
     /* Cull lists, counters, compute raster buffer, depth pyramid */
@@ -849,6 +860,7 @@ void md_render_view_destroy(md_gpu_stream_t s, md_render_view_t v) {
     if (v->view_buf)  md_gpu_free(s, v->view_buf);
     if (v->batch_buf) md_gpu_free(s, v->batch_buf);
     if (v->xform_buf) md_gpu_free(s, v->xform_buf);
+    if (v->sets_buf)  md_gpu_free(s, v->sets_buf);
     if (v->lists_buf) md_gpu_free(s, v->lists_buf);
     if (v->bounds_mem) md_gpu_free(s, v->bounds_mem);
     if (v->smap_mem) md_gpu_free(s, v->smap_mem);
@@ -917,6 +929,26 @@ static bool ensure_targets(md_gpu_stream_t s, md_render_view_t v, uint32_t w, ui
 
 /* The part of a batch that rasterisation depends on, with padding and the
    transform pointer zeroed so that memcmp compares meaning. */
+static uint32_t instance_count(const md_render_batch_t* b);
+
+/* Coordinate sets: how many (1: none, the batch's own addresses) */
+static uint32_t batch_sets(const md_render_batch_t* b) {
+    return (b->coord_set_base && b->coord_set_count > 1) ? b->coord_set_count : 1u;
+}
+
+/* What the sets are, as a number: their bases and each instance's (FNV-1a), 0 without */
+static uint64_t sets_hash(const md_render_batch_t* b) {
+    if (batch_sets(b) < 2) return 0;
+    uint64_t h = 1469598103934665603ull;
+    const uint8_t* p = (const uint8_t*)b->coord_set_base;
+    for (size_t i = 0; i < b->coord_set_count * sizeof(md_gpu_addr_t); ++i) h = (h ^ p[i]) * 1099511628211ull;
+    if (b->coord_set) {
+        p = (const uint8_t*)b->coord_set;
+        for (size_t i = 0; i < instance_count(b) * sizeof(uint32_t); ++i) h = (h ^ p[i]) * 1099511628211ull;
+    }
+    return h | 1;
+}
+
 static void canonical_geometry(md_render_batch_t* out, const md_render_batch_t* b) {
     memset(out, 0, sizeof(*out));
     out->key    = b->key;
@@ -942,6 +974,9 @@ static void canonical_geometry(md_render_batch_t* out, const md_render_batch_t* 
     out->index_base      = b->kind == MD_RENDER_CAPSULES ? b->index_base : 0;
     out->index_map       = b->index_map;
     out->attr_offset     = b->attr_offset;
+    /* the sets by their contents, not their (host) arrays: remember keeps this form */
+    out->coord_set_count = b->coord_set_count;
+    out->coord_set_bytes = b->coord_set_bytes ^ sets_hash(b);
     out->id              = b->id;
     out->id_visible[0]   = b->id_visible[0];
     out->id_visible[1]   = b->id_visible[1];
@@ -1324,6 +1359,9 @@ static bool remember(md_render_view_t v, const md_render_frame_t* f) {
         const md_render_batch_t* b = &f->batches[i];
         v->batches[i] = *b;
         v->batches[i].transform = NULL;
+        v->batches[i].coord_set_bytes = b->coord_set_bytes ^ sets_hash(b);     /* the form canonical_geometry takes */
+        v->batches[i].coord_set = NULL;
+        v->batches[i].coord_set_base = NULL;
         const uint32_t n = instance_count(b);
         v->xform_n[i] = n;
         if (owner[i] != i) { v->xform_offset[i] = v->xform_offset[owner[i]]; continue; }
@@ -1442,14 +1480,14 @@ static void no_null(gpu_batch_t* g, md_gpu_addr_t zero) {
     md_gpu_addr_t* opt[] = { &g->position, &g->velocity, &g->radius, &g->attr_index, &g->color, &g->palette_index, &g->palette,
                              &g->visible0, &g->visible1, &g->marks, &g->index_map, &g->index, &g->id, &g->id_visible0, &g->id_visible1, &g->radius_scale,
                              &g->radius_table, &g->cluster_offset, &g->spl_axis, &g->spl_profile, &g->cap_side, &g->fade_key, &g->tri_normal,
-                             &g->cap_cell, &g->index_base, &g->attr_offset };
+                             &g->cap_cell, &g->index_base, &g->attr_offset, &g->coord_set, &g->set_delta };
     for (size_t i = 0; i < sizeof(opt) / sizeof(opt[0]); ++i) if (!*opt[i]) *opt[i] = zero;
 }
 
 static void fill_batch(gpu_batch_t* g, const md_render_batch_t* b, uint32_t n_inst, md_gpu_addr_t xf, md_gpu_addr_t xf_prev) {
     memset(g, 0, sizeof(*g));
     const md_render_points_t* p = &b->points;
-    g->kind           = (uint32_t)b->kind | (b->attr_offset ? KIND_ATTR_OFFSET : 0u);   /* the flags are all taken */
+    g->kind           = (uint32_t)b->kind | (b->attr_offset ? KIND_ATTR_OFFSET : 0u) | (batch_sets(b) > 1 ? KIND_COORD_SETS : 0u);   /* the flags are all taken */
     g->count          = b->count;
     g->instance_count = n_inst;
     g->stride         = p->stride ? p->stride : 12u;
@@ -1729,6 +1767,68 @@ static bool joints_mark(md_gpu_stream_t s, md_render_view_t v, const md_render_f
     return true;
 }
 
+/* A record's coordinate sets: the fields within set 0's span (moved per set), its tables (upload_tables) */
+static void set_fields(gpu_batch_t* g, const md_render_batch_t* b, md_gpu_addr_t coord_set, md_gpu_addr_t set_delta) {
+    g->set_count = 1;
+    g->set_mask  = 0;
+    if (batch_sets(b) < 2 || !coord_set || !set_delta) { g->kind &= ~KIND_COORD_SETS; return; }
+    const md_gpu_addr_t lo = b->coord_set_base[0], hi = lo + b->coord_set_bytes;
+    const md_gpu_addr_t f[6] = { g->position, g->velocity, g->radius, g->spl_axis, g->cap_side, g->tri_normal };
+    const uint32_t bit[6] = { SM_POSITION, SM_VELOCITY, SM_RADIUS, SM_SPL_AXIS, SM_CAP_SIDE, SM_TRI_NORMAL };
+    for (int k = 0; k < 6; ++k) if (f[k] && f[k] >= lo && f[k] < hi) g->set_mask |= bit[k];
+    g->set_count = batch_sets(b);
+    g->coord_set = coord_set;
+    g->set_delta = set_delta;
+}
+
+/* The coordinate sets' tables of the frame's batches: per batch with sets, an int32 delta per set (16-byte units from
+   set 0's base) and a uint32 set per instance; the addresses into v->table. False: a set's base not 16 bytes from set
+   0's by a whole number, or one past int32 (their sets dropped, with a message), or out of memory */
+static bool upload_sets(md_gpu_stream_t s, md_render_view_t v, const md_render_frame_t* f) {
+    size_t words = 0;
+    for (uint32_t i = 0; i < f->batch_count; ++i) {
+        v->table[i].coord_set = v->table[i].set_delta = 0;
+        if (batch_sets(&f->batches[i]) > 1) words += batch_sets(&f->batches[i]) + instance_count(&f->batches[i]);
+    }
+    if (!words) return true;
+    md_allocator_i* a = v->r->alloc;
+    int32_t* host = md_alloc(a, words * 4u);
+    if (!host) return false;
+    size_t o = 0;
+    bool ok = true;
+    for (uint32_t i = 0; i < f->batch_count; ++i) {
+        const md_render_batch_t* b = &f->batches[i];
+        const uint32_t ns = batch_sets(b), ni = instance_count(b);
+        if (ns < 2) continue;
+        bool good = true;
+        for (uint32_t k = 0; k < ns; ++k) {
+            const int64_t d = (int64_t)(b->coord_set_base[k] - b->coord_set_base[0]);
+            if ((d & 15) != 0 || d / 16 > INT32_MAX || d / 16 < INT32_MIN) good = false;
+            host[o + k] = (int32_t)(d / 16);
+        }
+        for (uint32_t k = 0; k < ni; ++k) {
+            const uint32_t c = b->coord_set ? b->coord_set[k] : 0u;
+            host[o + ns + k] = (int32_t)(c < ns ? c : 0u);
+        }
+        if (!good) {
+            MD_LOG_ERROR("md_render: batch %u's coordinate sets are not 16 bytes apart: drawn from set 0", i);
+            continue;
+        }
+        v->table[i].set_delta = (md_gpu_addr_t)o * 4u;           /* offsets for now, addresses below */
+        v->table[i].coord_set = (md_gpu_addr_t)(o + ns) * 4u + 1u; /* (+1: not 0) */
+        o += ns + ni;
+    }
+    ok = gpu_realloc(s, &v->sets_buf, &v->sets_buf_cap, words * 4u);
+    if (ok) md_gpu_upload(s, v->sets_buf, host, o * 4u);
+    for (uint32_t i = 0; i < f->batch_count; ++i) {
+        if (!v->table[i].coord_set) continue;
+        v->table[i].set_delta = ok ? v->sets_buf + v->table[i].set_delta : 0;
+        v->table[i].coord_set = ok ? v->sets_buf + (v->table[i].coord_set - 1u) : 0;
+    }
+    md_free(a, host, words * 4u);
+    return ok;
+}
+
 static bool upload_tables(md_gpu_stream_t s, md_render_view_t v, const md_render_frame_t* f, bool raster) {
     if (raster) {
         /* Previous transforms are read from what remember() kept of the last raster; batches with the same
@@ -1772,9 +1872,10 @@ static bool upload_tables(md_gpu_stream_t s, md_render_view_t v, const md_render
         if (off)   md_free(a, off, (f->batch_count + 1) * sizeof(uint32_t));
         if (!ok) return false;
     }
+    if (raster && !upload_sets(s, v, f)) return false;
     /* Cluster bounds: 2 float4 per cluster, then a uint of state bits each */
     uint32_t clusters = 0;
-    for (uint32_t i = 0; i < f->batch_count; ++i) clusters += batch_clusters(&f->batches[i]);
+    for (uint32_t i = 0; i < f->batch_count; ++i) clusters += batch_clusters(&f->batches[i]) * batch_sets(&f->batches[i]);    /* each set's */
     {
         size_t need = (size_t)(clusters ? clusters : 1) * 40u + 256u;
         md_gpu_addr_t old = v->bounds_mem;
@@ -1792,7 +1893,9 @@ static bool upload_tables(md_gpu_stream_t s, md_render_view_t v, const md_render
     for (uint32_t i = 0; i < f->batch_count; ++i) {
         const md_render_batch_t* b = &f->batches[i];
         md_gpu_addr_t xf = v->table[i].transforms, xp = v->table[i].transforms_prev;
+        const md_gpu_addr_t cs = v->table[i].coord_set, sd = v->table[i].set_delta;      /* the raster's (upload_tables) */
         fill_batch(&v->table[i], b, instance_count(b), xf, xp);
+        set_fields(&v->table[i], b, cs, sd);
         fade_bands(&v->table[i], b, f);
         gpu_batch_t* g = &v->table[i];
         g->work_offset         = work;
@@ -1820,7 +1923,7 @@ static bool upload_tables(md_gpu_stream_t s, md_render_view_t v, const md_render
         }
         work  += (uint32_t)batch_work(b);
         if (b->kind == MD_RENDER_SPLINES) swork += (uint32_t)batch_work(b);
-        cbase += g->cluster_count;
+        cbase += g->cluster_count * batch_sets(b);
         cwork += g->cluster_count * instance_count(b);
     }
     if (!joints_resolve(s, v, f)) return false;
@@ -2530,7 +2633,7 @@ static void store_raster_meta(md_render_view_t v, const md_render_frame_t* f) {
    1.7% (the raster kernels' registers) */
 static bool programs_use(md_render_ctx_t r, const md_render_frame_t* f) {
     uint32_t want = 0;
-    for (uint32_t i = 0; i < f->batch_count; ++i) if (f->batches[i].attr_offset) { want = 1; break; }
+    for (uint32_t i = 0; i < f->batch_count; ++i) if (f->batches[i].attr_offset || batch_sets(&f->batches[i]) > 1) { want = 1; break; }
     if (want == r->set_in_use) return true;
     r->sets[r->set_in_use] = r->prog;
     if (!r->have_set[want]) {
@@ -2689,7 +2792,7 @@ bool md_render_view_draw(md_gpu_stream_t s, md_render_view_t v, const md_render_
         gv.total_clusters     = 0;
         gv.total_cluster_work = 0;
         for (uint32_t i = 0; i < f->batch_count; ++i) {
-            gv.total_clusters     += batch_clusters(&f->batches[i]);
+            gv.total_clusters     += batch_clusters(&f->batches[i]) * batch_sets(&f->batches[i]);
             gv.total_cluster_work += batch_clusters(&f->batches[i]) * instance_count(&f->batches[i]);
         }
         gv.refit_mode = refit ? 0u : 1u;

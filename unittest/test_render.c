@@ -6978,6 +6978,66 @@ UTEST(render, attr_offset_per_instance) {
     f_close(&fx);
 }
 
+/* Instances over coordinate sets of their own (coord_set): two spheres, two instances without transforms, the second
+   reading its positions from a second set (and its attributes past the first's); each set's own bounds: with set 0
+   out of view, the second instance still drawn (by set 0's bounds it would be culled) */
+UTEST(render, coord_sets_per_instance) {
+    fix_t fx;
+    if (!f_open(&fx)) UTEST_SKIP(f_skip_reason());
+    const uint32_t W = 64, H = 16;
+    cam_t c = { .ortho = true, .half_h = 1.0f, .aspect = 4.0f, .n = 0.0f, .far_ = 100.0f };
+    float pos0[6] = { -3, 0, -10,  -1, 0, -10 };
+    float pos1[6] = {  1, 0, -10,   3, 0, -10 };
+    float away[6] = { -30, 0, -10,  -28, 0, -10 };
+    uint32_t colors[4] = { 0xFF0000FFu, 0xFF00FF00u, 0xFFFF0000u, 0xFF808080u };
+    uint32_t offs[2] = { 0, 2 };
+    uint32_t sets[2] = { 0, 1 };
+    md_render_batch_t b = {0};
+    b.key = 1; b.kind = MD_RENDER_SPHERES; b.count = 2; b.points.count = 2;
+    md_gpu_addr_t base[2] = { f_buf(&fx, pos0, sizeof(pos0)), f_buf(&fx, pos1, sizeof(pos1)) };
+    b.points.position = base[0];
+    b.points.attr_count = 4;
+    b.points.color = f_buf(&fx, colors, sizeof(colors));
+    b.style.spheres.radius_add = 0.5f;
+    float xf[32] = { 1,0,0,0, 0,1,0,0, 0,0,1,0, 0,0,0,1,   1,0,0,0, 0,1,0,0, 0,0,1,0, 0,0,0,1 };
+    b.transform = xf;
+    b.transform_count = 2;
+    b.attr_offset = f_buf(&fx, offs, sizeof(offs));
+    b.coord_set = sets;
+    b.coord_set_base = base;
+    b.coord_set_count = 2;
+    b.coord_set_bytes = sizeof(pos0);
+    md_render_frame_t f = frame_of(W, H, make_camera(&c), &b, 1);
+    uint32_t* col = malloc(W * H * 4);
+    #define AT(wx) col[(H / 2) * W + (uint32_t)(((wx) / 4.0 * 0.5 + 0.5) * W)]
+    ASSERT_TRUE(md_render_view_draw(fx.gfx, fx.view, &f, NULL));
+    ASSERT_TRUE(f_read(&fx, md_render_view_targets(fx.view).color, col, W * H * 4));
+    EXPECT_TRUE(near_rgba(colors[0], AT(-3.0)));
+    EXPECT_TRUE(near_rgba(colors[1], AT(-1.0)));
+    EXPECT_TRUE(near_rgba(colors[2], AT(1.0)));
+    EXPECT_TRUE(near_rgba(colors[3], AT(3.0)));
+
+    /* Set 0 out of view: the first instance gone, the second as it was */
+    base[0] = f_buf(&fx, away, sizeof(away));
+    b.points.position = base[0];
+    ASSERT_TRUE(md_render_view_draw(fx.gfx, fx.view, &f, NULL));
+    ASSERT_TRUE(f_read(&fx, md_render_view_targets(fx.view).color, col, W * H * 4));
+    EXPECT_FALSE(near_rgba(colors[0], AT(-3.0)));
+    EXPECT_FALSE(near_rgba(colors[1], AT(-1.0)));
+    EXPECT_TRUE(near_rgba(colors[2], AT(1.0)));
+    EXPECT_TRUE(near_rgba(colors[3], AT(3.0)));
+
+    /* Without the sets: both instances read set 0 (out of view): nothing */
+    b.coord_set_count = 0;
+    ASSERT_TRUE(md_render_view_draw(fx.gfx, fx.view, &f, NULL));
+    ASSERT_TRUE(f_read(&fx, md_render_view_targets(fx.view).color, col, W * H * 4));
+    EXPECT_FALSE(near_rgba(colors[2], AT(1.0)));
+    EXPECT_FALSE(near_rgba(colors[3], AT(3.0)));
+    #undef AT
+    free(col);
+    f_close(&fx);
+}
+
 UTEST(render, color_modes) {
     fix_t fx;
     if (!f_open(&fx)) UTEST_SKIP(f_skip_reason());
