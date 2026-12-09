@@ -922,10 +922,12 @@ void derive(uint3 tid : SV_DispatchThreadID) {
     if (a.der_cell != 0u) cell = cell_p(a.der_cell == 1u ? a.fpar0 : a.fpar1);
     for (uint d = tid.x; d < n; d += grid_threads(n)) {
         uint   o0  = a.der_offset[d], o1 = a.der_offset[d + 1u];
-        float3 ref = ld3(a.points, 4u * a.mixed_point[a.der_member[o0]]);
+        // members as atoms through mixed_point, or (a system without small molecules: none) as points
+        bool   mp  = a.mixed_point != nullptr;
+        float3 ref = ld3(a.points, 4u * (mp ? a.mixed_point[a.der_member[o0]] : a.der_member[o0]));
         float3 x = float3(0.0), v = float3(0.0);
         for (uint o = o0; o < o1; ++o) {
-            uint  p = a.mixed_point[a.der_member[o]];
+            uint  p = mp ? a.mixed_point[a.der_member[o]] : a.der_member[o];
             float w = asfloat(a.der_weight[o]);
             x += w * (ref + mi(cell, ld3(a.points, 4u * p) - ref));
             if (vel) {

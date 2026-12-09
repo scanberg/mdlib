@@ -398,7 +398,8 @@ typedef struct md_render_mol_topo_t {
        and the derived points find it where it is now (mixed_point). */
     uint32_t      derived_count;
     md_gpu_addr_t derived_offset;          /* internal: uint32 [derived_count + 1]     */
-    md_gpu_addr_t derived_member;          /* internal: uint32 per member, its atom;
+    md_gpu_addr_t derived_member;          /* internal: uint32 per member, its atom (its
+                                              point where there is no mixed_point);
                                               the first the reference                  */
     md_gpu_addr_t derived_weight;          /* internal: float per member               */
     md_gpu_addr_t derived_radius;          /* internal: float per derived point, the w
@@ -484,7 +485,8 @@ typedef struct md_render_mol_topo_t {
     uint32_t      kind_bond_count;
     md_gpu_addr_t mixed_point;             /* internal: atom -> point, valid for the
                                               static atoms and those of small molecules
-                                              with mixed bonds                          */
+                                              with mixed bonds; 0 without small
+                                              molecules (it never changes then)         */
     uint32_t      instance;                /* internal: md_render_mol_write's, one per
                                               write (a copy or frames made for another
                                               topology written at the same base are

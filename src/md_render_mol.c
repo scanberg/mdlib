@@ -1964,7 +1964,9 @@ bool md_render_mol_plan(md_render_mol_plan_t* out, const md_system_t* sys, const
     L.type_radius         = o; o = align256(o + ((uint64_t)sys->atom.type.count + 1) * 4u);
     L.atom_order          = o; o = align256(o + ((uint64_t)n_res + n_der + n_lp) * 4u);
     L.point_type          = o; o = align256(o + (uint64_t)n_res * 4u);
-    L.mixed_point         = o; o = align256(o + (uint64_t)n * 4u);
+    /* atom -> point, read where it changes with the regroups (small molecules); without them the derived points'
+       members are written as points, and there is none (H1N1: 53 MB, 4 B an atom) */
+    L.mixed_point         = small_mols ? o : 0; o = small_mols ? align256(o + (uint64_t)n * 4u) : o;
     const uint32_t rwords = (n + 31) / 32;
     L.resident            = res ? o : 0; o = res ? align256(o + (uint64_t)rwords * 8u) : o;
     L.atom_cluster_offset = o; o = align256(o + (uint64_t)(T->atom_cluster_count + 1) * 4u);
@@ -2039,7 +2041,7 @@ bool md_render_mol_plan(md_render_mol_plan_t* out, const md_system_t* sys, const
         uint32_t* pt = (uint32_t*)(img + L.point_type);
         for (uint32_t k = 0; k < n_res; ++k) pt[k] = sys->atom.type_idx ? (uint32_t)sys->atom.type_idx[order[k]] : 0u;
     }
-    memcpy(img + L.mixed_point, inv, (size_t)n * 4u);
+    if (small_mols) memcpy(img + L.mixed_point, inv, (size_t)n * 4u);
     if (res) {
         /* the resident atoms as bits, then each word's count of those before it */
         uint32_t* bits = (uint32_t*)(img + L.resident);
@@ -2113,7 +2115,11 @@ bool md_render_mol_plan(md_render_mol_plan_t* out, const md_system_t* sys, const
     }
     memcpy(img + L.derived_offset,    der.offset, ((size_t)n_der + 1u) * 4u);
     if (n_dmem) {
-        memcpy(img + L.derived_member, der.member, (size_t)n_dmem * 4u);
+        if (small_mols) memcpy(img + L.derived_member, der.member, (size_t)n_dmem * 4u);
+        else {                                          /* no mixed_point: the members' points (derive) */
+            uint32_t* dm = (uint32_t*)(img + L.derived_member);
+            for (uint32_t i = 0; i < n_dmem; ++i) dm[i] = inv[der.member[i]];
+        }
         memcpy(img + L.derived_weight, der.weight, (size_t)n_dmem * 4u);
     }
     if (n_der) memcpy(img + L.derived_radius, der.radius, (size_t)n_der * 4u);
@@ -2199,7 +2205,7 @@ bool md_render_mol_write(md_gpu_stream_t s, md_render_mol_topo_t* out, const md_
     out->type_radius         = base + plan->layout.type_radius;
     out->atom_order          = base + plan->layout.atom_order;
     out->point_type          = base + plan->layout.point_type;
-    out->mixed_point         = base + plan->layout.mixed_point;
+    out->mixed_point         = plan->layout.mixed_point ? base + plan->layout.mixed_point : 0;
     out->resident            = plan->layout.resident ? base + plan->layout.resident : 0;
     out->regroups            = base + plan->layout.regroups;
     out->atom_cluster_offset = base + plan->layout.atom_cluster_offset;
