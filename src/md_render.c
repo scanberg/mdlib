@@ -1156,19 +1156,47 @@ static uint32_t batch_clusters(const md_render_batch_t* b) {
 /* Two batches whose cluster bounds are the same refit: the same points,
    index, clusters, visibility, state and style; not the same key, ids (unless
    they are what is visible), velocities, colours or instances */
-static bool bounds_shared(const md_render_batch_t* a, const md_render_batch_t* b) {
-    md_render_batch_t x, y;
-    canonical_geometry(&x, a);
-    canonical_geometry(&y, b);
-    x.key = y.key = 0;
-    if (!x.id_visible[0] && !x.id_visible[1]) x.id = 0;
-    if (!y.id_visible[0] && !y.id_visible[1]) y.id = 0;
-    x.points.velocity = y.points.velocity = 0;
-    x.color.transparency = y.color.transparency = 0.0f;     /* nor on where the elements go */
-    x.points.velocity_stride = y.points.velocity_stride = 0;
-    memset(&x.fade, 0, sizeof(x.fade));                     /* the bounds do not depend on it */
-    memset(&y.fade, 0, sizeof(y.fade));
-    return memcmp(&x, &y, sizeof(x)) == 0;
+static void bounds_canonical(md_render_batch_t* x, const md_render_batch_t* a) {
+    canonical_geometry(x, a);
+    x->key = 0;
+    if (!x->id_visible[0] && !x->id_visible[1]) x->id = 0;
+    x->points.velocity = 0;
+    x->color.transparency = 0.0f;                           /* nor on where the elements go */
+    x->points.velocity_stride = 0;
+    memset(&x->fade, 0, sizeof(x->fade));                   /* the bounds do not depend on it */
+}
+
+/* Each batch's first batch of the frame with the same cluster bounds (bounds_canonical equal), itself for the first,
+   by a hash of the canonical form: frames of many batches (one per template and part) without comparing each pair */
+static bool bounds_owners(md_allocator_i* a, uint32_t* owner, const md_render_frame_t* f) {
+    const uint32_t n = f->batch_count;
+    uint32_t cap = 16;
+    while (cap < 2u * n) cap <<= 1;
+    md_render_batch_t* canon = md_alloc(a, (size_t)(n ? n : 1) * sizeof(md_render_batch_t));
+    uint32_t* slot = md_alloc(a, cap * sizeof(uint32_t));
+    uint64_t* hash = md_alloc(a, (size_t)(n ? n : 1) * sizeof(uint64_t));
+    const bool ok = canon && slot && hash;
+    for (uint32_t k = 0; ok && k < cap; ++k) slot[k] = UINT32_MAX;
+    for (uint32_t i = 0; ok && i < n; ++i) {
+        owner[i] = i;
+        if (!batch_clusters(&f->batches[i])) continue;
+        bounds_canonical(&canon[i], &f->batches[i]);
+        const uint8_t* p = (const uint8_t*)&canon[i];
+        uint64_t h = 1469598103934665603ull;
+        for (size_t k = 0; k < sizeof(md_render_batch_t); ++k) h = (h ^ p[k]) * 1099511628211ull;
+        hash[i] = h;
+        uint32_t k = (uint32_t)(h ^ (h >> 32)) & (cap - 1);
+        for (;;) {
+            const uint32_t j = slot[k];
+            if (j == UINT32_MAX) { slot[k] = i; break; }
+            if (hash[j] == h && memcmp(&canon[j], &canon[i], sizeof(md_render_batch_t)) == 0) { owner[i] = j; break; }
+            k = (k + 1) & (cap - 1);
+        }
+    }
+    if (canon) md_free(a, canon, (size_t)(n ? n : 1) * sizeof(md_render_batch_t));
+    if (slot)  md_free(a, slot, cap * sizeof(uint32_t));
+    if (hash)  md_free(a, hash, (size_t)(n ? n : 1) * sizeof(uint64_t));
+    return ok;
 }
 
 static bool ensure_batch_cap(md_render_view_t v, uint32_t n) {
@@ -1701,6 +1729,8 @@ static bool upload_tables(md_gpu_stream_t s, md_render_view_t v, const md_render
         if (!v->zero || !md_gpu_memset(s, v->zero, 0, 256)) return false;
     }
     uint32_t work = 0, cbase = 0, cwork = 0, swork = 0;
+    uint32_t* bowner = v->xform_owner;          /* scratch: the batches' owners of their bounds */
+    if (!bounds_owners(v->r->alloc, bowner, f)) return false;
     for (uint32_t i = 0; i < f->batch_count; ++i) {
         const md_render_batch_t* b = &f->batches[i];
         md_gpu_addr_t xf = v->table[i].transforms, xp = v->table[i].transforms_prev;
@@ -1724,13 +1754,11 @@ static bool upload_tables(md_gpu_stream_t s, md_render_view_t v, const md_render
         g->cluster_work_offset = cwork;
         g->bounds              = v->bounds_mem + (md_gpu_addr_t)cbase * 32u;
         g->cstate              = cstate_base + (md_gpu_addr_t)cbase * 8u;
-        for (uint32_t j = 0; j < i; ++j) {
-            if (g->cluster_count && bounds_shared(b, &f->batches[j])) {
-                g->bounds = v->table[j].bounds;
-                g->cstate = v->table[j].cstate;
-                g->flags |= F_SHARED;
-                break;
-            }
+        if (g->cluster_count && bowner[i] != i) {
+            const uint32_t j = bowner[i];
+            g->bounds = v->table[j].bounds;
+            g->cstate = v->table[j].cstate;
+            g->flags |= F_SHARED;
         }
         work  += (uint32_t)batch_work(b);
         if (b->kind == MD_RENDER_SPLINES) swork += (uint32_t)batch_work(b);
