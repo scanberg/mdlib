@@ -1076,6 +1076,83 @@ UTEST(render, spline_subsampling_culling_changes_nothing) {
     f_close(&fx);
 }
 
+/* Subsampled splines change stride without a step (spl_ctl_pos's blend): a
+   camera held, the subsampling's threshold swept from 1 to 16 px in steps of
+   1%, every cluster's level rising through its strides. Each step's pixels
+   that change, of depth or coverage, with the blend and without (raster probe
+   16): without, a step where a cluster's stride changes moves its curve at
+   once; with, the curve moves a little at each step. (40 ribbons of 64
+   points about 2 px apart, 7700 px covered: at most 449 px changed a step
+   without the blend, mean 53; with it at most 81, mean 23.) */
+UTEST(render, spline_subsampling_blends) {
+    fix_t fx;
+    if (!f_open(&fx)) UTEST_SKIP(f_skip_reason());
+    const uint32_t W = 200, H = 150;
+    cam_t c = { .tan_half = 0.6f, .aspect = (float)W / H, .n = 0.1f };
+    enum { CH = 40, PER = 64, N = CH * PER };      /* points about 2 px apart: the sweep takes each cluster through strides 1 to 8 */
+    float* pos = malloc(N * 12);
+    float* axis = malloc(N * 16);
+    float* profile = malloc(N * 16);
+    uint32_t* index = malloc(N * 4);
+    for (int ch = 0; ch < CH; ++ch) {
+        for (int k = 0; k < PER; ++k) {
+            const int i = ch * PER + k;
+            const float u = (float)k / (PER - 1);
+            pos[3 * i + 0] = -5.0f + 10.0f * u;
+            pos[3 * i + 1] = -4.0f + 0.2f * ch + 0.08f * sinf(30.0f * u + ch);
+            pos[3 * i + 2] = -10.0f - 0.04f * ch + 0.1f * cosf(23.0f * u);
+            axis[4 * i + 0] = 0.0f; axis[4 * i + 1] = 1.0f; axis[4 * i + 2] = 0.0f; axis[4 * i + 3] = 0.0f;
+            profile[4 * i + 0] = profile[4 * i + 1] = 0.05f;
+            profile[4 * i + 2] = profile[4 * i + 3] = 0.02f;
+            index[i] = (uint32_t)i | (k == 0 ? MD_RENDER_SPLINE_FIRST : 0u) | (k == PER - 1 ? MD_RENDER_SPLINE_LAST : 0u);
+        }
+    }
+    md_render_batch_t b = {0};
+    b.key = 33; b.kind = MD_RENDER_SPLINES; b.count = N; b.points.count = N;
+    b.points.position = f_buf(&fx, pos, N * 12);
+    b.index = f_buf(&fx, index, N * 4);
+    b.style.splines.axis    = f_buf(&fx, axis, N * 16);
+    b.style.splines.profile = f_buf(&fx, profile, N * 16);
+    free(pos); free(axis); free(profile); free(index);
+    md_render_frame_t f = frame_of(W, H, make_camera(&c), &b, 1);
+    float* d0 = malloc(W * H * 4);
+    float* d1 = malloc(W * H * 4);
+    int worst[2] = {0, 0};
+    double mean[2] = {0, 0};
+    const int steps = 280;                          /* 1 to 16 px */
+    for (int blend = 0; blend < 2; ++blend) {
+        md_render_debug_raster_probe(blend ? 0u : 16u);
+        for (int k = 0; k <= steps; ++k) {
+            md_render_debug_spline_stride(powf(1.01f, (float)k));
+            for (int r = 0; r < 2; ++r) {              /* the second: its lists as the first asked */
+                f.content[MD_RENDER_CONTENT_GEOMETRY]++;
+                ASSERT_TRUE(md_render_view_draw(fx.gfx, fx.view, &f, NULL));
+                md_gpu_stream_sync(fx.gfx);
+            }
+            ASSERT_TRUE(f_read(&fx, md_render_view_targets(fx.view).depth, d1, W * H * 4));
+            if (k > 0) {
+                int changed = 0;
+                for (uint32_t i = 0; i < W * H; ++i) {
+                    const bool cov0 = d0[i] > 0.0f, cov1 = d1[i] > 0.0f;
+                    if (cov0 != cov1 || (cov0 && fabsf(d0[i] - d1[i]) > 1e-3f * d0[i])) changed++;
+                }
+                if (changed > worst[blend]) worst[blend] = changed;
+                mean[blend] += changed;
+            }
+            float* t = d0; d0 = d1; d1 = t;
+        }
+        mean[blend] /= steps;
+    }
+    md_render_debug_raster_probe(0u);
+    md_render_debug_spline_stride(-1.0f);
+    free(d0); free(d1);
+    printf("    pixels changed a step of 1%% (of %u): without the blend at most %d (mean %.1f), with it at most %d (mean %.1f)\n",
+           W * H, worst[0], mean[0], worst[1], mean[1]);
+    EXPECT_GT(worst[0], 0);
+    EXPECT_LT(worst[1] * 3, worst[0]);              /* the blend: no step where a stride changes */
+    f_close(&fx);
+}
+
 UTEST(render, spline_curves_match_the_sweep) {
     fix_t fx;
     if (!f_open(&fx)) UTEST_SKIP(f_skip_reason());
