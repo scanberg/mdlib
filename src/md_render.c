@@ -1870,7 +1870,18 @@ static bool ensure_lists(md_gpu_stream_t s, md_render_view_t v, const uint64_t w
     mx[L_HW2B] = mx[L_HW2];
     size_t need = 0;
     for (int i = 0; i < L_COUNT; ++i) need += (size_t)align_addr((sizes[i] + 1) * esize[i]);
-    if (!gpu_realloc(s, &v->list_mem, &v->list_mem_cap, need)) return false;
+    /* The lists' sizes have their headroom already (list_cap_for): their memory an eighth past them when it grows
+       (their sizes creep up as a view turns: a reallocation each step would rebuild the state lists each time), and
+       again when they need under half of it (a smaller scene, or a larger one gone). gpu_realloc's half again held
+       H1N1's 147 MB of lists in 220 MB, its cartoon's 252 in 378. */
+    const size_t list_min = 4096;
+    if (!v->list_mem || need > v->list_mem_cap || (2u * need < v->list_mem_cap && v->list_mem_cap > list_min)) {
+        if (v->list_mem) md_gpu_free(s, v->list_mem);
+        const size_t cap = need + need / 8u > list_min ? need + need / 8u : list_min;
+        v->list_mem     = md_gpu_malloc(s, MD_GPU_MEM_DEVICE, cap).gpu;
+        v->list_mem_cap = v->list_mem ? cap : 0;
+        if (!v->list_mem) return false;
+    }
     gpu_lists_t l;
     memset(&l, 0, sizeof(l));
     uint32_t caps[L_COUNT];
