@@ -53,7 +53,8 @@ void md_render_debug_spline_stride(float px);
    vertex stage and the fill cost); the compute raster 2 draws no pixels (its
    elements culled, tested and set up), 4 tests its pixels but writes none
    (no atomics), 8 does nothing of raster_clusters' in phase 2 (the retests
-   and the new) */
+   and the new), 16 leaves out the splines' blend toward their next stride
+   (spl_ctl_pos: a pop where a cluster's stride changes) */
 void md_render_debug_raster_probe(uint32_t mode);
 /* Every cull list sized from this many entries up (as its counts ask), in
    place of the worst case below a floor of the target's pixels: their
