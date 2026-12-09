@@ -178,7 +178,7 @@ typedef struct gpu_batch_t {
     uint32_t      _opad0, _opad1;
     md_gpu_addr_t joint_bits;                                     /* SPHERES joints: a bit per sphere x instance, its stick's round end drawn */
     uint32_t      joint_slot;                                     /* CAPSULES: their joints' batch + 1; SPHERES: 1, joints (joint_bits) */
-    uint32_t      _jpad;
+    uint32_t      spl_base;                                       /* SPLINES: its parts' first entry in Lists.smap (of the splines' work) */
 } gpu_batch_t;
 _Static_assert(sizeof(gpu_batch_t) == 432, "Batch mirror");
 
@@ -227,6 +227,7 @@ typedef struct gpu_lists_t {
     md_gpu_addr_t vin_n, vout_n;    /* their counts, each followed by a grid of a thread an entry (uint4) */
     uint32_t      vis_cap, _vpad;   /* entries vin and vout each hold */
     md_gpu_addr_t sbits;            /* a uint per cluster work item: a spline cluster's stride this raster (md_render.slang, spl_kept) */
+    md_gpu_addr_t smap;             /* a uint2 per spline part: its record + 1 this raster and its kept neighbours (spline_records) */
     md_gpu_addr_t caps;             /* uint32 [L_COUNT]: the entries each list holds (after this in lists_buf);
                                        an append past them is lost, its count kept */
 } gpu_lists_t;
@@ -695,6 +696,8 @@ struct md_render_view {
     uint32_t            kbuf_k;            /* of the last raster; 0: none */
     bool                kbuf_split;        /* by the two-pass fallback */
     md_gpu_addr_t       bounds_mem;        /* per cluster: 2 float4 bounds, 1 uint state */
+    md_gpu_addr_t       smap_mem;          /* per spline part (elements times instances): its record and kept neighbours (Lists.smap) */
+    size_t              smap_cap;
     size_t              bounds_cap;
     bool                bounds_valid;      /* of the last raster's geometry   */
     bool                state_lists_ok;    /* hold the current state bits     */
@@ -779,6 +782,7 @@ void md_render_view_destroy(md_gpu_stream_t s, md_render_view_t v) {
     if (v->xform_buf) md_gpu_free(s, v->xform_buf);
     if (v->lists_buf) md_gpu_free(s, v->lists_buf);
     if (v->bounds_mem) md_gpu_free(s, v->bounds_mem);
+    if (v->smap_mem) md_gpu_free(s, v->smap_mem);
     if (v->list_mem)  md_gpu_free(s, v->list_mem);
     if (v->sect_mem)  md_gpu_free(s, v->sect_mem);
     if (v->counters)  md_gpu_free(s, v->counters);
@@ -1612,7 +1616,7 @@ static bool upload_tables(md_gpu_stream_t s, md_render_view_t v, const md_render
         v->zero = md_gpu_malloc(s, MD_GPU_MEM_DEVICE, 256).gpu;
         if (!v->zero || !md_gpu_memset(s, v->zero, 0, 256)) return false;
     }
-    uint32_t work = 0, cbase = 0, cwork = 0;
+    uint32_t work = 0, cbase = 0, cwork = 0, swork = 0;
     for (uint32_t i = 0; i < f->batch_count; ++i) {
         const md_render_batch_t* b = &f->batches[i];
         md_gpu_addr_t xf = v->table[i].transforms, xp = v->table[i].transforms_prev;
@@ -1620,6 +1624,7 @@ static bool upload_tables(md_gpu_stream_t s, md_render_view_t v, const md_render
         fade_bands(&v->table[i], b, f);
         gpu_batch_t* g = &v->table[i];
         g->work_offset         = work;
+        g->spl_base            = swork;
         g->group               = 0xFFFFFFFFu;       /* none: every fragment a layer; else the first batch of its group */
         if (b->color.group && g->opacity < 1.0f) {
             g->group = i;
@@ -1644,10 +1649,13 @@ static bool upload_tables(md_gpu_stream_t s, md_render_view_t v, const md_render
             }
         }
         work  += (uint32_t)batch_work(b);
+        if (b->kind == MD_RENDER_SPLINES) swork += (uint32_t)batch_work(b);
         cbase += g->cluster_count;
         cwork += g->cluster_count * instance_count(b);
     }
     if (!joints_resolve(s, v, f)) return false;
+    /* the spline parts' records and kept neighbours, for the resolve (spline_records writes them; it checks them) */
+    if (!gpu_realloc(s, &v->smap_mem, &v->smap_cap, (size_t)(swork + 1u) * 8u)) return false;
     size_t cap = (size_t)v->batch_buf_cap * sizeof(gpu_batch_t);
     size_t need = (size_t)(f->batch_count ? f->batch_count : 1) * sizeof(gpu_batch_t);
     if (!gpu_realloc(s, &v->batch_buf, &cap, need)) return false;
@@ -1862,6 +1870,7 @@ static bool ensure_lists(md_gpu_stream_t s, md_render_view_t v, const uint64_t w
         const md_gpu_addr_t lb   = la + align_addr(((md_gpu_addr_t)v->vis_cap + 1u) * 48u);
         l.vbits   = bits;
         l.sbits   = sb;
+        l.smap    = v->smap_mem;
         l.vin     = v->vis_parity ? lb : la;
         l.vout    = v->vis_parity ? la : lb;
         l.vin_n   = v->vis_mem + (v->vis_parity ? 16u : 0u);

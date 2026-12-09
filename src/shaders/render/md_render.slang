@@ -206,7 +206,7 @@ struct BatchData {
     uint    _opad1;
     uint*   joint_bits;         // SPHERES joints: a bit per sphere x instance, a capsule's round end drawn there (joints)
     uint    joint_slot;         // CAPSULES: their joints' batch + 1 (0: none); SPHERES: 1, joints
-    uint    _jpad;
+    uint    spl_base;           // SPLINES: its parts' first entry in Lists.smap
 };
 
 // A batch as the kernels and stages take it: its record's address, each field
@@ -292,7 +292,7 @@ struct Batch {
     property uint _opad1 { get { return p->_opad1; } }
     property uint* joint_bits { get { return p->joint_bits; } }
     property uint joint_slot { get { return p->joint_slot; } }
-    property uint _jpad { get { return p->_jpad; } }
+    property uint spl_base { get { return p->spl_base; } }
 };
 Batch batch_at(BatchData* t, uint i) { Batch b; b.p = t + i; b.kind_ = b.p->kind; b.count_ = b.p->count; b.flags_ = b.p->flags; return b; }
 
@@ -360,6 +360,7 @@ struct ListsData {
     uint      vis_cap;          // entries vin and vout each hold
     uint      _vpad;
     uint*     sbits;            // a spline cluster work item's stride this raster (spl_kept; cull_clusters writes it)
+    uint2*    smap;             // a spline part's record + 1 this raster and its kept neighbours (spline_records; the resolve)
     uint*     caps;             // entries each list holds (L_*): an append past it goes to its spare entry at caps[i]
                                 // (every list has one) and is lost, its count kept (md_render.c sizes the next from it)
 };
@@ -412,6 +413,7 @@ struct Lists {
     property uint* vout_n { get { return p->vout_n; } }
     property uint vis_cap { get { return p->vis_cap; } }
     property uint* sbits { get { return p->sbits; } }
+    property uint2* smap { get { return p->smap; } }
     uint cap(uint i) { return p->caps[i]; }
     // the index an append writes at: its own, or past the list's end its spare entry
     uint at(uint i, uint k) { return min(k, p->caps[i]); }
@@ -1215,6 +1217,7 @@ struct SplinePart {
                                 // a joint without a cap the mean of the two
                                 // parts' (spline_frame's tilt, continuous)
     uint   caps;                // 1: a cap at u0, 2: at u1
+    uint   nb;                  // its neighbours' elements (spl_pack_nb; not in its record)
 };
 
 float3 spline_axis_of(Batch b, uint e) {
@@ -1253,7 +1256,15 @@ struct SplineCtl {
     bool   hp, hn, hpp, hnn;            // e - 1, e + 1, e - 2, e + 2 are of the spline
     uint   im, ip;                      // the index entries of e - 1, e + 1 (0 past an end)
     uint   em, ep, emm, epp;            // the neighbours' elements: e - 1, e + 1, e - 2, e + 2, or the kept ones (spl_kept)
+    uint   nb;                          // those and the third on either side, packed (spl_pack_nb)
 };
+
+// A part's neighbours (their elements, the third ones for F_SPL_THROUGH), 5 bits each as their distance from e:
+// before 0..14, after 15..29. With its cluster's ends kept a kept neighbour is at most 8 points on, the third 24.
+uint spl_pack_nb(uint e, uint em, uint emm, uint em3, uint ep, uint epp, uint ep3) {
+    return min(e - em, 31u) | (min(e - emm, 31u) << 5) | (min(e - em3, 31u) << 10) |
+           (min(ep - e, 31u) << 15) | (min(epp - e, 31u) << 20) | (min(ep3 - e, 31u) << 25);
+}
 
 // Splines subsampled (ViewData.spl_stride_px > 0, md_render_debug_spline_stride): each cluster of a spline
 // batch has a stride this raster, 1, 2, 4 or 8, the largest that keeps its control points at most spl_stride_px
@@ -1328,19 +1339,39 @@ float3 spline_ctl_pos(Batch b, uint i, float vdt) {
 SplineCtl spline_controls(Batch b, uint e, uint ie) { return spline_controls_at(0u, false, b, e, ie, 0.0); }
 
 // The control points of e's part, as they were vdt ago (spline_ctl_pos)
+// The part's neighbours: e +- 1, 2 (and 3, F_SPL_THROUGH), or the kept ones (spl_step, st), packed (spl_pack_nb)
+uint spline_neighbours(uint inst, bool st, Batch b, uint e, uint ie) {
+    bool hp = (ie & SPLINE_FIRST) == 0u, hn = (ie & SPLINE_LAST) == 0u;
+    uint em  = hp ? spl_step(b, inst, st, e, false) : e;
+    uint ep  = hn ? spl_step(b, inst, st, e, true) : e;
+    bool hpp = hp && (b.index[em] & SPLINE_FIRST) == 0u;
+    bool hnn = hn && (b.index[ep] & SPLINE_LAST) == 0u;
+    uint emm = hpp ? spl_step(b, inst, st, em, false) : em;
+    uint epp = hnn ? spl_step(b, inst, st, ep, true) : ep;
+    bool thr = (b.flags & F_SPL_THROUGH) != 0u;
+    uint em3 = thr && hpp && (b.index[emm] & SPLINE_FIRST) == 0u ? spl_step(b, inst, st, emm, false) : emm;
+    uint ep3 = thr && hnn && (b.index[epp] & SPLINE_LAST) == 0u ? spl_step(b, inst, st, epp, true) : epp;
+    return spl_pack_nb(e, em, emm, em3, ep, epp, ep3);
+}
 SplineCtl spline_controls_at(uint inst, bool st, Batch b, uint e, uint ie, float vdt) {
+    return spline_controls_nb(b, e, ie, vdt, spline_neighbours(inst, st, b, e, ie));
+}
+// The controls of the part of e from its neighbours as spline_neighbours gives them (or as a record of it kept them)
+SplineCtl spline_controls_nb(Batch b, uint e, uint ie, float vdt, uint nb) {
     SplineCtl k;
+    k.nb = nb;
     k.hp = (ie & SPLINE_FIRST) == 0u;
     k.hn = (ie & SPLINE_LAST) == 0u;
     k.im = 0u; k.ip = 0u;
-    k.em = k.hp ? spl_step(b, inst, st, e, false) : e;
-    k.ep = k.hn ? spl_step(b, inst, st, e, true) : e;
+    k.em  = e - (nb & 31u);
+    k.emm = e - ((nb >> 5) & 31u);
+    k.ep  = e + ((nb >> 15) & 31u);
+    k.epp = e + ((nb >> 20) & 31u);
+    uint em3 = e - ((nb >> 10) & 31u), ep3 = e + ((nb >> 25) & 31u);
     if (k.hp) k.im = b.index[k.em];
     if (k.hn) k.ip = b.index[k.ep];
     k.hpp = k.hp && (k.im & SPLINE_FIRST) == 0u;
     k.hnn = k.hn && (k.ip & SPLINE_LAST) == 0u;
-    k.emm = k.hpp ? spl_step(b, inst, st, k.em, false) : k.em;
-    k.epp = k.hnn ? spl_step(b, inst, st, k.ep, true) : k.ep;
     uint imm = 0u, ipp = 0u;
     if (k.hpp) imm = b.index[k.emm];
     if (k.hnn) ipp = b.index[k.epp];
@@ -1358,8 +1389,8 @@ SplineCtl spline_controls_at(uint inst, bool st, Batch b, uint e, uint ie, float
         bool   hppp = k.hpp && (imm & SPLINE_FIRST) == 0u;
         bool   hnnn = k.hnn && (ipp & SPLINE_LAST) == 0u;
         float3 m3 = float3(0.0), n3 = float3(0.0);
-        if (hppp) m3 = spline_ctl_pos(b, b.index[spl_step(b, inst, st, k.emm, false)] & SPLINE_POINT, vdt);
-        if (hnnn) n3 = spline_ctl_pos(b, b.index[spl_step(b, inst, st, k.epp, true)] & SPLINE_POINT, vdt);
+        if (hppp) m3 = spline_ctl_pos(b, b.index[em3] & SPLINE_POINT, vdt);
+        if (hnnn) n3 = spline_ctl_pos(b, b.index[ep3] & SPLINE_POINT, vdt);
         float3 c2 = (k.hp && k.hn)  ? (8.0 * k.p2 - k.p1 - k.p3) / 6.0 : k.p2;
         float3 c1 = (k.hp && k.hpp) ? (8.0 * k.p1 - k.p0 - k.p2) / 6.0 : k.p1;
         float3 c3 = (k.hn && k.hnn) ? (8.0 * k.p3 - k.p2 - k.p4) / 6.0 : k.p3;
@@ -1381,7 +1412,7 @@ SplinePart spline_part(ViewData v, Batch b, uint inst, uint e, bool fade) {
     sp.ok = false;
     sp.p0 = sp.p1 = sp.p2 = sp.p3 = sp.p4 = float3(0.0);
     sp.w0 = sp.w1 = sp.w2 = sp.w3 = sp.w4 = float3(0.0);
-    sp.u0 = sp.u1 = 0.0; sp.a0 = sp.a1 = 0.0; sp.r0 = sp.r1 = 0.0; sp.ru0 = sp.ru1 = 0.0; sp.caps = 0u;
+    sp.u0 = sp.u1 = 0.0; sp.a0 = sp.a1 = 0.0; sp.r0 = sp.r1 = 0.0; sp.ru0 = sp.ru1 = 0.0; sp.caps = 0u; sp.nb = 0u;
     uint ie = b.index[e];
     bool hp = (ie & SPLINE_FIRST) == 0u;
     bool hn = (ie & SPLINE_LAST) == 0u;
@@ -1389,6 +1420,7 @@ SplinePart spline_part(ViewData v, Batch b, uint inst, uint e, bool fade) {
     Mat  T = load_transform(b.transforms, inst);
     Mat  V = M(v, view);
     SplineCtl k = spline_controls_at(inst, spl_strided(v, b), b, e, ie, 0.0);
+    sp.nb = k.nb;
     uint im = k.im, ip = k.ip;
     bool hpp = k.hpp, hnn = k.hnn;
     float s = length(T.c0.xyz);
@@ -2390,6 +2422,7 @@ SplinePart spline_record_part(Lists L, uint i) {
     q = r[11]; sp.w2 = q.xyz; sp.ru1 = q.w;
     q = r[12]; sp.w3 = q.xyz; sp.caps = asuint(q.w);
     q = r[13]; sp.w4 = q.xyz; sp.ok   = asuint(q.w) != 0u;
+    sp.nb = 0u;                         // in Lists.smap, not here
     return sp;
 }
 
@@ -3926,6 +3959,8 @@ void spline_records(uint3 tid : SV_DispatchThreadID, uint gi : SV_GroupIndex) {
             uint       sl[8], sxy[16];
             SplineBox  bx = spline_box(sp, n, sl, sxy);
             spline_record_write(L, i, bx, sl, sxy, n, g.st, sp);
+            // the resolve finds it, and its neighbours, by its element (spl_resolve_part)
+            if (spl_strided(v, b)) L.smap[b.spl_base + el.inst * b.count + el.e] = uint2(i + 1u, sp.nb);
             // the frames at its pieces' ends, where the buffer holds them (C_SECT counts the asked: md_render.c
             // grows the buffer to the count of a frame before); r[3].w: the first, ~0 for none
             // (spline_sections makes them, a thread each: here each slot's owner, in its first float4's w, ~0 for
@@ -5867,17 +5902,39 @@ Hit eval_hit<let SPL : int>(ViewData v, BatchData* batches, uint2 idv, float2 pi
         h.color  = attr_color(b, ai.x) * ws.x + attr_color(b, ai.y) * ws.y + attr_color(b, ai.z) * ws.z;
         h.valid  = true;
     } else if ((SPL == 1 || SPL == 2) && b.kind == KIND_SPLINES) {
+        // Subsampled (spl_kept): the record the raster drew the part from, and its kept neighbours, from the map
+        // spline_records wrote (checked: an entry of an earlier raster may be there), rather than the part made
+        // again and its neighbours walked to, per pixel. Else (the pick, none in the map) the part made again.
+        bool rec = false;
+        uint ri = 0u, rnb = 0u;
+        if (spl_strided(v, b)) {
+            Lists L  = lists_at(MD_ARGS.lists);
+            uint2 sm = L.smap[b.spl_base + h.instance * b.count + h.element];
+            uint  nr = min(L.counters[C_HWS1] + L.counters[C_HWS2], L.cap(L_HW2));
+            ri  = sm.x - 1u;
+            rec = sm.x != 0u && ri < nr && L.hw2[ri] == b.work_offset + h.instance * b.count + h.element;
+            rnb = sm.y;
+        }
         if (SPL == 2) {
             h.p_view = unproject(M(v, inv_proj), pixel_ndc(v, pix), zd);
             h.n_view = float3(0.0, 0.0, 1.0);
         } else {
             // the part again, cut as the raster cut it (its bounds give the pieces;
             // not through spline_geo, which crashed lavapipe's pick kernel)
-            SplinePart sp = spline_part(v, b, h.instance, h.element, true);
-            Geo        g;
-            g.ok = true; g.faded = false; g.kind = 1u; g.st = 0u; g.rr = float2(0.0);
-            spline_bounds(sp, g.a, g.b, g.r);                // as element_geo: the same pieces
-            SplineHit  sh = spline_hit(r, sp, spline_pieces(v, sp, g));
+            SplinePart sp;
+            uint       np;
+            if (rec) {
+                Lists L = lists_at(MD_ARGS.lists);
+                sp = spline_record_part(L, ri);
+                np = asuint(L.hw2b[SPLINE_RECORD * ri].w);  // its pieces, as the raster cut it
+            } else {
+                sp = spline_part(v, b, h.instance, h.element, true);
+                Geo g;
+                g.ok = true; g.faded = false; g.kind = 1u; g.st = 0u; g.rr = float2(0.0);
+                spline_bounds(sp, g.a, g.b, g.r);            // as element_geo: the same pieces
+                np = spline_pieces(v, sp, g);
+            }
+            SplineHit  sh = spline_hit(r, sp, np);
             if (sh.t < 0.0) {                               // a rounding miss at the silhouette: the nearest point to its control point
                 sh.t = max(dot(sp.p2 - r.o, r.d), 0.0);
                 sh.n = -r.d;
@@ -5890,10 +5947,12 @@ Hit eval_hit<let SPL : int>(ViewData v, BatchData* batches, uint2 idv, float2 pi
         // part (its control point's) cut steps into the motion at the joints
         uint       ie  = b.index[h.element];
         uint       pi  = ie & SPLINE_POINT;
-        SplinePart sv  = spline_part(v, b, h.instance, h.element, false);
+        // (the record's centre is the part's without the fade: its widths alone differ)
+        SplinePart sv  = rec ? spline_record_part(lists_at(MD_ARGS.lists), ri) : spline_part(v, b, h.instance, h.element, false);
         float      u   = sv.ok ? spline_nearest_u(sv, h.p_view) : 0.0;
-        SplineCtl  kc  = spline_controls_at(h.instance, spl_strided(v, b), b, h.element, ie, 0.0);
-        SplineCtl  kp  = spline_controls_at(h.instance, spl_strided(v, b), b, h.element, ie, v.dt);
+        uint       nb  = rec ? rnb : spline_neighbours(h.instance, spl_strided(v, b), b, h.element, ie);
+        SplineCtl  kc  = spline_controls_nb(b, h.element, ie, 0.0, nb);
+        SplineCtl  kp  = spline_controls_nb(b, h.element, ie, v.dt, nb);
         SplinePart lc  = sv, lp = sv;
         lc.p0 = kc.p0; lc.p1 = kc.p1; lc.p2 = kc.p2; lc.p3 = kc.p3; lc.p4 = kc.p4;
         lp.p0 = kp.p0; lp.p1 = kp.p1; lp.p2 = kp.p2; lp.p3 = kp.p3; lp.p4 = kp.p4;
