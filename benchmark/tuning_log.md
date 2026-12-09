@@ -175,3 +175,19 @@ resolve_heavy 1.63 -> 0.40 ms at 8 px (spline_records +0.07 ms).
 Open: the handover when a cluster's stride changes (popping); the threshold's meaning (a quarter of the
 longest part's box: compact shapes subsample more than their points' spacing); the API (a style, not a debug
 switch); the walk is left in the cull, the records and the state lists' draws (once a part, not per pixel).
+
+## Splines: the default, the blend, the overflow (4fda6d40 .. 51dcc6c6)
+
+- The blend (4fda6d40): a cluster's level is continuous; its control points move toward the next stride's
+  subdivision (dropped ones on their neighbours' midpoints, kept ones at (prev + 6 q + next) / 8), so at blend 1 the
+  curve is the next stride's. Its profile likewise (51dcc6c6). render.spline_subsampling_blends (the threshold swept
+  1 to 16 px, ribbons stepping between wide and narrow): pixels changed a step at most 482 without the blend, 196
+  with the points', 133 with the profile's too.
+- The default (6f008c37): 8 px with the blend looks as 4 px without it (Robin, a high-resolution screen). H1N1:
+  all cartoon 22.7 ms with 638k parts lost to the cap -> 18.9 ms, none lost; lipids spacefill + proteins cartoon
+  25.2 -> 17.4 ms (17.65 with the profile's blend).
+- The overflow (6522311b): spline parts past the records' list (256 MB) drawn from a list without records
+  (hw2x, made again in their fragments), not lost; a list at its most and short logged once. All cartoon,
+  unsubsampled: 1.47M parts drawn, 51.6 ms (22.7 with 638k lost).
+- Tests that check the full curve exact at a distance turn the subsampling off while they run:
+  far_from_the_eye, mol_cartoon_backbone, spline_straight_parts.
