@@ -4579,6 +4579,8 @@ static void far_poly(float (*q)[3], int n, double cx, double cy, double cz, doub
 UTEST(render, far_from_the_eye) {
     fix_t fx;
     if (!f_open(&fx)) UTEST_SKIP(f_skip_reason());
+    /* the full curve, exact at any distance: the splines' subsampling (a level of detail, md_render_debug_spline_stride) off */
+    md_render_debug_spline_stride(0.0f);
 
     /* A 4 x 3 grid of spheres 6000 A away, filling a view 4.8 A high */
     {
@@ -4728,6 +4730,7 @@ UTEST(render, far_from_the_eye) {
         free(in); free(jf); free(nn); free(nf); free(errs);
         md_render_view_destroy(fx.gfx, vf);
     }
+    md_render_debug_spline_stride(-1.0f);
     f_close(&fx);
 }
 
@@ -11213,6 +11216,8 @@ static float lcg_gauss(uint32_t* s) {
 UTEST(render, mol_cartoon_backbone) {
     fix_t fx;
     if (!f_open(&fx)) UTEST_SKIP(f_skip_reason());
+    /* the full curve, exact at any distance: the splines' subsampling (a level of detail, md_render_debug_spline_stride) off */
+    md_render_debug_spline_stride(0.0f);
     md_allocator_i* alloc = md_vm_arena_create(MD_GIGABYTES(1));
     md_system_t sys = { .alloc = alloc };
     md_system_state_t state = { .alloc = alloc };
@@ -11436,6 +11441,7 @@ UTEST(render, mol_cartoon_backbone) {
     md_gpu_free(fx.gfx, topo.base);
     md_render_mol_destroy(kernels);
     md_system_free(&sys);
+    md_render_debug_spline_stride(-1.0f);
     f_close(&fx);
 }
 

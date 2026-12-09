@@ -99,10 +99,11 @@ static uint32_t spline_group_for(uint32_t vendor_id) {
    On for all; the 3080 and AMD to measure. At most 256. */
 static uint32_t g_spline_order = 256u;
 /* Splines' control points subsampled where their kept ones would lie under this many pixels apart: on for every
-   spline batch. 4 px looked alike to the full curve on a high-resolution screen, and took H1N1's cartoon (1.5M
-   parts) from 638k parts lost to the list's cap a raster to none: 889k of them dropped as level of detail
-   (md_render.slang, spl_kept). md_render_debug_spline_stride: < 0 this default, 0 off. */
-#define SPLINE_STRIDE_PX 4.0f
+   spline batch. Unblended, 4 px looked alike to the full curve on a high-resolution screen; with the blend toward
+   the next stride (spl_ctl_pos) 8 px looks as good. H1N1's cartoon (1.5M parts): 638k parts lost to the list's cap
+   a raster without it, none with it (md_render.slang, spl_kept). md_render_debug_spline_stride: < 0 this default,
+   0 off. */
+#define SPLINE_STRIDE_PX 8.0f
 static float g_spl_stride_px = SPLINE_STRIDE_PX;
 void md_render_debug_spline_stride(float px) { g_spl_stride_px = px < 0.0f ? SPLINE_STRIDE_PX : px; }
 void md_render_debug_spline_order(uint32_t buckets) { g_spline_order = buckets > 256u ? 256u : buckets; }
