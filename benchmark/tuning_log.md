@@ -168,6 +168,10 @@ clusters with the 9 (17) points a subsampled part may reach past their ends. All
 | 8 px | 1.07M | 415k | 0 | 20.2 |
 | 12 px | 1.09M | 393k | 0 | 19.7 |
 
+The resolve (a467cc13): a subsampled part's record and kept neighbours from a per-part map (Lists.smap) that
+spline_records writes, in place of the part made again and its neighbours walked to per pixel:
+resolve_heavy 1.63 -> 0.40 ms at 8 px (spline_records +0.07 ms).
+
 Open: the handover when a cluster's stride changes (popping); the threshold's meaning (a quarter of the
 longest part's box: compact shapes subsample more than their points' spacing); the API (a style, not a debug
-switch); the walk in every stage (records could carry their neighbours).
+switch); the walk is left in the cull, the records and the state lists' draws (once a part, not per pixel).
