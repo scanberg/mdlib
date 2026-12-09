@@ -835,6 +835,111 @@ bool md_system_copy(md_system_t* dst, const md_system_t* src) {
     return true;
 }
 
+// The index of value in the ascending a[0, n), -1 for none
+static int32_t sorted_find(const int32_t* a, size_t n, int32_t value) {
+    size_t lo = 0, hi = n;
+    while (lo < hi) {
+        const size_t mid = (lo + hi) / 2;
+        if (a[mid] < value) lo = mid + 1; else hi = mid;
+    }
+    return (lo < n && a[lo] == value) ? (int32_t)lo : -1;
+}
+
+bool md_system_extract(md_system_t* dst, const md_system_t* src, const int32_t* atoms, size_t count) {
+    MD_ASSERT(dst);
+    MD_ASSERT(src);
+    if (dst == src) return false;
+    if (!dst->alloc) {
+        MD_LOG_ERROR("System allocator not set");
+        return false;
+    }
+    for (size_t i = 0; i < count; ++i) {
+        if (atoms[i] < 0 || (size_t)atoms[i] >= src->atom.count || (i && atoms[i] <= atoms[i - 1])) {
+            MD_LOG_ERROR("md_system_extract: the atoms are not ascending atoms of the system");
+            return false;
+        }
+    }
+    md_system_reset(dst);
+    md_allocator_i* alloc = dst->alloc;
+
+    // The type tables whole
+    dst->atom.type.count = src->atom.type.count;
+    COPY_ARRAY(dst->atom.type.name,    src->atom.type.name,    alloc);
+    COPY_ARRAY(dst->atom.type.ff_type, src->atom.type.ff_type, alloc);
+    COPY_ARRAY(dst->atom.type.z,       src->atom.type.z,       alloc);
+    COPY_ARRAY(dst->atom.type.mass,    src->atom.type.mass,    alloc);
+    COPY_ARRAY(dst->atom.type.radius,  src->atom.type.radius,  alloc);
+    COPY_ARRAY(dst->atom.type.color,   src->atom.type.color,   alloc);
+    COPY_ARRAY(dst->atom.type.flags,   src->atom.type.flags,   alloc);
+    dst->instance.part_type.count = src->instance.part_type.count;
+    COPY_ARRAY(dst->instance.part_type.id,    src->instance.part_type.id,    alloc);
+    COPY_ARRAY(dst->instance.part_type.flags, src->instance.part_type.flags, alloc);
+    copy_strings(&dst->instance.part_type.description, src->instance.part_type.description, alloc);
+    dst->instance.mol_type.count = src->instance.mol_type.count;
+    COPY_ARRAY(dst->instance.mol_type.flags, src->instance.mol_type.flags, alloc);
+    copy_strings(&dst->instance.mol_type.name, src->instance.mol_type.name, alloc);
+
+    // The atoms
+    dst->atom.count = count;
+    if (count) {
+        md_array_resize(dst->atom.type_idx, count, alloc);
+        md_array_resize(dst->atom.bonds_complete, count, alloc);
+        if (src->atom.qm) md_array_resize(dst->atom.qm, count, alloc);
+        for (size_t i = 0; i < count; ++i) {
+            dst->atom.type_idx[i] = src->atom.type_idx ? src->atom.type_idx[atoms[i]] : 0;
+            dst->atom.bonds_complete[i] = 1;
+            if (src->atom.qm) dst->atom.qm[i] = src->atom.qm[atoms[i]];
+        }
+    }
+
+    // The residues: the atoms of one of src's are one (src's residues partition its atoms up to the last one's end:
+    // the atoms past it, last as they are ascending, in none); the instances: a run of those residues in one of src's
+    const md_residue_data_t* R = &src->residue;
+    const md_instance_data_t* I = &src->instance;
+    int32_t prev_res = -1, prev_inst = -1;
+    size_t in_res = 0;
+    for (size_t i = 0; i < count && R->atom_offset; ++i) {
+        const int32_t r = md_offset_range_find(R->atom_offset, R->count, (size_t)atoms[i]);
+        if (r < 0) break;
+        in_res = i + 1;
+        if (r == prev_res) continue;
+        prev_res = r;
+        const size_t k = dst->residue.count++;
+        md_array_push(dst->residue.atom_offset, (uint32_t)i, alloc);
+        if (R->name)       md_array_push(dst->residue.name, R->name[r], alloc);
+        if (R->seq_id)     md_array_push(dst->residue.seq_id, R->seq_id[r], alloc);
+        if (R->typed_kind) md_array_push(dst->residue.typed_kind, R->typed_kind[r], alloc);
+        const int32_t inst = md_system_instance_find_by_residue_idx(src, (size_t)r);
+        if (inst < 0 || inst == prev_inst) continue;
+        prev_inst = inst;
+        dst->instance.count++;
+        md_array_push(dst->instance.res_offset, (uint32_t)k, alloc);
+        if (I->id)            md_array_push(dst->instance.id, I->id[inst], alloc);
+        if (I->auth_id)       md_array_push(dst->instance.auth_id, I->auth_id[inst], alloc);
+        if (I->part_type_idx) md_array_push(dst->instance.part_type_idx, I->part_type_idx[inst], alloc);
+        if (I->mol_type_idx)  md_array_push(dst->instance.mol_type_idx, I->mol_type_idx[inst], alloc);
+    }
+    if (dst->residue.count)  md_array_push(dst->residue.atom_offset, (uint32_t)in_res, alloc);
+    if (dst->instance.count) md_array_push(dst->instance.res_offset, (uint32_t)dst->residue.count, alloc);
+
+    // The bonds of the graph between two of the atoms, given; each once, from its lower atom
+    const md_bond_data_t* B = &src->bond;
+    for (size_t i = 0; i < count && B->conn.offset; ++i) {
+        md_bond_iter_t it = md_bond_iter(B, (size_t)atoms[i]);
+        for (; it.i < it.end_idx; ++it.i) {
+            const int32_t other = B->conn.atom_idx[it.i];
+            if (other <= atoms[i]) continue;
+            const int32_t j = sorted_find(atoms, count, other);
+            if (j < 0) continue;
+            const md_bond_flags_t f = B->flags ? B->flags[B->conn.bond_idx[it.i]] : 0;
+            const md_atom_pair_t pair = {{ (md_atom_idx_t)i, (md_atom_idx_t)j }};
+            md_array_push(dst->given_bond.pairs, pair, alloc);
+            md_array_push(dst->given_bond.flags, (md_bond_flags_t)(f & (MD_BOND_FLAG_KIND_MASK | MD_BOND_FLAG_ORIGIN_MASK | MD_BOND_FLAG_KIND_GIVEN)), alloc);
+        }
+    }
+    return true;
+}
+
 #undef COPY_ARRAY
 
 void md_system_reset(md_system_t* sys) {

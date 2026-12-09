@@ -123,6 +123,90 @@ UTEST(system_invariants, copy) {
     md_vm_arena_destroy(a3);
 }
 
+// A molecule extracted is a system of its own, valid, and inferred from its atoms' coordinates the molecule as the
+// system has it: its atoms, residues, bonds and rings
+UTEST(system_invariants, extract_molecule) {
+    md_allocator_i* a1 = md_vm_arena_create(MD_GIGABYTES(1));
+    md_allocator_i* a2 = md_vm_arena_create(MD_GIGABYTES(1));
+    md_system_t sys = { .alloc = a1 };
+    md_system_state_t state = { .alloc = a1 };
+    ASSERT_TRUE(md_pdb_system_init_from_file(&sys, &state, MD_STR_LIT(MD_UNITTEST_DATA_DIR "/1k4r.pdb"), NULL));
+    ASSERT_TRUE(md_system_infer(&sys, &state, NULL));
+    ASSERT_GT(md_system_molecule_count(&sys), (size_t)1);
+
+    // The largest molecule and the last: a chain and something small
+    size_t big = 0;
+    for (size_t m = 1; m < md_system_molecule_count(&sys); ++m) {
+        if (md_system_molecule_atom_count(&sys, m) > md_system_molecule_atom_count(&sys, big)) big = m;
+    }
+    const size_t mols[2] = { big, md_system_molecule_count(&sys) - 1 };
+    for (int k = 0; k < 2; ++k) {
+        const md_molecule_t mol = md_system_molecule(&sys, mols[k]);
+        const size_t n = mol.count;
+        int32_t* atoms = md_alloc(a2, n * sizeof(int32_t));
+        memcpy(atoms, mol.atom_idx, n * sizeof(int32_t));
+        for (size_t i = 1; i < n; ++i) for (size_t j = i; j > 0 && atoms[j] < atoms[j - 1]; --j) { int32_t t = atoms[j]; atoms[j] = atoms[j - 1]; atoms[j - 1] = t; }
+
+        md_system_t x = { .alloc = a2 };
+        ASSERT_TRUE(md_system_extract(&x, &sys, atoms, n));
+        md_system_state_t xs = { .alloc = a2 };
+        ASSERT_TRUE(md_system_state_init(&xs, n));
+        for (size_t i = 0; i < n; ++i) xs.xyz[i] = state.xyz[atoms[i]];
+        xs.unitcell = state.unitcell;
+        ASSERT_TRUE(md_system_infer(&x, &xs, NULL));
+        expect_valid_system(utest_result, __FILE__, __LINE__, &x);
+
+        EXPECT_EQ(n, x.atom.count);
+        EXPECT_EQ((size_t)1, md_system_molecule_count(&x));
+        EXPECT_EQ(n, md_system_molecule_atom_count(&x, 0));
+        EXPECT_EQ(md_system_molecule_type_idx(&sys, mols[k]) >= 0, md_system_molecule_type_idx(&x, 0) >= 0);
+        for (size_t i = 0; i < n; ++i) EXPECT_EQ(sys.atom.type_idx[atoms[i]], x.atom.type_idx[i]);
+
+        // its residues, in order
+        size_t res = 0;
+        int32_t prev = -1;
+        for (size_t i = 0; i < n; ++i) {
+            const int32_t r = md_system_residue_find_by_atom_idx(&sys, (size_t)atoms[i]);
+            if (r != prev) { ++res; prev = r; }
+        }
+        EXPECT_EQ(res, x.residue.count);
+        for (size_t r = 0; r < x.residue.count; ++r) {
+            const int32_t sr = md_system_residue_find_by_atom_idx(&sys, (size_t)atoms[x.residue.atom_offset[r]]);
+            EXPECT_TRUE(md_label_eq(sys.residue.name[sr], x.residue.name[r]));
+        }
+
+        // its bonds: the graph's between its atoms, the same pairs
+        size_t bonds = 0;
+        for (size_t b = 0; b < sys.bond.count; ++b) {
+            const md_atom_pair_t p = sys.bond.pairs[b];
+            bool in0 = false, in1 = false;
+            for (size_t i = 0; i < n; ++i) { in0 |= atoms[i] == p.idx[0]; in1 |= atoms[i] == p.idx[1]; }
+            if (in0 && in1 && md_bond_is_graph(sys.bond.flags[b])) ++bonds;
+        }
+        size_t xbonds = 0;
+        for (size_t b = 0; b < x.bond.count; ++b) if (md_bond_is_graph(x.bond.flags[b])) ++xbonds;
+        EXPECT_EQ(bonds, xbonds);
+        for (size_t b = 0; b < x.bond.count; ++b) {
+            const md_atom_pair_t p = x.bond.pairs[b];
+            EXPECT_TRUE(md_system_bond_find(&sys, atoms[p.idx[0]], atoms[p.idx[1]]) >= 0);
+        }
+        // its rings
+        size_t rings = 0;
+        for (size_t r = 0; r < md_array_size(sys.ring.rings); ++r) {
+            const int32_t a0 = sys.ring.rings[r].atoms[0];
+            for (size_t i = 0; i < n; ++i) if (atoms[i] == a0) { ++rings; break; }
+        }
+        EXPECT_EQ(rings, md_array_size(x.ring.rings));
+    }
+    // Not ascending: refused
+    md_system_t bad = { .alloc = a2 };
+    const int32_t back[2] = { 5, 3 };
+    EXPECT_FALSE(md_system_extract(&bad, &sys, back, 2));
+
+    md_vm_arena_destroy(a1);
+    md_vm_arena_destroy(a2);
+}
+
 // ### INFERENCE WHILE THE SYSTEM IS IN USE ###
 // md_system_infer_prepare shares the CORE of a system with the work and copies the DERIVED (md_system_fields.h).
 // That is sound only if inference writes none of the core: these check it of systems of every kind, and that what is

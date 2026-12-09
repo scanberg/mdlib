@@ -644,6 +644,16 @@ void md_system_derived_clear(md_system_t* sys);
 // field (nonbonded): what is computed on a copy (inference, in the background) reads neither. What dst had is freed.
 bool md_system_copy(md_system_t* dst, const md_system_t* src);
 
+// A system of some of src's atoms (atoms: ascending, no repeats), in dst's allocator, which dst keeps: their types
+// (the whole type table, so a type is the same index in both), their residues and instances (those of src cut to the
+// atoms, the part and molecule types whole), and as its bonds given the bonds of src's graph between two of the atoms
+// (src's connectivity: not the elastic bonds nor the interactions), their orders and resonance left to perception,
+// with each atom's bonds given complete. Atom i of dst is atom atoms[i] of src. Nothing derived: infer it
+// (md_system_infer) from the atoms' coordinates, which the caller gathers (atoms[i] of a state of src); the result of
+// a molecule extracted whole is the molecule as src has it. Not the groups, assemblies, attributes nor the force field.
+// A molecule of a system as a system of its own: a template of the molecules of its type. What dst had is freed.
+bool md_system_extract(md_system_t* dst, const md_system_t* src, const int32_t* atoms, size_t count);
+
 #ifdef __cplusplus
 }
 #endif
