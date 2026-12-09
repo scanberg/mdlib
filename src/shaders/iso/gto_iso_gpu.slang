@@ -132,12 +132,12 @@ struct IsoArgs {
     uint      grid_max;       // iso_grid: at most this many groups from group_base on (0: no chunks)
     // dform: the matrices in tiles (md_gto_gpu_dmat): matrix u's at dmat_at[u] (read with dmat_of), one pattern for all
     // (dm_tao, dm_map, tiles of 16 per edge, dm_nt per edge), without the AO normalizations (dform_at applies them)
-    uint      _pad1;
+    uint      dm_fmt;         // dform: the index's format (gto_dmat_common.slang)
     uint      dm_nt;
     uint      _pad7;
     uint      _pad2;
     uint*     dm_tao;         // per AO: its tiled index
-    uint*     dm_map;         // the tile pairs' pool entries, I <= J, in two levels (gto_dmat_entry)
+    uint*     dm_map;         // the tile pairs' pool entries, I <= J (gto_dmat_entry, dm_fmt)
     float*    dm_rows;        // iso_dmat_rows: per matrix and AO, sum over nu of |D_mu nu|
     // iso_points_load, iso_points_store (md_gto_iso_gpu_evaluate_launch): the caller's points and values
     float*    pts;            // point i at pts[i * pts_stride], float xyz
@@ -163,10 +163,10 @@ MD_SHADER_ARGS(IsoArgs);
 float* dmat_of(uint u) { return (float*)(MD_ARGS_PTR->dmat_at[u]); }
 
 // Element (i, j) of a D-form matrix, with the AO normalizations: D the matrix's pool of tiles, as IsoArgs describes it
-float dform_at(float* D, uint* tao, uint* map, uint nt, float* nrm, uint i, uint j) {
+float dform_at(float* D, uint* tao, uint* map, uint nt, uint fmt, float* nrm, uint i, uint j) {
     uint ti = tao[i], tj = tao[j];
     uint lo = min(ti, tj), hi = max(ti, tj);
-    uint e = gto_dmat_entry(map, nt, lo >> 4, hi >> 4);
+    uint e = gto_dmat_entry(map, nt, fmt, lo >> 4, hi >> 4);
     return e == GTO_DMAT_NONE ? 0.0 : D[e * 256u + (lo & 15u) * 16u + (hi & 15u)] * nrm[i] * nrm[j];
 }
 
@@ -2418,11 +2418,9 @@ struct IsoDformStager<let VERT : int, Mem : IGcMem> : IGemmStager {
     uint   J, q, qe, jb, ca;
     uint   cta;                                            // the column's place in the tiles' AO order
     float  cnrm;                                           // and its normalization
-    uint   bkey, btop;                                     // the last block pair of the index read, and its word
     [mutating] void begin(uint m0, uint tid) {
         J  = m0 / (16u * uint(NW));
         q  = 0u;
-        bkey = INVALID;
         qe = min(uint(NW) * (J + 1u), nq);
         jb = (J & 1u) * 128u;
         if (J == 0u) {                                     // the first tile's first chunk and columns (later: staged ahead)
@@ -2450,11 +2448,7 @@ struct IsoDformStager<let VERT : int, Mem : IGcMem> : IGemmStager {
             if (ok) {
                 uint ti = dq_rtao[r];
                 uint lo = min(ti, cta), hi = max(ti, cta);
-                // the index's first level read again only when the block pair changes: a thread's column is one,
-                // its rows mostly in one block of 256 AOs (one read an element, not two: 9% on a GTX 1060)
-                uint key = gto_dmat_block_key(a.dm_nt, lo >> 4, hi >> 4);
-                if (key != bkey) { bkey = key; btop = a.dm_map[key]; }
-                uint e = gto_dmat_in_block(a.dm_map, btop, lo >> 4, hi >> 4);
+                uint e = gto_dmat_entry(a.dm_map, a.dm_nt, a.dm_fmt, lo >> 4, hi >> 4);
                 if (e != GTO_DMAT_NONE) v = fac * Du[e * 256u + (lo & 15u) * 16u + (hi & 15u)] * dq_rnrm[r] * cnrm;
             }
             Mem::st4c(uint(GK * 32) + (tid >> 2) + (TC / 2u) * uint(i), tid & 3u, v);
@@ -2855,8 +2849,8 @@ void iso_octree_dform(uint3 gid : SV_GroupID, uint tid : SV_GroupIndex) {
                         [ForceUnroll] for (int j = 0; j < 4; ++j) {
                             q[j] = od_q[v + uint(j)];
                             uint qa = min(asuint(q[j].w), n - 1u);
-                            d0[j] = dform_at(D, a.dm_tao, a.dm_map, a.dm_nt, a.ao_nrm, qa, a0);
-                            d1[j] = dform_at(D, a.dm_tao, a.dm_map, a.dm_nt, a.ao_nrm, qa, a1);
+                            d0[j] = dform_at(D, a.dm_tao, a.dm_map, a.dm_nt, a.dm_fmt, a.ao_nrm, qa, a0);
+                            d1[j] = dform_at(D, a.dm_tao, a.dm_map, a.dm_nt, a.dm_fmt, a.ao_nrm, qa, a1);
                         }
                         [ForceUnroll] for (int j = 0; j < 4; ++j) {
                             float apc = abs(q[j].x), e0 = abs(d0[j]), e1 = abs(d1[j]);
@@ -2868,9 +2862,9 @@ void iso_octree_dform(uint3 gid : SV_GroupID, uint tid : SV_GroupIndex) {
                         float4 q = od_q[v];
                         uint qa = min(asuint(q.w), n - 1u);
                         float apc = abs(q.x);
-                        float d = dform_at(D, a.dm_tao, a.dm_map, a.dm_nt, a.ao_nrm, qa, a0), e = abs(d);
+                        float d = dform_at(D, a.dm_tao, a.dm_map, a.dm_nt, a.dm_fmt, a.ao_nrm, qa, a0), e = abs(d);
                         g0 += d * q.x; ga0 += e * apc; h0 += e * q.y; k0 += e * q.z;
-                        d = dform_at(D, a.dm_tao, a.dm_map, a.dm_nt, a.ao_nrm, qa, a1); e = abs(d);
+                        d = dform_at(D, a.dm_tao, a.dm_map, a.dm_nt, a.dm_fmt, a.ao_nrm, qa, a1); e = abs(d);
                         g1 += d * q.x; ga1 += e * apc; h1 += e * q.y; k1 += e * q.z;
                     }
                 }
@@ -3451,7 +3445,8 @@ void iso_bucket_triangles(uint3 tid : SV_DispatchThreadID) {
 // The D form's matrices in tiles: per matrix (gid.y) and AO mu, sum over nu of |D_mu nu| (dm_rows), and the octree's
 // tails drs = |nrm_mu| times that (as the dense form's: sum over nu of |D_mu nu nrm_mu nrm_nu| / |nrm_nu|), raised
 // by 1e-3 for the float sum's rounding. A tile pair (I, J), I <= J, holds rows of I, columns of J; a diagonal one
-// its upper triangle. The tiles J of row and column I by the index's blocks: of those, only the kept block pairs'.
+// its upper triangle. The tiles J of row and column I: every one in the table (GTO_DMAT_TABLE), the kept block pairs'
+// in two levels.
 [shader("compute")] [numthreads(64, 1, 1)]
 void iso_dmat_rows(uint3 gid : SV_GroupID, uint tid : SV_GroupIndex) {
     IsoArgs a = MD_ARGS;
@@ -3463,12 +3458,13 @@ void iso_dmat_rows(uint3 gid : SV_GroupID, uint tid : SV_GroupIndex) {
     uint I = ti >> 4, r = ti & 15u;
     float* T = dmat_of(u);
     float sum = 0.0;
-    uint nb = (nt + 15u) >> 4, bI = I >> 4;
+    const bool levels = a.dm_fmt != GTO_DMAT_TABLE;
+    uint nb = levels ? (nt + 15u) >> 4 : 1u, bI = I >> 4;
     for (uint bJ = 0u; bJ < nb; ++bJ) {
-      uint top = a.dm_map[min(bI, bJ) * nb + max(bI, bJ)];
+      uint top = levels ? a.dm_map[min(bI, bJ) * nb + max(bI, bJ)] : 0u;
       if (top == GTO_DMAT_NONE) continue;
-      for (uint J = bJ * 16u; J < min(bJ * 16u + 16u, nt); ++J) {
-        uint e = a.dm_map[top + (min(I, J) & 15u) * 16u + (max(I, J) & 15u)];
+      for (uint J = levels ? bJ * 16u : 0u; J < (levels ? min(bJ * 16u + 16u, nt) : nt); ++J) {
+        uint e = levels ? a.dm_map[top + (min(I, J) & 15u) * 16u + (max(I, J) & 15u)] : a.dm_map[min(I, J) * nt + max(I, J)];
         if (e == GTO_DMAT_NONE) continue;
         float* t = T + e * 256u;
         if (J > I) {

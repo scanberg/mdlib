@@ -25,6 +25,9 @@
 //   --data <dir>      test_data directory (default: the source tree's)
 //   --verbose         keep mdlib's log
 //
+// GTO_DMAT_INDEX=levels (or table) in the environment forces the tile pairs' index's format, which is otherwise a table
+// up to 65536 AOs and two levels past them: to time the two levels on a file small enough to compare.
+//
 // A file is a path relative to <data>/vlx or an existing file. Without any: mol.h5, then protein.h5 if present.
 
 #include <md_vlx.h>
@@ -49,7 +52,7 @@
 #include <string.h>
 
 // Bumped with every change to this program's measurement or output
-#define MD_GTO_ISO_BENCH_REV "iso-bench r1"
+#define MD_GTO_ISO_BENCH_REV "iso-bench r2 (the index's format printed; GTO_DMAT_INDEX=levels or table forces it)"
 
 #define ANGSTROM_TO_BOHR 1.8897261246257702
 #define MAX_REPS 32
@@ -293,9 +296,9 @@ int main(int argc, char** argv) {
         md_gto_gpu_dmat_info(&ti, up);
         const double nt = (double)((s.num_ao + 15) / 16);
         printf("%s: %zu atoms, %zu AOs, %zu orbitals\n", names[fi], s.num_atoms, s.num_ao, s.num_occ);
-        printf("  tiles    %zu of %zu tile pairs: %.1f MB; their index %.2f MB (a table of every pair: %.1f MB); device %.1f MB in all | built on the host in %.0f ms, uploaded in %.0f ms\n",
-               ti.num_tiles, ti.num_tiles_total, 1024.0 * (double)ti.num_tiles / 1.0e6, (double)ti.index_bytes / 1.0e6, 4.0 * nt * nt / 1.0e6,
-               (double)ti.bytes / 1.0e6, t_host, t_up);
+        printf("  tiles    %zu of %zu tile pairs: %.1f MB; their index %.2f MB, %s (a table of every pair: %.1f MB); device %.1f MB in all | built on the host in %.0f ms, uploaded in %.0f ms\n",
+               ti.num_tiles, ti.num_tiles_total, 1024.0 * (double)ti.num_tiles / 1.0e6, (double)ti.index_bytes / 1.0e6,
+               ti.index_format == 0 ? "a table" : "two levels", 4.0 * nt * nt / 1.0e6, (double)ti.bytes / 1.0e6, t_host, t_up);
         printf("           %s\n", ti.revision);
 
         // points: uniform over the atoms' box and 3 bohr (a fixed sequence)

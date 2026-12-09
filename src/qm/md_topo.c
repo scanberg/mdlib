@@ -2997,7 +2997,7 @@ typedef struct cpg_gpu_args_t {
     uint32_t chunk_seq;
     uint32_t pad_seq;
     uint32_t dm_nt;             // D in the density's 16 x 16 tiles (md_gto_gpu_dmat): dm_nt tiles per edge
-    uint32_t dm_pad;
+    uint32_t dm_fmt;            // its index's format (md_gto_gpu_dmat_view_t.map_format)
     // separatrix tracer (trace_main)
     uint32_t tr_num_paths;
     uint32_t tr_num_slots;
@@ -3021,7 +3021,7 @@ typedef struct cpg_gpu_args_t {
     md_gpu_addr_t ep;
     md_gpu_addr_t outcome;
     md_gpu_addr_t ao_order;
-    md_gpu_addr_t dm_map;       // the entries of the tile pairs (I, J), I <= J, in D, in two levels (gto_dmat_common.slang)
+    md_gpu_addr_t dm_map;       // the entries of the tile pairs (I, J), I <= J, in D (gto_dmat_common.slang, dm_fmt)
     md_gpu_addr_t tr_paths;
     md_gpu_addr_t tr_slots;
     md_gpu_addr_t tr_queue;
@@ -3341,6 +3341,7 @@ static bool cpg_run_sweep_gpu(cpg_run_t* R, md_gpu_stream_t stream) {
     a.eps = (float)ctx->eps;            // a threshold, not a rigorous quantity
     a.h_min = (float)R->h_min;
     a.dm_nt = dv.nt;
+    a.dm_fmt = dv.map_format;
     a.D = dv.tiles;
     a.dm_map = dv.map;
     a.dm_tao = dv.tao;
@@ -3710,6 +3711,7 @@ static bool cpg_run_sweep_gpu(cpg_run_t* R, md_gpu_stream_t stream) {
         keep.num_shells = a.num_shells;
         keep.num_ao = a.num_ao;
         keep.dm_nt = a.dm_nt;
+        keep.dm_fmt = a.dm_fmt;
         keep.shells = a.shells; keep.alpha = a.alpha; keep.coeff = a.coeff; keep.ao_nrm = a.ao_nrm; keep.ao_ijk = a.ao_ijk;
         keep.D = a.D; keep.dm_map = a.dm_map; keep.dm_tao = a.dm_tao;     // the density's tiles: not the keep's
         if (ok && keep.shells && keep.D && k_topo_gto[CPG_K_TRACE] && R->desc->trace_separatrices) {

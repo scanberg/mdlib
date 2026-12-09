@@ -418,7 +418,8 @@ typedef struct md_gto_gpu_dmat_info_t {
     size_t num_tiles_total;  // tile pairs in the triangle
     double cutoff, margin;   // of the pattern (md_gto_gpu_dmat_desc_t)
     size_t bytes;            // device memory: tiles, index and tables (not the orbital scratch)
-    size_t index_bytes;      // of which the tile pairs' index (two levels, gto_dmat_common.slang)
+    size_t index_bytes;      // of which the tile pairs' index (gto_dmat_common.slang)
+    uint32_t index_format;   // its format: 0 a table of every tile pair (up to 65536 AOs), 1 two levels (past them)
     const char* revision;    // of the build (gto_dmat.slang), for measurements: bumped with every change to it
 } md_gto_gpu_dmat_info_t;
 
@@ -432,6 +433,7 @@ typedef struct md_gto_gpu_dmat_view_t {
     uint32_t      num_ao, nt;
     uint64_t      num_tiles;
     md_gpu_addr_t tao, map, tiles;
+    uint32_t      map_format;   // map's format (gto_dmat_common.slang): 0 a table of every tile pair, 1 two levels
 } md_gto_gpu_dmat_view_t;
 
 void md_gto_gpu_dmat_view(md_gto_gpu_dmat_view_t* out, md_gto_gpu_dmat_t dmat);

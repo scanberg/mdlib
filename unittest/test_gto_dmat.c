@@ -429,6 +429,29 @@ UTEST(gto_dmat, pattern_follows_motion) {
 // The host's tiles on the device (md_gto_gpu_dmat_upload): the same pattern, their values rounded to float and nothing
 // else; a dmat like it (md_gto_gpu_dmat_create_like) the same pattern, zero until built, and its build the same as
 // into a dmat of its own pattern made from the same inputs
+// The tile pairs of a device index read back (map, in format fmt: gto_dmat_common.slang) that do not give the host's
+// entry for every tile pair I <= J (none where the host keeps none)
+static size_t dmat_index_wrong(const uint32_t* map, uint32_t fmt, size_t nt, const md_gto_dmat_t* cpu) {
+    const size_t nb = (nt + 15) / 16;
+    size_t wrong = 0, kept = 0;
+    for (size_t I = 0; I < nt; ++I) {
+        size_t e = cpu->row_ptr[I];
+        for (size_t J = I; J < nt; ++J) {
+            const uint32_t want = (e < cpu->row_ptr[I + 1] && cpu->cols[e] == J) ? (uint32_t)e++ : 0xFFFFFFFFu;
+            uint32_t got;
+            if (fmt == 0u) {
+                got = map[I * nt + J];
+            } else {
+                const uint32_t top = map[(I >> 4) * nb + (J >> 4)];
+                got = top == 0xFFFFFFFFu ? 0xFFFFFFFFu : map[top + (I & 15) * 16 + (J & 15)];
+            }
+            wrong += got != want;
+            kept += want != 0xFFFFFFFFu;
+        }
+    }
+    return wrong + (kept != (size_t)cpu->num_tiles ? 1 : 0);
+}
+
 UTEST(gto_dmat, upload_is_the_hosts_tiles_in_float) {
     dm_src_t s;
     ASSERT_TRUE(dm_load(&s, "mol.h5"));
@@ -487,23 +510,30 @@ UTEST(gto_dmat, upload_is_the_hosts_tiles_in_float) {
     }
     EXPECT_EQ(0u, differ);
     EXPECT_EQ(0u, nonzero);
-    // the index (two levels, gto_dmat_common.slang): every tile pair I <= J its entry in the host's rows, or none
+    // the index (gto_dmat_common.slang): every tile pair I <= J its entry in the host's rows, or none; mol.h5's 240 AOs
+    // a table of every pair, then the same tiles uploaded in two levels (GTO_DMAT_INDEX), that index read back too
+    EXPECT_EQ(0u, iu.index_format);
+    EXPECT_EQ(0u, dmat_index_wrong(map_u, iu.index_format, nt, &cpu));
     {
-        const size_t nb = (nt + 15) / 16;
-        size_t wrong = 0, kept = 0;
-        for (size_t I = 0; I < nt; ++I) {
-            size_t e = cpu.row_ptr[I];
-            for (size_t J = I; J < nt; ++J) {
-                const uint32_t want = (e < cpu.row_ptr[I + 1] && cpu.cols[e] == J) ? (uint32_t)e++ : 0xFFFFFFFFu;
-                const uint32_t top = map_u[(I >> 4) * nb + (J >> 4)];
-                const uint32_t got = top == 0xFFFFFFFFu ? 0xFFFFFFFFu : map_u[top + (I & 15) * 16 + (J & 15)];
-                wrong += got != want;
-                kept += want != 0xFFFFFFFFu;
-            }
-        }
-        EXPECT_EQ(0u, wrong);
-        EXPECT_EQ((size_t)cpu.num_tiles, kept);
-        printf("  mol.h5: the tile pairs' index %zu words (a table of every pair: %zu)\n", nw, nt * nt);
+        ASSERT_TRUE(md_os_env_set("GTO_DMAT_INDEX", "levels"));
+        md_gto_gpu_dmat_t up2 = md_gto_gpu_dmat_upload(g.s, &cpu);
+        ASSERT_TRUE(md_os_env_set("GTO_DMAT_INDEX", NULL));
+        ASSERT_TRUE(up2 != NULL);
+        md_gto_gpu_dmat_info_t i2;
+        md_gto_gpu_dmat_info(&i2, up2);
+        md_gto_gpu_dmat_view_t v2;
+        md_gto_gpu_dmat_view(&v2, up2);
+        EXPECT_EQ(1u, i2.index_format);
+        EXPECT_EQ(1u, v2.map_format);
+        const size_t nw2 = i2.index_bytes / sizeof(uint32_t);
+        md_gpu_mem_t rb2 = md_gpu_malloc(g.s, MD_GPU_MEM_HOST_READ, sizeof(uint32_t) * nw2);
+        ASSERT_TRUE(rb2.cpu != NULL);
+        ASSERT_TRUE(md_gpu_copy(g.s, rb2.gpu, v2.map, sizeof(uint32_t) * nw2));
+        md_gpu_stream_sync(g.s);
+        EXPECT_EQ(0u, dmat_index_wrong((const uint32_t*)rb2.cpu, 1u, nt, &cpu));
+        printf("  mol.h5: the tile pairs' index a table of %zu words; in two levels %zu\n", nw, nw2);
+        md_gpu_free(g.s, rb2.gpu);
+        md_gto_gpu_dmat_destroy(g.s, up2);
     }
     EXPECT_EQ(0, memcmp(tao_u, tao_l, sizeof(uint32_t) * cpu.num_ao));
     EXPECT_EQ(0, memcmp(tao_u, cpu.tao, sizeof(uint32_t) * cpu.num_ao));

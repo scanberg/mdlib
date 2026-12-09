@@ -19,7 +19,7 @@
 // The D form's local lists keep a shell's index in 18 bits (gto_iso_gpu.slang, D_SHB)
 #define ISOG_DFORM_MAX_SHELLS ((1u << 18) - 1u)
 
-#define ISOG_REVISION "r61 (the D form's staging keeps the index's block-pair word while the block pair stays (one read an element, not two); r60: LOL and ELF of tiles under Windows' watchdog: their vertex projection in chunks of 8192 vertices every iteration, their corners in 8 times the chunks; r59: the tile pairs' index in two levels, gto_dmat_entry: linear in the tiles kept, not nt^2; iso_dmat_rows by the index's blocks; r58: the D form's matrices read where they are: given tiles and the given pattern not copied, per-matrix tile addresses in a table on the device; r57: the D form to 262143 shells: d_ent's shell in 18 bits, its local AO in 14; the per-item kernels past 4194240 items (vertices, quads, points): rows over y; r56: LOL and ELF of tiles in the D form: iso_dloc_corners, iso_dloc_vertices; r55: the D form past 65535 AOs; r54: densities given as their tiles alone, md_gto_iso_field_create_dmat: the D form only, from their tiles on the device; r53: the D form one kernel pair: eight waves, the lookups staged (r51's 3); r52: the octree D form's row AO clamped; r50: no factorization slack, densities as products only; r49: a density's tiles given with its field: read where they are as the set's only matrix, else copied; r47: the D form in tiles only)"
+#define ISOG_REVISION "r62 (the tile pairs' index a table of every pair up to 65536 AOs (r58's), two levels past them: dm_fmt; r61's staging cache gone (no gain); r60: LOL and ELF of tiles under Windows' watchdog: their vertex projection in chunks of 8192 vertices every iteration, their corners in 8 times the chunks; r59: the tile pairs' index in two levels, gto_dmat_entry: linear in the tiles kept, not nt^2; iso_dmat_rows by the index's blocks; r58: the D form's matrices read where they are: given tiles and the given pattern not copied, per-matrix tile addresses in a table on the device; r57: the D form to 262143 shells: d_ent's shell in 18 bits, its local AO in 14; the per-item kernels past 4194240 items (vertices, quads, points): rows over y; r56: LOL and ELF of tiles in the D form: iso_dloc_corners, iso_dloc_vertices; r55: the D form past 65535 AOs; r54: densities given as their tiles alone, md_gto_iso_field_create_dmat: the D form only, from their tiles on the device; r53: the D form one kernel pair: eight waves, the lookups staged (r51's 3); r52: the octree D form's row AO clamped; r50: no factorization slack, densities as products only; r49: a density's tiles given with its field: read where they are as the set's only matrix, else copied; r47: the D form in tiles only)"
 
 typedef struct isog_shell_t {        // mirrors IsoShell
     md_gpu_float4 c;
@@ -60,7 +60,7 @@ typedef struct isog_args_t {         // mirrors IsoArgs
     md_gpu_addr_t scan;
     md_gpu_addr_t bstate;
     uint32_t group_base, grid_max;
-    uint32_t _pad1, dm_nt, _pad7, _pad2;
+    uint32_t dm_fmt, dm_nt, _pad7, _pad2;
     md_gpu_addr_t dm_tao, dm_map, dm_rows;
     md_gpu_addr_t pts, pval;
     uint32_t pts_stride, pts_field, _pad3, _pad4;
@@ -297,6 +297,7 @@ struct md_gto_iso_gpu_set_t {
     // dm_map: md_gto_gpu_dmat_view) read where it is, a given density's or dm_own's. Given tiles are read where they
     // are; what the set builds is in dm_own's tiles (the last) and dm_store (the others).
     md_gpu_addr_t dmat_u[MD_GTO_ISO_GPU_MAX_FIELDS], dm_tao, dm_map;
+    uint32_t      dm_fmt;                   // dm_map's format (md_gto_gpu_dmat_view_t.map_format)
     md_gpu_mem_t  dmat_at, dm_store, dm_rows; // dmat_at: dmat_u on the device, what the kernels read (IsoArgs.dmat_at)
     md_gto_gpu_dmat_t dm_own;               // the set's: built into, its pattern a given density's (create_like) or its own
     uint32_t     dm_nt, dm_pool;            // dm_pool: floats per matrix
@@ -528,6 +529,7 @@ static bool isog_dmat_tiles(md_gto_iso_gpu_set_t* set, md_gpu_stream_t stream, c
     // goes into dm's tiles, and all but the last is copied out of them into dm_store first.
     set->dm_tao = v.tao;
     set->dm_map = v.map;
+    set->dm_fmt = v.map_format;
     const uint32_t num_store = num_built > 1 ? num_built - 1 : 0;
     bool ok = true;
     if (num_store) {
@@ -616,6 +618,7 @@ static bool isog_dmat_rows(md_gto_iso_gpu_set_t* set, md_gpu_stream_t stream) {
     a.num_ao = n;
     a.num_dmat = nm;
     a.dm_nt = set->dm_nt;
+    a.dm_fmt = set->dm_fmt;
     a.dmat_at = set->dmat_at.gpu;
     a.dm_tao = set->dm_tao;
     a.dm_map = set->dm_map;
@@ -1291,6 +1294,7 @@ static void isog_args_set(isog_args_t* a, const md_gto_iso_gpu_set_t* set) {
     a->dform = ((isog_dform || set->factorless) && set->num_dmat > 0) ? 1u : 0u;
     a->drs = set->drs.gpu;
     a->dm_nt = set->dm_nt;
+    a->dm_fmt = set->dm_fmt;
     a->dm_tao = set->dm_tao;
     a->dm_map = set->dm_map;
     a->dprop = set->dprop.gpu;

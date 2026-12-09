@@ -132,7 +132,7 @@ struct RootArgs {
     uint  chunk_seq;            // decide_main writes it after the outcomes (outcome[8 num_batches]), so
     uint  pad_seq;              // the host can tell this chunk's readback from a stale one
     uint  dm_nt;                // D in the density's 16 x 16 tiles (md_gto_gpu_dmat): dm_nt tiles per edge
-    uint  dm_pad;
+    uint  dm_fmt;               // its index's format (gto_dmat_common.slang)
     // separatrix tracer (trace_main)
     uint  tr_num_paths;
     uint  tr_num_slots;         // groups of a dispatch: each a slot that takes paths in turn
@@ -156,7 +156,7 @@ struct RootArgs {
     float*    ep;               // EP_W * 8 * num_batches, by field
     uint*     outcome;          // 8 * num_batches, then chunk_seq
     uint*     ao_order;         // ao_main's group -> batch, largest batches first
-    uint*     dm_map;           // the entries of the tile pairs (I, J), I <= J, in D, in two levels (gto_dmat_entry)
+    uint*     dm_map;           // the entries of the tile pairs (I, J), I <= J, in D (gto_dmat_entry, dm_fmt)
     TracePath* tr_paths;
     TraceSlot* tr_slots;
     uint*     tr_queue;         // [0] the next path to take, [1] paths ended
@@ -170,9 +170,9 @@ MD_SHADER_ARGS(RootArgs);
 #define DM_NONE 0xFFFFFFFFu
 
 // D between the AOs of tiled indices ti and tj (md_gto_gpu_dmat's layout, as gto_dmat_at): 0 for a pair not kept
-float dm_at(float* D, uint* map, uint nt, uint ti, uint tj) {
+float dm_at(float* D, uint* map, uint nt, uint fmt, uint ti, uint tj) {
     const uint lo = min(ti, tj), hi = max(ti, tj);
-    const uint e = gto_dmat_entry(map, nt, lo >> 4, hi >> 4);
+    const uint e = gto_dmat_entry(map, nt, fmt, lo >> 4, hi >> 4);
     return e == DM_NONE ? 0.0 : D[e * 256u + (lo & 15u) * 16u + (hi & 15u)];
 }
 #define args (*md_root.args)
@@ -669,7 +669,7 @@ GC_MEM_MAP(TopoGc, GT, GCJ * 32, 1, 5)
 
 struct TopoGemmStager : IGemmStager {
     static const int kFull = 1;
-    uint n, base, r0, NT, dm_nt, k0;                       // NT: 16 dm_nt, the tiled indices
+    uint n, base, r0, NT, dm_nt, dm_fmt, k0;               // NT: 16 dm_nt, the tiled indices
     uint*  row_tao;
     float* Dm;
     float* phi;
@@ -685,7 +685,7 @@ struct TopoGemmStager : IGemmStager {
             if (r0 + r < n && k0 + kk < n) {
                 const uint ti = min(row_tao[base + r0 + r], NT - 1u);
                 const uint tj = min(row_tao[base + k0 + kk], NT - 1u);
-                d = dm_at(Dm, dm_map, dm_nt, ti, tj);
+                d = dm_at(Dm, dm_map, dm_nt, dm_fmt, ti, tj);
             }
             TopoGc::st(kk * uint(GT) + r, d);
         }
@@ -725,7 +725,7 @@ void gemm_main(uint3 gid : SV_GroupID, uint3 gtid : SV_GroupThreadID, uint tid :
     const uint2 rtd = args.row_tiles[rt];
     const Batch bt = args.batches[min(rtd.x, args.num_batches - 1u)];
     TopoGemmStager st;
-    st.n = bt.info.y; st.base = bt.info.z; st.r0 = rtd.y; st.NT = 16u * args.dm_nt; st.dm_nt = args.dm_nt; st.k0 = 0u;
+    st.n = bt.info.y; st.base = bt.info.z; st.r0 = rtd.y; st.NT = 16u * args.dm_nt; st.dm_nt = args.dm_nt; st.dm_fmt = args.dm_fmt; st.k0 = 0u;
     st.row_tao = args.row_tao; st.Dm = args.D; st.phi = args.phi; st.dm_map = args.dm_map;
     TopoGemmEpilogue epi;
     epi.n = st.n; epi.base = st.base; epi.r0 = st.r0; epi.dv = args.dv;
@@ -1343,15 +1343,15 @@ void tr_pair(inout float4 acc, float4 pi, float4 pj, float d, bool diag) {
         uint j = i + lane;                                                                          \
         for (; j + 96u < n; j += 128u) {                                                            \
             const uint a0 = LDL(j), a1 = LDL(j + 32u), a2 = LDL(j + 64u), a3 = LDL(j + 96u);        \
-            const float d0 = dm_at(Dp, mp, dtn, ai, a0), d1 = dm_at(Dp, mp, dtn, ai, a1);          \
-            const float d2 = dm_at(Dp, mp, dtn, ai, a2), d3 = dm_at(Dp, mp, dtn, ai, a3);          \
+            const float d0 = dm_at(Dp, mp, dtn, dfm, ai, a0), d1 = dm_at(Dp, mp, dtn, dfm, ai, a1);          \
+            const float d2 = dm_at(Dp, mp, dtn, dfm, ai, a2), d3 = dm_at(Dp, mp, dtn, dfm, ai, a3);          \
             const float4 p0 = LDPH(j), p1 = LDPH(j + 32u), p2 = LDPH(j + 64u), p3 = LDPH(j + 96u);  \
             tr_pair(acc, pi, p0, d0, j == i);                                                       \
             tr_pair(acc, pi, p1, d1, false);                                                        \
             tr_pair(acc, pi, p2, d2, false);                                                        \
             tr_pair(acc, pi, p3, d3, false);                                                        \
         }                                                                                           \
-        for (; j < n; j += 32u) tr_pair(acc, pi, LDPH(j), dm_at(Dp, mp, dtn, ai, LDL(j)), j == i);    \
+        for (; j < n; j += 32u) tr_pair(acc, pi, LDPH(j), dm_at(Dp, mp, dtn, dfm, ai, LDL(j)), j == i);    \
     }
 #define TR_LDS_L(k)  tr_l_s[k]
 #define TR_LDS_PH(k) tr_ph_s[k]
@@ -1368,7 +1368,7 @@ bool tr_eval(uint slot, uint tid, float3 o, float3 d) {
     float* ao_nrm = args.ao_nrm;
     float* Dp = args.D;
     uint* mp = args.dm_map;
-    const uint dtn = args.dm_nt;
+    const uint dtn = args.dm_nt, dfm = args.dm_fmt;
     uint* tao = args.dm_tao;
     uint* L = args.tr_ao + slot * cap;
     float4* PH = args.tr_phi + slot * cap;
