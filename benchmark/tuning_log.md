@@ -144,3 +144,30 @@ changes above took the close-up (--zoom 2) from 19.54 to 14.64 ms. Left: 18 floa
 vertex (pos, sph, idv, state, pcen, jit), and the vertex stage still runs a sphere's whole set-up 4
 times. Capsules: the same two output cuts (change 22). A capsule's proxy is already a 4-corner image-plane quad
 (capsule_quad_corner, indexed); the 8-corner box with 36 indices is the splines' and polygons'.
+
+## Splines: what is manifested, and subsampling at a distance
+
+H1N1's cartoon overflowed L_HW2 (spline parts: a 4-byte entry and a 320-byte record each, capped at 256 MB:
+828,504 parts) by 638k parts a raster; which ones were lost changed with every raster (the flicker). About 1M
+of the 1.46M parts are the lipids' tails (spline tubes), 460k the proteins' residues.
+
+**Occlusion oracle** (a diagnostic in viamd, not committed): protein residues under boxes of N residues that a
+lipids-only depth occludes, at H1N1's overview. Exact per-pixel test / today's 2 x 2 texel pyramid test:
+whole molecule (~570 residues) 6.2% / 0.2%, 64 residues 28.9% / 17.2%, 16: 35.6% / 26.1%, 1: 40.3% / 37.6%.
+Today's cluster tier culls ~7% of the spline parts in the lipids + cartoon scene.
+
+**Subsampling** (md_render_debug_spline_stride; 82a076cc per point, 813ce22f per cluster): a stride per spline
+cluster (1, 2, 4, 8) decided once per raster in cull_clusters; a point kept at its spline's and its cluster's ends
+and at multiples of the stride; the rest dropped by the cull before anything of them is made. Refit pads spline
+clusters with the 9 (17) points a subsampled part may reach past their ends. All cartoon, spin 0.5, 256 MB cap:
+
+| threshold | dropped as LOD | parts drawn | overflow | frame ms |
+|---|---|---|---|---|
+| off | 0 | 1.49M | 638k | 22.4 (incomplete) |
+| 4 px | 890k | 595k | 0 | 23.0 |
+| 8 px | 1.07M | 415k | 0 | 20.2 |
+| 12 px | 1.09M | 393k | 0 | 19.7 |
+
+Open: the handover when a cluster's stride changes (popping); the threshold's meaning (a quarter of the
+longest part's box: compact shapes subsample more than their points' spacing); the API (a style, not a debug
+switch); the walk in every stage (records could carry their neighbours).
