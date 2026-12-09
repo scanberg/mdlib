@@ -739,6 +739,9 @@ struct md_render_view {
     size_t              xform_buf_cap;     /* bytes                            */
     md_gpu_addr_t       sets_buf;          /* per batch with coordinate sets: its sets' deltas, its instances' sets */
     size_t              sets_buf_cap;
+    uint64_t            sets_sig;          /* of the tables in sets_buf (upload_sets): written again when it changes */
+    uint64_t*           set_hash;          /* the frame's batches' sets_hash, once a frame (md_render_view_draw) */
+    uint32_t            set_hash_cap;
     gpu_batch_t*        table;             /* host copy of the batch table     */
 
     /* Cull lists, counters, compute raster buffer, depth pyramid */
@@ -885,6 +888,7 @@ void md_render_view_destroy(md_gpu_stream_t s, md_render_view_t v) {
     if (v->xform_n)      md_free(a, v->xform_n, v->batch_cap * sizeof(uint32_t));
     if (v->xform_owner)  md_free(a, v->xform_owner, v->batch_cap * sizeof(uint32_t));
     if (v->xforms)       md_free(a, v->xforms, v->xform_cap * sizeof(float));
+    if (v->set_hash)     md_free(a, v->set_hash, v->set_hash_cap * sizeof(uint64_t));
     if (v->raster_meta)  md_free(a, v->raster_meta, v->raster_meta_count * sizeof(pick_meta_t));
     md_free(a, v, sizeof(struct md_render_view));
 }
@@ -936,16 +940,30 @@ static uint32_t batch_sets(const md_render_batch_t* b) {
     return (b->coord_set_base && b->coord_set_count > 1) ? b->coord_set_count : 1u;
 }
 
-/* What the sets are, as a number: their bases and each instance's (FNV-1a), 0 without */
+/* What the sets are, as a number: their bases and each instance's, 0 without. A word at a time (a batch of a template
+   has an instance per molecule, and the frame's comparisons hash each several times) */
+static MD_THREAD_LOCAL struct { const md_render_batch_t* b; uint32_t n; const uint64_t* h; } g_sets_hashed;   /* the frame drawn's */
+
+static uint64_t sets_hash_of(const md_render_batch_t* b);
+
 static uint64_t sets_hash(const md_render_batch_t* b) {
+    if (g_sets_hashed.b && b >= g_sets_hashed.b && b < g_sets_hashed.b + g_sets_hashed.n) return g_sets_hashed.h[b - g_sets_hashed.b];
+    return sets_hash_of(b);
+}
+
+static uint64_t sets_hash_of(const md_render_batch_t* b) {
     if (batch_sets(b) < 2) return 0;
     uint64_t h = 1469598103934665603ull;
-    const uint8_t* p = (const uint8_t*)b->coord_set_base;
-    for (size_t i = 0; i < b->coord_set_count * sizeof(md_gpu_addr_t); ++i) h = (h ^ p[i]) * 1099511628211ull;
+    #define MIX(w) (h = (h ^ (uint64_t)(w)) * 0x9E3779B97F4A7C15ull, h ^= h >> 31)
+    for (uint32_t i = 0; i < b->coord_set_count; ++i) MIX(b->coord_set_base[i]);
     if (b->coord_set) {
-        p = (const uint8_t*)b->coord_set;
-        for (size_t i = 0; i < instance_count(b) * sizeof(uint32_t); ++i) h = (h ^ p[i]) * 1099511628211ull;
+        const uint32_t n = instance_count(b);
+        uint32_t i = 0;
+        for (; i + 1 < n; i += 2) MIX((uint64_t)b->coord_set[i] | (uint64_t)b->coord_set[i + 1] << 32);
+        if (i < n) MIX(b->coord_set[i]);
+        MIX(n);
     }
+    #undef MIX
     return h | 1;
 }
 
@@ -1851,15 +1869,31 @@ static bool upload_sets(md_gpu_stream_t s, md_render_view_t v, const md_render_f
         if (batch_sets(&f->batches[i]) > 1) words += batch_sets(&f->batches[i]) + instance_count(&f->batches[i]);
     }
     if (!words) return true;
+    /* the tables as they are in sets_buf: their places alone */
+    uint64_t sig = 1469598103934665603ull;
+    for (uint32_t i = 0; i < f->batch_count; ++i) {
+        const md_render_batch_t* b = &f->batches[i];
+        if (batch_sets(b) < 2) continue;
+        sig = (sig ^ i) * 1099511628211ull;
+        sig = (sig ^ sets_hash(b)) * 1099511628211ull;
+        sig = (sig ^ instance_count(b)) * 1099511628211ull;
+    }
+    const bool same = v->sets_buf && sig == v->sets_sig;
     md_allocator_i* a = v->r->alloc;
-    int32_t* host = md_alloc(a, words * 4u);
-    if (!host) return false;
+    int32_t* host = same ? NULL : md_alloc(a, words * 4u);
+    if (!same && !host) return false;
     size_t o = 0;
     bool ok = true;
     for (uint32_t i = 0; i < f->batch_count; ++i) {
         const md_render_batch_t* b = &f->batches[i];
         const uint32_t ns = batch_sets(b), ni = instance_count(b);
         if (ns < 2) continue;
+        if (same) {         /* checked when written: good */
+            v->table[i].set_delta = (md_gpu_addr_t)o * 4u;
+            v->table[i].coord_set = (md_gpu_addr_t)(o + ns) * 4u + 1u;
+            o += ns + ni;
+            continue;
+        }
         bool good = true;
         for (uint32_t k = 0; k < ns; ++k) {
             const int64_t d = (int64_t)(b->coord_set_base[k] - b->coord_set_base[0]);
@@ -1878,14 +1912,17 @@ static bool upload_sets(md_gpu_stream_t s, md_render_view_t v, const md_render_f
         v->table[i].coord_set = (md_gpu_addr_t)(o + ns) * 4u + 1u; /* (+1: not 0) */
         o += ns + ni;
     }
-    ok = gpu_realloc(s, &v->sets_buf, &v->sets_buf_cap, words * 4u);
-    if (ok) md_gpu_upload(s, v->sets_buf, host, o * 4u);
+    if (!same) {
+        ok = gpu_realloc(s, &v->sets_buf, &v->sets_buf_cap, words * 4u);
+        if (ok) md_gpu_upload(s, v->sets_buf, host, o * 4u);
+        v->sets_sig = ok && o == words ? sig : 0;     /* (one with bad sets: written again, its message again) */
+    }
     for (uint32_t i = 0; i < f->batch_count; ++i) {
         if (!v->table[i].coord_set) continue;
         v->table[i].set_delta = ok ? v->sets_buf + v->table[i].set_delta : 0;
         v->table[i].coord_set = ok ? v->sets_buf + (v->table[i].coord_set - 1u) : 0;
     }
-    md_free(a, host, words * 4u);
+    if (host) md_free(a, host, words * 4u);
     return ok;
 }
 
@@ -2711,7 +2748,30 @@ static bool programs_use(md_render_ctx_t r, const md_render_frame_t* f) {
     return true;
 }
 
+static bool view_draw(md_gpu_stream_t s, md_render_view_t v, const md_render_frame_t* f, md_render_status_t* out);
+
+/* The frame's coordinate sets hashed once (sets_hash: its comparisons hash each batch's several times), then drawn */
 bool md_render_view_draw(md_gpu_stream_t s, md_render_view_t v, const md_render_frame_t* f, md_render_status_t* out) {
+    if (v && f && f->batch_count && f->batches) {
+        if (f->batch_count > v->set_hash_cap) {
+            uint64_t* h = md_realloc(v->r->alloc, v->set_hash, v->set_hash_cap * sizeof(uint64_t), f->batch_count * sizeof(uint64_t));
+            if (h) { v->set_hash = h; v->set_hash_cap = f->batch_count; }
+        }
+        if (f->batch_count <= v->set_hash_cap) {
+            for (uint32_t i = 0; i < f->batch_count; ++i) v->set_hash[i] = sets_hash_of(&f->batches[i]);
+            g_sets_hashed.b = f->batches;
+            g_sets_hashed.n = f->batch_count;
+            g_sets_hashed.h = v->set_hash;
+        }
+    }
+    const bool ok = view_draw(s, v, f, out);
+    g_sets_hashed.b = NULL;
+    g_sets_hashed.n = 0;
+    g_sets_hashed.h = NULL;
+    return ok;
+}
+
+static bool view_draw(md_gpu_stream_t s, md_render_view_t v, const md_render_frame_t* f, md_render_status_t* out) {
     if (out) memset(out, 0, sizeof(*out));
     if (!s || !v || !f || !validate(f)) return false;
     if (!programs_use(v->r, f)) return false;
