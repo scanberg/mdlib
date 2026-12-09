@@ -431,18 +431,34 @@ static md_gpu_chunk_t* md_gpu_heap_temp_acquire(md_gpu_heap_t* h, md_gpu_heap_te
         }
         md_mutex_unlock(&h->mutex);
     } else {
+        /* An oversized chunk (one allocation's, past MD_GPU_HEAP_TEMP_CHUNK_MIN) is taken again only by another
+           oversized allocation; one the GPU is done with that none takes goes back to the backend, as the
+           backends' own oversized upload pages do. A scope's upload of a whole system's positions is then held
+           while in flight, and reused while one follows a frame, rather than kept for good. */
+        const bool big = need > MD_GPU_HEAP_TEMP_CHUNK_MIN;
         for (size_t i = 0; i < spare->size && !c; ++i) {
             md_gpu_chunk_t* sp = spare->data[i];
-            if (sp->retire_value <= done && sp->size >= need) {
+            if (sp->retire_value <= done && sp->size >= need && (big || sp->size <= MD_GPU_HEAP_TEMP_CHUNK_MIN)) {
                 c = sp;
                 c->cursor = 0;
                 c->high   = 0;
                 MD_ARRAY_REMOVE(*spare, i);
             }
         }
+        md_mutex_lock(&h->mutex);
+        for (size_t i = 0; i < spare->size;) {
+            md_gpu_chunk_t* sp = spare->data[i];
+            if (sp->size > MD_GPU_HEAP_TEMP_CHUNK_MIN && sp->retire_value <= done) {
+                MD_ARRAY_REMOVE(*spare, i);
+                md_gpu_heap_temp_chunk_destroy_locked(h, sp);
+            } else {
+                ++i;
+            }
+        }
+        md_mutex_unlock(&h->mutex);
         for (size_t i = spare->size; i-- > 0 && !c;) {
             md_gpu_chunk_t* sp = spare->data[i];
-            if (sp->cursor >= sp->high && sp->cursor + need <= sp->size) {
+            if (sp->cursor >= sp->high && sp->cursor + need <= sp->size && (big || sp->size <= MD_GPU_HEAP_TEMP_CHUNK_MIN)) {
                 c = sp;
                 MD_ARRAY_REMOVE(*spare, i);
             }
@@ -450,7 +466,7 @@ static md_gpu_chunk_t* md_gpu_heap_temp_acquire(md_gpu_heap_t* h, md_gpu_heap_te
         if (!c && kind == MD_GPU_MEM_DEVICE) {
             for (size_t i = spare->size; i-- > 0 && !c;) {
                 md_gpu_chunk_t* sp = spare->data[i];
-                if (sp->cursor + need > sp->size) continue;
+                if (sp->cursor + need > sp->size || (!big && sp->size > MD_GPU_HEAP_TEMP_CHUNK_MIN)) continue;
                 if (!md_gpu_heap_temp_reuse_early(h, t, s)) break;
                 c = sp;
                 MD_ARRAY_REMOVE(*spare, i);

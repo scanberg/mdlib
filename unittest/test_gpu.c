@@ -3511,6 +3511,48 @@ UTEST(gpu, temp_frames_never_reuse_memory_the_gpu_still_reads) {
     gpu_close(&f);
 }
 
+/* An allocation past a chunk's size gets a chunk of its own. Once the GPU is
+   done with it, it is taken again by another allocation as large (a frame's
+   upload of a whole system's positions, every frame of a playing trajectory),
+   and otherwise given back at the next temp allocation rather than kept: a
+   system uploaded once does not hold its upload for good. */
+UTEST(gpu, temp_oversized_chunks_reused_while_needed_then_released) {
+    gpu_fixture_t f;
+    if (!gpu_open(&f)) UTEST_SKIP(gpu_no_device_reason());
+    enum { BIG = 32 << 20, FRAMES = 8 };
+    md_gpu_addr_t dst = gpu_alloc(&f, f.compute, 4096);
+    ASSERT_TRUE(dst != 0);
+    const uint64_t before = gpu_stats(f.dev, MD_GPU_MEM_HOST_WRITE).bytes_temp;
+
+    /* frames of a big upload each, two in flight: their chunks reused */
+    md_gpu_sync_t done[2] = {{0}};
+    uint64_t most = 0;
+    for (int fr = 0; fr < FRAMES; ++fr) {
+        md_gpu_sync_wait(done[fr % 2]);
+        md_gpu_temp_t frame = md_gpu_temp_begin(f.compute);
+        md_gpu_mem_t t = md_gpu_temp_alloc(frame, MD_GPU_MEM_HOST_WRITE, BIG);
+        ASSERT_TRUE(t.cpu != NULL);
+        memset(t.cpu, fr, 4096);
+        ASSERT_TRUE(md_gpu_copy(f.compute, dst, t.gpu, 4096));
+        md_gpu_temp_end(frame);
+        done[fr % 2] = md_gpu_stream_record(f.compute);
+        const uint64_t held = gpu_stats(f.dev, MD_GPU_MEM_HOST_WRITE).bytes_temp - before;
+        if (held > most) most = held;
+    }
+    EXPECT_GE(most, (uint64_t)BIG);
+    EXPECT_LE(most, (uint64_t)3 * BIG);        /* those in flight, not one a frame */
+
+    /* the GPU done, a small allocation: the big chunks go back */
+    md_gpu_sync_wait(md_gpu_stream_record(f.compute));
+    md_gpu_temp_t small = md_gpu_temp_begin(f.compute);
+    EXPECT_TRUE(md_gpu_temp_alloc(small, MD_GPU_MEM_HOST_WRITE, 64).gpu != 0);
+    md_gpu_temp_end(small);
+    EXPECT_LT(gpu_stats(f.dev, MD_GPU_MEM_HOST_WRITE).bytes_temp - before, (uint64_t)BIG);
+
+    md_gpu_free(f.compute, dst);
+    gpu_close(&f);
+}
+
 /* A library can take temp memory inside its caller's scope: the inner scope's
    end leaves the outer allocations alone, and DEVICE temp memory works as
    kernel scratch. */
