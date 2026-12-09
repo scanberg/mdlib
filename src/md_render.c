@@ -233,13 +233,14 @@ typedef struct gpu_lists_t {
     uint32_t      vis_cap, _vpad;   /* entries vin and vout each hold */
     md_gpu_addr_t sbits;            /* a uint per cluster work item: a spline cluster's stride this raster (md_render.slang, spl_kept) */
     md_gpu_addr_t smap;             /* a uint2 per spline part: its record + 1 this raster and its kept neighbours (spline_records) */
+    md_gpu_addr_t hw2x;             /* the spline parts past hw2's entries (its records' list at its most): drawn without records */
     md_gpu_addr_t caps;             /* uint32 [L_COUNT]: the entries each list holds (after this in lists_buf);
                                        an append past them is lost, its count kept */
 } gpu_lists_t;
 
 /* The lists (gpu_lists_t.caps; md_render.slang's L_*), in ensure_lists' order */
 enum { L_CVIS, L_CST, L_HW0, L_HW1, L_ST0, L_ST1, L_SMALL, L_HW2, L_ST2, L_HW3, L_ST3, L_HW2B, L_HW2G, L_TILES,
-       L_HW4, L_ST4, L_TR0, L_TR1, L_TR4, L_HW2F, L_CR, L_CRC, L_COUNT };
+       L_HW4, L_ST4, L_TR0, L_TR1, L_TR4, L_HW2F, L_CR, L_CRC, L_HW2X, L_COUNT };
 
 /* counters[] (md_render.slang C_*) */
 enum {
@@ -265,6 +266,8 @@ enum {
     C_HWSF1 = 154, C_HWSF2 = 155,   /* the boxes of the parts without sections (hw2f): phase 1 and 2 */
     C_ICMDSF = 156,                 /* md_gpu_draw_indexed_cmd_t of hw2f, phase 1 and 2: 156..165 */
     C_SECT_P1 = 166,                /* C_SECT after phase 1's records: spline_sections' ranges */
+    C_HWSX1 = 168, C_HWSX2 = 169,   /* spline parts past hw2's entries (hw2x): phase 1 and 2 */
+    C_ICMDSX = 170,                 /* md_gpu_draw_indexed_cmd_t of hw2x, phase 1 and 2: 170..179 */
     C_ZRANGE = 316,                 /* phase 1's visible clusters' view depths, for the order: 316, 317 */
     C_BKT = 320, C_BKO = 576,       /* phase 1's spline boxes' depth buckets: counts and starts, 256 each */
     C_TILES = 832,                  /* the resolve's tiles with spline, with polygon pixels: 832, 833 */
@@ -677,6 +680,7 @@ struct md_render_view {
     /* Each list's entries (L_*): those it holds (gpu_lists_t.caps), the most it may hold (its worst case, or the
        ceiling), the most a raster asked for (its counts, in the stats) */
     uint32_t            list_cap[L_COUNT];
+    uint32_t            list_warned;       /* the lists md_render_view_stats has told of, at their most and short (a bit each) */
     uint32_t            list_max[L_COUNT];
     uint64_t            list_seen[L_COUNT];
     md_gpu_addr_t       counters;          /* uint32 [C_COUNT]                 */
@@ -1712,11 +1716,15 @@ static gpu_args_t base_args(const md_render_view_t v) {
 #define LIST_CEIL_BYTES  (256ull << 20)
 static uint32_t g_list_floor = 0;       /* md_render_debug_list_floor: entries, for every list; 0: the above */
 void md_render_debug_list_floor(uint32_t entries) { g_list_floor = entries; }
+static uint64_t g_list_ceil = 0;        /* md_render_debug_list_ceiling: bytes, for every list; 0: LIST_CEIL_BYTES */
+void md_render_debug_list_ceiling(uint64_t bytes) { g_list_ceil = bytes; }
 
 static uint64_t list_cap_for(uint64_t worst, uint64_t seen, uint64_t bytes, uint64_t px, uint64_t hard, uint64_t* max_out) {
     uint64_t floor = g_list_floor ? g_list_floor : (8u * px > LIST_FLOOR_MIN ? 8u * px : LIST_FLOOR_MIN) / bytes;
     uint64_t ceil  = g_list_floor ? worst : LIST_CEIL_BYTES / bytes;
     if (ceil < floor) ceil = floor;
+    if (g_list_ceil && ceil > g_list_ceil / bytes) ceil = g_list_ceil / bytes;     /* a test's, below the floor too */
+    if (floor > ceil) floor = ceil;
     if (ceil > hard) ceil = hard;
     if (worst > hard) worst = hard;
     uint64_t mx = worst < ceil ? worst : ceil;
@@ -1751,6 +1759,7 @@ static void list_needs(uint64_t out[L_COUNT], const uint32_t* c) {
     out[L_HW2F]  = (uint64_t)c[C_HWSF1] + c[C_HWSF2];
     out[L_CR]    = (uint64_t)c[C_CR1] + c[C_CR2];
     out[L_CRC]   = (uint64_t)c[C_CRC1] + c[C_CRC2];
+    out[L_HW2X]  = (uint64_t)c[C_HWSX1] + c[C_HWSX2];
 }
 
 /* The counts of the rasters whose stats have come back: the most each list
@@ -1837,8 +1846,8 @@ static bool ensure_lists(md_gpu_stream_t s, md_render_view_t v, const uint64_t w
     /* the cull's entries: blocks, phase 1's and phase 2's retests of the same */
     const uint64_t worst[L_COUNT] = { 2u * blocks_all, blocks_all, work[0], work[1], work[0], work[1], tot, work[2], work[2], work[3], work[3], work[2], 16u * work[2],
                                       (work[2] || work[3]) ? 2u * tiles : 0u, work[4], work[4], trw[0], trw[1], trw[2], 16u * work[2], compute ? 2u * blocks : 0u,
-                                      compute ? 2u * blocks : 0u };
-    const uint32_t esize[L_COUNT] = { 16, 16, 4, 4, 4, 4, 4, 4, 4, 4, 4, 320, 4, 4, 4, 4, 4, 4, 4, 4, 16, 16 };   /* SPLINE_RECORD float4; spline_pieces' 16 */
+                                      compute ? 2u * blocks : 0u, work[2] };
+    const uint32_t esize[L_COUNT] = { 16, 16, 4, 4, 4, 4, 4, 4, 4, 4, 4, 320, 4, 4, 4, 4, 4, 4, 4, 4, 16, 16, 4 };   /* SPLINE_RECORD float4; spline_pieces' 16 */
     const uint64_t npx = (uint64_t)v->width * v->height;
     uint64_t sizes[L_COUNT], mx[L_COUNT];
     for (int i = 0; i < L_COUNT; ++i) {
@@ -1859,7 +1868,7 @@ static bool ensure_lists(md_gpu_stream_t s, md_render_view_t v, const uint64_t w
     uint32_t caps[L_COUNT];
     md_gpu_addr_t o = v->list_mem;
     md_gpu_addr_t* dst[L_COUNT] = { &l.cvis, &l.cst, &l.hw0, &l.hw1, &l.st0, &l.st1, &l.small, &l.hw2, &l.st2, &l.hw3, &l.st3, &l.hw2b, &l.hw2g, &l.tiles, &l.hw4, &l.st4,
-                                    &l.tr0, &l.tr1, &l.tr4, &l.hw2f, &l.cr, &l.crc };
+                                    &l.tr0, &l.tr1, &l.tr4, &l.hw2f, &l.cr, &l.crc, &l.hw2x };
     for (int i = 0; i < L_COUNT; ++i) {
         *dst[i] = o;
         o += align_addr((sizes[i] + 1) * esize[i]);
@@ -2084,6 +2093,9 @@ static bool run_raster(md_gpu_stream_t s, md_render_view_t v, uint32_t phase, bo
             /* the parts whose sections the buffer did not hold (none, but where the count asked for grew) */
             a.list = 15;
             md_gpu_draw_indexed_indirect(s, d ? r->spline_full_depth : r->spline_full, v->box_idx, MD_GPU_INDEX_U16, CTR(v, C_ICMDSF + (phase - 1) * 5), 1, &a, sizeof(a));
+            /* the parts past hw2's entries (its records' list at its most): each made again in its fragments */
+            a.list = 16;
+            md_gpu_draw_indexed_indirect(s, d ? r->spline_full_depth : r->spline_full, v->box_idx, MD_GPU_INDEX_U16, CTR(v, C_ICMDSX + (phase - 1) * 5), 1, &a, sizeof(a));
         }
         else             md_gpu_draw_indexed_indirect(s, d ? r->polygon_depth : r->polygon_vis, v->box_idx, MD_GPU_INDEX_U16, CTR(v, C_ICMDP + (phase - 1) * 5), 1, &a, sizeof(a));
     }
@@ -2293,7 +2305,24 @@ bool md_render_view_stats(md_render_view_t v, md_render_stats_t* out) {
     out->raster      = v->stats[best].raster;
     uint64_t need[L_COUNT];
     list_needs(need, c);
-    for (int k = 0; k < L_COUNT; ++k) if (k != L_HW2B && need[k] > v->stats[best].caps[k]) out->dropped += need[k] - v->stats[best].caps[k];
+    /* hw2's overflow is drawn from hw2x (without records): lost only past hw2x's own entries */
+    for (int k = 0; k < L_COUNT; ++k) if (k != L_HW2B && k != L_HW2 && need[k] > v->stats[best].caps[k]) out->dropped += need[k] - v->stats[best].caps[k];
+    /* A list at its most and short, told once a view: it will not grow to what the scene asks */
+    {
+        static const char* names[L_COUNT] = { "cluster entries", "state cluster entries", "hardware spheres", "hardware capsules",
+            "state spheres", "state capsules", "small elements", "spline parts", "state spline parts", "polygons", "state polygons",
+            "spline records", "spline boxes", "tiles", "triangles", "state triangles", "transparent spheres", "transparent capsules",
+            "transparent triangles", "spline parts without sections", "small sphere blocks", "small capsule blocks", "spline parts without records" };
+        for (int k = 0; k < L_COUNT; ++k) {
+            const uint32_t cap = v->stats[best].caps[k];
+            if (k == L_HW2B || need[k] <= cap || cap < v->list_max[k] || (v->list_warned & (1u << k))) continue;
+            v->list_warned |= 1u << k;
+            if (k == L_HW2) MD_LOG_INFO("md_render: %llu spline parts asked for, records for at most %u: the rest drawn without (slower)",
+                                        (unsigned long long)need[k], cap);
+            else            MD_LOG_ERROR("md_render: %llu %s asked for, at most %u held: the rest are not drawn",
+                                         (unsigned long long)need[k], names[k], cap);
+        }
+    }
     out->list_bytes  = v->list_mem_cap;
     v->stats_returned = out->raster;
     for (uint32_t i = 0; i < STAT_SLOTS; ++i) if (v->stats[i].raster <= v->stats_returned) v->stats[i].pending = false;

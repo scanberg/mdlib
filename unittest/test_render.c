@@ -1153,6 +1153,87 @@ UTEST(render, spline_subsampling_blends) {
     f_close(&fx);
 }
 
+/* Spline parts past the records' list (at its most: here md_render_debug_list_ceiling's 640 KB, about 2000 of
+   them) are drawn without records (Lists.hw2x, their parts made again in their fragments), not lost: nothing
+   dropped, and the picture the reference's, where the lists hold every record. 28 800 parts, wavy ribbons in
+   three layers, unsubsampled. Without records nor sections a part's depths may differ from the reference's in
+   their last bits; ids at a seam's ties. */
+UTEST(render, spline_parts_past_the_records_drawn) {
+    fix_t fx;
+    if (!f_open(&fx)) UTEST_SKIP(f_skip_reason());
+    const uint32_t W = 160, H = 120;
+    cam_t c = { .tan_half = 0.6f, .aspect = (float)W / H, .n = 0.1f };
+    enum { CH = 48, PER = 600, N = CH * PER };
+    float* pos = malloc(N * 12);
+    float* axis = malloc(N * 16);
+    float* profile = malloc(N * 16);
+    uint32_t* index = malloc(N * 4);
+    for (int ch = 0; ch < CH; ++ch) {
+        const int layer = ch % 3;
+        const float y0 = -2.6f + 5.2f * (float)(ch / 3) / (CH / 3 - 1);
+        const float z0 = -7.0f - 4.0f * layer, z1 = z0 - 10.0f;
+        for (int k = 0; k < PER; ++k) {
+            const int i = ch * PER + k;
+            const float u = (float)k / (PER - 1);
+            pos[3 * i + 0] = -6.0f + 12.0f * u;
+            pos[3 * i + 1] = y0 + 0.08f * sinf(40.0f * u + ch);
+            pos[3 * i + 2] = z0 + (z1 - z0) * u + 0.05f * cosf(55.0f * u);
+            axis[4 * i + 0] = 0.0f; axis[4 * i + 1] = 1.0f; axis[4 * i + 2] = 0.0f; axis[4 * i + 3] = 0.0f;
+            profile[4 * i + 0] = profile[4 * i + 1] = 0.12f;
+            profile[4 * i + 2] = profile[4 * i + 3] = 0.04f;
+            index[i] = (uint32_t)i | (k == 0 ? MD_RENDER_SPLINE_FIRST : 0u) | (k == PER - 1 ? MD_RENDER_SPLINE_LAST : 0u);
+        }
+    }
+    md_render_batch_t b = {0};
+    b.key = 35; b.kind = MD_RENDER_SPLINES; b.count = N; b.points.count = N;
+    b.points.position = f_buf(&fx, pos, N * 12);
+    b.index = f_buf(&fx, index, N * 4);
+    b.style.splines.axis    = f_buf(&fx, axis, N * 16);
+    b.style.splines.profile = f_buf(&fx, profile, N * 16);
+    free(pos); free(axis); free(profile); free(index);
+    md_render_debug_spline_stride(0.0f);
+    md_render_view_t ref = md_render_view_create(fx.r, "reference, every record");
+    md_render_frame_t f = frame_of(W, H, make_camera(&c), &b, 1);
+    for (int r = 0; r < 3; ++r) {                       /* its counts back: its lists as they ask */
+        f.content[MD_RENDER_CONTENT_GEOMETRY]++;
+        ASSERT_TRUE(md_render_view_draw(fx.gfx, ref, &f, NULL));
+        md_gpu_stream_sync(fx.gfx);
+    }
+    md_render_debug_list_ceiling(640u << 10);           /* the views' lists sized from here on: fx.view's */
+    for (int r = 0; r < 3; ++r) {
+        f.content[MD_RENDER_CONTENT_GEOMETRY]++;
+        ASSERT_TRUE(md_render_view_draw(fx.gfx, fx.view, &f, NULL));
+        md_gpu_stream_sync(fx.gfx);
+    }
+    md_render_debug_list_ceiling(0u);
+    md_render_stats_t st;
+    ASSERT_TRUE(md_render_view_stats(fx.view, &st));
+    uint32_t* ia = malloc(W * H * 8); uint32_t* ib = malloc(W * H * 8);
+    float* da = malloc(W * H * 4); float* db = malloc(W * H * 4);
+    ASSERT_TRUE(f_read(&fx, md_render_view_targets(fx.view).id, ia, W * H * 8) && f_read(&fx, md_render_view_targets(ref).id, ib, W * H * 8) &&
+                f_read(&fx, md_render_view_targets(fx.view).depth, da, W * H * 4) && f_read(&fx, md_render_view_targets(ref).depth, db, W * H * 4));
+    int bad = 0, ties = 0, covered = 0;
+    for (uint32_t i = 0; i < W * H; ++i) {
+        const bool ca = da[i] > 0.0f, cb = db[i] > 0.0f;
+        covered += cb;
+        if (ca != cb || fabsf(da[i] - db[i]) > 1e-5f * db[i]) {
+            if (bad < 6) printf("    pixel (%u, %u): id %u depth %.9g  vs reference %u depth %.9g\n", i % W, i / W, ia[2 * i], da[i], ib[2 * i], db[i]);
+            bad++;
+        } else if (ia[2 * i] != ib[2 * i] || ia[2 * i + 1] != ib[2 * i + 1]) ties++;
+    }
+    free(ia); free(ib); free(da); free(db);
+    printf("    %u parts, %u drawn; dropped %llu; %d px covered, %d differ, %d ties\n", (uint32_t)N, st.hardware[0] + st.hardware[1],
+           (unsigned long long)st.dropped, covered, bad, ties);
+    EXPECT_GT(st.hardware[0] + st.hardware[1], 20000u);   /* far past the records' 2000 */
+    EXPECT_EQ(0u, (uint32_t)st.dropped);
+    EXPECT_GT(covered, (int)(W * H / 4));
+    EXPECT_EQ(0, bad);
+    EXPECT_LT(ties, 1 + covered / 100);
+    md_render_debug_spline_stride(-1.0f);
+    md_render_view_destroy(fx.gfx, ref);
+    f_close(&fx);
+}
+
 UTEST(render, spline_curves_match_the_sweep) {
     fix_t fx;
     if (!f_open(&fx)) UTEST_SKIP(f_skip_reason());

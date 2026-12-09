@@ -361,6 +361,7 @@ struct ListsData {
     uint      _vpad;
     uint*     sbits;            // a spline cluster work item's stride this raster (spl_kept; cull_clusters writes it)
     uint2*    smap;             // a spline part's record + 1 this raster and its kept neighbours (spline_records; the resolve)
+    uint*     hw2x;             // the spline parts past hw2's (and so its records') entries: drawn without records (list 16)
     uint*     caps;             // entries each list holds (L_*): an append past it goes to its spare entry at caps[i]
                                 // (every list has one) and is lost, its count kept (md_render.c sizes the next from it)
 };
@@ -414,6 +415,7 @@ struct Lists {
     property uint vis_cap { get { return p->vis_cap; } }
     property uint* sbits { get { return p->sbits; } }
     property uint2* smap { get { return p->smap; } }
+    property uint* hw2x { get { return p->hw2x; } }
     uint cap(uint i) { return p->caps[i]; }
     // the index an append writes at: its own, or past the list's end its spare entry
     uint at(uint i, uint k) { return min(k, p->caps[i]); }
@@ -423,7 +425,7 @@ Lists lists_at(ListsData* t) { Lists l; l.p = t; l.counters_ = t->counters; retu
 // The lists' capacities (ListsData.caps), md_render.c's order
 static const uint L_CVIS = 0u, L_CST = 1u, L_HW0 = 2u, L_HW1 = 3u, L_ST0 = 4u, L_ST1 = 5u, L_SMALL = 6u;
 static const uint L_HW2 = 7u, L_ST2 = 8u, L_HW3 = 9u, L_ST3 = 10u, L_HW2B = 11u, L_HW2G = 12u, L_TILES = 13u, L_HW4 = 14u, L_ST4 = 15u;
-static const uint L_TR0 = 16u, L_TR1 = 17u, L_TR4 = 18u, L_HW2F = 19u, L_CR = 20u, L_CRC = 21u;
+static const uint L_TR0 = 16u, L_TR1 = 17u, L_TR4 = 18u, L_HW2F = 19u, L_CR = 20u, L_CRC = 21u, L_HW2X = 22u;
 
 // What of a list's two phases' counts it holds: phase 1's [0, min(c1, cap)),
 // phase 2's after them up to the cap. x: the count, y: the first.
@@ -474,6 +476,9 @@ static const uint C_HWSF1      = 154;  // the boxes of the parts without section
 static const uint C_HWSF2      = 155;  // and phase 2
 static const uint C_ICMDSF     = 156;  // md_gpu_draw_indexed_cmd_t of hw2f [phase - 1]: 156..165
 static const uint C_SECT_P1    = 166;  // C_SECT after phase 1's records (finalize): spline_sections' ranges
+static const uint C_HWSX1      = 168;  // spline parts past hw2's entries (Lists.hw2x), phase 1
+static const uint C_HWSX2      = 169;  // and phase 2
+static const uint C_ICMDSX     = 170;  // md_gpu_draw_indexed_cmd_t of hw2x [phase - 1]: 170..179
 static const uint C_CTILES     = 152;  // the compute raster's tiles listed (Lists.ctiles)
 static const uint C_ZRANGE     = 316;  // phase 1's visible clusters' view depths (spl_order): ~nearest (max), farthest (max)
 static const uint SPLINE_BUCKETS = 256u;   // at most (spl_order)
@@ -3817,7 +3822,13 @@ void element_pass<let SPL : int>(BatchData* batches, ViewData v, Lists L, uint p
         uint base3 = phase == 2u ? L.counters[C_HWP1] : 0u;
         uint ih2 = wave_append(L.counters + (phase == 2u ? C_HWS2 : C_HWS1), out == OUT_HW && !poly);
         uint ih3 = wave_append(L.counters + (phase == 2u ? C_HWP2 : C_HWP1), out == OUT_HW && poly);
-        if (out == OUT_HW) { if (poly) L.hw3[L.at(L_HW3, base3 + ih3)] = ent; else L.hw2[L.at(L_HW2, base2 + ih2)] = ent; }
+        // a spline part past hw2's entries (its records' list, the costly one, at its most): into hw2x, drawn
+        // without a record, rather than lost
+        bool over = out == OUT_HW && !poly && base2 + ih2 >= L.cap(L_HW2);
+        uint basex = phase == 2u ? L.counters[C_HWSX1] : 0u;
+        uint ihx = wave_append(L.counters + (phase == 2u ? C_HWSX2 : C_HWSX1), over);
+        if (over) L.hw2x[L.at(L_HW2X, basex + ihx)] = ent;
+        else if (out == OUT_HW) { if (poly) L.hw3[L.at(L_HW3, base3 + ih3)] = ent; else L.hw2[L.at(L_HW2, base2 + ih2)] = ent; }
         // a spline part's record and boxes: spline_records, after this pass
         wave_count(L.counters + C_OUTSIDE, out == OUT_OUTSIDE);
         wave_count(L.counters + C_LOD,     out == OUT_LOD);
@@ -4111,6 +4122,13 @@ void finalize(uint3 tid : SV_DispatchThreadID) {
     uint2 h1 = held(c[C_HW1 + 1u], c[C_HW2 + 1u], L.cap(L_HW1),  phase);
     uint2 hg = held(c[C_HWSG1],    c[C_HWSG2],    L.cap(L_HW2G), phase);
     uint2 hf = held(c[C_HWSF1],    c[C_HWSF2],    L.cap(L_HW2F), phase);
+    uint2 hx = held(c[C_HWSX1],    c[C_HWSX2],    L.cap(L_HW2X), phase);
+    uint* xcmd = c + C_ICMDSX + (phase - 1u) * 5u;  // the spline parts without records (hw2x): boxes as the state lists'
+    xcmd[0] = 36u;
+    xcmd[1] = hx.x;
+    xcmd[2] = 0u;
+    xcmd[3] = 0u;
+    xcmd[4] = hx.y;
     uint2 hp = held(c[C_HWP1],     c[C_HWP2],     L.cap(L_HW3),  phase);
     uint2 ht = held(c[C_HWT1],     c[C_HWT2],     L.cap(L_HW4),  phase);
     uint2 hs = held(c[C_SMALL1],   c[C_SMALL2],   L.cap(L_SMALL), phase);
@@ -4637,6 +4655,7 @@ uint list_entry(Args a, uint i) {
     case 9u: return L.st4[i];
     case 10u: return L.tr0[i];
     case 11u: return L.tr1[i];
+    case 16u: return L.hw2x[i];
     default: return L.tr4[i];
     }
 }

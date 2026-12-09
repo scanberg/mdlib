@@ -60,6 +60,9 @@ void md_render_debug_raster_probe(uint32_t mode);
    place of the worst case below a floor of the target's pixels: their
    overflow, on small scenes. 0: the default. */
 void md_render_debug_list_floor(uint32_t entries);
+/* Every cull list at most this many bytes (0: md_render's own ceiling): to
+   test what happens past a list's most on a small scene */
+void md_render_debug_list_ceiling(uint64_t bytes);
 /* Called with each pass's name as it is recorded */
 void md_render_debug_pass_hook(void (*hook)(void* user, const char* pass), void* user);
 bool md_render_debug_kernel_info(md_render_ctx_t r, uint32_t i, const char** name, md_gpu_kernel_info_t* info);
