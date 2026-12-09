@@ -147,6 +147,10 @@ enum {
     F_RADIUS_PX    = 1u << 31,
 };
 
+/* The record's kind word: the kind, and whether the instances have attribute offsets (attr_offset), which every
+   access of a batch reads (md_render.slang, batch_at) and the flags have no room for */
+#define KIND_ATTR_OFFSET 0x80000000u
+
 typedef struct gpu_batch_t {
     uint32_t      kind, count, instance_count, flags;
     uint32_t      stride, vel_stride, attr_count, color_mode;
@@ -185,8 +189,10 @@ typedef struct gpu_batch_t {
     md_gpu_addr_t joint_bits;                                     /* SPHERES joints: a bit per sphere x instance, its stick's round end drawn */
     uint32_t      joint_slot;                                     /* CAPSULES: their joints' batch + 1; SPHERES: 1, joints (joint_bits) */
     uint32_t      spl_base;                                       /* SPLINES: its parts' first entry in Lists.smap (of the splines' work) */
+    md_gpu_addr_t attr_offset;                                    /* uint32 per instance, added to its attribute indices (KIND_ATTR_OFFSET) */
+    uint32_t      _apad0, _apad1;                                 /* to the record's alignment (16, tint) */
 } gpu_batch_t;
-_Static_assert(sizeof(gpu_batch_t) == 432, "Batch mirror");
+_Static_assert(sizeof(gpu_batch_t) == 448, "Batch mirror");
 
 typedef struct gpu_args_t {
     md_gpu_addr_t        view;
@@ -323,21 +329,34 @@ void md_render_debug_pass_hook(void (*hook)(void* user, const char* pass), void*
    Context
    ========================================================================= */
 
+/* The pipelines and kernels: a set of them per value of the shaders' specialization constant ATTR_OFFSETS
+   (md_render.slang), the drawing ones being the set its frame needs (programs_use) */
+#define MD_RENDER_PROGRAMS \
+    md_gpu_pipeline_t sphere_vis, sphere_mask, capsule_vis, capsule_mask, spline_vis, spline_mask, polygon_vis, polygon_mask, triangle_vis, triangle_mask, merge; \
+    md_gpu_pipeline_t sphere_kb, capsule_kb, triangle_kb;     /* transparent: into the K-buffer */ \
+    md_gpu_pipeline_t sphere_kb2, capsule_kb2, triangle_kb2;  /* ... its two-pass fallback (32-bit atomics) */ \
+    /* depth-only frames': no colour attachment (triangles: no fragment stage) */ \
+    md_gpu_pipeline_t sphere_depth, capsule_depth, spline_depth, polygon_depth, triangle_depth, merge_depth; \
+    md_gpu_pipeline_t spline_full, spline_full_depth;   /* the parts without sections (hw2f): spline_full_fs */ \
+    md_gpu_kernel_t   k_resolve, k_mask_visible, k_export, k_pick, k_cull, k_finalize, k_raster_small, k_raster_spheres, k_raster_capsules, k_hiz, k_refit, k_cull_clusters; \
+    md_gpu_kernel_t   k_joints, k_resolve_small; \
+    md_gpu_kernel_t   k_resolve_layers; \
+    /* the heavy twins (md_render.slang, kind_taken): run only for frames with splines or polygons */ \
+    md_gpu_kernel_t   k_refit_heavy, k_cull_heavy, k_resolve_heavy, k_resolve_poly, k_spline_order; \
+    md_gpu_kernel_t   k_spline_records, k_spline_sections;
+
+typedef struct programs_t { MD_RENDER_PROGRAMS } programs_t;
+
 struct md_render {
     md_gpu_device_t   dev;
     md_allocator_i*   alloc;
-    md_gpu_pipeline_t sphere_vis, sphere_mask, capsule_vis, capsule_mask, spline_vis, spline_mask, polygon_vis, polygon_mask, triangle_vis, triangle_mask, merge;
-    md_gpu_pipeline_t sphere_kb, capsule_kb, triangle_kb;     /* transparent: into the K-buffer */
-    md_gpu_pipeline_t sphere_kb2, capsule_kb2, triangle_kb2;  /* ... its two-pass fallback (32-bit atomics) */
-    /* depth-only frames': no colour attachment (triangles: no fragment stage) */
-    md_gpu_pipeline_t sphere_depth, capsule_depth, spline_depth, polygon_depth, triangle_depth, merge_depth;
-    md_gpu_pipeline_t spline_full, spline_full_depth;   /* the parts without sections (hw2f): spline_full_fs */
-    md_gpu_kernel_t   k_resolve, k_mask_visible, k_export, k_pick, k_cull, k_finalize, k_raster_small, k_raster_spheres, k_raster_capsules, k_hiz, k_refit, k_cull_clusters;
-    md_gpu_kernel_t   k_joints, k_resolve_small;
-    md_gpu_kernel_t   k_resolve_layers;
-    /* the heavy twins (md_render.slang, kind_taken): run only for frames with splines or polygons */
-    md_gpu_kernel_t   k_refit_heavy, k_cull_heavy, k_resolve_heavy, k_resolve_poly, k_spline_order;
-    md_gpu_kernel_t   k_spline_records, k_spline_sections;
+    union {
+        struct { MD_RENDER_PROGRAMS };    /* the set in use: r->k_cull, r->sphere_vis, ... */
+        programs_t prog;
+    };
+    programs_t        sets[2];         /* [ATTR_OFFSETS]: made, the second on the first frame with attribute offsets */
+    bool              have_set[2];
+    uint32_t          set_in_use;
     bool              atomic_int64;    /* the compute raster is possible */
     bool              atomic_int64_fetch;  /* the K-buffer's cascade is (in fragment stages) */
     bool              fragment_stores;     /* its two-pass fallback is */
@@ -347,17 +366,24 @@ struct md_render {
 /* PIPE_VIS: the ids and the heavy kinds' normals; PIPE_SHADED: all four
    targets (spheres and capsules shade in the raster, ShadedOut) */
 enum { PIPE_VIS, PIPE_SHADED, PIPE_MASK, PIPE_KB, PIPE_DEPTH };
-static md_gpu_pipeline_t make_pipeline_topo(md_gpu_device_t dev, md_gpu_shader_t vs, md_gpu_shader_t fs, int kind, const char* label, md_gpu_topology_t topology);
-static md_gpu_pipeline_t make_pipeline(md_gpu_device_t dev, md_gpu_shader_t vs, md_gpu_shader_t fs, int kind, const char* label) {
-    return make_pipeline_topo(dev, vs, fs, kind, label, MD_GPU_TOPOLOGY_TRIANGLES);
+/* The shaders' specialization constants (md_render.slang, in declaration order) */
+typedef struct spec_t {
+    uint32_t attr_offsets;     /* ATTR_OFFSETS: batches with per instance attributes (md_render_batch_t.attr_offset) */
+} spec_t;
+
+static md_gpu_pipeline_t make_pipeline_topo(md_gpu_device_t dev, const spec_t* spec, md_gpu_shader_t vs, md_gpu_shader_t fs, int kind, const char* label, md_gpu_topology_t topology);
+static md_gpu_pipeline_t make_pipeline(md_gpu_device_t dev, const spec_t* spec, md_gpu_shader_t vs, md_gpu_shader_t fs, int kind, const char* label) {
+    return make_pipeline_topo(dev, spec, vs, fs, kind, label, MD_GPU_TOPOLOGY_TRIANGLES);
 }
 /* The spheres' quads as strips of 4 (sphere_vs): a list of 6 ran the vertex stage 6 times a sphere */
-static md_gpu_pipeline_t make_sphere_pipeline(md_gpu_device_t dev, md_gpu_shader_t vs, md_gpu_shader_t fs, int kind, const char* label) {
-    return make_pipeline_topo(dev, vs, fs, kind, label, MD_GPU_TOPOLOGY_TRIANGLE_STRIP);
+static md_gpu_pipeline_t make_sphere_pipeline(md_gpu_device_t dev, const spec_t* spec, md_gpu_shader_t vs, md_gpu_shader_t fs, int kind, const char* label) {
+    return make_pipeline_topo(dev, spec, vs, fs, kind, label, MD_GPU_TOPOLOGY_TRIANGLE_STRIP);
 }
-static md_gpu_pipeline_t make_pipeline_topo(md_gpu_device_t dev, md_gpu_shader_t vs, md_gpu_shader_t fs, int kind, const char* label, md_gpu_topology_t topology) {
+static md_gpu_pipeline_t make_pipeline_topo(md_gpu_device_t dev, const spec_t* spec, md_gpu_shader_t vs, md_gpu_shader_t fs, int kind, const char* label, md_gpu_topology_t topology) {
     const bool mask = kind == PIPE_MASK;
     md_gpu_pipeline_desc_t pd = {0};
+    pd.constants      = spec;
+    pd.constants_size = sizeof(*spec);
     pd.vertex       = vs;
     pd.fragment     = fs;
     pd.topology     = topology;
@@ -400,6 +426,94 @@ static md_gpu_pipeline_t make_pipeline_topo(md_gpu_device_t dev, md_gpu_shader_t
     return md_gpu_pipeline_create(dev, &pd);
 }
 
+static md_gpu_kernel_t kernel(md_gpu_device_t device, md_gpu_kernel_desc_t* kd, const spec_t* spec) {
+    kd->constants      = spec;
+    kd->constants_size = sizeof(*spec);
+    return md_gpu_kernel_create(device, kd);
+}
+
+static void programs_destroy(programs_t* p);
+
+/* The set of programs of ATTR_OFFSETS attr_offsets into r's fields in use (r->prog). The optional ones (the compute
+   raster, the K-buffer) as r's flags allow, which the first set made decides */
+static bool create_programs(md_render_ctx_t r, uint32_t attr_offsets) {
+    md_gpu_device_t device = r->dev;
+    const spec_t spec = { attr_offsets };
+    memset(&r->prog, 0, sizeof(r->prog));
+    r->sphere_vis   = make_sphere_pipeline(device, &spec, md_shader_md_render_sphere_vs_shader(),  md_shader_md_render_sphere_fs_shader(),       PIPE_SHADED, "md_render.sphere");
+    r->sphere_mask  = make_sphere_pipeline(device, &spec, md_shader_md_render_sphere_vs_shader(),  md_shader_md_render_sphere_mask_fs_shader(),  PIPE_MASK, "md_render.sphere_mask");
+    r->capsule_vis  = make_pipeline(device, &spec, md_shader_md_render_capsule_vs_shader(), md_shader_md_render_capsule_fs_shader(),      PIPE_SHADED, "md_render.capsule");
+    r->capsule_mask = make_pipeline(device, &spec, md_shader_md_render_capsule_vs_shader(), md_shader_md_render_capsule_mask_fs_shader(), PIPE_MASK, "md_render.capsule_mask");
+    r->spline_vis   = make_pipeline(device, &spec, md_shader_md_render_spline_vs_shader(),  md_shader_md_render_spline_fs_shader(),       PIPE_VIS,  "md_render.spline");
+    r->spline_mask  = make_pipeline(device, &spec, md_shader_md_render_spline_vs_shader(),  md_shader_md_render_spline_mask_fs_shader(),  PIPE_MASK, "md_render.spline_mask");
+    r->polygon_vis  = make_pipeline(device, &spec, md_shader_md_render_polygon_vs_shader(), md_shader_md_render_polygon_fs_shader(),      PIPE_SHADED, "md_render.polygon");
+    r->polygon_mask = make_pipeline(device, &spec, md_shader_md_render_polygon_vs_shader(), md_shader_md_render_polygon_mask_fs_shader(), PIPE_MASK, "md_render.polygon_mask");
+    r->triangle_vis  = make_pipeline(device, &spec, md_shader_md_render_triangle_vs_shader(), md_shader_md_render_triangle_fs_shader(),      PIPE_VIS,  "md_render.triangle");
+    r->triangle_mask = make_pipeline(device, &spec, md_shader_md_render_triangle_vs_shader(), md_shader_md_render_triangle_mask_fs_shader(), PIPE_MASK, "md_render.triangle_mask");
+    r->merge        = make_pipeline(device, &spec, md_shader_md_render_merge_vs_shader(),   md_shader_md_render_merge_fs_shader(),        PIPE_SHADED, "md_render.merge");
+    const md_gpu_shader_t no_fs = {0};
+    r->sphere_depth   = make_sphere_pipeline(device, &spec, md_shader_md_render_sphere_vs_shader(),   md_shader_md_render_sphere_depth_fs_shader(),  PIPE_DEPTH, "md_render.sphere_depth");
+    r->capsule_depth  = make_pipeline(device, &spec, md_shader_md_render_capsule_vs_shader(),  md_shader_md_render_capsule_depth_fs_shader(), PIPE_DEPTH, "md_render.capsule_depth");
+    r->spline_depth   = make_pipeline(device, &spec, md_shader_md_render_spline_vs_shader(),   md_shader_md_render_spline_depth_fs_shader(),  PIPE_DEPTH, "md_render.spline_depth");
+    r->spline_full    = make_pipeline(device, &spec, md_shader_md_render_spline_vs_shader(),   md_shader_md_render_spline_full_fs_shader(),   PIPE_VIS,   "md_render.spline_full");
+    r->spline_full_depth = make_pipeline(device, &spec, md_shader_md_render_spline_vs_shader(), md_shader_md_render_spline_full_depth_fs_shader(), PIPE_DEPTH, "md_render.spline_full_depth");
+    r->polygon_depth  = make_pipeline(device, &spec, md_shader_md_render_polygon_vs_shader(),  md_shader_md_render_polygon_depth_fs_shader(), PIPE_DEPTH, "md_render.polygon_depth");
+    r->triangle_depth = make_pipeline(device, &spec, md_shader_md_render_triangle_vs_shader(), no_fs,                                         PIPE_DEPTH, "md_render.triangle_depth");
+    r->merge_depth    = make_pipeline(device, &spec, md_shader_md_render_merge_vs_shader(),    md_shader_md_render_merge_depth_fs_shader(),   PIPE_DEPTH, "md_render.merge_depth");
+    if (r->fragment_stores) {
+        r->sphere_kb2   = make_sphere_pipeline(device, &spec, md_shader_md_render_sphere_vs_shader(),   md_shader_md_render_sphere_kb2_fs_shader(),   PIPE_KB, "md_render.sphere_kb2");
+        r->capsule_kb2  = make_pipeline(device, &spec, md_shader_md_render_capsule_vs_shader(),  md_shader_md_render_capsule_kb2_fs_shader(),  PIPE_KB, "md_render.capsule_kb2");
+        r->triangle_kb2 = make_pipeline(device, &spec, md_shader_md_render_triangle_vs_shader(), md_shader_md_render_triangle_kb2_fs_shader(), PIPE_KB, "md_render.triangle_kb2");
+        if (!r->sphere_kb2 || !r->capsule_kb2 || !r->triangle_kb2) r->fragment_stores = r->atomic_int64_fetch = false;
+    }
+    if (r->atomic_int64_fetch) {
+        /* the K-buffer's cascade needs the 64-bit maximum that returns the
+           old value; without it no transparency (yet: TRANSPARENCY) */
+        r->sphere_kb   = make_sphere_pipeline(device, &spec, md_shader_md_render_sphere_vs_shader(),   md_shader_md_render_sphere_kb_fs_shader(),   PIPE_KB, "md_render.sphere_kb");
+        r->capsule_kb  = make_pipeline(device, &spec, md_shader_md_render_capsule_vs_shader(),  md_shader_md_render_capsule_kb_fs_shader(),  PIPE_KB, "md_render.capsule_kb");
+        r->triangle_kb = make_pipeline(device, &spec, md_shader_md_render_triangle_vs_shader(), md_shader_md_render_triangle_kb_fs_shader(), PIPE_KB, "md_render.triangle_kb");
+        if (!r->sphere_kb || !r->capsule_kb || !r->triangle_kb) r->atomic_int64_fetch = false;
+    }
+
+    md_gpu_kernel_desc_t kd;
+    kd = md_shader_md_render_resolve_kernel();      r->k_resolve      = kernel(device, &kd, &spec);
+    kd = md_shader_md_render_mask_visible_kernel(); r->k_mask_visible = kernel(device, &kd, &spec);
+    kd = md_shader_md_render_export_targets_kernel(); r->k_export     = kernel(device, &kd, &spec);
+    kd = md_shader_md_render_pick_kernel();         r->k_pick         = kernel(device, &kd, &spec);
+    kd = md_shader_md_render_cull_kernel();         r->k_cull         = kernel(device, &kd, &spec);
+    kd = md_shader_md_render_finalize_kernel();     r->k_finalize     = kernel(device, &kd, &spec);
+    kd = md_shader_md_render_joints_kernel();       r->k_joints       = kernel(device, &kd, &spec);
+    kd = md_shader_md_render_resolve_small_kernel(); r->k_resolve_small = kernel(device, &kd, &spec);
+    kd = md_shader_md_render_hiz_reduce_kernel();   r->k_hiz          = kernel(device, &kd, &spec);
+    kd = md_shader_md_render_refit_kernel();        r->k_refit        = kernel(device, &kd, &spec);
+    kd = md_shader_md_render_cull_clusters_kernel(); r->k_cull_clusters = kernel(device, &kd, &spec);
+    kd = md_shader_md_render_refit_heavy_kernel();   r->k_refit_heavy   = kernel(device, &kd, &spec);
+    kd = md_shader_md_render_cull_heavy_kernel();    r->k_cull_heavy    = kernel(device, &kd, &spec);
+    kd = md_shader_md_render_resolve_heavy_kernel(); r->k_resolve_heavy = kernel(device, &kd, &spec);
+    kd = md_shader_md_render_resolve_poly_kernel();  r->k_resolve_poly  = kernel(device, &kd, &spec);
+    kd = md_shader_md_render_spline_order_kernel();  r->k_spline_order  = kernel(device, &kd, &spec);
+    kd = md_shader_md_render_spline_records_kernel(); r->k_spline_records = kernel(device, &kd, &spec);
+    kd = md_shader_md_render_spline_sections_kernel(); r->k_spline_sections = kernel(device, &kd, &spec);
+    kd = md_shader_md_render_resolve_layers_kernel(); r->k_resolve_layers = kernel(device, &kd, &spec);
+    if (r->atomic_int64) {
+        kd = md_shader_md_render_raster_small_kernel(); r->k_raster_small = kernel(device, &kd, &spec);
+        kd = md_shader_md_render_raster_clusters_spheres_kernel();  r->k_raster_spheres  = kernel(device, &kd, &spec);
+        kd = md_shader_md_render_raster_clusters_capsules_kernel(); r->k_raster_capsules = kernel(device, &kd, &spec);
+        if (!r->k_raster_small || !r->k_raster_spheres || !r->k_raster_capsules) r->atomic_int64 = false;
+    }
+
+    if (!r->sphere_vis || !r->sphere_mask || !r->capsule_vis || !r->capsule_mask || !r->spline_vis || !r->spline_mask ||
+        !r->polygon_vis || !r->polygon_mask || !r->triangle_vis || !r->triangle_mask || !r->merge ||
+        !r->sphere_depth || !r->capsule_depth || !r->spline_depth || !r->spline_full || !r->spline_full_depth || !r->polygon_depth || !r->triangle_depth || !r->merge_depth ||
+        !r->k_resolve_layers ||
+        !r->k_resolve || !r->k_mask_visible || !r->k_export || !r->k_pick || !r->k_cull || !r->k_finalize || !r->k_joints || !r->k_resolve_small || !r->k_hiz || !r->k_refit || !r->k_cull_clusters ||
+        !r->k_refit_heavy || !r->k_cull_heavy || !r->k_resolve_heavy || !r->k_resolve_poly || !r->k_spline_order || !r->k_spline_records || !r->k_spline_sections) {
+        MD_LOG_ERROR("md_render: pipeline or kernel creation failed: %s", md_gpu_last_error());
+        return false;
+    }
+    return true;
+}
+
 md_render_ctx_t md_render_create(md_gpu_device_t device, const md_render_desc_t* desc) {
     if (!device) {
         MD_LOG_ERROR("md_render: no device");
@@ -417,134 +531,76 @@ md_render_ctx_t md_render_create(md_gpu_device_t device, const md_render_desc_t*
     r->dev   = device;
     r->alloc = alloc;
 
-    r->sphere_vis   = make_sphere_pipeline(device, md_shader_md_render_sphere_vs_shader(),  md_shader_md_render_sphere_fs_shader(),       PIPE_SHADED, "md_render.sphere");
-    r->sphere_mask  = make_sphere_pipeline(device, md_shader_md_render_sphere_vs_shader(),  md_shader_md_render_sphere_mask_fs_shader(),  PIPE_MASK, "md_render.sphere_mask");
-    r->capsule_vis  = make_pipeline(device, md_shader_md_render_capsule_vs_shader(), md_shader_md_render_capsule_fs_shader(),      PIPE_SHADED, "md_render.capsule");
-    r->capsule_mask = make_pipeline(device, md_shader_md_render_capsule_vs_shader(), md_shader_md_render_capsule_mask_fs_shader(), PIPE_MASK, "md_render.capsule_mask");
-    r->spline_vis   = make_pipeline(device, md_shader_md_render_spline_vs_shader(),  md_shader_md_render_spline_fs_shader(),       PIPE_VIS,  "md_render.spline");
-    r->spline_mask  = make_pipeline(device, md_shader_md_render_spline_vs_shader(),  md_shader_md_render_spline_mask_fs_shader(),  PIPE_MASK, "md_render.spline_mask");
-    r->polygon_vis  = make_pipeline(device, md_shader_md_render_polygon_vs_shader(), md_shader_md_render_polygon_fs_shader(),      PIPE_SHADED, "md_render.polygon");
-    r->polygon_mask = make_pipeline(device, md_shader_md_render_polygon_vs_shader(), md_shader_md_render_polygon_mask_fs_shader(), PIPE_MASK, "md_render.polygon_mask");
-    r->triangle_vis  = make_pipeline(device, md_shader_md_render_triangle_vs_shader(), md_shader_md_render_triangle_fs_shader(),      PIPE_VIS,  "md_render.triangle");
-    r->triangle_mask = make_pipeline(device, md_shader_md_render_triangle_vs_shader(), md_shader_md_render_triangle_mask_fs_shader(), PIPE_MASK, "md_render.triangle_mask");
-    r->merge        = make_pipeline(device, md_shader_md_render_merge_vs_shader(),   md_shader_md_render_merge_fs_shader(),        PIPE_SHADED, "md_render.merge");
-    const md_gpu_shader_t no_fs = {0};
-    r->sphere_depth   = make_sphere_pipeline(device, md_shader_md_render_sphere_vs_shader(),   md_shader_md_render_sphere_depth_fs_shader(),  PIPE_DEPTH, "md_render.sphere_depth");
-    r->capsule_depth  = make_pipeline(device, md_shader_md_render_capsule_vs_shader(),  md_shader_md_render_capsule_depth_fs_shader(), PIPE_DEPTH, "md_render.capsule_depth");
-    r->spline_depth   = make_pipeline(device, md_shader_md_render_spline_vs_shader(),   md_shader_md_render_spline_depth_fs_shader(),  PIPE_DEPTH, "md_render.spline_depth");
-    r->spline_full    = make_pipeline(device, md_shader_md_render_spline_vs_shader(),   md_shader_md_render_spline_full_fs_shader(),   PIPE_VIS,   "md_render.spline_full");
-    r->spline_full_depth = make_pipeline(device, md_shader_md_render_spline_vs_shader(), md_shader_md_render_spline_full_depth_fs_shader(), PIPE_DEPTH, "md_render.spline_full_depth");
-    r->polygon_depth  = make_pipeline(device, md_shader_md_render_polygon_vs_shader(),  md_shader_md_render_polygon_depth_fs_shader(), PIPE_DEPTH, "md_render.polygon_depth");
-    r->triangle_depth = make_pipeline(device, md_shader_md_render_triangle_vs_shader(), no_fs,                                         PIPE_DEPTH, "md_render.triangle_depth");
-    r->merge_depth    = make_pipeline(device, md_shader_md_render_merge_vs_shader(),    md_shader_md_render_merge_depth_fs_shader(),   PIPE_DEPTH, "md_render.merge_depth");
     r->atomic_int64 = info.atomic_int64_min_max;
     r->atomic_int64_fetch = info.atomic_int64 && info.fragment_stores;
     r->fragment_stores    = info.fragment_stores;
-    if (r->fragment_stores) {
-        r->sphere_kb2   = make_sphere_pipeline(device, md_shader_md_render_sphere_vs_shader(),   md_shader_md_render_sphere_kb2_fs_shader(),   PIPE_KB, "md_render.sphere_kb2");
-        r->capsule_kb2  = make_pipeline(device, md_shader_md_render_capsule_vs_shader(),  md_shader_md_render_capsule_kb2_fs_shader(),  PIPE_KB, "md_render.capsule_kb2");
-        r->triangle_kb2 = make_pipeline(device, md_shader_md_render_triangle_vs_shader(), md_shader_md_render_triangle_kb2_fs_shader(), PIPE_KB, "md_render.triangle_kb2");
-        if (!r->sphere_kb2 || !r->capsule_kb2 || !r->triangle_kb2) r->fragment_stores = r->atomic_int64_fetch = false;
-    }
-    if (r->atomic_int64_fetch) {
-        /* the K-buffer's cascade needs the 64-bit maximum that returns the
-           old value; without it no transparency (yet: TRANSPARENCY) */
-        r->sphere_kb   = make_sphere_pipeline(device, md_shader_md_render_sphere_vs_shader(),   md_shader_md_render_sphere_kb_fs_shader(),   PIPE_KB, "md_render.sphere_kb");
-        r->capsule_kb  = make_pipeline(device, md_shader_md_render_capsule_vs_shader(),  md_shader_md_render_capsule_kb_fs_shader(),  PIPE_KB, "md_render.capsule_kb");
-        r->triangle_kb = make_pipeline(device, md_shader_md_render_triangle_vs_shader(), md_shader_md_render_triangle_kb_fs_shader(), PIPE_KB, "md_render.triangle_kb");
-        if (!r->sphere_kb || !r->capsule_kb || !r->triangle_kb) r->atomic_int64_fetch = false;
-    }
     r->vendor_id    = info.vendor_id;
-
-    md_gpu_kernel_desc_t kd;
-    kd = md_shader_md_render_resolve_kernel();      r->k_resolve      = md_gpu_kernel_create(device, &kd);
-    kd = md_shader_md_render_mask_visible_kernel(); r->k_mask_visible = md_gpu_kernel_create(device, &kd);
-    kd = md_shader_md_render_export_targets_kernel(); r->k_export     = md_gpu_kernel_create(device, &kd);
-    kd = md_shader_md_render_pick_kernel();         r->k_pick         = md_gpu_kernel_create(device, &kd);
-    kd = md_shader_md_render_cull_kernel();         r->k_cull         = md_gpu_kernel_create(device, &kd);
-    kd = md_shader_md_render_finalize_kernel();     r->k_finalize     = md_gpu_kernel_create(device, &kd);
-    kd = md_shader_md_render_joints_kernel();       r->k_joints       = md_gpu_kernel_create(device, &kd);
-    kd = md_shader_md_render_resolve_small_kernel(); r->k_resolve_small = md_gpu_kernel_create(device, &kd);
-    kd = md_shader_md_render_hiz_reduce_kernel();   r->k_hiz          = md_gpu_kernel_create(device, &kd);
-    kd = md_shader_md_render_refit_kernel();        r->k_refit        = md_gpu_kernel_create(device, &kd);
-    kd = md_shader_md_render_cull_clusters_kernel(); r->k_cull_clusters = md_gpu_kernel_create(device, &kd);
-    kd = md_shader_md_render_refit_heavy_kernel();   r->k_refit_heavy   = md_gpu_kernel_create(device, &kd);
-    kd = md_shader_md_render_cull_heavy_kernel();    r->k_cull_heavy    = md_gpu_kernel_create(device, &kd);
-    kd = md_shader_md_render_resolve_heavy_kernel(); r->k_resolve_heavy = md_gpu_kernel_create(device, &kd);
-    kd = md_shader_md_render_resolve_poly_kernel();  r->k_resolve_poly  = md_gpu_kernel_create(device, &kd);
-    kd = md_shader_md_render_spline_order_kernel();  r->k_spline_order  = md_gpu_kernel_create(device, &kd);
-    kd = md_shader_md_render_spline_records_kernel(); r->k_spline_records = md_gpu_kernel_create(device, &kd);
-    kd = md_shader_md_render_spline_sections_kernel(); r->k_spline_sections = md_gpu_kernel_create(device, &kd);
-    kd = md_shader_md_render_resolve_layers_kernel(); r->k_resolve_layers = md_gpu_kernel_create(device, &kd);
-    if (r->atomic_int64) {
-        kd = md_shader_md_render_raster_small_kernel(); r->k_raster_small = md_gpu_kernel_create(device, &kd);
-        kd = md_shader_md_render_raster_clusters_spheres_kernel();  r->k_raster_spheres  = md_gpu_kernel_create(device, &kd);
-        kd = md_shader_md_render_raster_clusters_capsules_kernel(); r->k_raster_capsules = md_gpu_kernel_create(device, &kd);
-        if (!r->k_raster_small || !r->k_raster_spheres || !r->k_raster_capsules) r->atomic_int64 = false;
-    }
-
-    if (!r->sphere_vis || !r->sphere_mask || !r->capsule_vis || !r->capsule_mask || !r->spline_vis || !r->spline_mask ||
-        !r->polygon_vis || !r->polygon_mask || !r->triangle_vis || !r->triangle_mask || !r->merge ||
-        !r->sphere_depth || !r->capsule_depth || !r->spline_depth || !r->spline_full || !r->spline_full_depth || !r->polygon_depth || !r->triangle_depth || !r->merge_depth ||
-        !r->k_resolve_layers ||
-        !r->k_resolve || !r->k_mask_visible || !r->k_export || !r->k_pick || !r->k_cull || !r->k_finalize || !r->k_joints || !r->k_resolve_small || !r->k_hiz || !r->k_refit || !r->k_cull_clusters ||
-        !r->k_refit_heavy || !r->k_cull_heavy || !r->k_resolve_heavy || !r->k_resolve_poly || !r->k_spline_order || !r->k_spline_records || !r->k_spline_sections) {
-        MD_LOG_ERROR("md_render: pipeline or kernel creation failed: %s", md_gpu_last_error());
-        md_render_destroy(r);
+    if (!create_programs(r, 0)) {
+        programs_destroy(&r->prog);
+        md_free(alloc, r, sizeof(struct md_render));
         return NULL;
     }
+    r->sets[0] = r->prog;
+    r->have_set[0] = true;
+    r->set_in_use = 0;
     return r;
+}
+
+static void programs_destroy(programs_t* p) {
+    if (p->sphere_vis)     md_gpu_pipeline_destroy(p->sphere_vis);
+    if (p->sphere_mask)    md_gpu_pipeline_destroy(p->sphere_mask);
+    if (p->capsule_vis)    md_gpu_pipeline_destroy(p->capsule_vis);
+    if (p->capsule_mask)   md_gpu_pipeline_destroy(p->capsule_mask);
+    if (p->spline_vis)     md_gpu_pipeline_destroy(p->spline_vis);
+    if (p->spline_mask)    md_gpu_pipeline_destroy(p->spline_mask);
+    if (p->polygon_vis)    md_gpu_pipeline_destroy(p->polygon_vis);
+    if (p->polygon_mask)   md_gpu_pipeline_destroy(p->polygon_mask);
+    if (p->triangle_vis)   md_gpu_pipeline_destroy(p->triangle_vis);
+    if (p->triangle_mask)  md_gpu_pipeline_destroy(p->triangle_mask);
+    if (p->sphere_kb)      md_gpu_pipeline_destroy(p->sphere_kb);
+    if (p->capsule_kb)     md_gpu_pipeline_destroy(p->capsule_kb);
+    if (p->triangle_kb)    md_gpu_pipeline_destroy(p->triangle_kb);
+    if (p->sphere_kb2)     md_gpu_pipeline_destroy(p->sphere_kb2);
+    if (p->capsule_kb2)    md_gpu_pipeline_destroy(p->capsule_kb2);
+    if (p->triangle_kb2)   md_gpu_pipeline_destroy(p->triangle_kb2);
+    if (p->sphere_depth)   md_gpu_pipeline_destroy(p->sphere_depth);
+    if (p->capsule_depth)  md_gpu_pipeline_destroy(p->capsule_depth);
+    if (p->spline_depth)   md_gpu_pipeline_destroy(p->spline_depth);
+    if (p->spline_full)    md_gpu_pipeline_destroy(p->spline_full);
+    if (p->spline_full_depth) md_gpu_pipeline_destroy(p->spline_full_depth);
+    if (p->polygon_depth)  md_gpu_pipeline_destroy(p->polygon_depth);
+    if (p->triangle_depth) md_gpu_pipeline_destroy(p->triangle_depth);
+    if (p->merge_depth)    md_gpu_pipeline_destroy(p->merge_depth);
+    if (p->k_resolve_layers) md_gpu_kernel_destroy(p->k_resolve_layers);
+    if (p->k_refit_heavy)    md_gpu_kernel_destroy(p->k_refit_heavy);
+    if (p->k_cull_heavy)     md_gpu_kernel_destroy(p->k_cull_heavy);
+    if (p->k_resolve_heavy)  md_gpu_kernel_destroy(p->k_resolve_heavy);
+    if (p->k_resolve_poly)   md_gpu_kernel_destroy(p->k_resolve_poly);
+    if (p->k_spline_order)   md_gpu_kernel_destroy(p->k_spline_order);
+    if (p->k_spline_records) md_gpu_kernel_destroy(p->k_spline_records);
+    if (p->k_spline_sections) md_gpu_kernel_destroy(p->k_spline_sections);
+    if (p->k_resolve)      md_gpu_kernel_destroy(p->k_resolve);
+    if (p->k_mask_visible) md_gpu_kernel_destroy(p->k_mask_visible);
+    if (p->k_export)       md_gpu_kernel_destroy(p->k_export);
+    if (p->k_pick)         md_gpu_kernel_destroy(p->k_pick);
+    if (p->merge)          md_gpu_pipeline_destroy(p->merge);
+    if (p->k_cull)         md_gpu_kernel_destroy(p->k_cull);
+    if (p->k_finalize)     md_gpu_kernel_destroy(p->k_finalize);
+    if (p->k_joints)       md_gpu_kernel_destroy(p->k_joints);
+    if (p->k_resolve_small) md_gpu_kernel_destroy(p->k_resolve_small);
+    if (p->k_raster_small) md_gpu_kernel_destroy(p->k_raster_small);
+    if (p->k_raster_spheres)  md_gpu_kernel_destroy(p->k_raster_spheres);
+    if (p->k_raster_capsules) md_gpu_kernel_destroy(p->k_raster_capsules);
+    if (p->k_hiz)          md_gpu_kernel_destroy(p->k_hiz);
+    if (p->k_refit)        md_gpu_kernel_destroy(p->k_refit);
+    if (p->k_cull_clusters) md_gpu_kernel_destroy(p->k_cull_clusters);
+    memset(p, 0, sizeof(*p));
 }
 
 void md_render_destroy(md_render_ctx_t r) {
     if (!r) return;
-    if (r->sphere_vis)     md_gpu_pipeline_destroy(r->sphere_vis);
-    if (r->sphere_mask)    md_gpu_pipeline_destroy(r->sphere_mask);
-    if (r->capsule_vis)    md_gpu_pipeline_destroy(r->capsule_vis);
-    if (r->capsule_mask)   md_gpu_pipeline_destroy(r->capsule_mask);
-    if (r->spline_vis)     md_gpu_pipeline_destroy(r->spline_vis);
-    if (r->spline_mask)    md_gpu_pipeline_destroy(r->spline_mask);
-    if (r->polygon_vis)    md_gpu_pipeline_destroy(r->polygon_vis);
-    if (r->polygon_mask)   md_gpu_pipeline_destroy(r->polygon_mask);
-    if (r->triangle_vis)   md_gpu_pipeline_destroy(r->triangle_vis);
-    if (r->triangle_mask)  md_gpu_pipeline_destroy(r->triangle_mask);
-    if (r->sphere_kb)      md_gpu_pipeline_destroy(r->sphere_kb);
-    if (r->capsule_kb)     md_gpu_pipeline_destroy(r->capsule_kb);
-    if (r->triangle_kb)    md_gpu_pipeline_destroy(r->triangle_kb);
-    if (r->sphere_kb2)     md_gpu_pipeline_destroy(r->sphere_kb2);
-    if (r->capsule_kb2)    md_gpu_pipeline_destroy(r->capsule_kb2);
-    if (r->triangle_kb2)   md_gpu_pipeline_destroy(r->triangle_kb2);
-    if (r->sphere_depth)   md_gpu_pipeline_destroy(r->sphere_depth);
-    if (r->capsule_depth)  md_gpu_pipeline_destroy(r->capsule_depth);
-    if (r->spline_depth)   md_gpu_pipeline_destroy(r->spline_depth);
-    if (r->spline_full)    md_gpu_pipeline_destroy(r->spline_full);
-    if (r->spline_full_depth) md_gpu_pipeline_destroy(r->spline_full_depth);
-    if (r->polygon_depth)  md_gpu_pipeline_destroy(r->polygon_depth);
-    if (r->triangle_depth) md_gpu_pipeline_destroy(r->triangle_depth);
-    if (r->merge_depth)    md_gpu_pipeline_destroy(r->merge_depth);
-    if (r->k_resolve_layers) md_gpu_kernel_destroy(r->k_resolve_layers);
-    if (r->k_refit_heavy)    md_gpu_kernel_destroy(r->k_refit_heavy);
-    if (r->k_cull_heavy)     md_gpu_kernel_destroy(r->k_cull_heavy);
-    if (r->k_resolve_heavy)  md_gpu_kernel_destroy(r->k_resolve_heavy);
-    if (r->k_resolve_poly)   md_gpu_kernel_destroy(r->k_resolve_poly);
-    if (r->k_spline_order)   md_gpu_kernel_destroy(r->k_spline_order);
-    if (r->k_spline_records) md_gpu_kernel_destroy(r->k_spline_records);
-    if (r->k_spline_sections) md_gpu_kernel_destroy(r->k_spline_sections);
-    if (r->k_resolve)      md_gpu_kernel_destroy(r->k_resolve);
-    if (r->k_mask_visible) md_gpu_kernel_destroy(r->k_mask_visible);
-    if (r->k_export)       md_gpu_kernel_destroy(r->k_export);
-    if (r->k_pick)         md_gpu_kernel_destroy(r->k_pick);
-    if (r->merge)          md_gpu_pipeline_destroy(r->merge);
-    if (r->k_cull)         md_gpu_kernel_destroy(r->k_cull);
-    if (r->k_finalize)     md_gpu_kernel_destroy(r->k_finalize);
-    if (r->k_joints)       md_gpu_kernel_destroy(r->k_joints);
-    if (r->k_resolve_small) md_gpu_kernel_destroy(r->k_resolve_small);
-    if (r->k_raster_small) md_gpu_kernel_destroy(r->k_raster_small);
-    if (r->k_raster_spheres)  md_gpu_kernel_destroy(r->k_raster_spheres);
-    if (r->k_raster_capsules) md_gpu_kernel_destroy(r->k_raster_capsules);
-    if (r->k_hiz)          md_gpu_kernel_destroy(r->k_hiz);
-    if (r->k_refit)        md_gpu_kernel_destroy(r->k_refit);
-    if (r->k_cull_clusters) md_gpu_kernel_destroy(r->k_cull_clusters);
+    /* the set in use is one of the sets made (its fields r->prog) */
+    for (uint32_t i = 0; i < 2; ++i) if (r->have_set[i]) programs_destroy(&r->sets[i]);
     md_free(r->alloc, r, sizeof(struct md_render));
 }
 
@@ -885,6 +941,7 @@ static void canonical_geometry(md_render_batch_t* out, const md_render_batch_t* 
     out->index           = b->index;
     out->index_base      = b->kind == MD_RENDER_CAPSULES ? b->index_base : 0;
     out->index_map       = b->index_map;
+    out->attr_offset     = b->attr_offset;
     out->id              = b->id;
     out->id_visible[0]   = b->id_visible[0];
     out->id_visible[1]   = b->id_visible[1];
@@ -1385,14 +1442,14 @@ static void no_null(gpu_batch_t* g, md_gpu_addr_t zero) {
     md_gpu_addr_t* opt[] = { &g->position, &g->velocity, &g->radius, &g->attr_index, &g->color, &g->palette_index, &g->palette,
                              &g->visible0, &g->visible1, &g->marks, &g->index_map, &g->index, &g->id, &g->id_visible0, &g->id_visible1, &g->radius_scale,
                              &g->radius_table, &g->cluster_offset, &g->spl_axis, &g->spl_profile, &g->cap_side, &g->fade_key, &g->tri_normal,
-                             &g->cap_cell, &g->index_base };
+                             &g->cap_cell, &g->index_base, &g->attr_offset };
     for (size_t i = 0; i < sizeof(opt) / sizeof(opt[0]); ++i) if (!*opt[i]) *opt[i] = zero;
 }
 
 static void fill_batch(gpu_batch_t* g, const md_render_batch_t* b, uint32_t n_inst, md_gpu_addr_t xf, md_gpu_addr_t xf_prev) {
     memset(g, 0, sizeof(*g));
     const md_render_points_t* p = &b->points;
-    g->kind           = (uint32_t)b->kind;
+    g->kind           = (uint32_t)b->kind | (b->attr_offset ? KIND_ATTR_OFFSET : 0u);   /* the flags are all taken */
     g->count          = b->count;
     g->instance_count = n_inst;
     g->stride         = p->stride ? p->stride : 12u;
@@ -1421,6 +1478,7 @@ static void fill_batch(gpu_batch_t* g, const md_render_batch_t* b, uint32_t n_in
     g->index          = b->index;
     g->index_base     = b->kind == MD_RENDER_CAPSULES && b->index ? b->index_base : 0;
     g->index_map      = b->index_map;
+    g->attr_offset    = b->attr_offset;
     g->id             = b->id;
     g->id_visible0    = b->id_visible[0];
     g->id_visible1    = b->id_visible[1];
@@ -2467,9 +2525,33 @@ static void store_raster_meta(md_render_view_t v, const md_render_frame_t* f) {
     }
 }
 
+/* The set of programs the frame's batches need (ATTR_OFFSETS: any with attribute offsets) in use, made the first
+   time. Without, the shaders have no trace of the offsets: a path for them, never taken, cost licorice on H1N1 1.2 to
+   1.7% (the raster kernels' registers) */
+static bool programs_use(md_render_ctx_t r, const md_render_frame_t* f) {
+    uint32_t want = 0;
+    for (uint32_t i = 0; i < f->batch_count; ++i) if (f->batches[i].attr_offset) { want = 1; break; }
+    if (want == r->set_in_use) return true;
+    r->sets[r->set_in_use] = r->prog;
+    if (!r->have_set[want]) {
+        if (!create_programs(r, want)) {
+            programs_destroy(&r->prog);
+            r->prog = r->sets[r->set_in_use];
+            return false;
+        }
+        r->sets[want] = r->prog;
+        r->have_set[want] = true;
+    } else {
+        r->prog = r->sets[want];
+    }
+    r->set_in_use = want;
+    return true;
+}
+
 bool md_render_view_draw(md_gpu_stream_t s, md_render_view_t v, const md_render_frame_t* f, md_render_status_t* out) {
     if (out) memset(out, 0, sizeof(*out));
     if (!s || !v || !f || !validate(f)) return false;
+    if (!programs_use(v->r, f)) return false;
     if (f->depth_only) {
         for (uint32_t i = 0; i < f->batch_count; ++i) {
             if (transparent(&f->batches[i])) {

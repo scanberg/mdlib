@@ -70,6 +70,13 @@ static const uint F_INDEX        = 1u << 0;
 static const uint F_VELOCITY     = 1u << 1;
 static const uint F_RADIUS       = 1u << 2;
 static const uint F_ATTR_INDEX   = 1u << 3;
+static const uint KIND_ATTR_OFFSET = 0x80000000u;   // in the record's kind word: the instances have attribute offsets
+
+// Specialization constants (md_render.c, spec_t: one word each, in this order)
+// Batches with per instance attributes (attr_offset) are drawn: their path in. md_render makes a set of its programs
+// with and one without, and draws a frame of none with the one without (programs_use): there the path, never taken,
+// cost licorice on H1N1 1.2 to 1.7%
+[SpecializationConstant] const uint ATTR_OFFSETS = 0;
 static const uint F_VISIBLE0     = 1u << 4;
 static const uint F_VISIBLE1     = 1u << 5;
 static const uint F_MARKS        = 1u << 6;
@@ -207,17 +214,25 @@ struct BatchData {
     uint*   joint_bits;         // SPHERES joints: a bit per sphere x instance, a capsule's round end drawn there (joints)
     uint    joint_slot;         // CAPSULES: their joints' batch + 1 (0: none); SPHERES: 1, joints
     uint    spl_base;           // SPLINES: its parts' first entry in Lists.smap
+    uint*   attr_offset;        // uint per instance, added to its attribute indices (KIND_ATTR_OFFSET)
+    uint    _apad0;
+    uint    _apad1;
 };
 
 // A batch as the kernels and stages take it: its record's address, each field
 // read where it is used. Taken by value (`Batch b = batch_at(batches, slot)`), the
-// record (432 bytes) was a load of every field used anywhere in the function,
+// record (448 bytes) was a load of every field used anywhere in the function,
 // at its top, kept in registers, through the pointer, as the view was
 // (gpu_args_t.vd). batch_at(table, i): record i.
 struct Batch {
     BatchData* p;
     uint       kind_, count_, flags_;      // read by nearly every helper: loaded once (batch_at)
+    // ATTR_OFFSETS: bit 4 the batch has per instance attributes (attr_offset); bit 5 with_inst gave it its instance,
+    // in bits 6..31. Bit 4 without 5: its attributes are of no instance (every element visible and possibly marked,
+    // as the clusters' bounds and states shared by the instances take them). Without ATTR_OFFSETS 0 and dead
+    uint       ao_;
     property uint kind { get { return kind_; } }
+    property bool attr_unknown { get { return ATTR_OFFSETS != 0u && (ao_ & 0x30u) == 0x10u; } }
     property uint count { get { return count_; } }
     property uint instance_count { get { return p->instance_count; } }
     property uint flags { get { return flags_; } }
@@ -293,7 +308,17 @@ struct Batch {
     property uint joint_slot { get { return p->joint_slot; } }
     property uint spl_base { get { return p->spl_base; } }
 };
-Batch batch_at(BatchData* t, uint i) { Batch b; b.p = t + i; b.kind_ = b.p->kind; b.count_ = b.p->count; b.flags_ = b.p->flags; return b; }
+Batch batch_at(BatchData* t, uint i) {
+    Batch b; b.p = t + i; uint k = b.p->kind; b.kind_ = k & 0xFu; b.ao_ = ATTR_OFFSETS != 0u ? (k >> 31) << 4 : 0u; b.count_ = b.p->count; b.flags_ = b.p->flags;
+    return b;
+}
+
+// The batch as instance inst reads its attributes (attr_offset)
+Batch with_inst(Batch b, uint inst) {
+    if (ATTR_OFFSETS != 0u && (b.ao_ & 0x10u) != 0u) b.ao_ = 0x30u | (inst << 6);
+    return b;
+}
+Batch batch_inst(BatchData* t, uint i, uint inst) { return with_inst(batch_at(t, i), inst); }
 
 // The per-view lists the cull writes and everything after it reads. Cull
 // entries (cvis, cst, cr): a block of up to 64 elements of a cluster times an
@@ -573,7 +598,9 @@ float3 load_vel(Batch b, uint i) {
 }
 
 uint attr_of(Batch b, uint pi) {
-    return ((b.flags & F_ATTR_INDEX) != 0u) ? b.attr_index[gated(b, F_ATTR_INDEX, pi)] : pi;
+    uint ai = ((b.flags & F_ATTR_INDEX) != 0u) ? b.attr_index[gated(b, F_ATTR_INDEX, pi)] : pi;
+    if (ATTR_OFFSETS != 0u && (b.ao_ & 0x20u) != 0u) ai += b.p->attr_offset[b.ao_ >> 6];    // the instance's (with_inst)
+    return ai;
 }
 
 bool test_bit(uint* set, uint i) {
@@ -581,6 +608,7 @@ bool test_bit(uint* set, uint i) {
 }
 
 bool attr_visible(Batch b, uint a) {
+    if (b.attr_unknown) return true;
     if ((b.flags & F_VISIBLE0) != 0u && !test_bit(b.visible0, gated(b, F_VISIBLE0, a))) return false;
     if ((b.flags & F_VISIBLE1) != 0u && !test_bit(b.visible1, gated(b, F_VISIBLE1, a))) return false;
     return true;
@@ -599,6 +627,7 @@ bool id_visible(Batch b, uint e) {
 // neither state (a tag is of a state)
 uint attr_state(Batch b, uint a) {
     if ((b.flags & F_MARKS) == 0u) return 0u;
+    if (b.attr_unknown) return 3u;
     uint i = gated(b, F_MARKS, a);
     uint m = (b.marks[i >> 2u] >> ((i & 3u) * 8u)) & 0x1Fu;
     return (m & 3u) != 0u ? m : 0u;
@@ -1051,7 +1080,7 @@ void joints(uint3 tid : SV_DispatchThreadID, uint gi : SV_GroupIndex) {
     uint  n = b.count * b.instance_count;
     for (uint w = tid.x; w < n; w += 65535u * 64u) {
         uint inst = w / b.count, e = w - inst * b.count;
-        LocalElem l = element_local(b, e, true);
+        LocalElem l = element_local(with_inst(b, inst), e, true);
         if (!l.ok) continue;
         uint2  pp = capsule_pair(b, e);
         uint   p0 = pp.x, p1 = pp.y;
@@ -3835,7 +3864,7 @@ void element_pass<let SPL : int>(BatchData* batches, ViewData v, Lists L, uint p
     bool tr = false;                    // transparent: the K-buffer's lists
     bool joined = false;                // a joint whose stick's round end is drawn (joints)
     if (valid) {
-        Batch b = batch_at(batches, slot);
+        Batch b = batch_inst(batches, slot, inst);
         ent = b.work_offset + inst * b.count + e;
         tr  = b.opacity < 1.0;
         hw_only = tr || b.kind == KIND_TRIANGLES || (b.flags & (F_DASHED | F_SHAPED)) != 0u;
@@ -4059,7 +4088,7 @@ void spline_records(uint3 tid : SV_DispatchThreadID, uint gi : SV_GroupIndex) {
         uint ng = 0u;
         if (i < hi) {
             Elem       el = decode_work(a.batches, v.batch_count, L.hw2[i]);
-            Batch      b  = batch_at(a.batches, el.slot);
+            Batch      b  = batch_inst(a.batches, el.slot, el.inst);
             // the part as the cull took it (its fade: none in a cluster it does not touch)
             SplinePart sp = spline_part(v, b, el.inst, el.e, true);
             Geo        g;
@@ -4476,7 +4505,7 @@ void raster_small(uint3 tid : SV_DispatchThreadID, uint gi : SV_GroupIndex) {
         float  dn  = 1.0;
         if (i < n) {
             Elem  el = decode_work(a.batches, v.batch_count, small[idx]);
-            Batch b  = batch_at(a.batches, el.slot);
+            Batch b  = batch_inst(a.batches, el.slot, el.inst);
             Geo   g  = element_geo(v, b, el.inst, el.e, fade_again(b, 0u));   // the visibility list
             if (g.ok) {
                 Bounds bd = geo_bounds(v, g);
@@ -4535,6 +4564,7 @@ void raster_clusters_k<let K : int>(uint3 gid, uint gi) {
         Batch b      = batch_at(a.batches, slot);
         uint  inst   = ent.x / max(b.cluster_count, 1u);
         uint2 rng    = cluster_range(b, ent.x - inst * b.cluster_count);
+        b = with_inst(b, inst);
         uint  e      = rng.x + entry_block(ent) * 64u + gi;
         uint  out    = OUT_NONE;
         uint  cnt    = 0u;
@@ -4653,14 +4683,14 @@ MergeOut merge_fs(FullV i) {
         el.slot   = (ent.y >> 20) - 1u;
         uint  cc  = max(a.batches[el.slot].cluster_count, 1u);
         el.inst   = ent.x / cc;
-        Batch cb  = batch_at(a.batches, el.slot);
+        Batch cb  = batch_inst(a.batches, el.slot, el.inst);
         el.e      = cluster_range(cb, ent.x - el.inst * cc).x + ((ent.y >> 2) & 0x3FFFFu) * 64u + (lo & 63u);
     } else {
         el = decode_work(a.batches, a.vd.batch_count, a.lists->small[lo & 0x1FFFFFFFu]);
     }
     o.id     = elem_id(a.batches, el);
     if (tag != 0u) {
-        Batch b  = batch_at(a.batches, el.slot);
+        Batch b  = batch_inst(a.batches, el.slot, el.inst);
         uint  js = b.joint_slot - 1u;
         o.id = encode_id(js, uint64_t(el.inst) * uint64_t(a.batches[js].count) + uint64_t(point_of(b, el.e, tag - 1u, 2u)));
     }
@@ -4756,7 +4786,7 @@ SphereV sphere_vs(uint vid : SV_VertexID, uint iid : SV_InstanceID,
     uint  corner = md_draw_vertex(vid, base_vertex);
     Elem  el     = decode_work(a.batches, v.batch_count, list_entry(a, base_instance + md_draw_instance(iid, base_instance)));
     uint2 ent    = elem_id(a.batches, el);
-    Geo   g      = element_geo(v, batch_at(a.batches, el.slot), el.inst, el.e, fade_again(batch_at(a.batches, el.slot), a.list));   // the state lists' fade here
+    Geo   g      = element_geo(v, batch_inst(a.batches, el.slot, el.inst), el.inst, el.e, fade_again(batch_inst(a.batches, el.slot, el.inst), a.list));   // the state lists' fade here
     if (!g.ok) return o;
     float3 c   = g.a;
     float  rad = g.r;
@@ -4793,7 +4823,7 @@ SphereV sphere_vs(uint vid : SV_VertexID, uint iid : SV_InstanceID,
     o.idv   = ent;
     o.state = g.st;
     // what the fragments write besides (sphere_fs), as eval_hit and the resolve make them
-    Batch b  = batch_at(a.batches, el.slot);
+    Batch b  = batch_inst(a.batches, el.slot, el.inst);
     uint  pi = point_of(b, el.e, 0u, 1u);
     float3 lc = load_pos(b, pi);
     float3 dw = mulp(load_transform(b.transforms, el.inst), lc) - mulp(load_transform(b.transforms_prev, el.inst), lc - load_vel(b, pi) * v.dt);
@@ -4954,10 +4984,10 @@ CapsuleV capsule_vs(uint vid : SV_VertexID, uint iid : SV_InstanceID,
     uint  vk  = md_draw_vertex(vid, base_vertex);
     Elem  el  = decode_work(a.batches, v.batch_count, list_entry(a, base_instance + md_draw_instance(iid, base_instance)));
     uint2 ent = elem_id(a.batches, el);
-    Geo   g   = element_geo(v, batch_at(a.batches, el.slot), el.inst, el.e, fade_again(batch_at(a.batches, el.slot), a.list));   // the state lists' fade here
+    Geo   g   = element_geo(v, batch_inst(a.batches, el.slot, el.inst), el.inst, el.e, fade_again(batch_inst(a.batches, el.slot, el.inst), a.list));   // the state lists' fade here
     if (!g.ok) return o;
     float4 corner = capsule_quad_corner(v, g, vk);
-    Batch  b = batch_at(a.batches, el.slot);
+    Batch  b = batch_inst(a.batches, el.slot, el.inst);
     float2 dp = float2(0.0);
     if ((b.flags & F_DASHED) != 0u) dp = dash_pattern(b, length(g.b - g.a), length(load_transform(b.transforms, el.inst).c0.xyz));
     o.pos   = corner;
@@ -5240,6 +5270,7 @@ ShadedOut capsule_fs(CapsuleV i) {
     float4 c  = unpack_rgba8(kk <= 0.0 ? i.c0 : i.c1);
     if (kk > 0.0 && kk < 1.0) {
         Batch b = batch_at(MD_ARGS.batches, (i.idv.y >> 20) - 1u);
+        b = with_inst(b, split_linear(i.idv, max(b.count, 1u)).x);
         c = finish_color(lerp(unpack_rgba8(i.raw.x), unpack_rgba8(i.raw.y), kk).rgb, i.fb.w, b.tint, b.unlit != 0u);
     }
     ShadedOut o;
@@ -5348,7 +5379,7 @@ SplineV spline_vs(uint vid : SV_VertexID, uint iid : SV_InstanceID,
         return o;
     }
     Elem  el  = decode_work(a.batches, v.batch_count, list_entry(a, li));
-    Batch b   = batch_at(a.batches, el.slot);
+    Batch b   = batch_inst(a.batches, el.slot, el.inst);
     // the state lists hold every part, for any camera: the subsampling's dropped ones left out here (spl_kept)
     if (spl_strided(v, b) && !spl_kept(v, b, el.inst, el.e)) return o;
     Geo   g   = spline_geo(v, b, el.inst, el.e, fade_again(b, a.list));     // the state lists' fade here
@@ -5372,7 +5403,7 @@ SplineHit spline_fragment_hit<let SEC : int>(ViewData v, Ray r, SplineV i) {
         }
         return spline_hit_range<0>(r, spline_record_part(L, i.rec - 1u), i.pe.x, i.pe.y, i.pe.z, nullptr);
     }
-    return spline_hit_range<0>(r, spline_part(v, batch_at(MD_ARGS.batches, i.pe.w), i.pe.y, i.pe.z, true), i.pe.x, 0u, i.pe.x, nullptr);
+    return spline_hit_range<0>(r, spline_part(v, batch_inst(MD_ARGS.batches, i.pe.w, i.pe.y), i.pe.y, i.pe.z, true), i.pe.x, 0u, i.pe.x, nullptr);
 }
 
 VisOut spline_vis_out<let SEC : int>(SplineV i) {
@@ -5441,7 +5472,7 @@ SplineV polygon_vs(uint vid : SV_VertexID, uint iid : SV_InstanceID,
     o.tinfo = 0u;
     uint  vk  = md_draw_vertex(vid, base_vertex);
     Elem  el  = decode_work(a.batches, v.batch_count, list_entry(a, base_instance + md_draw_instance(iid, base_instance)));
-    Batch b   = batch_at(a.batches, el.slot);
+    Batch b   = batch_inst(a.batches, el.slot, el.inst);
     PolyPart pp;
     Geo   g   = poly_geo_part(v, b, el.inst, el.e, fade_again(b, a.list), pp);     // the state lists' fade here
     if (!g.ok) return o;
@@ -5477,7 +5508,7 @@ SplineV polygon_vs(uint vid : SV_VertexID, uint iid : SV_InstanceID,
 }
 
 SplineHit poly_fragment_hit(ViewData v, Ray r, SplineV i) {
-    return poly_hit(r, poly_part(v, batch_at(MD_ARGS.batches, i.pe.w), i.pe.y, i.pe.z, true));
+    return poly_hit(r, poly_part(v, batch_inst(MD_ARGS.batches, i.pe.w, i.pe.y), i.pe.y, i.pe.z, true));
 }
 
 // Polygons shade in the raster, as spheres and capsules do (ShadedOut): the
@@ -5494,7 +5525,7 @@ ShadedOut polygon_fs(SplineV i) {
     o.color  = float4(0.0);
     o.motion = float2(0.0);
     if (v.dbg_probe == 1u) { o.depth = i.pos.z; o.color = float4(1.0); return o; }     // the probe: the proxy as it is
-    Batch     b  = batch_at(MD_ARGS.batches, i.pe.w);
+    Batch     b  = batch_inst(MD_ARGS.batches, i.pe.w, i.pe.y);
     PolyPart  pp;
     if ((i.tinfo >> 16) != 0u) {
         // a circle: its torus from the vertex stage
@@ -5572,7 +5603,7 @@ TriangleV triangle_vs(uint vid : SV_VertexID, uint iid : SV_InstanceID,
     TriangleV o;
     uint  corner = md_draw_vertex(vid, base_vertex);
     Elem  el     = decode_work(a.batches, v.batch_count, list_entry(a, base_instance + md_draw_instance(iid, base_instance)));
-    Batch b      = batch_at(a.batches, el.slot);
+    Batch b      = batch_inst(a.batches, el.slot, el.inst);
     Mat   T      = load_transform(b.transforms, el.inst);
     float3 q     = mulp(M(v, view), mulp(T, load_pos(b, point_of(b, el.e, corner, 3u))));
     o.pos   = mul4(M(v, proj), float4(q, 1.0));
@@ -5878,6 +5909,7 @@ Hit eval_hit<let SPL : int>(ViewData v, BatchData* batches, uint2 idv, float2 pi
     uint2 ie = split_linear(idv, max(b.count, 1u));
     h.instance = ie.x;
     h.element  = ie.y;
+    b = with_inst(b, h.instance);
     h.id       = ((b.flags & F_ID) != 0u) ? b.id[gated(b, F_ID, h.element)] : h.element;
     h.attr     = 0xFFFFFFFFu;
     if (b.kind == KIND_EXTERNAL) return h;
@@ -6164,7 +6196,7 @@ uint resolve_body<let SPL : int>(uint3 tid) {
         a.motion[px] = float2(0.0);
         return 0u;
     }
-    uint kind = a.batches[(idv.y >> 20) - 1u].kind;
+    uint kind = a.batches[(idv.y >> 20) - 1u].kind & ~KIND_ATTR_OFFSET;
     // a raster's frame: polygons the raster shaded (polygon_fs) need no resolve
     if (SPL == 0 && a.mode == 0u && kind == KIND_POLYGONS) return 0u;
     if (SPL == 0 && heavy_kind(kind)) return kind == KIND_SPLINES ? 1u : kind == KIND_POLYGONS ? 2u : 0u;
@@ -6176,7 +6208,7 @@ uint resolve_body<let SPL : int>(uint3 tid) {
     Hit h = eval_hit<SPL>(v, a.batches, idv, float2(tid.xy) + 0.5, SPL >= 2 ? a.src.Load(int3(px, 0)) : 0.0);
     if (!h.valid) return 0u;    // EXTERNAL: the caller's
 
-    Batch  b   = batch_at(a.batches, h.batch);
+    Batch  b   = batch_inst(a.batches, h.batch, h.instance);
     float4 col = finish_color(h.color.rgb, color_desat(b, h.element), b.tint, b.unlit != 0u);
     float3 nv  = h.n_view;
     a.color[px]  = col;
@@ -6280,7 +6312,7 @@ void resolve_layers(uint3 tid : SV_DispatchThreadID) {
         if (en == 0u) break;
         if (en == ~uint64_t(0)) continue;
         Elem  el = decode_work(a.batches, v.batch_count, uint(en & 0xFFFFFFFFu));
-        Batch b  = batch_at(a.batches, el.slot);
+        Batch b  = batch_inst(a.batches, el.slot, el.inst);
         bool seen = false;
         if (b.group != 0xFFFFFFFFu) for (uint j = 0u; j < n; ++j) seen = seen || groups[j] == b.group;
         if (seen) continue;
@@ -6366,8 +6398,9 @@ void mask_visible(uint3 tid : SV_DispatchThreadID) {
     if (slot1 != 0u) {
         Batch b = batch_at(a.batches, slot1 - 1u);
         if (b.kind == KIND_SPHERES || b.kind == KIND_CAPSULES || b.kind == KIND_POLYGONS || b.kind == KIND_SPLINES || b.kind == KIND_TRIANGLES) {
-            uint e = split_linear(idv, max(b.count, 1u)).y;
-            uint st = elem_state(b, e);
+            uint2 ie = split_linear(idv, max(b.count, 1u));
+            uint e = ie.y;
+            uint st = elem_state(with_inst(b, ie.x), e);
             m = float4(mark_value(st, 1u), 0.0, mark_value(st, 2u), 0.0);
         }
     }
@@ -6414,7 +6447,7 @@ void pick(uint3 tid : SV_DispatchThreadID) {
     ViewData v   = a.vd;
     float2   pix = float2(float(px), float(py)) + 0.5;
     Hit h;
-    if (heavy_kind(a.batches[(idv.y >> 20) - 1u].kind)) h = eval_hit<1>(v, a.batches, idv, pix, 0.0);
+    if (heavy_kind(a.batches[(idv.y >> 20) - 1u].kind & ~KIND_ATTR_OFFSET)) h = eval_hit<1>(v, a.batches, idv, pix, 0.0);
     else                                                h = eval_hit<0>(v, a.batches, idv, pix, 0.0);
     o[2] = h.id;
     o[3] = h.attr;

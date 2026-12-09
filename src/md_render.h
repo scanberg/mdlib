@@ -607,6 +607,16 @@ typedef struct md_render_batch_t {
     const float*       transform;
     uint32_t           transform_count;
 
+    /* uint32 per instance (transform_count of them), optional: added to
+       every attribute index of the instance (attr_index's value, or the
+       point), so that each instance of points shared by many (a template
+       of the molecules of a type) reads the colours, palette indices,
+       visibility and marks of its own (molecule i's atoms, attr_offset[i]
+       past the template's). Of the geometry. The clusters' bounds and
+       states, shared by the instances, then take every element as visible
+       and possibly marked. 0: none. */
+    md_gpu_addr_t      attr_offset;
+
     md_render_fade_t   fade;
 } md_render_batch_t;
 
