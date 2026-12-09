@@ -19,7 +19,7 @@
 // The D form's local lists keep a shell's index in 18 bits (gto_iso_gpu.slang, D_SHB)
 #define ISOG_DFORM_MAX_SHELLS ((1u << 18) - 1u)
 
-#define ISOG_REVISION "r59 (the tile pairs' index in two levels, gto_dmat_entry: linear in the tiles kept, not nt^2; iso_dmat_rows by the index's blocks; r58: the D form's matrices read where they are: given tiles and the given pattern not copied, per-matrix tile addresses in a table on the device; r57: the D form to 262143 shells: d_ent's shell in 18 bits, its local AO in 14; the per-item kernels past 4194240 items (vertices, quads, points): rows over y; r56: LOL and ELF of tiles in the D form: iso_dloc_corners, iso_dloc_vertices; r55: the D form past 65535 AOs; r54: densities given as their tiles alone, md_gto_iso_field_create_dmat: the D form only, from their tiles on the device; r53: the D form one kernel pair: eight waves, the lookups staged (r51's 3); r52: the octree D form's row AO clamped; r50: no factorization slack, densities as products only; r49: a density's tiles given with its field: read where they are as the set's only matrix, else copied; r47: the D form in tiles only)"
+#define ISOG_REVISION "r60 (LOL and ELF of tiles under Windows' watchdog: their vertex projection in chunks of 8192 vertices every iteration, their corners in 8 times the chunks; r59: the tile pairs' index in two levels, gto_dmat_entry: linear in the tiles kept, not nt^2; iso_dmat_rows by the index's blocks; r58: the D form's matrices read where they are: given tiles and the given pattern not copied, per-matrix tile addresses in a table on the device; r57: the D form to 262143 shells: d_ent's shell in 18 bits, its local AO in 14; the per-item kernels past 4194240 items (vertices, quads, points): rows over y; r56: LOL and ELF of tiles in the D form: iso_dloc_corners, iso_dloc_vertices; r55: the D form past 65535 AOs; r54: densities given as their tiles alone, md_gto_iso_field_create_dmat: the D form only, from their tiles on the device; r53: the D form one kernel pair: eight waves, the lookups staged (r51's 3); r52: the octree D form's row AO clamped; r50: no factorization slack, densities as products only; r49: a density's tiles given with its field: read where they are as the set's only matrix, else copied; r47: the D form in tiles only)"
 
 typedef struct isog_shell_t {        // mirrors IsoShell
     md_gpu_float4 c;
@@ -1740,8 +1740,8 @@ static void isog_jmarks_take(md_gto_iso_gpu_job_t* j) {
 
 // A launch of 'groups' groups in the job's chunks (direct grid), each followed by a marker, the progress
 // going from p0 to p1 over them; whole when the job is not chunked. node_index adds group_base.
-static void isog_jlaunch(md_gto_iso_gpu_job_t* j, md_gpu_kernel_t k, isog_args_t args, uint32_t groups, float p0, float p1) {
-    const uint32_t n = j->chunks > 1 ? j->chunks : 1;
+static void isog_jlaunch_n(md_gto_iso_gpu_job_t* j, md_gpu_kernel_t k, isog_args_t args, uint32_t groups, uint32_t chunks, float p0, float p1) {
+    const uint32_t n = chunks > 1 ? chunks : 1;
     uint32_t per = (groups + n - 1) / n;
     if (per > 65535u) per = 65535u;     // one row of groups a chunk: the grid's y adds no groups past it
     if (n == 1 || per == 0) {
@@ -1755,6 +1755,9 @@ static void isog_jlaunch(md_gto_iso_gpu_job_t* j, md_gpu_kernel_t k, isog_args_t
         MD_GPU_LAUNCH(j->s, k, md_gpu_grid(g, 1, 1), args);
         isog_jmark(j, p0 + (p1 - p0) * (float)(c + 1) / (float)m);
     }
+}
+static void isog_jlaunch(md_gto_iso_gpu_job_t* j, md_gpu_kernel_t k, isog_args_t args, uint32_t groups, float p0, float p1) {
+    isog_jlaunch_n(j, k, args, groups, j->chunks, p0, p1);
 }
 
 // The same for a launch whose groups the device counts (grid from count_in by iso_grid): 'expect' groups
@@ -1926,6 +1929,10 @@ static void isog_job_step(md_gto_iso_gpu_job_t* j) {
                 if (n > 32) n = 32;
                 const uint32_t cols = isog_corner_cols(set, F, j->cdform);
                 if (n > 1 && cols > 64u) n *= (cols + 63u) / 64u;
+                // a composite (LOL, ELF) in the D form evaluates per point every part with its gradient, at the
+                // point and three steps from it (iso_dloc_corners): eight times the work of a density's, as many
+                // chunks (the protein's ELF lost a GTX 1060 where its density did not)
+                if (n > 1 && j->cdform && set->comp_kind) n *= 8u;
                 if (n > 256) n = 256;
                 if (isog_chunks > 0) n = (uint32_t)isog_chunks;
                 j->chunks = n;
@@ -2330,8 +2337,13 @@ static void isog_job_step(md_gto_iso_gpu_job_t* j) {
                         isog_prof_active(s, v.vdone, nv, &act, &grp);
                         if (nparts && v.dform) {
                             // a composite in the D form: every part per spin, with its gradient, into vsub (8
-                            // vertices per group), then field 0's from them
-                            MD_GPU_LAUNCH(s, isog_k[ISOG_K_DLOC_VERT], isog_groups((nv + 7u) / 8u), v);
+                            // vertices per group), then field 0's from them. In chunks of at most 1024 groups (8192
+                            // vertices at four points each), every iteration: one launch over a million vertices
+                            // ran past Windows' 2 s watchdog on a GTX 1060 (the protein's ELF).
+                            const uint32_t gv = (nv + 7u) / 8u;
+                            const uint32_t nc = MD_MAX(j->chunks, (gv + 1023u) / 1024u);
+                            const float q0 = 0.65f + 0.25f * (float)it / (float)(iters + 1), q1 = 0.65f + 0.25f * (float)(it + 1) / (float)(iters + 1);
+                            isog_jlaunch_n(j, isog_k[ISOG_K_DLOC_VERT], v, gv, nc, q0, q1);
                             isog_used(ISOG_K_DLOC_VERT);
                             MD_GPU_LAUNCH(s, isog_k[ISOG_K_COMP_VERTS], isog_items(nv), v);
                             isog_used(ISOG_K_COMP_VERTS);
@@ -2415,7 +2427,20 @@ static void isog_job_step(md_gto_iso_gpu_job_t* j) {
                 j->kept = (md_gpu_mem_t){0};
             }
             isog_mark(s, "readback: counts, buckets", nv, j->ctr[1]);
-            if (j->ctr[7]) { isog_job_fail(j, "md_gto_iso_gpu_extract: more than 2048 shells (or 8192 AOs) reach a single point (the D form)"); break; }
+            if (j->ctr[7]) {
+                // the box of the points that could not be split further (a vertex's four, or one corner) and what
+                // reached it: a box of bohrs, or not finite, is a vertex gone astray, not a crowded point
+                float ext;
+                md_memcpy(&ext, &j->ctr[9], sizeof(ext));
+                char msg[256];
+                if (j->ctr[10] == 0xFFFFFFFFu) {
+                    snprintf(msg, sizeof(msg), "md_gto_iso_gpu_extract: more than 2048 shells or 16383 AOs reach a single point (the D form; %u such, the largest box %g bohr)", j->ctr[7], ext);
+                } else {
+                    snprintf(msg, sizeof(msg), "md_gto_iso_gpu_extract: more than 8192 AOs reach a single point (the D form; %u such, up to %u AOs, the largest box %g bohr)", j->ctr[7], j->ctr[10], ext);
+                }
+                isog_job_fail(j, msg);
+                break;
+            }
             if (j->ctr[3]) { isog_job_fail(j, "md_gto_iso_gpu_extract: out of device memory or buffer overflow"); break; }
             j->nq = j->ctr[1] < j->cap_q ? j->ctr[1] : j->cap_q;
             out->open_edges = j->ctr[2];

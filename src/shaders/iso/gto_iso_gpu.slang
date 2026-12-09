@@ -2671,6 +2671,11 @@ void gemm_dform<let VERT : int>(uint3 gid, uint tid) {
                     d_rn += 2u;
                 } else {
                     InterlockedAdd(a.counters[7], 1u);     // one point that many shells reach: the values would be wrong
+                    // for the report: the largest such box's extent (a float's bits order as the float for
+                    // positive values; NaN's above infinity's) and the most local AOs
+                    float3 ext = ghi - glo;
+                    InterlockedMax(a.counters[9], asuint(max(ext.x, max(ext.y, ext.z))));
+                    InterlockedMax(a.counters[10], d_ovf != 0u ? 0xFFFFFFFFu : A);
                 }
             }
             GroupMemoryBarrierWithGroupSync();
