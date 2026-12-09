@@ -1365,6 +1365,37 @@ float3 spl_ctl_pos(uint inst, bool st, Batch b, uint q, float vdt) {
     float3 t  = ((q - w.rng.x) % s2) == 0u ? (pa + 6.0 * p + pc) * 0.125 : 0.5 * (pa + pc);
     return lerp(p, t, w.beta);
 }
+// Element e's profile (spline_profile_of: half widths and radii at its part's ends), blended as its control
+// points (spl_ctl_pos) toward the next stride's: a width runs linearly along a part, and a part at stride s covers
+// half of one at 2s. One kept at 2s takes the middle half of its own part there (its widths a quarter of the way in
+// from either end); one dropped at 2s the last quarter of the part before and the first of the part after. Two
+// neighbouring parts' shared end comes of the same part at 2s, alike in both: the caps (spline_part's, where the
+// profile steps) stay where the profile steps and fade with it. Its spline's and its cluster's ends stay.
+float4 spl_profile(uint inst, bool st, Batch b, uint e) {
+    float4 pf = spline_profile_of(b, e);
+    if (!st) return pf;
+    SplWalk w = spl_walk_at(b, inst, e);
+    uint ie = b.index[e];
+    if (w.beta <= 0.0 || (ie & (SPLINE_FIRST | SPLINE_LAST)) != 0u || e == w.rng.x || e + 1u == w.rng.y) return pf;
+    uint s2 = 2u * w.s;
+    float4 t;
+    if (((e - w.rng.x) % s2) == 0u) {
+        t = float4(lerp(pf.x, pf.y, 0.25), lerp(pf.x, pf.y, 0.75), lerp(pf.z, pf.w, 0.25), lerp(pf.z, pf.w, 0.75));
+    } else {
+        uint a = e, c = e;                              // the points kept at 2s before and after (spl_ctl_pos')
+        for (uint k = 0u; k < 8u; ++k) {
+            a -= 1u;
+            if ((b.index[a] & SPLINE_FIRST) != 0u || a == w.rng.x || ((a - w.rng.x) % s2) == 0u) break;
+        }
+        for (uint k = 0u; k < 8u; ++k) {
+            c += 1u;
+            if ((b.index[c] & SPLINE_LAST) != 0u || c + 1u == w.rng.y || ((c - w.rng.x) % s2) == 0u) break;
+        }
+        float4 pa = spline_profile_of(b, a), pc = spline_profile_of(b, c);
+        t = float4(lerp(pa.x, pa.y, 0.75), lerp(pc.x, pc.y, 0.25), lerp(pa.z, pa.w, 0.75), lerp(pc.z, pc.w, 0.25));
+    }
+    return lerp(pf, t, w.beta);
+}
 uint spl_step(Batch b, uint inst, bool st, uint q, bool fwd) {
     if (!st) return fwd ? q + 1u : q - 1u;
     return spl_walk_next(b, inst, q, fwd);
@@ -1477,7 +1508,7 @@ SplinePart spline_part(ViewData v, Batch b, uint inst, uint e, bool fade) {
     if (hpp) sp.w0 = spline_axis_view(V, T, b, k.emm);
     if (hnn) sp.w4 = spline_axis_view(V, T, b, k.epp);
 
-    float4 pf = spline_profile_of(b, e);
+    float4 pf = spl_profile(inst, spl_strided(v, b), b, e);
     float  f  = 1.0;
     if (fade && (b.flags & F_FADE) != 0u && (b.flags & F_FADE_SHRINK) != 0u) f = fade_size(fade_ts(b, -sp.p2.z));
     sp.u0 = hp ? -0.5 : 0.0;
@@ -1497,13 +1528,13 @@ SplinePart spline_part(ViewData v, Batch b, uint inst, uint e, bool fade) {
     sp.ru1 = rr;
     if (!hp) sp.caps |= 1u;
     else {
-        float4 pm = spline_profile_of(b, k.em);
+        float4 pm = spl_profile(inst, spl_strided(v, b), b, k.em);
         if (!spline_visible(b, im) || any(pm.yw != pf.xz)) sp.caps |= 1u;
         else sp.ru0 = 0.5 * (rr + (pm.w - pm.z) / ((im & SPLINE_FIRST) != 0u ? 0.5 : 1.0));
     }
     if (!hn) sp.caps |= 2u;
     else {
-        float4 pn = spline_profile_of(b, k.ep);
+        float4 pn = spl_profile(inst, spl_strided(v, b), b, k.ep);
         if (!spline_visible(b, ip) || any(pn.xz != pf.yw)) sp.caps |= 2u;
         else sp.ru1 = 0.5 * (rr + (pn.w - pn.z) / ((ip & SPLINE_LAST) != 0u ? 0.5 : 1.0));
     }

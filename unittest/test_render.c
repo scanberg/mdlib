@@ -637,6 +637,9 @@ static int check_bars(fix_t* fx, const cam_t* c, md_render_camera_t cam, uint32_
 UTEST(render, spline_straight_parts) {
     fix_t fx;
     if (!f_open(&fx)) UTEST_SKIP(f_skip_reason());
+    /* the full curve, exact at any distance: the splines' subsampling (a level of detail, md_render_debug_spline_stride)
+       off; at its default these points' clusters blend toward the next stride, widths included */
+    md_render_debug_spline_stride(0.0f);
     const uint32_t W = 128, H = 96;
     cam_t c = { .tan_half = 0.45f, .aspect = (float)W / H, .n = 0.1f };
     md_render_camera_t cam = make_camera(&c);
@@ -731,6 +734,7 @@ UTEST(render, spline_straight_parts) {
         tt += dd;
     }
     for (int k = 0; k < 3; ++k) EXPECT_NEAR(r.o[k] + r.d[k] * tt, pk.position[k], 1e-3);
+    md_render_debug_spline_stride(-1.0f);
     f_close(&fx);
 }
 
@@ -1102,7 +1106,8 @@ UTEST(render, spline_subsampling_blends) {
             pos[3 * i + 1] = -4.0f + 0.2f * ch + 0.08f * sinf(30.0f * u + ch);
             pos[3 * i + 2] = -10.0f - 0.04f * ch + 0.1f * cosf(23.0f * u);
             axis[4 * i + 0] = 0.0f; axis[4 * i + 1] = 1.0f; axis[4 * i + 2] = 0.0f; axis[4 * i + 3] = 0.0f;
-            profile[4 * i + 0] = profile[4 * i + 1] = 0.05f;
+            /* runs of 5 wide (a helix's ribbon) and 5 narrow (a coil's tube): the profile steps */
+            profile[4 * i + 0] = profile[4 * i + 1] = (k / 5) % 2 ? 0.09f : 0.02f;
             profile[4 * i + 2] = profile[4 * i + 3] = 0.02f;
             index[i] = (uint32_t)i | (k == 0 ? MD_RENDER_SPLINE_FIRST : 0u) | (k == PER - 1 ? MD_RENDER_SPLINE_LAST : 0u);
         }
