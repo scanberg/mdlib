@@ -58,7 +58,7 @@ struct ViewData {
     uint   dbg_probe;           // md_render_debug_raster_probe (1: spline and polygon fragments skip their hit; 2, 4, 8: the compute raster's)
     uint   spl_group;           // pieces per box of a spline part in the hardware raster; 0: one box the part (md_render_debug_spline_group)
     uint   spl_order;           // phase 1's spline boxes drawn nearest first in so many depth buckets (spline_bucket); 0: the cull's order
-    uint   _vpad6;
+    float  spl_stride_px;       // splines subsampled where their control points are under this many pixels apart (0: off; spl_kept)
     float  jitter_x, jitter_y;  // the jitter itself: pixels move by (jitter_x, jitter_y), y down (small_prepare)
 };
 
@@ -1250,28 +1250,61 @@ struct SplineCtl {
     float3 p0, p1, p2, p3, p4;
     bool   hp, hn, hpp, hnn;            // e - 1, e + 1, e - 2, e + 2 are of the spline
     uint   im, ip;                      // the index entries of e - 1, e + 1 (0 past an end)
+    uint   em, ep, emm, epp;            // the neighbours' elements: e - 1, e + 1, e - 2, e + 2, or the kept ones (spl_kept)
 };
+
+// Splines subsampled (ViewData.spl_stride_px > 0, md_render_debug_spline_stride): a control point q is kept
+// where its index is a multiple of its stride, and the ends of its spline always; the stride the largest of 1, 2, 4,
+// 8 that keeps it and its next point, at its view depth, at most spl_stride_px pixels apart times the stride. A
+// kept point's part reaches the kept points before and after it (spl_prev, spl_next): whether a point is kept is of
+// that point alone, so two neighbouring parts see the same points where their strides differ, and the curve stays
+// whole. The others are dropped by the cull (OUT_LOD) before anything of them is made.
+bool spl_strided(ViewData v, Batch b) { return v.spl_stride_px > 0.0 && b.kind == KIND_SPLINES; }
+bool spl_kept(ViewData v, Batch b, Mat T, uint q) {
+    uint iq = b.index[q];
+    if ((iq & (SPLINE_FIRST | SPLINE_LAST)) != 0u) return true;
+    Mat    V = M(v, view);
+    float3 a = mulp(V, mulp(T, spline_ctl_pos(b, iq & SPLINE_POINT, 0.0)));
+    float3 c = mulp(V, mulp(T, spline_ctl_pos(b, b.index[q + 1u] & SPLINE_POINT, 0.0)));
+    float  f = M(v, proj).c1.y * 0.5 * v.viewport.y;
+    if (v.ortho == 0u) f /= max(-a.z, 1e-3);
+    float  px = length(c - a) * f;
+    float  t  = v.spl_stride_px;
+    uint   st = px * 8.0 <= t ? 8u : px * 4.0 <= t ? 4u : px * 2.0 <= t ? 2u : 1u;
+    return (q % st) == 0u;
+}
+// The kept points before and after q (q not its spline's first, last): within 8, a multiple of 8 being kept at any stride
+uint spl_prev(ViewData v, Batch b, Mat T, uint q) { uint p = q - 1u; for (uint i = 0u; i < 8u && !spl_kept(v, b, T, p); ++i) p -= 1u; return p; }
+uint spl_next(ViewData v, Batch b, Mat T, uint q) { uint n = q + 1u; for (uint i = 0u; i < 8u && !spl_kept(v, b, T, n); ++i) n += 1u; return n; }
+uint spl_step(ViewData v, Batch b, Mat T, bool st, uint q, bool fwd) {
+    if (!st) return fwd ? q + 1u : q - 1u;
+    return fwd ? spl_next(v, b, T, q) : spl_prev(v, b, T, q);
+}
 
 // A control point where it was vdt ago (its velocity's): 0, where it is
 float3 spline_ctl_pos(Batch b, uint i, float vdt) {
     return vdt != 0.0 ? load_pos(b, i) - load_vel(b, i) * vdt : load_pos(b, i);
 }
 
-SplineCtl spline_controls(Batch b, uint e, uint ie) { return spline_controls_at(b, e, ie, 0.0); }
+SplineCtl spline_controls(Batch b, uint e, uint ie) { return spline_controls_at(MD_ARGS.vd, mat_of(float4(0.0), float4(0.0), float4(0.0), float4(0.0)), false, b, e, ie, 0.0); }
 
 // The control points of e's part, as they were vdt ago (spline_ctl_pos)
-SplineCtl spline_controls_at(Batch b, uint e, uint ie, float vdt) {
+SplineCtl spline_controls_at(ViewData v, Mat T, bool st, Batch b, uint e, uint ie, float vdt) {
     SplineCtl k;
     k.hp = (ie & SPLINE_FIRST) == 0u;
     k.hn = (ie & SPLINE_LAST) == 0u;
     k.im = 0u; k.ip = 0u;
-    if (k.hp) k.im = b.index[k.hp ? e - 1u : e];
-    if (k.hn) k.ip = b.index[k.hn ? e + 1u : e];
+    k.em = k.hp ? spl_step(v, b, T, st, e, false) : e;
+    k.ep = k.hn ? spl_step(v, b, T, st, e, true) : e;
+    if (k.hp) k.im = b.index[k.em];
+    if (k.hn) k.ip = b.index[k.ep];
     k.hpp = k.hp && (k.im & SPLINE_FIRST) == 0u;
     k.hnn = k.hn && (k.ip & SPLINE_LAST) == 0u;
+    k.emm = k.hpp ? spl_step(v, b, T, st, k.em, false) : k.em;
+    k.epp = k.hnn ? spl_step(v, b, T, st, k.ep, true) : k.ep;
     uint imm = 0u, ipp = 0u;
-    if (k.hpp) imm = b.index[k.hpp ? e - 2u : e];
-    if (k.hnn) ipp = b.index[k.hnn ? e + 2u : e];
+    if (k.hpp) imm = b.index[k.emm];
+    if (k.hnn) ipp = b.index[k.epp];
     k.p2 = spline_ctl_pos(b, ie & SPLINE_POINT, vdt);
     k.p0 = k.p1 = k.p3 = k.p4 = float3(0.0);
     if (k.hp) k.p1 = spline_ctl_pos(b, k.im & SPLINE_POINT, vdt);
@@ -1286,8 +1319,8 @@ SplineCtl spline_controls_at(Batch b, uint e, uint ie, float vdt) {
         bool   hppp = k.hpp && (imm & SPLINE_FIRST) == 0u;
         bool   hnnn = k.hnn && (ipp & SPLINE_LAST) == 0u;
         float3 m3 = float3(0.0), n3 = float3(0.0);
-        if (hppp) m3 = spline_ctl_pos(b, b.index[hppp ? e - 3u : e] & SPLINE_POINT, vdt);
-        if (hnnn) n3 = spline_ctl_pos(b, b.index[hnnn ? e + 3u : e] & SPLINE_POINT, vdt);
+        if (hppp) m3 = spline_ctl_pos(b, b.index[spl_step(v, b, T, st, k.emm, false)] & SPLINE_POINT, vdt);
+        if (hnnn) n3 = spline_ctl_pos(b, b.index[spl_step(v, b, T, st, k.epp, true)] & SPLINE_POINT, vdt);
         float3 c2 = (k.hp && k.hn)  ? (8.0 * k.p2 - k.p1 - k.p3) / 6.0 : k.p2;
         float3 c1 = (k.hp && k.hpp) ? (8.0 * k.p1 - k.p0 - k.p2) / 6.0 : k.p1;
         float3 c3 = (k.hn && k.hnn) ? (8.0 * k.p3 - k.p2 - k.p4) / 6.0 : k.p3;
@@ -1314,11 +1347,11 @@ SplinePart spline_part(ViewData v, Batch b, uint inst, uint e, bool fade) {
     bool hp = (ie & SPLINE_FIRST) == 0u;
     bool hn = (ie & SPLINE_LAST) == 0u;
     if (!hp && !hn) return sp;                          // alone: no curve
-    SplineCtl k = spline_controls(b, e, ie);
-    uint im = k.im, ip = k.ip;
-    bool hpp = k.hpp, hnn = k.hnn;
     Mat  T = load_transform(b.transforms, inst);
     Mat  V = M(v, view);
+    SplineCtl k = spline_controls_at(v, T, spl_strided(v, b), b, e, ie, 0.0);
+    uint im = k.im, ip = k.ip;
+    bool hpp = k.hpp, hnn = k.hnn;
     float s = length(T.c0.xyz);
     sp.p0 = mulp(V, mulp(T, k.p0));
     sp.p1 = mulp(V, mulp(T, k.p1));
@@ -1328,11 +1361,11 @@ SplinePart spline_part(ViewData v, Batch b, uint inst, uint e, bool fade) {
 
     sp.w2 = spline_axis_view(V, T, b, e);
     sp.w1 = sp.w2; sp.w3 = sp.w2;
-    if (hp) sp.w1 = spline_axis_view(V, T, b, e - 1u);
-    if (hn) sp.w3 = spline_axis_view(V, T, b, e + 1u);
+    if (hp) sp.w1 = spline_axis_view(V, T, b, k.em);
+    if (hn) sp.w3 = spline_axis_view(V, T, b, k.ep);
     sp.w0 = sp.w1; sp.w4 = sp.w3;
-    if (hpp) sp.w0 = spline_axis_view(V, T, b, e - 2u);
-    if (hnn) sp.w4 = spline_axis_view(V, T, b, e + 2u);
+    if (hpp) sp.w0 = spline_axis_view(V, T, b, k.emm);
+    if (hnn) sp.w4 = spline_axis_view(V, T, b, k.epp);
 
     float4 pf = spline_profile_of(b, e);
     float  f  = 1.0;
@@ -1354,13 +1387,13 @@ SplinePart spline_part(ViewData v, Batch b, uint inst, uint e, bool fade) {
     sp.ru1 = rr;
     if (!hp) sp.caps |= 1u;
     else {
-        float4 pm = spline_profile_of(b, e - 1u);
+        float4 pm = spline_profile_of(b, k.em);
         if (!spline_visible(b, im) || any(pm.yw != pf.xz)) sp.caps |= 1u;
         else sp.ru0 = 0.5 * (rr + (pm.w - pm.z) / ((im & SPLINE_FIRST) != 0u ? 0.5 : 1.0));
     }
     if (!hn) sp.caps |= 2u;
     else {
-        float4 pn = spline_profile_of(b, e + 1u);
+        float4 pn = spline_profile_of(b, k.ep);
         if (!spline_visible(b, ip) || any(pn.xz != pf.yw)) sp.caps |= 2u;
         else sp.ru1 = 0.5 * (rr + (pn.w - pn.z) / ((ip & SPLINE_LAST) != 0u ? 0.5 : 1.0));
     }
@@ -3608,6 +3641,8 @@ void element_pass<let SPL : int>(BatchData* batches, ViewData v, Lists L, uint p
         bool fade = !state_only && !plain;
         if (SPL != 0) g = b.kind == KIND_POLYGONS ? poly_geo(v, b, inst, e, fade) : spline_geo(v, b, inst, e, fade);
         else          g = element_geo(v, b, inst, e, fade);
+        // a spline's control point subsampling drops (spl_kept): as its level of detail, before its part is made
+        if (SPL != 0 && g.ok && !state_only && spl_strided(v, b) && !spl_kept(v, b, load_transform(b.transforms, inst), e)) { g.ok = false; g.faded = true; }
         if (b.opacity <= 0.0) g.ok = false;            // wholly transparent: not drawn
         joined = SPL == 0 && !state_only && g.ok && b.kind == KIND_SPHERES && b.joint_slot != 0u && test_bit(b.joint_bits, inst * b.count + e);
     }
@@ -5092,6 +5127,8 @@ SplineV spline_vs(uint vid : SV_VertexID, uint iid : SV_InstanceID,
     }
     Elem  el  = decode_work(a.batches, v.batch_count, list_entry(a, li));
     Batch b   = batch_at(a.batches, el.slot);
+    // the state lists hold every part, for any camera: the subsampling's dropped ones left out here (spl_kept)
+    if (spl_strided(v, b) && !spl_kept(v, b, load_transform(b.transforms, el.inst), el.e)) return o;
     Geo   g   = spline_geo(v, b, el.inst, el.e, fade_again(b, a.list));     // the state lists' fade here
     if (!g.ok) return o;
     o.pos   = capsule_box_corner(v, g, vk);
@@ -5789,8 +5826,9 @@ Hit eval_hit<let SPL : int>(ViewData v, BatchData* batches, uint2 idv, float2 pi
         uint       pi  = ie & SPLINE_POINT;
         SplinePart sv  = spline_part(v, b, h.instance, h.element, false);
         float      u   = sv.ok ? spline_nearest_u(sv, h.p_view) : 0.0;
-        SplineCtl  kc  = spline_controls_at(b, h.element, ie, 0.0);
-        SplineCtl  kp  = spline_controls_at(b, h.element, ie, v.dt);
+        Mat        Ts  = load_transform(b.transforms, h.instance);
+        SplineCtl  kc  = spline_controls_at(v, Ts, spl_strided(v, b), b, h.element, ie, 0.0);
+        SplineCtl  kp  = spline_controls_at(v, Ts, spl_strided(v, b), b, h.element, ie, v.dt);
         SplinePart lc  = sv, lp = sv;
         lc.p0 = kc.p0; lc.p1 = kc.p1; lc.p2 = kc.p2; lc.p3 = kc.p3; lc.p4 = kc.p4;
         lp.p0 = kp.p0; lp.p1 = kp.p1; lp.p2 = kp.p2; lp.p3 = kp.p3; lp.p4 = kp.p4;

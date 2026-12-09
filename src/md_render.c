@@ -35,7 +35,7 @@ typedef struct gpu_view_t {
     uint32_t      dbg_probe;      /* md_render_debug_raster_probe */
     uint32_t      spl_group;      /* md_render_debug_spline_group */
     uint32_t      spl_order;      /* md_render_debug_spline_order: buckets */
-    uint32_t      _vpad6;
+    float         spl_stride_px;  /* md_render_debug_spline_stride */
     float         jitter_x, jitter_y; /* the jitter itself: pixels move by (jitter_x, jitter_y), y down (small_prepare) */
 } gpu_view_t;
 _Static_assert(sizeof(gpu_view_t) == 624, "ViewData mirror");
@@ -98,6 +98,9 @@ static uint32_t spline_group_for(uint32_t vendor_id) {
    of them again: that line does not tell what one pass turns away there.)
    On for all; the 3080 and AMD to measure. At most 256. */
 static uint32_t g_spline_order = 256u;
+/* Splines' control points subsampled where under this many pixels apart (md_render_debug_spline_stride; 0: off) */
+static float g_spl_stride_px = 0.0f;
+void md_render_debug_spline_stride(float px) { g_spl_stride_px = px > 0.0f ? px : 0.0f; }
 void md_render_debug_spline_order(uint32_t buckets) { g_spline_order = buckets > 256u ? 256u : buckets; }
 static uint32_t spline_order_on(void) { return g_spline_order != 0u; }
 
@@ -2416,6 +2419,7 @@ bool md_render_view_draw(md_gpu_stream_t s, md_render_view_t v, const md_render_
         gv.compute_raster  = compute ? 1u : 0u;
         gv.small_px        = md_render_debug_small_px(v);
         gv.jitter_px       = fabsf(jx) > fabsf(jy) ? fabsf(jx) : fabsf(jy);
+        gv.spl_stride_px   = g_spl_stride_px;
         gv.jitter_x        = jx;
         gv.jitter_y        = jy;
         gv.occl_min_px     = g_occl_min_px;
