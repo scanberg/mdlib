@@ -1071,7 +1071,7 @@ UTEST(render, spline_subsampling_culling_changes_nothing) {
             if (strides[si] > 0.0f) EXPECT_GT(st.faded, (uint32_t)(N / 4));     /* most dropped: their clusters' strides above 1 */
         }
     }
-    md_render_debug_spline_stride(0.0f);
+    md_render_debug_spline_stride(-1.0f);           /* the default again */
     md_render_view_destroy(fx.gfx, ref);
     f_close(&fx);
 }

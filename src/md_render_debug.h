@@ -43,9 +43,10 @@ void md_render_debug_visible_keep(uint32_t rasters);
    nearest first (0: the cull's order) */
 void md_render_debug_spline_group(uint32_t pieces);
 void md_render_debug_spline_order(uint32_t buckets);
-/* A prototype: splines' control points subsampled, by strides of 2, 4 or 8, where
-   they lie under this many pixels apart; the rest dropped before their parts are
-   made (md_render.slang, spl_kept). 0: off */
+/* Splines' control points subsampled, by strides of 2, 4 or 8 per cluster, where
+   the kept ones lie under this many pixels apart; the rest dropped before their
+   parts are made (md_render.slang, spl_kept). On by default (4 px); 0 off, < 0
+   the default */
 void md_render_debug_spline_stride(float px);
 /* Wrong pictures, for what parts cost alone, or'ed: 1 the spline and
    polygon fragments skip their hit and keep the proxy's depth (what the
