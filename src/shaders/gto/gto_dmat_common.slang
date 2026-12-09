@@ -12,11 +12,16 @@
 // entries or none. Linear in the tiles kept, where a table of every pair (nt^2 words) is 1 GB at 260k AOs.
 #define GTO_DMAT_NONE 0xFFFFFFFFu
 
+// The two levels apart, for a reader that keeps the first while its tile pairs stay in one block pair (the D form's
+// staging): the block pair's word (its key in the index, gto_dmat_block_key), then the tile pair's entry from it
+uint gto_dmat_block_key(uint nt, uint I, uint J) { return (I >> 4) * ((nt + 15u) >> 4) + (J >> 4); }
+uint gto_dmat_in_block(uint* map, uint top, uint I, uint J) {
+    return top == GTO_DMAT_NONE ? GTO_DMAT_NONE : map[top + (I & 15u) * 16u + (J & 15u)];
+}
+
 // The entry of tile pair (I, J), I <= J, or GTO_DMAT_NONE
 uint gto_dmat_entry(uint* map, uint nt, uint I, uint J) {
-    uint nb = (nt + 15u) >> 4;
-    uint t = map[(I >> 4) * nb + (J >> 4)];
-    return t == GTO_DMAT_NONE ? GTO_DMAT_NONE : map[t + (I & 15u) * 16u + (J & 15u)];
+    return gto_dmat_in_block(map, map[gto_dmat_block_key(nt, I, J)], I, J);
 }
 
 // Element (i, j)

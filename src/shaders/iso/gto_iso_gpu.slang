@@ -2418,9 +2418,11 @@ struct IsoDformStager<let VERT : int, Mem : IGcMem> : IGemmStager {
     uint   J, q, qe, jb, ca;
     uint   cta;                                            // the column's place in the tiles' AO order
     float  cnrm;                                           // and its normalization
+    uint   bkey, btop;                                     // the last block pair of the index read, and its word
     [mutating] void begin(uint m0, uint tid) {
         J  = m0 / (16u * uint(NW));
         q  = 0u;
+        bkey = INVALID;
         qe = min(uint(NW) * (J + 1u), nq);
         jb = (J & 1u) * 128u;
         if (J == 0u) {                                     // the first tile's first chunk and columns (later: staged ahead)
@@ -2448,7 +2450,11 @@ struct IsoDformStager<let VERT : int, Mem : IGcMem> : IGemmStager {
             if (ok) {
                 uint ti = dq_rtao[r];
                 uint lo = min(ti, cta), hi = max(ti, cta);
-                uint e = gto_dmat_entry(a.dm_map, a.dm_nt, lo >> 4, hi >> 4);
+                // the index's first level read again only when the block pair changes: a thread's column is one,
+                // its rows mostly in one block of 256 AOs (one read an element, not two: 9% on a GTX 1060)
+                uint key = gto_dmat_block_key(a.dm_nt, lo >> 4, hi >> 4);
+                if (key != bkey) { bkey = key; btop = a.dm_map[key]; }
+                uint e = gto_dmat_in_block(a.dm_map, btop, lo >> 4, hi >> 4);
                 if (e != GTO_DMAT_NONE) v = fac * Du[e * 256u + (lo & 15u) * 16u + (hi & 15u)] * dq_rnrm[r] * cnrm;
             }
             Mem::st4c(uint(GK * 32) + (tid >> 2) + (TC / 2u) * uint(i), tid & 3u, v);
