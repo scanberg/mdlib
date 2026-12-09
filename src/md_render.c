@@ -650,7 +650,10 @@ struct md_render_view {
     md_render_frame_t   last;              /* scalars; batches below           */
     md_render_batch_t*  batches;           /* [batch_cap]                      */
     float*              xforms;            /* transforms of `batches`, packed  */
-    uint32_t*           xform_offset;      /* [batch_cap + 1] in floats        */
+    uint32_t*           xform_offset;      /* [batch_cap] in floats: batches given the
+                                              same transforms share them          */
+    uint32_t*           xform_n;           /* [batch_cap] transforms of each    */
+    uint32_t*           xform_owner;       /* [batch_cap] scratch: share_transforms */
     uint32_t            batch_cap;
     uint32_t            xform_cap;         /* floats                           */
     pick_meta_t*        raster_meta;       /* batches as of the last raster    */
@@ -811,6 +814,8 @@ void md_render_view_destroy(md_gpu_stream_t s, md_render_view_t v) {
     if (v->batches)      md_free(a, v->batches, v->batch_cap * sizeof(md_render_batch_t));
     if (v->table)        md_free(a, v->table, v->batch_cap * sizeof(gpu_batch_t));
     if (v->xform_offset) md_free(a, v->xform_offset, (v->batch_cap + 1) * sizeof(uint32_t));
+    if (v->xform_n)      md_free(a, v->xform_n, v->batch_cap * sizeof(uint32_t));
+    if (v->xform_owner)  md_free(a, v->xform_owner, v->batch_cap * sizeof(uint32_t));
     if (v->xforms)       md_free(a, v->xforms, v->xform_cap * sizeof(float));
     if (v->raster_meta)  md_free(a, v->raster_meta, v->raster_meta_count * sizeof(pick_meta_t));
     md_free(a, v, sizeof(struct md_render_view));
@@ -1173,17 +1178,57 @@ static bool ensure_batch_cap(md_render_view_t v, uint32_t n) {
     v->batches      = md_realloc(a, v->batches,      v->batch_cap * sizeof(md_render_batch_t), cap * sizeof(md_render_batch_t));
     v->table        = md_realloc(a, v->table,        v->batch_cap * sizeof(gpu_batch_t),       cap * sizeof(gpu_batch_t));
     v->xform_offset = md_realloc(a, v->xform_offset, (v->batch_cap ? v->batch_cap + 1 : 0) * sizeof(uint32_t), (cap + 1) * sizeof(uint32_t));
-    if (!v->batches || !v->table || !v->xform_offset) return false;
+    v->xform_n      = md_realloc(a, v->xform_n,      v->batch_cap * sizeof(uint32_t), cap * sizeof(uint32_t));
+    v->xform_owner  = md_realloc(a, v->xform_owner,  v->batch_cap * sizeof(uint32_t), cap * sizeof(uint32_t));
+    if (!v->batches || !v->table || !v->xform_offset || !v->xform_n || !v->xform_owner) return false;
     if (v->batch_cap == 0) v->xform_offset[0] = 0;
     v->batch_cap = cap;
+    return true;
+}
+
+static const float* batch_transforms(const md_render_batch_t* b) {
+    return (b->transform && b->transform_count) ? b->transform : IDENTITY;
+}
+
+/* Batches given the same transforms (the same array, as many) and, with
+   `prev`, the same previous ones share one copy of them: owner[i] the first
+   batch of the frame with batch i's, i itself for the first. A batch per
+   template of instanced molecules, each part of each drawn with its
+   template's transforms, copies them once. */
+static bool share_transforms(md_allocator_i* a, uint32_t* owner, const md_render_frame_t* f, const float* const* prev) {
+    const uint32_t n = f->batch_count;
+    uint32_t cap = 16;
+    while (cap < 2u * n) cap <<= 1;
+    uint32_t* slot = md_alloc(a, cap * sizeof(uint32_t));
+    if (!slot) return false;
+    for (uint32_t k = 0; k < cap; ++k) slot[k] = UINT32_MAX;
+    for (uint32_t i = 0; i < n; ++i) {
+        const md_render_batch_t* b = &f->batches[i];
+        const float* t = batch_transforms(b);
+        const uint32_t c = instance_count(b);
+        const float* p = prev ? prev[i] : NULL;
+        uint64_t h = ((uint64_t)(uintptr_t)t * 0x9E3779B97F4A7C15ull) ^ ((uint64_t)(uintptr_t)p * 0xC2B2AE3D27D4EB4Full) ^ c;
+        h ^= h >> 29;
+        uint32_t k = (uint32_t)h & (cap - 1);
+        owner[i] = i;
+        for (;;) {
+            const uint32_t j = slot[k];
+            if (j == UINT32_MAX) { slot[k] = i; break; }
+            if (batch_transforms(&f->batches[j]) == t && instance_count(&f->batches[j]) == c && (!prev || prev[j] == p)) { owner[i] = j; break; }
+            k = (k + 1) & (cap - 1);
+        }
+    }
+    md_free(a, slot, cap * sizeof(uint32_t));
     return true;
 }
 
 static bool remember(md_render_view_t v, const md_render_frame_t* f) {
     md_allocator_i* a = v->r->alloc;
     if (!ensure_batch_cap(v, f->batch_count)) return false;
+    uint32_t* owner = v->xform_owner;
+    if (!share_transforms(a, owner, f, NULL)) return false;
     uint32_t floats = 0;
-    for (uint32_t i = 0; i < f->batch_count; ++i) floats += 16u * instance_count(&f->batches[i]);
+    for (uint32_t i = 0; i < f->batch_count; ++i) if (owner[i] == i) floats += 16u * instance_count(&f->batches[i]);
     if (floats > v->xform_cap) {
         v->xforms = md_realloc(a, v->xforms, v->xform_cap * sizeof(float), floats * sizeof(float));
         if (!v->xforms) return false;
@@ -1194,13 +1239,13 @@ static bool remember(md_render_view_t v, const md_render_frame_t* f) {
         const md_render_batch_t* b = &f->batches[i];
         v->batches[i] = *b;
         v->batches[i].transform = NULL;
+        const uint32_t n = instance_count(b);
+        v->xform_n[i] = n;
+        if (owner[i] != i) { v->xform_offset[i] = v->xform_offset[owner[i]]; continue; }
         v->xform_offset[i] = o;
-        uint32_t n = instance_count(b);
-        if (b->transform && b->transform_count) memcpy(v->xforms + o, b->transform, n * 16 * sizeof(float));
-        else memcpy(v->xforms + o, IDENTITY, sizeof(IDENTITY));
+        memcpy(v->xforms + o, batch_transforms(b), n * 16 * sizeof(float));
         o += 16u * n;
     }
-    v->xform_offset[f->batch_count] = o;
     v->last = *f;
     v->last.batches = NULL;
     return true;
@@ -1224,10 +1269,17 @@ static bool raster_unchanged(const md_render_view_t v, const md_render_frame_t* 
         canonical_geometry(&x, &f->batches[i]);
         canonical_geometry(&y, &v->batches[i]);
         if (memcmp(&x, &y, sizeof(x)) != 0) return false;
-        uint32_t n = instance_count(&f->batches[i]);
-        if (16u * n != v->xform_offset[i + 1] - v->xform_offset[i]) return false;
-        const float* t = (f->batches[i].transform && f->batches[i].transform_count) ? f->batches[i].transform : IDENTITY;
-        if (memcmp(t, v->xforms + v->xform_offset[i], n * 16 * sizeof(float)) != 0) return false;
+        if (instance_count(&f->batches[i]) != v->xform_n[i]) return false;
+    }
+    /* each distinct array once, against what its first batch kept (that a batch
+       shares it now and its copy was another's last time: equal or not, its own
+       copy is compared) */
+    uint32_t* owner = v->xform_owner;
+    if (!share_transforms(v->r->alloc, owner, f, NULL)) return false;
+    for (uint32_t i = 0; i < f->batch_count; ++i) {
+        const uint32_t j = owner[i];
+        if (j != i && v->xform_offset[i] == v->xform_offset[j]) continue;
+        if (memcmp(batch_transforms(&f->batches[i]), v->xforms + v->xform_offset[i], v->xform_n[i] * 16 * sizeof(float)) != 0) return false;
     }
     return true;
 }
@@ -1452,10 +1504,9 @@ static const float* prev_transforms(const md_render_view_t v, const md_render_fr
                                     const md_render_batch_t* prev_batches, const float* prev_xforms,
                                     const uint32_t* prev_offset, const md_render_batch_t* b, const float* cur) {
     if (!prev_frame_scalars) return cur;
-    (void)v;
     for (uint32_t j = 0; j < prev_frame_scalars->batch_count; ++j) {
         if (prev_batches[j].key == b->key) {
-            uint32_t n = (prev_offset[j + 1] - prev_offset[j]) / 16u;
+            const uint32_t n = v->xform_n[j];
             return n == instance_count(b) ? prev_xforms + prev_offset[j] : cur;
         }
     }
@@ -1471,14 +1522,24 @@ static bool surfaces_moved(const md_render_view_t v, const md_render_frame_t* f)
     if (memcmp(f->camera.view, v->raster_view, sizeof(v->raster_view)) != 0 ||
         memcmp(f->camera.proj, v->raster_proj, sizeof(v->raster_proj)) != 0) return true;
     const bool dt = (float)(f->time - v->raster_time) != 0.0f;
-    for (uint32_t i = 0; i < f->batch_count; ++i) {
-        const md_render_batch_t* b = &f->batches[i];
-        if (dt && b->points.velocity) return true;
-        const float* cur = (b->transform && b->transform_count) ? b->transform : IDENTITY;
-        const float* prv = prev_transforms(v, &v->last, v->batches, v->xforms, v->xform_offset, b, cur);
-        if (prv != cur && memcmp(prv, cur, instance_count(b) * 16 * sizeof(float)) != 0) return true;
+    for (uint32_t i = 0; i < f->batch_count; ++i) if (dt && f->batches[i].points.velocity) return true;
+    /* each pair of transforms and previous ones once */
+    md_allocator_i* a = v->r->alloc;
+    const float** prv = md_alloc(a, (f->batch_count + 1) * sizeof(*prv));
+    uint32_t* owner = md_alloc(a, (f->batch_count + 1) * sizeof(uint32_t));
+    bool moved = !prv || !owner;
+    if (!moved) {
+        for (uint32_t i = 0; i < f->batch_count; ++i) prv[i] = prev_transforms(v, &v->last, v->batches, v->xforms, v->xform_offset, &f->batches[i], batch_transforms(&f->batches[i]));
+        moved = !share_transforms(a, owner, f, prv);
+        for (uint32_t i = 0; i < f->batch_count && !moved; ++i) {
+            if (owner[i] != i) continue;
+            const float* cur = batch_transforms(&f->batches[i]);
+            moved = prv[i] != cur && memcmp(prv[i], cur, instance_count(&f->batches[i]) * 16 * sizeof(float)) != 0;
+        }
     }
-    return false;
+    if (prv)   md_free(a, prv, (f->batch_count + 1) * sizeof(*prv));
+    if (owner) md_free(a, owner, (f->batch_count + 1) * sizeof(uint32_t));
+    return moved;
 }
 
 /* A batch's fade bands for this camera. The scale (pixels per unit) at
@@ -1584,40 +1645,46 @@ static bool joints_mark(md_gpu_stream_t s, md_render_view_t v, const md_render_f
 
 static bool upload_tables(md_gpu_stream_t s, md_render_view_t v, const md_render_frame_t* f, bool raster) {
     if (raster) {
+        /* Previous transforms are read from what remember() kept of the last raster; batches with the same
+           transforms and previous ones share one copy of them (share_transforms) */
+        md_allocator_i* a = v->r->alloc;
+        const md_render_frame_t* pf = v->has_raster ? &v->last : NULL;
+        const float** prv = md_alloc(a, (f->batch_count + 1) * sizeof(*prv));
+        uint32_t* owner = md_alloc(a, (f->batch_count + 1) * sizeof(uint32_t));
+        uint32_t* off   = md_alloc(a, (f->batch_count + 1) * sizeof(uint32_t));
+        bool ok = prv && owner && off;
+        if (ok) {
+            for (uint32_t i = 0; i < f->batch_count; ++i) prv[i] = prev_transforms(v, pf, v->batches, v->xforms, v->xform_offset, &f->batches[i], batch_transforms(&f->batches[i]));
+            ok = share_transforms(a, owner, f, prv);
+        }
         uint32_t floats = 0;
-        for (uint32_t i = 0; i < f->batch_count; ++i) floats += 16u * instance_count(&f->batches[i]);
+        for (uint32_t i = 0; ok && i < f->batch_count; ++i) {
+            if (owner[i] != i) { off[i] = off[owner[i]]; continue; }
+            off[i] = floats;
+            floats += 16u * instance_count(&f->batches[i]);
+        }
         size_t bytes = (size_t)floats * 2u * sizeof(float);
         if (bytes == 0) bytes = 64;
-        float* host = md_alloc(v->r->alloc, bytes);
-        if (!host) return false;
-        /* Previous transforms are read from what remember() kept of the last raster */
-        const md_render_frame_t* pf = v->has_raster ? &v->last : NULL;
-        uint32_t o = 0;
-        for (uint32_t i = 0; i < f->batch_count; ++i) {
-            const md_render_batch_t* b = &f->batches[i];
-            uint32_t n = instance_count(b);
-            const float* cur = (b->transform && b->transform_count) ? b->transform : IDENTITY;
-            const float* prv = prev_transforms(v, pf, v->batches, v->xforms, v->xform_offset, b, cur);
-            memcpy(host + o,               cur, n * 16 * sizeof(float));
-            memcpy(host + floats + o,      prv, n * 16 * sizeof(float));
-            o += 16u * n;
+        float* host = ok ? md_alloc(a, bytes) : NULL;
+        ok = ok && host;
+        for (uint32_t i = 0; ok && i < f->batch_count; ++i) {
+            if (owner[i] != i) continue;
+            const uint32_t n = instance_count(&f->batches[i]);
+            memcpy(host + off[i],          batch_transforms(&f->batches[i]), n * 16 * sizeof(float));
+            memcpy(host + floats + off[i], prv[i],                           n * 16 * sizeof(float));
         }
-        if (!gpu_realloc(s, &v->xform_buf, &v->xform_buf_cap, bytes)) {
-            md_free(v->r->alloc, host, bytes);
-            return false;
-        }
-        md_gpu_upload(s, v->xform_buf, host, bytes);
-        md_free(v->r->alloc, host, bytes);
+        ok = ok && gpu_realloc(s, &v->xform_buf, &v->xform_buf_cap, bytes);
+        if (ok) md_gpu_upload(s, v->xform_buf, host, bytes);
         /* table addresses */
-        o = 0;
-        for (uint32_t i = 0; i < f->batch_count; ++i) {
-            uint32_t n = instance_count(&f->batches[i]);
-            md_gpu_addr_t xf = v->xform_buf + (md_gpu_addr_t)o * sizeof(float);
-            md_gpu_addr_t xp = v->xform_buf + (md_gpu_addr_t)(floats + o) * sizeof(float);
-            v->table[i].transforms      = xf;   /* filled again below, kept for resolves */
-            v->table[i].transforms_prev = xp;
-            o += 16u * n;
+        for (uint32_t i = 0; ok && i < f->batch_count; ++i) {
+            v->table[i].transforms      = v->xform_buf + (md_gpu_addr_t)off[i] * sizeof(float);   /* filled again below, kept for resolves */
+            v->table[i].transforms_prev = v->xform_buf + (md_gpu_addr_t)(floats + off[i]) * sizeof(float);
         }
+        if (host)  md_free(a, host, bytes);
+        if (prv)   md_free(a, prv, (f->batch_count + 1) * sizeof(*prv));
+        if (owner) md_free(a, owner, (f->batch_count + 1) * sizeof(uint32_t));
+        if (off)   md_free(a, off, (f->batch_count + 1) * sizeof(uint32_t));
+        if (!ok) return false;
     }
     /* Cluster bounds: 2 float4 per cluster, then a uint of state bits each */
     uint32_t clusters = 0;

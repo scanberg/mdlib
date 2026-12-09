@@ -6857,6 +6857,69 @@ UTEST(render, lazy_tiers_with_instances) {
     f_close(&fx);
 }
 
+/* Batches given the same transforms share one copy of them (md_render keeps, compares and uploads it once): each is
+   drawn with them, and a change of the array, or a batch's own copy of it changed, is a raster */
+UTEST(render, shared_transforms) {
+    fix_t fx;
+    if (!f_open(&fx)) UTEST_SKIP(f_skip_reason());
+    const uint32_t W = 64, H = 16;
+    cam_t c = { .ortho = true, .half_h = 1.0f, .aspect = 4.0f, .n = 0.0f, .far_ = 100.0f };
+    float p0[3] = { -3, 0, -10 }, p1[3] = { 1, 0, -10 };
+    md_render_batch_t b[2] = {{0}};
+    b[0].key = 1; b[0].kind = MD_RENDER_SPHERES; b[0].count = 1; b[0].points.count = 1;
+    b[0].points.position = f_buf(&fx, p0, sizeof(p0));
+    b[0].style.spheres.radius_add = 0.5f;
+    b[0].color.mode = MD_RENDER_COLOR_UNIFORM;
+    b[0].color.uniform = 0xFF0000FFu;
+    b[1] = b[0];
+    b[1].key = 2;
+    b[1].points.position = f_buf(&fx, p1, sizeof(p1));
+    b[1].color.uniform = 0xFF00FF00u;
+    float xf[32] = { 1,0,0,0, 0,1,0,0, 0,0,1,0, 0,0,0,1,   1,0,0,0, 0,1,0,0, 0,0,1,0, 2,0,0,1 };
+    b[0].transform = b[1].transform = xf;
+    b[0].transform_count = b[1].transform_count = 2;
+    md_render_frame_t f = frame_of(W, H, make_camera(&c), b, 2);
+    const md_render_work_t ALL = MD_RENDER_WORK_RASTER | MD_RENDER_WORK_RESOLVE | MD_RENDER_WORK_MASK;
+    md_render_status_t st;
+    uint32_t* col = malloc(W * H * 4);
+    #define AT(wx) col[(H / 2) * W + (uint32_t)(((wx) / 4.0 * 0.5 + 0.5) * W)]
+    ASSERT_TRUE(md_render_view_draw(fx.gfx, fx.view, &f, &st));
+    EXPECT_EQ(ALL, st.work);
+    ASSERT_TRUE(f_read(&fx, md_render_view_targets(fx.view).color, col, W * H * 4));
+    EXPECT_TRUE(near_rgba(0xFF0000FFu, AT(-3.0)));
+    EXPECT_TRUE(near_rgba(0xFF0000FFu, AT(-1.0)));
+    EXPECT_TRUE(near_rgba(0xFF00FF00u, AT(1.0)));
+    EXPECT_TRUE(near_rgba(0xFF00FF00u, AT(3.0)));
+    ASSERT_TRUE(md_render_view_draw(fx.gfx, fx.view, &f, &st));
+    EXPECT_EQ(0u, st.work);
+
+    /* The shared array changed: a raster, both batches' second instance moved off screen */
+    xf[29] = 5.0f;
+    ASSERT_TRUE(md_render_view_draw(fx.gfx, fx.view, &f, &st));
+    EXPECT_EQ(ALL, st.work);
+    ASSERT_TRUE(f_read(&fx, md_render_view_targets(fx.view).color, col, W * H * 4));
+    EXPECT_TRUE(near_rgba(0xFF0000FFu, AT(-3.0)));
+    EXPECT_FALSE(near_rgba(0xFF0000FFu, AT(-1.0)));
+    EXPECT_TRUE(near_rgba(0xFF00FF00u, AT(1.0)));
+    EXPECT_FALSE(near_rgba(0xFF00FF00u, AT(3.0)));
+
+    /* The second batch given its own copy, the same: unchanged; its copy changed: a raster, of it alone */
+    float own[32];
+    memcpy(own, xf, sizeof(own));
+    b[1].transform = own;
+    ASSERT_TRUE(md_render_view_draw(fx.gfx, fx.view, &f, &st));
+    EXPECT_EQ(0u, st.work);
+    own[29] = 0.0f;
+    ASSERT_TRUE(md_render_view_draw(fx.gfx, fx.view, &f, &st));
+    EXPECT_EQ(ALL, st.work);
+    ASSERT_TRUE(f_read(&fx, md_render_view_targets(fx.view).color, col, W * H * 4));
+    EXPECT_FALSE(near_rgba(0xFF0000FFu, AT(-1.0)));
+    EXPECT_TRUE(near_rgba(0xFF00FF00u, AT(3.0)));
+    #undef AT
+    free(col);
+    f_close(&fx);
+}
+
 UTEST(render, color_modes) {
     fix_t fx;
     if (!f_open(&fx)) UTEST_SKIP(f_skip_reason());
