@@ -25,8 +25,8 @@
 //
 //     gather   the copy that is drawn: per point (cluster order), its atom's
 //              position and a word (x, y, z, w), and its velocity. w is the
-//              point's type from the
-//              topology's point_type, in order: md_render takes the radius
+//              point's type, its atom's from the
+//              topology's atom_type: md_render takes the radius
 //              from the types' table (the topology's type_radius), so a
 //              change of radii is a change of that table and nothing else.
 //              With the caller's per-atom radii instead, w is the radius,
@@ -83,7 +83,6 @@ struct Args {
     uint* bond_pairs;           // the topology's (the covalent bonds first): from static_bonds on
     uint* bond_ids;
     uint* bond_cluster_offset;  // the covalent bonds': from static_bond_clusters on
-    uint* point_type;           // the topology's: per point its type, in point order
     uint* frame0;               // frames: the slots combined
     uint* frame1;
     uint* frame2;
@@ -469,7 +468,6 @@ void sol_write(uint3 tid : SV_DispatchThreadID) {
         for (uint i = 0u; i < k.x; ++i) {
             uint atom = r.x + a.kind_atom[k.z + i];
             if ((a.dbg & 1u) == 0u) a.atom_order[p0 + i] = atom;
-            a.point_type[p0 + i] = a.kind_type[k.z + i];
             if (a.has_src != 0u) a.src_point[p0 + i - a.static_atoms] = r.w + i;   // its point in the last grouping
             if ((r.z & REC_MIXED) != 0u) a.mixed_point[atom] = p0 + i;
         }
@@ -516,9 +514,9 @@ void sol_mixed(uint3 tid : SV_DispatchThreadID) {
 }
 
 
-// A point's w: its type, or the caller's radius for its atom
+// A point's w: its atom's type (the topology's atom_type, 16 bits an atom), or the caller's radius for its atom
 uint point_w(Args a, uint p, uint atom) {
-    return a.has_radius != 0u ? a.radius_override[atom] : a.point_type[p];
+    return a.has_radius != 0u ? a.radius_override[atom] : (a.types[atom >> 1u] >> ((atom & 1u) * 16u)) & 0xFFFFu;
 }
 
 // A point into the copy: one aligned 16-byte store, whole, so a wave writes
@@ -625,7 +623,7 @@ void sol_velocity(uint3 tid : SV_DispatchThreadID) {
 
 
 // The copy that is drawn, from resident frames in point order: every read in
-// order, every write too (w: point_type; the caller's radius instead is
+// order, every write too (w: its atom's type, atom_type; the caller's radius instead is
 // fetched by atom). A
 // kernel per number of frames (COUNT a constant): each frame's parameters
 // and the cell in registers for only the frames it combines.
@@ -658,7 +656,7 @@ void fr_gather_body(uint3 tid, const uint COUNT) {
             pos = a.w0 * x0 + a.w1 * x1 + a.w2 * x2 + a.w3 * x3;
             vel = a.dw0 * x0 + a.dw1 * x1 + a.dw2 * x2 + a.dw3 * x3;
         }
-        store_point(points, p, asuint(pos), a.has_radius != 0u ? a.radius_override[a.atom_order[p]] : a.point_type[p]);
+        store_point(points, p, asuint(pos), point_w(a, p, a.atom_order[p]));
         if (vel_out) storeAligned<8>((uint2*)a.vel_out + p, uint2(md_float_to_half(vel.x) | (md_float_to_half(vel.y) << 16u), md_float_to_half(vel.z)));
     }
 }

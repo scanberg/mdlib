@@ -47,7 +47,7 @@ static uint64_t align256(uint64_t x) { return (x + 255u) & ~(uint64_t)255u; }
 
 /* The topology block, as offsets */
 typedef struct topo_layout_t {
-    uint64_t state, atom_type, type_radius, atom_order, point_type, mixed_point, resident, atom_cluster_offset, bond_pairs, bond_ids;
+    uint64_t state, atom_type, type_radius, atom_order, mixed_point, resident, atom_cluster_offset, bond_pairs, bond_ids;
     uint64_t bond_cluster_offset[MD_RENDER_MOL_BOND_KIND_COUNT];
     uint64_t backbone_index, backbone_segment, backbone_carbonyl, backbone_chain;
     uint64_t nucleic_index, nucleic_segment, nucleic_face;
@@ -452,8 +452,8 @@ typedef struct dyn_layout_t {
 } dyn_layout_t;
 
 /* The points in cluster order, what is drawn: float4 (position, w),
-   written whole by every update; w is the point's type (the
-   topology's point_type) or the caller's radius for its atom. Then the
+   written whole by every update; w is the point's type (its atom's,
+   the topology's atom_type) or the caller's radius for its atom. Then the
    scratch of the regroup. Then the backbone's axes (float4 per control
    point, md_render's) and the orientation's memory: per control point
    whether the next one's axis is turned against it, then a word naming the
@@ -1963,7 +1963,6 @@ bool md_render_mol_plan(md_render_mol_plan_t* out, const md_system_t* sys, const
     L.atom_type           = o; o = align256(o + ((uint64_t)n + 1) / 2 * 4u);
     L.type_radius         = o; o = align256(o + ((uint64_t)sys->atom.type.count + 1) * 4u);
     L.atom_order          = o; o = align256(o + ((uint64_t)n_res + n_der + n_lp) * 4u);
-    L.point_type          = o; o = align256(o + (uint64_t)n_res * 4u);
     /* atom -> point, read where it changes with the regroups (small molecules); without them the derived points'
        members are written as points, and there is none (H1N1: 53 MB, 4 B an atom) */
     L.mixed_point         = small_mols ? o : 0; o = small_mols ? align256(o + (uint64_t)n * 4u) : o;
@@ -2034,12 +2033,6 @@ bool md_render_mol_plan(md_render_mol_plan_t* out, const md_system_t* sys, const
         uint32_t* key = (uint32_t*)(img + L.lod_key[j]);
         if (j == 0) for (uint32_t k = 0; k < static_atoms; ++k) key[k] = n_res + n_der + lod_atom_key[k];
         else        for (uint32_t k = 0; k < T->lod_keyed[j - 1]; ++k) key[k] = T->lod_count[j - 1] + lv[j - 1].key[k];
-    }
-    {
-        /* each point's type (and flags: none yet), in point order: what the
-           copy's w holds and md_render's radius table is indexed by */
-        uint32_t* pt = (uint32_t*)(img + L.point_type);
-        for (uint32_t k = 0; k < n_res; ++k) pt[k] = sys->atom.type_idx ? (uint32_t)sys->atom.type_idx[order[k]] : 0u;
     }
     if (small_mols) memcpy(img + L.mixed_point, inv, (size_t)n * 4u);
     if (res) {
@@ -2148,7 +2141,6 @@ bool md_render_mol_plan(md_render_mol_plan_t* out, const md_system_t* sys, const
     T->atom_type           = L.atom_type;
     T->type_radius         = L.type_radius;
     T->atom_order          = L.atom_order;
-    T->point_type          = L.point_type;
     T->mixed_point         = L.mixed_point;
     T->atom_cluster_offset = L.atom_cluster_offset;
     T->bond_pairs          = L.bond_pairs;
@@ -2204,7 +2196,6 @@ bool md_render_mol_write(md_gpu_stream_t s, md_render_mol_topo_t* out, const md_
     out->atom_type           = base + plan->layout.atom_type;
     out->type_radius         = base + plan->layout.type_radius;
     out->atom_order          = base + plan->layout.atom_order;
-    out->point_type          = base + plan->layout.point_type;
     out->mixed_point         = plan->layout.mixed_point ? base + plan->layout.mixed_point : 0;
     out->resident            = plan->layout.resident ? base + plan->layout.resident : 0;
     out->regroups            = base + plan->layout.regroups;
@@ -2466,7 +2457,7 @@ typedef struct gpu_mol_args_t {
     md_gpu_addr_t position, velocity, radius_override, points, vel_out;
     md_gpu_addr_t params, mol_slot, cnt, sums, types, type_radius;
     md_gpu_addr_t kinds, kind_atom, kind_type, kind_bond_local, ids_old, recs0, recs1, mixed_pos, mixed_atoms;
-    md_gpu_addr_t atom_order, mixed_point, atom_cluster_offset, bond_pairs, bond_ids, bond_cluster_offset, point_type;
+    md_gpu_addr_t atom_order, mixed_point, atom_cluster_offset, bond_pairs, bond_ids, bond_cluster_offset;
     md_gpu_addr_t frame[4], fpar[4], qsrc, qdst, qpar, src_point, resident, regroups;
     md_gpu_addr_t bb_index, bb_segment, bb_carbonyl, bb_chain, bb_axis, bb_flip, bb_ss, bb_out;
     md_gpu_addr_t na_index, na_face, na_axis;
@@ -2486,7 +2477,7 @@ typedef struct gpu_mol_args_t {
     uint32_t vel_instance, _lpad;
     md_gpu_addr_t atom_point;
 } gpu_mol_args_t;
-_Static_assert(sizeof(gpu_mol_args_t) == 67 * 8 + 52 * 4, "gpu_mol_args_t mirrors Args");
+_Static_assert(sizeof(gpu_mol_args_t) == 66 * 8 + 52 * 4, "gpu_mol_args_t mirrors Args");
 
 /* The bench's probes of the regroup's write (not in the header): what it
    leaves out (see Args.dbg in the shader: the atoms' order, the bonds; never
@@ -2609,7 +2600,6 @@ static void base_args(gpu_mol_args_t* a, const md_render_mol_topo_t* topo, md_gp
         a->mixed_atoms     = topo->small_tables + SL.mixed_atoms;
     }
     a->atom_order          = topo->atom_order;
-    a->point_type          = topo->point_type;
     a->mixed_point         = topo->mixed_point;
     a->atom_cluster_offset = topo->atom_cluster_offset;
     a->bond_pairs          = topo->bond_pairs;      /* the covalent bonds are first: they start at 0 */

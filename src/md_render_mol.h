@@ -56,7 +56,7 @@ lifetime:
   * What md_render draws is a copy of the atoms in cluster order, in the
     per-frame block: float4 (position, w) and the velocity per point,
     gathered by every md_render_mol_update. w is the point's type
-    (topo.point_type), or its radius when the caller gives radii per atom. Read through the cluster order
+    (its atom's, topo.atom_type), or its radius when the caller gives radii per atom. Read through the cluster order
     instead, the caller's arrays in file order cost a scattered fetch in
     every pass over the elements; the copy costs one per position change.
     Everything per atom that is not geometry (colours, palette indices,
@@ -275,8 +275,6 @@ typedef struct md_render_mol_topo_t {
     /* The resident atoms in cluster order: residue clusters first, then one
        cluster per grid cell (grid_cells of them, some empty) for the small
        molecules. Point p (of the per-frame copy) is atom atom_order[p]. */
-    md_gpu_addr_t point_type;              /* uint32 [point_count]: the point's particle
-                                              type (the radius table's index)           */
     md_gpu_addr_t atom_order;              /* uint32 [point_count + derived_count +
                                               lod_point_count]:
                                               point -> atom (the other way: invert it; a
