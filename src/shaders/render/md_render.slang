@@ -89,6 +89,7 @@ static const uint F_FADE         = F_FADE_OUT | F_FADE_IN;
 static const uint F_SPL_AXIS     = 1u << 19;  // SPLINES: spl_axis
 static const uint F_TRI_NORMAL   = 1u << 19;  // TRIANGLES: tri_normal (the spline bit, of another kind)
 static const uint F_SPL_PROFILE  = 1u << 20;  // SPLINES: spl_profile
+static const uint F_INDEX16      = 1u << 20;  // CAPSULES: a compact index (index_base; the spline bit, of another kind)
 static const uint F_SPL_THROUGH  = 1u << 21;  // SPLINES: through their control points (spline_controls)
 static const uint F_DASHED       = 1u << 22;  // CAPSULES: dashed (dash_hit)
 static const uint F_DISPLACED    = 1u << 23;  // CAPSULES: moved off their points (capsule_side)
@@ -202,8 +203,7 @@ struct BatchData {
     uint    unlit;              // 1: the colour's alpha 1/255 (md_render_color_t's unlit)
     uint    cap_half;           // CAPSULES periodic (F_PERIODIC): the half drawn (capsule_images)
     float*  cap_cell;           // ... the cell: ax, bx, by, cx, cy, cz, 1/ax, 1/by, 1/cz
-    uint    _opad0;
-    uint    _opad1;
+    uint*   index_base;         // CAPSULES compact (F_INDEX16): per 64 capsules their base point, or (top bit) where their pairs are
     uint*   joint_bits;         // SPHERES joints: a bit per sphere x instance, a capsule's round end drawn there (joints)
     uint    joint_slot;         // CAPSULES: their joints' batch + 1 (0: none); SPHERES: 1, joints
     uint    spl_base;           // SPLINES: its parts' first entry in Lists.smap
@@ -288,8 +288,7 @@ struct Batch {
     property uint unlit { get { return p->unlit; } }
     property uint cap_half { get { return p->cap_half; } }
     property float* cap_cell { get { return p->cap_cell; } }
-    property uint _opad0 { get { return p->_opad0; } }
-    property uint _opad1 { get { return p->_opad1; } }
+    property uint* index_base { get { return p->index_base; } }
     property uint* joint_bits { get { return p->joint_bits; } }
     property uint joint_slot { get { return p->joint_slot; } }
     property uint spl_base { get { return p->spl_base; } }
@@ -618,10 +617,43 @@ float mark_value(uint st, uint bit) {
     return (st & bit) != 0u ? float(8u + ((st >> 2u) & 7u)) / 15.0 : 0.0;
 }
 
+// Point k (0 or 1) of capsule e of a compact index (md_render_batch_t.index_base):
+// its run's base and its word's offsets, or its run's whole pairs
+uint compact_point(Batch b, uint e, uint k) {
+    uint base = b.index_base[gated(b, F_INDEX16, e >> 6u)];
+    if ((base & 0x80000000u) != 0u) return b.index[gated(b, F_INDEX16, (base & 0x7FFFFFFFu) + 2u * (e & 63u) + k)];
+    uint w = b.index[gated(b, F_INDEX16, e)];
+    uint a = base + (w & 0xFFFFu);
+    return k == 0u ? a : a + uint(int(w) >> 16);
+}
+
+// Both points of capsule e: of a compact index one base and one word (or its
+// run's pair), where point_of(b, e, 0u, 2u) and point_of(b, e, 1u, 2u) would read
+// them twice
+uint2 capsule_pair(Batch b, uint e) {
+    uint2 v;
+    if ((b.flags & F_INDEX) == 0u) v = uint2(2u * e, 2u * e + 1u);
+    else if ((b.flags & F_INDEX16) != 0u) {
+        uint base = b.index_base[gated(b, F_INDEX16, e >> 6u)];
+        if ((base & 0x80000000u) != 0u) {
+            uint o = (base & 0x7FFFFFFFu) + 2u * (e & 63u);
+            v = uint2(b.index[gated(b, F_INDEX16, o)], b.index[gated(b, F_INDEX16, o + 1u)]);
+        } else {
+            uint w = b.index[gated(b, F_INDEX16, e)];
+            v.x = base + (w & 0xFFFFu);
+            v.y = v.x + uint(int(w) >> 16);
+        }
+    } else v = uint2(b.index[gated(b, F_INDEX, 2u * e)], b.index[gated(b, F_INDEX, 2u * e + 1u)]);
+    if ((b.flags & F_INDEX_MAP) != 0u) v = uint2(b.index_map[gated(b, F_INDEX_MAP, v.x)], b.index_map[gated(b, F_INDEX_MAP, v.y)]);
+    return v;
+}
+
 // Point k (0 or 1) of element e with `per` points per element
 uint point_of(Batch b, uint e, uint k, uint per) {
     uint i = e * per + k;
-    uint v = ((b.flags & F_INDEX) != 0u) ? b.index[gated(b, F_INDEX, i)] : i;
+    uint v = ((b.flags & F_INDEX) == 0u) ? i
+           : (b.kind == KIND_CAPSULES && (b.flags & F_INDEX16) != 0u) ? compact_point(b, e, k)
+           : b.index[gated(b, F_INDEX, i)];
     return ((b.flags & F_INDEX_MAP) != 0u) ? b.index_map[gated(b, F_INDEX_MAP, v)] : v;
 }
 
@@ -1021,7 +1053,8 @@ void joints(uint3 tid : SV_DispatchThreadID, uint gi : SV_GroupIndex) {
         uint inst = w / b.count, e = w - inst * b.count;
         LocalElem l = element_local(b, e, true);
         if (!l.ok) continue;
-        uint   p0 = point_of(b, e, 0u, 2u), p1 = point_of(b, e, 1u, 2u);
+        uint2  pp = capsule_pair(b, e);
+        uint   p0 = pp.x, p1 = pp.y;
         float3 l0 = load_pos(b, p0), l1 = load_pos(b, p1);
         bool   split;
         if (!capsule_images(b, l0, l1, split)) continue;
@@ -2200,8 +2233,9 @@ Geo element_geo_k<let K : int>(ViewData v, Batch b, uint inst, uint e, bool fade
             g.faded = g.r <= 0.0 || ((b.flags & F_FADE_THIN) != 0u && !fade_keeps2(t, attr_of(b, kp), ai));
         }
     } else if (K == K_CAPSULES || (K == K_ANY && b.kind == KIND_CAPSULES)) {
-        uint p0 = point_of(b, e, 0u, 2u);
-        uint p1 = point_of(b, e, 1u, 2u);
+        uint2 pp = capsule_pair(b, e);
+        uint p0 = pp.x;
+        uint p1 = pp.y;
         uint a0 = attr_of(b, p0);
         uint a1 = attr_of(b, p1);
         if (!attr_visible(b, a0) || !attr_visible(b, a1)) return g;
@@ -3226,8 +3260,9 @@ LocalElem element_local(Batch b, uint e, bool geo) {
         // (66782714, a build with other differences too)
         l.ok = l.factor * b.s0 + b.s1 > 0.0;
     } else if (b.kind == KIND_CAPSULES) {
-        uint p0 = point_of(b, e, 0u, 2u);
-        uint p1 = point_of(b, e, 1u, 2u);
+        uint2 pp = capsule_pair(b, e);
+        uint p0 = pp.x;
+        uint p1 = pp.y;
         uint a0 = attr_of(b, p0);
         uint a1 = attr_of(b, p1);
         if (!attr_visible(b, a0) || !attr_visible(b, a1)) return l;
@@ -4285,7 +4320,8 @@ uint small_prepare(ViewData v, Batch b, Geo g, Bounds bd, uint e, uint name, int
     // a joint capsule's ends at its points (joint_ends): its pixels on their balls are the joints'
     uint jf = 0u;
     if (g.kind != 0u && b.joint_slot != 0u) {
-        float3 l0 = load_pos(b, point_of(b, e, 0u, 2u)), l1 = load_pos(b, point_of(b, e, 1u, 2u));
+        uint2  pp = capsule_pair(b, e);
+        float3 l0 = load_pos(b, pp.x), l1 = load_pos(b, pp.y);
         bool   split;
         capsule_images(b, l0, l1, split);
         jf = joint_ends(b, split);
@@ -4933,8 +4969,9 @@ CapsuleV capsule_vs(uint vid : SV_VertexID, uint iid : SV_InstanceID,
     o.idv   = ent;
     o.state = g.st;
     // what the fragments write besides (capsule_fs), as eval_hit and the resolve make them
-    uint   p0 = point_of(b, el.e, 0u, 2u);
-    uint   p1 = point_of(b, el.e, 1u, 2u);
+    uint2  pp = capsule_pair(b, el.e);
+    uint   p0 = pp.x;
+    uint   p1 = pp.y;
     float3 l0 = load_pos(b, p0), l1 = load_pos(b, p1);
     bool   split;
     capsule_images(b, l0, l1, split);
@@ -5867,8 +5904,9 @@ Hit eval_hit<let SPL : int>(ViewData v, BatchData* batches, uint2 idv, float2 pi
         h.color    = attr_color(b, h.attr);
         h.valid    = true;
     } else if (SPL == 0 && b.kind == KIND_CAPSULES) {
-        uint   p0  = point_of(b, h.element, 0u, 2u);
-        uint   p1  = point_of(b, h.element, 1u, 2u);
+        uint2  pp  = capsule_pair(b, h.element);
+        uint   p0  = pp.x;
+        uint   p1  = pp.y;
         float3 l0  = load_pos(b, p0);
         float3 l1  = load_pos(b, p1);
         bool   split;
@@ -6309,7 +6347,7 @@ uint elem_state(Batch b, uint e) {
         bool vis;
         st = tri_state(b, tri_points(b, e), vis);
     } else {
-        st = st_meet(attr_state(b, attr_of(b, point_of(b, e, 0u, 2u))), attr_state(b, attr_of(b, point_of(b, e, 1u, 2u))));
+        st = st_meet(attr_state(b, attr_of(b, capsule_pair(b, e).x)), attr_state(b, attr_of(b, capsule_pair(b, e).y)));
     }
     return st;
 }

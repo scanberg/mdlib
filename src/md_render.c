@@ -132,6 +132,7 @@ enum {
     F_SPL_AXIS     = 1u << 19,
     F_TRI_NORMAL   = 1u << 19,    /* TRIANGLES: the spline bit, of another kind */
     F_SPL_PROFILE  = 1u << 20,
+    F_INDEX16      = 1u << 20,      /* CAPSULES: a compact index (index_base; the spline bit, of another kind) */
     F_SPL_THROUGH  = 1u << 21,
     F_DASHED       = 1u << 22,
     F_DISPLACED    = 1u << 23,
@@ -180,7 +181,7 @@ typedef struct gpu_batch_t {
     uint32_t      unlit;                                          /* 1: its colour's alpha 1/255 (color.unlit) */
     uint32_t      cap_half;                                       /* CAPSULES periodic (F_PERIODIC): the half drawn, */
     md_gpu_addr_t cap_cell;                                       /* of the cell (9 floats) */
-    uint32_t      _opad0, _opad1;
+    md_gpu_addr_t index_base;                                     /* CAPSULES compact (F_INDEX16): per 64 capsules, their base point */
     md_gpu_addr_t joint_bits;                                     /* SPHERES joints: a bit per sphere x instance, its stick's round end drawn */
     uint32_t      joint_slot;                                     /* CAPSULES: their joints' batch + 1; SPHERES: 1, joints (joint_bits) */
     uint32_t      spl_base;                                       /* SPLINES: its parts' first entry in Lists.smap (of the splines' work) */
@@ -877,6 +878,7 @@ static void canonical_geometry(md_render_batch_t* out, const md_render_batch_t* 
     out->points.visible[1]      = b->points.visible[1];
     out->points.marks           = b->points.marks;      /* an address: the mask pass draws from it */
     out->index           = b->index;
+    out->index_base      = b->kind == MD_RENDER_CAPSULES ? b->index_base : 0;
     out->index_map       = b->index_map;
     out->id              = b->id;
     out->id_visible[0]   = b->id_visible[0];
@@ -1020,6 +1022,10 @@ static bool validate(const md_render_frame_t* f) {
             break;
         case MD_RENDER_CAPSULES: {
             const md_render_capsule_style_t* cs = &b->style.capsules;
+            if (b->index_base && !b->index) {
+                MD_LOG_ERROR("md_render: batch %u: a compact index (index_base) is of an index", i);
+                return false;
+            }
             if (cs->cell && (cs->half > 1 || cs->flat || cs->tapered || cs->radius_px > 0.0f)) {
                 MD_LOG_ERROR("md_render: batch %u: periodic capsules are not shaped, and their half is 0 or 1 (got %u)", i, cs->half);
                 return false;
@@ -1299,7 +1305,7 @@ static void no_null(gpu_batch_t* g, md_gpu_addr_t zero) {
     md_gpu_addr_t* opt[] = { &g->position, &g->velocity, &g->radius, &g->attr_index, &g->color, &g->palette_index, &g->palette,
                              &g->visible0, &g->visible1, &g->marks, &g->index_map, &g->index, &g->id, &g->id_visible0, &g->id_visible1, &g->radius_scale,
                              &g->radius_table, &g->cluster_offset, &g->spl_axis, &g->spl_profile, &g->cap_side, &g->fade_key, &g->tri_normal,
-                             &g->cap_cell };
+                             &g->cap_cell, &g->index_base };
     for (size_t i = 0; i < sizeof(opt) / sizeof(opt[0]); ++i) if (!*opt[i]) *opt[i] = zero;
 }
 
@@ -1333,6 +1339,7 @@ static void fill_batch(gpu_batch_t* g, const md_render_batch_t* b, uint32_t n_in
     g->visible1       = p->visible[1];
     g->marks          = p->marks;
     g->index          = b->index;
+    g->index_base     = b->kind == MD_RENDER_CAPSULES && b->index ? b->index_base : 0;
     g->index_map      = b->index_map;
     g->id             = b->id;
     g->id_visible0    = b->id_visible[0];
@@ -1342,6 +1349,7 @@ static void fill_batch(gpu_batch_t* g, const md_render_batch_t* b, uint32_t n_in
     uint32_t f = 0;
     if (b->index)          f |= F_INDEX;
     if (b->index_map)      f |= F_INDEX_MAP;
+    if (g->index_base)     f |= F_INDEX16;
     if (b->id_visible[0])  f |= F_ID_VISIBLE0;
     if (b->id_visible[1])  f |= F_ID_VISIBLE1;
     if (p->velocity)       f |= F_VELOCITY;

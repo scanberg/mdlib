@@ -548,6 +548,16 @@ typedef struct md_render_batch_t {
        A subset of the points is an index range or a visibility bitset. */
     md_gpu_addr_t      index;
 
+    /* CAPSULES, optional: `index` compact, a word per capsule instead of two.
+       uint32 per run of 64 capsules (capsule i in run i / 64): the run's base
+       point, its capsules' words (index[i]) the first point less the base in
+       their low 16 bits and the second less the first, signed, in their high
+       16. A base with its top bit set instead: the run's capsules as two
+       uint32 points each, from word (base & 0x7FFFFFFF) of `index` on (2 (i
+       % 64), 2 (i % 64) + 1); for runs that do not fit, or that are rewritten
+       as whole points. 0: two uint32 points per capsule. */
+    md_gpu_addr_t      index_base;
+
     /* uint32 per value of `index` (or per index, without one): the point it
        stands for, so an index can hold something else the points are of
        (atoms, of points a regrouping keeps moving). 0: the index's values are

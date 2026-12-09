@@ -74,7 +74,7 @@ struct Args {
                                 // among the small bonds,
     uint* recs1;                // kind (bit 31: has mixed bonds), its first point. Two: one per parity
                                 // of regroups[0], the other the regroup's output
-    uint* mixed_pos;            // per mixed bond: its place in bond_pairs
+    uint* mixed_pos;            // per mixed bond: its pair's first word in bond_pairs (an escape run's)
     uint* mixed_atoms;          // uint2 per mixed bond
     uint* atom_order;           // the topology's: the tail from static_atoms on
     uint* mixed_point;          // the topology's: atom -> point, for the static atoms and the atoms of
@@ -167,6 +167,8 @@ struct Args {
     uint  vel_derive;           // sol_velocity: the velocities from the positions (velocity_dt)
     float vel_inv_dt;           // 1 / velocity_dt
     uint  vel_instance;         // the topology's instance: the stamp a last update's copy carries
+    uint  small_bond_word;      // the small bonds' runs' pairs (escapes, bond_pairs compact) from this word,
+    uint  small_bond_first;     // the first run's from this bond on
     uint  _lpad;
     uint* atom_point;           // sol_atom_point: per atom of the system, its point
 };
@@ -475,8 +477,9 @@ void sol_write(uint3 tid : SV_DispatchThreadID) {
             uint bt = a.static_bonds + a.cnt[4u * c + 1u] + st.z;
             for (uint b = 0u; b < k.y; ++b) {
                 uint l = a.kind_bond_local[k.w + b];
-                a.bond_pairs[2u * (bt + b)]      = p0 + (l & 0xFFFFu);
-                a.bond_pairs[2u * (bt + b) + 1u] = p0 + (l >> 16u);
+                uint w = a.small_bond_word + 2u * (bt + b - a.small_bond_first);    // its run's pair (an escape)
+                a.bond_pairs[w]      = p0 + (l & 0xFFFFu);
+                a.bond_pairs[w + 1u] = p0 + (l >> 16u);
                 a.bond_ids[bt + b]               = a.ids_old[r.y + b];
             }
         }
@@ -507,9 +510,9 @@ void sol_mixed(uint3 tid : SV_DispatchThreadID) {
     Args a = MD_ARGS;
     uint n = a.mixed_count;
     for (uint i = tid.x; i < n; i += grid_threads(n)) {
-        uint pos = a.mixed_pos[i];
-        a.bond_pairs[2u * pos]      = a.mixed_point[a.mixed_atoms[2u * i]];
-        a.bond_pairs[2u * pos + 1u] = a.mixed_point[a.mixed_atoms[2u * i + 1u]];
+        uint w = a.mixed_pos[i];                                   // its pair's first word (an escape's)
+        a.bond_pairs[w]      = a.mixed_point[a.mixed_atoms[2u * i]];
+        a.bond_pairs[w + 1u] = a.mixed_point[a.mixed_atoms[2u * i + 1u]];
     }
 }
 

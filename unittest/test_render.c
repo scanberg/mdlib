@@ -8912,8 +8912,28 @@ static int check_topo_image(const md_system_t* sys, const md_render_mol_topo_t* 
     for (uint32_t p = 0; p < n_static_pts; ++p) if (order[p] < n && point[order[p]] != p) { FAIL("mixed_point is not the inverse at static point %u", p); break; }
     for (uint32_t a = 0; a < n; ++a) if (!RES(a) && point[a] != UINT32_MAX) { FAIL("atom %u is not resident but has point %u", a, point[a]); break; }
     /* bonds are between points: atom order[p] is at point p */
-    const uint32_t* pairs = (const uint32_t*)(img + T->bond_pairs);
+    /* compact (md_render_batch_t.index_base): per kind, runs of 64 with a base, or escapes' whole pairs */
+    const uint32_t* words = (const uint32_t*)(img + T->bond_pairs);
+    const uint32_t* bases = (const uint32_t*)(img + T->bond_base);
     const uint32_t* ids   = (const uint32_t*)(img + T->bond_ids);
+    uint32_t*       pairs = (uint32_t*)calloc((size_t)nb * 2 + 2, 4);
+    uint32_t        escapes = 0;
+    for (uint32_t c = 0; c < MD_RENDER_MOL_BOND_KIND_COUNT; ++c) {
+        const uint32_t beg = T->bond_kind_offset[c];
+        for (uint32_t j = beg; j < T->bond_kind_offset[c + 1]; ++j) {
+            const uint32_t e = j - beg, base = bases[T->bond_run_offset[c] + e / 64];
+            if (base & 0x80000000u) {
+                const uint32_t w = beg + (base & 0x7FFFFFFFu) + 2 * (e & 63);
+                if (w + 1 >= nb + 128 * T->bond_escape_runs) { FAIL("bond %u: its escape is past the pairs", j); continue; }
+                pairs[2 * j] = words[w]; pairs[2 * j + 1] = words[w + 1];
+                escapes += (e & 63) == 0;
+            } else {
+                pairs[2 * j]     = base + (words[j] & 0xFFFFu);
+                pairs[2 * j + 1] = pairs[2 * j] + (uint32_t)((int32_t)words[j] >> 16);
+            }
+        }
+    }
+    if (escapes != T->bond_escape_runs) FAIL("escape runs: %u, the topology says %u", escapes, T->bond_escape_runs);
     memset(seen, 0, n + nb_sys + 1);
     for (uint32_t j = 0; j < nb; ++j) {
         uint32_t i = ids[j];
@@ -8922,6 +8942,7 @@ static int check_topo_image(const md_system_t* sys, const md_render_mol_topo_t* 
         if (pairs[2 * j] >= np || pairs[2 * j + 1] >= np ||
             order[pairs[2 * j]] != (uint32_t)sys->bond.pairs[i].idx[0] || order[pairs[2 * j + 1]] != (uint32_t)sys->bond.pairs[i].idx[1]) FAIL("bond %u: points do not match its id", j);
     }
+    free(pairs);
     for (uint32_t i = 0; i < nb_sys; ++i) {
         uint32_t a = (uint32_t)sys->bond.pairs[i].idx[0], b = (uint32_t)sys->bond.pairs[i].idx[1];
         bool expect = a < n && b < n && RES(a) && RES(b);
@@ -8985,7 +9006,7 @@ UTEST(render, mol_plan_clusters) {
             atoms.position = P;
             md_render_mol_topo_t rel = topo;
             rel.atom_order -= topo.base; rel.mixed_point -= topo.base; rel.atom_cluster_offset -= topo.base;
-            rel.bond_pairs -= topo.base; rel.bond_ids -= topo.base;
+            rel.bond_pairs -= topo.base; rel.bond_base -= topo.base; rel.bond_ids -= topo.base;
             for (int c = 0; c < MD_RENDER_MOL_BOND_KIND_COUNT; ++c) rel.bond_cluster_offset[c] -= topo.base;
             /* twice: the second from the first's records (the other buffer),
                mixed bonds and all */
@@ -9884,7 +9905,7 @@ UTEST(render, mol_clusters_follow_the_solvent) {
     uint8_t* after = read_block(&fx, topo.base, topo.size);
     /* the block's own image: rebase the addresses to offsets */
     md_render_mol_topo_t rel = topo;
-    rel.atom_order -= topo.base; rel.mixed_point -= topo.base; rel.atom_cluster_offset -= topo.base; rel.bond_pairs -= topo.base; rel.bond_ids -= topo.base;
+    rel.atom_order -= topo.base; rel.mixed_point -= topo.base; rel.atom_cluster_offset -= topo.base; rel.bond_pairs -= topo.base; rel.bond_base -= topo.base; rel.bond_ids -= topo.base;
     for (int c = 0; c < MD_RENDER_MOL_BOND_KIND_COUNT; ++c) rel.bond_cluster_offset[c] -= topo.base;
     EXPECT_EQ(0, check_topo_image(&sys, &rel, after, NULL));
     double e0 = grid_cluster_extent(&rel, before, xyz), e1 = grid_cluster_extent(&rel, after, xyz);
@@ -10293,7 +10314,7 @@ static void frames_case(int* utest_result, bool partial) {
     /* the topology after the regroups: whole and consistent */
     uint8_t* img = read_block(&fx, topo.base, topo.size);
     md_render_mol_topo_t rel = topo;
-    rel.atom_order -= topo.base; rel.mixed_point -= topo.base; rel.atom_cluster_offset -= topo.base; rel.bond_pairs -= topo.base; rel.bond_ids -= topo.base;
+    rel.atom_order -= topo.base; rel.mixed_point -= topo.base; rel.atom_cluster_offset -= topo.base; rel.bond_pairs -= topo.base; rel.bond_base -= topo.base; rel.bond_ids -= topo.base;
     for (int c = 0; c < MD_RENDER_MOL_BOND_KIND_COUNT; ++c) rel.bond_cluster_offset[c] -= topo.base;
     EXPECT_EQ(0, check_topo_image(&sys, &rel, img, resident));
     /* refused: a regroup in the update, a slot without a frame, a cell with a

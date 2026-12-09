@@ -292,7 +292,16 @@ typedef struct md_render_mol_topo_t {
        changes with every regroup. The covalent bonds come first. */
     uint32_t      bond_count;
     uint32_t      bond_kind_offset[MD_RENDER_MOL_BOND_KIND_COUNT + 1];
-    md_gpu_addr_t bond_pairs;              /* uint32 [2 * bond_count]: two points      */
+    md_gpu_addr_t bond_pairs;              /* the points, compact (md_render_batch_t.
+                                              index_base): uint32 [bond_count] then the
+                                              escapes' pairs, uint32 [128 *
+                                              bond_escape_runs]; each kind's from word
+                                              bond_kind_offset[kind]                     */
+    md_gpu_addr_t bond_base;               /* uint32 per run of 64 of a kind's bonds: its
+                                              index_base, from bond_run_offset[kind]     */
+    uint32_t      bond_run_offset[MD_RENDER_MOL_BOND_KIND_COUNT + 1];
+    uint32_t      bond_escape_runs;        /* runs whose pairs are whole (far apart, or
+                                              rewritten by the regroups)                 */
     md_gpu_addr_t bond_ids;                /* uint32 [bond_count]: index in sys->bond  */
     uint32_t      bond_cluster_count[MD_RENDER_MOL_BOND_KIND_COUNT];
     md_gpu_addr_t bond_cluster_offset[MD_RENDER_MOL_BOND_KIND_COUNT];   /* uint32 [count + 1],
@@ -472,6 +481,9 @@ typedef struct md_render_mol_topo_t {
     uint32_t      small_molecule_count;
     uint32_t      small_atom_count;        /* the tail of atom_order                    */
     uint32_t      small_bond_count;        /* the tail of the covalent bonds            */
+    uint32_t      small_bond_word;         /* internal: the pairs of their runs (escapes,
+                                              in order) from this word of bond_pairs,    */
+    uint32_t      small_bond_first;        /* the first run's from this bond on          */
     uint32_t      grid_cells;              /* the last clusters of the atoms (and of the
                                               covalent bonds, when small_bond_count)    */
     uint32_t      mixed_bond_count;        /* other bonds touching small molecules:
