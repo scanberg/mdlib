@@ -981,6 +981,101 @@ static void sweep_check_pixels(const cam_t* c, uint32_t W, uint32_t H, const swe
     }
 }
 
+/* Splines subsampled at a distance (md_render_debug_spline_stride): the culled
+   raster, the visible set and both phases against a reference without occlusion
+   or the compute raster, both subsampled, to the bit in ids and depth. Wavy
+   ribbons in three layers (the front ones occlude the back ones), each slanted
+   in depth so its clusters take different strides along it: the parts where
+   they change must meet as in the reference, and culling must find the same
+   parts. The subsampling drops parts (the faded count) and draws fewer. */
+UTEST(render, spline_subsampling_culling_changes_nothing) {
+    fix_t fx;
+    if (!f_open(&fx)) UTEST_SKIP(f_skip_reason());
+    const uint32_t W = 160, H = 120;
+    cam_t c = { .tan_half = 0.6f, .aspect = (float)W / H, .n = 0.1f };
+    enum { CH = 48, PER = 600, N = CH * PER };
+    float* pos = malloc(N * 12);
+    float* axis = malloc(N * 16);
+    float* profile = malloc(N * 16);
+    uint32_t* index = malloc(N * 4);
+    for (int ch = 0; ch < CH; ++ch) {
+        const int layer = ch % 3;
+        const float y0 = -2.6f + 5.2f * (float)(ch / 3) / (CH / 3 - 1);
+        const float z0 = -7.0f - 4.0f * layer, z1 = z0 - 10.0f;
+        for (int k = 0; k < PER; ++k) {
+            const int i = ch * PER + k;
+            const float u = (float)k / (PER - 1);
+            pos[3 * i + 0] = -6.0f + 12.0f * u;
+            pos[3 * i + 1] = y0 + 0.08f * sinf(40.0f * u + ch);
+            pos[3 * i + 2] = z0 + (z1 - z0) * u + 0.05f * cosf(55.0f * u);
+            axis[4 * i + 0] = 0.0f; axis[4 * i + 1] = 1.0f; axis[4 * i + 2] = 0.0f; axis[4 * i + 3] = 0.0f;
+            profile[4 * i + 0] = profile[4 * i + 1] = 0.12f;
+            profile[4 * i + 2] = profile[4 * i + 3] = 0.04f;
+            index[i] = (uint32_t)i | (k == 0 ? MD_RENDER_SPLINE_FIRST : 0u) | (k == PER - 1 ? MD_RENDER_SPLINE_LAST : 0u);
+        }
+    }
+    md_render_batch_t b = {0};
+    b.key = 31; b.kind = MD_RENDER_SPLINES; b.count = N; b.points.count = N;
+    b.points.position = f_buf(&fx, pos, N * 12);
+    b.index = f_buf(&fx, index, N * 4);
+    b.style.splines.axis    = f_buf(&fx, axis, N * 16);
+    b.style.splines.profile = f_buf(&fx, profile, N * 16);
+    free(pos); free(axis); free(profile); free(index);
+
+    /* Each configuration drawn three times, each waited for, before it is compared: the lists are sized from the
+       counts of the rasters before that have come back (lists_poll), and the first ones of a scene this size
+       overflow. Two parts of a spline meet
+       at a seam at the same depth, which the order of the draws (other in a culled view) gives to either: ids
+       there may differ at equal depths, depths nowhere. */
+    md_render_view_t ref = md_render_view_create(fx.r, "reference, subsampled");
+    md_render_debug_view(ref, MD_RENDER_DEBUG_NO_OCCLUSION | MD_RENDER_DEBUG_NO_COMPUTE_RASTER, 0.0f);
+    md_render_frame_t fr = frame_of(W, H, make_camera(&c), &b, 1);
+    md_render_frame_t f  = frame_of(W, H, make_camera(&c), &b, 1);
+    md_render_camera_t moved = make_camera(&c);
+    moved.view[12] = 1.5f;
+    moved.view[14] = 3.0f;
+    /* without the subsampling and with it */
+    const float strides[2] = { 0.0f, 4.0f };
+    for (int si = 0; si < 2; ++si) {
+        md_render_debug_spline_stride(strides[si]);
+        for (int cam = 0; cam < 2; ++cam) {
+            f.camera = fr.camera = cam ? moved : make_camera(&c);
+            for (int r = 0; r < 3; ++r) {
+                fr.content[MD_RENDER_CONTENT_GEOMETRY]++;
+                f.content[MD_RENDER_CONTENT_GEOMETRY]++;
+                ASSERT_TRUE(md_render_view_draw(fx.gfx, ref, &fr, NULL));
+                ASSERT_TRUE(md_render_view_draw(fx.gfx, fx.view, &f, NULL));
+                md_gpu_stream_sync(fx.gfx);         /* its counts back before the next sizes its lists */
+            }
+            uint32_t* ia = malloc(W * H * 8); uint32_t* ib = malloc(W * H * 8);
+            float* da = malloc(W * H * 4); float* db = malloc(W * H * 4);
+            ASSERT_TRUE(f_read(&fx, md_render_view_targets(fx.view).id, ia, W * H * 8) && f_read(&fx, md_render_view_targets(ref).id, ib, W * H * 8) &&
+                        f_read(&fx, md_render_view_targets(fx.view).depth, da, W * H * 4) && f_read(&fx, md_render_view_targets(ref).depth, db, W * H * 4));
+            int bad = 0, ties = 0, covered = 0;
+            for (uint32_t i = 0; i < W * H; ++i) {
+                covered += ib[2 * i + 1] != 0u;
+                if (da[i] != db[i]) {
+                    if (bad < 6) printf("    pixel (%u, %u): id %u depth %.9g  vs reference %u depth %.9g\n", i % W, i / W, ia[2 * i], da[i], ib[2 * i], db[i]);
+                    bad++;
+                } else if (ia[2 * i] != ib[2 * i] || ia[2 * i + 1] != ib[2 * i + 1]) ties++;
+            }
+            free(ia); free(ib); free(da); free(db);
+            md_render_stats_t st;
+            ASSERT_TRUE(md_render_view_stats(fx.view, &st));
+            printf("    stride %.0f px, camera %d: %u parts, dropped by the subsampling %u, drawn %u + %u, outside %u; %d px covered, %d ties\n",
+                   strides[si], cam, (uint32_t)N, st.faded, st.hardware[0], st.hardware[1], st.outside, covered, ties);
+            EXPECT_EQ(0, bad);
+            EXPECT_EQ(0u, (uint32_t)st.dropped);
+            EXPECT_GT(covered, (int)(W * H / 4));
+            EXPECT_LT(ties, 1 + covered / 200);
+            if (strides[si] > 0.0f) EXPECT_GT(st.faded, (uint32_t)(N / 4));     /* most dropped: their clusters' strides above 1 */
+        }
+    }
+    md_render_debug_spline_stride(0.0f);
+    md_render_view_destroy(fx.gfx, ref);
+    f_close(&fx);
+}
+
 UTEST(render, spline_curves_match_the_sweep) {
     fix_t fx;
     if (!f_open(&fx)) UTEST_SKIP(f_skip_reason());

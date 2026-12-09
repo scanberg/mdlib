@@ -359,6 +359,7 @@ struct ListsData {
     uint*     vout_n;
     uint      vis_cap;          // entries vin and vout each hold
     uint      _vpad;
+    uint*     sbits;            // a spline cluster work item's stride this raster (spl_kept; cull_clusters writes it)
     uint*     caps;             // entries each list holds (L_*): an append past it goes to its spare entry at caps[i]
                                 // (every list has one) and is lost, its count kept (md_render.c sizes the next from it)
 };
@@ -410,6 +411,7 @@ struct Lists {
     property uint* vin_n { get { return p->vin_n; } }
     property uint* vout_n { get { return p->vout_n; } }
     property uint vis_cap { get { return p->vis_cap; } }
+    property uint* sbits { get { return p->sbits; } }
     uint cap(uint i) { return p->caps[i]; }
     // the index an append writes at: its own, or past the list's end its spare entry
     uint at(uint i, uint k) { return min(k, p->caps[i]); }
@@ -1253,32 +1255,69 @@ struct SplineCtl {
     uint   em, ep, emm, epp;            // the neighbours' elements: e - 1, e + 1, e - 2, e + 2, or the kept ones (spl_kept)
 };
 
-// Splines subsampled (ViewData.spl_stride_px > 0, md_render_debug_spline_stride): a control point q is kept
-// where its index is a multiple of its stride, and the ends of its spline always; the stride the largest of 1, 2, 4,
-// 8 that keeps it and its next point, at its view depth, at most spl_stride_px pixels apart times the stride. A
-// kept point's part reaches the kept points before and after it (spl_prev, spl_next): whether a point is kept is of
-// that point alone, so two neighbouring parts see the same points where their strides differ, and the curve stays
-// whole. The others are dropped by the cull (OUT_LOD) before anything of them is made.
+// Splines subsampled (ViewData.spl_stride_px > 0, md_render_debug_spline_stride): each cluster of a spline
+// batch has a stride this raster, 1, 2, 4 or 8, the largest that keeps its control points at most spl_stride_px
+// pixels apart times the stride (cull_clusters decides it once and writes it, Lists.sbits; spl_cluster_stride). A
+// control point is kept where it is its spline's first or last, its cluster's first or last, or a multiple of its
+// cluster's stride from its cluster's first; a kept point's part reaches the kept points before and after it
+// (spl_prev, spl_next). Whether a point is kept is of the buffer and integers alone: every kernel, raster, records
+// and resolve, finds the same points, and two neighbouring parts the same curve where their clusters' strides
+// differ. A cluster's parts reach past its ends at most 9 points (17 through the points): its refit's bounds hold
+// those (refit_body). The others are dropped by the cull (OUT_LOD) before anything of them is made.
 bool spl_strided(ViewData v, Batch b) { return v.spl_stride_px > 0.0 && b.kind == KIND_SPLINES; }
-bool spl_kept(ViewData v, Batch b, Mat T, uint q) {
-    uint iq = b.index[q];
-    if ((iq & (SPLINE_FIRST | SPLINE_LAST)) != 0u) return true;
-    Mat    V = M(v, view);
-    float3 a = mulp(V, mulp(T, spline_ctl_pos(b, iq & SPLINE_POINT, 0.0)));
-    float3 c = mulp(V, mulp(T, spline_ctl_pos(b, b.index[q + 1u] & SPLINE_POINT, 0.0)));
-    float  f = M(v, proj).c1.y * 0.5 * v.viewport.y;
-    if (v.ortho == 0u) f /= max(-a.z, 1e-3);
-    float  px = length(c - a) * f;
-    float  t  = v.spl_stride_px;
-    uint   st = px * 8.0 <= t ? 8u : px * 4.0 <= t ? 4u : px * 2.0 <= t ? 2u : 1u;
-    return (q % st) == 0u;
+// The cluster of element e (cluster_range's inverse)
+uint cluster_of(Batch b, uint e) {
+    if ((b.flags & F_CLUSTERS) == 0u) return e / 64u;
+    uint o = b.cluster_offset[0];
+    uint lo = 0u, hi = max(b.cluster_count, 1u) - 1u;      // the last c with cluster_offset[c] - o <= e
+    while (lo < hi) { uint mid = (lo + hi + 1u) >> 1; if (b.cluster_offset[mid] - o <= e) lo = mid; else hi = mid - 1u; }
+    return lo;
 }
-// The kept points before and after q (q not its spline's first, last): within 8, a multiple of 8 being kept at any stride
-uint spl_prev(ViewData v, Batch b, Mat T, uint q) { uint p = q - 1u; for (uint i = 0u; i < 8u && !spl_kept(v, b, T, p); ++i) p -= 1u; return p; }
-uint spl_next(ViewData v, Batch b, Mat T, uint q) { uint n = q + 1u; for (uint i = 0u; i < 8u && !spl_kept(v, b, T, n); ++i) n += 1u; return n; }
-uint spl_step(ViewData v, Batch b, Mat T, bool st, uint q, bool fwd) {
+// The stride of cluster work item i, as cull_clusters wrote it (1 where none: past the buffer)
+uint spl_stride_at(uint i) { uint s = lists_at(MD_ARGS.lists).sbits[i]; return s == 2u || s == 4u || s == 8u ? s : 1u; }
+// The stride for a cluster of the view's sphere cs: its parts' control points about a quarter of its longest
+// part's box apart (spline_local's: the hull of five points), at its nearest depth
+uint spl_cluster_stride(ViewData v, ClusterSphere cs) {
+    float f = M(v, proj).c1.y * 0.5 * v.viewport.y;
+    if (v.ortho == 0u) f /= max(-(cs.c.z + cs.r), 1e-3);
+    float px = 0.25 * cs.len * f, t = v.spl_stride_px;
+    return px * 8.0 <= t ? 8u : px * 4.0 <= t ? 4u : px * 2.0 <= t ? 2u : 1u;
+}
+// A walk along a spline's control points, with the cluster of the point it is at
+struct SplWalk { uint q; uint2 rng; uint s; uint c; };
+SplWalk spl_walk_at(Batch b, uint inst, uint q) {
+    SplWalk w;
+    w.q = q;
+    w.c = cluster_of(b, q);
+    w.rng = cluster_range(b, w.c);
+    w.s = spl_stride_at(b.cluster_work_offset + inst * b.cluster_count + w.c);
+    return w;
+}
+bool spl_walk_kept(Batch b, SplWalk w) {
+    uint iq = b.index[w.q];
+    if ((iq & (SPLINE_FIRST | SPLINE_LAST)) != 0u) return true;
+    if (w.q == w.rng.x || w.q + 1u == w.rng.y) return true;
+    return ((w.q - w.rng.x) % w.s) == 0u;
+}
+bool spl_kept(ViewData v, Batch b, uint inst, uint q) { return spl_walk_kept(b, spl_walk_at(b, inst, q)); }
+SplWalk spl_walk_move(Batch b, uint inst, SplWalk w, bool fwd) {
+    w.q = fwd ? w.q + 1u : w.q - 1u;
+    if (w.q < w.rng.x || w.q >= w.rng.y) {                  // into the next or previous cluster
+        w.c = fwd ? w.c + 1u : w.c - 1u;
+        w.rng = cluster_range(b, w.c);
+        w.s = spl_stride_at(b.cluster_work_offset + inst * b.cluster_count + w.c);
+    }
+    return w;
+}
+// The kept point before or after q (q not its spline's first or last): within 8, its cluster's ends being kept
+uint spl_walk_next(Batch b, uint inst, uint q, bool fwd) {
+    SplWalk w = spl_walk_move(b, inst, spl_walk_at(b, inst, q), fwd);
+    for (uint i = 0u; i < 8u && !spl_walk_kept(b, w); ++i) w = spl_walk_move(b, inst, w, fwd);
+    return w.q;
+}
+uint spl_step(Batch b, uint inst, bool st, uint q, bool fwd) {
     if (!st) return fwd ? q + 1u : q - 1u;
-    return fwd ? spl_next(v, b, T, q) : spl_prev(v, b, T, q);
+    return spl_walk_next(b, inst, q, fwd);
 }
 
 // A control point where it was vdt ago (its velocity's): 0, where it is
@@ -1286,22 +1325,22 @@ float3 spline_ctl_pos(Batch b, uint i, float vdt) {
     return vdt != 0.0 ? load_pos(b, i) - load_vel(b, i) * vdt : load_pos(b, i);
 }
 
-SplineCtl spline_controls(Batch b, uint e, uint ie) { return spline_controls_at(MD_ARGS.vd, mat_of(float4(0.0), float4(0.0), float4(0.0), float4(0.0)), false, b, e, ie, 0.0); }
+SplineCtl spline_controls(Batch b, uint e, uint ie) { return spline_controls_at(0u, false, b, e, ie, 0.0); }
 
 // The control points of e's part, as they were vdt ago (spline_ctl_pos)
-SplineCtl spline_controls_at(ViewData v, Mat T, bool st, Batch b, uint e, uint ie, float vdt) {
+SplineCtl spline_controls_at(uint inst, bool st, Batch b, uint e, uint ie, float vdt) {
     SplineCtl k;
     k.hp = (ie & SPLINE_FIRST) == 0u;
     k.hn = (ie & SPLINE_LAST) == 0u;
     k.im = 0u; k.ip = 0u;
-    k.em = k.hp ? spl_step(v, b, T, st, e, false) : e;
-    k.ep = k.hn ? spl_step(v, b, T, st, e, true) : e;
+    k.em = k.hp ? spl_step(b, inst, st, e, false) : e;
+    k.ep = k.hn ? spl_step(b, inst, st, e, true) : e;
     if (k.hp) k.im = b.index[k.em];
     if (k.hn) k.ip = b.index[k.ep];
     k.hpp = k.hp && (k.im & SPLINE_FIRST) == 0u;
     k.hnn = k.hn && (k.ip & SPLINE_LAST) == 0u;
-    k.emm = k.hpp ? spl_step(v, b, T, st, k.em, false) : k.em;
-    k.epp = k.hnn ? spl_step(v, b, T, st, k.ep, true) : k.ep;
+    k.emm = k.hpp ? spl_step(b, inst, st, k.em, false) : k.em;
+    k.epp = k.hnn ? spl_step(b, inst, st, k.ep, true) : k.ep;
     uint imm = 0u, ipp = 0u;
     if (k.hpp) imm = b.index[k.emm];
     if (k.hnn) ipp = b.index[k.epp];
@@ -1319,8 +1358,8 @@ SplineCtl spline_controls_at(ViewData v, Mat T, bool st, Batch b, uint e, uint i
         bool   hppp = k.hpp && (imm & SPLINE_FIRST) == 0u;
         bool   hnnn = k.hnn && (ipp & SPLINE_LAST) == 0u;
         float3 m3 = float3(0.0), n3 = float3(0.0);
-        if (hppp) m3 = spline_ctl_pos(b, b.index[spl_step(v, b, T, st, k.emm, false)] & SPLINE_POINT, vdt);
-        if (hnnn) n3 = spline_ctl_pos(b, b.index[spl_step(v, b, T, st, k.epp, true)] & SPLINE_POINT, vdt);
+        if (hppp) m3 = spline_ctl_pos(b, b.index[spl_step(b, inst, st, k.emm, false)] & SPLINE_POINT, vdt);
+        if (hnnn) n3 = spline_ctl_pos(b, b.index[spl_step(b, inst, st, k.epp, true)] & SPLINE_POINT, vdt);
         float3 c2 = (k.hp && k.hn)  ? (8.0 * k.p2 - k.p1 - k.p3) / 6.0 : k.p2;
         float3 c1 = (k.hp && k.hpp) ? (8.0 * k.p1 - k.p0 - k.p2) / 6.0 : k.p1;
         float3 c3 = (k.hn && k.hnn) ? (8.0 * k.p3 - k.p2 - k.p4) / 6.0 : k.p3;
@@ -1349,7 +1388,7 @@ SplinePart spline_part(ViewData v, Batch b, uint inst, uint e, bool fade) {
     if (!hp && !hn) return sp;                          // alone: no curve
     Mat  T = load_transform(b.transforms, inst);
     Mat  V = M(v, view);
-    SplineCtl k = spline_controls_at(v, T, spl_strided(v, b), b, e, ie, 0.0);
+    SplineCtl k = spline_controls_at(inst, spl_strided(v, b), b, e, ie, 0.0);
     uint im = k.im, ip = k.ip;
     bool hpp = k.hpp, hnn = k.hnn;
     float s = length(T.c0.xyz);
@@ -3219,6 +3258,24 @@ void refit_body<let SPL : int>(uint3 gid, uint gi) {
                 if (geo) {
                     lo = min(lo, min(l.a, l.b));
                     hi = max(hi, max(l.a, l.b));
+                    // a spline cluster's first and last: the points a subsampled part of it reaches past them (spl_kept)
+                    if (SPL != 0 && b.kind == KIND_SPLINES && (e == rng.x || e + 1u == rng.y)) {
+                        uint reach = (b.flags & F_SPL_THROUGH) != 0u ? 17u : 9u;
+                        bool fwd = e + 1u == rng.y;
+                        for (uint side = 0u; side < 2u; ++side) {
+                            bool f = side == 0u ? fwd : !fwd;
+                            if (side == 1u && !(e == rng.x && e + 1u == rng.y)) break;     // both ends only for a cluster of one
+                            uint q = e;
+                            for (uint k = 0u; k < reach; ++k) {
+                                uint iq = b.index[q];
+                                if ((iq & (f ? SPLINE_LAST : SPLINE_FIRST)) != 0u) break;     // its spline's end
+                                q = f ? q + 1u : q - 1u;
+                                float3 pq = spline_ctl_pos(b, b.index[q] & SPLINE_POINT, 0.0);
+                                lo = min(lo, pq);
+                                hi = max(hi, pq);
+                            }
+                        }
+                    }
                     fmax = max(fmax, l.factor);
                     lmax = max(lmax, length(l.b - l.a));
                     count += 1u;
@@ -3433,6 +3490,15 @@ void cull_clusters(uint3 tid : SV_DispatchThreadID, uint gi : SV_GroupIndex) {
         uint2 rng = cluster_range(b, c);
         ClusterSphere cs = cluster_sphere(v, b, inst, c);
         if (!valid) cs.count = 0u;
+        // a spline cluster's stride this raster (spl_kept), the same in both phases: of the view and its sphere alone
+        if (valid && mode != 3u && spl_strided(v, b)) {
+            L.sbits[i] = spl_cluster_stride(v, cs);
+            // phase 1 takes the set alone: its clusters' neighbours too, whose first points and strides their walks reach
+            if (mode == 1u) {
+                if (c > 0u)                   L.sbits[i - 1u] = spl_cluster_stride(v, cluster_sphere(v, b, inst, c - 1u));
+                if (c + 1u < b.cluster_count) L.sbits[i + 1u] = spl_cluster_stride(v, cluster_sphere(v, b, inst, c + 1u));
+            }
+        }
         bool all = mode == 2u || mode == 3u || (mode == 1u && !from_set);
         uint hidden = (all && mode != 3u && valid) ? (rng.y - rng.x) - cs.count : 0u;
         uint out = valid ? OUT_HIDDEN : OUT_NONE;
@@ -3642,7 +3708,7 @@ void element_pass<let SPL : int>(BatchData* batches, ViewData v, Lists L, uint p
         if (SPL != 0) g = b.kind == KIND_POLYGONS ? poly_geo(v, b, inst, e, fade) : spline_geo(v, b, inst, e, fade);
         else          g = element_geo(v, b, inst, e, fade);
         // a spline's control point subsampling drops (spl_kept): as its level of detail, before its part is made
-        if (SPL != 0 && g.ok && !state_only && spl_strided(v, b) && !spl_kept(v, b, load_transform(b.transforms, inst), e)) { g.ok = false; g.faded = true; }
+        if (SPL != 0 && g.ok && !state_only && spl_strided(v, b) && !spl_kept(v, b, inst, e)) { g.ok = false; g.faded = true; }
         if (b.opacity <= 0.0) g.ok = false;            // wholly transparent: not drawn
         joined = SPL == 0 && !state_only && g.ok && b.kind == KIND_SPHERES && b.joint_slot != 0u && test_bit(b.joint_bits, inst * b.count + e);
     }
@@ -5128,7 +5194,7 @@ SplineV spline_vs(uint vid : SV_VertexID, uint iid : SV_InstanceID,
     Elem  el  = decode_work(a.batches, v.batch_count, list_entry(a, li));
     Batch b   = batch_at(a.batches, el.slot);
     // the state lists hold every part, for any camera: the subsampling's dropped ones left out here (spl_kept)
-    if (spl_strided(v, b) && !spl_kept(v, b, load_transform(b.transforms, el.inst), el.e)) return o;
+    if (spl_strided(v, b) && !spl_kept(v, b, el.inst, el.e)) return o;
     Geo   g   = spline_geo(v, b, el.inst, el.e, fade_again(b, a.list));     // the state lists' fade here
     if (!g.ok) return o;
     o.pos   = capsule_box_corner(v, g, vk);
@@ -5826,9 +5892,8 @@ Hit eval_hit<let SPL : int>(ViewData v, BatchData* batches, uint2 idv, float2 pi
         uint       pi  = ie & SPLINE_POINT;
         SplinePart sv  = spline_part(v, b, h.instance, h.element, false);
         float      u   = sv.ok ? spline_nearest_u(sv, h.p_view) : 0.0;
-        Mat        Ts  = load_transform(b.transforms, h.instance);
-        SplineCtl  kc  = spline_controls_at(v, Ts, spl_strided(v, b), b, h.element, ie, 0.0);
-        SplineCtl  kp  = spline_controls_at(v, Ts, spl_strided(v, b), b, h.element, ie, v.dt);
+        SplineCtl  kc  = spline_controls_at(h.instance, spl_strided(v, b), b, h.element, ie, 0.0);
+        SplineCtl  kp  = spline_controls_at(h.instance, spl_strided(v, b), b, h.element, ie, v.dt);
         SplinePart lc  = sv, lp = sv;
         lc.p0 = kc.p0; lc.p1 = kc.p1; lc.p2 = kc.p2; lc.p3 = kc.p3; lc.p4 = kc.p4;
         lp.p0 = kp.p0; lp.p1 = kp.p1; lp.p2 = kp.p2; lp.p3 = kp.p3; lp.p4 = kp.p4;

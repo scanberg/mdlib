@@ -226,6 +226,7 @@ typedef struct gpu_lists_t {
     md_gpu_addr_t vbits, vin, vout; /* the visible set (vis_mem): an age per cluster work item (4 bits); the last raster's list, this one's */
     md_gpu_addr_t vin_n, vout_n;    /* their counts, each followed by a grid of a thread an entry (uint4) */
     uint32_t      vis_cap, _vpad;   /* entries vin and vout each hold */
+    md_gpu_addr_t sbits;            /* a uint per cluster work item: a spline cluster's stride this raster (md_render.slang, spl_kept) */
     md_gpu_addr_t caps;             /* uint32 [L_COUNT]: the entries each list holds (after this in lists_buf);
                                        an append past them is lost, its count kept */
 } gpu_lists_t;
@@ -707,6 +708,7 @@ struct md_render_view {
     md_gpu_addr_t       vis_mem;
     size_t              vis_mem_cap;
     uint32_t            vis_words, vis_cap, vis_parity;
+    uint64_t            vis_sbytes;        /* the spline clusters' strides after the ages (ensure_vis) */
     uint64_t            vis_sig, vis_seen;
     bool                vis_ok;
     uint32_t            raster_count;
@@ -1772,6 +1774,8 @@ static bool ensure_vis(md_gpu_stream_t s, md_render_view_t v, const md_render_fr
     }
     #undef MIX
     const uint32_t words = (uint32_t)((cwork + 7u) / 8u) + 8u;       /* 4 bits a cluster; and the words a group past the end writes */
+    const uint64_t sbytes = align_addr((md_gpu_addr_t)words * 8u * 4u);    /* after them, a spline cluster's stride (a uint each, past cwork:
+                                                                              of words alone, so that the set's head keeps its size with them) */
     uint64_t mx;
     uint64_t cap = list_cap_for(blocks, v->vis_seen, 48u, (uint64_t)v->width * v->height, 0xFFFFFFFEu, &mx);
     const bool same = v->vis_mem && words == v->vis_words;                /* the same cluster work: the ages hold */
@@ -1782,7 +1786,7 @@ static bool ensure_vis(md_gpu_stream_t s, md_render_view_t v, const md_render_fr
         /* Grown, the set is copied, not cleared: cleared, the next raster takes every cluster in the frustum on
            trial, which on a large scene asks for more than it held, and it grew again, cleared again (H1N1 in 27
            images: the culling cycled) */
-        const size_t head  = 256u + (size_t)align_addr((md_gpu_addr_t)words * 4u);
+        const size_t head  = 256u + (size_t)align_addr((md_gpu_addr_t)words * 4u) + (size_t)sbytes;
         const size_t bytes = head + 2u * (size_t)align_addr((cap + 1u) * 48u);
         const md_gpu_addr_t mem = md_gpu_malloc(s, MD_GPU_MEM_DEVICE, bytes).gpu;
         if (!mem) return false;
@@ -1797,6 +1801,7 @@ static bool ensure_vis(md_gpu_stream_t s, md_render_view_t v, const md_render_fr
         v->vis_mem     = mem;
         v->vis_mem_cap = bytes;
         v->vis_words   = words;
+        v->vis_sbytes  = sbytes;
         v->vis_cap     = (uint32_t)cap;
     }
     if (reset) {
@@ -1852,9 +1857,11 @@ static bool ensure_lists(md_gpu_stream_t s, md_render_view_t v, const uint64_t w
     /* the visible set (ensure_vis): the last raster's list in, this one's out */
     {
         const md_gpu_addr_t bits = v->vis_mem + 256u;
-        const md_gpu_addr_t la   = bits + align_addr((md_gpu_addr_t)v->vis_words * 4u);
+        const md_gpu_addr_t sb   = bits + align_addr((md_gpu_addr_t)v->vis_words * 4u);
+        const md_gpu_addr_t la   = sb + v->vis_sbytes;
         const md_gpu_addr_t lb   = la + align_addr(((md_gpu_addr_t)v->vis_cap + 1u) * 48u);
         l.vbits   = bits;
+        l.sbits   = sb;
         l.vin     = v->vis_parity ? lb : la;
         l.vout    = v->vis_parity ? la : lb;
         l.vin_n   = v->vis_mem + (v->vis_parity ? 16u : 0u);
