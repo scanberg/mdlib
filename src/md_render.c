@@ -1972,7 +1972,16 @@ static bool ensure_lists(md_gpu_stream_t s, md_render_view_t v, const uint64_t w
     l.hw2s = 0; l.sect_cap = 0; l._spad = 0;
     if (work[2]) {
         const size_t sect_bytes = (size_t)SPLINE_SECTION * 16u;
-        if (!gpu_realloc(s, &v->sect_mem, &v->sect_mem_cap, (size_t)(v->sect_need > 1024u ? v->sect_need : 1024u) * sect_bytes)) return false;
+        /* the most a raster has made, and an eighth (as the lists): gpu_realloc's half again held H1N1's cartoon's
+           175 MB of sections in 263 MB */
+        const size_t sneed = (size_t)(v->sect_need > 1024u ? v->sect_need : 1024u) * sect_bytes;
+        if (!v->sect_mem || sneed > v->sect_mem_cap) {
+            if (v->sect_mem) md_gpu_free(s, v->sect_mem);
+            const size_t cap = sneed + sneed / 8u;
+            v->sect_mem     = md_gpu_malloc(s, MD_GPU_MEM_DEVICE, cap).gpu;
+            v->sect_mem_cap = v->sect_mem ? cap : 0;
+            if (!v->sect_mem) return false;
+        }
         l.hw2s     = v->sect_mem;
         l.sect_cap = (uint32_t)(v->sect_mem_cap / sect_bytes);
     }
