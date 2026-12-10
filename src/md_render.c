@@ -1590,6 +1590,7 @@ static void fill_batch(gpu_batch_t* g, const md_render_batch_t* b, uint32_t n_in
             *pt[k] = pa[k]->pages;
             if (k < 5) g->attr_pages  |= (pa[k]->page_shift & 31u) << (5 * k);
             else       g->attr_pages2 |= (pa[k]->page_shift & 31u) << (5 * (k - 5));
+            if (k < 5) g->attr_pages2 |= (pa[k]->page_consts & 3u) << (10 + 2 * k);   /* the sets' and marks' constant slots */
         }
         if (g->attr_pages || g->attr_pages2) g->kind |= KIND_ATTR_PAGES;
     }
@@ -3332,7 +3333,8 @@ bool md_render_pager_write(md_render_pager_t* p, md_gpu_stream_t s, const void* 
     out->data = p->pool;
     out->pages = p->table;
     out->page_shift = page_shift;
-    out->_pad = 0;
+    out->page_consts = (const_count > 0 && consts[0] == 0x00 ? MD_RENDER_PAGED_SLOT0_ZERO : 0u) |
+                       (const_count > 1 && consts[1] == 0xFF ? MD_RENDER_PAGED_SLOT1_ONES : 0u);
     return true;
 }
 

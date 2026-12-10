@@ -194,11 +194,16 @@ void md_render_destroy(md_render_ctx_t render);
    be shared: a page of one value (no marks; all set, none set) stands for
    any number. md_render_paged_write keeps one so, writing the pages that
    changed alone. data 0: absent (its default). */
+#define MD_RENDER_PAGED_SLOT0_ZERO 0x1u
+#define MD_RENDER_PAGED_SLOT1_ONES 0x2u
 typedef struct md_render_paged_t {
     md_gpu_addr_t data;
     md_gpu_addr_t pages;           /* uint32 per page; 0: data flat                   */
     uint32_t      page_shift;      /* with pages: 5..24 (a set's pages whole words)   */
-    uint32_t      _pad;
+    uint32_t      page_consts;     /* with pages, of a set or the marks: slot 0 holds
+                                      zeros (MD_RENDER_PAGED_SLOT0_ZERO), slot 1 ones
+                                      (..._SLOT1_ONES), so an element on either is
+                                      read from the table alone. The pager sets them */
 } md_render_paged_t;
 
 typedef struct md_render_points_t {
