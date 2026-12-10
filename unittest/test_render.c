@@ -8453,14 +8453,16 @@ UTEST(render, occlusion_under_jitter) {
    spheres, 200 instances of a molecule of 128 spheres (two clusters), in a grid wider than the view: some outside,
    some behind the wall, some seen. Under jitter, with the roots' cull and without, each raster as the reference's
    (no occlusion) to the pixel, and every element's fate counted the same (outside and occluded together: a cluster
-   of an occluded instance may be outside itself). */
+   of an occluded instance may be outside itself); then panning across, instances entering and leaving the view and
+   the wall's shadow, each raster as the reference's. (The wall's spheres at depths apart: two at the same depth
+   meet where either may win.) */
 UTEST(render, roots_cull_as_clusters) {
     fix_t fx;
     if (!f_open(&fx)) UTEST_SKIP(f_skip_reason());
     const uint32_t W = 320, H = 240, WN = 81, MN = 128, NI = 200;
     cam_t c = { .tan_half = 0.6f, .aspect = (float)W / H, .n = 0.1f };
     float wpos[81 * 3], mpos[128 * 3];
-    for (uint32_t i = 0; i < WN; ++i) { wpos[3 * i] = -4.0f + (float)(i % 9); wpos[3 * i + 1] = -4.0f + (float)(i / 9); wpos[3 * i + 2] = -6.0f; }
+    for (uint32_t i = 0; i < WN; ++i) { wpos[3 * i] = -4.0f + (float)(i % 9); wpos[3 * i + 1] = -4.0f + (float)(i / 9); wpos[3 * i + 2] = -6.0f - 0.01f * (float)(i % 7); }
     for (uint32_t i = 0; i < MN; ++i) {
         mpos[3 * i + 0] = 0.3f * (float)(i % 4);
         mpos[3 * i + 1] = 0.3f * (float)((i / 4) % 4);
@@ -8513,6 +8515,25 @@ UTEST(render, roots_cull_as_clusters) {
            st[0].hardware[0] + st[0].hardware[1] + st[0].compute[0] + st[0].compute[1], st[1].outside, st[1].occluded);
     EXPECT_GT(st[0].outside, MN * NI / 4);
     EXPECT_GT(st[0].occluded, MN * 4);
+    /* panning across: instances coming into view and leaving it, from behind the wall and out from it; each raster
+       as the reference's */
+    int bad = 0;
+    for (int k = 0; k < 40; ++k) {
+        jitter_k(&f, k);
+        f.camera.view[12] = -12.0f + 0.6f * (float)k;
+        f.camera.view[13] = 0.15f * (float)(k % 7);
+        for (int m = 0; m < 2; ++m) {
+            md_render_debug_root_cull(m == 0);
+            md_render_frame_t fm = f;
+            ASSERT_TRUE(raster_stats(&fx, vw[m], &fm, &st[m]));
+        }
+        md_render_debug_root_cull(true);
+        md_render_frame_t fr = f;
+        ASSERT_TRUE(md_render_view_draw(fx.gfx, ref, &fr, NULL));
+        int covered = 0;
+        for (int m = 0; m < 2; ++m) bad += compare_views(&fx, vw[m], ref, W, H, &covered) != 0;
+    }
+    EXPECT_EQ(0, bad);
     for (int m = 0; m < 2; ++m) md_render_view_destroy(fx.gfx, vw[m]);
     md_render_view_destroy(fx.gfx, ref);
     free(xf);

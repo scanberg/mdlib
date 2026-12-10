@@ -40,10 +40,14 @@ typedef struct gpu_view_t {
     float         spl_stride_px;  /* md_render_debug_spline_stride */
     float         jitter_x, jitter_y; /* the jitter itself: pixels move by (jitter_x, jitter_y), y down (small_prepare) */
     uint32_t      total_roots;    /* the batches' roots: one per set (refit_roots) */
-    uint32_t      total_inst_work;/* the instanced batches' instances (cull_roots) */
-    uint32_t      _vpad[2];
+    uint32_t      total_inst_work;/* the batches' instances, each a root's (cull_roots) */
+    uint32_t      root_cull;      /* phase 2's clusters those of the instances seen (cull_roots' records) */
+    uint32_t      root_rec_cap;   /* the records' room */
+    md_gpu_addr_t root_mem;       /* per instance its root's word (fate, age), then the prefixes, then the records */
+    uint32_t      inst_words;     /* instances rounded up to 4: where each part of root_mem starts */
+    uint32_t      _vpad;
 } gpu_view_t;
-_Static_assert(sizeof(gpu_view_t) == 640, "ViewData mirror");
+_Static_assert(sizeof(gpu_view_t) == 656, "ViewData mirror");
 
 /* Occlusion: elements no wider than occl_min_px pixels are not tested one by
    one (their clusters are): testing one costs about what drawing it does.
@@ -238,7 +242,7 @@ typedef struct gpu_args_t {
     uint32_t             _vpad0, _vpad1;
     gpu_view_t           vd;        /* *view itself: the view the kernels read (with the arguments, a uniform buffer) */
 } gpu_args_t;
-_Static_assert(sizeof(gpu_args_t) == 816, "Args mirror");
+_Static_assert(sizeof(gpu_args_t) == 832, "Args mirror");
 
 typedef struct gpu_lists_t {
     md_gpu_addr_t cvis, cst, hw0, hw1, st0, st1, small, counters, vis64, hw2, st2, hw3, st3;
@@ -300,6 +304,8 @@ enum {
     C_SECT_P1 = 166,                /* C_SECT after phase 1's records: spline_sections' ranges */
     C_HWSX1 = 168, C_HWSX2 = 169,   /* spline parts past hw2's entries (hw2x): phase 1 and 2 */
     C_ICMDSX = 170,                 /* md_gpu_draw_indexed_cmd_t of hw2x, phase 1 and 2: 170..179 */
+    C_ROOTREC = 180,                /* cull_roots' records of the instances seen (phase 2) */
+    C_GRID_ROOT = 184,              /* the cluster cull's grid over them: 184..186 */
     C_ZRANGE = 316,                 /* phase 1's visible clusters' view depths, for the order: 316, 317 */
     C_BKT = 320, C_BKO = 576,       /* phase 1's spline boxes' depth buckets: counts and starts, 256 each */
     C_TILES = 832,                  /* the resolve's tiles with spline, with polygon pixels: 832, 833 */
@@ -802,9 +808,9 @@ struct md_render_view {
     bool                kbuf_split;        /* by the two-pass fallback */
     md_gpu_addr_t       bounds_mem;        /* per cluster: 2 float4 bounds, 1 uint state */
     md_gpu_addr_t       smap_mem;          /* per spline part (elements times instances): its record and kept neighbours (Lists.smap) */
-    md_gpu_addr_t       fate_mem;          /* per instance of an instanced batch: its root's fate (cull_roots) */
+    md_gpu_addr_t       fate_mem;          /* per instance: its root's word (fate, age); prefixes; records (cull_roots) */
     size_t              fate_cap;
-    uint32_t            total_roots, total_inst_work;
+    uint32_t            total_roots, total_inst_work, inst_words, root_rec_cap;
     size_t              smap_cap;
     size_t              bounds_cap;
     bool                bounds_valid;      /* of the last raster's geometry   */
@@ -2026,22 +2032,32 @@ static bool upload_tables(md_gpu_stream_t s, md_render_view_t v, const md_render
     if (raster && !upload_sets(s, v, f)) return false;
     /* Cluster bounds: 2 float4 per cluster, then 2 uint of state each, then 2 float4 per root (a batch's set) */
     uint32_t clusters = 0, roots = 0, iwork = 0;
+    uint64_t cwork_all = 0;
     for (uint32_t i = 0; i < f->batch_count; ++i) {
         clusters += batch_clusters(&f->batches[i]) * batch_sets(&f->batches[i]);    /* each set's */
         if (batch_clusters(&f->batches[i])) {
             roots += batch_sets(&f->batches[i]);
-            if (instance_count(&f->batches[i]) > 1u) iwork += instance_count(&f->batches[i]);
+            iwork += instance_count(&f->batches[i]);
+            cwork_all += (uint64_t)batch_clusters(&f->batches[i]) * instance_count(&f->batches[i]);
         }
     }
-    if (!gpu_realloc(s, &v->fate_mem, &v->fate_cap, (size_t)(iwork + 1u) * 4u)) return false;
+    /* each instance's root word, its group's prefix, then the records of phase 2's clusters (at most one per 64
+       cluster work items and one per group of 64 instances) */
+    v->inst_words   = (iwork + 4u) & ~3u;
+    v->root_rec_cap = (uint32_t)((cwork_all + 63u) / 64u + (iwork + 63u) / 64u + 2u);
     {
-        size_t need = (size_t)(clusters ? clusters : 1) * 40u + (size_t)roots * 32u + 512u;
+        const md_gpu_addr_t old = v->fate_mem;
+        if (!gpu_realloc(s, &v->fate_mem, &v->fate_cap, (size_t)v->inst_words * 8u + (size_t)v->root_rec_cap * 16u)) return false;
+        if (v->fate_mem != old) v->vis_ok = false;          /* the roots' ages lost: the set anew */
+    }
+    {
+        size_t need = (size_t)(clusters ? clusters : 1) * 40u + (size_t)roots * 48u + 512u;
         md_gpu_addr_t old = v->bounds_mem;
         if (!gpu_realloc(s, &v->bounds_mem, &v->bounds_cap, need)) return false;
         if (v->bounds_mem != old) v->bounds_valid = false;
     }
     const md_gpu_addr_t cstate_base = align_addr(v->bounds_mem + (md_gpu_addr_t)clusters * 32u);   /* 2 uint per cluster */
-    const md_gpu_addr_t roots_base  = align_addr(cstate_base + (md_gpu_addr_t)clusters * 8u);      /* 2 float4 per root */
+    const md_gpu_addr_t roots_base  = align_addr(cstate_base + (md_gpu_addr_t)clusters * 8u);      /* 3 float4 per root */
     if (!v->zero) {
         v->zero = md_gpu_malloc(s, MD_GPU_MEM_DEVICE, 256).gpu;
         if (!v->zero || !md_gpu_memset(s, v->zero, 0, 256)) return false;
@@ -2075,7 +2091,7 @@ static bool upload_tables(md_gpu_stream_t s, md_render_view_t v, const md_render
         g->bounds              = v->bounds_mem + (md_gpu_addr_t)cbase * 32u;
         g->cstate              = cstate_base + (md_gpu_addr_t)cbase * 8u;
         g->root_base           = rbase;
-        g->roots               = g->cluster_count ? roots_base + (md_gpu_addr_t)rbase * 32u : 0;
+        g->roots               = g->cluster_count ? roots_base + (md_gpu_addr_t)rbase * 48u : 0;
         if (g->cluster_count && bowner[i] != i) {
             const uint32_t j = bowner[i];
             g->bounds = v->table[j].bounds;
@@ -2083,9 +2099,9 @@ static bool upload_tables(md_gpu_stream_t s, md_render_view_t v, const md_render
             g->roots  = v->table[j].roots;
             g->flags |= F_SHARED;
         }
-        /* an instanced batch's instances: culled as wholes first (cull_roots), their fates read by its clusters */
+        /* its instances (one without transforms): culled whole first (cull_roots), their fates read by its clusters */
         g->inst_work_offset    = iw;
-        g->fate                = g_root_cull && g->cluster_count && instance_count(b) > 1u ? v->fate_mem + (md_gpu_addr_t)iw * 4u : 0;
+        g->fate                = g_root_cull && g->cluster_count ? v->fate_mem + (md_gpu_addr_t)iw * 4u : 0;
         if (g->fate) iw += instance_count(b);
         if (g->cluster_count && !(g->flags & F_SHARED)) rbase += batch_sets(b);
         work  += (uint32_t)batch_work(b);
@@ -2263,6 +2279,7 @@ static bool ensure_vis(md_gpu_stream_t s, md_render_view_t v, const md_render_fr
         /* the counts and grids 0, every age 15: none in the set */
         if (!md_gpu_memset(s, v->vis_mem, 0, 256u)) return false;
         if (!md_gpu_memset(s, v->vis_mem + 256u, 0xFF, (size_t)words * 4u)) return false;
+        if (v->fate_mem && !md_gpu_memset(s, v->fate_mem, 0xF0, (size_t)v->inst_words * 4u)) return false;   /* every root out (age 15) */
         v->vis_sig    = sig;
         v->vis_parity = 0;
         v->vis_ok     = true;
@@ -2991,6 +3008,10 @@ static bool view_draw(md_gpu_stream_t s, md_render_view_t v, const md_render_fra
         }
         gv.total_roots     = v->total_roots;
         gv.total_inst_work = v->total_inst_work;
+        gv.root_cull       = g_root_cull && v->total_inst_work ? 1u : 0u;
+        gv.root_rec_cap    = v->root_rec_cap;
+        gv.root_mem        = v->fate_mem;
+        gv.inst_words      = v->inst_words;
         gv.refit_mode = refit ? 0u : 1u;
         gv.dbg_probe  = g_raster_probe;
         gv.spl_group  = spline_group_for(v->r->vendor_id);
@@ -3089,8 +3110,8 @@ static bool view_draw(md_gpu_stream_t s, md_render_view_t v, const md_render_fra
             const md_gpu_addr_t vin_n = v->vis_mem + (v->vis_parity ? 16u : 0u);
             if (!md_gpu_launch_indirect(s, r->k_cull_clusters, vin_n + 4u, &a1, sizeof(a1))) return false;     /* its grid */
         } else {
-            /* every cluster: the instanced batches' instances culled whole first (the frustum) */
-            if (v->total_inst_work && !pass(s, v, r->k_cull_roots, 1, v->total_inst_work, 0)) return false;
+            /* every cluster: the instances culled whole first (the frustum) */
+            if (gv.root_cull && !pass(s, v, r->k_cull_roots, 1, v->total_inst_work, 0)) return false;
             if (!pass(s, v, r->k_cull_clusters, 1, gv.total_cluster_work, 0)) return false;
         }
         if (!fin(s, v, 11)) return false;
@@ -3115,10 +3136,15 @@ static bool view_draw(md_gpu_stream_t s, md_render_view_t v, const md_render_fra
                did not draw tested and drawn, the new masks) */
             if (!build_hiz(s, v)) return false;
             PASS_DONE("hiz");
-            /* the instanced batches' instances culled whole first (the frustum, phase 1's pyramid) */
-            if (v->total_inst_work && !pass(s, v, r->k_cull_roots, 2, v->total_inst_work, 0)) return false;
-            if (v->total_inst_work) PASS_DONE("roots2");
-            if (!pass(s, v, r->k_cull_clusters, 2, gv.total_cluster_work, 0)) return false;
+            /* the instances culled whole first (the frustum, phase 1's pyramid), their ages; the clusters of those
+               seen alone then, from cull_roots' records */
+            if (gv.root_cull) {
+                if (!pass(s, v, r->k_cull_roots, 2, v->total_inst_work, 0) || !fin(s, v, 41)) return false;
+                PASS_DONE("roots2");
+                if (!pass(s, v, r->k_cull_clusters, 2, 0, C_GRID_ROOT)) return false;
+            } else if (!pass(s, v, r->k_cull_clusters, 2, gv.total_cluster_work, 0)) {
+                return false;
+            }
             {
                 gpu_args_t a5 = base_args(v);       /* the set's entries again: retests, and the new set */
                 a5.mode = 5;

@@ -1534,7 +1534,9 @@ static int run_heavy(int argc, char** argv) {
     const char* only = NULL;
     const char* data = MD_BENCHMARK_DATA_DIR;
     for (int i = 0; i < argc; ++i) {
-        if (!strcmp(argv[i], "--grid") && i + 1 < argc) {
+        if (!strcmp(argv[i], "--no-roots")) {
+            md_render_debug_root_cull(false);       /* every cluster tested itself (the roots' cull off) */
+        } else if (!strcmp(argv[i], "--grid") && i + 1 < argc) {
             n_grid = 0;
             for (char* p = argv[++i]; *p && n_grid < 8; ) { grid[n_grid++] = (uint32_t)strtoul(p, &p, 10); if (*p == ',') ++p; }
         } else if (!strcmp(argv[i], "--res") && i + 1 < argc) {
@@ -2155,7 +2157,7 @@ int main(int argc, char** argv) {
     fprintf(stderr, "usage:\n  md_render_bench clusters <structure> [<trajectory>] [--frames N] [--size N]\n"
 #if MD_ENABLE_GPU
                     "  md_render_bench gpu [--atoms N[,N...]] [--res WxH] [--reps N] [--small P[,P...]] [--host-grid | --implicit] [--look NAME] [--resident F | --resident-random F] [--mol-order cells [--jitter A]]\n"
-                    "  md_render_bench heavy [--grid N[,N...]] [--res WxH] [--reps N] [--look NAME] [--data DIR]   (N x N x N copies; default 1,4,8)\n"
+                    "  md_render_bench heavy [--grid N[,N...]] [--res WxH] [--reps N] [--look NAME] [--data DIR] [--no-roots]   (N x N x N copies; default 1,4,8)\n"
                     "  md_render_bench compose [--res WxH] [--vol N[,N...]] [--reps N] [--dump PREFIX]   (volumes of N^3; default 48,96)\n"
 #endif
            );

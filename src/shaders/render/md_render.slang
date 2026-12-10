@@ -61,9 +61,12 @@ struct ViewData {
     float  spl_stride_px;       // splines subsampled where their control points are under this many pixels apart (0: off; spl_kept)
     float  jitter_x, jitter_y;  // the jitter itself: pixels move by (jitter_x, jitter_y), y down (small_prepare)
     uint   total_roots;         // the batches' roots, one per set (refit_roots)
-    uint   total_inst_work;     // the instanced batches' instances (cull_roots)
-    uint   _vpad0;
-    uint   _vpad1;
+    uint   total_inst_work;     // the batches' instances, each a root's (cull_roots)
+    uint   root_cull;           // phase 2's clusters those of the instances seen (cull_roots' records)
+    uint   root_rec_cap;        // the records' room
+    uint*  root_mem;            // per instance its root's word (fate bits 0..1, age 4..7), then the prefixes, then records
+    uint   inst_words;          // instances rounded up to 4: where each part of root_mem starts
+    uint   _vpad;
 };
 
 Mat mat_of(float4 a, float4 b, float4 c, float4 d) { Mat m; m.c0 = a; m.c1 = b; m.c2 = c; m.c3 = d; return m; }
@@ -552,6 +555,8 @@ static const uint C_SECT_P1    = 166;  // C_SECT after phase 1's records (finali
 static const uint C_HWSX1      = 168;  // spline parts past hw2's entries (Lists.hw2x), phase 1
 static const uint C_HWSX2      = 169;  // and phase 2
 static const uint C_ICMDSX     = 170;  // md_gpu_draw_indexed_cmd_t of hw2x [phase - 1]: 170..179
+static const uint C_ROOTREC    = 180;  // cull_roots' records of the instances seen (phase 2)
+static const uint C_GRID_ROOT  = 184;  // the cluster cull's grid over them: 184..186
 static const uint C_CTILES     = 152;  // the compute raster's tiles listed (Lists.ctiles)
 static const uint C_ZRANGE     = 316;  // phase 1's visible clusters' view depths (spl_order): ~nearest (max), farthest (max)
 static const uint SPLINE_BUCKETS = 256u;   // at most (spl_order)
@@ -3701,6 +3706,8 @@ bool set_block_whole(uint4 a0, uint4 a1, uint cnt, uint keep) {
 static const uint FATE_SHOWN = 0u, FATE_OUTSIDE = 1u, FATE_OCCLUDED = 2u;
 groupshared float4 rr_lo[64];
 groupshared float4 rr_hi[64];
+groupshared uint2  rr_n[64];        // refit_roots: visible elements, clusters with any; cull_roots: the prefix
+groupshared uint   rr_base;
 
 uint find_batch_root(BatchData* batches, uint count, uint i) {
     uint lo = 0u, hi = count;
@@ -3723,47 +3730,112 @@ void refit_roots(uint3 gid : SV_GroupID, uint gi : SV_GroupIndex) {
         uint  slot = find_batch_root(a.batches, v.batch_count, i);
         Batch b    = with_set(batch_at(a.batches, slot), i - a.batches[slot].root_base);
         float4 lo = float4(3.0e38, 3.0e38, 3.0e38, 0.0), hi = float4(-3.0e38, -3.0e38, -3.0e38, 0.0);
+        uint vis = 0u, ne = 0u;                             // its visible elements, its clusters with any
         for (uint c = gi; c < b.cluster_count; c += 64u) {
             if (b.cstate[2u * c + 1u] == 0u) continue;      // none visible: its bounds empty
+            vis += b.cstate[2u * c + 1u];
+            ne  += 1u;
             float4 l = b.bounds[2u * c + 0u], h = b.bounds[2u * c + 1u];
             lo = float4(min(lo.xyz, l.xyz), max(lo.w, l.w));
             hi = float4(max(hi.xyz, h.xyz), max(hi.w, h.w));
         }
         rr_lo[gi] = lo;
         rr_hi[gi] = hi;
+        rr_n[gi]  = uint2(vis, ne);
         GroupMemoryBarrierWithGroupSync();
         for (uint off = 32u; off > 0u; off >>= 1u) {
             if (gi < off) {
                 float4 l1 = rr_lo[gi + off], h1 = rr_hi[gi + off];
                 rr_lo[gi] = float4(min(rr_lo[gi].xyz, l1.xyz), max(rr_lo[gi].w, l1.w));
                 rr_hi[gi] = float4(max(rr_hi[gi].xyz, h1.xyz), max(rr_hi[gi].w, h1.w));
+                rr_n[gi] += rr_n[gi + off];
             }
             GroupMemoryBarrierWithGroupSync();
         }
-        if (gi == 0u) { b.p->roots[2u * b.si_ + 0u] = rr_lo[0]; b.p->roots[2u * b.si_ + 1u] = rr_hi[0]; }
+        if (gi == 0u) {
+            b.p->roots[3u * b.si_ + 0u] = rr_lo[0];
+            b.p->roots[3u * b.si_ + 1u] = rr_hi[0];
+            b.p->roots[3u * b.si_ + 2u] = float4(asfloat(rr_n[0].x), asfloat(rr_n[0].y), 0.0, 0.0);
+        }
         GroupMemoryBarrierWithGroupSync();
     }
 }
 
+// The roots' cull, a thread an instance. Mode 1 (phase 1 without occlusion): its fate against the frustum, read by
+// the cluster cull over all clusters. Mode 2 (phase 2): against the frustum and phase 1's pyramid, and the
+// instances' visible set: a root's age (0 seen, one more a raster occluded, 15 outside; in the set under vis_keep)
+// bounds how long its clusters stay in the cluster set (mode 5), and the clusters of those seen alone are tested,
+// from records (a group's 64 instances' clusters, a prefix of their counts, 64 work items a record). A culled
+// instance's elements are counted here: hidden always, outside or occluded when it was out of the set (else its
+// set's clusters phase 1 counted, and the rest go uncounted while it leaves the set).
 [shader("compute")]
 [numthreads(64, 1, 1)]
 void cull_roots(uint3 tid : SV_DispatchThreadID, uint gi : SV_GroupIndex) {
     Args     a = MD_ARGS;
     ViewData v = a.vd;
     uint n = v.total_inst_work;
-    for (uint i = tid.x; i < n; i += grid_threads(n)) {
-        uint  slot = find_batch_inst_work(a.batches, v.batch_count, i);
-        Batch b    = batch_at(a.batches, slot);
-        uint  inst = i - b.p->inst_work_offset;
-        b = with_inst_set(b, inst);
-        float4 lo = b.p->roots[2u * b.si_ + 0u], hi = b.p->roots[2u * b.si_ + 1u];
-        uint fate = FATE_OUTSIDE;                           // none visible: as outside (its clusters count none)
-        if (lo.x <= hi.x) {
-            ClusterSphere cs = box_sphere(v, b, inst, lo, hi, 1u);
-            Bounds bd = box_bounds(v, cs);
-            fate = bd.outside ? FATE_OUTSIDE : (a.mode == 2u && !bd.near_clip && hiz_occluded(v, MD_ARGS.hiz, bd)) ? FATE_OCCLUDED : FATE_SHOWN;
+    Lists L = lists_at(a.lists);
+    uint* words = v.root_mem;
+    uint* pre   = v.root_mem + v.inst_words;
+    uint4* rec  = (uint4*)(v.root_mem + 2u * v.inst_words);
+    for (uint i0 = group_start(tid, gi); i0 < n; i0 += grid_threads(n)) {      // uniform over the group
+        uint i = i0 + gi;
+        bool valid = i < n;
+        uint fate = FATE_OUTSIDE, cc = 0u;
+        uint n_hid = 0u, n_out = 0u, n_occ = 0u, n_clo = 0u;   // counted after, by every lane together
+        if (valid) {
+            uint  slot = find_batch_inst_work(a.batches, v.batch_count, i);
+            Batch b    = batch_at(a.batches, slot);
+            uint  inst = i - b.p->inst_work_offset;
+            b = with_inst_set(b, inst);
+            float4 lo = b.p->roots[3u * b.si_ + 0u], hi = b.p->roots[3u * b.si_ + 1u];
+            uint2  nv = asuint(b.p->roots[3u * b.si_ + 2u].xy);    // visible elements, clusters with any
+            if (lo.x <= hi.x) {
+                ClusterSphere cs = box_sphere(v, b, inst, lo, hi, 1u);
+                Bounds bd = box_bounds(v, cs);
+                fate = bd.outside ? FATE_OUTSIDE : (a.mode == 2u && !bd.near_clip && hiz_occluded(v, MD_ARGS.hiz, bd)) ? FATE_OCCLUDED : FATE_SHOWN;
+            }
+            uint w = words[i];
+            if (a.mode == 2u) {
+                uint age  = (w >> 4) & 15u;
+                uint nage = fate == FATE_SHOWN ? 0u : fate == FATE_OCCLUDED ? min(age + 1u, 15u) : 15u;
+                words[i] = fate | (nage << 4);
+                if (fate == FATE_SHOWN) {
+                    cc = b.cluster_count;
+                } else {
+                    uint all = b.count;     // elements of an instance
+                    bool counted = age >= v.vis_keep;   // out of the set: none of its clusters phase 1's
+                    n_hid = all - min(nv.x, all);
+                    n_out = counted && fate == FATE_OUTSIDE ? nv.x : 0u;
+                    n_occ = counted && fate == FATE_OCCLUDED ? nv.x : 0u;
+                    n_clo = counted && fate == FATE_OCCLUDED ? nv.y : 0u;
+                }
+            } else {
+                words[i] = (w & ~3u) | fate;
+            }
         }
-        b.p->fate[inst] = fate;
+        if (a.mode != 2u) continue;
+        wave_add(L.counters + C_HIDDEN, n_hid);
+        wave_add(L.counters + C_OUTSIDE, n_out);
+        wave_add(L.counters + C_OCCLUDED, n_occ);
+        wave_add(L.counters + C_CL_OCC, n_clo);
+        // the group's clusters to test: an inclusive prefix of the seen instances' cluster counts, its records
+        rr_n[gi].x = cc;
+        GroupMemoryBarrierWithGroupSync();
+        for (uint off = 1u; off < 64u; off <<= 1u) {
+            uint add = gi >= off ? rr_n[gi - off].x : 0u;
+            GroupMemoryBarrierWithGroupSync();
+            rr_n[gi].x += add;
+            GroupMemoryBarrierWithGroupSync();
+        }
+        uint total = rr_n[63].x;
+        if (valid) pre[i] = rr_n[gi].x;
+        uint nrec = (total + 63u) / 64u;
+        if (gi == 0u) rr_base = nrec > 0u ? ((Atomic<uint>*)(L.counters + C_ROOTREC))->add(nrec) : 0u;
+        GroupMemoryBarrierWithGroupSync();
+        uint base = rr_base;
+        for (uint q = gi; q < nrec; q += 64u) if (base + q < v.root_rec_cap) rec[base + q] = uint4(i0, q * 64u, total, 0u);
+        GroupMemoryBarrierWithGroupSync();
     }
 }
 
@@ -3802,13 +3874,33 @@ void cull_clusters(uint3 tid : SV_DispatchThreadID, uint gi : SV_GroupIndex) {
     Lists    L = lists_at(a.lists);
     uint mode = a.mode;
     bool from_set = (mode == 1u && v.occlusion != 0u) || mode == 5u;    // the set's entries, not all cluster work
-    uint n = from_set ? min(L.vin_n[0], L.vis_cap) : v.total_cluster_work;
+    bool from_rec = mode == 2u && v.root_cull != 0u;                    // the clusters of the instances seen (cull_roots)
+    uint n = from_set ? min(L.vin_n[0], L.vis_cap) : from_rec ? 64u * min(L.counters[C_ROOTREC], v.root_rec_cap) : v.total_cluster_work;
     uint stride = grid_threads(n);
     for (uint i0 = group_start(tid, gi); i0 < n; i0 += stride) {
         bool valid = i0 + gi < n;
         uint k   = min(i0 + gi, n - 1u);
         uint i   = k, blk = 0u, sblocks = 0u;
         if (from_set) { uint4 se = L.vin[3u * k]; i = se.x; blk = se.y; sblocks = se.z; }
+        if (from_rec) {
+            // the group's record (uniform: a group starts at a multiple of 64): its 64 instances' prefix, the item's
+            uint4 rc = ((uint4*)(v.root_mem + 2u * v.inst_words))[i0 >> 6];
+            uint  j0 = rc.x;
+            rr_n[gi].x = j0 + gi < v.total_inst_work ? v.root_mem[v.inst_words + j0 + gi] : rc.z;
+            GroupMemoryBarrierWithGroupSync();
+            uint item = rc.y + gi;
+            valid = valid && item < rc.z;
+            uint lo = 0u, hi = 63u;                         // the first instance whose prefix passes the item
+            while (lo < hi) { uint mid = (lo + hi) >> 1; if (rr_n[mid].x > item) hi = mid; else lo = mid + 1u; }
+            uint before = lo > 0u ? rr_n[lo - 1u].x : 0u;
+            GroupMemoryBarrierWithGroupSync();
+            uint iw   = j0 + lo;
+            uint sl   = find_batch_inst_work(a.batches, v.batch_count, min(iw, v.total_inst_work - 1u));
+            BatchData* bp = a.batches + sl;
+            uint inst = iw - bp->inst_work_offset;
+            i = bp->cluster_work_offset + inst * bp->cluster_count + min(item - before, max(bp->cluster_count, 1u) - 1u);
+            if (!valid) i = bp->cluster_work_offset;        // a cluster to read either way
+        }
         uint slot  = find_batch_cluster_work(a.batches, v.batch_count, i);
         Batch b    = batch_at(a.batches, slot);
         uint local = i - b.cluster_work_offset;
@@ -3821,7 +3913,7 @@ void cull_clusters(uint3 tid : SV_DispatchThreadID, uint gi : SV_GroupIndex) {
         bool was = age < v.vis_keep;
         uint2 rng = cluster_range(b, c);
         // its instance's root's fate, over all clusters (cull_roots before): outside or occluded, no tests of its own
-        uint fate = valid && (mode == 2u || (mode == 1u && !from_set)) && b.p->fate != nullptr ? b.p->fate[inst] : FATE_SHOWN;
+        uint fate = valid && !from_rec && (mode == 2u || (mode == 1u && !from_set)) && b.p->fate != nullptr ? (b.p->fate[inst] & 3u) : FATE_SHOWN;
         ClusterSphere cs;
         if (fate == FATE_SHOWN) cs = cluster_sphere(v, b, inst, c);
         else { cs = (ClusterSphere)0; cs.count = b.cstate[2u * c + 1u]; }
@@ -3897,12 +3989,21 @@ void cull_clusters(uint3 tid : SV_DispatchThreadID, uint gi : SV_GroupIndex) {
             } else if (!was) {
                 na = 15u;
             }
-            if (gi < 8u) gs_vbits[gi] = 0u;
-            GroupMemoryBarrierWithGroupSync();
-            InterlockedOr(gs_vbits[gi >> 3], na << ((gi & 7u) * 4u));     // a lane past the end: 15
-            GroupMemoryBarrierWithGroupSync();
-            // the group's eight words, its own alone (a group starts at a multiple of 64): read above, written here
-            if (gi < 8u && i0 + gi * 8u < n) L.vbits[(i0 >> 3) + gi] = gs_vbits[gi];
+            if (from_rec) {
+                // clusters of any instances, words shared between groups: the age alone, atomically
+                if (valid) {
+                    uint sh = (i & 7u) * 4u;
+                    InterlockedAnd(L.vbits[i >> 3], ~(15u << sh));
+                    InterlockedOr(L.vbits[i >> 3], na << sh);
+                }
+            } else {
+                if (gi < 8u) gs_vbits[gi] = 0u;
+                GroupMemoryBarrierWithGroupSync();
+                InterlockedOr(gs_vbits[gi >> 3], na << ((gi & 7u) * 4u));     // a lane past the end: 15
+                GroupMemoryBarrierWithGroupSync();
+                // the group's eight words, its own alone (a group starts at a multiple of 64): read above, written here
+                if (gi < 8u && i0 + gi * 8u < n) L.vbits[(i0 >> 3) + gi] = gs_vbits[gi];
+            }
             if (was) out = OUT_NONE;                // phase 1 drew it; mode 5 retests it
         } else {
             // mode 5: the age mode 2 gave its cluster. A block of a cluster whose elements are never tested,
@@ -3910,7 +4011,14 @@ void cull_clusters(uint3 tid : SV_DispatchThreadID, uint gi : SV_GroupIndex) {
             uint first = rng.x + blk * 64u;
             bool whole = untested && valid && set_block_whole(L.vin[3u * k + 1u], L.vin[3u * k + 2u], first < rng.y ? min(rng.y - first, 64u) : 0u, v.vis_keep);
             nb = vis && !whole ? 1u : 0u;
-            bool keep = vis && vis_age(L.vbits, i) < v.vis_keep;
+            // with the roots' set: kept while its instance is in it; an instance not seen this raster (its clusters
+            // not tested, their ages not written) whose cluster leaves the set marks it out, so that an age under
+            // vis_keep is a cluster in the set
+            uint rw = v.root_cull != 0u && b.p->fate != nullptr ? b.p->fate[inst] : 0u;
+            bool root_in = ((rw >> 4) & 15u) < v.vis_keep;
+            bool keep = vis && vis_age(L.vbits, i) < v.vis_keep && root_in;
+            if (valid && !keep && v.root_cull != 0u && b.p->fate != nullptr && (rw & 3u) != FATE_SHOWN && blk == 0u)
+                InterlockedOr(L.vbits[i >> 3], 15u << ((i & 7u) * 4u));
             uint vk   = wave_append(L.counters + C_VNEW, keep);
             if (keep && vk < L.vis_cap) {
                 zb = vk;
@@ -4347,6 +4455,11 @@ void finalize(uint3 tid : SV_DispatchThreadID) {
     uint* c = a.lists->counters;
     Lists L = lists_at(a.lists);
     uint mode = a.mode;
+    if (mode == 41u) {      // after cull_roots, phase 2: a group a record of the clusters of the instances seen
+        uint n = min(c[C_ROOTREC], a.vd.root_rec_cap);
+        c[C_GRID_ROOT] = min(n, 65535u); c[C_GRID_ROOT + 1u] = 1u; c[C_GRID_ROOT + 2u] = 1u;
+        return;
+    }
     if (mode == 11u || mode == 21u || mode == 31u) {
         uint n = mode == 31u ? min(c[C_CST], L.cap(L_CST)) : held(c[C_CVIS1], c[C_CVIS2], L.cap(L_CVIS), mode == 21u ? 2u : 1u).x;
         uint* g = c + (mode == 31u ? C_GRID_CST : C_GRID_CVIS + (mode == 21u ? 4u : 0u));
