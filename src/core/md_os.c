@@ -1887,6 +1887,36 @@ void md_vm_release(void* ptr, size_t size) {
 #endif
 }
 
+void* md_vm_map(size_t size) {
+    if (!size) return NULL;
+    const size_t page_snapped_size = MD_ALIGN_TO(size, md_vm_page_size());
+#if MD_PLATFORM_WINDOWS
+    return VirtualAlloc(NULL, page_snapped_size, MEM_RESERVE | MEM_COMMIT, PAGE_READWRITE);
+#elif MD_PLATFORM_UNIX
+    void* result = mmap(0, page_snapped_size, PROT_READ | PROT_WRITE, MAP_PRIVATE | MAP_ANONYMOUS, -1, 0);
+    return result == MAP_FAILED ? NULL : result;
+#else
+    MD_ASSERT(false);
+    return NULL;
+#endif
+}
+
+void md_vm_unmap(void* ptr, size_t size) {
+    if (!ptr) return;
+#if MD_PLATFORM_WINDOWS
+    (void)size;
+    BOOL result = VirtualFree(ptr, 0, MEM_RELEASE);
+    MD_ASSERT(result);
+    (void)result;
+#elif MD_PLATFORM_UNIX
+    int result = munmap(ptr, MD_ALIGN_TO(size, md_vm_page_size()));
+    MD_ASSERT(result == 0);
+    (void)result;
+#else
+    MD_ASSERT(false);
+#endif
+}
+
 void md_vm_commit(void* ptr, size_t size) {
     const size_t page_snapped_size = MD_ALIGN_TO(size, md_vm_page_size());
 #if MD_PLATFORM_WINDOWS

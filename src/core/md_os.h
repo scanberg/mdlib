@@ -107,6 +107,11 @@ void	md_vm_release (void* ptr, size_t size);
 void	md_vm_commit  (void* ptr, size_t size);
 void	md_vm_decommit(void* ptr, size_t size);
 
+// A mapping of its own, readable and writable, of size rounded up to the page size, zeroed: NULL when the OS has none.
+// md_vm_unmap with the same size gives it back to the OS at once (no allocator keeps it).
+void*   md_vm_map(size_t size);
+void    md_vm_unmap(void* ptr, size_t size);
+
 // ### THREAD ###
 md_thread_t*    md_thread_create(md_thread_entry func, void* data);
 void			md_thread_detach(md_thread_t* thread);

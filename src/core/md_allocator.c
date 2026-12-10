@@ -213,6 +213,30 @@ md_allocator_i* md_get_heap_allocator(void) {
     return &_heap_allocator;
 }
 
+static void* page_realloc(struct md_allocator_o* inst, void* ptr, size_t old_size, size_t new_size, const char* file, size_t line) {
+    (void)inst; (void)file; (void)line;
+    if (ptr && old_size && new_size) {
+        const size_t page = md_vm_page_size();
+        if (MD_ALIGN_TO(old_size, page) == MD_ALIGN_TO(new_size, page)) return ptr;   // the same pages
+    }
+    void* mem = new_size ? md_vm_map(new_size) : NULL;
+    if (new_size && !mem) return NULL;
+    if (ptr) {
+        if (mem) memcpy(mem, ptr, MD_MIN(old_size, new_size));
+        md_vm_unmap(ptr, old_size);
+    }
+    return mem;
+}
+
+static struct md_allocator_i _page_allocator = {
+    NULL,
+    page_realloc,
+};
+
+md_allocator_i* md_get_page_allocator(void) {
+    return &_page_allocator;
+}
+
 static md_temp_scope_t temp_begin(md_allocator_i* arena) {
     MD_ASSERT(arena);
 

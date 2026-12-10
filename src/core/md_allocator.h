@@ -43,6 +43,12 @@ void md_temp_arena_system_init(void);
 // Get general allocator interface to heap (malloc)
 struct md_allocator_i* md_get_heap_allocator(void);
 
+// Every block a mapping of its own from the OS (md_vm_map), given back to it when freed: none of it kept by malloc,
+// which on macOS holds freed large blocks dirty, in the process's footprint, until memory runs short. Rounded up to
+// the page size (16 KB on Apple silicon): for large blocks, the pages of an arena (md_arena_allocator_create over it)
+// above all. A block is freed and reallocated with its exact size, as md_alloc/md_free pass it.
+struct md_allocator_i* md_get_page_allocator(void);
+
 // Begin a temporary allocation scope using the default temp arena for this thread.
 md_temp_scope_t md_temp_begin(void);
 
