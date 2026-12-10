@@ -1049,7 +1049,7 @@ static bool nucleic_chains_from_roles(backbone_chains_t* out, const md_system_t*
 // a regular type, charged (Q5) or neutral (P6, P1, P2) alike, where Gly, Ala, Val and Pro otherwise have a small one: a
 // small backbone bead (54) at an end gets the mass and size of a regular one.
 static void infer_coarse_grained_chain_ends(md_system_t* sys) {
-    if (!md_system_is_coarse_grained(sys) || !sys->residue.flags || sys->bond.conn.offset == NULL) return;
+    if (!md_system_is_coarse_grained(sys) || !sys->residue.flags || sys->bond.explicit_conn.offset == NULL) return;
     for (size_t ci = 0; ci < sys->residue.count; ++ci) {
         const md_residue_kind_t kind = md_system_residue_kind(sys, ci);
         if (kind != MD_RESIDUE_KIND_AMINO_ACID && kind != MD_RESIDUE_KIND_NUCLEOTIDE) continue;
@@ -1176,8 +1176,8 @@ static md_residue_kind_t classify_residue(const md_system_t* sys, size_t res_idx
 static bool residue_classified_as_previous(const md_system_t* sys, size_t r) {
     const md_urange_t a = md_system_residue_atom_range(sys, r), b = md_system_residue_atom_range(sys, r - 1);
     const uint32_t n = a.end - a.beg;
-    if (n != b.end - b.beg || n == 0 || !sys->atom.type_idx || !sys->bond.conn.offset) return false;
-    const uint32_t* off = sys->bond.conn.offset;
+    if (n != b.end - b.beg || n == 0 || !sys->atom.type_idx || !sys->bond.explicit_conn.offset) return false;
+    const uint32_t* off = sys->bond.explicit_conn.offset;
     for (uint32_t k = 0; k < n; ++k) {
         const uint32_t x = a.beg + k, y = b.beg + k;
         if (sys->atom.type_idx[x] != sys->atom.type_idx[y]) return false;
@@ -1185,11 +1185,11 @@ static bool residue_classified_as_previous(const md_system_t* sys, size_t r) {
         const uint32_t xo = off[x], yo = off[y], m = off[x + 1] - xo;
         if (off[y + 1] - yo != m) return false;
         for (uint32_t j = 0; j < m; ++j) {
-            const int32_t ox = sys->bond.conn.atom_idx[xo + j], oy = sys->bond.conn.atom_idx[yo + j];
+            const int32_t ox = sys->bond.explicit_conn.atom_idx[xo + j], oy = sys->bond.explicit_conn.atom_idx[yo + j];
             const bool ix = (uint32_t)ox >= a.beg && (uint32_t)ox < a.end, iy = (uint32_t)oy >= b.beg && (uint32_t)oy < b.end;
             if (ix != iy) return false;
             if (ix ? (uint32_t)ox - a.beg != (uint32_t)oy - b.beg : sys->atom.type_idx[ox] != sys->atom.type_idx[oy]) return false;
-            if (md_bond_kind(sys->bond.flags[sys->bond.conn.bond_idx[xo + j]]) != md_bond_kind(sys->bond.flags[sys->bond.conn.bond_idx[yo + j]])) return false;
+            if (md_bond_kind(sys->bond.explicit_flags[sys->bond.explicit_conn.bond_idx[xo + j]]) != md_bond_kind(sys->bond.explicit_flags[sys->bond.explicit_conn.bond_idx[yo + j]])) return false;
         }
     }
     return true;
@@ -1227,6 +1227,7 @@ static void flag_main_chain(md_system_t* sys) {
 }
 
 bool md_system_infer_residue_flags(md_system_t* sys, const md_system_state_t* state) {
+    md_system_bonds_make_explicit(sys);     // A step of the inference, on bonds explicit (md_bond_compact)
     if (!sys) {
         MD_LOG_ERROR("Missing system");
         return false;
@@ -1924,6 +1925,7 @@ md_atom_pair_t mdi_chain_gap_link(const md_system_t* sys, size_t res_idx) {
 
 bool md_system_infer_chain_gaps(md_system_t* sys, const md_system_state_t* state) {
     MD_ASSERT(sys);
+    md_system_bonds_make_explicit(sys);     // A step of the inference, on bonds explicit (md_bond_compact)
     const size_t num_res = sys->residue.count;
     const bool coords = state && state->xyz && state->num_atoms >= sys->atom.count;
     if (num_res < 2 || sys->bond.count == 0 || !coords || !sys->residue.seq_id) {
@@ -1943,8 +1945,8 @@ bool md_system_infer_chain_gaps(md_system_t* sys, const md_system_state_t* state
         for (uint32_t a = r.beg; a < r.end && a < sys->atom.count; ++a) atom_res[a] = (md_residue_idx_t)c;
     }
     for (size_t b = 0; b < sys->bond.count; ++b) {
-        if (sys->bond.flags && (!md_bond_is_graph(sys->bond.flags[b]) || md_bond_kind(sys->bond.flags[b]) == MD_BOND_KIND_COORDINATE)) continue;
-        const md_atom_pair_t pair = sys->bond.pairs[b];
+        if (sys->bond.explicit_flags && (!md_bond_is_graph(sys->bond.explicit_flags[b]) || md_bond_kind(sys->bond.explicit_flags[b]) == MD_BOND_KIND_COORDINATE)) continue;
+        const md_atom_pair_t pair = sys->bond.explicit_pairs[b];
         if ((size_t)pair.idx[0] >= sys->atom.count || (size_t)pair.idx[1] >= sys->atom.count) continue;
         const md_residue_idx_t x = atom_res[pair.idx[0]];
         const md_residue_idx_t y = atom_res[pair.idx[1]];

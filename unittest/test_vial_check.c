@@ -718,7 +718,7 @@ UTEST_F(vial_check, bond_numbers) {
     EXPECT_TYPE_ON(T, "d = distance(bond[7][0], bond[7][1])\n", 1, u8"float Å, frame");
     // bond[i] is the system's bond i: its two particles, both in a set of those two alone
     for (int i = 7; i < 7000; i += 1999) {
-        const md_atom_pair_t p = T->bond.pairs[i];
+        const md_atom_pair_t p = md_bond_pair(&T->bond, (md_bond_idx_t)(i));
         char src[192];
         snprintf(src, sizeof(src), "n = count(particle(bond[%d]) and (particle[%d:%d] or particle[%d:%d]))\n", i, p.idx[0], p.idx[0] + 1,
                  p.idx[1], p.idx[1] + 1);

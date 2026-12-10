@@ -226,13 +226,44 @@ typedef struct md_bond_conn_data_t {
 // So a bond's index changes only when bonds as stable as it or more do: a given bond's only when the files do or an
 // edit removes a given one before it, an inferred bond's when the bonds are inferred again, a user's when bonds are
 // edited; the interactions follow the whole first range, so a bond added to it moves them on by one.
+//
+// ### COMPACT ###
+//
+// Copies of a molecule have the same bonds, so they are held once (md_bond_data_compact): where the molecules are runs
+// of atoms (md_molecule_data_t, COMPACT), md_bond_compact gives each molecule, a unit, a template of its bonds in
+// indices local to its first atom, one template for all the copies of a structure whose bonds and flags are alike and one
+// of its own for a copy which differs. The bonds of the graph then come first, by unit and within it by its template:
+//   [0, compact_count)                      the graph, from the templates
+//   [compact_count, count)                  the elastic and metallic bonds, in explicit_pairs from index 0
+//   [count, count + interaction_count)      the interactions, in explicit_pairs after them
+// and the connectivity is the templates'. Held explicitly, compact_count is 0 and explicit_pairs, explicit_flags and
+// explicit_conn are all of the bonds, as md_bond_merge makes them. Read the bonds through md_bond_pair,
+// md_bond_flags and md_bond_iter, which serve both; md_bond_data_expand gives arrays of either.
 typedef struct md_bond_data_t {
     size_t count;                   // Bonds of the first range: the graph, the elastic and the metallic bonds
     size_t interaction_count;       // Interactions, the second range
-    md_atom_pair_t*  pairs;         // [count + interaction_count]
-    md_bond_flags_t* flags;         // [count + interaction_count]
-    md_bond_conn_data_t  conn;      // Connectivity of the graph, without the elastic bonds
+    size_t compact_count;           // Bonds of the templates (COMPACT): those before the explicit ones
+    md_atom_pair_t*  explicit_pairs;    // [count + interaction_count - compact_count]: bond compact_count + i at i
+    md_bond_flags_t* explicit_flags;    // [count + interaction_count - compact_count]
+    md_bond_conn_data_t explicit_conn;  // Connectivity of the graph, without the elastic bonds, when not compact
+
+    // COMPACT: the units (molecules) and the templates of their bonds
+    size_t    unit_count;
+    uint32_t* unit_atom;            // [unit_count + 1] first atom of unit u
+    uint32_t* unit_bond;            // [unit_count + 1] first bond of unit u
+    uint32_t* unit_tmpl;            // [unit_count] its template
+    uint32_t* atom_page;            // [atoms / MD_BOND_ATOM_PAGE + 2] the unit of each page's first atom
+    size_t    tmpl_count;
+    uint32_t* tmpl_atom;            // [tmpl_count + 1] first local atom of template t, in tmpl_conn_offset
+    uint32_t* tmpl_bond;            // [tmpl_count + 1] first bond of template t, in tmpl_pairs and tmpl_flags
+    uint32_t* tmpl_conn_offset;     // [tmpl_atom[tmpl_count] + 1] of each local atom, in tmpl_conn_atom and _bond
+    int32_t*  tmpl_conn_atom;       // the other atom, local to the unit's first
+    int32_t*  tmpl_conn_bond;       // the bond, local to the template's first
+    md_atom_pair_t*  tmpl_pairs;    // local to the unit's first atom
+    md_bond_flags_t* tmpl_flags;
 } md_bond_data_t;
+
+#define MD_BOND_ATOM_PAGE 16
 
 // A list of bonds: records of pairs and their flags, in an order of no meaning, without ranges or connectivity. What
 // the data gives of a system and the user's edits of its bonds (md_system_t::given_bond, ::bond_edit), and what
@@ -242,11 +273,44 @@ typedef struct md_bond_list_t {
     md_array(md_bond_flags_t) flags;    // [pairs]
 } md_bond_list_t;
 
+// The bonds of an atom, of either form (COMPACT): the other atom is atom[i] + atom_base, the bond bond[i] + bond_base,
+// its flags flags[bond[i]]
 typedef struct md_bond_iter_t {
     const md_bond_data_t* data;
 	uint32_t i;
     uint32_t end_idx;
+    const md_atom_idx_t*   atom;
+    const md_bond_idx_t*   bond;
+    const md_bond_flags_t* flags;
+    int32_t atom_base;
+    int32_t bond_base;
 } md_bond_iter_t;
+
+static inline bool md_bond_data_compact(const md_bond_data_t* b) { return b->unit_atom != NULL; }
+
+// Whether the bonds have connectivity, of either form: what md_bond_iter and md_bond_find need
+static inline bool md_bond_has_conn(const md_bond_data_t* b) { return b && (b->unit_atom != NULL || b->explicit_conn.offset != NULL); }
+
+// The unit (COMPACT) of an atom: its page tells where to look
+static inline uint32_t md_bond_unit_of_atom(const md_bond_data_t* b, uint32_t atom) {
+    const uint32_t p = atom / MD_BOND_ATOM_PAGE;
+    uint32_t lo = b->atom_page[p], hi = b->atom_page[p + 1];
+    while (lo < hi) {
+        const uint32_t mid = (lo + hi + 1) >> 1;
+        if (b->unit_atom[mid] <= atom) lo = mid; else hi = mid - 1;
+    }
+    return lo;
+}
+
+// The unit (COMPACT) of a bond of the templates
+static inline uint32_t md_bond_unit_of_bond(const md_bond_data_t* b, uint32_t bond) {
+    uint32_t lo = 0, hi = (uint32_t)b->unit_count - 1;
+    while (lo < hi) {
+        const uint32_t mid = (lo + hi + 1) >> 1;
+        if (b->unit_bond[mid] <= bond) lo = mid; else hi = mid - 1;
+    }
+    return lo;
+}
 
 #ifdef __cplusplus
 extern "C" {
@@ -254,10 +318,27 @@ extern "C" {
 
 static inline md_bond_iter_t md_bond_iter(const md_bond_data_t* bond_data, size_t atom_idx) {
     md_bond_iter_t it = {0};
-    if (bond_data && bond_data->conn.offset && atom_idx < bond_data->conn.offset_count) {
+    if (!bond_data) return it;
+    if (bond_data->unit_atom) {
+        if (atom_idx >= bond_data->unit_atom[bond_data->unit_count]) return it;
+        const uint32_t u = md_bond_unit_of_atom(bond_data, (uint32_t)atom_idx);
+        const uint32_t t = bond_data->unit_tmpl[u];
+        const uint32_t g = bond_data->tmpl_atom[t] + ((uint32_t)atom_idx - bond_data->unit_atom[u]);
         it.data = bond_data;
-        it.i = bond_data->conn.offset[atom_idx];
-		it.end_idx = bond_data->conn.offset[atom_idx + 1];
+        it.i = bond_data->tmpl_conn_offset[g];
+        it.end_idx = bond_data->tmpl_conn_offset[g + 1];
+        it.atom = bond_data->tmpl_conn_atom;
+        it.bond = bond_data->tmpl_conn_bond;
+        it.flags = bond_data->tmpl_flags + bond_data->tmpl_bond[t];
+        it.atom_base = (int32_t)bond_data->unit_atom[u];
+        it.bond_base = (int32_t)bond_data->unit_bond[u];
+    } else if (bond_data->explicit_conn.offset && atom_idx + 1 < bond_data->explicit_conn.offset_count) {
+        it.data = bond_data;
+        it.i = bond_data->explicit_conn.offset[atom_idx];
+		it.end_idx = bond_data->explicit_conn.offset[atom_idx + 1];
+        it.atom = bond_data->explicit_conn.atom_idx;
+        it.bond = bond_data->explicit_conn.bond_idx;
+        it.flags = bond_data->explicit_flags;
     }
     return it;
 }
@@ -327,19 +408,11 @@ static inline uint64_t md_bond_key(md_atom_pair_t pair, md_bond_flags_t flags) {
 // (MD_BOND_FLAG_INACTIVE), or -1
 md_bond_idx_t md_bond_list_find(const md_bond_list_t* list, md_atom_idx_t atom_idx_a, md_atom_idx_t atom_idx_b, md_bond_flags_t flags);
 
+// The number of bonds of the graph an atom has
 static inline size_t md_bond_conn_count(const md_bond_data_t* bond_data, size_t atom_idx) {
     MD_ASSERT(bond_data);
-    return bond_data->conn.offset[atom_idx + 1] - bond_data->conn.offset[atom_idx];
-}
-
-static inline md_atom_idx_t md_bond_conn_atom_idx(const md_bond_data_t* bond_data, uint32_t atom_conn_idx, uint32_t idx) {
-    MD_ASSERT(bond_data);
-    return bond_data->conn.atom_idx[atom_conn_idx + idx];
-}
-
-static inline md_bond_idx_t md_bond_conn_bond_idx(const md_bond_data_t* bond_data, uint32_t atom_conn_idx, uint32_t idx) {
-    MD_ASSERT(bond_data);
-    return bond_data->conn.bond_idx[atom_conn_idx + idx];
+    const md_bond_iter_t it = md_bond_iter(bond_data, atom_idx);
+    return it.end_idx - it.i;
 }
 
 static inline bool md_bond_iter_has_next(const md_bond_iter_t* it) {
@@ -354,17 +427,17 @@ static inline void md_bond_iter_next(md_bond_iter_t* it) {
 
 static inline md_atom_idx_t md_bond_iter_atom_index(const md_bond_iter_t* it) {
     MD_ASSERT(it);
-	return it->data->conn.atom_idx[it->i];
+	return it->atom[it->i] + it->atom_base;
 }
 
 static inline md_atom_idx_t md_bond_iter_bond_index(const md_bond_iter_t* it) {
     MD_ASSERT(it);
-    return it->data->conn.bond_idx[it->i];
+    return it->bond[it->i] + it->bond_base;
 }
 
 static inline uint32_t md_bond_iter_bond_flags(const md_bond_iter_t* it) {
     MD_ASSERT(it);
-    return it->data->flags[it->data->conn.bond_idx[it->i]];
+    return it->flags ? it->flags[it->bond[it->i]] : (md_bond_flags_t)0;
 }
 
 // The bond of the graph between two atoms (covalent or coordinate), or -1: whether the two are bonded. Found through
@@ -389,7 +462,7 @@ static inline md_bond_idx_t md_bond_find_interaction(const md_bond_data_t* bond_
     // They are few and have no connectivity
     const size_t end = bond_data->count + bond_data->interaction_count;
     for (size_t i = bond_data->count; i < end; ++i) {
-        const md_atom_pair_t p = bond_data->pairs[i];
+        const md_atom_pair_t p = bond_data->explicit_pairs[i - bond_data->compact_count];
         if ((p.idx[0] == atom_idx_a && p.idx[1] == atom_idx_b) || (p.idx[0] == atom_idx_b && p.idx[1] == atom_idx_a)) {
             return (md_bond_idx_t)i;
         }
@@ -399,12 +472,99 @@ static inline md_bond_idx_t md_bond_find_interaction(const md_bond_data_t* bond_
 
 static inline md_atom_pair_t md_bond_pair(const md_bond_data_t* bond_data, md_bond_idx_t bond_idx) {
     MD_ASSERT(bond_data);
+    if (bond_idx >= 0 && (size_t)bond_idx < bond_data->compact_count) {
+        const uint32_t u = md_bond_unit_of_bond(bond_data, (uint32_t)bond_idx);
+        const uint32_t t = bond_data->unit_tmpl[u];
+        md_atom_pair_t p = bond_data->tmpl_pairs[bond_data->tmpl_bond[t] + ((uint32_t)bond_idx - bond_data->unit_bond[u])];
+        p.idx[0] += (int32_t)bond_data->unit_atom[u];
+        p.idx[1] += (int32_t)bond_data->unit_atom[u];
+        return p;
+    }
     if (bond_idx >= 0 && (size_t)bond_idx < bond_data->count + bond_data->interaction_count) {
-        return bond_data->pairs[bond_idx];
+        return bond_data->explicit_pairs[(size_t)bond_idx - bond_data->compact_count];
     }
     md_atom_pair_t invalid_pair = { -1, -1 };
     return invalid_pair;
 }
+
+// The flags of a bond of either range, of either form (COMPACT); none for an index out of range
+static inline md_bond_flags_t md_bond_flags(const md_bond_data_t* bond_data, md_bond_idx_t bond_idx) {
+    MD_ASSERT(bond_data);
+    if (bond_idx >= 0 && (size_t)bond_idx < bond_data->compact_count) {
+        const uint32_t u = md_bond_unit_of_bond(bond_data, (uint32_t)bond_idx);
+        const uint32_t t = bond_data->unit_tmpl[u];
+        return bond_data->tmpl_flags[bond_data->tmpl_bond[t] + ((uint32_t)bond_idx - bond_data->unit_bond[u])];
+    }
+    if (bond_data->explicit_flags && bond_idx >= 0 && (size_t)bond_idx < bond_data->count + bond_data->interaction_count) {
+        return bond_data->explicit_flags[(size_t)bond_idx - bond_data->compact_count];
+    }
+    return (md_bond_flags_t)0;
+}
+
+// The interactions (the second range) as arrays, of either form: explicit in both, after the bonds of the first range
+// which are not compact. NULL without them.
+static inline const md_atom_pair_t* md_bond_interaction_pairs(const md_bond_data_t* bond_data) {
+    return bond_data->interaction_count && bond_data->explicit_pairs ? bond_data->explicit_pairs + (bond_data->count - bond_data->compact_count) : NULL;
+}
+static inline const md_bond_flags_t* md_bond_interaction_flags(const md_bond_data_t* bond_data) {
+    return bond_data->interaction_count && bond_data->explicit_flags ? bond_data->explicit_flags + (bond_data->count - bond_data->compact_count) : NULL;
+}
+
+// The bonds [beg, end) one after the other, of either form (COMPACT), in O(1) each:
+//   md_atom_pair_t p; md_bond_flags_t f;
+//   for (md_bond_walk_t w = md_bond_walk(&sys->bond, 0, sys->bond.count); md_bond_walk_next(&w, &p, &f);) { bond w.idx - 1 }
+typedef struct md_bond_walk_t {
+    const md_bond_data_t* data;
+    size_t   idx;
+    size_t   end;
+    uint32_t unit;
+} md_bond_walk_t;
+
+static inline md_bond_walk_t md_bond_walk(const md_bond_data_t* bond_data, size_t beg, size_t end) {
+    md_bond_walk_t w = { bond_data, beg, MD_MIN(end, bond_data->count + bond_data->interaction_count), 0 };
+    if (beg < bond_data->compact_count) w.unit = md_bond_unit_of_bond(bond_data, (uint32_t)beg);
+    return w;
+}
+
+static inline bool md_bond_walk_next(md_bond_walk_t* w, md_atom_pair_t* out_pair, md_bond_flags_t* out_flags) {
+    if (w->idx >= w->end) return false;
+    const md_bond_data_t* b = w->data;
+    const size_t i = w->idx++;
+    if (i < b->compact_count) {
+        while (b->unit_bond[w->unit + 1] <= i) w->unit += 1;
+        const uint32_t t = b->unit_tmpl[w->unit];
+        const size_t k = b->tmpl_bond[t] + (i - b->unit_bond[w->unit]);
+        if (out_pair) {
+            const int32_t base = (int32_t)b->unit_atom[w->unit];
+            *out_pair = b->tmpl_pairs[k];
+            out_pair->idx[0] += base;
+            out_pair->idx[1] += base;
+        }
+        if (out_flags) *out_flags = b->tmpl_flags[k];
+    } else {
+        if (out_pair) *out_pair = b->explicit_pairs[i - b->compact_count];
+        if (out_flags) *out_flags = b->explicit_flags ? b->explicit_flags[i - b->compact_count] : (md_bond_flags_t)0;
+    }
+    return true;
+}
+
+// The pairs and flags of the bonds [beg, end) (either range, either form) into out_pairs and out_flags (either may be
+// NULL): a walk of the units, not a search per bond
+void md_bond_get(md_atom_pair_t* out_pairs, md_bond_flags_t* out_flags, const md_bond_data_t* bond_data, size_t beg, size_t end);
+
+// The bonds held explicitly, of either form: a copy of the data whose explicit arrays and connectivity are all of the
+// bonds, in alloc (a temporary scope's, typically); for data already explicit, the data itself, nothing allocated. Free
+// nothing of it but what alloc frees.
+void md_bond_data_expand(md_bond_data_t* out, const md_bond_data_t* bond_data, size_t atom_count, md_allocator_i* alloc);
+
+// The bonds compact (COMPACT), where the molecules are runs of atoms which hold all of their bonds of the graph: the
+// templates and the explicit rest into alloc. False, and out untouched, where they cannot be.
+struct md_molecule_data_t;
+bool md_bond_compact(md_bond_data_t* out, const md_bond_data_t* bond_data, const struct md_molecule_data_t* mol, size_t atom_count, md_allocator_i* alloc);
+
+// The explicit data (count, interaction_count, the arrays) of bond_data copied into alloc: what md_system_infer keeps
+// of bonds it cannot make compact
+void md_bond_data_copy(md_bond_data_t* out, const md_bond_data_t* bond_data, md_allocator_i* alloc);
 
 static inline void md_bond_conn_clear(md_bond_conn_data_t* conn_data) {
     MD_ASSERT(conn_data);
@@ -421,14 +581,10 @@ static inline void md_bond_data_clear(md_bond_data_t* bond_data) {
 
     bond_data->count = 0;
     bond_data->interaction_count = 0;
-    md_array_shrink(bond_data->pairs, 0);
-    md_array_shrink(bond_data->flags, 0);
-    
-    bond_data->conn.count = 0;
-    md_array_shrink(bond_data->conn.atom_idx, 0);
-    md_array_shrink(bond_data->conn.bond_idx, 0);
-
-    md_bond_conn_clear(&bond_data->conn);
+    MD_ASSERT(!md_bond_data_compact(bond_data));
+    md_array_shrink(bond_data->explicit_pairs, 0);
+    md_array_shrink(bond_data->explicit_flags, 0);
+    md_bond_conn_clear(&bond_data->explicit_conn);
 }
 
 static inline bool md_atom_is_connected_to_atomic_numbers(const md_atom_data_t* atom_data, const md_bond_data_t* bond_data, size_t atom_idx, const md_atomic_number_t z_list[], size_t z_count) {

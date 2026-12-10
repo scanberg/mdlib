@@ -3349,8 +3349,8 @@ static bool k_bond_changes(vial_kctx_t* k, const bargs_t* ba, bool formed, vial_
     } else {
         for (md_bitset_iter_t it = md_bitset_iter(d.broken); md_bitset_iter_next(&it);) {
             if (it.idx >= sys->bond.count) break;
-            md_array_push(pairs, (uint32_t)sys->bond.pairs[it.idx].idx[0], k->alloc);
-            md_array_push(pairs, (uint32_t)sys->bond.pairs[it.idx].idx[1], k->alloc);
+            md_array_push(pairs, (uint32_t)md_bond_pair(&sys->bond, (md_bond_idx_t)(it.idx)).idx[0], k->alloc);
+            md_array_push(pairs, (uint32_t)md_bond_pair(&sys->bond, (md_bond_idx_t)(it.idx)).idx[1], k->alloc);
         }
     }
     const uint32_t n2 = (uint32_t)md_array_size(pairs);

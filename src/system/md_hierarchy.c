@@ -279,9 +279,10 @@ bool md_part_infer(md_part_data_t* out, const md_system_t* sys, md_allocator_i* 
             const md_urange_t r = md_system_residue_atom_range(sys, c);
             for (uint32_t a = r.beg; a < r.end && a < sys->atom.count; ++a) atom_res[a] = (md_residue_idx_t)c;
         }
-        for (size_t b = 0; b < sys->bond.count; ++b) {
-            if (sys->bond.flags && (!md_bond_is_graph(sys->bond.flags[b]) || md_bond_kind(sys->bond.flags[b]) == MD_BOND_KIND_COORDINATE)) continue;
-            const md_atom_pair_t pair = sys->bond.pairs[b];
+        md_atom_pair_t pair;
+        md_bond_flags_t bflags;
+        for (md_bond_walk_t w = md_bond_walk(&sys->bond, 0, sys->bond.count); md_bond_walk_next(&w, &pair, &bflags);) {
+            if (!md_bond_is_graph(bflags) || md_bond_kind(bflags) == MD_BOND_KIND_COORDINATE) continue;
             if ((size_t)pair.idx[0] >= sys->atom.count || (size_t)pair.idx[1] >= sys->atom.count) continue;
             const md_residue_idx_t x = atom_res[pair.idx[0]];
             const md_residue_idx_t y = atom_res[pair.idx[1]];
@@ -497,7 +498,7 @@ void md_system_split_lipid_parts(md_system_t* sys) {
 // The entries of atom a in the connectivity of bd: none without one, as a system without bonds (beads which only links
 // hold together, a metal whose bonds are all metallic) may have
 static inline md_urange_t conn_range(const md_bond_data_t* bd, int32_t a) {
-    const uint32_t* off = bd->conn.offset;
+    const uint32_t* off = bd->explicit_conn.offset;
     return off ? (md_urange_t){ off[a], off[a + 1] } : (md_urange_t){ 0, 0 };
 }
 
@@ -524,12 +525,12 @@ static size_t bfs_order(int32_t* order, int32_t* pred, uint64_t* visited, const 
 // the Zn of a zinc finger with its cysteines), which are molecules of their own. Unless a topology gives it: a bond
 // within one of its molecules, as GROMACS has it. A coordination bond within a residue (the Fe of a heme) holds it.
 static bool bond_holds_molecule(const md_system_t* sys, size_t b) {
-    if (!sys->bond.flags) return true;
-    const md_bond_flags_t flags = sys->bond.flags[b];
+    if (!sys->bond.explicit_flags) return true;
+    const md_bond_flags_t flags = sys->bond.explicit_flags[b];
     if (!md_bond_is_graph(flags)) return false;
     if (md_bond_kind(flags) != MD_BOND_KIND_COORDINATE || md_bond_origin(flags) == MD_BOND_ORIGIN_TOPOLOGY) return true;
     if (!sys->residue.count || !sys->residue.atom_offset) return false;
-    const md_atom_pair_t pair = sys->bond.pairs[b];
+    const md_atom_pair_t pair = sys->bond.explicit_pairs[b];
     return md_system_residue_find_by_atom_idx(sys, (size_t)pair.idx[0]) == md_system_residue_find_by_atom_idx(sys, (size_t)pair.idx[1]);
 }
 
@@ -584,7 +585,7 @@ static md_array(md_atom_pair_t) synthesize_hierarchy_links(const md_system_t* sy
 
     for (size_t i = 0; i < sys->bond.count; ++i) {
         if (!bond_holds_molecule(sys, i)) continue;
-        const md_atom_pair_t pair = sys->bond.pairs[i];
+        const md_atom_pair_t pair = sys->bond.explicit_pairs[i];
         if ((size_t)pair.idx[0] < atom_count && (size_t)pair.idx[1] < atom_count) {
             uf_union(set, pair.idx[0], pair.idx[1]);
         }
@@ -665,7 +666,7 @@ static md_array(md_atom_pair_t) synthesize_molecule_links(const md_system_t* sys
     for (size_t i = 0; i < atom_count; ++i) set[i] = (int32_t)i;
     for (size_t i = 0; i < sys->bond.count; ++i) {
         if (!bond_holds_molecule(sys, i)) continue;
-        const md_atom_pair_t pair = sys->bond.pairs[i];
+        const md_atom_pair_t pair = sys->bond.explicit_pairs[i];
         if ((size_t)pair.idx[0] < atom_count && (size_t)pair.idx[1] < atom_count) {
             uf_union(set, pair.idx[0], pair.idx[1]);
         }
@@ -821,8 +822,8 @@ static void infer_molecule_types(md_molecule_data_t* mol, const md_system_t* sys
                 atom_sum[m] += md_hash64(&t, sizeof(t), 0x9E3779B97F4A7C15ull);
                 const md_urange_t ca = conn_range(&sys->bond, a);
                 for (uint32_t j = ca.beg; j < ca.end; ++j) {
-                    const md_bond_idx_t b = sys->bond.conn.bond_idx[j];
-                    const md_atom_pair_t pair = sys->bond.pairs[b];
+                    const md_bond_idx_t b = sys->bond.explicit_conn.bond_idx[j];
+                    const md_atom_pair_t pair = sys->bond.explicit_pairs[b];
                     if (pair.idx[0] != a || (size_t)pair.idx[1] >= atom_count || !bond_holds_molecule(sys, (size_t)b)) continue;
                     const md_particle_type_idx_t tb = sys->atom.type_idx ? sys->atom.type_idx[pair.idx[1]] : 0;
                     const uint32_t key = ((uint32_t)MD_MIN(t, tb) << 16) | (uint32_t)MD_MAX(t, tb);
@@ -837,7 +838,7 @@ static void infer_molecule_types(md_molecule_data_t* mol, const md_system_t* sys
         }
         for (size_t b = 0; b < sys->bond.count; ++b) {
             if (!bond_holds_molecule(sys, b)) continue;
-            const md_atom_pair_t pair = sys->bond.pairs[b];
+            const md_atom_pair_t pair = sys->bond.explicit_pairs[b];
             if ((size_t)pair.idx[0] >= atom_count || (size_t)pair.idx[1] >= atom_count) continue;
             const md_particle_type_idx_t ta = sys->atom.type_idx ? sys->atom.type_idx[pair.idx[0]] : 0;
             const md_particle_type_idx_t tb = sys->atom.type_idx ? sys->atom.type_idx[pair.idx[1]] : 0;
@@ -918,7 +919,7 @@ static inline uint32_t structure_bond_key(md_bond_flags_t f) {
 
 // The key of the bond of entry j of the connectivity of bd: of no flags where the bonds have none (pairs alone)
 static inline uint32_t conn_bond_key(const md_bond_data_t* bd, uint32_t j) {
-    return structure_bond_key(bd->flags ? bd->flags[bd->conn.bond_idx[j]] : 0);
+    return structure_bond_key(bd->explicit_flags ? bd->explicit_flags[bd->explicit_conn.bond_idx[j]] : 0);
 }
 
 typedef struct structure_ctx_t {
@@ -956,7 +957,7 @@ static bool same_structure(const structure_ctx_t* c, size_t m, size_t r) {
         const uint32_t ao = ca.beg, bo = cb.beg, n = ca.end - ca.beg;
         if (cb.end - cb.beg != n) return false;
         for (uint32_t j = 0; j < n; ++j) {
-            if (structure_partner(c, mb, me, c->bond->conn.atom_idx[ao + j]) != structure_partner(c, rb, re, c->bond->conn.atom_idx[bo + j])) return false;
+            if (structure_partner(c, mb, me, c->bond->explicit_conn.atom_idx[ao + j]) != structure_partner(c, rb, re, c->bond->explicit_conn.atom_idx[bo + j])) return false;
             if (conn_bond_key(c->bond, ao + j) != conn_bond_key(c->bond, bo + j)) return false;
         }
     }
@@ -973,7 +974,7 @@ static uint64_t structure_hash(const structure_ctx_t* c, size_t m) {
         h = md_hash64_combine(h, (uint64_t)(c->type ? c->type[a] : 0) << 32 | (ca.end - ca.beg));
         h = md_hash64_combine(h, structure_residue(c, a, m0));
         for (uint32_t j = ca.beg; j < ca.end; ++j) {
-            h = md_hash64_combine(h, (uint64_t)structure_partner(c, mb, me, c->bond->conn.atom_idx[j]));
+            h = md_hash64_combine(h, (uint64_t)structure_partner(c, mb, me, c->bond->explicit_conn.atom_idx[j]));
             h = md_hash64_combine(h, conn_bond_key(c->bond, j));
         }
     }
@@ -988,12 +989,19 @@ uint64_t md_system_molecule_structure_hash(const md_system_t* sys) {
     if (sys->residue.atom_offset) h = md_hash64(sys->residue.atom_offset, sizeof(*sys->residue.atom_offset) * (sys->residue.count + 1), h);
     const size_t B = sys->bond.count;
     h = md_hash64(&B, sizeof(B), h);
-    if (B) h = md_hash64(sys->bond.pairs, sizeof(*sys->bond.pairs) * B, h);
-    // The flags as the structures see them, a block at a time
+    // The pairs, then the flags as the structures see them, a block at a time, of either form (COMPACT)
+    md_atom_pair_t pairs[256];
+    md_bond_flags_t flags[256];
     uint32_t key[256];
-    for (size_t b = 0; b < B && sys->bond.flags; b += 256) {
+    for (size_t b = 0; b < B; b += 256) {
         const size_t n = MD_MIN(B - b, (size_t)256);
-        for (size_t k = 0; k < n; ++k) key[k] = structure_bond_key(sys->bond.flags[b + k]);
+        md_bond_get(pairs, NULL, &sys->bond, b, b + n);
+        h = md_hash64(pairs, sizeof(md_atom_pair_t) * n, h);
+    }
+    for (size_t b = 0; b < B; b += 256) {
+        const size_t n = MD_MIN(B - b, (size_t)256);
+        md_bond_get(NULL, flags, &sys->bond, b, b + n);
+        for (size_t k = 0; k < n; ++k) key[k] = structure_bond_key(flags[k]);
         h = md_hash64(key, sizeof(uint32_t) * n, h);
     }
     return h;
@@ -1025,7 +1033,7 @@ static bool same_as_previous(const structure_ctx_t* c, const md_bond_data_t* gra
         const uint32_t ao = ca.beg, bo = cb.beg, na = ca.end - ca.beg;
         if (cb.end - cb.beg != na) return false;
         for (uint32_t j = 0; j < na; ++j) {
-            const int32_t oa = bd->conn.atom_idx[ao + j], ob = bd->conn.atom_idx[bo + j];
+            const int32_t oa = bd->explicit_conn.atom_idx[ao + j], ob = bd->explicit_conn.atom_idx[bo + j];
             const bool ia = mol_of[oa] == m, ib = mol_of[ob] == m - 1;
             if (ia != ib) return false;
             if (ia ? pos[oa] != pos[ob] : (c->type && c->type[oa] != c->type[ob])) return false;
@@ -1036,7 +1044,7 @@ static bool same_as_previous(const structure_ctx_t* c, const md_bond_data_t* gra
             const uint32_t gao = ga.beg, gbo = gb.beg, gn = ga.end - ga.beg;
             if (gb.end - gb.beg != gn) return false;
             for (uint32_t j = 0; j < gn; ++j) {
-                const int32_t oa = graph->conn.atom_idx[gao + j], ob = graph->conn.atom_idx[gbo + j];
+                const int32_t oa = graph->explicit_conn.atom_idx[gao + j], ob = graph->explicit_conn.atom_idx[gbo + j];
                 if ((mol_of[oa] == m) != (mol_of[ob] == m - 1) || pos[oa] != pos[ob]) return false;
             }
         }
@@ -1152,6 +1160,8 @@ bool md_molecule_infer(md_molecule_data_t* out, const md_system_t* sys, md_alloc
 
     md_temp_scope_t temp = md_temp_begin_avoid(alloc);
     md_allocator_i* temp_arena = md_temp_allocator(temp);
+    md_system_t sys_view;                   // Compact bonds (md_bond_data_t, COMPACT) read as arrays
+    sys = md_system_bonds_explicit(&sys_view, sys, temp_arena);
 
     const size_t atom_count = md_system_atom_count(sys);
 
@@ -1191,17 +1201,17 @@ bool md_molecule_infer(md_molecule_data_t* out, const md_system_t* sys, md_alloc
         for (size_t b = 0; b < sys->bond.count; ++b) num_held += bond_holds_molecule(sys, b);
         if (num_links > 0 || num_held < sys->bond.count) {
             link_graph.count = num_held + num_links;
-            md_array_resize(link_graph.pairs, link_graph.count, temp_arena);
-            md_array_resize(link_graph.flags, link_graph.count, temp_arena);
-            if (link_graph.count) md_memset(link_graph.flags, 0, sizeof(md_bond_flags_t) * link_graph.count);
+            md_array_resize(link_graph.explicit_pairs, link_graph.count, temp_arena);
+            md_array_resize(link_graph.explicit_flags, link_graph.count, temp_arena);
+            if (link_graph.count) md_memset(link_graph.explicit_flags, 0, sizeof(md_bond_flags_t) * link_graph.count);
             size_t n = 0;
             for (size_t b = 0; b < sys->bond.count; ++b) {
                 if (!bond_holds_molecule(sys, b)) continue;
-                link_graph.pairs[n] = sys->bond.pairs[b];
-                if (sys->bond.flags) link_graph.flags[n] = sys->bond.flags[b];
+                link_graph.explicit_pairs[n] = sys->bond.explicit_pairs[b];
+                if (sys->bond.explicit_flags) link_graph.explicit_flags[n] = sys->bond.explicit_flags[b];
                 n += 1;
             }
-            if (num_links) md_memcpy(link_graph.pairs + n, links, sizeof(md_atom_pair_t) * num_links);
+            if (num_links) md_memcpy(link_graph.explicit_pairs + n, links, sizeof(md_atom_pair_t) * num_links);
             md_bond_build_connectivity(&link_graph, atom_count, temp_arena);
             graph = &link_graph;
         }
@@ -1212,7 +1222,7 @@ bool md_molecule_infer(md_molecule_data_t* out, const md_system_t* sys, md_alloc
     // that one atom for atom, without the sweeps which find them. Else by the references of the structures it hashes
     // alike with. A system without bonds has them too (beads held by links alone: of their types and residues), but
     // not one whose bonds have no connectivity for every atom, which the molecules could not be found from either.
-    const bool structures = sys->bond.count == 0 || (sys->bond.conn.offset && sys->bond.conn.offset_count >= atom_count + 1);
+    const bool structures = sys->bond.count == 0 || (sys->bond.explicit_conn.offset && sys->bond.explicit_conn.offset_count >= atom_count + 1);
     int32_t* res_of     = NULL;     // [atom] Its residue, -1 outside of every residue
     int32_t* mol_of     = NULL;     // [atom] Its molecule, -1 not yet in one
     int32_t* pos        = NULL;     // [atom] Its position in its component as discovered

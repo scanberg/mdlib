@@ -851,6 +851,7 @@ void md_system_reset(md_system_t* sys) {
 
 void md_system_bond_build_connectivity(md_system_t* sys) {
     MD_ASSERT(sys);
+    md_system_bonds_make_explicit(sys);     // After the bonds were changed by hand, which compact ones cannot be
     md_bond_build_connectivity(&sys->bond, sys->atom.count, md_system_derived_alloc(sys));
 }
 
@@ -863,6 +864,16 @@ void md_system_set_bonds_complete(md_system_t* sys) {
 
 static inline bool is_pair(md_atom_pair_t p, md_atom_idx_t a, md_atom_idx_t b) {
     return (p.idx[0] == a && p.idx[1] == b) || (p.idx[0] == b && p.idx[1] == a);
+}
+
+void md_system_bonds_make_explicit(md_system_t* sys) {
+    MD_ASSERT(sys);
+    if (!md_bond_data_compact(&sys->bond)) return;
+    md_allocator_i* alloc = md_system_derived_alloc(sys);
+    md_bond_data_t x = {0};
+    md_bond_data_expand(&x, &sys->bond, sys->atom.count, alloc);
+    md_bond_data_free(&sys->bond, alloc);
+    sys->bond = x;
 }
 
 bool md_system_bond_insert(md_system_t* sys, md_atom_idx_t atom_idx_a, md_atom_idx_t atom_idx_b, md_bond_flags_t flags) {

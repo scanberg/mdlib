@@ -118,10 +118,10 @@ bool md_interaction_query_init(md_interaction_query_t* q, const md_interaction_d
         // The groups: the atoms joined by delocalized bonds of the graph, a component each
         uint32_t* parent = md_alloc(temp, N * sizeof(uint32_t));
         for (uint32_t i = 0; i < N; ++i) parent[i] = i;
-        for (size_t b = 0; b < bd->count; ++b) {
-            const md_bond_flags_t f = bd->flags ? bd->flags[b] : 0;
+        md_atom_pair_t pr;
+        md_bond_flags_t f;
+        for (md_bond_walk_t w = md_bond_walk(bd, 0, bd->count); md_bond_walk_next(&w, &pr, &f);) {
             if (!md_bond_is_graph(f) || (f & MD_BOND_FLAG_RESONANCE_MASK) != MD_BOND_FLAG_DELOCALIZED) continue;
-            const md_atom_pair_t pr = bd->pairs[b];
             if (pr.idx[0] < 0 || pr.idx[1] < 0 || (uint32_t)pr.idx[0] >= N || (uint32_t)pr.idx[1] >= N) continue;
             const uint32_t a = uf_root(parent, (uint32_t)pr.idx[0]), c = uf_root(parent, (uint32_t)pr.idx[1]);
             if (a != c) parent[a] = c;
@@ -160,7 +160,7 @@ bool md_interaction_query_init(md_interaction_query_t* q, const md_interaction_d
         for (uint32_t i = 0; i < N; ++i) {
             const md_atomic_number_t z = md_atom_atomic_number(&sys->atom, i);
             if (z != MD_Z_Cl && z != MD_Z_Br && z != MD_Z_I) continue;
-            if (md_bond_conn_count(bd, i) != 1 || !bd->conn.offset) continue;
+            if (md_bond_conn_count(bd, i) != 1 || !md_bond_has_conn(bd)) continue;
             md_bond_iter_t it = md_bond_iter(bd, i);
             const uint32_t c = (uint32_t)md_bond_iter_atom_index(&it);
             if (c >= N || md_atom_atomic_number(&sys->atom, c) != MD_Z_C) continue;
@@ -183,7 +183,7 @@ bool md_interaction_query_init(md_interaction_query_t* q, const md_interaction_d
     }
 
     // The exclusions, of the charged atoms then of the halogens
-    if (q->params.exclude_bonds > 0 && bd->conn.offset && (q->num_charged || q->num_halogens)) {
+    if (q->params.exclude_bonds > 0 && md_bond_has_conn(bd) && (q->num_charged || q->num_halogens)) {
         uint8_t* depth = md_alloc(temp, N);
         md_memset(depth, 0, N);
         const uint32_t max_bonds = MD_MIN(q->params.exclude_bonds, 254);

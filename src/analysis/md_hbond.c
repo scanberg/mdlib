@@ -510,7 +510,7 @@ bool md_hbond_query_init(md_hbond_query_t* q, const md_hbond_desc_t* desc, const
     }
     q->num_acceptors = md_array_size(q->acceptor);
 
-    if (params.exclude_bonds > 0 && q->num_donors && q->num_acceptors && sys->bond.conn.offset) {
+    if (params.exclude_bonds > 0 && q->num_donors && q->num_acceptors && md_bond_has_conn(&sys->bond)) {
         uint8_t* is_acc = md_alloc(temp_alloc, MD_MAX(N, 1));
         md_memset(is_acc, 0, N);
         for (size_t k = 0; k < q->num_acceptors; ++k) is_acc[q->acceptor[k]] = 1;

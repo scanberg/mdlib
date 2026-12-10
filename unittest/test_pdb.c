@@ -180,7 +180,7 @@ static md_bond_idx_t given_find(const md_system_t* sys, md_atom_idx_t a, md_atom
 
 static size_t count_bonds_of_origin(const md_system_t* sys, md_bond_origin_t origin) {
     size_t count = 0;
-    for (size_t i = 0; i < sys->bond.count; ++i) count += md_bond_origin(sys->bond.flags[i]) == origin;
+    for (size_t i = 0; i < sys->bond.count; ++i) count += md_bond_origin(md_bond_flags(&sys->bond, (md_bond_idx_t)(i))) == origin;
     return count;
 }
 
@@ -326,14 +326,14 @@ UTEST(pdb, conect_bonds) {
     ASSERT_TRUE(md_system_infer(&sys, &state, NULL));
     EXPECT_EQ((size_t)18, count_bonds_of_origin(&sys, MD_BOND_ORIGIN_FILE));
     for (size_t i = 0; i < sys.bond.count; ++i) {
-        if (md_bond_origin(sys.bond.flags[i]) != MD_BOND_ORIGIN_FILE) continue;
-        EXPECT_TRUE(md_str_eq(md_atom_name(&sys.atom, sys.bond.pairs[i].idx[0]), MD_STR_LIT("SG")));
-        EXPECT_TRUE(md_str_eq(md_atom_name(&sys.atom, sys.bond.pairs[i].idx[1]), MD_STR_LIT("SG")));
+        if (md_bond_origin(md_bond_flags(&sys.bond, (md_bond_idx_t)(i))) != MD_BOND_ORIGIN_FILE) continue;
+        EXPECT_TRUE(md_str_eq(md_atom_name(&sys.atom, md_bond_pair(&sys.bond, (md_bond_idx_t)(i)).idx[0]), MD_STR_LIT("SG")));
+        EXPECT_TRUE(md_str_eq(md_atom_name(&sys.atom, md_bond_pair(&sys.bond, (md_bond_idx_t)(i)).idx[1]), MD_STR_LIT("SG")));
     }
     // Atoms 23 and 226 (Cys 3 and Cys 30): one bond, from the file
     const md_bond_idx_t b = md_bond_find(&sys.bond, 22, 225);
     ASSERT_NE(-1, b);
-    EXPECT_EQ(MD_BOND_ORIGIN_FILE, md_bond_origin(sys.bond.flags[b]));
+    EXPECT_EQ(MD_BOND_ORIGIN_FILE, md_bond_origin(md_bond_flags(&sys.bond, (md_bond_idx_t)(b))));
     EXPECT_GT(count_bonds_of_origin(&sys, MD_BOND_ORIGIN_INFERRED), (size_t)9000);
 
     const size_t num_bonds = sys.bond.count;
@@ -341,8 +341,8 @@ UTEST(pdb, conect_bonds) {
     EXPECT_EQ((size_t)18, count_bonds_of_origin(&sys, MD_BOND_ORIGIN_FILE));
     EXPECT_EQ(num_bonds, sys.bond.count);
     for (size_t i = 0; i < sys.bond.count; ++i) {
-        const md_atom_pair_t p = sys.bond.pairs[i];
-        if (md_bond_origin(sys.bond.flags[i]) == MD_BOND_ORIGIN_FILE) {
+        const md_atom_pair_t p = md_bond_pair(&sys.bond, (md_bond_idx_t)(i));
+        if (md_bond_origin(md_bond_flags(&sys.bond, (md_bond_idx_t)(i))) == MD_BOND_ORIGIN_FILE) {
             EXPECT_EQ((md_bond_idx_t)i, md_bond_find(&sys.bond, p.idx[0], p.idx[1]));
         }
     }

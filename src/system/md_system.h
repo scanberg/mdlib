@@ -662,10 +662,23 @@ static inline md_ring_flags_t md_system_ring_flags(const md_system_t* sys, size_
 static inline md_bond_flags_t md_system_bond_flags(const md_system_t* sys, md_bond_idx_t bond_idx) {
     MD_ASSERT(sys);
     if (bond_idx >= 0 && (size_t)bond_idx < sys->bond.count + sys->bond.interaction_count) {
-        return sys->bond.flags[bond_idx];
+        return md_bond_flags(&sys->bond, bond_idx);
     }
     return MD_BOND_FLAG_NONE;
 }
+
+// The system with its bonds explicit (md_bond_data_t, COMPACT), for what reads their arrays: sys itself where they
+// are, else view, a copy of sys whose bonds are expanded into alloc (a temporary scope's), to read only
+static inline const md_system_t* md_system_bonds_explicit(md_system_t* view, const md_system_t* sys, md_allocator_i* alloc) {
+    if (!md_bond_data_compact(&sys->bond)) return sys;
+    *view = *sys;
+    md_bond_data_expand(&view->bond, &sys->bond, sys->atom.count, alloc);
+    return view;
+}
+
+// The system's bonds explicit for good, in its derived arena: for a step of the inference which changes them run on a
+// system inferred, whose bonds are compact
+void md_system_bonds_make_explicit(md_system_t* sys);
 
 // @NOTE(Robin): This is just to be thorough,
 // I would recommend using an explicit arena allocator for the molecule and just clearing that in one go instead of calling this.

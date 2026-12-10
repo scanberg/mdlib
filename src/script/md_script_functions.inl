@@ -8319,7 +8319,7 @@ static void bondset_restrict_to_context(md_bitmask_t* b, bond_extras_t* e, const
     md_bitset_t set = md_bitmask_extract(b, ctx->temp_alloc);
     md_bitset_iter_t it = md_bitset_iter(set);
     while (md_bitset_iter_next(&it)) {
-        const md_atom_pair_t p = ctx->sys->bond.pairs[it.idx];
+        const md_atom_pair_t p = md_bond_pair(&ctx->sys->bond, (md_bond_idx_t)(it.idx));
         if (!bond_in_context(p, ctx)) md_bitmask_clear_bit(b, (uint32_t)it.idx);
     }
     size_t w = 0;
@@ -8353,7 +8353,7 @@ static void visualize_bondset(const bondset_t* b, eval_context_t* ctx) {
     md_bitset_iter_t it = md_bitset_iter(b->bonds);
     while (md_bitset_iter_next(&it)) {
         if (it.idx >= total) break;
-        visualize_bond(sys->bond.pairs[it.idx], atoms, lines, ctx);
+        visualize_bond(md_bond_pair(&sys->bond, (md_bond_idx_t)(it.idx)), atoms, lines, ctx);
     }
     for (uint32_t k = 0; k < b->num_extra; ++k) {
         visualize_bond(b->extra_pair[k], atoms, lines, ctx);
@@ -8551,19 +8551,21 @@ static int _bond(data_t* dst, data_t arg[], eval_context_t* ctx) {
                     bond_collect_atom(&b, (uint32_t)it.idx, NULL, NULL, &filter, ctx);
                 }
             } else {
-                for (uint32_t i = 0; i < sys->bond.count; ++i) {
-                    if (bond_in_context(sys->bond.pairs[i], ctx) && bond_filter_pass(&filter, sys->bond.flags[i])) md_bitmask_set_bit(&b, i);
+                md_atom_pair_t p;
+                md_bond_flags_t f;
+                for (md_bond_walk_t w = md_bond_walk(&sys->bond, 0, sys->bond.count); md_bond_walk_next(&w, &p, &f);) {
+                    if (bond_in_context(p, ctx) && bond_filter_pass(&filter, f)) md_bitmask_set_bit(&b, (uint32_t)(w.idx - 1));
                 }
             }
             // The interactions have no connectivity: they are few, and looked at one by one
             for (uint32_t i = (uint32_t)sys->bond.count; i < total; ++i) {
-                const md_atom_pair_t p = sys->bond.pairs[i];
+                const md_atom_pair_t p = md_bond_pair(&sys->bond, (md_bond_idx_t)(i));
                 const uint32_t x = (uint32_t)p.idx[0], y = (uint32_t)p.idx[1];
                 bool in = true;
                 if (A && has_b)   in = (md_bitset_test(*A, x) && md_bitset_test(B, y)) || (md_bitset_test(*A, y) && md_bitset_test(B, x));
                 else if (A)       in = md_bitset_test(*A, x) && md_bitset_test(*A, y);
                 else if (has_b)   in = md_bitset_test(B, x) || md_bitset_test(B, y);
-                if (in && bond_in_context(p, ctx) && bond_filter_pass(&filter, sys->bond.flags[i])) md_bitmask_set_bit(&b, i);
+                if (in && bond_in_context(p, ctx) && bond_filter_pass(&filter, md_bond_flags(&sys->bond, (md_bond_idx_t)(i)))) md_bitmask_set_bit(&b, i);
             }
         }
         as_bondset(*dst)[slot] = bondset_make(&b, NULL, alloc);
@@ -8578,8 +8580,8 @@ static void bondset_atoms_into(md_bitmask_t* b, const bondset_t* set, const md_s
     md_bitset_iter_t it = md_bitset_iter(set->bonds);
     while (md_bitset_iter_next(&it)) {
         if (it.idx >= total) break;
-        md_bitmask_set_bit(b, (uint32_t)sys->bond.pairs[it.idx].idx[0]);
-        md_bitmask_set_bit(b, (uint32_t)sys->bond.pairs[it.idx].idx[1]);
+        md_bitmask_set_bit(b, (uint32_t)md_bond_pair(&sys->bond, (md_bond_idx_t)(it.idx)).idx[0]);
+        md_bitmask_set_bit(b, (uint32_t)md_bond_pair(&sys->bond, (md_bond_idx_t)(it.idx)).idx[1]);
     }
     for (uint32_t k = 0; k < set->num_extra; ++k) {
         md_bitmask_set_bit(b, (uint32_t)set->extra_pair[k].idx[0]);
@@ -8611,7 +8613,7 @@ static size_t bondset_union_pairs(md_atom_pair_t** out, const bondset_t* sets, s
     md_atom_pair_t* pairs = md_alloc(temp, sizeof(md_atom_pair_t) * MD_MAX(n, 1));
     size_t w = 0;
     md_bitset_iter_t it = md_bitmask_iter(&b);
-    while (md_bitset_iter_next(&it) && w < num_bonds) pairs[w++] = sys->bond.pairs[it.idx];
+    while (md_bitset_iter_next(&it) && w < num_bonds) pairs[w++] = md_bond_pair(&sys->bond, (md_bond_idx_t)(it.idx));
     for (size_t k = 0; k < md_array_size(e.key); ++k) pairs[w++] = bond_key_pair(e.key[k]);
     *out = pairs;
     return w;
@@ -8768,10 +8770,13 @@ static int _bond_delta(data_t* dst, data_t arg[], eval_context_t* ctx) {
     // The persistent bonds touching the scope, but for the elastic and the metallic bonds: springs and the shells of a
     // metal, not bonds of a molecule, which neither break nor form
     md_bitmask_t touched = md_bitmask_create(0, total, temp_alloc);
-    for (uint32_t i = 0; i < total; ++i) {
-        const md_atom_pair_t p = sys->bond.pairs[i];
-        if (md_bond_kind(sys->bond.flags[i]) == MD_BOND_KIND_ELASTIC || md_bond_kind(sys->bond.flags[i]) == MD_BOND_KIND_METALLIC) continue;
-        if (!scope_ptr || md_bitset_test(scope, (uint32_t)p.idx[0]) || md_bitset_test(scope, (uint32_t)p.idx[1])) md_bitmask_set_bit(&touched, i);
+    {
+        md_atom_pair_t p;
+        md_bond_flags_t f;
+        for (md_bond_walk_t w = md_bond_walk(&sys->bond, 0, total); md_bond_walk_next(&w, &p, &f);) {
+            if (md_bond_kind(f) == MD_BOND_KIND_ELASTIC || md_bond_kind(f) == MD_BOND_KIND_METALLIC) continue;
+            if (!scope_ptr || md_bitset_test(scope, (uint32_t)p.idx[0]) || md_bitset_test(scope, (uint32_t)p.idx[1])) md_bitmask_set_bit(&touched, (uint32_t)(w.idx - 1));
+        }
     }
     val->touched = md_bitmask_extract(&touched, alloc);
 
@@ -8837,9 +8842,9 @@ static int _bond_of_delta(data_t* dst, data_t arg[], eval_context_t* ctx) {
     md_bitset_iter_t it = md_bitset_iter(md_bitset_andnot(d->touched, d->broken, temp_alloc));
     while (md_bitset_iter_next(&it)) {
         if (it.idx >= bond_total(sys)) break;
-        const md_atom_pair_t p = sys->bond.pairs[it.idx];
+        const md_atom_pair_t p = md_bond_pair(&sys->bond, (md_bond_idx_t)(it.idx));
         if (has_b && !md_bitset_test(B, (uint32_t)p.idx[0]) && !md_bitset_test(B, (uint32_t)p.idx[1])) continue;
-        if (bond_in_context(p, ctx) && bond_filter_pass(&filter, sys->bond.flags[it.idx])) md_bitmask_set_bit(&b, (uint32_t)it.idx);
+        if (bond_in_context(p, ctx) && bond_filter_pass(&filter, md_bond_flags(&sys->bond, (md_bond_idx_t)(it.idx)))) md_bitmask_set_bit(&b, (uint32_t)it.idx);
     }
     bond_extras_t e = {0};
     for (uint32_t k = 0; k < d->formed.num_extra; ++k) {

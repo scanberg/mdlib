@@ -56,7 +56,7 @@ static inline void make_chain_system(md_system_t* sys, md_allocator_i* alloc, in
     for (int c = 0; c < num_chains; ++c) {
         for (int i = 0; i < chain_len - 1; ++i) {
             md_atom_pair_t pair = { c * chain_len + i, c * chain_len + i + 1 };
-            md_array_push(sys->bond.pairs, pair, dalloc);
+            md_array_push(sys->bond.explicit_pairs, pair, dalloc);
             sys->bond.count += 1;
         }
     }
@@ -135,19 +135,19 @@ static inline bool structure_test_same(const md_system_t* sys, size_t m, size_t 
         structure_test_res(sys, a, m0, &ra);
         structure_test_res(sys, b, r0, &rr);
         if (ra != rr) return false;
-        const uint32_t na = bd->conn.offset ? bd->conn.offset[a + 1] - bd->conn.offset[a] : 0;
-        const uint32_t nb = bd->conn.offset ? bd->conn.offset[b + 1] - bd->conn.offset[b] : 0;
+        md_bond_iter_t ita = md_bond_iter(bd, (size_t)a), itb = md_bond_iter(bd, (size_t)b);
+        const uint32_t na = ita.end_idx - ita.i, nb = itb.end_idx - itb.i;
         if (na != nb) return false;
-        for (uint32_t j = 0; j < na; ++j) {
-            const int32_t oa = bd->conn.atom_idx[bd->conn.offset[a] + j], ob = bd->conn.atom_idx[bd->conn.offset[b] + j];
+        for (uint32_t j = 0; j < na; ++j, md_bond_iter_next(&ita), md_bond_iter_next(&itb)) {
+            const int32_t oa = md_bond_iter_atom_index(&ita), ob = md_bond_iter_atom_index(&itb);
             const uint32_t sa = (uint32_t)md_system_molecule_atom_slot(sys, (size_t)oa), sb = (uint32_t)md_system_molecule_atom_slot(sys, (size_t)ob);
             const bool ia = sa >= mb && sa < me, ib = sb >= rb && sb < re;
             if (ia != ib) return false;
             if (ia && sa - mb != sb - rb) return false;
             if (!ia && sys->atom.type_idx && sys->atom.type_idx[oa] != sys->atom.type_idx[ob]) return false;
-            if (bd->flags) {
-                const md_bond_flags_t fa = bd->flags[bd->conn.bond_idx[bd->conn.offset[a] + j]];
-                const md_bond_flags_t fb = bd->flags[bd->conn.bond_idx[bd->conn.offset[b] + j]];
+            {
+                const md_bond_flags_t fa = md_bond_iter_bond_flags(&ita);
+                const md_bond_flags_t fb = md_bond_iter_bond_flags(&itb);
                 if (md_bond_kind(fa) != md_bond_kind(fb) || md_bond_origin(fa) != md_bond_origin(fb)) return false;
                 // An order perceived is the chemistry's, of the structure's atoms, not part of it
                 const bool perceived = (fa & MD_BOND_FLAG_ORDER_PERCEIVED) || (fb & MD_BOND_FLAG_ORDER_PERCEIVED);

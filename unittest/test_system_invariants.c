@@ -100,7 +100,10 @@ UTEST(system_invariants, copy) {
     ASSERT_TRUE(md_system_infer(&sys, &state, NULL));
     expect_valid_system(utest_result, __FILE__, __LINE__, &core);
     EXPECT_EQ(sys.bond.count, core.bond.count);
-    EXPECT_EQ(0, memcmp(sys.bond.pairs, core.bond.pairs, sys.bond.count * sizeof(md_atom_pair_t)));
+    for (size_t b = 0; b < sys.bond.count; ++b) {
+        const md_atom_pair_t p = md_bond_pair(&sys.bond, (md_bond_idx_t)b), q = md_bond_pair(&core.bond, (md_bond_idx_t)b);
+        if (p.idx[0] != q.idx[0] || p.idx[1] != q.idx[1]) { EXPECT_TRUE(false); break; }
+    }
     EXPECT_EQ(0, memcmp(sys.residue.flags, core.residue.flags, sys.residue.count * sizeof(md_residue_flags_t)));
     EXPECT_EQ(sys.part.count, core.part.count);
     EXPECT_EQ(md_system_molecule_count(&sys), md_system_molecule_count(&core));

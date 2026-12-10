@@ -157,7 +157,7 @@ bool md_contact_pairs_init(md_contact_pairs_t* p, const md_contact_pairs_desc_t*
         md_memcpy(p->label, desc->particle_label, sizeof(uint32_t) * p->num_atoms);
     }
 
-    if (desc->exclude_bonds > 0 && sys->bond.conn.offset && p->num_atoms) {
+    if (desc->exclude_bonds > 0 && md_bond_has_conn(&sys->bond) && p->num_atoms) {
         md_temp_scope_t temp = md_temp_begin_avoid(alloc);
         uint8_t* is_member = md_alloc(md_temp_allocator(temp), p->num_atoms);
         md_memset(is_member, 0, p->num_atoms);
@@ -357,7 +357,7 @@ size_t md_contact_bonded_pairs(uint64_t** out, const md_bitset_t* group_a, size_
     const uint32_t limit = MD_MIN(max_bonds, 254) + 1;
     md_array(uint32_t) queue = 0;
     md_array(uint64_t) keys = 0;
-    const bool have_bonds = sys->bond.conn.offset != NULL;
+    const bool have_bonds = md_bond_has_conn(&sys->bond);
     for (size_t g = 0; g < num_a; ++g) {
         md_array_shrink(queue, 0);
         md_bitset_iter_t it = md_bitset_iter(group_a[g]);
@@ -734,10 +734,12 @@ bool md_contact_unit_adjacency_from_bonds(uint32_t** out_off, uint32_t** out_adj
 
     // Both directions of every bond joining two units
     md_array(uint64_t) edge = 0;
-    for (size_t b = 0; b < sys->bond.count && sys->bond.pairs; ++b) {
-        if (sys->bond.flags && !md_bond_is_graph(sys->bond.flags[b])) continue;  // A spring, which joins nothing
-        const int64_t x = sys->bond.pairs[b].idx[0];
-        const int64_t y = sys->bond.pairs[b].idx[1];
+    md_atom_pair_t bp;
+    md_bond_flags_t bf;
+    for (md_bond_walk_t w = md_bond_walk(&sys->bond, 0, sys->bond.count); md_bond_walk_next(&w, &bp, &bf);) {
+        if (!md_bond_is_graph(bf)) continue;  // A spring, which joins nothing
+        const int64_t x = bp.idx[0];
+        const int64_t y = bp.idx[1];
         if (x < 0 || y < 0 || (size_t)x >= N || (size_t)y >= N) continue;
         const uint32_t ux = unit_of[x];
         const uint32_t uy = unit_of[y];

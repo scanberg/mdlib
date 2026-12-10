@@ -95,7 +95,7 @@ static const char metal_site_pdb[] =
 static bool has_bond(const md_system_t* sys, int a, int b, md_bond_flags_t* out_flags) {
     const md_bond_idx_t bi = md_system_bond_find(sys, a, b);
     if (bi < 0) return false;
-    if (out_flags) *out_flags = sys->bond.flags[bi];
+    if (out_flags) *out_flags = md_bond_flags(&sys->bond, (md_bond_idx_t)(bi));
     return true;
 }
 
@@ -124,8 +124,9 @@ UTEST(bonds, metal_coordination) {
     EXPECT_EQ(MD_BOND_KIND_COVALENT, md_bond_kind(f));
 
     // A bond between a metal and a non-metal is coordination whatever its origin: the Mg-O bond as a topology gives it
+    md_system_bonds_make_explicit(&sys);    // Changed by hand: explicit (md_bond_data_t, COMPACT)
     for (size_t b = 0; b < sys.bond.count; ++b) {
-        sys.bond.flags[b] = md_bond_flags_set_origin(MD_BOND_FLAG_NONE, MD_BOND_ORIGIN_TOPOLOGY);
+        sys.bond.explicit_flags[b] = md_bond_flags_set_origin(MD_BOND_FLAG_NONE, MD_BOND_ORIGIN_TOPOLOGY);
     }
     EXPECT_EQ(1, (int)md_system_infer_coordination(&sys));
     ASSERT_TRUE(has_bond(&sys, 2, 4, &f));
@@ -211,8 +212,8 @@ UTEST(bonds, reinference_keeps_removed_bonds) {
     ASSERT_TRUE(md_system_infer(&sys, &st, NULL));
     const size_t inferred = sys.bond.count;
     ASSERT_GT(inferred, (size_t)0);
-    const md_atom_pair_t pair = sys.bond.pairs[0];
-    const md_bond_flags_t flags = sys.bond.flags[0];
+    const md_atom_pair_t pair = md_bond_pair(&sys.bond, (md_bond_idx_t)(0));
+    const md_bond_flags_t flags = md_bond_flags(&sys.bond, (md_bond_idx_t)(0));
     ASSERT_EQ(MD_BOND_ORIGIN_INFERRED, md_bond_origin(flags));
 
     EXPECT_TRUE(md_system_bond_remove(&sys, pair.idx[0], pair.idx[1], flags));
@@ -251,10 +252,10 @@ UTEST(bonds, reinference_keeps_removed_bonds) {
 // everything derived from it never sees them, and inserting, removing and inferring bonds keeps both ranges, of the
 // bonds given and of the bonds
 static void expect_ranges(int* utest_result, const md_bond_data_t* bond) {
-    for (size_t i = 0; i < bond->count; ++i) EXPECT_FALSE(md_bond_is_interaction(bond->flags[i]));
-    for (size_t i = bond->count; i < bond->count + bond->interaction_count; ++i) EXPECT_TRUE(md_bond_is_interaction(bond->flags[i]));
-    EXPECT_EQ(bond->count + bond->interaction_count, md_array_size(bond->pairs));
-    EXPECT_EQ(bond->count + bond->interaction_count, md_array_size(bond->flags));
+    for (size_t i = 0; i < bond->count; ++i) EXPECT_FALSE(md_bond_is_interaction(md_bond_flags(bond, (md_bond_idx_t)(i))));
+    for (size_t i = bond->count; i < bond->count + bond->interaction_count; ++i) EXPECT_TRUE(md_bond_is_interaction(md_bond_flags(bond, (md_bond_idx_t)(i))));
+    EXPECT_EQ(bond->count + bond->interaction_count - bond->compact_count, md_array_size(bond->explicit_pairs));
+    EXPECT_EQ(bond->count + bond->interaction_count - bond->compact_count, md_array_size(bond->explicit_flags));
 }
 
 UTEST(bonds, interaction_range) {
@@ -309,8 +310,8 @@ UTEST(bonds, interaction_range) {
     EXPECT_TRUE(has_bond(&sys, 2, n - 3, NULL));
 
     // A pair the user marks an interaction is not given a covalent bond by inference as well
-    const md_atom_pair_t covalent = sys.bond.pairs[0];
-    ASSERT_EQ(MD_BOND_ORIGIN_INFERRED, md_bond_origin(sys.bond.flags[0]));
+    const md_atom_pair_t covalent = md_bond_pair(&sys.bond, (md_bond_idx_t)(0));
+    ASSERT_EQ(MD_BOND_ORIGIN_INFERRED, md_bond_origin(md_bond_flags(&sys.bond, (md_bond_idx_t)(0))));
     EXPECT_TRUE(md_system_bond_insert(&sys, covalent.idx[0], covalent.idx[1], hbond));
     EXPECT_EQ(3, (int)edits_of(&sys, true, false));
     ASSERT_TRUE(md_system_infer(&sys, &st, NULL));
@@ -343,15 +344,16 @@ UTEST(bonds, kind_given_stays) {
     md_system_state_t st = { .alloc = alloc };
     ASSERT_TRUE(md_pdb_system_init_from_str(&sys, &st, md_str_from_cstr(metal_site_pdb), NULL));
     ASSERT_TRUE(md_system_infer(&sys, &st, NULL));
+    md_system_bonds_make_explicit(&sys);    // Changed by hand: explicit (md_bond_data_t, COMPACT)
     const md_bond_idx_t b = md_system_bond_find(&sys, 2, 4);
     ASSERT_GE(b, 0);
-    sys.bond.flags[b] = md_bond_flags_set_origin(MD_BOND_FLAG_KIND_GIVEN, MD_BOND_ORIGIN_USER);
+    sys.bond.explicit_flags[b] = md_bond_flags_set_origin(MD_BOND_FLAG_KIND_GIVEN, MD_BOND_ORIGIN_USER);
     EXPECT_EQ(0, (int)md_system_infer_coordination(&sys));
-    EXPECT_EQ(MD_BOND_KIND_COVALENT, md_bond_kind(sys.bond.flags[b]));
+    EXPECT_EQ(MD_BOND_KIND_COVALENT, md_bond_kind(md_bond_flags(&sys.bond, (md_bond_idx_t)(b))));
     // Without it, the kind is perceived
-    sys.bond.flags[b] = md_bond_flags_set_origin(MD_BOND_FLAG_NONE, MD_BOND_ORIGIN_USER);
+    sys.bond.explicit_flags[b] = md_bond_flags_set_origin(MD_BOND_FLAG_NONE, MD_BOND_ORIGIN_USER);
     EXPECT_EQ(1, (int)md_system_infer_coordination(&sys));
-    EXPECT_EQ(MD_BOND_KIND_COORDINATE, md_bond_kind(sys.bond.flags[b]));
+    EXPECT_EQ(MD_BOND_KIND_COORDINATE, md_bond_kind(md_bond_flags(&sys.bond, (md_bond_idx_t)(b))));
     md_vm_arena_destroy(alloc);
 }
 
@@ -512,7 +514,8 @@ UTEST(bonds, delta_proton_transfer) {
     EXPECT_EQ(0, (int)d.num_formed);
 
     // A bond of an origin which is not breakable stays
-    f.sys.bond.flags[oh] = md_bond_flags_set_origin(f.sys.bond.flags[oh], MD_BOND_ORIGIN_TOPOLOGY);
+    md_system_bonds_make_explicit(&f.sys);  // Changed by hand: explicit (md_bond_data_t, COMPACT)
+    f.sys.bond.explicit_flags[oh] = md_bond_flags_set_origin(f.sys.bond.explicit_flags[oh], MD_BOND_ORIGIN_TOPOLOGY);
     ASSERT_TRUE(md_bond_delta_compute(&d, &f.sys, &f.st, &delta_default, f.alloc));
     EXPECT_TRUE(md_bitset_empty(d.broken));
     EXPECT_TRUE(delta_has_formed(&d, 1, 3));
@@ -608,7 +611,7 @@ static const crystal_site_t fcc_cu[] = { {"Cu", 0, 0, 0}, {"Cu", 0.5f, 0.5f, 0},
 
 static size_t count_kind(const md_system_t* sys, md_bond_kind_t kind) {
     size_t n = 0;
-    for (size_t i = 0; i < sys->bond.count; ++i) n += md_bond_kind(sys->bond.flags[i]) == kind;
+    for (size_t i = 0; i < sys->bond.count; ++i) n += md_bond_kind(md_bond_flags(&sys->bond, (md_bond_idx_t)(i))) == kind;
     return n;
 }
 
@@ -763,9 +766,9 @@ UTEST(bonds, metallic_slab) {
     EXPECT_EQ(15, (int)(sys.bond.count - count_kind(&sys, MD_BOND_KIND_METALLIC)));
     size_t c_br = 0;
     for (size_t b = 0; b < sys.bond.count; ++b) {
-        if (md_bond_kind(sys.bond.flags[b]) == MD_BOND_KIND_METALLIC) continue;
-        const int za = md_atom_atomic_number(&sys.atom, sys.bond.pairs[b].idx[0]);
-        const int zb = md_atom_atomic_number(&sys.atom, sys.bond.pairs[b].idx[1]);
+        if (md_bond_kind(md_bond_flags(&sys.bond, (md_bond_idx_t)(b))) == MD_BOND_KIND_METALLIC) continue;
+        const int za = md_atom_atomic_number(&sys.atom, md_bond_pair(&sys.bond, (md_bond_idx_t)(b)).idx[0]);
+        const int zb = md_atom_atomic_number(&sys.atom, md_bond_pair(&sys.bond, (md_bond_idx_t)(b)).idx[1]);
         EXPECT_TRUE(za != 79 && zb != 79);
         c_br += (za == 6 && zb == 35) || (za == 35 && zb == 6);
     }
@@ -817,9 +820,9 @@ UTEST(bonds, metallic_slab_trajectory) {
     // No bond of the graph touches the gold; the molecules have theirs, the C-Br among them
     size_t c_br = 0;
     for (size_t b = 0; b < sys.bond.count; ++b) {
-        const int za = md_atom_atomic_number(&sys.atom, sys.bond.pairs[b].idx[0]);
-        const int zb = md_atom_atomic_number(&sys.atom, sys.bond.pairs[b].idx[1]);
-        if (md_bond_kind(sys.bond.flags[b]) == MD_BOND_KIND_METALLIC) {
+        const int za = md_atom_atomic_number(&sys.atom, md_bond_pair(&sys.bond, (md_bond_idx_t)(b)).idx[0]);
+        const int zb = md_atom_atomic_number(&sys.atom, md_bond_pair(&sys.bond, (md_bond_idx_t)(b)).idx[1]);
+        if (md_bond_kind(md_bond_flags(&sys.bond, (md_bond_idx_t)(b))) == MD_BOND_KIND_METALLIC) {
             EXPECT_TRUE(za == 79 && zb == 79);
             continue;
         }
@@ -840,8 +843,8 @@ UTEST(bonds, metallic_slab_trajectory) {
     const size_t num_metallic = count_kind(&sys, MD_BOND_KIND_METALLIC);
     EXPECT_GE(num_metallic, within);
     for (size_t b = 0; b < sys.bond.count; ++b) {
-        if (md_bond_kind(sys.bond.flags[b]) != MD_BOND_KIND_METALLIC) continue;
-        EXPECT_LT(md_float3_distance(st.xyz[sys.bond.pairs[b].idx[0]], st.xyz[sys.bond.pairs[b].idx[1]]), 3.45f);
+        if (md_bond_kind(md_bond_flags(&sys.bond, (md_bond_idx_t)(b))) != MD_BOND_KIND_METALLIC) continue;
+        EXPECT_LT(md_float3_distance(st.xyz[md_bond_pair(&sys.bond, (md_bond_idx_t)(b)).idx[0]], st.xyz[md_bond_pair(&sys.bond, (md_bond_idx_t)(b)).idx[1]]), 3.45f);
     }
 
     // No ring of gold, and the molecules are two structures of their own
@@ -912,8 +915,11 @@ UTEST(bonds, metallic_slab_trajectory) {
 
 static bool bonds_threads_same(const md_system_t* a, const md_system_t* b) {
     if (a->bond.count != b->bond.count) return false;
-    if (memcmp(a->bond.pairs, b->bond.pairs, a->bond.count * sizeof(md_atom_pair_t)) != 0) return false;
-    if (memcmp(a->bond.flags, b->bond.flags, a->bond.count * sizeof(md_bond_flags_t)) != 0) return false;
+    for (size_t i = 0; i < a->bond.count; ++i) {
+        const md_atom_pair_t p = md_bond_pair(&a->bond, (md_bond_idx_t)i), q = md_bond_pair(&b->bond, (md_bond_idx_t)i);
+        if (p.idx[0] != q.idx[0] || p.idx[1] != q.idx[1]) return false;
+        if (md_bond_flags(&a->bond, (md_bond_idx_t)i) != md_bond_flags(&b->bond, (md_bond_idx_t)i)) return false;
+    }
     if (memcmp(a->atom.flags, b->atom.flags, a->atom.count * sizeof(md_atom_flags_t)) != 0) return false;
     if (md_array_size(a->ring.rings) != md_array_size(b->ring.rings)) return false;
     return md_system_molecule_count(a) == md_system_molecule_count(b) && a->part.count == b->part.count;
@@ -1045,11 +1051,11 @@ UTEST(bonds, infer_bonds_replaces_only_inferred) {
     // The four given bonds in their order, then the inferred 0-1 and 2-3 (1-2 is given): the most stable first
     ASSERT_EQ(sys.bond.count, 6u);
     for (size_t i = 0; i < 4; ++i) {
-        EXPECT_EQ(sys.bond.pairs[i].idx[0], kept_pairs[i].idx[0]);
-        EXPECT_EQ(sys.bond.pairs[i].idx[1], kept_pairs[i].idx[1]);
-        EXPECT_EQ((int)sys.bond.flags[i], (int)kept_flags[i]);
+        EXPECT_EQ(md_bond_pair(&sys.bond, (md_bond_idx_t)(i)).idx[0], kept_pairs[i].idx[0]);
+        EXPECT_EQ(md_bond_pair(&sys.bond, (md_bond_idx_t)(i)).idx[1], kept_pairs[i].idx[1]);
+        EXPECT_EQ((int)md_bond_flags(&sys.bond, (md_bond_idx_t)(i)), (int)kept_flags[i]);
     }
-    for (size_t i = 4; i < 6; ++i) EXPECT_EQ(MD_BOND_ORIGIN_INFERRED, md_bond_origin(sys.bond.flags[i]));
+    for (size_t i = 4; i < 6; ++i) EXPECT_EQ(MD_BOND_ORIGIN_INFERRED, md_bond_origin(md_bond_flags(&sys.bond, (md_bond_idx_t)(i))));
 
     // Atoms whose bonds are given complete get none inferred between them: of 0, 1, 2 the inferred 0-1 goes
     const uint8_t complete[5] = {1, 1, 1, 0, 0};
@@ -1071,11 +1077,11 @@ UTEST(bonds, infer_bonds_replaces_only_inferred) {
     ASSERT_EQ(4u, edited.count);
     const md_atom_pair_t edited_pairs[] = {{{0, 4}}, {{2, 4}}, {{0, 1}}, {{2, 1}}};
     for (size_t i = 0; i < 4; ++i) {
-        EXPECT_EQ(edited.pairs[i].idx[0], edited_pairs[i].idx[0]);
-        EXPECT_EQ(edited.pairs[i].idx[1], edited_pairs[i].idx[1]);
-        EXPECT_FALSE(edited.flags[i] & MD_BOND_FLAG_INACTIVE);
+        EXPECT_EQ(edited.explicit_pairs[i].idx[0], edited_pairs[i].idx[0]);
+        EXPECT_EQ(edited.explicit_pairs[i].idx[1], edited_pairs[i].idx[1]);
+        EXPECT_FALSE(edited.explicit_flags[i] & MD_BOND_FLAG_INACTIVE);
     }
-    EXPECT_EQ((int)user, (int)edited.flags[3]);
+    EXPECT_EQ((int)user, (int)edited.explicit_flags[3]);
 
     // No coordinates: nothing is inferred, the bonds given are still there
     md_system_state_t empty = { .num_atoms = 5 };
@@ -1112,22 +1118,22 @@ UTEST(bonds, indices_by_stability) {
     ASSERT_EQ(1u, a.interaction_count);
     // The given first, in their order, whatever is inferred
     for (size_t i = 0; i < 2; ++i) {
-        EXPECT_EQ(a.pairs[i].idx[0], given.pairs[i].idx[0]);
-        EXPECT_EQ(b.pairs[i].idx[0], given.pairs[i].idx[0]);
+        EXPECT_EQ(a.explicit_pairs[i].idx[0], given.pairs[i].idx[0]);
+        EXPECT_EQ(b.explicit_pairs[i].idx[0], given.pairs[i].idx[0]);
     }
-    EXPECT_EQ(MD_BOND_ORIGIN_INFERRED, md_bond_origin(a.flags[2]));
-    EXPECT_EQ(14, a.pairs[a.count].idx[0]);
+    EXPECT_EQ(MD_BOND_ORIGIN_INFERRED, md_bond_origin(a.explicit_flags[2]));
+    EXPECT_EQ(14, a.explicit_pairs[a.count].idx[0]);
 
     // A bond added: the given and the inferred keep their indices; the interactions move on by one
     md_bond_list_push(&edits, 16, 17, user, alloc);
     md_bond_merge(&c, &given, &edits, &inferred_a, NULL, n, alloc);
     ASSERT_EQ(a.count + 1, c.count);
     for (size_t i = 0; i < a.count; ++i) {
-        EXPECT_EQ(a.pairs[i].idx[0], c.pairs[i].idx[0]);
-        EXPECT_EQ(a.pairs[i].idx[1], c.pairs[i].idx[1]);
+        EXPECT_EQ(a.explicit_pairs[i].idx[0], c.explicit_pairs[i].idx[0]);
+        EXPECT_EQ(a.explicit_pairs[i].idx[1], c.explicit_pairs[i].idx[1]);
     }
-    EXPECT_EQ(16, c.pairs[a.count].idx[0]);
-    EXPECT_EQ(14, c.pairs[c.count].idx[0]);
+    EXPECT_EQ(16, c.explicit_pairs[a.count].idx[0]);
+    EXPECT_EQ(14, c.explicit_pairs[c.count].idx[0]);
     md_arena_allocator_destroy(alloc);
 }
 
@@ -1178,4 +1184,85 @@ UTEST(bonds, user_bonds_apart_from_given) {
     EXPECT_EQ(MD_BOND_ORIGIN_USER, md_bond_origin(md_system_bond_flags(&sys, back)));
     md_system_free(&sys);
     md_arena_allocator_destroy(alloc);
+}
+
+// Bonds held compact (md_bond_data_t, COMPACT) read as their expanded arrays do, through every accessor: md_bond_pair,
+// md_bond_flags, md_bond_walk, md_bond_get and the connectivity of md_bond_iter
+static void compact_agrees(int* utest_result, const md_bond_data_t* bd, size_t N) {
+    md_allocator_i* heap = md_get_heap_allocator();
+    md_bond_data_t x = {0};
+    md_bond_data_expand(&x, bd, N, heap);
+    const size_t total = bd->count + bd->interaction_count;
+    md_atom_pair_t* pairs = md_alloc(heap, (total + 1) * sizeof(md_atom_pair_t));
+    md_bond_flags_t* flags = md_alloc(heap, (total + 1) * sizeof(md_bond_flags_t));
+    md_bond_get(pairs, flags, bd, 0, total);
+    int bad = 0;
+    md_atom_pair_t wp;
+    md_bond_flags_t wf;
+    for (md_bond_walk_t w = md_bond_walk(bd, 0, total); md_bond_walk_next(&w, &wp, &wf);) {
+        const size_t i = w.idx - 1;
+        const md_atom_pair_t p = md_bond_pair(bd, (md_bond_idx_t)i);
+        bad += p.idx[0] != x.explicit_pairs[i].idx[0] || p.idx[1] != x.explicit_pairs[i].idx[1];
+        bad += md_bond_flags(bd, (md_bond_idx_t)i) != x.explicit_flags[i];
+        bad += wp.idx[0] != p.idx[0] || wp.idx[1] != p.idx[1] || wf != x.explicit_flags[i];
+        bad += pairs[i].idx[0] != p.idx[0] || pairs[i].idx[1] != p.idx[1] || flags[i] != wf;
+    }
+    for (size_t a = 0; a < N; ++a) {
+        md_bond_iter_t c = md_bond_iter(bd, a), e = md_bond_iter(&x, a);
+        bad += (c.end_idx - c.i) != (e.end_idx - e.i);
+        for (; md_bond_iter_has_next(&c) && md_bond_iter_has_next(&e); md_bond_iter_next(&c), md_bond_iter_next(&e)) {
+            bad += md_bond_iter_atom_index(&c) != md_bond_iter_atom_index(&e);
+            bad += md_bond_iter_bond_index(&c) != md_bond_iter_bond_index(&e);
+            bad += md_bond_iter_bond_flags(&c) != md_bond_iter_bond_flags(&e);
+            const md_atom_pair_t p = md_bond_pair(bd, md_bond_iter_bond_index(&c));
+            bad += !((p.idx[0] == (int32_t)a && p.idx[1] == md_bond_iter_atom_index(&c)) || (p.idx[1] == (int32_t)a && p.idx[0] == md_bond_iter_atom_index(&c)));
+        }
+    }
+    EXPECT_EQ(0, bad);
+    md_bond_data_free(&x, heap);
+    md_free(heap, pairs, (total + 1) * sizeof(md_atom_pair_t));
+    md_free(heap, flags, (total + 1) * sizeof(md_bond_flags_t));
+}
+
+UTEST(bonds, compact_reads_as_explicit) {
+    md_allocator_i* alloc = md_vm_arena_create(MD_GIGABYTES(1));
+    {
+        // Chains of amyloid and their ligands, inferred: compact, a template per structure, fewer than the molecules
+        md_system_t sys = { .alloc = alloc };
+        md_system_state_t st = { .alloc = alloc };
+        ASSERT_TRUE(md_gro_system_init_from_file(&sys, &st, MD_STR_LIT(MD_UNITTEST_DATA_DIR "/centered.gro"), NULL));
+        ASSERT_TRUE(md_system_infer(&sys, &st, NULL));
+        ASSERT_TRUE(md_bond_data_compact(&sys.bond));
+        EXPECT_LT(sys.bond.tmpl_count, md_system_molecule_count(&sys));
+        EXPECT_GT(sys.bond.compact_count, 0u);
+        compact_agrees(utest_result, &sys.bond, sys.atom.count);
+        EXPECT_TRUE(md_system_molecule_structures_valid(&sys));
+        md_system_free(&sys);
+    }
+    {
+        // Three chains of four, the last with a bond given the other way round: the same structure, but a template
+        // of its own, so that the bonds read as they were given
+        md_system_t sys = { .alloc = alloc };
+        sys.atom.count = 12;
+        md_allocator_i* dalloc = md_system_derived_alloc(&sys);
+        const md_atom_pair_t pairs[] = { {{0, 1}}, {{1, 2}}, {{2, 3}}, {{4, 5}}, {{5, 6}}, {{6, 7}}, {{8, 9}}, {{10, 9}}, {{10, 11}} };
+        for (size_t b = 0; b < MD_COUNTOF(pairs); ++b) {
+            md_array_push(sys.bond.explicit_pairs, pairs[b], dalloc);
+            md_array_push(sys.bond.explicit_flags, MD_BOND_FLAG_NONE, dalloc);
+        }
+        sys.bond.count = MD_COUNTOF(pairs);
+        md_bond_build_connectivity(&sys.bond, sys.atom.count, dalloc);
+        ASSERT_TRUE(test_infer_molecules(&sys));
+        ASSERT_EQ(3u, md_system_molecule_count(&sys));
+        md_bond_data_t c = {0};
+        ASSERT_TRUE(md_bond_compact(&c, &sys.bond, &sys.molecule, sys.atom.count, dalloc));
+        EXPECT_EQ(2u, c.tmpl_count);
+        EXPECT_EQ(9u, c.compact_count);
+        compact_agrees(utest_result, &c, sys.atom.count);
+        const md_atom_pair_t p = md_bond_pair(&c, md_bond_find(&c, 9, 10));
+        EXPECT_EQ(10, p.idx[0]);
+        EXPECT_EQ(9, p.idx[1]);
+        md_system_free(&sys);
+    }
+    md_vm_arena_destroy(alloc);
 }

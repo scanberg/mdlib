@@ -288,8 +288,8 @@ static bool lipid_system_from_smiles_residues(md_system_t* sys, const char* cons
     }
     for (size_t b = 0; b < g.num_bonds && bonds; ++b) {
         md_atom_pair_t p = { .idx = { (int32_t)g.bonds[b].a, (int32_t)g.bonds[b].b } };
-        md_array_push(sys->bond.pairs, p, alloc);
-        md_array_push(sys->bond.flags, md_bond_flags_set_origin(MD_BOND_FLAG_NONE, MD_BOND_ORIGIN_TOPOLOGY), alloc);
+        md_array_push(sys->bond.explicit_pairs, p, alloc);
+        md_array_push(sys->bond.explicit_flags, md_bond_flags_set_origin(MD_BOND_FLAG_NONE, MD_BOND_ORIGIN_TOPOLOGY), alloc);
         sys->bond.count += 1;
     }
     md_bond_build_connectivity(&sys->bond, n, alloc);

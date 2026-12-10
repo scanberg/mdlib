@@ -370,8 +370,11 @@ void md_ring_infer_from_bonds(md_ring_data_t* out_rings, const md_bond_data_t* b
     MD_ASSERT(out_rings && alloc);
     MD_ASSERT(bond);
     md_ring_data_clear(out_rings);
-    if (num_atoms == 0 || bond->count == 0 || !bond->conn.offset) return;
+    if (num_atoms == 0 || bond->count == 0 || !md_bond_has_conn(bond)) return;
     md_temp_scope_t temp = md_temp_begin_avoid(alloc);
+    md_bond_data_t explicit_bond;           // Compact bonds (md_bond_data_t, COMPACT) read as arrays
+    md_bond_data_expand(&explicit_bond, bond, num_atoms, md_temp_allocator(temp));
+    bond = &explicit_bond;
     find_rings(out_rings, bond, num_atoms, NULL, alloc, temp);
     md_temp_end(temp);
 }
@@ -531,7 +534,7 @@ static void ring_flags(md_ring_data_t* rings, const md_system_t* sys) {
     const size_t num_rings = md_ring_data_count(rings);
     if (num_rings == 0) return;
     for (size_t r = 0; r < num_rings; ++r) rings->rings[r].flags = 0;
-    if (!sys->bond.conn.offset || !sys->bond.flags) return;
+    if (!sys->bond.explicit_conn.offset || !sys->bond.explicit_flags) return;
 
     // Bonds in more than one ring make those rings fused
     md_temp_scope_t temp = md_temp_begin_avoid(sys->alloc);
@@ -558,7 +561,7 @@ static void ring_flags(md_ring_data_t* rings, const md_system_t* sys) {
                 aromatic = false;
                 continue;
             }
-            aromatic &= (sys->bond.flags[b] & MD_BOND_FLAG_AROMATIC) != 0;
+            aromatic &= (sys->bond.explicit_flags[b] & MD_BOND_FLAG_AROMATIC) != 0;
             if (bond_rings[b] > 1) flags |= MD_RING_FLAG_FUSED;
         }
         if (aromatic) flags |= MD_RING_FLAG_AROMATIC;
@@ -603,6 +606,7 @@ static void ring_flags(md_ring_data_t* rings, const md_system_t* sys) {
 
 void md_system_infer_ring_flags(md_system_t* sys) {
     MD_ASSERT(sys);
+    md_system_bonds_make_explicit(sys);     // A step of the inference, on bonds explicit (md_bond_compact)
     ring_flags(&sys->ring, sys);
 }
 

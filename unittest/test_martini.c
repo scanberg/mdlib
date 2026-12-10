@@ -252,8 +252,8 @@ static bool pair_in(const int (*pairs)[2], size_t num_pairs, int a, int b) {
 // Every inferred bond is one of the topology's, and the topology's bonds it leaves out are those named
 static void check_bonds_against_topology(int* utest_result, const md_system_t* sys, const int (*topology)[2], size_t num_topology, const int (*missing)[2], size_t num_missing) {
     for (size_t i = 0; i < sys->bond.count; ++i) {
-        const int a = sys->bond.pairs[i].idx[0];
-        const int b = sys->bond.pairs[i].idx[1];
+        const int a = md_bond_pair(&sys->bond, (md_bond_idx_t)(i)).idx[0];
+        const int b = md_bond_pair(&sys->bond, (md_bond_idx_t)(i)).idx[1];
         EXPECT_TRUE_MSG(pair_in(topology, num_topology, a, b), "a bond the topology does not have");
     }
     for (size_t i = 0; i < num_topology; ++i) {
@@ -297,8 +297,8 @@ UTEST(martini, martini3_peptide_bonds) {
         check_bonds_against_topology(utest_result, &sys, (const int (*)[2])topology, MD_COUNTOF(topology), NULL, 0);
         EXPECT_EQ(MD_COUNTOF(topology), sys.bond.count);
         for (size_t i = 0; i < sys.bond.count; ++i) {
-            const bool vsite = pair_in((const int (*)[2])topology + MD_COUNTOF(martini3_peptide_topology), 1, sys.bond.pairs[i].idx[0], sys.bond.pairs[i].idx[1]);
-            EXPECT_EQ(vsite ? MD_BOND_ORIGIN_INFERRED : MD_BOND_ORIGIN_FILE, md_bond_origin(sys.bond.flags[i]));
+            const bool vsite = pair_in((const int (*)[2])topology + MD_COUNTOF(martini3_peptide_topology), 1, md_bond_pair(&sys.bond, (md_bond_idx_t)(i)).idx[0], md_bond_pair(&sys.bond, (md_bond_idx_t)(i)).idx[1]);
+            EXPECT_EQ(vsite ? MD_BOND_ORIGIN_INFERRED : MD_BOND_ORIGIN_FILE, md_bond_origin(md_bond_flags(&sys.bond, (md_bond_idx_t)(i))));
         }
     }
     md_vm_arena_destroy(alloc);
@@ -660,10 +660,10 @@ UTEST(martini, martini_reference_systems) {
 
         size_t missing = 0, extra = 0;
         for (size_t b = 0; b < top.bond.count; ++b) {
-            missing += md_bond_find(&gro.bond, top.bond.pairs[b].idx[0], top.bond.pairs[b].idx[1]) == -1;
+            missing += md_bond_find(&gro.bond, md_bond_pair(&top.bond, (md_bond_idx_t)(b)).idx[0], md_bond_pair(&top.bond, (md_bond_idx_t)(b)).idx[1]) == -1;
         }
         for (size_t b = 0; b < gro.bond.count; ++b) {
-            extra += md_bond_find(&top.bond, gro.bond.pairs[b].idx[0], gro.bond.pairs[b].idx[1]) == -1;
+            extra += md_bond_find(&top.bond, md_bond_pair(&gro.bond, (md_bond_idx_t)(b)).idx[0], md_bond_pair(&gro.bond, (md_bond_idx_t)(b)).idx[1]) == -1;
         }
         EXPECT_EQ_MSG((size_t)0, missing, names[n]);
         EXPECT_EQ_MSG((size_t)0, extra, names[n]);

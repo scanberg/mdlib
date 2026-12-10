@@ -395,7 +395,8 @@ UTEST(filter, bonds) {
         { MD_BOND_KIND_ELASTIC, "bond(kind='elastic')" }, { MD_BOND_KIND_METALLIC, "bond(kind='metallic')" },
     };
     for (size_t k = 0; k < MD_COUNTOF(outside); ++k) {
-        sys.bond.flags[cu] = md_bond_flags_set_kind(sys.bond.flags[cu], outside[k].kind);
+        md_system_bonds_make_explicit(&sys);    // Changed by hand: explicit (md_bond_data_t, COMPACT)
+        sys.bond.explicit_flags[cu] = md_bond_flags_set_kind(sys.bond.explicit_flags[cu], outside[k].kind);
         md_system_bond_build_connectivity(&sys);
         res = md_filter_bonds(&pairs, MD_STR_LIT(""), &fctx, alloc);
         EXPECT_TRUE(res.success);

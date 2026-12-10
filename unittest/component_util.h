@@ -104,8 +104,8 @@ static inline void build_component(md_system_t* sys, md_system_state_t* st, int*
             const ref_bond_t* r = &c->bond[b];
             if (map[r->i] < 0 || map[r->j] < 0) continue;
             md_atom_pair_t p = { .idx = { map[r->i], map[r->j] } };
-            md_array_push(sys->bond.pairs, p, alloc);
-            md_array_push(sys->bond.flags, md_bond_flags_set_origin(MD_BOND_FLAG_NONE, MD_BOND_ORIGIN_TOPOLOGY), alloc);
+            md_array_push(sys->bond.explicit_pairs, p, alloc);
+            md_array_push(sys->bond.explicit_flags, md_bond_flags_set_origin(MD_BOND_FLAG_NONE, MD_BOND_ORIGIN_TOPOLOGY), alloc);
             sys->bond.count += 1;
         }
         md_bond_build_connectivity(&sys->bond, n, alloc);

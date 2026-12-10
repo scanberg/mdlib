@@ -805,7 +805,7 @@ static inline uint64_t frag_bond_bits(md_bond_flags_t bf) {
 static bool frag_same_as(const md_system_t* sys, size_t m, size_t p, const int32_t* atom_res, const uint8_t* res_rk, const uint8_t* metallic, const uint8_t* lipid_tail) {
     const md_molecule_data_t* mol = &sys->molecule;
     const uint32_t mb = mol->offset[m], pb = mol->offset[p], n = mol->offset[m + 1] - mb;
-    const uint32_t* off = sys->bond.conn.offset;
+    const uint32_t* off = sys->bond.explicit_conn.offset;
     const md_atom_flags_t* flags = sys->atom.flags;
     const int8_t*  charge = sys->atom.formal_charge;
     const uint8_t* hcount = sys->atom.hydrogen_count;
@@ -822,7 +822,7 @@ static bool frag_same_as(const md_system_t* sys, size_t m, size_t p, const int32
         if (lipid_tail && lipid_tail[a] != lipid_tail[b]) return false;
         const uint32_t ao = off[a], bo = off[b];
         for (uint32_t j = 0; j < off[a + 1] - ao; ++j) {
-            const md_bond_flags_t fa = sys->bond.flags[sys->bond.conn.bond_idx[ao + j]], fb = sys->bond.flags[sys->bond.conn.bond_idx[bo + j]];
+            const md_bond_flags_t fa = sys->bond.explicit_flags[sys->bond.explicit_conn.bond_idx[ao + j]], fb = sys->bond.explicit_flags[sys->bond.explicit_conn.bond_idx[bo + j]];
             if (md_bond_kind(fa) == MD_BOND_KIND_COVALENT && frag_bond_bits(fa) != frag_bond_bits(fb)) return false;
         }
     }
@@ -932,8 +932,12 @@ bool md_system_infer_fragments(md_system_t* sys) {
     }
     md_fragment_data_free(&sys->fragment, alloc);
     md_fragment_data_t* out = &sys->fragment;
+    // Compact bonds (md_bond_data_t, COMPACT) as well: explicit in temporary memory while the fragments are found
+    const md_bond_data_t compact_bond = sys->bond;
+    const bool bonds_compact = md_bond_data_compact(&compact_bond);
+    if (bonds_compact) md_bond_data_expand(&sys->bond, &compact_bond, sys->atom.count, talloc);
     // The structures of the molecules (STRUCTURES), which the fragments change nothing of
-    const bool structures = sys->bond.conn.offset && md_system_molecule_structures_valid(sys);
+    const bool structures = md_bond_has_conn(&sys->bond) && md_system_molecule_structures_valid(sys);
     md_system_topology_changed(sys);
     if (structures) sys->molecule.topology_version = sys->topology_version;
 
@@ -941,6 +945,7 @@ bool md_system_infer_fragments(md_system_t* sys) {
     const size_t num_mols = mol->count;
     const size_t num_atoms = sys->atom.count;
     if (num_mols == 0 || !mol->offset || !(mol->atom_slot || md_molecule_data_compact(mol)) || num_atoms == 0) {
+        if (bonds_compact) sys->bond = compact_bond;
         md_temp_end(temp);
         return true;
     }
@@ -1396,6 +1401,7 @@ bool md_system_infer_fragments(md_system_t* sys) {
         "library %.1f | types %.1f", num_mols, num_tmpl, out->count, md_array_size(queries), ms_encode, ms_analyse, ms_library,
         md_tick_to_milliseconds(md_tick_now() - tick));
     if (compact) sys->molecule.atom_idx = sys->molecule.parent_idx = sys->molecule.atom_slot = NULL;
+    if (bonds_compact) sys->bond = compact_bond;
     md_temp_end(temp);
     md_system_topology_changed(sys);
     if (structures) sys->molecule.topology_version = sys->topology_version;
