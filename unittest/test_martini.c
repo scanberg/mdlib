@@ -532,8 +532,8 @@ UTEST(martini, martini2_dna_strands_under_one_chain_id) {
     EXPECT_EQ(1u, md_system_chain_count(&sys));
     EXPECT_EQ(51u, md_system_chain_atom_count(&sys, 0));
     EXPECT_EQ(2u, md_system_molecule_count(&sys));
-    for (size_t i = 0; i < md_array_size(sys.molecule.atom_idx); ++i) {
-        EXPECT_TRUE(0 <= sys.molecule.atom_idx[i] && sys.molecule.atom_idx[i] < 51);
+    for (size_t i = 0; i < (size_t)sys.molecule.offset[sys.molecule.count]; ++i) {
+        EXPECT_TRUE(0 <= md_system_molecule_slot_atom(&sys, i) && md_system_molecule_slot_atom(&sys, i) < 51);
     }
     check_molecule_invariants(utest_result, &sys);
     md_vm_arena_destroy(alloc);

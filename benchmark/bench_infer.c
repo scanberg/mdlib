@@ -140,7 +140,7 @@ static uint64_t inferred_hash(const md_system_t* sys) {
     const md_molecule_data_t* m = &sys->molecule;
     h = fnv(h, &m->count, sizeof(m->count));
     if (m->count) h = fnv(h, m->offset, (m->count + 1) * sizeof(uint32_t));
-    if (m->count && m->atom_idx) h = fnv(h, m->atom_idx, na * sizeof(int32_t));
+    if (m->count && (m->atom_idx || md_molecule_data_compact(m))) { for (size_t k = 0; k < na; ++k) { const int32_t x = md_system_molecule_slot_atom(sys, k); h = fnv(h, &x, sizeof(x)); } }
     h = fnv(h, &m->structure_count, sizeof(m->structure_count));
     if (m->structure_idx) h = fnv(h, m->structure_idx, m->count * sizeof(int32_t));
     const size_t nr = md_ring_data_count(&sys->ring);

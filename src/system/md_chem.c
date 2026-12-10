@@ -1561,6 +1561,7 @@ static uint8_t residue_hydrogen_mode(const md_system_t* sys, size_t ci) {
 
 typedef struct copy_plan_t {
     const md_molecule_data_t* mol;
+    md_molecule_data_t view;    // Compact molecules (md_molecule_data_t) with their arrays made: what mol points to then
     uint8_t*  copy;             // [molecule] Takes the chemistry of its reference
     uint8_t*  res_mode;         // [residue] Its hydrogen mode, 0xFF until needed
     uint32_t* atoms;            // The atoms perceived, ascending
@@ -1576,8 +1577,17 @@ static inline uint8_t plan_res_mode(copy_plan_t* p, const md_system_t* sys, size
 // is for (its atoms all in residues, in order)
 static bool plan_copies(copy_plan_t* p, const md_system_t* sys, const md_molecule_data_t* mol, const float* q_given, md_allocator_i* temp) {
     const size_t N = sys->atom.count;
-    if (!mol || !mol->structure_idx || mol->structure_count >= mol->count || md_array_size(mol->atom_slot) != N) return false;
+    if (!mol || !mol->structure_idx || mol->structure_count >= mol->count || !mol->offset || mol->offset[mol->count] != N) return false;
+    if (!md_molecule_data_compact(mol) && md_array_size(mol->atom_slot) != N) return false;
     if (!sys->bond.conn.offset || !sys->residue.count || !sys->residue.atom_offset) return false;
+    if (md_molecule_data_compact(mol)) {
+        p->view = *mol;
+        const int32_t *atom_idx = NULL, *atom_slot = NULL;
+        md_molecule_data_expand(mol, N, &atom_idx, NULL, &atom_slot, temp);
+        p->view.atom_idx  = (int32_t*)atom_idx;
+        p->view.atom_slot = (int32_t*)atom_slot;
+        mol = &p->view;
+    }
     const uint32_t* ro = sys->residue.atom_offset;
     if (ro[0] != 0 || ro[sys->residue.count] != N) return false;
     for (size_t ci = 0; ci < sys->residue.count; ++ci) if (ro[ci] > ro[ci + 1]) return false;

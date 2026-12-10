@@ -126,8 +126,9 @@ static void need_mols(vial_sys_t* s) {
     uint32_t w = 0;
     for (uint32_t k = 0; k < s->num_mols; ++k) {
         s->mol_offset[k] = w;
+        const md_molecule_t mk = md_system_molecule(s->sys, k);
         for (uint32_t q = m->offset[k]; q < m->offset[k + 1]; ++q) {
-            const int32_t a = m->atom_idx[q];
+            const int32_t a = md_molecule_atom(&mk, q - m->offset[k]);
             if (a >= 0 && (uint32_t)a < s->num_atoms) s->mol_atoms[w++] = (uint32_t)a;
         }
         qsort(s->mol_atoms + s->mol_offset[k], w - s->mol_offset[k], sizeof(uint32_t), cmp_u32);

@@ -96,7 +96,7 @@
 //   fragment            md_fragment_idx_t: the fragments of molecule m are [frag_offset[m], frag_offset[m + 1]), in
 //                       the order of its template
 //   fragment type       md_fragment_type_idx_t: a kind and a name, with a colour
-//   local slot          An atom's position in its molecule: molecule.atom_slot[atom] - molecule.offset[m]
+//   local slot          An atom's position in its molecule: md_system_molecule_atom_slot(atom) - molecule.offset[m]
 //
 // COST
 //
@@ -151,7 +151,8 @@ typedef struct md_fragment_data_t {
 typedef struct md_fragment_atom_iter_t {
     const uint32_t* slot;               // The fragment's local slots, still to come
     const uint32_t* end;
-    const int32_t*  mol_atom;           // molecule.atom_idx from its molecule's first slot
+    const int32_t*  mol_atom;           // The atoms of its molecule's slots (md_molecule_t::atom), plus mol_base
+    int32_t         mol_base;
     md_atom_idx_t   atom;               // Current atom
 } md_fragment_atom_iter_t;
 

@@ -98,12 +98,12 @@ UTEST(hierarchy, molecule_hierarchy) {
         ASSERT_TRUE(test_infer_molecules(&sys));
 
         ASSERT_EQ(md_system_molecule_count(&sys), 1);
-        EXPECT_EQ(sys.molecule.atom_idx[0], 4);
-        EXPECT_EQ(sys.molecule.parent_idx[0], sys.molecule.atom_idx[0]); // the root is its own parent
+        EXPECT_EQ(md_system_molecule_slot_atom(&sys, 0), 4);
+        EXPECT_EQ(md_system_molecule_slot_parent(&sys, 0), md_system_molecule_slot_atom(&sys, 0)); // the root is its own parent
 
         for (size_t slot = 0; slot < 9; ++slot) {
-            const int32_t atom   = sys.molecule.atom_idx[slot];
-            const int32_t parent = sys.molecule.parent_idx[slot];
+            const int32_t atom   = md_system_molecule_slot_atom(&sys, slot);
+            const int32_t parent = md_system_molecule_slot_parent(&sys, slot);
             EXPECT_EQ(md_system_molecule_atom_slot(&sys, atom), (int32_t)slot);
             EXPECT_EQ(md_system_molecule_atom_parent(&sys, atom), parent);
             if (parent != atom) {
@@ -125,8 +125,8 @@ UTEST(hierarchy, molecule_hierarchy) {
         EXPECT_EQ(sys.molecule.offset[0], 0u);
         EXPECT_EQ(sys.molecule.offset[1], 5u);
         EXPECT_EQ(sys.molecule.offset[2], 10u);
-        EXPECT_EQ(sys.molecule.atom_idx[0], 2);
-        EXPECT_EQ(sys.molecule.atom_idx[5], 7);
+        EXPECT_EQ(md_system_molecule_slot_atom(&sys, 0), 2);
+        EXPECT_EQ(md_system_molecule_slot_atom(&sys, 5), 7);
 
         md_system_free(&sys);
     }
@@ -144,7 +144,7 @@ UTEST(hierarchy, molecule_hierarchy) {
 
         ASSERT_EQ(md_system_molecule_count(&sys), 2);
         for (size_t slot = 0; slot < 3; ++slot) {
-            EXPECT_EQ(md_system_molecule_atom_slot(&sys, sys.molecule.atom_idx[slot]), (int32_t)slot);
+            EXPECT_EQ(md_system_molecule_atom_slot(&sys, md_system_molecule_slot_atom(&sys, slot)), (int32_t)slot);
         }
 
         md_system_free(&sys);
@@ -183,7 +183,7 @@ UTEST(hierarchy, molecule_hierarchy_coarse_grained_without_bonds) {
 
     // The first chain is a path of three anchors, so the middle one is the root
     EXPECT_EQ(sys.molecule.offset[1] - sys.molecule.offset[0], 8u);
-    EXPECT_EQ(sys.molecule.atom_idx[0], 3);
+    EXPECT_EQ(md_system_molecule_slot_atom(&sys, 0), 3);
     EXPECT_EQ(md_system_molecule_atom_parent(&sys, 0), 3);
     EXPECT_EQ(md_system_molecule_atom_parent(&sys, 1), 0);
     EXPECT_EQ(md_system_molecule_atom_parent(&sys, 2), 0);
@@ -392,8 +392,8 @@ UTEST(hierarchy, molecules_hold_residues_and_chains) {
         EXPECT_EQ(md_system_molecule_count(&sys), 2u);
         EXPECT_NE(MOLECULE_OF(sys, 0), MOLECULE_OF(sys, 17));
         EXPECT_EQ(sys.molecule.offset[sys.molecule.count], 34u);
-        for (size_t s = 0; s < md_array_size(sys.molecule.atom_idx); ++s) {
-            EXPECT_TRUE(0 <= sys.molecule.atom_idx[s] && sys.molecule.atom_idx[s] < 34);
+        for (size_t s = 0; s < (size_t)sys.molecule.offset[sys.molecule.count]; ++s) {
+            EXPECT_TRUE(0 <= md_system_molecule_slot_atom(&sys, s) && md_system_molecule_slot_atom(&sys, s) < 34);
         }
         check_molecule_invariants(utest_result, &sys);
     }
@@ -1241,7 +1241,7 @@ UTEST(hierarchy, molecule_structures) {
         num_copies += 1;
         ASSERT_EQ(mol->offset[m + 1] - mol->offset[m], mol->offset[r + 1] - mol->offset[r]);
         for (uint32_t k = 0; k < mol->offset[m + 1] - mol->offset[m]; ++k) {
-            const int32_t a = mol->atom_idx[mol->offset[m] + k], b = mol->atom_idx[mol->offset[r] + k];
+            const int32_t a = md_system_molecule_slot_atom(&sys, mol->offset[m] + k), b = md_system_molecule_slot_atom(&sys, mol->offset[r] + k);
             EXPECT_EQ(sys.atom.type_idx[a], sys.atom.type_idx[b]);
             EXPECT_EQ(md_atom_formal_charge(&sys.atom, a), md_atom_formal_charge(&sys.atom, b));
             EXPECT_EQ(md_atom_hybridization(&sys.atom, a), md_atom_hybridization(&sys.atom, b));
@@ -1454,4 +1454,79 @@ UTEST(hierarchy, mask_grow_by_bonds_dirty_temp) {
     EXPECT_GT(md_bitmask_count(&ref), (size_t)1);
     EXPECT_EQ(md_bitmask_count(&ref), md_bitmask_count(&mask));
     reference_systems_free(&refsys);
+}
+
+// Molecules are held compact (md_molecule_data_t, COMPACT) where each is a run of atoms with its reference's tree, else
+// explicit; the accessors read both alike, and md_molecule_data_expand gives the arrays of either.
+static void molecules_agree(int* failed, const md_system_t* sys) {
+    const md_molecule_data_t* mol = &sys->molecule;
+    const size_t N = sys->atom.count;
+    const int32_t *atom_idx = NULL, *parent_idx = NULL, *atom_slot = NULL;
+    md_molecule_data_expand(mol, N, &atom_idx, &parent_idx, &atom_slot, md_get_heap_allocator());
+    for (size_t m = 0; m < mol->count; ++m) {
+        const md_molecule_t mm = md_system_molecule(sys, m);
+        for (size_t k = 0; k < mm.count; ++k) {
+            const size_t slot = mol->offset[m] + k;
+            if (md_molecule_atom(&mm, k) != atom_idx[slot] || md_molecule_parent(&mm, k) != parent_idx[slot]) *failed += 1;
+            if (md_system_molecule_slot_atom(sys, slot) != atom_idx[slot]) *failed += 1;
+            if (md_system_molecule_slot_parent(sys, slot) != parent_idx[slot]) *failed += 1;
+            if (md_system_molecule_atom_slot(sys, (size_t)atom_idx[slot]) != (int32_t)slot) *failed += 1;
+            if (atom_slot[atom_idx[slot]] != (int32_t)slot) *failed += 1;
+            if (md_system_molecule_find_by_atom_idx(sys, (size_t)atom_idx[slot]) != (md_molecule_idx_t)m) *failed += 1;
+            if (md_system_molecule_atom_parent(sys, (size_t)atom_idx[slot]) != parent_idx[slot]) *failed += 1;
+        }
+    }
+}
+
+static void make_bonded_system(md_system_t* sys, md_allocator_i* alloc, size_t n, const md_atom_pair_t* pairs, size_t num_pairs) {
+    sys->alloc = alloc;
+    sys->atom.count = n;
+    md_allocator_i* dalloc = md_system_derived_alloc(sys);
+    for (size_t b = 0; b < num_pairs; ++b) md_array_push(sys->bond.pairs, pairs[b], dalloc);
+    sys->bond.count = num_pairs;
+    md_bond_build_connectivity(&sys->bond, n, dalloc);
+}
+
+UTEST(hierarchy, molecules_compact_or_explicit) {
+    md_allocator_i* alloc = md_get_heap_allocator();
+    {
+        // Copies, each a run of atoms in its reference's order: compact, and 12 bytes an atom fewer
+        md_system_t sys = {0};
+        make_chain_system(&sys, alloc, 3, 5);
+        ASSERT_TRUE(test_infer_molecules(&sys));
+        EXPECT_TRUE(md_molecule_data_compact(&sys.molecule));
+        EXPECT_EQ(sys.molecule.structure_count, 1u);
+        EXPECT_EQ(md_system_molecule(&sys, 2).base, 10);
+        int failed = 0;
+        molecules_agree(&failed, &sys);
+        EXPECT_EQ(failed, 0);
+        md_system_free(&sys);
+    }
+    {
+        // Two chains whose atoms interleave (0-2-4, 1-3-5): no runs of atoms, explicit
+        md_system_t sys = {0};
+        const md_atom_pair_t pairs[] = {{0, 2}, {2, 4}, {1, 3}, {3, 5}};
+        make_bonded_system(&sys, alloc, 6, pairs, 4);
+        ASSERT_TRUE(test_infer_molecules(&sys));
+        EXPECT_FALSE(md_molecule_data_compact(&sys.molecule));
+        EXPECT_EQ(md_system_molecule(&sys, 1).base, 0);
+        int failed = 0;
+        molecules_agree(&failed, &sys);
+        EXPECT_EQ(failed, 0);
+        md_system_free(&sys);
+    }
+    {
+        // A copy whose atoms run in another order than its reference's (0-1-2 and 3-5-4): its tree is not the
+        // reference's local to its first atom, explicit
+        md_system_t sys = {0};
+        const md_atom_pair_t pairs[] = {{0, 1}, {1, 2}, {3, 5}, {5, 4}};
+        make_bonded_system(&sys, alloc, 6, pairs, 4);
+        ASSERT_TRUE(test_infer_molecules(&sys));
+        EXPECT_EQ(sys.molecule.structure_count, 1u);
+        EXPECT_FALSE(md_molecule_data_compact(&sys.molecule));
+        int failed = 0;
+        molecules_agree(&failed, &sys);
+        EXPECT_EQ(failed, 0);
+        md_system_free(&sys);
+    }
 }

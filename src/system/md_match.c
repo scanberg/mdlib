@@ -312,11 +312,13 @@ static void target_molecules(target_t* tg, md_allocator_i* arena) {
     const size_t N = tg->num_atoms;
     const bool has_bonds = tg->conn_off != NULL;
     const md_molecule_data_t* st = &sys->molecule;
-    if (st->count > 0 && st->offset && st->atom_idx && st->atom_slot && st->offset[st->count] == N) {
+    if (st->count > 0 && st->offset && (md_molecule_data_compact(st) || (st->atom_idx && st->atom_slot)) && st->offset[st->count] == N) {
+        const int32_t *atom_idx = NULL, *atom_slot = NULL;
+        md_molecule_data_expand(st, N, &atom_idx, NULL, &atom_slot, arena);     // Compact: made in the arena
         tg->num_mol  = st->count;
         tg->mol_off  = st->offset;
-        tg->mol_atom = st->atom_idx;
-        tg->mol_slot = st->atom_slot;
+        tg->mol_atom = atom_idx;
+        tg->mol_slot = atom_slot;
     } else {
         // Union find over the bonds of the graph, each part rooted at its first atom, numbered in that order
         int32_t* mol_of = md_alloc(arena, sizeof(int32_t) * N);

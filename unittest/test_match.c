@@ -851,7 +851,7 @@ UTEST(match, reference_chain) {
     const md_molecule_t mol = md_system_molecule(sys, 0);
     md_array(int32_t) ref = 0;
     for (size_t i = 0; i < mol.count; ++i) {
-        if (md_atom_atomic_number(&sys->atom, mol.atom_idx[i]) != MD_Z_H) md_array_push(ref, mol.atom_idx[i], alloc);
+        if (md_atom_atomic_number(&sys->atom, md_molecule_atom(&mol, i)) != MD_Z_H) md_array_push(ref, md_molecule_atom(&mol, i), alloc);
     }
 
     md_match_query_t q = {0};
@@ -883,7 +883,10 @@ UTEST(match, reference_molecule) {
     // A whole PFTAA, hydrogens included, found in every PFTAA
     const md_molecule_t mol = md_system_molecule(sys, 253);
     md_match_query_t q = {0};
-    ASSERT_TRUE(md_match_query_init_atoms(&q, mol.atom_idx, mol.count, MD_MATCH_LABEL_ELEMENT, sys, alloc));
+    int32_t mol_atoms[512];
+    ASSERT_LE(mol.count, (size_t)512);
+    for (size_t k = 0; k < mol.count; ++k) mol_atoms[k] = md_molecule_atom(&mol, k);
+    ASSERT_TRUE(md_match_query_init_atoms(&q, mol_atoms, mol.count, MD_MATCH_LABEL_ELEMENT, sys, alloc));
     md_match_desc_t desc = {.query = &q, .level = MD_MATCH_LEVEL_RESIDUE, .mode = MD_MATCH_MODE_ONE_PER_UNIT};
 
     md_match_result_t res = {0};
@@ -895,7 +898,7 @@ UTEST(match, reference_molecule) {
         const int32_t* row = res.atom_idx + i * res.width;
         for (size_t j = 0; j < res.width; ++j) {
             ASSERT_LE(0, row[j]);
-            EXPECT_EQ(md_atom_atomic_number(&sys->atom, mol.atom_idx[j]), md_atom_atomic_number(&sys->atom, row[j]));
+            EXPECT_EQ(md_atom_atomic_number(&sys->atom, md_molecule_atom(&mol, j)), md_atom_atomic_number(&sys->atom, row[j]));
             for (size_t k = j + 1; k < res.width; ++k) EXPECT_NE(row[j], row[k]);
         }
         for (size_t b = 0; b < q.num_bonds; ++b) {
