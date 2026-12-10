@@ -61,6 +61,10 @@ typedef struct md_itp_moleculetype_t {
     // connection: the elastic network of a coarse grained protein or nucleic acid, a restraint. A pair which is also
     // in bonds is not repeated here.
     struct md_atom_pair_t* elastic_bonds;    // md_array
+    // Defined by its first copy in the system, not by the topology (md_itp_data_define_from_system): its atoms' names and
+    // residues only. Its molecules are placed (instances of its molecule type), but give no bonds, charges or masses:
+    // their bonds are inferred.
+    bool from_system;
 } md_itp_moleculetype_t;
 
 typedef struct md_itp_molecules_t {
@@ -87,6 +91,20 @@ typedef struct md_itp_instance_t {
 bool md_itp_data_parse_str (md_itp_data_t* data, md_str_t str, md_str_t base_folder, struct md_allocator_i* alloc);
 void md_itp_data_free(md_itp_data_t* data, struct md_allocator_i* alloc);
 
+// Defines the molecule types the [ molecules ] section names but the topology does not (their .itp files are missing:
+// bentopy's systems ship as a topol.top and the structure, the force field's files apart), each by its first copy in
+// the system, walking [ molecules ] in order from the first atom (entries of defined types skipped by their size; an
+// entry of a name an earlier entry defined is another placement of it). The unit of an entry of count copies is:
+//   - a residue split evenly: the residue at the entry's start holds count copies of one sequence of atoms (bentopy
+//     writes each placed structure as one residue: its residue name the placement's tag, its number the placement).
+//     The residue is split in the system, one residue per copy;
+//   - else the fewest whole residues which the next count copies repeat (atom names and residue boundaries), and which
+//     the atoms after them do not continue (a homo-oligomer is not taken for copies of its chain), unless the next
+//     entry is of the same name (a membrane's two leaflets);
+//   - of one copy: the fewest residues after which the next entry fits; the rest of the system for the last entry.
+// Stops at the first entry which cannot be defined. Returns the number of molecule types defined.
+size_t md_itp_data_define_from_system(md_itp_data_t* data, struct md_system_t* sys, struct md_allocator_i* alloc);
+
 // Places the topology's molecules onto the system's atoms.
 // With a [ molecules ] section the molecules are laid down in that order from the first atom, and every
 // one must match. Without one (a plain .itp), or when that fails, the system is scanned instead and each
@@ -105,6 +123,8 @@ size_t md_itp_match_system(md_itp_instance_t** out_instances, const md_itp_data_
 // - 'atom/charge' (e) and 'atom/mass' (Da) are published for the matched atoms, taken from [ atoms ] and
 //   falling back to [ atomtypes ]; unmatched atoms are left as gaps.
 // - particle types with no mass (zero) get the topology's mass when all matched atoms of that type agree.
+// - molecule types [ molecules ] names but the topology does not define are defined by their first copies
+//   (md_itp_data_define_from_system): their molecules are instances, with no bonds given (inferred).
 // - molecules: where the structure gave no units of its own (a GRO file), the matched molecules become its instances,
 //   each of its molecule type (md_instance_data_t, md_molecule_type_data_t), and the residues between them units of
 //   no type. The molecules of the system are then those of the topology, as GROMACS has them.
