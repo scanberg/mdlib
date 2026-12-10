@@ -163,6 +163,7 @@ enum {
 #define KIND_ATTR_OFFSET 0x80000000u
 #define KIND_COORD_SETS  0x40000000u     /* the instances read coordinate sets (coord_set) */
 #define KIND_ATTR_PAGES  0x20000000u     /* attributes in pages (attr_pages): read once by batch_at, not per test */
+#define KIND_COPIES      0x10000000u     /* drawn in copies (copies): read once by batch_at, not per transform */
 #define SM_POSITION   1u
 #define SM_VELOCITY   2u
 #define SM_RADIUS     4u
@@ -219,9 +220,10 @@ typedef struct gpu_batch_t {
     md_gpu_addr_t roots;                                          /* per set: 2 float4, its clusters' bounds' union (refit_roots) */
     md_gpu_addr_t fate;                                           /* instanced: uint32 per instance, its root's (cull_roots) */
     uint32_t      root_base, inst_work_offset;                    /* its first root, its first instance of the roots' cull */
-    uint32_t      _rpad[2];
+    uint32_t      mol_count, _cpad;                               /* with copies: the instances per copy (transform_count) */
+    md_gpu_addr_t copies, copies_prev;                            /* 4 float4 per copy, after the instances' transforms; 0 without */
 } gpu_batch_t;
-_Static_assert(sizeof(gpu_batch_t) == 560, "Batch mirror");
+_Static_assert(sizeof(gpu_batch_t) == 576, "Batch mirror");
 
 typedef struct gpu_args_t {
     md_gpu_addr_t        view;
@@ -361,7 +363,8 @@ void md_render_debug_pass_hook(void (*hook)(void* user, const char* pass), void*
    ========================================================================= */
 
 /* The pipelines and kernels: a set of them per value of the shaders' specialization constant ATTR_OFFSETS
-   (md_render.slang), the drawing ones being the set its frame needs (programs_use) */
+   (md_render.slang; bit 0 attribute offsets and sets, bit 1 copies), the drawing ones being the set its frame needs
+   (programs_use) */
 #define MD_RENDER_PROGRAMS \
     md_gpu_pipeline_t sphere_vis, sphere_mask, capsule_vis, capsule_mask, spline_vis, spline_mask, polygon_vis, polygon_mask, triangle_vis, triangle_mask, merge; \
     md_gpu_pipeline_t sphere_kb, capsule_kb, triangle_kb;     /* transparent: into the K-buffer */ \
@@ -386,8 +389,8 @@ struct md_render {
         struct { MD_RENDER_PROGRAMS };    /* the set in use: r->k_cull, r->sphere_vis, ... */
         programs_t prog;
     };
-    programs_t        sets[2];         /* [ATTR_OFFSETS]: made, the second on the first frame with attribute offsets */
-    bool              have_set[2];
+    programs_t        sets[4];         /* [ATTR_OFFSETS]: made, the others on the first frame that needs them */
+    bool              have_set[4];
     uint32_t          set_in_use;
     bool              atomic_int64;    /* the compute raster is possible */
     bool              atomic_int64_fetch;  /* the K-buffer's cascade is (in fragment stages) */
@@ -400,7 +403,8 @@ struct md_render {
 enum { PIPE_VIS, PIPE_SHADED, PIPE_MASK, PIPE_KB, PIPE_DEPTH };
 /* The shaders' specialization constants (md_render.slang, in declaration order) */
 typedef struct spec_t {
-    uint32_t attr_offsets;     /* ATTR_OFFSETS: batches with per instance attributes (md_render_batch_t.attr_offset) */
+    uint32_t attr_offsets;     /* ATTR_OFFSETS: bit 0 batches with per instance attributes (md_render_batch_t.attr_offset)
+                                  or coordinate sets, bit 1 batches in copies */
 } spec_t;
 
 static md_gpu_pipeline_t make_pipeline_topo(md_gpu_device_t dev, const spec_t* spec, md_gpu_shader_t vs, md_gpu_shader_t fs, int kind, const char* label, md_gpu_topology_t topology);
@@ -637,7 +641,7 @@ static void programs_destroy(programs_t* p) {
 void md_render_destroy(md_render_ctx_t r) {
     if (!r) return;
     /* the set in use is one of the sets made (its fields r->prog) */
-    for (uint32_t i = 0; i < 2; ++i) if (r->have_set[i]) programs_destroy(&r->sets[i]);
+    for (uint32_t i = 0; i < 4; ++i) if (r->have_set[i]) programs_destroy(&r->sets[i]);
     md_free(r->alloc, r, sizeof(struct md_render));
 }
 
@@ -966,6 +970,8 @@ static bool ensure_targets(md_gpu_stream_t s, md_render_view_t v, uint32_t w, ui
 /* The part of a batch that rasterisation depends on, with padding and the
    transform pointer zeroed so that memcmp compares meaning. */
 static uint32_t instance_count(const md_render_batch_t* b);
+static uint32_t mol_count(const md_render_batch_t* b);
+static uint32_t copy_n(const md_render_batch_t* b);
 
 /* Coordinate sets: how many (1: none, the batch's own addresses) */
 static uint32_t batch_sets(const md_render_batch_t* b) {
@@ -989,7 +995,7 @@ static uint64_t sets_hash_of(const md_render_batch_t* b) {
     #define MIX(w) (h = (h ^ (uint64_t)(w)) * 0x9E3779B97F4A7C15ull, h ^= h >> 31)
     for (uint32_t i = 0; i < b->coord_set_count; ++i) MIX(b->coord_set_base[i]);
     if (b->coord_set) {
-        const uint32_t n = instance_count(b);
+        const uint32_t n = mol_count(b);
         uint32_t i = 0;
         for (; i + 1 < n; i += 2) MIX((uint64_t)b->coord_set[i] | (uint64_t)b->coord_set[i + 1] << 32);
         if (i < n) MIX(b->coord_set[i]);
@@ -1131,7 +1137,7 @@ static bool validate(const md_render_frame_t* f) {
     }
     uint64_t total = 0;
     for (uint32_t i = 0; i < f->batch_count; ++i) total += culled_kind(f->batches[i].kind)
-        ? (uint64_t)f->batches[i].count * ((f->batches[i].transform && f->batches[i].transform_count) ? f->batches[i].transform_count : 1u) : 0u;
+        ? (uint64_t)f->batches[i].count * (uint64_t)mol_count(&f->batches[i]) * (copy_n(&f->batches[i]) ? copy_n(&f->batches[i]) : 1u) : 0u;
     if (total >= (1ull << 31)) {
         MD_LOG_ERROR("md_render: %llu elements times instances in a frame; at most 2^31", (unsigned long long)total);
         return false;
@@ -1264,8 +1270,11 @@ static bool validate(const md_render_frame_t* f) {
                 return false;
             }
         }
-        uint64_t inst = b->transform ? b->transform_count : 1;
-        if (inst == 0) inst = 1;
+        const uint64_t inst = (uint64_t)mol_count(b) * (copy_n(b) ? copy_n(b) : 1u);
+        if (inst > (1ull << 31)) {
+            MD_LOG_ERROR("md_render: batch %u: %llu instances (transforms times copies); at most 2^31", i, (unsigned long long)inst);
+            return false;
+        }
         if (inst * (uint64_t)b->count >= (1ull << 50)) {
             MD_LOG_ERROR("md_render: batch %u: more than 2^50 elements times instances", i);
             return false;
@@ -1274,8 +1283,25 @@ static bool validate(const md_render_frame_t* f) {
     return true;
 }
 
-static uint32_t instance_count(const md_render_batch_t* b) {
+/* Instances per copy (its transforms; 1 without) */
+static uint32_t mol_count(const md_render_batch_t* b) {
     return (b->transform && b->transform_count) ? b->transform_count : 1u;
+}
+
+/* Copies (0: none) */
+static uint32_t copy_n(const md_render_batch_t* b) {
+    return (b->copy && b->copy_count) ? b->copy_count : 0u;
+}
+
+/* Instances in all: per copy times copies */
+static uint32_t instance_count(const md_render_batch_t* b) {
+    const uint32_t c = copy_n(b);
+    return mol_count(b) * (c ? c : 1u);
+}
+
+/* The transforms a batch keeps: its instances', then its copies' (float[16] each) */
+static uint32_t xform_mats(const md_render_batch_t* b) {
+    return mol_count(b) + copy_n(b);
 }
 
 /* Work items of the cull: elements times instances, for the kinds that are culled */
@@ -1372,6 +1398,19 @@ static const float* batch_transforms(const md_render_batch_t* b) {
     return (b->transform && b->transform_count) ? b->transform : IDENTITY;
 }
 
+/* A batch's transforms as kept (xform_mats): its instances', then its copies' */
+static void write_xforms(float* dst, const md_render_batch_t* b) {
+    const uint32_t m = mol_count(b), c = copy_n(b);
+    memcpy(dst, batch_transforms(b), (size_t)m * 16 * sizeof(float));
+    if (c) memcpy(dst + 16u * m, b->copy, (size_t)c * 16 * sizeof(float));
+}
+
+static bool xforms_equal(const float* kept, const md_render_batch_t* b) {
+    const uint32_t m = mol_count(b), c = copy_n(b);
+    return memcmp(kept, batch_transforms(b), (size_t)m * 16 * sizeof(float)) == 0 &&
+           (!c || memcmp(kept + 16u * m, b->copy, (size_t)c * 16 * sizeof(float)) == 0);
+}
+
 /* Batches given the same transforms (the same array, as many) and, with
    `prev`, the same previous ones share one copy of them: owner[i] the first
    batch of the frame with batch i's, i itself for the first. A batch per
@@ -1387,16 +1426,19 @@ static bool share_transforms(md_allocator_i* a, uint32_t* owner, const md_render
     for (uint32_t i = 0; i < n; ++i) {
         const md_render_batch_t* b = &f->batches[i];
         const float* t = batch_transforms(b);
-        const uint32_t c = instance_count(b);
+        const float* cp = copy_n(b) ? b->copy : NULL;
+        const uint32_t c = mol_count(b), cc = copy_n(b);
         const float* p = prev ? prev[i] : NULL;
-        uint64_t h = ((uint64_t)(uintptr_t)t * 0x9E3779B97F4A7C15ull) ^ ((uint64_t)(uintptr_t)p * 0xC2B2AE3D27D4EB4Full) ^ c;
+        uint64_t h = ((uint64_t)(uintptr_t)t * 0x9E3779B97F4A7C15ull) ^ ((uint64_t)(uintptr_t)p * 0xC2B2AE3D27D4EB4Full) ^ c ^
+                     ((uint64_t)(uintptr_t)cp * 0x165667B19E3779F9ull) ^ ((uint64_t)cc << 32);
         h ^= h >> 29;
         uint32_t k = (uint32_t)h & (cap - 1);
         owner[i] = i;
         for (;;) {
             const uint32_t j = slot[k];
             if (j == UINT32_MAX) { slot[k] = i; break; }
-            if (batch_transforms(&f->batches[j]) == t && instance_count(&f->batches[j]) == c && (!prev || prev[j] == p)) { owner[i] = j; break; }
+            const md_render_batch_t* bj = &f->batches[j];
+            if (batch_transforms(bj) == t && mol_count(bj) == c && copy_n(bj) == cc && (!cc || bj->copy == cp) && (!prev || prev[j] == p)) { owner[i] = j; break; }
             k = (k + 1) & (cap - 1);
         }
     }
@@ -1410,7 +1452,7 @@ static bool remember(md_render_view_t v, const md_render_frame_t* f) {
     uint32_t* owner = v->xform_owner;
     if (!share_transforms(a, owner, f, NULL)) return false;
     uint32_t floats = 0;
-    for (uint32_t i = 0; i < f->batch_count; ++i) if (owner[i] == i) floats += 16u * instance_count(&f->batches[i]);
+    for (uint32_t i = 0; i < f->batch_count; ++i) if (owner[i] == i) floats += 16u * xform_mats(&f->batches[i]);
     if (floats > v->xform_cap) {
         v->xforms = md_realloc(a, v->xforms, v->xform_cap * sizeof(float), floats * sizeof(float));
         if (!v->xforms) return false;
@@ -1421,14 +1463,16 @@ static bool remember(md_render_view_t v, const md_render_frame_t* f) {
         const md_render_batch_t* b = &f->batches[i];
         v->batches[i] = *b;
         v->batches[i].transform = NULL;
+        v->batches[i].copy = NULL;
+        v->batches[i].copy_count = copy_n(b);
         v->batches[i].coord_set_bytes = b->coord_set_bytes ^ sets_hash(b);     /* the form canonical_geometry takes */
         v->batches[i].coord_set = NULL;
         v->batches[i].coord_set_base = NULL;
-        const uint32_t n = instance_count(b);
+        const uint32_t n = xform_mats(b);
         v->xform_n[i] = n;
         if (owner[i] != i) { v->xform_offset[i] = v->xform_offset[owner[i]]; continue; }
         v->xform_offset[i] = o;
-        memcpy(v->xforms + o, batch_transforms(b), n * 16 * sizeof(float));
+        write_xforms(v->xforms + o, b);
         o += 16u * n;
     }
     v->last = *f;
@@ -1454,7 +1498,7 @@ static bool raster_unchanged(const md_render_view_t v, const md_render_frame_t* 
         canonical_geometry(&x, &f->batches[i]);
         canonical_geometry(&y, &v->batches[i]);
         if (memcmp(&x, &y, sizeof(x)) != 0) return false;
-        if (instance_count(&f->batches[i]) != v->xform_n[i]) return false;
+        if (xform_mats(&f->batches[i]) != v->xform_n[i] || copy_n(&f->batches[i]) != v->batches[i].copy_count) return false;
     }
     /* each distinct array once, against what its first batch kept (that a batch
        shares it now and its copy was another's last time: equal or not, its own
@@ -1464,7 +1508,7 @@ static bool raster_unchanged(const md_render_view_t v, const md_render_frame_t* 
     for (uint32_t i = 0; i < f->batch_count; ++i) {
         const uint32_t j = owner[i];
         if (j != i && v->xform_offset[i] == v->xform_offset[j]) continue;
-        if (memcmp(batch_transforms(&f->batches[i]), v->xforms + v->xform_offset[i], v->xform_n[i] * 16 * sizeof(float)) != 0) return false;
+        if (!xforms_equal(v->xforms + v->xform_offset[i], &f->batches[i])) return false;
     }
     return true;
 }
@@ -1728,19 +1772,20 @@ static void fill_batch(gpu_batch_t* g, const md_render_batch_t* b, uint32_t n_in
     g->opacity    = b->color.transparency > 0.0f ? MD_MAX(1.0f - b->color.transparency, 0.0f) : 1.0f;
 }
 
-/* The previous transforms of batch i: those of the batch with its key at the
-   last raster, when it had as many instances; otherwise its current ones. */
+/* The previous transforms of batch i, as kept (xform_mats): those of the batch
+   with its key at the last raster, when it had as many instances and copies;
+   otherwise NULL, its current ones. */
 static const float* prev_transforms(const md_render_view_t v, const md_render_frame_t* prev_frame_scalars,
                                     const md_render_batch_t* prev_batches, const float* prev_xforms,
-                                    const uint32_t* prev_offset, const md_render_batch_t* b, const float* cur) {
-    if (!prev_frame_scalars) return cur;
+                                    const uint32_t* prev_offset, const md_render_batch_t* b) {
+    if (!prev_frame_scalars) return NULL;
     for (uint32_t j = 0; j < prev_frame_scalars->batch_count; ++j) {
         if (prev_batches[j].key == b->key) {
             const uint32_t n = v->xform_n[j];
-            return n == instance_count(b) ? prev_xforms + prev_offset[j] : cur;
+            return n == xform_mats(b) && prev_batches[j].copy_count == copy_n(b) ? prev_xforms + prev_offset[j] : NULL;
         }
     }
-    return cur;
+    return NULL;
 }
 
 /* Whether a surface can have moved since the last raster, so the motion of
@@ -1759,12 +1804,11 @@ static bool surfaces_moved(const md_render_view_t v, const md_render_frame_t* f)
     uint32_t* owner = md_alloc(a, (f->batch_count + 1) * sizeof(uint32_t));
     bool moved = !prv || !owner;
     if (!moved) {
-        for (uint32_t i = 0; i < f->batch_count; ++i) prv[i] = prev_transforms(v, &v->last, v->batches, v->xforms, v->xform_offset, &f->batches[i], batch_transforms(&f->batches[i]));
+        for (uint32_t i = 0; i < f->batch_count; ++i) prv[i] = prev_transforms(v, &v->last, v->batches, v->xforms, v->xform_offset, &f->batches[i]);
         moved = !share_transforms(a, owner, f, prv);
         for (uint32_t i = 0; i < f->batch_count && !moved; ++i) {
             if (owner[i] != i) continue;
-            const float* cur = batch_transforms(&f->batches[i]);
-            moved = prv[i] != cur && memcmp(prv[i], cur, instance_count(&f->batches[i]) * 16 * sizeof(float)) != 0;
+            moved = prv[i] && !xforms_equal(prv[i], &f->batches[i]);
         }
     }
     if (prv)   md_free(a, prv, (f->batch_count + 1) * sizeof(*prv));
@@ -1926,7 +1970,7 @@ static bool upload_sets(md_gpu_stream_t s, md_render_view_t v, const md_render_f
     size_t words = 0;
     for (uint32_t i = 0; i < f->batch_count; ++i) {
         v->table[i].coord_set = v->table[i].set_delta = 0;
-        if (batch_sets(&f->batches[i]) > 1) words += batch_sets(&f->batches[i]) + instance_count(&f->batches[i]);
+        if (batch_sets(&f->batches[i]) > 1) words += batch_sets(&f->batches[i]) + mol_count(&f->batches[i]);
     }
     if (!words) return true;
     /* the tables as they are in sets_buf: their places alone */
@@ -1936,7 +1980,7 @@ static bool upload_sets(md_gpu_stream_t s, md_render_view_t v, const md_render_f
         if (batch_sets(b) < 2) continue;
         sig = (sig ^ i) * 1099511628211ull;
         sig = (sig ^ sets_hash(b)) * 1099511628211ull;
-        sig = (sig ^ instance_count(b)) * 1099511628211ull;
+        sig = (sig ^ mol_count(b)) * 1099511628211ull;
     }
     const bool same = v->sets_buf && sig == v->sets_sig;
     md_allocator_i* a = v->r->alloc;
@@ -1946,7 +1990,7 @@ static bool upload_sets(md_gpu_stream_t s, md_render_view_t v, const md_render_f
     bool ok = true;
     for (uint32_t i = 0; i < f->batch_count; ++i) {
         const md_render_batch_t* b = &f->batches[i];
-        const uint32_t ns = batch_sets(b), ni = instance_count(b);
+        const uint32_t ns = batch_sets(b), ni = mol_count(b);
         if (ns < 2) continue;
         if (same) {         /* checked when written: good */
             v->table[i].set_delta = (md_gpu_addr_t)o * 4u;
@@ -1997,14 +2041,14 @@ static bool upload_tables(md_gpu_stream_t s, md_render_view_t v, const md_render
         uint32_t* off   = md_alloc(a, (f->batch_count + 1) * sizeof(uint32_t));
         bool ok = prv && owner && off;
         if (ok) {
-            for (uint32_t i = 0; i < f->batch_count; ++i) prv[i] = prev_transforms(v, pf, v->batches, v->xforms, v->xform_offset, &f->batches[i], batch_transforms(&f->batches[i]));
+            for (uint32_t i = 0; i < f->batch_count; ++i) prv[i] = prev_transforms(v, pf, v->batches, v->xforms, v->xform_offset, &f->batches[i]);
             ok = share_transforms(a, owner, f, prv);
         }
         uint32_t floats = 0;
         for (uint32_t i = 0; ok && i < f->batch_count; ++i) {
             if (owner[i] != i) { off[i] = off[owner[i]]; continue; }
             off[i] = floats;
-            floats += 16u * instance_count(&f->batches[i]);
+            floats += 16u * xform_mats(&f->batches[i]);
         }
         size_t bytes = (size_t)floats * 2u * sizeof(float);
         if (bytes == 0) bytes = 64;
@@ -2012,9 +2056,9 @@ static bool upload_tables(md_gpu_stream_t s, md_render_view_t v, const md_render
         ok = ok && host;
         for (uint32_t i = 0; ok && i < f->batch_count; ++i) {
             if (owner[i] != i) continue;
-            const uint32_t n = instance_count(&f->batches[i]);
-            memcpy(host + off[i],          batch_transforms(&f->batches[i]), n * 16 * sizeof(float));
-            memcpy(host + floats + off[i], prv[i],                           n * 16 * sizeof(float));
+            write_xforms(host + off[i], &f->batches[i]);
+            if (prv[i]) memcpy(host + floats + off[i], prv[i], (size_t)xform_mats(&f->batches[i]) * 16 * sizeof(float));
+            else        write_xforms(host + floats + off[i], &f->batches[i]);
         }
         ok = ok && gpu_realloc(s, &v->xform_buf, &v->xform_buf_cap, bytes);
         if (ok) md_gpu_upload(s, v->xform_buf, host, bytes);
@@ -2070,6 +2114,12 @@ static bool upload_tables(md_gpu_stream_t s, md_render_view_t v, const md_render
         md_gpu_addr_t xf = v->table[i].transforms, xp = v->table[i].transforms_prev;
         const md_gpu_addr_t cs = v->table[i].coord_set, sd = v->table[i].set_delta;      /* the raster's (upload_tables) */
         fill_batch(&v->table[i], b, instance_count(b), xf, xp);
+        if (copy_n(b)) {        /* after its instances' transforms (write_xforms) */
+            v->table[i].kind       |= KIND_COPIES;
+            v->table[i].mol_count   = mol_count(b);
+            v->table[i].copies      = xf + (md_gpu_addr_t)mol_count(b) * 64u;
+            v->table[i].copies_prev = xp + (md_gpu_addr_t)mol_count(b) * 64u;
+        }
         set_fields(&v->table[i], b, cs, sd);
         fade_bands(&v->table[i], b, f);
         gpu_batch_t* g = &v->table[i];
@@ -2814,12 +2864,15 @@ static void store_raster_meta(md_render_view_t v, const md_render_frame_t* f) {
     }
 }
 
-/* The set of programs the frame's batches need (ATTR_OFFSETS: any with attribute offsets) in use, made the first
-   time. Without, the shaders have no trace of the offsets: a path for them, never taken, cost licorice on H1N1 1.2 to
-   1.7% (the raster kernels' registers) */
+/* The set of programs the frame's batches need (ATTR_OFFSETS: bit 0 any with attribute offsets or sets, bit 1 any
+   in copies) in use, made the first time. Without, the shaders have no trace of them: a path for the offsets, never
+   taken, cost licorice on H1N1 1.2 to 1.7% (the raster kernels' registers); the copies' transforms' product 2% */
 static bool programs_use(md_render_ctx_t r, const md_render_frame_t* f) {
     uint32_t want = 0;
-    for (uint32_t i = 0; i < f->batch_count; ++i) if (f->batches[i].attr_offset || batch_sets(&f->batches[i]) > 1) { want = 1; break; }
+    for (uint32_t i = 0; i < f->batch_count; ++i) {
+        if (f->batches[i].attr_offset || batch_sets(&f->batches[i]) > 1) want |= 1u;
+        if (copy_n(&f->batches[i])) want |= 2u;
+    }
     if (want == r->set_in_use) return true;
     r->sets[r->set_in_use] = r->prog;
     if (!r->have_set[want]) {

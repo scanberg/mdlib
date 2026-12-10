@@ -8449,6 +8449,107 @@ UTEST(render, occlusion_under_jitter) {
     f_close(&fx);
 }
 
+/* Copies (batch.copy): instance c * transform_count + m drawn with copy[c] * transform[m], its attribute offset and
+   coordinate set m's. Spheres and capsules of a molecule, 10 instances in 6 rotated copies (the copies shared by the
+   two batches), each instance its own colours (attr_offset) and every other one a second conformation (coord_set):
+   as the same 60 instances given expanded, their transforms the products, their offsets and sets repeated per copy,
+   to the pixel (ids, depth, colour), under jitter and with the copies moving (motion, to a 1e-3 px). */
+static float half_to_float(uint32_t h);
+static void mat_mul_cm(float* out, const float* a, const float* b) {
+    for (int j = 0; j < 4; ++j) for (int i = 0; i < 4; ++i)
+        out[4 * j + i] = a[i] * b[4 * j] + a[4 + i] * b[4 * j + 1] + a[8 + i] * b[4 * j + 2] + a[12 + i] * b[4 * j + 3];
+}
+
+UTEST(render, copies_as_expanded) {
+    fix_t fx;
+    if (!f_open(&fx)) UTEST_SKIP(f_skip_reason());
+    enum { MN = 64, NM = 10, NC = 6, NE = NM * NC };
+    const uint32_t W = 256, H = 192;
+    cam_t c = { .tan_half = 0.6f, .aspect = (float)W / H, .n = 0.1f };
+    float pos0[MN * 3], pos1[MN * 3];
+    uint32_t col[NM * MN], idx[2 * (MN - 1)];
+    for (uint32_t i = 0; i < MN; ++i) {
+        pos0[3 * i + 0] = 0.35f * (float)(i % 4); pos0[3 * i + 1] = 0.35f * (float)((i / 4) % 4); pos0[3 * i + 2] = 0.35f * (float)(i / 16);
+        pos1[3 * i + 0] = pos0[3 * i + 0] * 1.3f; pos1[3 * i + 1] = pos0[3 * i + 1] - 0.2f; pos1[3 * i + 2] = pos0[3 * i + 2] * 0.8f;
+    }
+    for (uint32_t i = 0; i < NM * MN; ++i) col[i] = 0xFF000000u | (0x1F3B57u * (i / MN + 1)) ^ (i % MN) * 0x030201u;
+    for (uint32_t i = 0; i + 1 < MN; ++i) { idx[2 * i] = i; idx[2 * i + 1] = i + 1; }
+    float mol[NM * 16], cp[NC * 16], ex[NE * 16];
+    uint32_t offs[NM], sets[NM], ex_offs[NE], ex_sets[NE];
+    for (uint32_t m = 0; m < NM; ++m) {
+        float* x = mol + 16 * m;
+        memset(x, 0, 64);
+        const float a = 0.7f * (float)m;
+        x[0] = cosf(a); x[2] = -sinf(a); x[5] = 1.0f; x[8] = sinf(a); x[10] = cosf(a); x[15] = 1.0f;
+        x[12] = -6.0f + 3.0f * (float)(m % 5); x[13] = -2.0f + 3.0f * (float)(m / 5); x[14] = 0.0f;
+        offs[m] = m * MN; sets[m] = m & 1u;
+    }
+    md_gpu_addr_t base[2] = { f_buf(&fx, pos0, sizeof(pos0)), f_buf(&fx, pos1, sizeof(pos1)) };
+    md_gpu_addr_t off_buf = f_buf(&fx, offs, sizeof(offs));
+    md_render_batch_t bb[2] = {0};
+    for (int k = 0; k < 2; ++k) {
+        md_render_batch_t* b = &bb[k];
+        b->key = 1 + k; b->points.count = MN; b->points.position = base[0]; b->points.attr_count = NM * MN;
+        b->points.color.data = f_buf(&fx, col, sizeof(col));
+        b->transform = mol; b->transform_count = NM;
+        b->attr_offset = off_buf;
+        b->coord_set = sets; b->coord_set_base = base; b->coord_set_count = 2; b->coord_set_bytes = sizeof(pos0);
+        b->copy = cp; b->copy_count = NC;
+    }
+    bb[0].kind = MD_RENDER_SPHERES; bb[0].count = MN; bb[0].style.spheres.radius_add = 0.2f;
+    bb[1].kind = MD_RENDER_CAPSULES; bb[1].count = MN - 1; bb[1].index = f_buf(&fx, idx, sizeof(idx)); bb[1].style.capsules.radius = 0.08f;
+    md_render_batch_t be[2] = { bb[0], bb[1] };
+    md_gpu_addr_t ex_off_buf = 0;
+    md_render_view_t vw[2] = { md_render_view_create(fx.r, "copies"), md_render_view_create(fx.r, "expanded") };
+    uint32_t* ia = malloc(W * H * 8); uint32_t* ib = malloc(W * H * 8);
+    uint32_t* ca = malloc(W * H * 4); uint32_t* cb = malloc(W * H * 4);
+    uint16_t* ma = malloc(W * H * 4); uint16_t* mb = malloc(W * H * 4);
+    int bad_id = 0, bad_col = 0, bad_motion = 0, covered = 0;
+    for (int k = 0; k < 10; ++k) {
+        for (uint32_t ci = 0; ci < NC; ++ci) {       /* moving from raster 6 on */
+            float* x = cp + 16 * ci;
+            memset(x, 0, 64);
+            const float a = 0.5f * (float)ci + (k >= 6 ? 0.02f * (float)k : 0.0f);
+            x[0] = cosf(a); x[1] = sinf(a); x[4] = -sinf(a); x[5] = cosf(a); x[10] = 1.0f; x[15] = 1.0f;
+            x[12] = 0.5f * (float)ci; x[13] = -0.3f * (float)ci; x[14] = -22.0f - 2.0f * (float)ci;
+        }
+        for (uint32_t ci = 0; ci < NC; ++ci) for (uint32_t m = 0; m < NM; ++m) {
+            mat_mul_cm(ex + 16 * (ci * NM + m), cp + 16 * ci, mol + 16 * m);
+            ex_offs[ci * NM + m] = offs[m]; ex_sets[ci * NM + m] = sets[m];
+        }
+        if (!ex_off_buf) ex_off_buf = f_buf(&fx, ex_offs, sizeof(ex_offs));
+        for (int j = 0; j < 2; ++j) {
+            be[j].transform = ex; be[j].transform_count = NE; be[j].copy = NULL; be[j].copy_count = 0;
+            be[j].attr_offset = ex_off_buf; be[j].coord_set = ex_sets;
+        }
+        md_render_frame_t f[2] = { frame_of(W, H, make_camera(&c), bb, 2), frame_of(W, H, make_camera(&c), be, 2) };
+        for (int m = 0; m < 2; ++m) {
+            f[m].jitter = MD_RENDER_JITTER_GIVEN;
+            jitter_k(&f[m], k);
+            ASSERT_TRUE(md_render_view_draw(fx.gfx, vw[m], &f[m], NULL));
+        }
+        bad_id += compare_views(&fx, vw[0], vw[1], W, H, &covered) != 0;
+        ASSERT_TRUE(f_read(&fx, md_render_view_targets(vw[0]).color, ca, W * H * 4) && f_read(&fx, md_render_view_targets(vw[1]).color, cb, W * H * 4));
+        bad_col += memcmp(ca, cb, W * H * 4) != 0;
+        ASSERT_TRUE(f_read(&fx, md_render_view_targets(vw[0]).motion, ma, W * H * 4) && f_read(&fx, md_render_view_targets(vw[1]).motion, mb, W * H * 4));
+        float worst = 0.0f, most = 0.0f;
+        for (uint32_t i = 0; i < 2 * W * H; ++i) {
+            const float d = fabsf(half_to_float(ma[i]) - half_to_float(mb[i]));
+            if (d > worst) worst = d;
+            if (fabsf(half_to_float(ma[i])) > most) most = fabsf(half_to_float(ma[i]));
+        }
+        bad_motion += worst > 1e-3f;
+        if (k == 9) { EXPECT_GT(most, 0.5f); }      /* the copies moved: motion */
+    }
+    EXPECT_GT(covered, (int)(W * H / 20));
+    EXPECT_EQ(0, bad_id);
+    EXPECT_EQ(0, bad_col);
+    EXPECT_EQ(0, bad_motion);
+    free(ia); free(ib); free(ca); free(cb); free(ma); free(mb);
+    for (int m = 0; m < 2; ++m) md_render_view_destroy(fx.gfx, vw[m]);
+    f_close(&fx);
+}
+
 /* The roots' cull: an instanced batch's instances culled whole before their clusters. Behind a wall of large
    spheres, 200 instances of a molecule of 128 spheres (two clusters), in a grid wider than the view: some outside,
    some behind the wall, some seen. Under jitter, with the roots' cull and without, each raster as the reference's

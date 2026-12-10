@@ -80,13 +80,14 @@ static const uint F_ATTR_INDEX   = 1u << 3;
 static const uint KIND_ATTR_OFFSET = 0x80000000u;   // in the record's kind word: the instances have attribute offsets
 static const uint KIND_COORD_SETS  = 0x40000000u;   // ... the instances read coordinate sets of their own (coord_set)
 static const uint KIND_ATTR_PAGES  = 0x20000000u;   // ... the attributes are in pages (attr_pages; Batch.ao_ bit 0)
-static const uint KIND_FLAGS       = 0xE0000000u;
+static const uint KIND_COPIES      = 0x10000000u;   // ... drawn in copies (copies; Batch.ao_ bit 1)
+static const uint KIND_FLAGS       = 0xF0000000u;
 
 // Specialization constants (md_render.c, spec_t: one word each, in this order)
 // Batches with per instance attributes (attr_offset) are drawn: their path in. md_render makes a set of its programs
 // with and one without, and draws a frame of none with the one without (programs_use): there the path, never taken,
 // cost licorice on H1N1 1.2 to 1.7%
-[SpecializationConstant] const uint ATTR_OFFSETS = 0;
+[SpecializationConstant] const uint ATTR_OFFSETS = 0;     // bit 0: attribute offsets and coordinate sets; bit 1: copies
 static const uint F_VISIBLE0     = 1u << 4;
 static const uint F_VISIBLE1     = 1u << 5;
 static const uint F_MARKS        = 1u << 6;
@@ -246,8 +247,10 @@ struct BatchData {
     uint*   fate;               // instanced: per instance, its root's fate this raster (cull_roots; FATE_*)
     uint    root_base;          // its first root (refit_roots' work)
     uint    inst_work_offset;   // its first instance in the roots' cull's work
-    uint    _rpad0;
-    uint    _rpad1;
+    uint    mol_count;          // with copies: the instances per copy
+    uint    _cpad;
+    float4* copies;             // 4 columns per copy, after the instances' transforms; null without
+    float4* copies_prev;
 };
 static const uint SM_POSITION = 1u, SM_VELOCITY = 2u, SM_RADIUS = 4u, SM_SPL_AXIS = 8u, SM_CAP_SIDE = 16u, SM_TRI_NORMAL = 32u;
 
@@ -262,7 +265,7 @@ struct Batch {
     // ATTR_OFFSETS: bit 4 the batch has per instance attributes (attr_offset); bit 5 with_inst gave it its instance,
     // in bits 7..31; bit 6 its instances have coordinate sets (KIND_COORD_SETS). Bit 4 without 5: its attributes are of no instance (every element visible and possibly marked,
     // as the clusters' bounds and states shared by the instances take them). Without ATTR_OFFSETS 0 and dead.
-    // Bit 0, of every program: the attributes are in pages (KIND_ATTR_PAGES)
+    // Bit 0, of every program: the attributes are in pages (KIND_ATTR_PAGES); bit 1: drawn in copies (KIND_COPIES)
     uint       ao_;
     // ATTR_OFFSETS and KIND_COORD_SETS: the instance's coordinate set (with_inst, with_set), its delta (16-byte units)
     // and the fields it moves (SM_*); 0 without
@@ -270,7 +273,7 @@ struct Batch {
     int        sd_;
     uint       sm_;
     property uint kind { get { return kind_; } }
-    property bool attr_unknown { get { return ATTR_OFFSETS != 0u && (ao_ & 0x30u) == 0x10u; } }
+    property bool attr_unknown { get { return (ATTR_OFFSETS & 1u) != 0u && (ao_ & 0x30u) == 0x10u; } }
     property uint count { get { return count_; } }
     property uint instance_count { get { return p->instance_count; } }
     property uint flags { get { return flags_; } }
@@ -278,9 +281,9 @@ struct Batch {
     property uint vel_stride { get { return p->vel_stride; } }
     property uint attr_count { get { return p->attr_count; } }
     property uint color_mode { get { return p->color_mode; } }
-    property uint* position { get { return ATTR_OFFSETS != 0u && (sm_ & SM_POSITION) != 0u ? p->position + sd_ * 4 : p->position; } }
-    property uint* velocity { get { return ATTR_OFFSETS != 0u && (sm_ & SM_VELOCITY) != 0u ? p->velocity + sd_ * 4 : p->velocity; } }
-    property float* radius { get { return ATTR_OFFSETS != 0u && (sm_ & SM_RADIUS) != 0u ? p->radius + sd_ * 4 : p->radius; } }
+    property uint* position { get { return (ATTR_OFFSETS & 1u) != 0u && (sm_ & SM_POSITION) != 0u ? p->position + sd_ * 4 : p->position; } }
+    property uint* velocity { get { return (ATTR_OFFSETS & 1u) != 0u && (sm_ & SM_VELOCITY) != 0u ? p->velocity + sd_ * 4 : p->velocity; } }
+    property float* radius { get { return (ATTR_OFFSETS & 1u) != 0u && (sm_ & SM_RADIUS) != 0u ? p->radius + sd_ * 4 : p->radius; } }
     property uint* attr_index { get { return p->attr_index; } }
     property uint* color { get { return p->color; } }
     property uint* palette_index { get { return p->palette_index; } }
@@ -304,8 +307,8 @@ struct Batch {
     property uint work_offset { get { return p->work_offset; } }
     property uint rad_stride { get { return p->rad_stride; } }
     property uint* cluster_offset { get { return p->cluster_offset; } }
-    property float4* bounds { get { return ATTR_OFFSETS != 0u ? p->bounds + si_ * p->cluster_count * 2u : p->bounds; } }
-    property uint* cstate { get { return ATTR_OFFSETS != 0u ? p->cstate + si_ * p->cluster_count * 2u : p->cstate; } }
+    property float4* bounds { get { return (ATTR_OFFSETS & 1u) != 0u ? p->bounds + si_ * p->cluster_count * 2u : p->bounds; } }
+    property uint* cstate { get { return (ATTR_OFFSETS & 1u) != 0u ? p->cstate + si_ * p->cluster_count * 2u : p->cstate; } }
     property float* radius_table { get { return p->radius_table; } }
     property uint cluster_count { get { return p->cluster_count; } }
     property uint cluster_work_offset { get { return p->cluster_work_offset; } }
@@ -315,7 +318,7 @@ struct Batch {
     property float fade_out_b { get { return p->fade_out_b; } }
     property float fade_in_a { get { return p->fade_in_a; } }
     property float fade_in_b { get { return p->fade_in_b; } }
-    property float4* spl_axis { get { return ATTR_OFFSETS != 0u && (sm_ & SM_SPL_AXIS) != 0u ? p->spl_axis + sd_ : p->spl_axis; } }
+    property float4* spl_axis { get { return (ATTR_OFFSETS & 1u) != 0u && (sm_ & SM_SPL_AXIS) != 0u ? p->spl_axis + sd_ : p->spl_axis; } }
     property float4* spl_profile { get { return p->spl_profile; } }
     property uint poly_n { get { return p->poly_n; } }
     property float dash { get { return p->dash; } }
@@ -323,7 +326,7 @@ struct Batch {
     property float end_scale { get { return p->end_scale; } }
     property float end_add { get { return p->end_add; } }
     property float cap_offset { get { return p->cap_offset; } }
-    property float4* cap_side { get { return ATTR_OFFSETS != 0u && (sm_ & SM_CAP_SIDE) != 0u ? p->cap_side + sd_ : p->cap_side; } }
+    property float4* cap_side { get { return (ATTR_OFFSETS & 1u) != 0u && (sm_ & SM_CAP_SIDE) != 0u ? p->cap_side + sd_ : p->cap_side; } }
     property float poly_inset { get { return p->poly_inset; } }
     property uint poly_dashes { get { return p->poly_dashes; } }
     property float cap_trim { get { return p->cap_trim; } }
@@ -333,7 +336,7 @@ struct Batch {
     property uint* id_visible1 { get { return p->id_visible1; } }
     property float cap_end { get { return p->cap_end; } }
     property float cap_px { get { return p->cap_px; } }
-    property uint* tri_normal { get { return ATTR_OFFSETS != 0u && (sm_ & SM_TRI_NORMAL) != 0u ? p->tri_normal + sd_ * 4 : p->tri_normal; } }
+    property uint* tri_normal { get { return (ATTR_OFFSETS & 1u) != 0u && (sm_ & SM_TRI_NORMAL) != 0u ? p->tri_normal + sd_ * 4 : p->tri_normal; } }
     property uint tri_nstride { get { return p->tri_nstride; } }
     property uint group { get { return p->group; } }
     property float opacity { get { return p->opacity; } }
@@ -347,27 +350,55 @@ struct Batch {
     property uint spl_base { get { return p->spl_base; } }
 };
 Batch batch_at(BatchData* t, uint i) {
-    Batch b; b.p = t + i; uint k = b.p->kind; b.kind_ = k & 0xFu; b.ao_ = (ATTR_OFFSETS != 0u ? ((k >> 31) << 4) | (((k >> 30) & 1u) << 6) : 0u) | ((k & KIND_ATTR_PAGES) != 0u ? 1u : 0u); b.count_ = b.p->count; b.flags_ = b.p->flags;
+    Batch b; b.p = t + i; uint k = b.p->kind; b.kind_ = k & 0xFu; b.ao_ = ((ATTR_OFFSETS & 1u) != 0u ? ((k >> 31) << 4) | (((k >> 30) & 1u) << 6) : 0u) | ((k & KIND_ATTR_PAGES) != 0u ? 1u : 0u) | ((ATTR_OFFSETS & 2u) != 0u && (k & KIND_COPIES) != 0u ? 2u : 0u); b.count_ = b.p->count; b.flags_ = b.p->flags;
     b.si_ = 0u; b.sd_ = 0; b.sm_ = 0u;
     return b;
 }
 
+// Instance inst's own (of its copy): its transform's, attribute offset's and coordinate set's index
+uint inst_mol(Batch b, uint inst) {
+    return (ATTR_OFFSETS & 2u) != 0u && (b.ao_ & 2u) != 0u ? inst % b.p->mol_count : inst;
+}
+
+// a * b, column-major
+Mat mat_mul(Mat a, Mat b) {
+    Mat m;
+    m.c0 = a.c0 * b.c0.x + a.c1 * b.c0.y + a.c2 * b.c0.z + a.c3 * b.c0.w;
+    m.c1 = a.c0 * b.c1.x + a.c1 * b.c1.y + a.c2 * b.c1.z + a.c3 * b.c1.w;
+    m.c2 = a.c0 * b.c2.x + a.c1 * b.c2.y + a.c2 * b.c2.z + a.c3 * b.c2.w;
+    m.c3 = a.c0 * b.c3.x + a.c1 * b.c3.y + a.c2 * b.c3.z + a.c3 * b.c3.w;
+    return m;
+}
+
+// Instance inst's transform: with copies, its copy's times its own (instance c * mol_count + m)
+Mat inst_transform(Batch b, uint inst) {
+    if ((ATTR_OFFSETS & 2u) == 0u || (b.ao_ & 2u) == 0u) return load_transform(b.p->transforms, inst);
+    uint mc = b.p->mol_count, c = inst / mc;
+    return mat_mul(load_transform(b.p->copies, c), load_transform(b.p->transforms, inst - c * mc));
+}
+Mat inst_transform_prev(Batch b, uint inst) {
+    if ((ATTR_OFFSETS & 2u) == 0u || (b.ao_ & 2u) == 0u) return load_transform(b.p->transforms_prev, inst);
+    uint mc = b.p->mol_count, c = inst / mc;
+    return mat_mul(load_transform(b.p->copies_prev, c), load_transform(b.p->transforms_prev, inst - c * mc));
+}
+
 // The batch as coordinate set s reads its fields and bounds (KIND_COORD_SETS)
 Batch with_set(Batch b, uint s) {
-    if (ATTR_OFFSETS != 0u && (b.ao_ & 0x40u) != 0u) { b.si_ = s; b.sd_ = b.p->set_delta[s]; b.sm_ = b.p->set_mask; }
+    if ((ATTR_OFFSETS & 1u) != 0u && (b.ao_ & 0x40u) != 0u) { b.si_ = s; b.sd_ = b.p->set_delta[s]; b.sm_ = b.p->set_mask; }
     return b;
 }
 
 // The batch as instance inst's coordinate set reads its fields and bounds (its attributes still of no instance)
 Batch with_inst_set(Batch b, uint inst) {
-    if (ATTR_OFFSETS != 0u && (b.ao_ & 0x40u) != 0u) b = with_set(b, b.p->coord_set[inst]);
+    if ((ATTR_OFFSETS & 1u) != 0u && (b.ao_ & 0x40u) != 0u) b = with_set(b, b.p->coord_set[inst_mol(b, inst)]);
     return b;
 }
 
 // The batch as instance inst reads its attributes (attr_offset)
 Batch with_inst(Batch b, uint inst) {
-    if (ATTR_OFFSETS != 0u && (b.ao_ & 0x10u) != 0u) b.ao_ = (b.ao_ & 0x41u) | 0x30u | (inst << 7);
-    if (ATTR_OFFSETS != 0u && (b.ao_ & 0x40u) != 0u) b = with_set(b, b.p->coord_set[inst]);
+    uint m = (ATTR_OFFSETS & 1u) != 0u && (b.ao_ & 0x50u) != 0u ? inst_mol(b, inst) : inst;
+    if ((ATTR_OFFSETS & 1u) != 0u && (b.ao_ & 0x10u) != 0u) b.ao_ = (b.ao_ & 0x43u) | 0x30u | (m << 7);
+    if ((ATTR_OFFSETS & 1u) != 0u && (b.ao_ & 0x40u) != 0u) b = with_set(b, b.p->coord_set[m]);
     return b;
 }
 Batch batch_inst(BatchData* t, uint i, uint inst) { return with_inst(batch_at(t, i), inst); }
@@ -653,7 +684,7 @@ float3 load_vel(Batch b, uint i) {
 
 uint attr_of(Batch b, uint pi) {
     uint ai = ((b.flags & F_ATTR_INDEX) != 0u) ? b.attr_index[gated(b, F_ATTR_INDEX, pi)] : pi;
-    if (ATTR_OFFSETS != 0u && (b.ao_ & 0x20u) != 0u) ai += b.p->attr_offset[b.ao_ >> 7];    // the instance's (with_inst)
+    if ((ATTR_OFFSETS & 1u) != 0u && (b.ao_ & 0x20u) != 0u) ai += b.p->attr_offset[b.ao_ >> 7];    // the instance's (with_inst)
     return ai;
 }
 
@@ -1632,7 +1663,7 @@ SplinePart spline_part(ViewData v, Batch b, uint inst, uint e, bool fade) {
     bool hp = (ie & SPLINE_FIRST) == 0u;
     bool hn = (ie & SPLINE_LAST) == 0u;
     if (!hp && !hn) return sp;                          // alone: no curve
-    Mat  T = load_transform(b.transforms, inst);
+    Mat  T = inst_transform(b, inst);
     Mat  V = M(v, view);
     SplineCtl k = spline_controls_at(inst, spl_strided(v, b), b, e, ie, 0.0);
     sp.nb = k.nb;
@@ -2328,7 +2359,7 @@ Geo element_geo_k<let K : int>(ViewData v, Batch b, uint inst, uint e, bool fade
     g.r    = 0.0;
     g.rr   = float2(0.0);
     if (!id_visible(b, e)) return g;
-    Mat   T = load_transform(b.transforms, inst);
+    Mat   T = inst_transform(b, inst);
     float s = length(T.c0.xyz);
     if (K == K_SPHERES || (K == K_ANY && b.kind == KIND_SPHERES)) {
         uint pi = point_of(b, e, 0u, 1u);
@@ -2718,7 +2749,7 @@ PolyPart poly_part(ViewData v, Batch b, uint inst, uint e, bool fade) {
     PolyPart pp;
     pp.ok = false; pp.planar = false; pp.r = 0.0; pp.h = 0.0;
     pp.n  = poly_n(b);
-    Mat T = load_transform(b.transforms, inst);
+    Mat T = inst_transform(b, inst);
     Mat V = M(v, view);
     [ForceUnroll] for (uint k = 0u; k < POLY_MAX; ++k) {
         pp.q[k] = float3(0.0);
@@ -3493,7 +3524,7 @@ void refit_body<let SPL : int>(uint3 gid, uint gi) {
         uint   slot  = find_batch_cluster(a.batches, v.batch_count, ic);
         Batch  b     = batch_at(a.batches, slot);
         uint   c     = ic - b.cluster_base;
-        if (ATTR_OFFSETS != 0u && c >= b.cluster_count && b.cluster_count != 0u) {     // another coordinate set's
+        if ((ATTR_OFFSETS & 1u) != 0u && c >= b.cluster_count && b.cluster_count != 0u) {     // another coordinate set's
             uint s = c / b.cluster_count;
             c -= s * b.cluster_count;
             b = with_set(b, s);
@@ -3597,7 +3628,7 @@ ClusterSphere cluster_sphere(ViewData v, Batch b, uint inst, uint c) {
 ClusterSphere box_sphere(ViewData v, Batch b, uint inst, float4 lo, float4 hi, uint count) {
     ClusterSphere cs;
     cs.count = count;
-    Mat   T  = load_transform(b.transforms, inst);
+    Mat   T  = inst_transform(b, inst);
     float s  = length(T.c0.xyz);
     float3 ctr = 0.5 * (lo.xyz + hi.xyz);
     float3 ext = 0.5 * (hi.xyz - lo.xyz);
@@ -5110,7 +5141,7 @@ SphereV sphere_vs(uint vid : SV_VertexID, uint iid : SV_InstanceID,
     Batch b  = batch_inst(a.batches, el.slot, el.inst);
     uint  pi = point_of(b, el.e, 0u, 1u);
     float3 lc = load_pos(b, pi);
-    float3 dw = mulp(load_transform(b.transforms, el.inst), lc) - mulp(load_transform(b.transforms_prev, el.inst), lc - load_vel(b, pi) * v.dt);
+    float3 dw = mulp(inst_transform(b, el.inst), lc) - mulp(inst_transform_prev(b, el.inst), lc - load_vel(b, pi) * v.dt);
     o.color = pack_target_rgba8(finish_color(attr_color(b, attr_of(b, pi)).rgb, color_desat(b, el.e), b.tint, b.unlit != 0u));
     Mat cp = M(v, cv_prev);
     o.pcen = mul4(cp, float4(c, 1.0)) - prev_offset(v, dw);
@@ -5273,7 +5304,7 @@ CapsuleV capsule_vs(uint vid : SV_VertexID, uint iid : SV_InstanceID,
     float4 corner = capsule_quad_corner(v, g, vk);
     Batch  b = batch_inst(a.batches, el.slot, el.inst);
     float2 dp = float2(0.0);
-    if ((b.flags & F_DASHED) != 0u) dp = dash_pattern(b, length(g.b - g.a), length(load_transform(b.transforms, el.inst).c0.xyz));
+    if ((b.flags & F_DASHED) != 0u) dp = dash_pattern(b, length(g.b - g.a), length(inst_transform(b, el.inst).c0.xyz));
     o.pos   = corner;
     o.pa    = float4(g.a, g.rr.x);
     o.pb    = float4(g.b, dp.x);
@@ -5295,8 +5326,8 @@ CapsuleV capsule_vs(uint vid : SV_VertexID, uint iid : SV_InstanceID,
         if ((ends & 1u) != 0u) o.jid.xy = encode_id(js, uint64_t(el.inst) * uint64_t(sc) + uint64_t(p0));
         if ((ends & 2u) != 0u) o.jid.zw = encode_id(js, uint64_t(el.inst) * uint64_t(sc) + uint64_t(p1));
     }
-    Mat    T  = load_transform(b.transforms, el.inst);
-    Mat    Tp = load_transform(b.transforms_prev, el.inst);
+    Mat    T  = inst_transform(b, el.inst);
+    Mat    Tp = inst_transform_prev(b, el.inst);
     float  ds = color_desat(b, el.e);
     uint   r0 = attr_color_packed(b, attr_of(b, p0));
     uint   r1 = attr_color_packed(b, attr_of(b, p1));
@@ -5764,8 +5795,8 @@ SplineV polygon_vs(uint vid : SV_VertexID, uint iid : SV_InstanceID,
     o.pe    = uint4(0u, el.inst, el.e, el.slot);
     o.idv   = elem_id(a.batches, el);
     o.state = g.st;
-    Mat    T  = load_transform(b.transforms, el.inst);
-    Mat    Tp = load_transform(b.transforms_prev, el.inst);
+    Mat    T  = inst_transform(b, el.inst);
+    Mat    Tp = inst_transform_prev(b, el.inst);
     float3 dm = float3(0.0);                            // the corners' mean move, as poly_eval's
     for (uint k = 0u; k < pp.n; ++k) {
         uint   pk = point_of(b, el.e, k, pp.n);
@@ -5888,7 +5919,7 @@ TriangleV triangle_vs(uint vid : SV_VertexID, uint iid : SV_InstanceID,
     uint  corner = md_draw_vertex(vid, base_vertex);
     Elem  el     = decode_work(a.batches, v.batch_count, list_entry(a, base_instance + md_draw_instance(iid, base_instance)));
     Batch b      = batch_inst(a.batches, el.slot, el.inst);
-    Mat   T      = load_transform(b.transforms, el.inst);
+    Mat   T      = inst_transform(b, el.inst);
     float3 q     = mulp(M(v, view), mulp(T, load_pos(b, point_of(b, el.e, corner, 3u))));
     o.pos   = mul4(M(v, proj), float4(q, 1.0));
     o.idv   = elem_id(a.batches, el);
@@ -6200,8 +6231,8 @@ Hit eval_hit<let SPL : int>(ViewData v, BatchData* batches, uint2 idv, float2 pi
     h.attr     = 0xFFFFFFFFu;
     if (b.kind == KIND_EXTERNAL) return h;
 
-    Mat   T  = load_transform(b.transforms, h.instance);
-    Mat   Tp = load_transform(b.transforms_prev, h.instance);
+    Mat   T  = inst_transform(b, h.instance);
+    Mat   Tp = inst_transform_prev(b, h.instance);
     float s  = length(T.c0.xyz);
     Ray   r  = pixel_ray(v, pix);
 

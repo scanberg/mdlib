@@ -654,7 +654,17 @@ typedef struct md_render_batch_t {
     const float*       transform;
     uint32_t           transform_count;
 
-    /* uint32 per instance (transform_count of them), optional: added to
+    /* Copies: the batch drawn once in each copy of the whole (periodic images,
+       assembly copies), the same array for every batch drawn in them.
+       Column-major float[16] each, copied at the call; rigid or uniformly
+       scaled. Instance c * transform_count + m (m < transform_count, or 0
+       without transforms) is instance m in copy c: transform copy[c] *
+       transform[m], its attribute offset and coordinate set instance m's.
+       NULL: none, the instances alone. At most 2^31 instances in all. */
+    const float*       copy;
+    uint32_t           copy_count;
+
+    /* uint32 per instance (transform_count of them; in every copy the same), optional: added to
        every attribute index of the instance (attr_index's value, or the
        point), so that each instance of points shared by many (a template
        of the molecules of a type) reads the colours, palette indices,
@@ -673,7 +683,7 @@ typedef struct md_render_batch_t {
        .. + coord_set_bytes is read that far past it in the instance's set
        (the same layout in every set; the bases 16-byte aligned). The
        clusters' bounds and states are each set's, refitted from it.
-       coord_set: uint32 per instance (transform_count), copied at the call;
+       coord_set: uint32 per instance (transform_count; in every copy the same), copied at the call;
        coord_set_base: [coord_set_count], copied at the call. 0 sets: none,
        the batch's own addresses for every instance. */
     const uint32_t*      coord_set;
