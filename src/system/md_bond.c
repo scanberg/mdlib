@@ -80,8 +80,10 @@ static void build_connectivity(md_bond_conn_data_t* conn, const md_atom_pair_t* 
     md_array_resize(conn->atom_idx, conn->count, alloc);
     md_array_resize(conn->bond_idx, conn->count, alloc);
 
+    // An atom may have more than 65535 neighbours: the links which hang every bead of a residue off its anchor
+    // (md_molecule_infer) in a residue of millions of beads (a .gro of Bentopy writes all copies of a placed protein as one)
     typedef struct {
-        uint16_t off[2];
+        uint32_t off[2];
     } offset_t;
 
     md_temp_scope_t temp = md_temp_begin_avoid(alloc);
@@ -89,14 +91,14 @@ static void build_connectivity(md_bond_conn_data_t* conn, const md_atom_pair_t* 
     offset_t* local_offset = md_temp_alloc_zero_array(temp, offset_t, bond_pair_count);
     MD_ASSERT(local_offset);
 
-    // Two packed 16-bit local offsets for each of the bond idx
+    // Two local offsets for each of the bond idx
     // Use offsets as accumulators for length
     for (size_t i = 0; i < bond_pair_count; ++i) {
         if (!conn_has_bond(bond_flags, i)) continue;
 		MD_ASSERT(bond_pairs[i].idx[0] < (md_atom_idx_t)atom_count);
 		MD_ASSERT(bond_pairs[i].idx[1] < (md_atom_idx_t)atom_count);
-        local_offset[i].off[0] = (uint16_t)conn->offset[bond_pairs[i].idx[0]]++;
-        local_offset[i].off[1] = (uint16_t)conn->offset[bond_pairs[i].idx[1]]++;
+        local_offset[i].off[0] = conn->offset[bond_pairs[i].idx[0]]++;
+        local_offset[i].off[1] = conn->offset[bond_pairs[i].idx[1]]++;
     }
 
     // Compute complete edge offsets (exclusive scan)
