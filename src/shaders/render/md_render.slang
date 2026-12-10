@@ -4198,7 +4198,9 @@ void cull_clusters(uint3 tid : SV_DispatchThreadID, uint gi : SV_GroupIndex) {
             if (out == OUT_HW && mode != 3u && cluster_small(v, b, cs, bd)) out = OUT_SMALL;   // visible: whole, in compute
         }
         if (mode == 3u) {
-            uint nst = valid && cs.count > 0u && b.cstate[2u * c] != 0u ? cluster_blocks(rng) : 0u;
+            // its elements in the state lists if it has a state bit and is in the frustum (each element outside is
+            // dropped by the element pass anyway: a cluster outside, all of them)
+            uint nst = valid && cs.count > 0u && b.cstate[2u * c] != 0u && out != OUT_OUTSIDE ? cluster_blocks(rng) : 0u;
             uint ks  = wave_reserve(L.counters + C_CST, nst);
             for (uint j = 0u; j < nst; ++j) L.cst[L.at(L_CST, ks + j)] = uint4(local, ey | (j << 2), ~0u, ~0u);
             continue;
