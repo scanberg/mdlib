@@ -1009,8 +1009,10 @@ bool md_itp_system_supplement(md_system_t* sys, const md_itp_data_t* data) {
         }
     }
 
-    // ## Derived topology: inferred again, from the coordinates the system was inferred from
-    md_system_infer(sys, &sys->reference, NULL);
+    // ## Derived topology: inferred again, from the coordinates the system was inferred from, if it was inferred. A
+    // system straight from its loader (a GRO file, then its topology) is left to its caller to infer, once, with the
+    // topology's bonds (as md_topology_system_supplement)
+    if (sys->derived_arena) md_system_infer(sys, &sys->reference, NULL);
 
     MD_LOG_INFO("Topology applied: %zu molecules covering %zu of %zu atoms, %zu bonds, %zu structures",
         num_instances, num_covered, atom_count, num_topology_bonds, md_system_molecule_count(sys));

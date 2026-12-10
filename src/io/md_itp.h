@@ -108,7 +108,8 @@ size_t md_itp_match_system(md_itp_instance_t** out_instances, const md_itp_data_
 // - molecules: where the structure gave no units of its own (a GRO file), the matched molecules become its instances,
 //   each of its molecule type (md_instance_data_t, md_molecule_type_data_t), and the residues between them units of
 //   no type. The molecules of the system are then those of the topology, as GROMACS has them.
-// - the system is inferred again (md_system_infer, with the system's reference coordinates).
+// - a system which was inferred is inferred again (md_system_infer, with the system's reference coordinates); one with
+//   nothing derived yet (as its loader left it) is not: its caller infers it.
 // Returns false if nothing in the topology matched the system.
 bool md_itp_system_supplement(struct md_system_t* sys, const md_itp_data_t* data);
 bool md_itp_system_supplement_from_file(struct md_system_t* sys, md_str_t filename, const struct md_load_desc_t* desc);
