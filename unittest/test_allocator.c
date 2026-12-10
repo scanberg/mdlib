@@ -268,6 +268,33 @@ UTEST(allocator, temp_trim_all) {
     md_temp_end(s);
 }
 
+UTEST(allocator, page_generic) {
+    md_allocator_i* alloc = md_get_page_allocator();
+    ASSERT_TRUE(alloc);
+    COMMON_ALLOCATOR_TEST_BODY
+}
+
+// An arena over the page allocator: its pages mappings of their own, unmapped when it is reset or destroyed; a block
+// grown within its pages stays where it is, one past them moves with its contents
+UTEST(allocator, page_arena) {
+    md_allocator_i* page = md_get_page_allocator();
+    uint8_t* a = (uint8_t*)md_alloc(page, 1000);
+    ASSERT_TRUE(a);
+    md_memset(a, 0x11, 1000);
+    uint8_t* b = (uint8_t*)md_realloc(page, a, 1000, 2000);
+    EXPECT_EQ(a, b);
+    uint8_t* c = (uint8_t*)md_realloc(page, b, 2000, MD_MEGABYTES(3));
+    ASSERT_TRUE(c);
+    for (size_t i = 0; i < 1000; ++i) ASSERT_EQ(c[i], 0x11);
+    md_free(page, c, MD_MEGABYTES(3));
+
+    md_allocator_i* arena = md_arena_allocator_create(page, MD_MEGABYTES(1));
+    for (int i = 0; i < 8; ++i) md_memset(md_arena_allocator_push(arena, MD_MEGABYTES(2)), i, MD_MEGABYTES(2));
+    md_arena_allocator_reset(arena);
+    md_memset(md_arena_allocator_push(arena, 100), 1, 100);
+    md_arena_allocator_destroy(arena);
+}
+
 UTEST(allocator, vm_arena_generic) {
     md_allocator_i* alloc = md_vm_arena_create(MD_GIGABYTES(4));
     ASSERT_TRUE(alloc);
