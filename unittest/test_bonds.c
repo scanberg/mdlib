@@ -1266,3 +1266,99 @@ UTEST(bonds, compact_reads_as_explicit) {
     }
     md_vm_arena_destroy(alloc);
 }
+
+// The records of a, as arrays, are those of b
+static void lists_agree(int* utest_result, const md_bond_list_t* a, const md_bond_list_t* b) {
+    md_allocator_i* alloc = md_vm_arena_create(MD_GIGABYTES(1));
+    md_bond_list_t x, y;
+    md_bond_list_expand(&x, a, alloc);
+    md_bond_list_expand(&y, b, alloc);
+    ASSERT_EQ(md_bond_list_count(&y), md_bond_list_count(&x));
+    ASSERT_EQ(md_array_size(y.pairs), md_array_size(x.pairs));
+    for (size_t i = 0; i < md_array_size(x.pairs); ++i) {
+        EXPECT_EQ(y.pairs[i].idx[0], x.pairs[i].idx[0]);
+        EXPECT_EQ(y.pairs[i].idx[1], x.pairs[i].idx[1]);
+        EXPECT_EQ(y.flags[i], x.flags[i]);
+    }
+    md_vm_arena_destroy(alloc);
+}
+
+UTEST(bonds, given_compact) {
+    md_allocator_i* alloc = md_vm_arena_create(MD_GIGABYTES(1));
+    {
+        // Three chains of four: the second with its bonds listed in another order, a template of its own; the third
+        // as the first, kinds and all
+        md_system_t sys = { .alloc = alloc };
+        sys.atom.count = 12;
+        md_allocator_i* dalloc = md_system_derived_alloc(&sys);
+        const md_atom_pair_t pairs[] = { {{0, 1}}, {{1, 2}}, {{2, 3}}, {{5, 6}}, {{4, 5}}, {{6, 7}}, {{8, 9}}, {{9, 10}}, {{10, 11}} };
+        md_bond_list_t given = {0};
+        for (size_t b = 0; b < MD_COUNTOF(pairs); ++b) {
+            const md_bond_flags_t f = md_bond_flags_set_origin((md_bond_flags_t)(b % 3 == 2 ? MD_BOND_KIND_ELASTIC : MD_BOND_KIND_COVALENT), MD_BOND_ORIGIN_TOPOLOGY);
+            md_array_push(sys.bond.explicit_pairs, pairs[b], dalloc);
+            md_array_push(sys.bond.explicit_flags, MD_BOND_FLAG_NONE, dalloc);
+            md_bond_list_push(&given, pairs[b].idx[0], pairs[b].idx[1], f, alloc);
+        }
+        sys.bond.count = MD_COUNTOF(pairs);
+        md_bond_build_connectivity(&sys.bond, sys.atom.count, dalloc);
+        ASSERT_TRUE(test_infer_molecules(&sys));
+        ASSERT_EQ(3u, md_system_molecule_count(&sys));
+
+        md_bond_list_t c = {0};
+        ASSERT_TRUE(md_bond_list_compact(&c, &given, &sys.molecule, alloc));
+        EXPECT_TRUE(md_bond_list_is_compact(&c));
+        EXPECT_EQ(9u, md_bond_list_count(&c));
+        EXPECT_EQ(3u, c.unit_count);
+        EXPECT_EQ(2u, c.tmpl_count);
+        EXPECT_EQ(NULL, c.pairs);
+        lists_agree(utest_result, &c, &given);
+
+        // Not compact: a bond between two molecules, and the molecules out of their order
+        md_bond_list_t across = {0}, back = {0};
+        md_bond_list_push(&across, 0, 1, MD_BOND_FLAG_NONE, alloc);
+        md_bond_list_push(&across, 3, 4, MD_BOND_FLAG_NONE, alloc);
+        EXPECT_FALSE(md_bond_list_compact(&c, &across, &sys.molecule, alloc));
+        md_bond_list_push(&back, 4, 5, MD_BOND_FLAG_NONE, alloc);
+        md_bond_list_push(&back, 0, 1, MD_BOND_FLAG_NONE, alloc);
+        EXPECT_FALSE(md_bond_list_compact(&c, &back, &sys.molecule, alloc));
+        md_system_free(&sys);
+    }
+    {
+        // A topology's bonds, kept compact by the inference; inferred again, the same bonds; copied, the same
+        md_system_t sys = { .alloc = alloc };
+        md_system_state_t st = { .alloc = alloc };
+        ASSERT_TRUE(md_tpr_system_init_from_file(&sys, &st, MD_STR_LIT(MD_UNITTEST_DATA_DIR "/martini/martini2_lipids.tpr"), NULL));
+        md_bond_list_t loaded = {0};
+        md_array_push_array(loaded.pairs, sys.given_bond.pairs, md_array_size(sys.given_bond.pairs), alloc);
+        md_array_push_array(loaded.flags, sys.given_bond.flags, md_array_size(sys.given_bond.flags), alloc);
+        ASSERT_GT(md_bond_list_count(&loaded), 0u);
+
+        ASSERT_TRUE(md_system_infer(&sys, &st, NULL));
+        ASSERT_TRUE(md_bond_list_is_compact(&sys.given_bond));
+        EXPECT_LT(md_array_size(sys.given_bond.tmpl_pairs), md_bond_list_count(&loaded));
+        lists_agree(utest_result, &sys.given_bond, &loaded);
+
+        md_bond_data_t first = {0};
+        md_bond_data_copy(&first, &sys.bond, alloc);
+        ASSERT_TRUE(md_system_infer(&sys, &st, NULL));
+        ASSERT_EQ(first.count + first.interaction_count, sys.bond.count + sys.bond.interaction_count);
+        for (size_t i = 0; i < first.count + first.interaction_count; ++i) {
+            const md_atom_pair_t p = md_bond_pair(&first, (md_bond_idx_t)i), q = md_bond_pair(&sys.bond, (md_bond_idx_t)i);
+            EXPECT_EQ(p.idx[0], q.idx[0]);
+            EXPECT_EQ(p.idx[1], q.idx[1]);
+            EXPECT_EQ(md_bond_flags(&first, (md_bond_idx_t)i), md_bond_flags(&sys.bond, (md_bond_idx_t)i));
+        }
+        lists_agree(utest_result, &sys.given_bond, &loaded);
+
+        // A bond added by hand where the topology gives one is refused, compact as the list is
+        const md_atom_pair_t g = loaded.pairs[0];
+        EXPECT_FALSE(md_system_bond_insert(&sys, g.idx[1], g.idx[0], MD_BOND_FLAG_NONE));
+
+        md_system_t copy = { .alloc = alloc };
+        ASSERT_TRUE(md_system_copy(&copy, &sys));
+        lists_agree(utest_result, &copy.given_bond, &loaded);
+        md_system_free(&copy);
+        md_system_free(&sys);
+    }
+    md_vm_arena_destroy(alloc);
+}

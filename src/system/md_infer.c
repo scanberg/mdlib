@@ -161,7 +161,10 @@ static bool infer_layer(md_system_t* sys, const md_executor_t* executor) {
         md_temp_scope_t temp = md_temp_begin_avoid(alloc);
         md_bond_list_t inferred = {0};
         if (num_complete < N) md_bond_infer(&inferred, sys, state, md_temp_allocator(temp), executor);
-        md_bond_merge(&bonds, &sys->given_bond, &sys->bond_edit, &inferred, num_complete ? sys->atom.bonds_complete : NULL, N, bond_arena);
+        // The bonds given as arrays: compact after an inference before (md_bond_list_t, COMPACT)
+        md_bond_list_t given;
+        md_bond_list_expand(&given, &sys->given_bond, md_temp_allocator(temp));
+        md_bond_merge(&bonds, &given, &sys->bond_edit, &inferred, num_complete ? sys->atom.bonds_complete : NULL, N, bond_arena);
         md_temp_end(temp);
         sys->bond = bonds;
         PROFILE_STEP("bonds");
@@ -321,6 +324,18 @@ static bool infer_layer(md_system_t* sys, const md_executor_t* executor) {
     return true;
 }
 
+// The bonds given kept compact, held once for the copies of a molecule (md_bond_list_t, COMPACT), as the molecules
+// inferred are: of the core, written on the thread which owns the system, so when an inference is published
+static void given_bonds_compact(md_system_t* sys) {
+    md_tick_t prof_t = mdi_infer_profile ? md_tick_now() : 0;
+    md_bond_list_t given = {0};
+    if (md_bond_list_compact(&given, &sys->given_bond, &sys->molecule, sys->alloc)) {
+        md_bond_list_free(&sys->given_bond, sys->alloc);
+        sys->given_bond = given;
+    }
+    PROFILE_STEP("given bonds kept");
+}
+
 bool md_system_infer(md_system_t* sys, const md_system_state_t* state, const md_executor_t* executor) {
     MD_ASSERT(sys);
     MD_ASSERT(state);
@@ -343,6 +358,7 @@ bool md_system_infer(md_system_t* sys, const md_system_state_t* state, const md_
 
     const bool ok = infer_layer(sys, executor);
     if (old.derived_arena) md_arena_allocator_destroy(old.derived_arena);
+    if (ok) given_bonds_compact(sys);
     return ok;
 }
 
@@ -428,6 +444,7 @@ bool md_system_infer_publish(md_system_t* sys, md_system_infer_work_t* work) {
 #undef MOVE
     sys->reference = work->sys.reference;
     sys->derived_arena = work->sys.derived_arena;
+    given_bonds_compact(sys);
 
     // Of its own: the work's attributes go with it
     md_memset(work, 0, sizeof(*work));

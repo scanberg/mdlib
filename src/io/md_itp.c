@@ -1032,7 +1032,11 @@ bool md_itp_system_supplement(md_system_t* sys, const md_itp_data_t* data) {
     // (bonds_complete). Laid out as [kept] [kept topology] [new topology] [interactions]: what is given between two
     // covered atoms is replaced, but for the interactions; the user's edits are apart (md_system_t::bond_edit).
     {
-        const md_bond_list_t* old = &sys->given_bond;
+        // As arrays: compact after an inference (md_bond_list_t, COMPACT)
+        md_temp_scope_t given_temp = md_temp_begin_avoid(sys->alloc);
+        md_bond_list_t old_list;
+        md_bond_list_expand(&old_list, &sys->given_bond, md_temp_allocator(given_temp));
+        const md_bond_list_t* old = &old_list;
         const size_t old_count = md_bond_list_count(old);
         md_bond_list_t given = {0};
         md_array_ensure(given.pairs, old_count + num_topology_bonds, sys->alloc);
@@ -1072,6 +1076,7 @@ bool md_itp_system_supplement(md_system_t* sys, const md_itp_data_t* data) {
             md_array_push_no_grow(given.flags, old->flags[i]);
         }
 
+        md_temp_end(given_temp);
         md_bond_list_free(&sys->given_bond, sys->alloc);
         sys->given_bond = given;
 

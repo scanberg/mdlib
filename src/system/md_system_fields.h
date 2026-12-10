@@ -5,7 +5,9 @@
 //
 //   CORE       What the data gives, and the user: the atoms, their types, the residues, the instances with the part
 //              and molecule types given, the assemblies and the bonds given. Inference reads it and never writes it, so
-//              a system inferred on another thread can share it (md_system_infer_prepare).
+//              a system inferred on another thread can share it (md_system_infer_prepare), but for the bonds given,
+//              which it makes compact when it is done (md_system_infer, md_system_infer_publish; md_bond_list_t,
+//              COMPACT): the same bonds, held otherwise.
 //   DERIVED    What inference writes, all of it anew from the core: the bonds (those given with those inferred), chains,
 //              parts, backbones, molecules, rings, lipids, fragments, the chemistry, the kinds of the residues and the
 //              roles of their atoms.
@@ -23,7 +25,8 @@
     X(instance.part_type.id) X(instance.part_type.flags) X(instance.mol_type.flags) \
     X(assembly.id) X(assembly.group_offset) X(assembly.group_inst_offset) X(assembly.inst) X(assembly.group_oper_offset) \
     X(assembly.oper) X(assembly.oper_id) X(assembly.oper_transform) \
-    X(given_bond.pairs) X(given_bond.flags) X(bond_edit.pairs) X(bond_edit.flags)
+    X(given_bond.pairs) X(given_bond.flags) X(bond_edit.pairs) X(bond_edit.flags) \
+    X(given_bond.unit_atom) X(given_bond.unit_rec) X(given_bond.unit_tmpl) X(given_bond.tmpl_rec) X(given_bond.tmpl_pairs) X(given_bond.tmpl_flags)
 
 #define MD_SYSTEM_DERIVED_ARRAYS(X) \
     X(atom.flags) X(atom.formal_charge) X(atom.hydrogen_count) \

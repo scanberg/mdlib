@@ -268,9 +268,26 @@ typedef struct md_bond_data_t {
 // A list of bonds: records of pairs and their flags, in an order of no meaning, without ranges or connectivity. What
 // the data gives of a system and the user's edits of its bonds (md_system_t::given_bond, ::bond_edit), and what
 // md_bond_infer finds: md_bond_merge makes the bonds of the system (md_bond_data_t) of them.
+//
+// COMPACT (md_bond_list_compact): the bonds given of a system inferred, held once for each copy of a molecule alike, as
+// the bonds are (md_bond_data_t). The records then come unit by unit, a unit a run of atoms (a molecule's) whose records
+// are those of a template, local to the unit's first atom: record i of unit u, unit_rec[u] <= i < unit_rec[u + 1], is
+// record tmpl_rec[unit_tmpl[u]] + i - unit_rec[u] of the templates with unit_atom[u] added to its atoms. pairs and flags
+// are NULL then and count is the number of records; md_bond_list_expand gives them as arrays, in their order. A list
+// is changed explicit only (md_bond_list_push, md_bond_list_remove, md_bond_list_clear).
 typedef struct md_bond_list_t {
     md_array(md_atom_pair_t)  pairs;
     md_array(md_bond_flags_t) flags;    // [pairs]
+
+    size_t           count;             // COMPACT: the records
+    size_t           unit_count;        // the units with records
+    uint32_t*        unit_atom;         // [unit_count] the first atom
+    uint32_t*        unit_rec;          // [unit_count + 1] the first record
+    uint32_t*        unit_tmpl;         // [unit_count]
+    size_t           tmpl_count;
+    uint32_t*        tmpl_rec;          // [tmpl_count + 1] the first record of a template, in tmpl_pairs
+    md_atom_pair_t*  tmpl_pairs;        // local to the unit's first atom
+    md_bond_flags_t* tmpl_flags;
 } md_bond_list_t;
 
 // The bonds of an atom, of either form (COMPACT): the other atom is atom[i] + atom_base, the bond bond[i] + bond_base,
@@ -351,14 +368,19 @@ void md_bond_data_free(md_bond_data_t* bond, md_allocator_i* alloc);
 
 // ### BOND LISTS ###
 
+static inline bool md_bond_list_is_compact(const md_bond_list_t* list) {
+    return list->unit_rec != NULL;
+}
+
 static inline size_t md_bond_list_count(const md_bond_list_t* list) {
     MD_ASSERT(list);
-    return md_array_size(list->pairs);
+    return md_bond_list_is_compact(list) ? list->count : md_array_size(list->pairs);
 }
 
 static inline void md_bond_list_push(md_bond_list_t* list, md_atom_idx_t atom_idx_a, md_atom_idx_t atom_idx_b, md_bond_flags_t flags, md_allocator_i* alloc) {
     MD_ASSERT(list);
     MD_ASSERT(alloc);
+    MD_ASSERT(!md_bond_list_is_compact(list));
     const md_atom_pair_t pair = {{ atom_idx_a, atom_idx_b }};
     md_array_push(list->pairs, pair, alloc);
     md_array_push(list->flags, flags, alloc);
@@ -367,6 +389,7 @@ static inline void md_bond_list_push(md_bond_list_t* list, md_atom_idx_t atom_id
 // The last record takes the place of the one removed
 static inline void md_bond_list_remove(md_bond_list_t* list, size_t idx) {
     MD_ASSERT(list);
+    MD_ASSERT(!md_bond_list_is_compact(list));
     const size_t count = md_array_size(list->pairs);
     MD_ASSERT(idx < count);
     list->pairs[idx] = list->pairs[count - 1];
@@ -377,6 +400,7 @@ static inline void md_bond_list_remove(md_bond_list_t* list, size_t idx) {
 
 static inline void md_bond_list_clear(md_bond_list_t* list) {
     MD_ASSERT(list);
+    MD_ASSERT(!md_bond_list_is_compact(list));
     md_array_shrink(list->pairs, 0);
     md_array_shrink(list->flags, 0);
 }
@@ -385,9 +409,21 @@ static inline void md_bond_list_free(md_bond_list_t* list, md_allocator_i* alloc
     MD_ASSERT(list);
     md_array_free(list->pairs, alloc);
     md_array_free(list->flags, alloc);
-    list->pairs = NULL;
-    list->flags = NULL;
+    md_array_free(list->unit_atom, alloc);
+    md_array_free(list->unit_rec, alloc);
+    md_array_free(list->unit_tmpl, alloc);
+    md_array_free(list->tmpl_rec, alloc);
+    md_array_free(list->tmpl_pairs, alloc);
+    md_array_free(list->tmpl_flags, alloc);
+    md_memset(list, 0, sizeof(*list));
 }
+
+// The list compact (COMPACT), its units the molecules (md_molecule_data_t, COMPACT): where each record is within a
+// molecule and they come molecule by molecule, in the order of the molecules. False otherwise, and out untouched.
+bool md_bond_list_compact(md_bond_list_t* out, const md_bond_list_t* list, const struct md_molecule_data_t* mol, md_allocator_i* alloc);
+
+// The records of list as arrays, in their order: into alloc where it is compact, else out is list (no copy)
+void md_bond_list_expand(md_bond_list_t* out, const md_bond_list_t* list, md_allocator_i* alloc);
 
 // The range of a bond of flags a pair has one bond of: 0 of the first range of md_bond_data_t but the elastic bonds, 1
 // the elastic bonds (which stand in for no bond of the molecule), 2 the interactions

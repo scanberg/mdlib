@@ -998,10 +998,28 @@ bool md_system_bond_insert(md_system_t* sys, md_atom_idx_t atom_idx_a, md_atom_i
         else if ((md_bond_kind(f) == MD_BOND_KIND_ELASTIC) == elastic) return false;
     }
     const md_bond_list_t* given = &sys->given_bond;
-    for (size_t i = 0; i < md_bond_list_count(given); ++i) {
-        if (!is_pair(given->pairs[i], atom_idx_a, atom_idx_b)) continue;
-        const md_bond_flags_t f = given->flags[i];
-        if ((md_bond_kind(f) == MD_BOND_KIND_ELASTIC) == elastic && !(removed & (1u << md_bond_range(f)))) return false;
+    if (md_bond_list_is_compact(given)) {
+        // Compact (md_bond_list_t): the pair is in the unit of its lower atom if anywhere, the last to start at or before it
+        const uint32_t lo = (uint32_t)MD_MIN(atom_idx_a, atom_idx_b);
+        size_t l = 0, h = given->unit_count;
+        while (l < h) { const size_t mid = (l + h) / 2; if (given->unit_atom[mid] <= lo) l = mid + 1; else h = mid; }
+        if (l > 0) {
+            const size_t u = l - 1;
+            const int32_t a0 = (int32_t)given->unit_atom[u];
+            const uint32_t t0 = given->tmpl_rec[given->unit_tmpl[u]];
+            for (uint32_t k = 0; k < given->unit_rec[u + 1] - given->unit_rec[u]; ++k) {
+                const md_atom_pair_t p = given->tmpl_pairs[t0 + k];
+                if (!is_pair((md_atom_pair_t){{ p.idx[0] + a0, p.idx[1] + a0 }}, atom_idx_a, atom_idx_b)) continue;
+                const md_bond_flags_t f = given->tmpl_flags[t0 + k];
+                if ((md_bond_kind(f) == MD_BOND_KIND_ELASTIC) == elastic && !(removed & (1u << md_bond_range(f)))) return false;
+            }
+        }
+    } else {
+        for (size_t i = 0; i < md_bond_list_count(given); ++i) {
+            if (!is_pair(given->pairs[i], atom_idx_a, atom_idx_b)) continue;
+            const md_bond_flags_t f = given->flags[i];
+            if ((md_bond_kind(f) == MD_BOND_KIND_ELASTIC) == elastic && !(removed & (1u << md_bond_range(f)))) return false;
+        }
     }
 
     md_bond_list_push(&sys->bond_edit, atom_idx_a, atom_idx_b, flags, sys->alloc);

@@ -436,6 +436,124 @@ bool md_bond_compact(md_bond_data_t* out, const md_bond_data_t* b, const md_mole
     return true;
 }
 
+// Whether the run of records [r0, r0 + n) of list, local to atom a0, is those of template t
+static bool run_is_template(const md_bond_list_t* o, uint32_t t, const md_bond_list_t* list, uint32_t r0, uint32_t n, uint32_t a0) {
+    if (o->tmpl_rec[t + 1] - o->tmpl_rec[t] != n) return false;
+    const md_atom_pair_t*  p = o->tmpl_pairs + o->tmpl_rec[t];
+    const md_bond_flags_t* f = o->tmpl_flags + o->tmpl_rec[t];
+    for (uint32_t k = 0; k < n; ++k) {
+        const md_atom_pair_t q = list->pairs[r0 + k];
+        if (p[k].idx[0] != q.idx[0] - (int32_t)a0 || p[k].idx[1] != q.idx[1] - (int32_t)a0) return false;
+        if (f[k] != (list->flags ? list->flags[r0 + k] : (md_bond_flags_t)0)) return false;
+    }
+    return true;
+}
+
+bool md_bond_list_compact(md_bond_list_t* out, const md_bond_list_t* list, const md_molecule_data_t* mol, md_allocator_i* alloc) {
+    MD_ASSERT(out);
+    MD_ASSERT(list);
+    MD_ASSERT(mol);
+    MD_ASSERT(alloc);
+    if (md_bond_list_is_compact(list) || !md_molecule_data_compact(mol) || !mol->structure_idx || mol->count == 0) return false;
+    const size_t R = md_array_size(list->pairs);
+    if (R == 0) return false;
+    const size_t M = mol->count;
+    const uint32_t N = mol->offset[M];
+
+    // The molecule of each record, as the records go: within one, and never back to one before
+    md_temp_scope_t temp = md_temp_begin_avoid(alloc);
+    md_allocator_i* talloc = md_temp_allocator(temp);
+    md_array(uint32_t) run_mol = NULL;      // the molecule of each run
+    md_array(uint32_t) run_rec = NULL;      // the first record of each run, and R after them
+    {
+        uint32_t m = 0;
+        for (size_t i = 0; i < R; ++i) {
+            const md_atom_pair_t p = list->pairs[i];
+            const uint32_t lo = (uint32_t)MD_MIN(p.idx[0], p.idx[1]), hi = (uint32_t)MD_MAX(p.idx[0], p.idx[1]);
+            if (MD_MIN(p.idx[0], p.idx[1]) < 0 || hi >= N || lo < mol->offset[m]) goto not_compact;
+            while (lo >= mol->offset[m + 1]) ++m;
+            if (hi >= mol->offset[m + 1]) goto not_compact;
+            if (!md_array_size(run_mol) || *md_array_last(run_mol) != m) {
+                md_array_push(run_mol, m, talloc);
+                md_array_push(run_rec, (uint32_t)i, talloc);
+            }
+        }
+        md_array_push(run_rec, (uint32_t)R, talloc);
+    }
+
+    {
+        const size_t U = md_array_size(run_mol);
+        const size_t S = mol->structure_count;
+        int32_t* first = md_temp_alloc_array(temp, int32_t, MD_MAX(S, 1));
+        for (size_t s = 0; s < S; ++s) first[s] = -1;
+        md_array(int32_t) next = NULL;
+
+        md_bond_list_t o = {0};
+        o.count = R;
+        o.unit_count = U;
+        md_array_resize(o.unit_atom, U, alloc);
+        md_array_resize(o.unit_tmpl, U, alloc);
+        md_array_push_array(o.unit_rec, run_rec, U + 1, alloc);
+        md_array_push(o.tmpl_rec, 0, alloc);
+        for (size_t u = 0; u < U; ++u) {
+            const uint32_t m = run_mol[u], a0 = mol->offset[m];
+            const uint32_t r0 = run_rec[u], n = run_rec[u + 1] - r0;
+            const int32_t s = mol->structure_idx[m];
+            int32_t t = (s >= 0 && (size_t)s < S) ? first[s] : -1;
+            // Its structure's templates, a few of them: a copy unlike these makes one of its own
+            int tries = 0;
+            while (t >= 0 && !run_is_template(&o, (uint32_t)t, list, r0, n, a0)) {
+                t = (++tries < 4) ? next[t] : -1;
+            }
+            if (t < 0) {
+                t = (int32_t)o.tmpl_count;
+                for (uint32_t k = 0; k < n; ++k) {
+                    const md_atom_pair_t q = list->pairs[r0 + k];
+                    const md_atom_pair_t local = {{ q.idx[0] - (int32_t)a0, q.idx[1] - (int32_t)a0 }};
+                    md_array_push(o.tmpl_pairs, local, alloc);
+                    md_array_push(o.tmpl_flags, list->flags ? list->flags[r0 + k] : (md_bond_flags_t)0, alloc);
+                }
+                md_array_push(o.tmpl_rec, (uint32_t)md_array_size(o.tmpl_pairs), alloc);
+                o.tmpl_count += 1;
+                md_array_push(next, -1, talloc);
+                if (s >= 0 && (size_t)s < S) { next[t] = first[s]; first[s] = t; }
+            }
+            o.unit_atom[u] = a0;
+            o.unit_tmpl[u] = (uint32_t)t;
+        }
+        md_temp_end(temp);
+        *out = o;
+        return true;
+    }
+
+not_compact:
+    md_temp_end(temp);
+    return false;
+}
+
+void md_bond_list_expand(md_bond_list_t* out, const md_bond_list_t* list, md_allocator_i* alloc) {
+    MD_ASSERT(out);
+    MD_ASSERT(list);
+    if (!md_bond_list_is_compact(list)) {
+        *out = *list;
+        return;
+    }
+    MD_ASSERT(alloc);
+    md_bond_list_t o = {0};
+    md_array_resize(o.pairs, list->count, alloc);
+    md_array_resize(o.flags, list->count, alloc);
+    for (size_t u = 0; u < list->unit_count; ++u) {
+        const int32_t a0 = (int32_t)list->unit_atom[u];
+        const uint32_t t0 = list->tmpl_rec[list->unit_tmpl[u]];
+        for (uint32_t i = list->unit_rec[u], k = 0; i < list->unit_rec[u + 1]; ++i, ++k) {
+            const md_atom_pair_t p = list->tmpl_pairs[t0 + k];
+            o.pairs[i] = (md_atom_pair_t){{ p.idx[0] + a0, p.idx[1] + a0 }};
+            o.flags[i] = list->tmpl_flags[t0 + k];
+        }
+    }
+    *out = o;
+}
+
 size_t md_bond_metallic_atoms(uint8_t* out, const md_bond_data_t* bond, size_t atom_count) {
     MD_ASSERT(out);
     MD_ASSERT(bond);

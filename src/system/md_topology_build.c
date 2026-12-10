@@ -238,7 +238,11 @@ bool md_topology_system_supplement(md_system_t* sys, const md_topology_desc_t* d
     // ## Bonds: the topology's, of every atom, replace those the data gave of the graph; its interactions are kept,
     // and the user's edits are apart (md_system_t::bond_edit)
     {
-        const md_bond_list_t* old = &sys->given_bond;
+        // As arrays: compact after an inference (md_bond_list_t, COMPACT)
+        md_temp_scope_t given_temp = md_temp_begin_avoid(sys->alloc);
+        md_bond_list_t old_list;
+        md_bond_list_expand(&old_list, &sys->given_bond, md_temp_allocator(given_temp));
+        const md_bond_list_t* old = &old_list;
         const size_t old_count = md_bond_list_count(old);
         size_t num_interactions = 0;
         for (size_t i = 0; i < old_count; ++i) num_interactions += md_bond_is_interaction(old->flags[i]);
@@ -258,6 +262,7 @@ bool md_topology_system_supplement(md_system_t* sys, const md_topology_desc_t* d
             md_array_push_no_grow(given.pairs, old->pairs[i]);
             md_array_push_no_grow(given.flags, old->flags[i]);
         }
+        md_temp_end(given_temp);
         md_bond_list_free(&sys->given_bond, sys->alloc);
         sys->given_bond = given;
         md_system_set_bonds_complete(sys);
