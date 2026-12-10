@@ -11,6 +11,8 @@
 #include <core/md_file.h>
 #include <core/md_parse.h>
 #include <core/md_str.h>
+#include <core/md_reader.h>
+#include <core/md_hash.h>
 
 #include <math.h>
 #include <string.h>
@@ -166,31 +168,75 @@ typedef struct psf_data_t {
     md_str_t title;
 } psf_data_t;
 
+// The strings of the atoms and residues (names, types, residue names, segments), each kept once: a few hundred
+// different ones in a file of millions of atoms. The lines they are read from do not outlive the reader's buffer.
+typedef struct psf_strings_t {
+    md_hashmap32_t map;                 // hash -> index into str
+    md_array(md_str_t) str;
+    md_allocator_i* alloc;
+} psf_strings_t;
+
+static md_str_t psf_intern(psf_strings_t* s, md_str_t str) {
+    uint64_t key = (md_hash64(str.ptr, str.len, 0) >> 2) | 1;     // below the hashmap's reserved keys
+    for (;;) {
+        const uint32_t* idx = md_hashmap_get(&s->map, key);
+        if (!idx) break;
+        if (md_str_eq(s->str[*idx], str)) return s->str[*idx];
+        key += 2;   // another string of the same hash: the next key
+    }
+    char* mem = str.len ? md_alloc(s->alloc, str.len) : NULL;
+    if (str.len) memcpy(mem, str.ptr, str.len);
+    const md_str_t copy = {mem, str.len};
+    md_hashmap_add(&s->map, key, (uint32_t)md_array_size(s->str));
+    md_array_push(s->str, copy, s->alloc);
+    return copy;
+}
+
+// Read a line at a time from the file (md_file_reader): the text is never held whole, only what is kept of it
 static bool psf_read(psf_data_t* d, md_str_t path, md_allocator_i* alloc) {
     md_memset(d, 0, sizeof(*d));
-    md_str_t text = md_load_textfile(path, alloc);
-    if (!psf_is_header(text)) {
-        MD_LOG_ERROR("PSF: '" MD_STR_FMT "' does not start with 'PSF'", MD_STR_ARG(path));
+    md_file_reader_t fr;
+    if (!md_file_reader_open(&fr, path, MD_MEGABYTES(1), alloc)) {
+        MD_LOG_ERROR("PSF: could not open '" MD_STR_FMT "'", MD_STR_ARG(path));
         return false;
     }
-    // EXT widens the columns of the atoms; NAMD's are words of any width
-    const bool ext  = psf_has_flag(text, "EXT");
-    const bool namd = psf_has_flag(text, "NAMD");
+    md_reader_i* r = &fr.r;
+    psf_strings_t strings = { .map = { .allocator = alloc }, .alloc = alloc };
+    bool ok = false;
     bool have_atoms = false;
-    while (text.len) {
-        const md_str_t line = psf_next_line(&text);
+    md_str_t line;
+
+    // The header: "PSF", possibly with flags; some writers put blank lines first. EXT widens the columns of the
+    // atoms; NAMD's are words of any width.
+    bool header = false, ext = false, namd = false;
+    while (md_reader_extract_line(r, &line)) {
+        md_str_t h = md_str_trim(line);
+        if (md_str_empty(h)) continue;
+        header = psf_is_header(h);
+        if (header) { ext = psf_has_flag(h, "EXT"); namd = psf_has_flag(h, "NAMD"); }
+        break;
+    }
+    if (!header) {
+        MD_LOG_ERROR("PSF: '" MD_STR_FMT "' does not start with 'PSF'", MD_STR_ARG(path));
+        goto done;
+    }
+
+    while (md_reader_extract_line(r, &line)) {
         int64_t count;
         md_str_t name;
         if (!psf_section(line, &count, &name)) continue;
 
         if (md_str_eq_cstr(name, "NTITLE")) {
-            const char* beg = text.ptr;
-            for (int64_t i = 0; i < count && text.len; ++i) psf_next_line(&text);
-            if (beg && text.ptr) d->title = md_str_trim((md_str_t){beg, (size_t)(text.ptr - beg)});
+            md_array(char) title = NULL;
+            for (int64_t i = 0; i < count && md_reader_extract_line(r, &line); ++i) {
+                if (i) md_array_push(title, '\n', alloc);
+                md_array_push_array(title, line.ptr, line.len, alloc);
+            }
+            d->title = md_str_trim((md_str_t){title, md_array_size(title)});
         } else if (md_str_eq_cstr(name, "NATOM")) {
             if (count <= 0 || count > INT32_MAX) {
                 MD_LOG_ERROR("PSF: '" MD_STR_FMT "' has %lld atoms", MD_STR_ARG(path), (long long)count);
-                return false;
+                goto done;
             }
             const size_t N = (size_t)count;
             d->num_atoms = N;
@@ -198,37 +244,42 @@ static bool psf_read(psf_data_t* d, md_str_t path, md_allocator_i* alloc) {
             d->atom_type = md_alloc(alloc, N * sizeof(md_str_t));
             d->charge    = md_alloc(alloc, N * sizeof(double));
             d->mass      = md_alloc(alloc, N * sizeof(double));
-            md_str_t prev_seg = {0}, prev_resid = {0}, prev_resname = {0};
+            md_str_t prev_seg = {0}, prev_resname = {0};
+            char prev_resid[32];
+            size_t prev_resid_len = SIZE_MAX;
             for (size_t i = 0; i < N; ++i) {
-                if (!text.len) {
+                if (!md_reader_extract_line(r, &line)) {
                     MD_LOG_ERROR("PSF: '" MD_STR_FMT "' ends within its atoms", MD_STR_ARG(path));
-                    return false;
+                    goto done;
                 }
-                const md_str_t line = psf_next_line(&text);
                 psf_atom_fields_t f;
                 int64_t id = 0;
                 const bool fields = (!namd && psf_atom_columns(&f, line, ext)) || psf_atom_words(&f, line);
                 if (!fields || md_parse_i64(&id, f.id) != f.id.len ||
                     md_parse_f64(&d->charge[i], f.charge) != f.charge.len || md_parse_f64(&d->mass[i], f.mass) != f.mass.len) {
                     MD_LOG_ERROR("PSF: atom %zu of '" MD_STR_FMT "' is not 'id segment residue resname name type charge mass'", i + 1, MD_STR_ARG(path));
-                    return false;
+                    goto done;
                 }
                 if (id != (int64_t)i + 1) {
                     MD_LOG_ERROR("PSF: the atoms of '" MD_STR_FMT "' are not numbered 1, 2, 3, ... (atom %zu is %lld)", MD_STR_ARG(path), i + 1, (long long)id);
-                    return false;
+                    goto done;
                 }
-                const md_str_t seg = f.seg, resid = f.resid, resname = f.resname;
-                if (i == 0 || !md_str_eq(seg, prev_seg) || !md_str_eq(resid, prev_resid) || !md_str_eq(resname, prev_resname)) {
+                const md_str_t seg = psf_intern(&strings, f.seg), resname = psf_intern(&strings, f.resname);
+                const bool same_resid = f.resid.len == prev_resid_len && memcmp(f.resid.ptr, prev_resid, f.resid.len) == 0;
+                if (i == 0 || seg.ptr != prev_seg.ptr || resname.ptr != prev_resname.ptr || !same_resid) {
                     int64_t number = 0;
-                    md_parse_i64(&number, resid);   // an insertion code may follow: 52A
+                    md_parse_i64(&number, f.resid);   // an insertion code may follow: 52A
                     md_array_push(d->res_offset, (uint32_t)i, alloc);
                     md_array_push(d->res_name, resname, alloc);
                     md_array_push(d->res_number, number, alloc);
                     md_array_push(d->res_chain, seg, alloc);
-                    prev_seg = seg; prev_resid = resid; prev_resname = resname;
+                    prev_seg = seg; prev_resname = resname;
+                    prev_resid_len = MD_MIN(f.resid.len, sizeof(prev_resid));
+                    memcpy(prev_resid, f.resid.ptr, prev_resid_len);
+                    if (f.resid.len > sizeof(prev_resid)) prev_resid_len = SIZE_MAX;     // too long to keep: a residue of its own
                 }
-                d->atom_name[i] = f.name;
-                d->atom_type[i] = f.type;
+                d->atom_name[i] = psf_intern(&strings, f.name);
+                d->atom_type[i] = psf_intern(&strings, f.type);
             }
             md_array_push(d->res_offset, (uint32_t)N, alloc);
             have_atoms = true;
@@ -237,14 +288,14 @@ static bool psf_read(psf_data_t* d, md_str_t path, md_allocator_i* alloc) {
             md_array_ensure(d->bonds, (size_t)count, alloc);
             int64_t pending = -1;
             int64_t read = 0;
-            while (read < 2 * count && text.len) {
+            while (read < 2 * count && md_reader_extract_line(r, &line)) {
                 md_str_t tok[16];
-                const size_t n = psf_tokens(tok, MD_COUNTOF(tok), psf_next_line(&text));
+                const size_t n = psf_tokens(tok, MD_COUNTOF(tok), line);
                 for (size_t k = 0; k < n; ++k) {
                     int64_t v = 0;
                     if (md_parse_i64(&v, tok[k]) != tok[k].len || v < 1 || v > (int64_t)d->num_atoms) {
                         MD_LOG_ERROR("PSF: '" MD_STR_FMT "' has a bond to an atom that is not there", MD_STR_ARG(path));
-                        return false;
+                        goto done;
                     }
                     read += 1;
                     if (pending < 0) {
@@ -263,9 +314,12 @@ static bool psf_read(psf_data_t* d, md_str_t path, md_allocator_i* alloc) {
     }
     if (!have_atoms) {
         MD_LOG_ERROR("PSF: '" MD_STR_FMT "' has no !NATOM section", MD_STR_ARG(path));
-        return false;
+        goto done;
     }
-    return true;
+    ok = true;
+done:
+    md_file_reader_close(&fr);
+    return ok;
 }
 
 static md_topology_desc_t psf_desc(const psf_data_t* d) {
