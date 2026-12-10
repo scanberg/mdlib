@@ -7,6 +7,7 @@
 #include <core/md_virtual_allocator.h>
 #include <core/md_linear_allocator.h>
 #include <core/md_ring_allocator.h>
+#include <core/md_os.h>
 
 #define COMMON_ALLOCATOR_TEST_BODY \
     void* mem = 0; \
@@ -203,6 +204,68 @@ UTEST(allocator, temp_trim) {
     md_memset(big, 0, MD_MEGABYTES(16));
     md_temp_end(outer);
     md_temp_trim();
+}
+
+// The retain limit: popped below it, what was committed stays; past it, a surplus of 64 MB or more not in use goes back
+// at once, a smaller one stays (no faulting in and out of a scope opened in a loop)
+UTEST(allocator, vm_arena_retain) {
+    md_allocator_i* arena = md_vm_arena_create(MD_GIGABYTES(4));
+    ASSERT_TRUE(arena);
+    md_vm_arena_set_retain(arena, MD_MEGABYTES(16));
+    const size_t base = md_vm_arena_committed(arena);
+
+    uint8_t* small = (uint8_t*)md_vm_arena_push(arena, MD_MEGABYTES(8));
+    md_memset(small, 1, MD_MEGABYTES(8));
+    md_vm_arena_pop(arena, MD_MEGABYTES(8));
+    EXPECT_GE(md_vm_arena_committed(arena), base + MD_MEGABYTES(8));     // under the limit: kept
+
+    uint8_t* big = (uint8_t*)md_vm_arena_push(arena, MD_MEGABYTES(100));
+    md_memset(big, 2, MD_MEGABYTES(100));
+    md_vm_arena_pop(arena, MD_MEGABYTES(100));
+    EXPECT_LE(md_vm_arena_committed(arena), (size_t)MD_MEGABYTES(17));   // past it: down to the limit
+
+    uint8_t* keep = (uint8_t*)md_vm_arena_push(arena, MD_MEGABYTES(40));
+    md_memset(keep, 3, MD_MEGABYTES(40));
+    uint8_t* top = (uint8_t*)md_vm_arena_push(arena, MD_MEGABYTES(20));
+    md_memset(top, 4, MD_MEGABYTES(20));
+    const size_t before = md_vm_arena_committed(arena);
+    md_vm_arena_pop(arena, MD_MEGABYTES(20));
+    EXPECT_EQ(md_vm_arena_committed(arena), before);                     // a surplus under 64 MB: kept
+    for (size_t i = 0; i < MD_MEGABYTES(40); i += 4096) ASSERT_EQ(keep[i], 3);
+
+    md_vm_arena_set_retain(arena, 0);                                     // lowered: given back at once, above what is in use
+    EXPECT_LE(md_vm_arena_committed(arena), md_vm_arena_get_pos(arena) + MD_MEGABYTES(1));
+    for (size_t i = 0; i < MD_MEGABYTES(40); i += 4096) ASSERT_EQ(keep[i], 3);
+    md_vm_arena_destroy(arena);
+}
+
+// Asked of every thread: one which ends a scope afterwards trims there, keeping what its open scopes hold
+static void temp_trim_all_worker(void* arg) {
+    int* ok = (int*)arg;
+    md_temp_scope_t outer = md_temp_begin();
+    uint8_t* kept = (uint8_t*)md_temp_alloc(outer, 4096);
+    md_memset(kept, 7, 4096);
+    {
+        md_temp_scope_t inner = md_temp_begin();
+        md_memset(md_temp_alloc(inner, MD_MEGABYTES(32)), 1, MD_MEGABYTES(32));
+        md_temp_end(inner);
+    }
+    md_temp_trim_all();                      // this thread now; another at its next md_temp_end
+    md_temp_scope_t s = md_temp_begin();
+    md_temp_end(s);
+    *ok = kept[0] == 7 && kept[4095] == 7;
+    md_temp_end(outer);
+}
+
+UTEST(allocator, temp_trim_all) {
+    int ok = 0;
+    md_thread_t* t = md_thread_create(temp_trim_all_worker, &ok);
+    ASSERT_TRUE(t);
+    md_thread_join(t);
+    EXPECT_TRUE(ok);
+    md_temp_trim_all();
+    md_temp_scope_t s = md_temp_begin();     // the main thread answers at its next scope end as well
+    md_temp_end(s);
 }
 
 UTEST(allocator, vm_arena_generic) {
