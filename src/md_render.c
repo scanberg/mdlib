@@ -151,6 +151,7 @@ enum {
    access of a batch reads (md_render.slang, batch_at) and the flags have no room for */
 #define KIND_ATTR_OFFSET 0x80000000u
 #define KIND_COORD_SETS  0x40000000u     /* the instances read coordinate sets (coord_set) */
+#define KIND_ATTR_PAGES  0x20000000u     /* attributes in pages (attr_pages): read once by batch_at, not per test */
 #define SM_POSITION   1u
 #define SM_VELOCITY   2u
 #define SM_RADIUS     4u
@@ -200,8 +201,10 @@ typedef struct gpu_batch_t {
     uint32_t      set_count, set_mask;                            /* coordinate sets (KIND_COORD_SETS): how many, the fields they move (SM_*) */
     md_gpu_addr_t coord_set;                                      /* uint32 per instance: its set */
     md_gpu_addr_t set_delta;                                      /* int32 per set: its base less set 0's, in 16 bytes */
+    md_gpu_addr_t page_visible0, page_visible1, page_marks;       /* the attributes' pages: each array's table (attr_pages) */
+    uint32_t      attr_pages, _apad;                              /* bits 0..4 the page shift; 8 visible0 paged, 9 visible1, 10 marks */
 } gpu_batch_t;
-_Static_assert(sizeof(gpu_batch_t) == 464, "Batch mirror");
+_Static_assert(sizeof(gpu_batch_t) == 496, "Batch mirror");
 
 typedef struct gpu_args_t {
     md_gpu_addr_t        view;
@@ -988,6 +991,10 @@ static void canonical_geometry(md_render_batch_t* out, const md_render_batch_t* 
     out->points.visible[0]      = b->points.visible[0];
     out->points.visible[1]      = b->points.visible[1];
     out->points.marks           = b->points.marks;      /* an address: the mask pass draws from it */
+    out->points.visible_pages[0] = b->points.visible_pages[0];
+    out->points.visible_pages[1] = b->points.visible_pages[1];
+    out->points.marks_pages      = b->points.marks_pages;
+    out->points.attr_page_shift  = b->points.attr_page_shift;
     out->index           = b->index;
     out->index_base      = b->kind == MD_RENDER_CAPSULES ? b->index_base : 0;
     out->index_map       = b->index_map;
@@ -1084,6 +1091,13 @@ static bool validate(const md_render_frame_t* f) {
     if (f->jitter == MD_RENDER_JITTER_GIVEN && !(isfinite(f->jitter_offset[0]) && isfinite(f->jitter_offset[1]))) {
         MD_LOG_ERROR("md_render: a given jitter offset is not finite");
         return false;
+    }
+    for (uint32_t i = 0; i < f->batch_count; ++i) {
+        const uint32_t sh = f->batches[i].points.attr_page_shift;
+        if (sh && (sh < 5 || sh > 24)) {
+            MD_LOG_ERROR("md_render: batch %u: attr_page_shift %u; 5 to 24 (0: no pages)", i, sh);
+            return false;
+        }
     }
     uint64_t total = 0;
     for (uint32_t i = 0; i < f->batch_count; ++i) total += culled_kind(f->batches[i].kind)
@@ -1526,7 +1540,8 @@ static void no_null(gpu_batch_t* g, md_gpu_addr_t zero) {
     md_gpu_addr_t* opt[] = { &g->position, &g->velocity, &g->radius, &g->attr_index, &g->color, &g->palette_index, &g->palette,
                              &g->visible0, &g->visible1, &g->marks, &g->index_map, &g->index, &g->id, &g->id_visible0, &g->id_visible1, &g->radius_scale,
                              &g->radius_table, &g->cluster_offset, &g->spl_axis, &g->spl_profile, &g->cap_side, &g->fade_key, &g->tri_normal,
-                             &g->cap_cell, &g->index_base, &g->attr_offset, &g->coord_set, &g->set_delta };
+                             &g->cap_cell, &g->index_base, &g->attr_offset, &g->coord_set, &g->set_delta,
+                             &g->page_visible0, &g->page_visible1, &g->page_marks };
     for (size_t i = 0; i < sizeof(opt) / sizeof(opt[0]); ++i) if (!*opt[i]) *opt[i] = zero;
 }
 
@@ -1559,6 +1574,13 @@ static void fill_batch(gpu_batch_t* g, const md_render_batch_t* b, uint32_t n_in
     g->visible0       = p->visible[0];
     g->visible1       = p->visible[1];
     g->marks          = p->marks;
+    if (p->attr_page_shift) {
+        g->page_visible0 = p->visible[0] ? p->visible_pages[0] : 0;
+        g->page_visible1 = p->visible[1] ? p->visible_pages[1] : 0;
+        g->page_marks    = p->marks ? p->marks_pages : 0;
+        g->attr_pages    = p->attr_page_shift | (g->page_visible0 ? 0x100u : 0u) | (g->page_visible1 ? 0x200u : 0u) | (g->page_marks ? 0x400u : 0u);
+        if (g->attr_pages & 0x700u) g->kind |= KIND_ATTR_PAGES;
+    }
     g->index          = b->index;
     g->index_base     = b->kind == MD_RENDER_CAPSULES && b->index ? b->index_base : 0;
     g->index_map      = b->index_map;

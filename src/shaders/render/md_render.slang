@@ -224,6 +224,11 @@ struct BatchData {
     uint    set_mask;
     uint*   coord_set;          // uint per instance
     int*    set_delta;          // per set, in 16 bytes (0 for set 0)
+    uint*   page_visible0;      // the attributes' pages (attr_pages): visible0's table, visible1's, marks'
+    uint*   page_visible1;
+    uint*   page_marks;
+    uint    attr_pages;         // bits 0..4 the page shift; 8 visible0 paged, 9 visible1, 10 marks
+    uint    _apad;
 };
 static const uint SM_POSITION = 1u, SM_VELOCITY = 2u, SM_RADIUS = 4u, SM_SPL_AXIS = 8u, SM_CAP_SIDE = 16u, SM_TRI_NORMAL = 32u;
 
@@ -237,7 +242,8 @@ struct Batch {
     uint       kind_, count_, flags_;      // read by nearly every helper: loaded once (batch_at)
     // ATTR_OFFSETS: bit 4 the batch has per instance attributes (attr_offset); bit 5 with_inst gave it its instance,
     // in bits 7..31; bit 6 its instances have coordinate sets (KIND_COORD_SETS). Bit 4 without 5: its attributes are of no instance (every element visible and possibly marked,
-    // as the clusters' bounds and states shared by the instances take them). Without ATTR_OFFSETS 0 and dead
+    // as the clusters' bounds and states shared by the instances take them). Without ATTR_OFFSETS 0 and dead.
+    // Bit 0, of every program: the attributes are in pages (KIND_ATTR_PAGES)
     uint       ao_;
     // ATTR_OFFSETS and KIND_COORD_SETS: the instance's coordinate set (with_inst, with_set), its delta (16-byte units)
     // and the fields it moves (SM_*); 0 without
@@ -322,7 +328,7 @@ struct Batch {
     property uint spl_base { get { return p->spl_base; } }
 };
 Batch batch_at(BatchData* t, uint i) {
-    Batch b; b.p = t + i; uint k = b.p->kind; b.kind_ = k & 0xFu; b.ao_ = ATTR_OFFSETS != 0u ? ((k >> 31) << 4) | (((k >> 30) & 1u) << 6) : 0u; b.count_ = b.p->count; b.flags_ = b.p->flags;
+    Batch b; b.p = t + i; uint k = b.p->kind; b.kind_ = k & 0xFu; b.ao_ = (ATTR_OFFSETS != 0u ? ((k >> 31) << 4) | (((k >> 30) & 1u) << 6) : 0u) | ((k >> 29) & 1u); b.count_ = b.p->count; b.flags_ = b.p->flags;
     b.si_ = 0u; b.sd_ = 0; b.sm_ = 0u;
     return b;
 }
@@ -341,7 +347,7 @@ Batch with_inst_set(Batch b, uint inst) {
 
 // The batch as instance inst reads its attributes (attr_offset)
 Batch with_inst(Batch b, uint inst) {
-    if (ATTR_OFFSETS != 0u && (b.ao_ & 0x10u) != 0u) b.ao_ = (b.ao_ & 0x40u) | 0x30u | (inst << 7);
+    if (ATTR_OFFSETS != 0u && (b.ao_ & 0x10u) != 0u) b.ao_ = (b.ao_ & 0x41u) | 0x30u | (inst << 7);
     if (ATTR_OFFSETS != 0u && (b.ao_ & 0x40u) != 0u) b = with_set(b, b.p->coord_set[inst]);
     return b;
 }
@@ -634,10 +640,18 @@ bool test_bit(uint* set, uint i) {
     return ((set[i >> 5] >> (i & 31u)) & 1u) != 0u;
 }
 
+// Attribute a's place in an array of pages (md_render_points_t.attr_page_shift): by its table, its page's slot's
+uint attr_paged(uint* table, uint pages, uint bit, uint a) {
+    if ((pages & bit) == 0u) return a;
+    uint sh = pages & 31u;
+    return (table[a >> sh] << sh) | (a & ((1u << sh) - 1u));
+}
+
 bool attr_visible(Batch b, uint a) {
     if (b.attr_unknown) return true;
-    if ((b.flags & F_VISIBLE0) != 0u && !test_bit(b.visible0, gated(b, F_VISIBLE0, a))) return false;
-    if ((b.flags & F_VISIBLE1) != 0u && !test_bit(b.visible1, gated(b, F_VISIBLE1, a))) return false;
+    uint pg = (b.ao_ & 1u) != 0u ? b.p->attr_pages : 0u;      // KIND_ATTR_PAGES: the record's word read alone with pages
+    if ((b.flags & F_VISIBLE0) != 0u && !test_bit(b.visible0, gated(b, F_VISIBLE0, attr_paged(b.p->page_visible0, pg, 0x100u, a)))) return false;
+    if ((b.flags & F_VISIBLE1) != 0u && !test_bit(b.visible1, gated(b, F_VISIBLE1, attr_paged(b.p->page_visible1, pg, 0x200u, a)))) return false;
     return true;
 }
 
@@ -655,7 +669,7 @@ bool id_visible(Batch b, uint e) {
 uint attr_state(Batch b, uint a) {
     if ((b.flags & F_MARKS) == 0u) return 0u;
     if (b.attr_unknown) return 3u;
-    uint i = gated(b, F_MARKS, a);
+    uint i = gated(b, F_MARKS, attr_paged(b.p->page_marks, (b.ao_ & 1u) != 0u ? b.p->attr_pages : 0u, 0x400u, a));
     uint m = (b.marks[i >> 2u] >> ((i & 3u) * 8u)) & 0x1Fu;
     return (m & 3u) != 0u ? m : 0u;
 }

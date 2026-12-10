@@ -6990,6 +6990,101 @@ UTEST(render, attr_offset_per_instance) {
     f_close(&fx);
 }
 
+/* Attributes in pages (md_render_points_t.attr_page_shift), as a VM's: a 64 x 64 grid of spheres, two instances
+   (attr_offset), 8192 attributes in pages of 32; visible[0] with pages all shown and all hidden (one slot each, shared
+   by all such pages) and mixed ones, visible[1] mostly shown, the marks mostly none (one zero slot shared) with mixed
+   pages of states and tags; the mixed pages' slots in reverse. The ids, the mask and the colour as of the arrays
+   flat, to the bit. */
+static uint32_t xs32(uint32_t* s) { *s ^= *s << 13; *s ^= *s >> 17; *s ^= *s << 5; return *s; }
+UTEST(render, attr_pages_as_flat) {
+    fix_t fx;
+    if (!f_open(&fx)) UTEST_SKIP(f_skip_reason());
+    const uint32_t W = 512, H = 256, N = 4096, A = 2 * N, SH = 5, PG = 1u << SH, NP = A / PG;
+    cam_t c = { .ortho = true, .half_h = 8.0f, .aspect = 2.0f, .n = 0.0f, .far_ = 100.0f };
+    float* pos = malloc((size_t)N * 12);
+    for (uint32_t i = 0; i < N; ++i) {
+        pos[3 * i + 0] = -16.0f + 0.125f + 0.25f * (float)(i % 64);
+        pos[3 * i + 1] = -8.0f + 0.125f + 0.25f * (float)(i / 64);
+        pos[3 * i + 2] = -10.0f - 0.01f * (float)(i % 7);
+    }
+    /* the flat arrays */
+    uint32_t v0[A / 32], v1[A / 32];
+    uint8_t* mk = calloc(A, 1);
+    uint32_t rs = 12345u;
+    for (uint32_t p = 0; p < NP; ++p) {
+        const uint32_t kind = p % 5;            /* visible0: 0, 1 all shown; 2 all hidden; 3, 4 mixed */
+        v0[p] = kind < 2 ? 0xFFFFFFFFu : kind == 2 ? 0u : xs32(&rs);
+        v1[p] = (p % 7 == 3) ? xs32(&rs) | xs32(&rs) : 0xFFFFFFFFu;
+        if (p % 6 == 1) for (uint32_t k = 0; k < PG; ++k) {
+            const uint32_t r = xs32(&rs);
+            mk[p * PG + k] = (uint8_t)((r & 3u) | (((r >> 2) % 8u) << 2));
+        }
+    }
+    /* the pages: visible slots 0 all shown, 1 all hidden, then the mixed in reverse; marks slot 0 none */
+    uint32_t t0[NP], t1[NP], tm[NP], pv0[A / 32 + 2], pv1[A / 32 + 2];
+    uint8_t* pmk = calloc(A + PG, 1);
+    uint32_t n0 = 2, n1 = 2, nm = 1;
+    pv0[0] = pv1[0] = 0xFFFFFFFFu; pv0[1] = pv1[1] = 0u;
+    for (uint32_t q = NP; q-- > 0;) {
+        t0[q] = v0[q] == 0xFFFFFFFFu ? 0u : v0[q] == 0u ? 1u : n0; if (t0[q] == n0) pv0[n0++] = v0[q];
+        t1[q] = v1[q] == 0xFFFFFFFFu ? 0u : v1[q] == 0u ? 1u : n1; if (t1[q] == n1) pv1[n1++] = v1[q];
+        bool any = false;
+        for (uint32_t k = 0; k < PG; ++k) any |= mk[q * PG + k] != 0;
+        tm[q] = any ? nm : 0u;
+        if (any) memcpy(pmk + (size_t)nm++ * PG, mk + (size_t)q * PG, PG);
+    }
+    EXPECT_LT(n0, NP);          /* shared at all */
+    EXPECT_LT(nm, NP / 2);
+    uint32_t offs[2] = { 0, N };
+    float xf[32] = { 1,0,0,0, 0,1,0,0, 0,0,1,0, 0,0,0,1,   1,0,0,0, 0,1,0,0, 0,0,1,0, 16,0,0,1 };
+    md_render_batch_t b = {0};
+    b.key = 1; b.kind = MD_RENDER_SPHERES; b.count = N; b.points.count = N;
+    b.points.position = f_buf(&fx, pos, (size_t)N * 12);
+    b.points.attr_count = A;
+    b.style.spheres.radius_add = 0.11f;
+    b.color.mode = MD_RENDER_COLOR_UNIFORM; b.color.uniform = 0xFF3060C0u; b.color.desaturate_unmarked = 0.5f;
+    b.transform = xf; b.transform_count = 2;
+    b.attr_offset = f_buf(&fx, offs, sizeof(offs));
+    const md_gpu_addr_t V0 = f_buf(&fx, v0, sizeof(v0)), V1 = f_buf(&fx, v1, sizeof(v1)), MK = f_buf(&fx, mk, A);
+    const md_gpu_addr_t PV0 = f_buf(&fx, pv0, n0 * 4), PV1 = f_buf(&fx, pv1, n1 * 4), PMK = f_buf(&fx, pmk, (size_t)nm * PG);
+    const md_gpu_addr_t T0 = f_buf(&fx, t0, sizeof(t0)), T1 = f_buf(&fx, t1, sizeof(t1)), TM = f_buf(&fx, tm, sizeof(tm));
+    md_render_frame_t f = frame_of(W, H, make_camera(&c), &b, 1);
+    uint32_t* id[2], *mask[2], *col[2];
+    for (int paged = 0; paged < 2; ++paged) {
+        b.points.visible[0] = paged ? PV0 : V0;
+        b.points.visible[1] = paged ? PV1 : V1;
+        b.points.marks      = paged ? PMK : MK;
+        b.points.visible_pages[0] = paged ? T0 : 0;
+        b.points.visible_pages[1] = paged ? T1 : 0;
+        b.points.marks_pages      = paged ? TM : 0;
+        b.points.attr_page_shift  = paged ? SH : 0;
+        for (int k = 0; k < MD_RENDER_CONTENT_COUNT; ++k) f.content[k]++;
+        ASSERT_TRUE(md_render_view_draw(fx.gfx, fx.view, &f, NULL));
+        id[paged] = malloc((size_t)W * H * 8); mask[paged] = malloc((size_t)W * H * 4); col[paged] = malloc((size_t)W * H * 4);
+        ASSERT_TRUE(f_read(&fx, md_render_view_targets(fx.view).id, id[paged], (size_t)W * H * 8));
+        ASSERT_TRUE(f_read(&fx, md_render_view_targets(fx.view).mask, mask[paged], (size_t)W * H * 4));
+        ASSERT_TRUE(f_read(&fx, md_render_view_targets(fx.view).color, col[paged], (size_t)W * H * 4));
+    }
+    size_t di = 0, dm = 0, dc = 0, drawn = 0, masked = 0;
+    for (size_t i = 0; i < (size_t)W * H; ++i) {
+        di += id[0][2 * i] != id[1][2 * i] || id[0][2 * i + 1] != id[1][2 * i + 1];
+        dm += mask[0][i] != mask[1][i];
+        dc += col[0][i] != col[1][i];
+        drawn  += id[0][2 * i] != 0xFFFFFFFFu && id[0][2 * i] != 0u;
+        masked += mask[0][i] != 0u;
+    }
+    printf("    %u pages: visible0 %u slots, visible1 %u, marks %u; %zu px drawn, %zu masked; differing: ids %zu, mask %zu, colour %zu\n",
+           NP, n0, n1, nm, drawn, masked, di, dm, dc);
+    EXPECT_GT(drawn, (size_t)1000);
+    EXPECT_GT(masked, (size_t)100);
+    EXPECT_EQ((size_t)0, di);
+    EXPECT_EQ((size_t)0, dm);
+    EXPECT_EQ((size_t)0, dc);
+    for (int k = 0; k < 2; ++k) { free(id[k]); free(mask[k]); free(col[k]); }
+    free(pos); free(mk); free(pmk);
+    f_close(&fx);
+}
+
 /* Instances over coordinate sets of their own (coord_set): two spheres, two instances without transforms, the second
    reading its positions from a second set (and its attributes past the first's); each set's own bounds: with set 0
    out of view, the second instance still drawn (by set 0's bounds it would be culled) */

@@ -214,6 +214,14 @@ typedef struct md_render_points_t {
     md_gpu_addr_t marks;           /* uint8 per attribute: bit 0 state 0, bit 1 state
                                       1, bits 2..4 the tag (MD_RENDER_MARK_*), 5..7
                                       zero; 0: none set                               */
+    /* Pages (optional): visible[k] and marks in pages of 1 << attr_page_shift
+       attributes, each by a table of its own (uint32 per page: its slot in the
+       array), attribute a at (table[a >> shift] << shift | a & mask). Slots may
+       be shared, as a VM's: a page of one value (no marks, all shown) stands
+       for any number. A table of 0: that array flat. */
+    md_gpu_addr_t visible_pages[2];
+    md_gpu_addr_t marks_pages;
+    uint32_t      attr_page_shift; /* 5..24 (a bitset's page whole words); 0: none */
 } md_render_points_t;
 
 /* The marks of `count` attributes into `dst`: the states from two sets (empty:
