@@ -69,7 +69,16 @@ static uint64_t system_hash(const md_system_t* sys, const md_system_state_t* st)
     }
     if (nr) h = fnv(h, sys->residue.atom_offset, (nr + 1) * sizeof(uint32_t));
     h = fnv(h, sys->residue.seq_id, nr * sizeof(md_sequence_id_t));
-    h = fnv(h, sys->bond.pairs, sys->bond.count * sizeof(md_atom_pair_t));
+    // The pairs of the bonds, of either form (md_bond_data_t, COMPACT)
+    {
+        enum { CHUNK = 4096 };
+        md_atom_pair_t pairs[CHUNK];
+        for (size_t i = 0; i < sys->bond.count; i += CHUNK) {
+            const size_t n = sys->bond.count - i < CHUNK ? sys->bond.count - i : CHUNK;
+            md_bond_get(pairs, NULL, &sys->bond, i, i + n);
+            h = fnv(h, pairs, n * sizeof(md_atom_pair_t));
+        }
+    }
     if (sys->instance.count) h = fnv(h, sys->instance.res_offset, (sys->instance.count + 1) * sizeof(uint32_t));
     return h;
 }

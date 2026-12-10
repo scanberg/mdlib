@@ -110,11 +110,21 @@ static void stages_print(const stages_t* st, const int counts[], int num_counts)
     printf("\n");
 }
 
+// The pairs of the first range, then their flags, of either form (md_bond_data_t, COMPACT): the bytes of the arrays
 static uint64_t bonds_hash(uint64_t h, const md_bond_data_t* b) {
     h = fnv(h, &b->count, sizeof(b->count));
-    if (b->count) {
-        h = fnv(h, b->pairs, b->count * sizeof(md_atom_pair_t));
-        h = fnv(h, b->flags, b->count * sizeof(md_bond_flags_t));
+    enum { CHUNK = 4096 };
+    md_atom_pair_t  pairs[CHUNK];
+    md_bond_flags_t flags[CHUNK];
+    for (size_t i = 0; i < b->count; i += CHUNK) {
+        const size_t n = b->count - i < CHUNK ? b->count - i : CHUNK;
+        md_bond_get(pairs, NULL, b, i, i + n);
+        h = fnv(h, pairs, n * sizeof(md_atom_pair_t));
+    }
+    for (size_t i = 0; i < b->count; i += CHUNK) {
+        const size_t n = b->count - i < CHUNK ? b->count - i : CHUNK;
+        md_bond_get(NULL, flags, b, i, i + n);
+        h = fnv(h, flags, n * sizeof(md_bond_flags_t));
     }
     return h;
 }
