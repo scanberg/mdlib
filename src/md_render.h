@@ -238,13 +238,15 @@ void md_render_marks_tag(uint8_t* dst, size_t count, md_bitset_t set, uint32_t t
 
 /* A writer of an array in pages (md_render_paged_t), the caller's to keep
    over the writes of one array: it holds the pool of slots and the table on
-   the device, and of each page its slot and what it holds. A write takes the
-   array whole; a page of one of the constant byte values shares that
-   constant's slot, any other has its own, and only the pages whose contents
-   changed are written (and the table, if a page moved). The pool grows as it
-   must (its address then changes); slots of pages gone constant are reused.
-   What a frame in flight reads is the caller's to keep: a write changes the
-   slots in place (stream-ordered, as an upload). */
+   the device, and of each page its slot. Pages of the same contents share a
+   slot, as a VM's merged pages: a page of one of the constant byte values
+   its constant's, any other the slot holding what it holds (by a 62-bit hash
+   of it), or a new one, written. So the molecules of a type, coloured alike,
+   hold one copy of their colours, and a write writes the contents no slot
+   held before alone (the table if a page moved). A slot no page is on any
+   more is reused by a later write; the pool grows as it must (its address
+   then changes). Slots in use are never written over, but a reused one is:
+   what a frame in flight reads is the caller's to keep (stream-ordered). */
 typedef struct md_render_pager_t md_render_pager_t;
 md_render_pager_t* md_render_pager_create(struct md_allocator_i* alloc);
 void md_render_pager_destroy(md_render_pager_t* p, md_gpu_stream_t s);

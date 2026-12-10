@@ -6995,8 +6995,22 @@ UTEST(render, attr_offset_per_instance) {
    instances (attr_offset), 8192 attributes in pages of 32; visible[0] with pages all shown and all hidden (a slot
    each, shared) and mixed ones, visible[1] mostly shown, the marks mostly none with mixed pages of states and tags.
    The ids, the mask and the colour as of the arrays flat, to the bit; then again after a write that changes three
-   pages of visible[0] (a mixed page's bits, a constant page mixed, a mixed page constant), of which it writes two. */
+   pages of visible[0] (a mixed page's bits, a constant page mixed, a mixed page constant), of which it writes two, and a
+   fourth made a copy of another (onto its slot, unwritten). Pages of the same contents share a slot: the slots are
+   the distinct pages, the second instance's marks (a copy of the first's) none of their own. */
 static uint32_t xs32(uint32_t* s) { *s ^= *s << 13; *s ^= *s >> 17; *s ^= *s << 5; return *s; }
+/* The slots an array in pages needs: its constants', and one for each distinct page of no constant */
+static uint32_t distinct_pages(const uint8_t* d, uint32_t pages, uint32_t pb, const uint8_t* consts, uint32_t nc) {
+    uint32_t n = nc;
+    for (uint32_t q = 0; q < pages; ++q) {
+        bool c = false;
+        for (uint32_t k = 0; k < nc && !c; ++k) { uint32_t i = 0; while (i < pb && d[q * pb + i] == consts[k]) ++i; c = i == pb; }
+        bool seen = false;
+        for (uint32_t r = 0; r < q && !seen && !c; ++r) seen = memcmp(d + q * pb, d + r * pb, pb) == 0;
+        n += !c && !seen;
+    }
+    return n;
+}
 UTEST(render, attr_pages_as_flat) {
     fix_t fx;
     if (!f_open(&fx)) UTEST_SKIP(f_skip_reason());
@@ -7021,6 +7035,7 @@ UTEST(render, attr_pages_as_flat) {
             mk[p * PG + k] = (uint8_t)((r & 3u) | (((r >> 2) % 8u) << 2));
         }
     }
+    memcpy(mk + N, mk, N);                      /* the second instance's marks the first's: their pages shared */
     uint32_t offs[2] = { 0, N };
     float xf[32] = { 1,0,0,0, 0,1,0,0, 0,0,1,0, 0,0,0,1,   1,0,0,0, 0,1,0,0, 0,0,1,0, 16,0,0,1 };
     md_render_batch_t b = {0};
@@ -7056,6 +7071,7 @@ UTEST(render, attr_pages_as_flat) {
             v0[3] ^= 0x00F0F000u;               /* mixed, its bits */
             v0[5] = 0x0000FFFFu;                /* all shown, now mixed */
             v0[8] = 0u;                         /* mixed, now all hidden */
+            v0[9] = v0[4];                      /* mixed, now as another: onto its slot, unwritten */
         }
         md_render_paged_t P[3];
         ASSERT_TRUE(md_render_pager_write(pg[0], fx.gfx, v0, sizeof(v0), 1, SH, sets, 2, &P[0]));
@@ -7064,7 +7080,10 @@ UTEST(render, attr_pages_as_flat) {
         const md_render_pager_stats_t st[3] = { md_render_pager_stats(pg[0]), md_render_pager_stats(pg[1]), md_render_pager_stats(pg[2]) };
         printf("    step %d: %u pages; slots (written): visible0 %u (%u), visible1 %u (%u), marks %u (%u)\n", step, NP,
                st[0].slots, st[0].written, st[1].slots, st[1].written, st[2].slots, st[2].written);
-        if (step == 0) { EXPECT_LT(st[0].slots, NP); EXPECT_LT(st[2].slots, NP / 2); }
+        EXPECT_EQ(distinct_pages((const uint8_t*)v0, NP, PG / 8, sets, 2), st[0].slots);
+        EXPECT_EQ(distinct_pages((const uint8_t*)v1, NP, PG / 8, sets, 2), st[1].slots);
+        EXPECT_EQ(distinct_pages(mk, NP, PG, &none, 1), st[2].slots);
+        if (step == 0) { EXPECT_LT(st[0].slots, NP); EXPECT_LT(st[2].slots, NP / 4); }
         else           { EXPECT_EQ(2u, st[0].written); EXPECT_EQ(0u, st[1].written); EXPECT_EQ(0u, st[2].written); }
         const md_gpu_addr_t V0 = f_buf(&fx, v0, sizeof(v0)), V1 = f_buf(&fx, v1, sizeof(v1)), MK = f_buf(&fx, mk, A);
         for (int paged = 0; paged < 2; ++paged) {

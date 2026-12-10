@@ -3183,6 +3183,8 @@ void md_render_marks_tag(uint8_t* dst, size_t count, md_bitset_t set, uint32_t t
 
 /* ---- Arrays in pages (md_render_pager_t) ------------------------------------------ */
 
+/* Pages of the same contents share a slot (the constants' first, preset; any other by its hash: a map of what the
+   slots hold to them, each slot counted by the pages on it). A slot no page is on any more is free for the next. */
 struct md_render_pager_t {
     md_allocator_i*     alloc;
     md_gpu_addr_t       pool, table;
@@ -3191,10 +3193,11 @@ struct md_render_pager_t {
     uint32_t            pages, nc, slots, written;  /* slots: the pool's used, the constants' first */
     uint8_t             consts[8];
     md_array(uint32_t)  slot;       /* per page: its slot (UINT32_MAX: none yet) */
-    md_array(uint64_t)  hash;       /* per page: what its own slot holds */
+    md_array(uint32_t)  refs;       /* per slot: the pages on it */
+    md_array(uint64_t)  held;       /* per slot: the key of what it holds (0: a constant's, or free) */
     md_array(uint32_t)  free_slots;
-    md_array(uint32_t)  cls;        /* the write's: per page its constant, or UINT32_MAX its own */
-    md_array(uint64_t)  hnew;
+    md_hashmap32_t      by_key;     /* what a slot holds -> the slot */
+    md_array(uint32_t)  old;        /* the write's: each page's slot before it */
 };
 
 md_render_pager_t* md_render_pager_create(md_allocator_i* alloc) {
@@ -3203,6 +3206,7 @@ md_render_pager_t* md_render_pager_create(md_allocator_i* alloc) {
     if (!p) return NULL;
     memset(p, 0, sizeof(*p));
     p->alloc = alloc;
+    p->by_key.allocator = alloc;
     return p;
 }
 
@@ -3213,16 +3217,38 @@ static void pager_reset(md_render_pager_t* p, md_gpu_stream_t s) {
     p->pool_slots = p->table_cap = 0;
     p->pages = p->slots = 0;
     md_array_shrink(p->slot, 0);
-    md_array_shrink(p->hash, 0);
+    md_array_shrink(p->refs, 0);
+    md_array_shrink(p->held, 0);
     md_array_shrink(p->free_slots, 0);
+    if (p->by_key.keys) md_hashmap_clear(&p->by_key);
 }
 
 void md_render_pager_destroy(md_render_pager_t* p, md_gpu_stream_t s) {
     if (!p) return;
     pager_reset(p, s);
-    md_array_free(p->slot, p->alloc); md_array_free(p->hash, p->alloc); md_array_free(p->free_slots, p->alloc);
-    md_array_free(p->cls, p->alloc);  md_array_free(p->hnew, p->alloc);
+    md_array_free(p->slot, p->alloc); md_array_free(p->refs, p->alloc); md_array_free(p->held, p->alloc);
+    md_array_free(p->free_slots, p->alloc); md_array_free(p->old, p->alloc);
+    md_hashmap_free(&p->by_key);
     md_free(p->alloc, p, sizeof(*p));
+}
+
+/* A slot for new contents: a free one, else the next, the pool grown (doubled) to hold it */
+static uint32_t pager_new_slot(md_render_pager_t* p, md_gpu_stream_t s) {
+    if (md_array_size(p->free_slots)) return p->free_slots[md_array_pop(p->free_slots)];
+    if (p->slots >= p->pool_slots) {
+        const uint64_t cap = MD_MAX((uint64_t)p->slots + 1u, MD_MAX(p->pool_slots * 2u, (uint64_t)16));
+        const md_gpu_addr_t pool = md_gpu_malloc(s, MD_GPU_MEM_DEVICE, (size_t)(cap * p->page_bytes)).gpu;
+        if (!pool) { MD_LOG_ERROR("md_render_pager_write: no pool of %llu bytes", (unsigned long long)(cap * p->page_bytes)); return UINT32_MAX; }
+        if (p->pool) {
+            md_gpu_copy(s, pool, p->pool, (size_t)((uint64_t)p->slots * p->page_bytes));
+            md_gpu_free(s, p->pool);
+        }
+        p->pool = pool;
+        p->pool_slots = cap;
+    }
+    md_array_push(p->refs, 0u, p->alloc);
+    md_array_push(p->held, 0u, p->alloc);
+    return p->slots++;
 }
 
 bool md_render_pager_write(md_render_pager_t* p, md_gpu_stream_t s, const void* data, uint64_t bytes, uint32_t elem_bits,
@@ -3235,7 +3261,7 @@ bool md_render_pager_write(md_render_pager_t* p, md_gpu_stream_t s, const void* 
     }
     const uint64_t pb = ((uint64_t)elem_bits << page_shift) / 8u;
     const uint32_t np = (uint32_t)((bytes + pb - 1) / pb);
-    /* another shape: a pager anew */
+    /* another shape: a pager anew, its constants' slots preset */
     if (pb != p->page_bytes || np != p->pages || const_count != p->nc || memcmp(consts, p->consts, const_count) != 0) {
         pager_reset(p, s);
         p->page_bytes = pb;
@@ -3243,63 +3269,51 @@ bool md_render_pager_write(md_render_pager_t* p, md_gpu_stream_t s, const void* 
         p->nc = const_count;
         memcpy(p->consts, consts, const_count);
         md_array_resize(p->slot, np, p->alloc);
-        md_array_resize(p->hash, np, p->alloc);
-        for (uint32_t q = 0; q < np; ++q) { p->slot[q] = UINT32_MAX; p->hash[q] = 0; }
-        p->slots = const_count;
+        for (uint32_t q = 0; q < np; ++q) p->slot[q] = UINT32_MAX;
+        for (uint32_t k = 0; k < const_count; ++k) {
+            const uint32_t sl = pager_new_slot(p, s);
+            if (sl == UINT32_MAX) return false;
+            md_gpu_memset(s, p->pool + (uint64_t)sl * pb, consts[k], (size_t)pb);
+        }
     }
-    /* each page: its constant, or its own and what it holds */
-    md_array_resize(p->cls, np, p->alloc);
-    md_array_resize(p->hnew, np, p->alloc);
-    uint32_t own = 0;
+    /* each page onto the slot of its contents: a constant's, one holding the same, or a new one written; the slots
+       it was on let go of after (a page moved onto another's slot keeps it) */
+    md_array_resize(p->old, np, p->alloc);
+    memcpy(p->old, p->slot, (size_t)np * 4u);
+    bool moved = false;
+    p->written = 0;
     for (uint32_t q = 0; q < np; ++q) {
         const uint8_t* d = (const uint8_t*)data + (uint64_t)q * pb;
         const uint64_t n = MD_MIN(pb, bytes - (uint64_t)q * pb);
-        uint32_t c = UINT32_MAX;
-        for (uint32_t k = 0; k < const_count && c == UINT32_MAX; ++k) {
+        uint32_t sl = UINT32_MAX;
+        for (uint32_t k = 0; k < const_count && sl == UINT32_MAX; ++k) {
             uint64_t i = 0;
             while (i < n && d[i] == consts[k]) ++i;
-            if (i == n) c = k;
+            if (i == n) sl = k;
         }
-        p->cls[q] = c;
-        if (c == UINT32_MAX) { p->hnew[q] = md_hash64(d, (size_t)n, 0x5D1Bu) | 1u; own++; }
-    }
-    /* the pool: room for the constants and every page of its own */
-    const uint64_t need = (uint64_t)const_count + own;
-    if (need > p->pool_slots) {
-        const uint64_t cap = MD_MAX(need, p->pool_slots * 2u);
-        const md_gpu_addr_t pool = md_gpu_malloc(s, MD_GPU_MEM_DEVICE, (size_t)(cap * pb)).gpu;
-        if (!pool) { MD_LOG_ERROR("md_render_pager_write: no pool of %llu bytes", (unsigned long long)(cap * pb)); return false; }
-        if (p->pool) {
-            md_gpu_copy(s, pool, p->pool, (size_t)((uint64_t)p->slots * pb));
-            md_gpu_free(s, p->pool);
-        } else {
-            for (uint32_t k = 0; k < const_count; ++k) md_gpu_memset(s, pool + (uint64_t)k * pb, consts[k], (size_t)pb);
+        if (sl == UINT32_MAX) {
+            const uint64_t key = (md_hash64(d, (size_t)n, 0x5D1Bu ^ n) >> 2) | 1u;   /* never the map's sentinels */
+            const uint32_t* at = md_hashmap_get(&p->by_key, key);
+            if (at) {
+                sl = *at;
+            } else {
+                sl = pager_new_slot(p, s);
+                if (sl == UINT32_MAX) return false;
+                p->held[sl] = key;
+                md_hashmap_add(&p->by_key, key, sl);
+                md_gpu_upload(s, p->pool + (uint64_t)sl * pb, d, (size_t)n);
+                p->written++;
+            }
         }
-        p->pool = pool;
-        p->pool_slots = cap;
+        p->refs[sl]++;
+        if (sl != p->slot[q]) { p->slot[q] = sl; moved = true; }
     }
-    /* out: the slots of pages gone constant; then in: those of their own, written where they changed */
-    bool moved = false;
     for (uint32_t q = 0; q < np; ++q) {
-        if (p->cls[q] == UINT32_MAX) continue;
-        if (p->slot[q] != UINT32_MAX && p->slot[q] >= const_count) md_array_push(p->free_slots, p->slot[q], p->alloc);
-        if (p->slot[q] != p->cls[q]) { p->slot[q] = p->cls[q]; moved = true; }
-    }
-    p->written = 0;
-    for (uint32_t q = 0; q < np; ++q) {
-        if (p->cls[q] != UINT32_MAX) continue;
-        uint32_t sl = p->slot[q];
-        if (sl != UINT32_MAX && sl >= const_count) {
-            if (p->hash[q] == p->hnew[q]) continue;
-        } else {
-            sl = md_array_size(p->free_slots) ? p->free_slots[md_array_pop(p->free_slots)] : p->slots++;
-            p->slot[q] = sl;
-            moved = true;
-        }
-        const uint64_t n = MD_MIN(pb, bytes - (uint64_t)q * pb);
-        md_gpu_upload(s, p->pool + (uint64_t)sl * pb, (const uint8_t*)data + (uint64_t)q * pb, (size_t)n);
-        p->hash[q] = p->hnew[q];
-        p->written++;
+        const uint32_t sl = p->old[q];
+        if (sl == UINT32_MAX || --p->refs[sl] != 0u || sl < const_count) continue;
+        md_hashmap_remove(&p->by_key, p->held[sl]);
+        p->held[sl] = 0;
+        md_array_push(p->free_slots, sl, p->alloc);
     }
     if (np > p->table_cap) {
         if (p->table) md_gpu_free(s, p->table);
@@ -3333,7 +3347,7 @@ bool md_render_pager_write_set(md_render_pager_t* p, md_gpu_stream_t s, md_bitse
 md_render_pager_stats_t md_render_pager_stats(const md_render_pager_t* p) {
     md_render_pager_stats_t st = {0};
     if (!p) return st;
-    st.slots = p->slots - (uint32_t)md_array_size(p->free_slots);
+    st.slots = p->slots - (uint32_t)md_array_size(p->free_slots);      /* in use, the constants' among them */
     st.pages = p->pages;
     st.written = p->written;
     st.pool_bytes = p->pool_slots * p->page_bytes;
