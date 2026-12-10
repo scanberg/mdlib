@@ -3466,6 +3466,10 @@ static md_render_points_t atom_points(const md_render_mol_topo_t* topo, md_gpu_a
     p.visible[0]      = rep->visible;
     p.visible[1]      = atoms->visible;
     p.marks           = atoms->marks;
+    p.visible_pages[0] = rep->visible_pages;
+    p.visible_pages[1] = atoms->visible_pages;
+    p.marks_pages      = atoms->marks_pages;
+    p.attr_page_shift  = (rep->visible_pages || atoms->visible_pages || atoms->marks_pages) ? atoms->attr_page_shift : 0;
     return p;
 }
 

@@ -610,6 +610,13 @@ typedef struct md_render_mol_atoms_t {
     md_gpu_addr_t radius_table;    /* float per particle type [topo.type_count]: for
                                       MD_RENDER_MOL_UPDATE_RADII                      */
     md_gpu_addr_t visible;         /* bitset over atoms: globally shown, optional     */
+    /* The attributes in pages (md_render_points_t.attr_page_shift), as emit
+       passes them on: visible's table, marks', and the representation's
+       (md_render_mol_rep_t.visible_pages); pages of 1 << attr_page_shift
+       atoms. 0: flat. */
+    md_gpu_addr_t visible_pages;
+    md_gpu_addr_t marks_pages;
+    uint32_t      attr_page_shift;
     md_gpu_addr_t marks;           /* uint8 per atom, optional: md_render's marks (the
                                       selection, the highlight and its group's tag;
                                       md_render_marks_write)                         */
@@ -956,6 +963,7 @@ typedef struct md_render_mol_rep_t {
     md_gpu_addr_t            atom_palette_index;
 
     md_gpu_addr_t            visible;          /* the representation's filter, bitset over atoms */
+    md_gpu_addr_t            visible_pages;    /* ... in pages: its table (md_render_mol_atoms_t.attr_page_shift); 0: flat */
 
     const float*             transform;        /* as md_render_batch_t: copied by md_render_view_draw */
     uint32_t                 transform_count;
