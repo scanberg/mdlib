@@ -193,7 +193,7 @@ static inline bool scene_upload(scene_t* sc, const scene_desc_t* d, md_gpu_strea
     memset(&sc->atoms, 0, sizeof(sc->atoms));
     sc->atoms.position = P;
     md_render_mol_frame_cell(sc->atoms.cell, md_unitcell_flags(&sc->state.unitcell) ? &sc->state.unitcell : NULL);   /* the lipids whole across it */
-    if (n_sel) sc->atoms.marks = S;
+    if (n_sel) sc->atoms.marks.data = S;
     if (!md_render_mol_update(kernels, s, &sc->topo, sc->dyn, &sc->atoms, MD_RENDER_MOL_UPDATE_REGROUP, sc->content)) { fprintf(stderr, "md_render_mol_update failed\n"); return false; }
 
     /* Instances along the cell (or the bounds) */

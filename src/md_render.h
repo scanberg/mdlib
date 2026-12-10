@@ -187,6 +187,20 @@ void md_render_destroy(md_render_ctx_t render);
 #define MD_RENDER_MARK_TAG_COUNT  8          /* tags 0 .. 7                         */
 #define MD_RENDER_MARK_TAG(tag)   ((uint8_t)(((tag) & 7u) << MD_RENDER_MARK_TAG_SHIFT))
 
+/* An array over indices on the GPU (a set's bits, uint32 words, bit i of
+   word i / 32; the marks' bytes), flat or in pages as a VM's: with `pages`,
+   pages of 1 << page_shift elements, element i in the slot pages[i >>
+   page_shift] of `data`, at (slot << page_shift | i & mask) there. Slots may
+   be shared: a page of one value (no marks; all set, none set) stands for
+   any number. md_render_paged_write keeps one so, writing the pages that
+   changed alone. data 0: absent (its default). */
+typedef struct md_render_paged_t {
+    md_gpu_addr_t data;
+    md_gpu_addr_t pages;           /* uint32 per page; 0: data flat                   */
+    uint32_t      page_shift;      /* with pages: 5..24 (a set's pages whole words)   */
+    uint32_t      _pad;
+} md_render_paged_t;
+
 typedef struct md_render_points_t {
     uint32_t      count;
 
@@ -210,18 +224,10 @@ typedef struct md_render_points_t {
     md_gpu_addr_t attr_index;      /* uint32 per point; 0: the point itself           */
     md_gpu_addr_t color;           /* uint32 RGBA8 per attribute, COLOR_POINTS        */
     md_gpu_addr_t palette_index;   /* uint16 per attribute, COLOR_PALETTE             */
-    md_gpu_addr_t visible[2];      /* bitsets over the attributes, ANDed; 0: all set  */
-    md_gpu_addr_t marks;           /* uint8 per attribute: bit 0 state 0, bit 1 state
+    md_render_paged_t visible[2];  /* sets over the attributes, ANDed; none: all set */
+    md_render_paged_t marks;       /* uint8 per attribute: bit 0 state 0, bit 1 state
                                       1, bits 2..4 the tag (MD_RENDER_MARK_*), 5..7
-                                      zero; 0: none set                               */
-    /* Pages (optional): visible[k] and marks in pages of 1 << attr_page_shift
-       attributes, each by a table of its own (uint32 per page: its slot in the
-       array), attribute a at (table[a >> shift] << shift | a & mask). Slots may
-       be shared, as a VM's: a page of one value (no marks, all shown) stands
-       for any number. A table of 0: that array flat. */
-    md_gpu_addr_t visible_pages[2];
-    md_gpu_addr_t marks_pages;
-    uint32_t      attr_page_shift; /* 5..24 (a bitset's page whole words); 0: none */
+                                      zero; none: none set                           */
 } md_render_points_t;
 
 /* The marks of `count` attributes into `dst`: the states from two sets (empty:
@@ -229,6 +235,30 @@ typedef struct md_render_points_t {
 void md_render_marks_write(uint8_t* dst, size_t count, md_bitset_t state0, md_bitset_t state1);
 /* The tag of the attributes of `set` (the later call wins where sets overlap) */
 void md_render_marks_tag(uint8_t* dst, size_t count, md_bitset_t set, uint32_t tag);
+
+/* A writer of an array in pages (md_render_paged_t), the caller's to keep
+   over the writes of one array: it holds the pool of slots and the table on
+   the device, and of each page its slot and what it holds. A write takes the
+   array whole; a page of one of the constant byte values shares that
+   constant's slot, any other has its own, and only the pages whose contents
+   changed are written (and the table, if a page moved). The pool grows as it
+   must (its address then changes); slots of pages gone constant are reused.
+   What a frame in flight reads is the caller's to keep: a write changes the
+   slots in place (stream-ordered, as an upload). */
+typedef struct md_render_pager_t md_render_pager_t;
+md_render_pager_t* md_render_pager_create(struct md_allocator_i* alloc);
+void md_render_pager_destroy(md_render_pager_t* p, md_gpu_stream_t s);
+/* `bytes` of data, elements of elem_bits (1: a set's bits, 8: the marks), in
+   pages of 1 << page_shift elements (a page whole bytes; a set's whole words);
+   the constants: byte values whose pages share a slot. The array in *out. */
+bool md_render_pager_write(md_render_pager_t* p, md_gpu_stream_t s, const void* data, uint64_t bytes, uint32_t elem_bits,
+                           uint32_t page_shift, const uint8_t* consts, uint32_t const_count, md_render_paged_t* out);
+/* A set over [0, count): its words, constants none set and all set */
+bool md_render_pager_write_set(md_render_pager_t* p, md_gpu_stream_t s, md_bitset_t set, uint32_t count, uint32_t page_shift,
+                               md_render_paged_t* out);
+/* What it holds: slots (the constants' among them), pages, bytes of the pool, and the pages the last write wrote */
+typedef struct md_render_pager_stats_t { uint32_t slots, pages, written; uint64_t pool_bytes; } md_render_pager_stats_t;
+md_render_pager_stats_t md_render_pager_stats(const md_render_pager_t* p);
 
 /* =========================================================================
    Batches
@@ -582,7 +612,7 @@ typedef struct md_render_batch_t {
        Of what the elements stand for (the bonds of a frame, some of which
        broke). Part of the geometry (MD_RENDER_CONTENT_GEOMETRY). 0: all set.
        Not SPLINES. */
-    md_gpu_addr_t      id_visible[2];
+    md_render_paged_t  id_visible[2];
 
     /* Clusters: the first level of the cull. Cluster c is the elements
        cluster_offset[c] .. cluster_offset[c + 1] (uint32 [cluster_count + 1],

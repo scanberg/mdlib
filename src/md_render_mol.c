@@ -3466,10 +3466,6 @@ static md_render_points_t atom_points(const md_render_mol_topo_t* topo, md_gpu_a
     p.visible[0]      = rep->visible;
     p.visible[1]      = atoms->visible;
     p.marks           = atoms->marks;
-    p.visible_pages[0] = rep->visible_pages;
-    p.visible_pages[1] = atoms->visible_pages;
-    p.marks_pages      = atoms->marks_pages;
-    p.attr_page_shift  = (rep->visible_pages || atoms->visible_pages || atoms->marks_pages) ? atoms->attr_page_shift : 0;
     return p;
 }
 
@@ -3592,8 +3588,8 @@ static void put_orders(md_render_batch_t* out, uint32_t cap, uint32_t* n, const 
             bo.index     = o->order_atoms + (md_gpu_addr_t)first * 8u;
             bo.index_map = map;
             bo.id        = o->order_id + (md_gpu_addr_t)first * 4u;
-            bo.id_visible[0] = 0;
-            bo.id_visible[1] = bond_visible;
+            bo.id_visible[0].data = 0;
+            bo.id_visible[1].data = bond_visible;
             bo.cluster_offset = 0;
             bo.cluster_count  = 0;
             bo.style.capsules.radius_scale = 0;
@@ -3622,7 +3618,7 @@ static void put_orders(md_render_batch_t* out, uint32_t cap, uint32_t* n, const 
             bc.index     = o->aromatic_atoms[k] + (md_gpu_addr_t)first * nc * 4u;
             bc.index_map = map;
             bc.id        = o->aromatic_id[k] + (md_gpu_addr_t)first * 4u;
-            bc.id_visible[1] = ring_visible;
+            bc.id_visible[1].data = ring_visible;
             bc.style.polygons.corners = nc;
             bc.style.polygons.radius  = tube;
             bc.style.polygons.inset   = inset;
@@ -3647,7 +3643,7 @@ static void put_orders(md_render_batch_t* out, uint32_t cap, uint32_t* n, const 
         bp.index     = o->partner_atoms;
         bp.index_map = map;
         bp.id        = o->partner_id;
-        bp.id_visible[1] = bond_visible;
+        bp.id_visible[1].data = bond_visible;
         bp.style.capsules.radius      = tube;
         bp.style.capsules.offset      = inset / tube;
         bp.style.capsules.side        = prt_side;
@@ -3912,8 +3908,8 @@ static uint32_t emit_batches(const md_render_mol_topo_t* topo, md_gpu_addr_t dyn
             b.index = topo->bond_pairs + (md_gpu_addr_t)beg * 4u;            /* compact: a word per bond */
             b.index_base = topo->bond_base + (md_gpu_addr_t)topo->bond_run_offset[c] * 4u;
             b.id    = topo->bond_ids   + (md_gpu_addr_t)beg * 4u;
-            b.id_visible[0]  = c == COVALENT && orders ? topo->single_bonds : 0;
-            b.id_visible[1]  = bond_visible;
+            b.id_visible[0].data = c == COVALENT && orders ? topo->single_bonds : 0;
+            b.id_visible[1].data = bond_visible;
             b.cluster_offset = topo->bond_cluster_offset[c];
             b.cluster_count  = topo->bond_cluster_count[c];
             put(out, cap, &n, &b);

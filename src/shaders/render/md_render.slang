@@ -225,10 +225,12 @@ struct BatchData {
     uint    set_mask;
     uint*   coord_set;          // uint per instance
     int*    set_delta;          // per set, in 16 bytes (0 for set 0)
-    uint*   page_visible0;      // the attributes' pages (attr_pages): visible0's table, visible1's, marks'
-    uint*   page_visible1;
+    uint*   page_visible0;      // arrays in pages (md_render_paged_t): visible0's table, visible1's, marks',
+    uint*   page_visible1;      // id_visible0's, id_visible1's
     uint*   page_marks;
-    uint    attr_pages;         // bits 0..4 the page shift; 8 visible0 paged, 9 visible1, 10 marks
+    uint*   page_id_visible0;
+    uint*   page_id_visible1;
+    uint    attr_pages;         // their shifts, 5 bits each in that order (0: flat)
     uint    _apad;
 };
 static const uint SM_POSITION = 1u, SM_VELOCITY = 2u, SM_RADIUS = 4u, SM_SPL_AXIS = 8u, SM_CAP_SIDE = 16u, SM_TRI_NORMAL = 32u;
@@ -641,18 +643,20 @@ bool test_bit(uint* set, uint i) {
     return ((set[i >> 5] >> (i & 31u)) & 1u) != 0u;
 }
 
-// Attribute a's place in an array of pages (md_render_points_t.attr_page_shift): by its table, its page's slot's
-uint attr_paged(uint* table, uint pages, uint bit, uint a) {
-    if ((pages & bit) == 0u) return a;
-    uint sh = pages & 31u;
+// Element a's place in an array (md_render_paged_t): a flat; in pages (its shift, at bit `at` of the record's
+// attr_pages, not 0), by its table, its page's slot's. pages: attr_pages, 0 without (KIND_ATTR_PAGES)
+uint attr_paged(uint* table, uint pages, uint at, uint a) {
+    uint sh = (pages >> at) & 31u;
+    if (sh == 0u) return a;
     return (table[a >> sh] << sh) | (a & ((1u << sh) - 1u));
 }
+uint batch_pages(Batch b) { return (b.ao_ & 1u) != 0u ? b.p->attr_pages : 0u; }
 
 bool attr_visible(Batch b, uint a) {
     if (b.attr_unknown) return true;
-    uint pg = (b.ao_ & 1u) != 0u ? b.p->attr_pages : 0u;      // KIND_ATTR_PAGES: the record's word read alone with pages
-    if ((b.flags & F_VISIBLE0) != 0u && !test_bit(b.visible0, gated(b, F_VISIBLE0, attr_paged(b.p->page_visible0, pg, 0x100u, a)))) return false;
-    if ((b.flags & F_VISIBLE1) != 0u && !test_bit(b.visible1, gated(b, F_VISIBLE1, attr_paged(b.p->page_visible1, pg, 0x200u, a)))) return false;
+    uint pg = batch_pages(b);
+    if ((b.flags & F_VISIBLE0) != 0u && !test_bit(b.visible0, gated(b, F_VISIBLE0, attr_paged(b.p->page_visible0, pg, 0u, a)))) return false;
+    if ((b.flags & F_VISIBLE1) != 0u && !test_bit(b.visible1, gated(b, F_VISIBLE1, attr_paged(b.p->page_visible1, pg, 5u, a)))) return false;
     return true;
 }
 
@@ -660,8 +664,9 @@ bool attr_visible(Batch b, uint a) {
 bool id_visible(Batch b, uint e) {
     if ((b.flags & (F_ID_VISIBLE0 | F_ID_VISIBLE1)) == 0u) return true;
     uint id = ((b.flags & F_ID) != 0u) ? b.id[gated(b, F_ID, e)] : e;
-    if ((b.flags & F_ID_VISIBLE0) != 0u && !test_bit(b.id_visible0, gated(b, F_ID_VISIBLE0, id))) return false;
-    if ((b.flags & F_ID_VISIBLE1) != 0u && !test_bit(b.id_visible1, gated(b, F_ID_VISIBLE1, id))) return false;
+    uint pg = batch_pages(b);
+    if ((b.flags & F_ID_VISIBLE0) != 0u && !test_bit(b.id_visible0, gated(b, F_ID_VISIBLE0, attr_paged(b.p->page_id_visible0, pg, 15u, id)))) return false;
+    if ((b.flags & F_ID_VISIBLE1) != 0u && !test_bit(b.id_visible1, gated(b, F_ID_VISIBLE1, attr_paged(b.p->page_id_visible1, pg, 20u, id)))) return false;
     return true;
 }
 
@@ -670,7 +675,7 @@ bool id_visible(Batch b, uint e) {
 uint attr_state(Batch b, uint a) {
     if ((b.flags & F_MARKS) == 0u) return 0u;
     if (b.attr_unknown) return 3u;
-    uint i = gated(b, F_MARKS, attr_paged(b.p->page_marks, (b.ao_ & 1u) != 0u ? b.p->attr_pages : 0u, 0x400u, a));
+    uint i = gated(b, F_MARKS, attr_paged(b.p->page_marks, batch_pages(b), 10u, a));
     uint m = (b.marks[i >> 2u] >> ((i & 3u) * 8u)) & 0x1Fu;
     return (m & 3u) != 0u ? m : 0u;
 }

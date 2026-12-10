@@ -1237,7 +1237,7 @@ static int run_gpu(int argc, char** argv) {
                                    !sc.partial ? "" : resident_scattered ? ", molecules at random" : ", one block of molecules",
                                    sc.topo.bond_count, sc.plan_ms, sc.write_ms);
         md_render_mol_atoms_t atoms = {0};
-        atoms.position = sc.pos; atoms.marks = sc.sel;
+        atoms.position = sc.pos; atoms.marks.data = sc.sel;
         if (src == SRC_MOL) {
             /* what a position change costs on top of the raster: the copy, and the copy after a regroup */
             const struct { const char* name; md_render_mol_update_flags_t flags; } ups[] = {
@@ -1369,7 +1369,7 @@ static int run_gpu(int argc, char** argv) {
                 }
             }
             md_render_points_t pts = {0};
-            pts.count = sc.atoms; pts.position = sc.pos; pts.radius = sc.rad; pts.color = sc.color; pts.marks = sc.sel;
+            pts.count = sc.atoms; pts.position = sc.pos; pts.radius = sc.rad; pts.color = sc.color; pts.marks.data = sc.sel;
             if (src != SRC_MOL) {
                 b[nb].key = 1; b[nb].kind = MD_RENDER_SPHERES; b[nb].count = sc.atoms; b[nb].points = pts;
                 if (src == SRC_HOST_GRID) { b[nb].cluster_offset = sc.atom_clusters; b[nb].cluster_count = sc.clusters; }
@@ -1679,7 +1679,7 @@ static int run_heavy(int argc, char** argv) {
         md_gpu_upload(s, S, sel, n ? n : 1);
         md_render_mol_atoms_t atoms = {0};
         atoms.position  = P;
-        atoms.marks     = S;
+        atoms.marks.data = S;
         md_render_mol_frame_cell(atoms.cell, md_unitcell_flags(&state.unitcell) ? &state.unitcell : NULL);
         if (!md_render_mol_update(kernels, s, &topo, dyn, &atoms, MD_RENDER_MOL_UPDATE_REGROUP, content)) { fprintf(stderr, "md_render_mol_update failed\n"); return 1; }
         const float unit[3] = { 1.0f, 1.0f, 1.0f };

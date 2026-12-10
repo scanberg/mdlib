@@ -2,6 +2,8 @@
 #include "md_render_debug.h"
 
 #include <core/md_allocator.h>
+#include <core/md_array.h>
+#include <core/md_hash.h>
 #include <core/md_log.h>
 
 #include <math.h>
@@ -201,10 +203,11 @@ typedef struct gpu_batch_t {
     uint32_t      set_count, set_mask;                            /* coordinate sets (KIND_COORD_SETS): how many, the fields they move (SM_*) */
     md_gpu_addr_t coord_set;                                      /* uint32 per instance: its set */
     md_gpu_addr_t set_delta;                                      /* int32 per set: its base less set 0's, in 16 bytes */
-    md_gpu_addr_t page_visible0, page_visible1, page_marks;       /* the attributes' pages: each array's table (attr_pages) */
-    uint32_t      attr_pages, _apad;                              /* bits 0..4 the page shift; 8 visible0 paged, 9 visible1, 10 marks */
+    md_gpu_addr_t page_visible0, page_visible1, page_marks;       /* arrays in pages (md_render_paged_t): each's table, */
+    md_gpu_addr_t page_id_visible0, page_id_visible1;
+    uint32_t      attr_pages, _apad;                              /* and its shift, 5 bits each in that order (0: flat) */
 } gpu_batch_t;
-_Static_assert(sizeof(gpu_batch_t) == 496, "Batch mirror");
+_Static_assert(sizeof(gpu_batch_t) == 512, "Batch mirror");
 
 typedef struct gpu_args_t {
     md_gpu_addr_t        view;
@@ -990,11 +993,7 @@ static void canonical_geometry(md_render_batch_t* out, const md_render_batch_t* 
     out->points.attr_index      = b->points.attr_index;
     out->points.visible[0]      = b->points.visible[0];
     out->points.visible[1]      = b->points.visible[1];
-    out->points.marks           = b->points.marks;      /* an address: the mask pass draws from it */
-    out->points.visible_pages[0] = b->points.visible_pages[0];
-    out->points.visible_pages[1] = b->points.visible_pages[1];
-    out->points.marks_pages      = b->points.marks_pages;
-    out->points.attr_page_shift  = b->points.attr_page_shift;
+    out->points.marks           = b->points.marks;      /* addresses: the mask pass draws from them */
     out->index           = b->index;
     out->index_base      = b->kind == MD_RENDER_CAPSULES ? b->index_base : 0;
     out->index_map       = b->index_map;
@@ -1093,10 +1092,14 @@ static bool validate(const md_render_frame_t* f) {
         return false;
     }
     for (uint32_t i = 0; i < f->batch_count; ++i) {
-        const uint32_t sh = f->batches[i].points.attr_page_shift;
-        if (sh && (sh < 5 || sh > 24)) {
-            MD_LOG_ERROR("md_render: batch %u: attr_page_shift %u; 5 to 24 (0: no pages)", i, sh);
-            return false;
+        const md_render_batch_t* b = &f->batches[i];
+        const md_render_paged_t* pa[5] = { &b->points.visible[0], &b->points.visible[1], &b->points.marks, &b->id_visible[0], &b->id_visible[1] };
+        for (int k = 0; k < 5; ++k) {
+            if (!pa[k]->data || !pa[k]->pages) continue;
+            if (pa[k]->page_shift < 5 || pa[k]->page_shift > 24) {
+                MD_LOG_ERROR("md_render: batch %u: an array in pages of 1 << %u; 5 to 24", i, pa[k]->page_shift);
+                return false;
+            }
         }
     }
     uint64_t total = 0;
@@ -1166,7 +1169,7 @@ static bool validate(const md_render_frame_t* f) {
                 MD_LOG_ERROR("md_render: batch %u: splines need an index (control points and their flags)", i);
                 return false;
             }
-            if (b->index_map || b->id_visible[0] || b->id_visible[1]) {
+            if (b->index_map || b->id_visible[0].data || b->id_visible[1].data) {
                 MD_LOG_ERROR("md_render: batch %u: splines take no index map and no visibility by id", i);
                 return false;
             }
@@ -1283,7 +1286,7 @@ static uint32_t batch_clusters(const md_render_batch_t* b) {
 static void bounds_canonical(md_render_batch_t* x, const md_render_batch_t* a) {
     canonical_geometry(x, a);
     x->key = 0;
-    if (!x->id_visible[0] && !x->id_visible[1]) x->id = 0;
+    if (!x->id_visible[0].data && !x->id_visible[1].data) x->id = 0;
     x->points.velocity = 0;
     x->color.transparency = 0.0f;                           /* nor on where the elements go */
     x->points.velocity_stride = 0;
@@ -1456,7 +1459,7 @@ static change_t compare(const md_render_view_t v, const md_render_frame_t* f) {
         c = CHANGE_STATE;
         /* the colours of a batch that dims the elements without state 0 follow the marks */
         for (uint32_t i = 0; i < f->batch_count; ++i) {
-            if (f->batches[i].color.desaturate_unmarked > 0.0f && f->batches[i].points.marks) { c = CHANGE_APPEARANCE; break; }
+            if (f->batches[i].color.desaturate_unmarked > 0.0f && f->batches[i].points.marks.data) { c = CHANGE_APPEARANCE; break; }
         }
     }
     return c;
@@ -1541,7 +1544,7 @@ static void no_null(gpu_batch_t* g, md_gpu_addr_t zero) {
                              &g->visible0, &g->visible1, &g->marks, &g->index_map, &g->index, &g->id, &g->id_visible0, &g->id_visible1, &g->radius_scale,
                              &g->radius_table, &g->cluster_offset, &g->spl_axis, &g->spl_profile, &g->cap_side, &g->fade_key, &g->tri_normal,
                              &g->cap_cell, &g->index_base, &g->attr_offset, &g->coord_set, &g->set_delta,
-                             &g->page_visible0, &g->page_visible1, &g->page_marks };
+                             &g->page_visible0, &g->page_visible1, &g->page_marks, &g->page_id_visible0, &g->page_id_visible1 };
     for (size_t i = 0; i < sizeof(opt) / sizeof(opt[0]); ++i) if (!*opt[i]) *opt[i] = zero;
 }
 
@@ -1571,38 +1574,41 @@ static void fill_batch(gpu_batch_t* g, const md_render_batch_t* b, uint32_t n_in
     g->color          = p->color;
     g->palette_index  = p->palette_index;
     g->palette        = b->color.palette;
-    g->visible0       = p->visible[0];
-    g->visible1       = p->visible[1];
-    g->marks          = p->marks;
-    if (p->attr_page_shift) {
-        g->page_visible0 = p->visible[0] ? p->visible_pages[0] : 0;
-        g->page_visible1 = p->visible[1] ? p->visible_pages[1] : 0;
-        g->page_marks    = p->marks ? p->marks_pages : 0;
-        g->attr_pages    = p->attr_page_shift | (g->page_visible0 ? 0x100u : 0u) | (g->page_visible1 ? 0x200u : 0u) | (g->page_marks ? 0x400u : 0u);
-        if (g->attr_pages & 0x700u) g->kind |= KIND_ATTR_PAGES;
+    g->visible0       = p->visible[0].data;
+    g->visible1       = p->visible[1].data;
+    g->marks          = p->marks.data;
+    {   /* the arrays in pages: each's table and shift (KIND_ATTR_PAGES: any) */
+        const md_render_paged_t* pa[5] = { &p->visible[0], &p->visible[1], &p->marks, &b->id_visible[0], &b->id_visible[1] };
+        md_gpu_addr_t* pt[5] = { &g->page_visible0, &g->page_visible1, &g->page_marks, &g->page_id_visible0, &g->page_id_visible1 };
+        for (int k = 0; k < 5; ++k) {
+            if (!pa[k]->data || !pa[k]->pages || !pa[k]->page_shift) continue;
+            *pt[k] = pa[k]->pages;
+            g->attr_pages |= (pa[k]->page_shift & 31u) << (5 * k);
+        }
+        if (g->attr_pages) g->kind |= KIND_ATTR_PAGES;
     }
     g->index          = b->index;
     g->index_base     = b->kind == MD_RENDER_CAPSULES && b->index ? b->index_base : 0;
     g->index_map      = b->index_map;
     g->attr_offset    = b->attr_offset;
     g->id             = b->id;
-    g->id_visible0    = b->id_visible[0];
-    g->id_visible1    = b->id_visible[1];
+    g->id_visible0    = b->id_visible[0].data;
+    g->id_visible1    = b->id_visible[1].data;
     g->transforms      = xf;
     g->transforms_prev = xf_prev;
     uint32_t f = 0;
     if (b->index)          f |= F_INDEX;
     if (b->index_map)      f |= F_INDEX_MAP;
     if (g->index_base)     f |= F_INDEX16;
-    if (b->id_visible[0])  f |= F_ID_VISIBLE0;
-    if (b->id_visible[1])  f |= F_ID_VISIBLE1;
+    if (b->id_visible[0].data) f |= F_ID_VISIBLE0;
+    if (b->id_visible[1].data) f |= F_ID_VISIBLE1;
     if (p->velocity)       f |= F_VELOCITY;
     if (g->radius)         f |= F_RADIUS;
     if (g->radius_table)   f |= F_RADIUS_TABLE;
     if (p->attr_index)     f |= F_ATTR_INDEX;
-    if (p->visible[0])     f |= F_VISIBLE0;
-    if (p->visible[1])     f |= F_VISIBLE1;
-    if (p->marks)          f |= F_MARKS;
+    if (p->visible[0].data) f |= F_VISIBLE0;
+    if (p->visible[1].data) f |= F_VISIBLE1;
+    if (p->marks.data)      f |= F_MARKS;
     if (b->id)             f |= F_ID;
     if (p->color)          f |= F_COLOR;
     if (p->palette_index)  f |= F_PALETTE_IDX;
@@ -2626,7 +2632,7 @@ static bool run_masks(md_gpu_stream_t s, md_render_view_t v, const md_render_fra
     bool any = false;
     for (uint32_t i = 0; i < f->batch_count; ++i) {
         const md_render_batch_t* b = &f->batches[i];
-        if (b->count && b->points.marks) {
+        if (b->count && b->points.marks.data) {
             if (culled_kind(b->kind)) has[hw_kind(b->kind)] = any = true;
         }
     }
@@ -3172,6 +3178,166 @@ void md_render_marks_tag(uint8_t* dst, size_t count, md_bitset_t set, uint32_t t
             w &= w - 1u;
         }
     }
+}
+
+
+/* ---- Arrays in pages (md_render_pager_t) ------------------------------------------ */
+
+struct md_render_pager_t {
+    md_allocator_i*     alloc;
+    md_gpu_addr_t       pool, table;
+    uint64_t            pool_slots, table_cap;      /* capacities: slots, entries */
+    uint64_t            page_bytes;
+    uint32_t            pages, nc, slots, written;  /* slots: the pool's used, the constants' first */
+    uint8_t             consts[8];
+    md_array(uint32_t)  slot;       /* per page: its slot (UINT32_MAX: none yet) */
+    md_array(uint64_t)  hash;       /* per page: what its own slot holds */
+    md_array(uint32_t)  free_slots;
+    md_array(uint32_t)  cls;        /* the write's: per page its constant, or UINT32_MAX its own */
+    md_array(uint64_t)  hnew;
+};
+
+md_render_pager_t* md_render_pager_create(md_allocator_i* alloc) {
+    if (!alloc) alloc = md_get_heap_allocator();
+    md_render_pager_t* p = md_alloc(alloc, sizeof(*p));
+    if (!p) return NULL;
+    memset(p, 0, sizeof(*p));
+    p->alloc = alloc;
+    return p;
+}
+
+static void pager_reset(md_render_pager_t* p, md_gpu_stream_t s) {
+    if (p->pool)  md_gpu_free(s, p->pool);
+    if (p->table) md_gpu_free(s, p->table);
+    p->pool = p->table = 0;
+    p->pool_slots = p->table_cap = 0;
+    p->pages = p->slots = 0;
+    md_array_shrink(p->slot, 0);
+    md_array_shrink(p->hash, 0);
+    md_array_shrink(p->free_slots, 0);
+}
+
+void md_render_pager_destroy(md_render_pager_t* p, md_gpu_stream_t s) {
+    if (!p) return;
+    pager_reset(p, s);
+    md_array_free(p->slot, p->alloc); md_array_free(p->hash, p->alloc); md_array_free(p->free_slots, p->alloc);
+    md_array_free(p->cls, p->alloc);  md_array_free(p->hnew, p->alloc);
+    md_free(p->alloc, p, sizeof(*p));
+}
+
+bool md_render_pager_write(md_render_pager_t* p, md_gpu_stream_t s, const void* data, uint64_t bytes, uint32_t elem_bits,
+                           uint32_t page_shift, const uint8_t* consts, uint32_t const_count, md_render_paged_t* out) {
+    if (!p || !s || !out || (!data && bytes) || const_count > 8 || page_shift > 24 || !elem_bits || elem_bits > 32 ||
+        ((uint64_t)elem_bits << page_shift) % 8u != 0u || (elem_bits == 1u && page_shift < 5)) {
+        MD_LOG_ERROR("md_render_pager_write: no pager, stream or output, or pages of %u elements of %u bits are not whole %s",
+                     1u << MD_MIN(page_shift, 24u), elem_bits, elem_bits == 1u ? "words" : "bytes");
+        return false;
+    }
+    const uint64_t pb = ((uint64_t)elem_bits << page_shift) / 8u;
+    const uint32_t np = (uint32_t)((bytes + pb - 1) / pb);
+    /* another shape: a pager anew */
+    if (pb != p->page_bytes || np != p->pages || const_count != p->nc || memcmp(consts, p->consts, const_count) != 0) {
+        pager_reset(p, s);
+        p->page_bytes = pb;
+        p->pages = np;
+        p->nc = const_count;
+        memcpy(p->consts, consts, const_count);
+        md_array_resize(p->slot, np, p->alloc);
+        md_array_resize(p->hash, np, p->alloc);
+        for (uint32_t q = 0; q < np; ++q) { p->slot[q] = UINT32_MAX; p->hash[q] = 0; }
+        p->slots = const_count;
+    }
+    /* each page: its constant, or its own and what it holds */
+    md_array_resize(p->cls, np, p->alloc);
+    md_array_resize(p->hnew, np, p->alloc);
+    uint32_t own = 0;
+    for (uint32_t q = 0; q < np; ++q) {
+        const uint8_t* d = (const uint8_t*)data + (uint64_t)q * pb;
+        const uint64_t n = MD_MIN(pb, bytes - (uint64_t)q * pb);
+        uint32_t c = UINT32_MAX;
+        for (uint32_t k = 0; k < const_count && c == UINT32_MAX; ++k) {
+            uint64_t i = 0;
+            while (i < n && d[i] == consts[k]) ++i;
+            if (i == n) c = k;
+        }
+        p->cls[q] = c;
+        if (c == UINT32_MAX) { p->hnew[q] = md_hash64(d, (size_t)n, 0x5D1Bu) | 1u; own++; }
+    }
+    /* the pool: room for the constants and every page of its own */
+    const uint64_t need = (uint64_t)const_count + own;
+    if (need > p->pool_slots) {
+        const uint64_t cap = MD_MAX(need, p->pool_slots * 2u);
+        const md_gpu_addr_t pool = md_gpu_malloc(s, MD_GPU_MEM_DEVICE, (size_t)(cap * pb)).gpu;
+        if (!pool) { MD_LOG_ERROR("md_render_pager_write: no pool of %llu bytes", (unsigned long long)(cap * pb)); return false; }
+        if (p->pool) {
+            md_gpu_copy(s, pool, p->pool, (size_t)((uint64_t)p->slots * pb));
+            md_gpu_free(s, p->pool);
+        } else {
+            for (uint32_t k = 0; k < const_count; ++k) md_gpu_memset(s, pool + (uint64_t)k * pb, consts[k], (size_t)pb);
+        }
+        p->pool = pool;
+        p->pool_slots = cap;
+    }
+    /* out: the slots of pages gone constant; then in: those of their own, written where they changed */
+    bool moved = false;
+    for (uint32_t q = 0; q < np; ++q) {
+        if (p->cls[q] == UINT32_MAX) continue;
+        if (p->slot[q] != UINT32_MAX && p->slot[q] >= const_count) md_array_push(p->free_slots, p->slot[q], p->alloc);
+        if (p->slot[q] != p->cls[q]) { p->slot[q] = p->cls[q]; moved = true; }
+    }
+    p->written = 0;
+    for (uint32_t q = 0; q < np; ++q) {
+        if (p->cls[q] != UINT32_MAX) continue;
+        uint32_t sl = p->slot[q];
+        if (sl != UINT32_MAX && sl >= const_count) {
+            if (p->hash[q] == p->hnew[q]) continue;
+        } else {
+            sl = md_array_size(p->free_slots) ? p->free_slots[md_array_pop(p->free_slots)] : p->slots++;
+            p->slot[q] = sl;
+            moved = true;
+        }
+        const uint64_t n = MD_MIN(pb, bytes - (uint64_t)q * pb);
+        md_gpu_upload(s, p->pool + (uint64_t)sl * pb, (const uint8_t*)data + (uint64_t)q * pb, (size_t)n);
+        p->hash[q] = p->hnew[q];
+        p->written++;
+    }
+    if (np > p->table_cap) {
+        if (p->table) md_gpu_free(s, p->table);
+        p->table = md_gpu_malloc(s, MD_GPU_MEM_DEVICE, (size_t)np * 4u).gpu;
+        p->table_cap = p->table ? np : 0;
+        moved = true;
+        if (!p->table) { MD_LOG_ERROR("md_render_pager_write: no table of %u pages", np); return false; }
+    }
+    if (moved && np) md_gpu_upload(s, p->table, p->slot, (size_t)np * 4u);
+    out->data = p->pool;
+    out->pages = p->table;
+    out->page_shift = page_shift;
+    out->_pad = 0;
+    return true;
+}
+
+bool md_render_pager_write_set(md_render_pager_t* p, md_gpu_stream_t s, md_bitset_t set, uint32_t count, uint32_t page_shift,
+                               md_render_paged_t* out) {
+    if (!p) return false;
+    const size_t words = ((size_t)count + 63) / 64;
+    uint64_t* w = md_alloc(p->alloc, MD_MAX(words, (size_t)1) * 8);
+    if (!w) return false;
+    for (size_t k = 0; k < words; ++k) w[k] = md_bitset_word(set, (uint32_t)(k * 64));
+    if (count & 63u) w[words - 1] &= (1ull << (count & 63u)) - 1u;      /* none past count */
+    const uint8_t consts[2] = { 0x00, 0xFF };
+    const bool ok = md_render_pager_write(p, s, w, ((uint64_t)count + 7) / 8, 1u, page_shift, consts, 2, out);
+    md_free(p->alloc, w, MD_MAX(words, (size_t)1) * 8);
+    return ok;
+}
+
+md_render_pager_stats_t md_render_pager_stats(const md_render_pager_t* p) {
+    md_render_pager_stats_t st = {0};
+    if (!p) return st;
+    st.slots = p->slots - (uint32_t)md_array_size(p->free_slots);
+    st.pages = p->pages;
+    st.written = p->written;
+    st.pool_bytes = p->pool_slots * p->page_bytes;
+    return st;
 }
 
 md_render_targets_t md_render_view_targets(md_render_view_t v) {
