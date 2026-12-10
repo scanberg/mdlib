@@ -169,8 +169,11 @@ struct Args {
     uint  vel_instance;         // the topology's instance: the stamp a last update's copy carries
     uint  small_bond_word;      // the small bonds' runs' pairs (escapes, bond_pairs compact) from this word,
     uint  small_bond_first;     // the first run's from this bond on
-    uint  _lpad;
+    uint  page_shift;           // the caller's arrays in pages of 1 << page_shift atoms (page_table)
     uint* atom_point;           // sol_atom_point: per atom of the system, its point
+    uint* page_table;           // per page: its slot in position's and velocity's pools (has_pages)
+    uint  page_base;            // the page table's index of the topology's atom 0
+    uint  has_pages;
 };
 MD_SHADER_ARGS(Args);
 
@@ -231,10 +234,19 @@ uint upload_index(Args a, uint atom) {
     return a.resident[a.resident_words + w] + countbits(a.resident[w] & ((1u << (atom & 31u)) - 1u));
 }
 
+// Atom i's place in the caller's arrays (position, velocity): i, or with pages, its page's slot's (page_base + i
+// of the table's atoms). A page not present is the caller's error: slot 0's
+uint atom_at(Args a, uint i) {
+    if (a.has_pages == 0u) return i;
+    uint g = a.page_base + i;
+    uint slot = a.page_table[g >> a.page_shift];
+    return slot == 0xFFFFFFFFu ? 0u : (slot << a.page_shift) | (g & ((1u << a.page_shift) - 1u));
+}
+
 // Atom i's position: from the uploaded frame (a frame's regroup), or the caller's
 float3 atom_pos(Args a, uint i) {
     if (a.quantized != 0u) return dequant(a.qsrc, a.qpar, upload_index(a, i));
-    uint* p = a.position + i * (a.stride >> 2);
+    uint* p = a.position + atom_at(a, i) * (a.stride >> 2);
     return float3(asfloat(p[0]), asfloat(p[1]), asfloat(p[2]));
 }
 
@@ -543,10 +555,11 @@ void sol_gather(uint3 tid : SV_DispatchThreadID) {
     uint n = a.atom_count;
     for (uint p = tid.x; p < n; p += grid_threads(n)) {
         uint atom = a.atom_order[p];
-        uint* q = a.position + atom * (a.stride >> 2u);
+        uint at = atom_at(a, atom);
+        uint* q = a.position + at * (a.stride >> 2u);
         store_point(a.points, p, uint3(q[0], q[1], q[2]), point_w(a, p, atom));
         if (a.has_velocity != 0u) {
-            uint* w = a.velocity + atom * (a.vel_stride >> 2u);
+            uint* w = a.velocity + at * (a.vel_stride >> 2u);
             storeAligned<8>((uint2*)a.vel_out + p, uint2(w[0], w[1]));
         }
     }
@@ -616,7 +629,7 @@ void sol_velocity(uint3 tid : SV_DispatchThreadID) {
         if (last) {
             uint q    = (a.has_src != 0u && p >= a.static_atoms) ? a.src_point[p - a.static_atoms] : p;
             uint atom = a.atom_order[p];
-            uint* x   = a.position + atom * (a.stride >> 2u);
+            uint* x   = a.position + atom_at(a, atom) * (a.stride >> 2u);
             float3 old = asfloat(loadAligned<16>((uint4*)a.points + q).xyz);
             v = mi(c, float3(asfloat(x[0]), asfloat(x[1]), asfloat(x[2])) - old) * a.vel_inv_dt;
         }

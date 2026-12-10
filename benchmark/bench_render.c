@@ -987,6 +987,47 @@ static void bench_frames(md_gpu_stream_t s, md_render_mol_ctx_t kernels, scene_t
             if (rr >= 2) t[rr - 2] = md_tick_to_milliseconds(md_tick_now() - t0);
         }
         print_times("update from positions (the copy)     ", t, reps);
+        /* the same through pages of 4096 atoms (md_render_mol_atoms_t.page_table), their slots in random order */
+        const uint32_t shift = 12, page = 1u << shift, n = sc->topo.atom_count, pages = (n + page - 1) / page;
+        uint32_t* table = malloc((size_t)pages * 4);
+        md_gpu_mem_t tb = md_gpu_malloc(s, MD_GPU_MEM_HOST_WRITE, (size_t)pages * 4);
+        const md_gpu_addr_t pool = md_gpu_malloc(s, MD_GPU_MEM_DEVICE, (size_t)pages * page * 12).gpu;
+        if (table && tb.cpu && pool) {
+            for (uint32_t p = 0; p < pages; ++p) table[p] = p;
+            uint64_t rs = 0x9E3779B97F4A7C15ull;
+            for (uint32_t p = pages; p > 1; --p) {
+                rs ^= rs << 13; rs ^= rs >> 7; rs ^= rs << 17;
+                const uint32_t q = (uint32_t)(rs % p), x = table[p - 1]; table[p - 1] = table[q]; table[q] = x;
+            }
+            for (uint32_t p = 0; p < pages; ++p) {
+                const uint32_t cnt = MD_MIN(page, n - p * page);
+                md_gpu_copy(s, pool + (uint64_t)table[p] * page * 12, sc->pos + (uint64_t)p * page * 12, (size_t)cnt * 12);
+            }
+            memcpy(tb.cpu, table, (size_t)pages * 4);
+            ap.position   = pool;
+            ap.page_table = tb.gpu;
+            ap.page_shift = shift;
+            for (uint32_t rr = 0; rr < reps + 2; ++rr) {
+                md_tick_t t0 = md_tick_now();
+                md_render_mol_update(kernels, s, &sc->topo, sc->dyn, &ap, 0, NULL);
+                md_gpu_stream_sync(s);
+                if (rr >= 2) t[rr - 2] = md_tick_to_milliseconds(md_tick_now() - t0);
+            }
+            print_times("update from pages of 4096 (the copy) ", t, reps);
+            for (uint32_t rr = 0; rr < reps + 2; ++rr) {
+                md_tick_t t0 = md_tick_now();
+                md_render_mol_update(kernels, s, &sc->topo, sc->dyn, &ap, MD_RENDER_MOL_UPDATE_REGROUP, NULL);
+                md_gpu_stream_sync(s);
+                if (rr >= 2) t[rr - 2] = md_tick_to_milliseconds(md_tick_now() - t0);
+            }
+            print_times("update from pages (regroup + copy)   ", t, reps);
+            ap.position = sc->pos; ap.page_table = 0; ap.page_shift = 0;
+            md_render_mol_update(kernels, s, &sc->topo, sc->dyn, &ap, MD_RENDER_MOL_UPDATE_REGROUP, NULL);
+            md_gpu_stream_sync(s);
+        }
+        if (pool) md_gpu_free(s, pool);
+        if (tb.gpu) md_gpu_free(s, tb.gpu);
+        free(table);
     }
     printf("  frames block: %.1f MB for 4 slots (%.1f bytes per resident atom), the upload buffer %.1f MB\n",
            size / 1048576.0, (double)size / (sc->topo.point_count ? sc->topo.point_count : 1), md_render_mol_frame_size(&sc->topo) / 1048576.0);

@@ -9219,6 +9219,91 @@ UTEST(render, mol_plan_clusters) {
     if (gpu) f_close(&fx);
 }
 
+/* Pages (md_render_mol_atoms_t.page_table): the positions and velocities in
+   pages of 64 atoms, the pages' slots shuffled in their pools, the topology's
+   atoms past the table's first (page_base), give the per-frame block of the
+   positions flat: byte for byte without a regroup, given velocities and those
+   derived from the positions (velocity_dt); with one (whose order of the small
+   molecules is the atomics', flat or not), the same points. */
+static int cmp_point16(const void* x, const void* y) { return memcmp(x, y, 16); }
+static uint8_t* read_block(fix_t* fx, md_gpu_addr_t base, uint64_t size);
+UTEST(render, mol_pages_as_flat) {
+    const char* files[] = { MD_UNITTEST_DATA_DIR "/tryptophan-md.gro", MD_UNITTEST_DATA_DIR "/tubulin-A-B.pdb" };
+    fix_t fx;
+    if (!f_open(&fx)) return;
+    md_render_mol_ctx_t kernels = md_render_mol_create(fx.dev, NULL);
+    ASSERT_TRUE(kernels != NULL);
+    for (size_t f = 0; f < sizeof(files) / sizeof(files[0]); ++f) {
+        md_allocator_i* alloc = md_vm_arena_create(MD_GIGABYTES(1));
+        md_system_t sys = { .alloc = alloc };
+        md_system_state_t state = { .alloc = alloc };
+        ASSERT_TRUE(load_system(&sys, &state, files[f]));
+        md_temp_scope_t temp = md_temp_begin();
+        md_render_mol_plan_t plan;
+        ASSERT_TRUE(md_render_mol_plan(&plan, &sys, NULL, temp));
+        md_render_mol_topo_t topo;
+        ASSERT_TRUE(md_render_mol_write(fx.gfx, &topo, &plan, md_gpu_malloc(fx.gfx, MD_GPU_MEM_DEVICE, plan.size).gpu, NULL));
+        const uint32_t n = topo.atom_count, shift = 6, page = 1u << shift, base = 37;
+        const uint32_t pages = (base + n + page - 1) / page, slots = pages + 1;
+        /* two frames, the second moved; the velocities any half3 */
+        float* x0 = malloc((size_t)n * 12), *x1 = malloc((size_t)n * 12);
+        uint16_t* v = malloc((size_t)n * 8);
+        for (uint32_t i = 0; i < n; ++i) {
+            for (int c = 0; c < 3; ++c) { x0[3 * i + c] = (&state.xyz[i].x)[c]; x1[3 * i + c] = x0[3 * i + c] + 0.05f * (float)((i * 7 + c) % 5); }
+            for (int c = 0; c < 4; ++c) v[4 * i + c] = (uint16_t)(0x3800 + ((i + c) % 64));
+        }
+        /* slot of page p: reversed, slot 0 left unused */
+        uint32_t* table = malloc((size_t)pages * 4);
+        for (uint32_t p = 0; p < pages; ++p) table[p] = slots - 1 - p;
+        float* px0 = calloc((size_t)slots * page, 12), *px1 = calloc((size_t)slots * page, 12);
+        uint16_t* pv = calloc((size_t)slots * page, 8);
+        for (uint32_t i = 0; i < n; ++i) {
+            const uint32_t g = base + i, at = (table[g >> shift] << shift) | (g & (page - 1));
+            memcpy(px0 + 3 * (size_t)at, x0 + 3 * (size_t)i, 12); memcpy(px1 + 3 * (size_t)at, x1 + 3 * (size_t)i, 12);
+            memcpy(pv + 4 * (size_t)at, v + 4 * (size_t)i, 8);
+        }
+        const md_gpu_addr_t F0 = f_buf(&fx, x0, n * 12), F1 = f_buf(&fx, x1, n * 12), FV = f_buf(&fx, v, n * 8);
+        const md_gpu_addr_t P0 = f_buf(&fx, px0, slots * page * 12), P1 = f_buf(&fx, px1, slots * page * 12), PV = f_buf(&fx, pv, slots * page * 8);
+        const md_gpu_addr_t TB = f_buf(&fx, table, pages * 4);
+        for (int mode = 0; mode < 4; ++mode) {          /* & 1: velocities derived, & 2: regrouped */
+            const md_render_mol_update_flags_t rg = (mode & 2) ? MD_RENDER_MOL_UPDATE_REGROUP : 0;
+            uint8_t* img[2];
+            for (int paged = 0; paged < 2; ++paged) {
+                const md_gpu_addr_t dyn = md_gpu_malloc(fx.gfx, MD_GPU_MEM_DEVICE, topo.dynamic_size_velocity).gpu;
+                md_render_mol_atoms_t a = {0};
+                if (paged) { a.page_table = TB; a.page_shift = shift; a.page_base = base; }
+                if (!(mode & 1)) a.velocity = paged ? PV : FV; else a.velocity_dt = 0.5f;
+                a.position = paged ? P0 : F0;
+                ASSERT_TRUE(md_render_mol_update(kernels, fx.gfx, &topo, dyn, &a, rg | MD_RENDER_MOL_UPDATE_RESET_VELOCITY, NULL));
+                a.position = paged ? P1 : F1;
+                ASSERT_TRUE(md_render_mol_update(kernels, fx.gfx, &topo, dyn, &a, rg, NULL));
+                img[paged] = read_block(&fx, dyn, topo.dynamic_size_velocity);
+                md_gpu_free(fx.gfx, dyn);
+            }
+            uint64_t bytes = topo.dynamic_size_velocity;
+            if (rg) {                                   /* the points (first in the block) as sets */
+                bytes = (uint64_t)topo.point_count * 16u;
+                for (int k = 0; k < 2; ++k) qsort(img[k], topo.point_count, 16, cmp_point16);
+            }
+            size_t diff = 0;
+            for (uint64_t k = 0; k < bytes; ++k) diff += img[0][k] != img[1][k];
+            printf("    %s, velocities %s%s: %u atoms, %zu of %llu bytes differ\n", strrchr(files[f], '/') + 1, (mode & 1) ? "derived" : "given",
+                   rg ? ", regrouped (the points)" : "", n, diff, (unsigned long long)bytes);
+            EXPECT_EQ((size_t)0, diff);
+            free(img[0]); free(img[1]);
+        }
+        md_gpu_free(fx.gfx, F0); md_gpu_free(fx.gfx, F1); md_gpu_free(fx.gfx, FV);
+        md_gpu_free(fx.gfx, P0); md_gpu_free(fx.gfx, P1); md_gpu_free(fx.gfx, PV); md_gpu_free(fx.gfx, TB);
+        md_gpu_free(fx.gfx, topo.base);
+        free(x0); free(x1); free(v); free(table); free(px0); free(px1); free(pv);
+        md_temp_end(temp);
+        md_system_free(&sys);
+        md_vm_arena_destroy(alloc);
+    }
+    md_render_mol_destroy(kernels);
+    f_close(&fx);
+}
+
 static uint8_t* read_block(fix_t* fx, md_gpu_addr_t base, uint64_t size) {
     md_gpu_mem_t rb = md_gpu_malloc(fx->gfx, MD_GPU_MEM_HOST_READ, size);
     if (!rb.cpu) return NULL;

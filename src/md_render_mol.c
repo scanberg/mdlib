@@ -2552,10 +2552,12 @@ typedef struct gpu_mol_args_t {
     uint32_t dbg, na_count, der_count, der_cell, ord_count, prt_count, lip_count, lod_count;
     uint32_t vel_derive;
     float    vel_inv_dt;
-    uint32_t vel_instance, small_bond_word, small_bond_first, _lpad;
+    uint32_t vel_instance, small_bond_word, small_bond_first, page_shift;
     md_gpu_addr_t atom_point;
+    md_gpu_addr_t page_table;
+    uint32_t page_base, has_pages;
 } gpu_mol_args_t;
-_Static_assert(sizeof(gpu_mol_args_t) == 66 * 8 + 54 * 4, "gpu_mol_args_t mirrors Args");
+_Static_assert(sizeof(gpu_mol_args_t) == 67 * 8 + 56 * 4, "gpu_mol_args_t mirrors Args");
 
 /* The bench's probes of the regroup's write (not in the header): what it
    leaves out (see Args.dbg in the shader: the atoms' order, the bonds; never
@@ -2843,6 +2845,16 @@ static bool update_impl(md_render_mol_ctx_t r, md_gpu_stream_t s, const md_rende
     a.has_velocity        = !fr && atoms->velocity ? 1u : 0u;
     a.radius_override     = atoms->radius;
     a.has_radius          = atoms->radius ? 1u : 0u;
+    if (atoms->page_table) {
+        if (atoms->page_shift > 24u) {
+            MD_LOG_ERROR("md_render_mol_update: page_shift %u: pages of at most 1 << 24 atoms", atoms->page_shift);
+            return false;
+        }
+        a.page_table = atoms->page_table;
+        a.page_shift = atoms->page_shift;
+        a.page_base  = atoms->page_base;
+        a.has_pages  = 1u;
+    }
 
     bool ok = true;
     const dyn_layout_t D = dyn_of(topo);

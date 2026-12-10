@@ -590,7 +590,8 @@ bool md_render_mol_bonds_write(md_gpu_stream_t stream, md_render_mol_bonds_t* ou
    ========================================================================= */
 
 typedef struct md_render_mol_atoms_t {
-    md_gpu_addr_t position;        /* float3, `stride` bytes apart                    */
+    md_gpu_addr_t position;        /* float3, `stride` bytes apart; with page_table,
+                                      the pool of the pages' slots                   */
     uint32_t      stride;          /* 0: 12                                           */
     uint32_t      velocity_stride; /* 0: 8                                            */
     md_gpu_addr_t velocity;        /* packed half3 per atom, optional (the same for
@@ -616,6 +617,14 @@ typedef struct md_render_mol_atoms_t {
                                       theirs is used), md_render_mol_frame_cell's;
                                       the derived points take their atoms at the
                                       images nearest their first. All 0: none       */
+    /* Pages (optional; the update's position and velocity): the caller's atoms
+       in pages of 1 << page_shift, atom g of the table in slot page_table[g >>
+       page_shift] of the pools, at (slot << page_shift | g & mask) there; the
+       topology's atom i is the table's page_base + i. A page holding an atom
+       the topology reads must be present (UINT32_MAX: not present). */
+    md_gpu_addr_t page_table;      /* uint per page; 0: none (position is flat)      */
+    uint32_t      page_shift;      /* at most 24                                     */
+    uint32_t      page_base;
     const struct md_render_mol_bonds_t* bonds;  /* the frame's bonds where they are
                                       not the system's (see Bonds of a frame); the
                                       same for update and emit. NULL: the system's  */
