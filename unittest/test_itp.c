@@ -541,3 +541,67 @@ UTEST(itp, macros_for_charge_and_mass) {
     EXPECT_TRUE(mol->atoms[2].has_mass);
     md_vm_arena_destroy(alloc);
 }
+
+// A bentopy system shipped without its .itp files: [ molecules ] names types the topology never defines. Each is defined
+// by its first copy: lipids as residues of their own (two entries of one name, the two leaflets, taken together), a
+// placed protein's copies all in one residue (bentopy's: named by its placement tag), split into one residue each, and a
+// homo-dimer's chain not taken for the unit (the copies of two residues, which the atoms after them do not continue).
+static void gro_atom(md_str_writer_t* sb, int resid, const char* res, const char* name, int* nr) {
+    const float x = 1.0f + 0.3f * (float)(*nr % 50), y = 1.0f + 0.3f * (float)((*nr / 50) % 50), z = 1.0f + 0.3f * (float)(*nr / 2500);
+    md_str_writer_fmt(sb, "%5d%-5s%5s%5d%8.3f%8.3f%8.3f\n", resid, res, name, *nr % 100000, x, y, z);
+    *nr += 1;
+}
+
+UTEST(itp, molecule_types_defined_by_their_first_copies) {
+    md_allocator_i* alloc = md_vm_arena_create(MD_GIGABYTES(1));
+    md_str_writer_t sb = md_str_writer_create(alloc);
+    md_str_writer_push_cstr(&sb, "bentopy\n");
+    md_str_writer_push_cstr(&sb, "   43\n");
+    int nr = 1;
+    static const char* lip[3] = {"NC3", "PO4", "C1A"};
+    for (int l = 0; l < 3; ++l) for (int a = 0; a < 3; ++a) gro_atom(&sb, 1 + l, "POPC", lip[a], &nr);        // 9: POPC 2 + POPC 1
+    static const char* prot[4] = {"BB", "SC1", "BB", "SC2"};
+    for (int c = 0; c < 3; ++c) for (int a = 0; a < 4; ++a) gro_atom(&sb, 0, "pm", prot[a], &nr);              // 12: PROT 3, one residue
+    for (int r = 0; r < 2; ++r) { gro_atom(&sb, 1 + r, "LYS", "BB", &nr); gro_atom(&sb, 1 + r, "LYS", "SC1", &nr); }   // 4: SOLO 1, two residues
+    for (int c = 0; c < 2; ++c) for (int ch = 0; ch < 2; ++ch) {                                                  // 12: DIMER 2, chains of 3
+        gro_atom(&sb, 1, "ALA", "BB", &nr); gro_atom(&sb, 1, "ALA", "SC1", &nr); gro_atom(&sb, 2, "GLY", "BB", &nr);
+    }
+    for (int c = 0; c < 4; ++c) gro_atom(&sb, 1, "ion", "NA", &nr);                                             // 4: NA 4, one residue
+    for (int c = 0; c < 2; ++c) gro_atom(&sb, 2, "ixn", "NA", &nr);                                             // 2: NA 2, placed again, another tag
+    md_str_writer_push_cstr(&sb, "  20.00000  20.00000  20.00000\n");
+    md_str_t gro = md_str_writer_to_str(&sb);
+
+    md_system_t sys = { .alloc = alloc };
+    md_system_state_t state = { .alloc = alloc };
+    ASSERT_TRUE(md_gro_system_init_from_str(&sys, &state, gro, NULL));
+    ASSERT_EQ(sys.atom.count, 43u);
+    const size_t res_before = sys.residue.count;
+
+    md_itp_data_t data = {0};
+    md_str_t top = MD_STR_INIT("#include \"martini_v2.2/missing.itp\"\n[ system ]\nbentopy\n[ molecules ]\nPOPC 2\nPOPC 1\nPROT 3\nSOLO 1\nDIMER 2\nNA 4\nNA 2\n");
+    ASSERT_TRUE(md_itp_data_parse_str(&data, top, MD_STR_LIT(""), alloc));
+    ASSERT_EQ(md_array_size(data.moleculetypes), 0u);
+
+    ASSERT_TRUE(md_itp_system_supplement(&sys, &data));
+    // One residue per protein and per ion now: 3 lipids, 3 proteins (from 1), the 2 of the one copy, the dimers' 8, 4 ions
+    // (from 1) and 2 more (from 1)
+    EXPECT_EQ(res_before, 3u + 1u + 2u + 8u + 1u + 1u);
+    EXPECT_EQ(sys.residue.count, 3u + 3u + 2u + 8u + 4u + 2u);
+    ASSERT_EQ(sys.instance.mol_type.count, 5u);
+    EXPECT_TRUE(md_str_eq(sys.instance.mol_type.name[0], MD_STR_LIT("POPC")));
+    EXPECT_TRUE(md_str_eq(sys.instance.mol_type.name[2], MD_STR_LIT("SOLO")));
+    EXPECT_TRUE(md_str_eq(sys.instance.mol_type.name[3], MD_STR_LIT("DIMER")));
+    ASSERT_EQ(md_system_instance_count(&sys), 3u + 3u + 1u + 2u + 4u + 2u);
+    // The one copy is both its residues (the next entry fits after them only); the dimer's copies are 6 atoms: from 25, 31
+    EXPECT_EQ(md_system_instance_residue_range(&sys, 6).end - md_system_instance_residue_range(&sys, 6).beg, 2u);
+    EXPECT_EQ(md_system_residue_atom_range(&sys, md_system_instance_residue_range(&sys, 7).beg).beg, 25u);
+    EXPECT_EQ(md_system_residue_atom_range(&sys, md_system_instance_residue_range(&sys, 8).beg).beg, 31u);
+    // No bonds given: none are complete, they are inferred
+    for (size_t i = 0; i < sys.atom.count; ++i) EXPECT_FALSE(sys.atom.bonds_complete && sys.atom.bonds_complete[i]);
+    // Inferred, the instances are the molecules, of the five types
+    ASSERT_TRUE(md_system_infer(&sys, &state, NULL));
+    EXPECT_EQ(md_system_molecule_count(&sys), 15u);
+    EXPECT_EQ(md_system_molecule_type_idx(&sys, 7), 3);
+
+    md_vm_arena_destroy(alloc);
+}

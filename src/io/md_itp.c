@@ -605,7 +605,7 @@ static bool moleculetype_matches_at(const match_ctx_t* ctx, const md_itp_molecul
             const bool top_new = i > 0 && (mol->atoms[i].res_nr != mol->atoms[i - 1].res_nr || !md_str_eq(mol->atoms[i].res_name, mol->atoms[i - 1].res_name));
             const bool sys_new = i > 0 && ac[offset + i] != ac[offset + i - 1];
             if (top_new != sys_new) return false;
-            if (i == 0 || sys_new) {
+            if ((i == 0 || sys_new) && mol->atoms[i].res_name.len) {     // No residue name (md_itp_data_define_from_system): any
                 if (!names_match(md_system_residue_name(sys, (size_t)ac[offset + i]), mol->atoms[i].res_name)) return false;
             }
         }
@@ -724,6 +724,225 @@ size_t md_itp_match_system(md_itp_instance_t** out_instances, const md_itp_data_
     return md_array_size(*out_instances) - beg;
 }
 
+// ### MOLECULE TYPES FROM THE SYSTEM ###
+
+// The atoms [a, a + n) and [b, b + n) are the same sequence: their particle types (a type is its name, as matched here)
+static inline bool atoms_same(const md_system_t* sys, size_t a, size_t b, size_t n) {
+    return md_memcmp(sys->atom.type_idx + a, sys->atom.type_idx + b, n * sizeof(*sys->atom.type_idx)) == 0;
+}
+
+// The k residues from r and the k from s: the same numbers of atoms and the same names
+static bool residues_same(const md_system_t* sys, size_t r, size_t s, size_t k) {
+    const uint32_t* ao = sys->residue.atom_offset;
+    for (size_t i = 0; i < k; ++i) {
+        if (ao[r + i + 1] - ao[r + i] != ao[s + i + 1] - ao[s + i]) return false;
+        if (!md_str_eq(md_system_residue_name(sys, r + i), md_system_residue_name(sys, s + i))) return false;
+    }
+    return true;
+}
+
+// The unit of count copies from atom off, residue r (which starts there), as whole residues: the fewest k residues the
+// next count copies repeat and the atoms after them do not continue (unless the next entry is of the same name, which
+// does: a membrane's two leaflets). 0 for none.
+static size_t unit_of_residues(const md_system_t* sys, size_t off, size_t r, size_t count, bool may_continue) {
+    const size_t num_res = sys->residue.count;
+    const uint32_t* ao = sys->residue.atom_offset;
+    for (size_t k = 1; r + k * count <= num_res; ++k) {
+        const size_t p = ao[r + k] - off;
+        bool same = true;
+        for (size_t j = 1; j < count && same; ++j) {
+            same = residues_same(sys, r, r + j * k, k) && atoms_same(sys, off, off + j * p, p);
+        }
+        if (!same) continue;
+        const size_t next = r + count * k;
+        if (!may_continue && next + k <= num_res && residues_same(sys, r, next, k) && atoms_same(sys, off, ao[next], p)) continue;    // Continued
+        return p;
+    }
+    return 0;
+}
+
+// The unit of an entry of count copies from atom off (residue r starts there), and whether its copies split residue r.
+// One copy has its extent from what follows: the fewest residues after which the next entry (next, of next_count
+// copies; -1 for none) fits, judged without looking further.
+static size_t entry_unit(const md_system_t* sys, const md_itp_data_t* data, size_t off, size_t r, size_t count, int64_t next,
+                         size_t next_count, bool may_continue, bool* split) {
+    const size_t num_res = sys->residue.count;
+    const uint32_t* ao = sys->residue.atom_offset;
+    const size_t res_atoms = ao[r + 1] - off;
+    *split = false;
+    if (count == 1) {
+        if (next < 0) return sys->atom.count - off;     // The last: the rest of the system
+        if (next_count == 0) return res_atoms;          // Not looking further
+        const md_str_t next_name = data->molecules[next].name;
+        const int64_t next_type = find_moleculetype(data, next_name);
+        const match_ctx_t ctx = { .sys = sys };
+        for (size_t k = 1; r + k < num_res; ++k) {
+            const size_t p = ao[r + k] - off;
+            bool fits;
+            if (next_type >= 0) {
+                fits = moleculetype_matches_at(&ctx, &data->moleculetypes[next_type], off + p);
+            } else {
+                bool next_split;
+                fits = entry_unit(sys, data, off + p, r + k, next_count, -1, 0, false, &next_split) > 0;
+            }
+            if (fits) return p;
+        }
+        return 0;
+    }
+    size_t p = unit_of_residues(sys, off, r, count, may_continue);
+    if (!p && res_atoms % count == 0) {
+        // The copies in one residue
+        const size_t q = res_atoms / count;
+        bool same = true;
+        for (size_t j = 1; j < count && same; ++j) same = atoms_same(sys, off, off + j * q, q);
+        if (same) {
+            p = q;
+            *split = true;
+        }
+    }
+    return p;
+}
+
+// A type of copies split from one residue takes no residue name: bentopy's is the placement's tag (mmFAD, miFAD: one FAD
+// placed in two compartments), not the molecule's
+static void push_from_system(md_itp_data_t* data, md_str_t name, const md_system_t* sys, size_t off, size_t n, bool split, md_allocator_i* alloc) {
+    md_itp_moleculetype_t mol = { .name = md_alloc_str(alloc, name), .nrexcl = 0, .from_system = true };
+    md_array_resize(mol.atoms, n, alloc);
+    md_residue_idx_t res = md_system_residue_find_by_atom_idx(sys, off);
+    int32_t res_nr = 1;
+    for (size_t i = 0; i < n; ++i) {
+        const size_t a = off + i;
+        if (res >= 0 && i > 0 && a >= md_system_residue_atom_range(sys, (size_t)res).end) {
+            res += 1;
+            res_nr += 1;
+        }
+        md_str_t atom_name = md_atom_name(&sys->atom, a);
+        md_str_t res_name  = (res >= 0 && !split) ? md_system_residue_name(sys, (size_t)res) : MD_STR_LIT("");
+        mol.atoms[i] = (md_itp_atom_t){
+            .type = md_alloc_str(alloc, atom_name),
+            .name = md_alloc_str(alloc, atom_name),
+            .res_name = md_alloc_str(alloc, res_name),
+            .res_nr = res_nr,
+        };
+    }
+    md_array_push(data->moleculetypes, mol, alloc);
+}
+
+typedef struct {
+    uint32_t res;       // The residue split
+    uint32_t count;     // into this many, of
+    uint32_t size;      // this many atoms each
+} res_split_t;
+
+// The residues split, one residue per copy: a copy of the residue's name and number each
+static void split_residues(md_system_t* sys, const res_split_t* splits, size_t num_splits) {
+    md_residue_data_t* res = &sys->residue;
+    size_t added = 0;
+    for (size_t i = 0; i < num_splits; ++i) added += splits[i].count - 1;
+    if (!added) return;
+    const size_t old_count = res->count;
+    const size_t new_count = old_count + added;
+    md_label_t* name = 0;
+    md_sequence_id_t* seq_id = 0;
+    uint32_t* atom_offset = 0;
+    uint8_t* typed_kind = 0;
+    md_array_resize(name, new_count, sys->alloc);
+    md_array_resize(seq_id, new_count, sys->alloc);
+    md_array_resize(atom_offset, new_count + 1, sys->alloc);
+    if (res->typed_kind) md_array_resize(typed_kind, new_count, sys->alloc);
+    size_t out = 0;
+    size_t s = 0;
+    for (size_t r = 0; r < old_count; ++r) {
+        const bool split = s < num_splits && splits[s].res == r;
+        const size_t copies = split ? splits[s].count : 1;
+        const size_t size   = split ? splits[s].size : 0;
+        for (size_t c = 0; c < copies; ++c) {
+            name[out] = res->name[r];
+            seq_id[out] = res->seq_id[r];
+            atom_offset[out] = res->atom_offset[r] + (uint32_t)(c * size);
+            if (typed_kind) typed_kind[out] = res->typed_kind[r];
+            out += 1;
+        }
+        s += split ? 1 : 0;
+    }
+    atom_offset[out] = res->atom_offset[old_count];
+    MD_ASSERT(out == new_count);
+    md_array_free(res->name, sys->alloc);
+    md_array_free(res->seq_id, sys->alloc);
+    md_array_free(res->atom_offset, sys->alloc);
+    if (res->typed_kind) md_array_free(res->typed_kind, sys->alloc);
+    res->name = name;
+    res->seq_id = seq_id;
+    res->atom_offset = atom_offset;
+    res->typed_kind = typed_kind;
+    res->count = new_count;
+}
+
+size_t md_itp_data_define_from_system(md_itp_data_t* data, md_system_t* sys, md_allocator_i* alloc) {
+    MD_ASSERT(data);
+    MD_ASSERT(sys);
+    MD_ASSERT(alloc);
+    const size_t num_entries = md_array_size(data->molecules);
+    if (!num_entries || !sys->atom.count || !sys->atom.type_idx || !sys->residue.count || !sys->residue.atom_offset) return 0;
+
+    md_temp_scope_t temp = md_temp_begin_avoid(alloc);
+    md_allocator_i* temp_arena = md_temp_allocator(temp);
+    res_split_t* splits = 0;
+    size_t defined = 0;
+    size_t off = 0;
+    const size_t atom_count = sys->atom.count;
+
+    for (size_t e = 0; e < num_entries && off < atom_count; ) {
+        // One entry at a time: the next of the same name finds the type this one defines (bentopy writes the two leaflets
+        // of a membrane as two, and a molecule placed twice as two placements, a residue each)
+        const md_str_t name = data->molecules[e].name;
+        const size_t count = data->molecules[e].count > 0 ? (size_t)data->molecules[e].count : 0;
+        e += 1;
+        if (!count) continue;
+
+        const int64_t type = find_moleculetype(data, name);
+        if (type >= 0) {
+            const size_t n = md_array_size(data->moleculetypes[type].atoms);
+            if (data->moleculetypes[type].from_system && n && count > 1) {
+                // Placed again (a second placement): its copies in one residue of their own, split as the first's
+                const md_residue_idx_t r = md_system_residue_find_by_atom_idx(sys, off);
+                if (r >= 0 && md_system_residue_atom_range(sys, (size_t)r).beg == off &&
+                    md_system_residue_atom_range(sys, (size_t)r).end - off == n * count) {
+                    md_array_push(splits, ((res_split_t){ (uint32_t)r, (uint32_t)count, (uint32_t)n }), temp_arena);
+                }
+            }
+            off += n * count;
+            continue;
+        }
+
+        const md_residue_idx_t r = md_system_residue_find_by_atom_idx(sys, off);
+        if (r < 0 || md_system_residue_atom_range(sys, (size_t)r).beg != off) {
+            MD_LOG_INFO("itp: '" MD_STR_FMT "' would start at atom %zu, inside a residue: not defined from the system", MD_STR_ARG(name), off + 1);
+            break;
+        }
+        // The next entry, for the extent of one copy, and whether it may continue this one
+        const int64_t next = e < num_entries ? (int64_t)e : -1;
+        const size_t next_count = next >= 0 && data->molecules[next].count > 0 ? (size_t)data->molecules[next].count : 0;
+        const bool may_continue = next >= 0 && md_str_eq(data->molecules[next].name, name);
+        bool split = false;
+        const size_t p = entry_unit(sys, data, off, (size_t)r, count, next, next_count, may_continue, &split);
+        if (split) md_array_push(splits, ((res_split_t){ (uint32_t)r, (uint32_t)count, (uint32_t)p }), temp_arena);
+        if (!p || off + p * count > atom_count) {
+            MD_LOG_INFO("itp: no copies of '" MD_STR_FMT "' found from atom %zu: not defined from the system", MD_STR_ARG(name), off + 1);
+            break;
+        }
+        // The residues as they will be (a copy of the split residue), which the type takes its residue names from
+        push_from_system(data, name, sys, off, p, split, alloc);
+        defined += 1;
+        off += p * count;
+    }
+
+    split_residues(sys, splits, md_array_size(splits));
+    if (defined) MD_LOG_INFO("itp: %zu molecule types defined by their first copies in the system (no [ moleculetype ] for them)", defined);
+    md_temp_end(temp);
+    return defined;
+}
+
 // ### APPLICATION ###
 
 static const md_itp_atomtype_t* find_atomtype(const md_itp_data_t* data, md_str_t name) {
@@ -746,6 +965,18 @@ bool md_itp_system_supplement(md_system_t* sys, const md_itp_data_t* data) {
     md_temp_scope_t temp = md_temp_begin_avoid(sys->alloc);
     md_allocator_i* temp_arena = md_temp_allocator(temp);
     bool result = false;
+
+    // Molecule types [ molecules ] names but the topology does not define: by their first copies, in a copy of the data
+    md_itp_data_t local = *data;
+    for (size_t e = 0; e < md_array_size(data->molecules); ++e) {
+        if (find_moleculetype(data, data->molecules[e].name) < 0) {
+            local.moleculetypes = 0;
+            md_array_push_array(local.moleculetypes, data->moleculetypes, md_array_size(data->moleculetypes), temp_arena);
+            md_itp_data_define_from_system(&local, sys, temp_arena);
+            data = &local;
+            break;
+        }
+    }
 
     md_itp_instance_t* instances = 0;
     const size_t num_instances = md_itp_match_system(&instances, data, sys, temp_arena);
@@ -787,6 +1018,7 @@ bool md_itp_system_supplement(md_system_t* sys, const md_itp_data_t* data) {
         const md_itp_moleculetype_t* mol = &data->moleculetypes[t];
         const size_t off = instances[k].atom_offset;
         const size_t n = md_array_size(mol->atoms);
+        if (mol->from_system) continue;     // Gives nothing but the molecule: its bonds are inferred
         for (size_t i = 0; i < n; ++i) {
             covered[off + i] = 1;
             charge[off + i]  = type_charge[t][i];
@@ -876,6 +1108,7 @@ bool md_itp_system_supplement(md_system_t* sys, const md_itp_data_t* data) {
         md_memset(bead, 0, num_particle_types);
         for (size_t k = 0; k < num_instances; ++k) {
             const md_itp_moleculetype_t* mol = &data->moleculetypes[instances[k].type];
+            if (mol->from_system) continue;     // No masses to tell
             const size_t off = instances[k].atom_offset;
             const size_t n = md_array_size(mol->atoms);
             size_t like = 0;
