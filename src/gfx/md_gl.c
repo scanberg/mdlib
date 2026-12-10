@@ -2112,7 +2112,7 @@ void md_gl_mol_set_bond_orders(md_gl_mol_t handle, const md_system_t* sys, const
         return;
     }
     const uint32_t mol_bond_count = mol->bond_count;
-    if (sys_bond_count == 0 || !sys->bond.pairs || !sys->bond.flags) {
+    if (sys_bond_count == 0) {
         return;
     }
     const uint32_t num_formed = delta ? (uint32_t)MD_MIN(delta->num_formed, (size_t)(mol_bond_count - sys_bond_count)) : 0;
@@ -2130,8 +2130,9 @@ void md_gl_mol_set_bond_orders(md_gl_mol_t handle, const md_system_t* sys, const
     // region of the frame's chemistry has its own flags
     uint32_t* pairs = md_alloc(alloc, 2 * MD_MAX(bond_count, 1) * sizeof(uint32_t));
     uint32_t* flags = md_alloc(alloc, MD_MAX(bond_count, 1) * sizeof(uint32_t));
-    md_memcpy(pairs, sys->bond.pairs, 2 * sys_bond_count * sizeof(uint32_t));
-    for (uint32_t i = 0; i < sys_bond_count; ++i) flags[i] = (uint32_t)sys->bond.flags[i];
+    // Of either form (md_bond_data_t, COMPACT)
+    MD_STATIC_ASSERT(sizeof(md_bond_flags_t) == sizeof(uint32_t), "Bond flags are read as u32");
+    md_bond_get((md_atom_pair_t*)pairs, (md_bond_flags_t*)flags, &sys->bond, 0, sys_bond_count);
     if (delta) {
         md_bitset_iter_t it = md_bitset_iter(delta->broken);
         while (md_bitset_iter_next(&it)) {
@@ -2609,8 +2610,13 @@ static void mol_init(molecule_t* gl_mol, md_gl_mol_t handle, const md_system_t* 
     gl_mol->bond_count = (uint32_t)sys->bond.count;
     gl_mol->buffer[GL_BUFFER_BOND_ATOM_INDICES] = gl_buffer_create(gl_mol->bond_count * sizeof(uint32_t) * 2, NULL, GL_DYNAMIC_COPY);
 
-    if (sys->bond.pairs) {
-        md_gl_mol_set_bonds(handle, 0, gl_mol->bond_count, sys->bond.pairs, sizeof(md_atom_pair_t));
+    if (gl_mol->bond_count) {
+        // Of either form (md_bond_data_t, COMPACT): as arrays, for the upload
+        md_allocator_i* heap = md_get_heap_allocator();
+        md_atom_pair_t* bond_pairs = md_alloc(heap, gl_mol->bond_count * sizeof(md_atom_pair_t));
+        md_bond_get(bond_pairs, NULL, &sys->bond, 0, gl_mol->bond_count);
+        md_gl_mol_set_bonds(handle, 0, gl_mol->bond_count, bond_pairs, sizeof(md_atom_pair_t));
+        md_free(heap, bond_pairs, gl_mol->bond_count * sizeof(md_atom_pair_t));
         md_gl_mol_set_bond_orders(handle, sys, NULL, NULL);
     }
     md_gl_mol_set_chain_gaps(handle, sys);
