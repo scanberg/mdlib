@@ -280,6 +280,7 @@ UTEST(itp, residue_boundaries_disambiguate_polymers) {
     EXPECT_EQ(inst[1].atom_offset, 35u);
 
     ASSERT_TRUE(md_itp_system_supplement(&sys, &data));
+    ASSERT_TRUE(md_system_infer(&sys, &state, NULL));     // straight from its loader: inferred by its caller
     EXPECT_EQ(md_system_molecule_count(&sys), 2u);
     // Two molecules of the one molecule type matched, the only molecule type of the system
     ASSERT_EQ(md_system_molecule_type_count(&sys), 1u);
@@ -353,6 +354,7 @@ UTEST(itp, supplement_replaces_only_covered_bonds) {
     md_itp_data_t data = {0};
     ASSERT_TRUE(md_itp_data_parse_str(&data, make_msc_itp(alloc, "MSC", 2), MD_STR_LIT(""), alloc));
     ASSERT_TRUE(md_itp_system_supplement(&sys, &data));
+    ASSERT_TRUE(md_system_infer(&sys, &state, NULL));     // straight from its loader: inferred by its caller
 
     EXPECT_EQ(sys.bond.count, 1u + 13u + 1u);
     EXPECT_EQ(sys.bond.pairs[0].idx[0], 14);
