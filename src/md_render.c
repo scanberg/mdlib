@@ -204,10 +204,11 @@ typedef struct gpu_batch_t {
     md_gpu_addr_t coord_set;                                      /* uint32 per instance: its set */
     md_gpu_addr_t set_delta;                                      /* int32 per set: its base less set 0's, in 16 bytes */
     md_gpu_addr_t page_visible0, page_visible1, page_marks;       /* arrays in pages (md_render_paged_t): each's table, */
-    md_gpu_addr_t page_id_visible0, page_id_visible1;
-    uint32_t      attr_pages, _apad;                              /* and its shift, 5 bits each in that order (0: flat) */
+    md_gpu_addr_t page_id_visible0, page_id_visible1, page_color, page_palette_index;
+    uint32_t      attr_pages, attr_pages2;                        /* and its shift, 5 bits each in that order (0: flat),
+                                                                     the colours' in the second word */
 } gpu_batch_t;
-_Static_assert(sizeof(gpu_batch_t) == 512, "Batch mirror");
+_Static_assert(sizeof(gpu_batch_t) == 528, "Batch mirror");
 
 typedef struct gpu_args_t {
     md_gpu_addr_t        view;
@@ -1093,8 +1094,9 @@ static bool validate(const md_render_frame_t* f) {
     }
     for (uint32_t i = 0; i < f->batch_count; ++i) {
         const md_render_batch_t* b = &f->batches[i];
-        const md_render_paged_t* pa[5] = { &b->points.visible[0], &b->points.visible[1], &b->points.marks, &b->id_visible[0], &b->id_visible[1] };
-        for (int k = 0; k < 5; ++k) {
+        const md_render_paged_t* pa[7] = { &b->points.visible[0], &b->points.visible[1], &b->points.marks, &b->id_visible[0], &b->id_visible[1],
+                                           &b->points.color, &b->points.palette_index };
+        for (int k = 0; k < 7; ++k) {
             if (!pa[k]->data || !pa[k]->pages) continue;
             if (pa[k]->page_shift < 5 || pa[k]->page_shift > 24) {
                 MD_LOG_ERROR("md_render: batch %u: an array in pages of 1 << %u; 5 to 24", i, pa[k]->page_shift);
@@ -1544,7 +1546,8 @@ static void no_null(gpu_batch_t* g, md_gpu_addr_t zero) {
                              &g->visible0, &g->visible1, &g->marks, &g->index_map, &g->index, &g->id, &g->id_visible0, &g->id_visible1, &g->radius_scale,
                              &g->radius_table, &g->cluster_offset, &g->spl_axis, &g->spl_profile, &g->cap_side, &g->fade_key, &g->tri_normal,
                              &g->cap_cell, &g->index_base, &g->attr_offset, &g->coord_set, &g->set_delta,
-                             &g->page_visible0, &g->page_visible1, &g->page_marks, &g->page_id_visible0, &g->page_id_visible1 };
+                             &g->page_visible0, &g->page_visible1, &g->page_marks, &g->page_id_visible0, &g->page_id_visible1,
+                             &g->page_color, &g->page_palette_index };
     for (size_t i = 0; i < sizeof(opt) / sizeof(opt[0]); ++i) if (!*opt[i]) *opt[i] = zero;
 }
 
@@ -1571,21 +1574,24 @@ static void fill_batch(gpu_batch_t* g, const md_render_batch_t* b, uint32_t n_in
     g->radius_table   = radii ? p->radius_table : 0;
     g->radius_table_count = g->radius_table ? (p->radius_table_count < 0x10000u ? p->radius_table_count : 0x10000u) : 0;
     g->attr_index     = p->attr_index;
-    g->color          = p->color;
-    g->palette_index  = p->palette_index;
+    g->color          = p->color.data;
+    g->palette_index  = p->palette_index.data;
     g->palette        = b->color.palette;
     g->visible0       = p->visible[0].data;
     g->visible1       = p->visible[1].data;
     g->marks          = p->marks.data;
     {   /* the arrays in pages: each's table and shift (KIND_ATTR_PAGES: any) */
-        const md_render_paged_t* pa[5] = { &p->visible[0], &p->visible[1], &p->marks, &b->id_visible[0], &b->id_visible[1] };
-        md_gpu_addr_t* pt[5] = { &g->page_visible0, &g->page_visible1, &g->page_marks, &g->page_id_visible0, &g->page_id_visible1 };
-        for (int k = 0; k < 5; ++k) {
+        const md_render_paged_t* pa[7] = { &p->visible[0], &p->visible[1], &p->marks, &b->id_visible[0], &b->id_visible[1],
+                                           &p->color, &p->palette_index };
+        md_gpu_addr_t* pt[7] = { &g->page_visible0, &g->page_visible1, &g->page_marks, &g->page_id_visible0, &g->page_id_visible1,
+                                 &g->page_color, &g->page_palette_index };
+        for (int k = 0; k < 7; ++k) {
             if (!pa[k]->data || !pa[k]->pages || !pa[k]->page_shift) continue;
             *pt[k] = pa[k]->pages;
-            g->attr_pages |= (pa[k]->page_shift & 31u) << (5 * k);
+            if (k < 5) g->attr_pages  |= (pa[k]->page_shift & 31u) << (5 * k);
+            else       g->attr_pages2 |= (pa[k]->page_shift & 31u) << (5 * (k - 5));
         }
-        if (g->attr_pages) g->kind |= KIND_ATTR_PAGES;
+        if (g->attr_pages || g->attr_pages2) g->kind |= KIND_ATTR_PAGES;
     }
     g->index          = b->index;
     g->index_base     = b->kind == MD_RENDER_CAPSULES && b->index ? b->index_base : 0;
@@ -1610,8 +1616,8 @@ static void fill_batch(gpu_batch_t* g, const md_render_batch_t* b, uint32_t n_in
     if (p->visible[1].data) f |= F_VISIBLE1;
     if (p->marks.data)      f |= F_MARKS;
     if (b->id)             f |= F_ID;
-    if (p->color)          f |= F_COLOR;
-    if (p->palette_index)  f |= F_PALETTE_IDX;
+    if (p->color.data)          f |= F_COLOR;
+    if (p->palette_index.data)  f |= F_PALETTE_IDX;
     if (b->kind == MD_RENDER_SPHERES) {
         g->s0 = b->style.spheres.radius_scale;
         g->s1 = b->style.spheres.radius_add;

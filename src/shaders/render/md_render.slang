@@ -230,8 +230,10 @@ struct BatchData {
     uint*   page_marks;
     uint*   page_id_visible0;
     uint*   page_id_visible1;
+    uint*   page_color;         // the colours', palette indices'
+    uint*   page_palette_index;
     uint    attr_pages;         // their shifts, 5 bits each in that order (0: flat)
-    uint    _apad;
+    uint    attr_pages2;        // the colours' and palette indices'
 };
 static const uint SM_POSITION = 1u, SM_VELOCITY = 2u, SM_RADIUS = 4u, SM_SPL_AXIS = 8u, SM_CAP_SIDE = 16u, SM_TRI_NORMAL = 32u;
 
@@ -5890,13 +5892,15 @@ uint attr_color_packed(Batch b, uint ai) {
     } else if (b.color_mode == COLOR_PALETTE) {
         uint idx = 0u;
         if ((b.flags & F_PALETTE_IDX) != 0u) {
-            uint w = b.palette_index[gated(b, F_PALETTE_IDX, ai) >> 1];
-            idx = ((ai & 1u) != 0u) ? (w >> 16) : (w & 0xFFFFu);
+            uint pi = (b.ao_ & 1u) != 0u ? attr_paged(b.p->page_palette_index, b.p->attr_pages2, 5u, ai) : ai;
+            uint w = b.palette_index[gated(b, F_PALETTE_IDX, pi) >> 1];
+            idx = ((pi & 1u) != 0u) ? (w >> 16) : (w & 0xFFFFu);
         }
         if (idx >= b.palette_count) idx = 0u;
         c = b.palette_count > 0u ? b.palette[idx] : 0xFFFFFFFFu;     // idx < palette_count, else 0
     } else {
-        c = ((b.flags & F_COLOR) != 0u) ? b.color[gated(b, F_COLOR, ai)] : 0xFFFFFFFFu;
+        uint ci = (b.ao_ & 1u) != 0u ? attr_paged(b.p->page_color, b.p->attr_pages2, 0u, ai) : ai;
+        c = ((b.flags & F_COLOR) != 0u) ? b.color[gated(b, F_COLOR, ci)] : 0xFFFFFFFFu;
     }
     return c;
 }

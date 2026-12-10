@@ -395,7 +395,7 @@ UTEST(render, capsule_coverage_depth_pick) {
     md_render_batch_t b = {0};
     b.key = 3; b.kind = MD_RENDER_CAPSULES; b.count = 2; b.points.count = 4;
     b.points.position = f_buf(&fx, pos, sizeof(pos));
-    b.points.color    = f_buf(&fx, colors, sizeof(colors));
+    b.points.color.data    = f_buf(&fx, colors, sizeof(colors));
     b.style.capsules.radius = (float)R;
     b.color.sharpness = 1.0f;
     md_render_frame_t f = frame_of(W, H, cam, &b, 1);
@@ -470,7 +470,7 @@ UTEST(render, capsules_periodic_halves) {
     memset(b, 0, sizeof(b));
     b[0].key = 3; b[0].kind = MD_RENDER_CAPSULES; b[0].count = 2; b[0].points.count = 4;
     b[0].points.position = f_buf(&fx, pos, sizeof(pos));
-    b[0].points.color    = f_buf(&fx, colors, sizeof(colors));
+    b[0].points.color.data    = f_buf(&fx, colors, sizeof(colors));
     b[0].style.capsules.radius = (float)R;
     b[0].style.capsules.cell   = f_buf(&fx, cell, sizeof(cell));
     b[0].color.sharpness = 1.0f;
@@ -2828,7 +2828,7 @@ UTEST(render, triangles_match_their_mesh) {
     md_gpu_addr_t TP = f_buf(&fx, tet, sizeof(tet)), TI = f_buf(&fx, tet_idx, sizeof(tet_idx)), TC = f_buf(&fx, tet_col, sizeof(tet_col));
     for (int k = 2; k < 4; ++k) {
         b[k].count = 4; b[k].points.count = 4; b[k].points.position = TP; b[k].index = TI;
-        b[k].points.color = TC; b[k].color.mode = MD_RENDER_COLOR_POINTS;
+        b[k].points.color.data = TC; b[k].color.mode = MD_RENDER_COLOR_POINTS;
     }
     b[2].color.sharpness = 1.0f; b[2].transform = xf; b[2].transform_count = 2;
     b[3].color.sharpness = 0.0f;
@@ -6551,7 +6551,7 @@ UTEST(render, polygons_circles_match_their_tori) {
     memset(b, 0, sizeof(b));
     b[0].key = 61; b[0].kind = MD_RENDER_POLYGONS; b[0].count = N6; b[0].points.count = N6 * 6;
     b[0].points.position = f_buf(&fx, pos6, sizeof(pos6));
-    b[0].points.color    = f_buf(&fx, col6, sizeof(col6));
+    b[0].points.color.data    = f_buf(&fx, col6, sizeof(col6));
     b[0].color.mode = MD_RENDER_COLOR_POINTS; b[0].color.sharpness = 1.0f;
     b[0].style.polygons.corners = 6; b[0].style.polygons.radius = R; b[0].style.polygons.inset = INS;
     b[1].key = 62; b[1].kind = MD_RENDER_POLYGONS; b[1].count = N5; b[1].points.count = N5 * 5;
@@ -6934,7 +6934,7 @@ UTEST(render, attr_offset_per_instance) {
     b.key = 1; b.kind = MD_RENDER_SPHERES; b.count = 2; b.points.count = 2;
     b.points.position = f_buf(&fx, pos, sizeof(pos));
     b.points.attr_count = 4;
-    b.points.color = f_buf(&fx, colors, sizeof(colors));
+    b.points.color.data = f_buf(&fx, colors, sizeof(colors));
     b.style.spheres.radius_add = 0.5f;
     float xf[32] = { 1,0,0,0, 0,1,0,0, 0,0,1,0, 0,0,0,1,   1,0,0,0, 0,1,0,0, 0,0,1,0, 4,0,0,1 };
     b.transform = xf;
@@ -6997,7 +6997,9 @@ UTEST(render, attr_offset_per_instance) {
    The ids, the mask and the colour as of the arrays flat, to the bit; then again after a write that changes three
    pages of visible[0] (a mixed page's bits, a constant page mixed, a mixed page constant), of which it writes two, and a
    fourth made a copy of another (onto its slot, unwritten). Pages of the same contents share a slot: the slots are
-   the distinct pages, the second instance's marks (a copy of the first's) none of their own. */
+   the distinct pages, the second instance's marks (a copy of the first's) none of their own. The spheres coloured by
+   points and the splines by a palette, colours and palette indices in pages as well (the second instance's again the
+   first's, as molecules of a type coloured by element). */
 static uint32_t xs32(uint32_t* s) { *s ^= *s << 13; *s ^= *s >> 17; *s ^= *s << 5; return *s; }
 /* The slots an array in pages needs: its constants', and one for each distinct page of no constant */
 static uint32_t distinct_pages(const uint8_t* d, uint32_t pages, uint32_t pb, const uint8_t* consts, uint32_t nc) {
@@ -7036,6 +7038,16 @@ UTEST(render, attr_pages_as_flat) {
         }
     }
     memcpy(mk + N, mk, N);                      /* the second instance's marks the first's: their pages shared */
+    /* colours (the spheres) and palette indices (the splines) as by element: of a few values, the second instance's
+       the first's */
+    uint32_t* cl = malloc((size_t)A * 4);
+    uint16_t* pi = malloc((size_t)A * 2);
+    const uint32_t pal[6] = { 0xFF3060C0u, 0xFF20C040u, 0xFFC04020u, 0xFF808080u, 0xFFC0C020u, 0xFF8020C0u };
+    for (uint32_t i = 0; i < N; ++i) {
+        const uint32_t e = (i * 7u + i / 13u) % 6u;
+        cl[i] = cl[N + i] = pal[e];
+        pi[i] = pi[N + i] = (uint16_t)((e + 2u) % 6u);
+    }
     uint32_t offs[2] = { 0, N };
     float xf[32] = { 1,0,0,0, 0,1,0,0, 0,0,1,0, 0,0,0,1,   1,0,0,0, 0,1,0,0, 0,0,1,0, 16,0,0,1 };
     md_render_batch_t b = {0};
@@ -7043,7 +7055,7 @@ UTEST(render, attr_pages_as_flat) {
     b.points.position = f_buf(&fx, pos, (size_t)N * 12);
     b.points.attr_count = A;
     b.style.spheres.radius_add = 0.11f;
-    b.color.mode = MD_RENDER_COLOR_UNIFORM; b.color.uniform = 0xFF3060C0u; b.color.desaturate_unmarked = 0.5f;
+    b.color.mode = MD_RENDER_COLOR_POINTS; b.color.desaturate_unmarked = 0.5f;
     b.transform = xf; b.transform_count = 2;
     b.attr_offset = f_buf(&fx, offs, sizeof(offs));
     /* each row a spline over the same points, behind the spheres' centres */
@@ -7061,9 +7073,12 @@ UTEST(render, attr_pages_as_flat) {
     memset(&bb[1].style, 0, sizeof(bb[1].style));
     bb[1].style.splines.axis = f_buf(&fx, saxis, (size_t)N * 16);
     bb[1].style.splines.radius = 0.05f;
-    bb[1].color.uniform = 0xFF20C040u;
+    bb[1].color.mode = MD_RENDER_COLOR_PALETTE;
+    bb[1].color.palette = f_buf(&fx, pal, sizeof(pal));
+    bb[1].color.palette_count = 6;
     md_render_frame_t f = frame_of(W, H, make_camera(&c), bb, 2);
-    md_render_pager_t* pg[3] = { md_render_pager_create(NULL), md_render_pager_create(NULL), md_render_pager_create(NULL) };
+    md_render_pager_t* pg[5];
+    for (int k = 0; k < 5; ++k) pg[k] = md_render_pager_create(NULL);
     const uint8_t none = 0, sets[2] = { 0x00, 0xFF };
     uint32_t* id[2], *mask[2], *col[2];
     for (int step = 0; step < 2; ++step) {
@@ -7073,25 +7088,36 @@ UTEST(render, attr_pages_as_flat) {
             v0[8] = 0u;                         /* mixed, now all hidden */
             v0[9] = v0[4];                      /* mixed, now as another: onto its slot, unwritten */
         }
-        md_render_paged_t P[3];
+        md_render_paged_t P[5];
         ASSERT_TRUE(md_render_pager_write(pg[0], fx.gfx, v0, sizeof(v0), 1, SH, sets, 2, &P[0]));
         ASSERT_TRUE(md_render_pager_write(pg[1], fx.gfx, v1, sizeof(v1), 1, SH, sets, 2, &P[1]));
         ASSERT_TRUE(md_render_pager_write(pg[2], fx.gfx, mk, A, 8, SH, &none, 1, &P[2]));
-        const md_render_pager_stats_t st[3] = { md_render_pager_stats(pg[0]), md_render_pager_stats(pg[1]), md_render_pager_stats(pg[2]) };
-        printf("    step %d: %u pages; slots (written): visible0 %u (%u), visible1 %u (%u), marks %u (%u)\n", step, NP,
-               st[0].slots, st[0].written, st[1].slots, st[1].written, st[2].slots, st[2].written);
+        ASSERT_TRUE(md_render_pager_write(pg[3], fx.gfx, cl, (uint64_t)A * 4, 32, SH, NULL, 0, &P[3]));
+        ASSERT_TRUE(md_render_pager_write(pg[4], fx.gfx, pi, (uint64_t)A * 2, 16, SH, NULL, 0, &P[4]));
+        md_render_pager_stats_t st[5];
+        for (int k = 0; k < 5; ++k) st[k] = md_render_pager_stats(pg[k]);
+        printf("    step %d: %u pages; slots (written): visible0 %u (%u), visible1 %u (%u), marks %u (%u), colours %u (%u), palette indices %u (%u)\n",
+               step, NP, st[0].slots, st[0].written, st[1].slots, st[1].written, st[2].slots, st[2].written, st[3].slots, st[3].written,
+               st[4].slots, st[4].written);
         EXPECT_EQ(distinct_pages((const uint8_t*)v0, NP, PG / 8, sets, 2), st[0].slots);
         EXPECT_EQ(distinct_pages((const uint8_t*)v1, NP, PG / 8, sets, 2), st[1].slots);
         EXPECT_EQ(distinct_pages(mk, NP, PG, &none, 1), st[2].slots);
+        EXPECT_EQ(distinct_pages((const uint8_t*)cl, NP, PG * 4, NULL, 0), st[3].slots);
+        EXPECT_EQ(distinct_pages((const uint8_t*)pi, NP, PG * 2, NULL, 0), st[4].slots);
+        EXPECT_LE(st[3].slots, NP / 2);         /* the second instance's none of their own */
+        EXPECT_LE(st[4].slots, NP / 2);
         if (step == 0) { EXPECT_LT(st[0].slots, NP); EXPECT_LT(st[2].slots, NP / 4); }
         else           { EXPECT_EQ(2u, st[0].written); EXPECT_EQ(0u, st[1].written); EXPECT_EQ(0u, st[2].written); }
         const md_gpu_addr_t V0 = f_buf(&fx, v0, sizeof(v0)), V1 = f_buf(&fx, v1, sizeof(v1)), MK = f_buf(&fx, mk, A);
+        const md_gpu_addr_t CL = f_buf(&fx, cl, (size_t)A * 4), PI = f_buf(&fx, pi, (size_t)A * 2);
         for (int paged = 0; paged < 2; ++paged) {
             for (int q = 0; q < 2; ++q) {
                 md_render_batch_t* bq = &bb[q];
                 bq->points.visible[0] = paged ? P[0] : (md_render_paged_t){ .data = V0 };
                 bq->points.visible[1] = paged ? P[1] : (md_render_paged_t){ .data = V1 };
                 bq->points.marks      = paged ? P[2] : (md_render_paged_t){ .data = MK };
+                bq->points.color         = q == 0 ? (paged ? P[3] : (md_render_paged_t){ .data = CL }) : (md_render_paged_t){0};
+                bq->points.palette_index = q == 1 ? (paged ? P[4] : (md_render_paged_t){ .data = PI }) : (md_render_paged_t){0};
             }
             for (int k = 0; k < MD_RENDER_CONTENT_COUNT; ++k) f.content[k]++;
             ASSERT_TRUE(md_render_view_draw(fx.gfx, fx.view, &f, NULL));
@@ -7115,10 +7141,10 @@ UTEST(render, attr_pages_as_flat) {
         EXPECT_EQ((size_t)0, dm);
         EXPECT_EQ((size_t)0, dc);
         for (int k = 0; k < 2; ++k) { free(id[k]); free(mask[k]); free(col[k]); }
-        md_gpu_free(fx.gfx, V0); md_gpu_free(fx.gfx, V1); md_gpu_free(fx.gfx, MK);
+        md_gpu_free(fx.gfx, V0); md_gpu_free(fx.gfx, V1); md_gpu_free(fx.gfx, MK); md_gpu_free(fx.gfx, CL); md_gpu_free(fx.gfx, PI);
     }
-    for (int k = 0; k < 3; ++k) md_render_pager_destroy(pg[k], fx.gfx);
-    free(pos); free(mk); free(sidx); free(saxis);
+    for (int k = 0; k < 5; ++k) md_render_pager_destroy(pg[k], fx.gfx);
+    free(pos); free(mk); free(cl); free(pi); free(sidx); free(saxis);
     f_close(&fx);
 }
 
@@ -7141,7 +7167,7 @@ UTEST(render, coord_sets_per_instance) {
     md_gpu_addr_t base[2] = { f_buf(&fx, pos0, sizeof(pos0)), f_buf(&fx, pos1, sizeof(pos1)) };
     b.points.position = base[0];
     b.points.attr_count = 4;
-    b.points.color = f_buf(&fx, colors, sizeof(colors));
+    b.points.color.data = f_buf(&fx, colors, sizeof(colors));
     b.style.spheres.radius_add = 0.5f;
     float xf[32] = { 1,0,0,0, 0,1,0,0, 0,0,1,0, 0,0,0,1,   1,0,0,0, 0,1,0,0, 0,0,1,0, 0,0,0,1 };
     b.transform = xf;
@@ -7194,13 +7220,13 @@ UTEST(render, color_modes) {
     md_render_batch_t b[2] = {{0}};
     b[0].key = 1; b[0].kind = MD_RENDER_SPHERES; b[0].count = 2; b[0].points.count = 4;
     b[0].points.position = f_buf(&fx, pos, sizeof(pos));
-    b[0].points.color    = f_buf(&fx, colors, sizeof(colors));
+    b[0].points.color.data    = f_buf(&fx, colors, sizeof(colors));
     b[0].style.spheres.radius_add = 0.5f;
     b[1] = b[0];
     b[1].key = 2;
     uint32_t idx2[2] = { 2, 3 };
     b[1].index = f_buf(&fx, idx2, sizeof(idx2));
-    b[1].points.palette_index = f_buf(&fx, pal_idx, sizeof(pal_idx));
+    b[1].points.palette_index.data = f_buf(&fx, pal_idx, sizeof(pal_idx));
     b[1].color.mode = MD_RENDER_COLOR_PALETTE;
     b[1].color.palette = f_buf(&fx, palette, sizeof(palette));
     b[1].color.palette_count = 3;
@@ -7269,7 +7295,7 @@ UTEST(render, forward_matches_resolve) {
     b[0].key = 1; b[0].kind = MD_RENDER_SPHERES; b[0].count = NS; b[0].points.count = NS;
     b[0].points.position = f_buf(&fx, sp, sizeof(sp)); b[0].points.stride = 16;
     b[0].points.velocity = f_buf(&fx, sv, sizeof(sv));
-    b[0].points.color = f_buf(&fx, scol, sizeof(scol));
+    b[0].points.color.data = f_buf(&fx, scol, sizeof(scol));
     b[0].points.marks.data = f_buf(&fx, smark, sizeof(smark));
     b[0].style.spheres.radius_add = 0.9f;
     b[0].color.mode = MD_RENDER_COLOR_POINTS;
@@ -7279,7 +7305,7 @@ UTEST(render, forward_matches_resolve) {
     b[1].key = 2; b[1].kind = MD_RENDER_CAPSULES; b[1].count = NC; b[1].points.count = 2 * NC;
     b[1].points.position = f_buf(&fx, cp, sizeof(cp)); b[1].points.stride = 16;
     b[1].points.velocity = f_buf(&fx, cv, sizeof(cv));
-    b[1].points.color = f_buf(&fx, ccol, sizeof(ccol));
+    b[1].points.color.data = f_buf(&fx, ccol, sizeof(ccol));
     b[1].color.mode = MD_RENDER_COLOR_POINTS; b[1].color.sharpness = 0.4f;     /* a soft edge: the blend */
     b[1].style.capsules.radius = 0.35f;
     b[1].transform_count = 2;
@@ -7311,7 +7337,7 @@ UTEST(render, forward_matches_resolve) {
             bp->key = 7 + i; bp->kind = MD_RENDER_POLYGONS; bp->count = 1; bp->points.count = 6;
             bp->points.position = f_buf(&fx, pg[i], sizeof(pg[i])); bp->points.stride = 16;
             bp->points.velocity = f_buf(&fx, pgv[i], sizeof(pgv[i]));
-            bp->points.color = f_buf(&fx, pgc[i], sizeof(pgc[i]));
+            bp->points.color.data = f_buf(&fx, pgc[i], sizeof(pgc[i]));
             bp->color.mode = MD_RENDER_COLOR_POINTS; bp->color.sharpness = 0.5f;
             bp->style.polygons.corners = 6; bp->style.polygons.radius = i ? 0.15f : 0.3f;
             if (i) bp->style.polygons.inset = 0.25f;
@@ -7855,7 +7881,7 @@ UTEST(render, export_copies_the_targets) {
     b.key = 1; b.kind = MD_RENDER_SPHERES; b.count = 3; b.points.count = 3;
     b.points.position = f_buf(&fx, pos, sizeof(pos));
     b.points.velocity = f_buf(&fx, pv, sizeof(pv));
-    b.points.color    = f_buf(&fx, col, sizeof(col));
+    b.points.color.data    = f_buf(&fx, col, sizeof(col));
     b.points.marks.data = f_marks(&fx, &sel, &hl, 32);
     b.style.spheres.radius_add = 1.2f;
     /* and a sphere of a batch without marks: none of the states, nor the bit
@@ -9095,7 +9121,7 @@ UTEST(render, mol_licorice_emit_and_pick) {
     rep.key  = 42;
     rep.type = MD_RENDER_MOL_REP_LICORICE;
     rep.params.licorice.radius = 0.15f;
-    rep.atom_color = f_buf(&fx, colors, sizeof(colors));
+    rep.atom_color.data = f_buf(&fx, colors, sizeof(colors));
     rep.color.mode = MD_RENDER_COLOR_POINTS;
 
     md_render_batch_t batches[8];

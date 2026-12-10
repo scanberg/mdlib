@@ -1071,7 +1071,7 @@ static void bench_radii(md_gpu_stream_t s, md_render_ctx_t r, md_render_mol_ctx_
                 rep.type = MD_RENDER_MOL_REP_SPACEFILL;
                 rep.params.spacefill.radius_scale = 1.0f;
                 rep.color.mode = MD_RENDER_COLOR_POINTS;
-                rep.atom_color = sc->color;
+                rep.atom_color.data = sc->color;
                 md_render_batch_t b[8];
                 uint32_t nb = md_render_mol_emit(&sc->topo, sc->dyn, &at, &rep, b, 8);
                 md_render_frame_t f;
@@ -1348,7 +1348,7 @@ static int run_gpu(int argc, char** argv) {
                 md_render_mol_rep_t rep = {0};
                 rep.key = 1;
                 rep.color.mode = MD_RENDER_COLOR_POINTS;
-                rep.atom_color = sc.color;
+                rep.atom_color.data = sc.color;
                 if (looks[li].licorice) { rep.type = MD_RENDER_MOL_REP_LICORICE; rep.params.licorice.radius = 0.2f; }
                 else                    { rep.type = MD_RENDER_MOL_REP_SPACEFILL; rep.params.spacefill.radius_scale = 1.0f; }
                 const float band[2] = { 2.5f, 1.25f };
@@ -1369,7 +1369,7 @@ static int run_gpu(int argc, char** argv) {
                 }
             }
             md_render_points_t pts = {0};
-            pts.count = sc.atoms; pts.position = sc.pos; pts.radius = sc.rad; pts.color = sc.color; pts.marks.data = sc.sel;
+            pts.count = sc.atoms; pts.position = sc.pos; pts.radius = sc.rad; pts.color.data = sc.color; pts.marks.data = sc.sel;
             if (src != SRC_MOL) {
                 b[nb].key = 1; b[nb].kind = MD_RENDER_SPHERES; b[nb].count = sc.atoms; b[nb].points = pts;
                 if (src == SRC_HOST_GRID) { b[nb].cluster_offset = sc.atom_clusters; b[nb].cluster_count = sc.clusters; }
@@ -1753,17 +1753,17 @@ static int run_heavy(int argc, char** argv) {
                 memset(&rep, 0, sizeof(rep));
                 rep.key = 1;
                 rep.color.mode = MD_RENDER_COLOR_POINTS;
-                rep.atom_color = C;
+                rep.atom_color.data = C;
                 switch (looks[li].kind) {
                 case HV_CARTOON:
                     rep.type = MD_RENDER_MOL_REP_CARTOON;
                     rep.params.cartoon.profile = PROF;
-                    rep.atom_color = CC;
+                    rep.atom_color.data = CC;
                     break;
                 case HV_RIBBONS:
                     rep.type = MD_RENDER_MOL_REP_RIBBONS;
                     rep.params.ribbons.half_width = 1.0f;
-                    rep.atom_color = CC;
+                    rep.atom_color.data = CC;
                     break;
                 case HV_SPACEFILL_RESIDUES:
                     rep.params.spacefill.lod[0] = 1.5f;

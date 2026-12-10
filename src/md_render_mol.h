@@ -953,8 +953,8 @@ typedef struct md_render_mol_rep_t {
     /* Colour of atoms and sticks. COLOR_POINTS reads `color` (uint32 RGBA8
        per atom), COLOR_PALETTE reads `palette_index` (uint16 per atom). */
     md_render_color_t        color;
-    md_gpu_addr_t            atom_color;
-    md_gpu_addr_t            atom_palette_index;
+    md_render_paged_t        atom_color;          /* flat, or in pages (md_render_paged_t) */
+    md_render_paged_t        atom_palette_index;
 
     md_render_paged_t        visible;          /* the representation's filter, a set over atoms (flat or in pages) */
 

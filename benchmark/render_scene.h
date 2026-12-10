@@ -291,7 +291,7 @@ static inline bool scene_upload(scene_t* sc, const scene_desc_t* d, md_gpu_strea
         default: break;
         }
         rep.color.mode  = MD_RENDER_COLOR_POINTS;
-        rep.atom_color  = rep.type == MD_RENDER_MOL_REP_CARTOON && CC ? CC : C;
+        rep.atom_color.data  = rep.type == MD_RENDER_MOL_REP_CARTOON && CC ? CC : C;
         rep.fade        = reps[k].fade;
         rep.chain_gaps  = d->chain_gaps;
         rep.bond_orders = d->bond_orders;

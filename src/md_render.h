@@ -222,8 +222,8 @@ typedef struct md_render_points_t {
 
     uint32_t      attr_count;      /* entries of the attribute arrays; 0: count       */
     md_gpu_addr_t attr_index;      /* uint32 per point; 0: the point itself           */
-    md_gpu_addr_t color;           /* uint32 RGBA8 per attribute, COLOR_POINTS        */
-    md_gpu_addr_t palette_index;   /* uint16 per attribute, COLOR_PALETTE             */
+    md_render_paged_t color;         /* uint32 RGBA8 per attribute, COLOR_POINTS      */
+    md_render_paged_t palette_index; /* uint16 per attribute, COLOR_PALETTE           */
     md_render_paged_t visible[2];  /* sets over the attributes, ANDed; none: all set */
     md_render_paged_t marks;       /* uint8 per attribute: bit 0 state 0, bit 1 state
                                       1, bits 2..4 the tag (MD_RENDER_MARK_*), 5..7
