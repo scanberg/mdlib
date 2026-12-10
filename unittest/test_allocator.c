@@ -276,6 +276,56 @@ UTEST(allocator, page_generic) {
 
 // An arena over the page allocator: its pages mappings of their own, unmapped when it is reset or destroyed; a block
 // grown within its pages stays where it is, one past them moves with its contents
+// What a backing holds: the bytes of its blocks, as md_alloc and md_free give them
+typedef struct counting_t { size_t held; } counting_t;
+static void* counting_realloc(struct md_allocator_o* inst, void* ptr, size_t old_size, size_t new_size, const char* file, size_t line) {
+    counting_t* c = (counting_t*)inst;
+    md_allocator_i* heap = md_get_heap_allocator();
+    c->held = c->held - (ptr ? old_size : 0) + new_size;
+    return heap->realloc(heap->inst, ptr, old_size, new_size, file, line);
+}
+
+// A block past half a page is the backing's own: freed it goes back, grown the backing reallocates it, shrunk into a
+// page the block goes; the arena's pages stay until it is reset
+UTEST(allocator, arena_large_blocks) {
+    counting_t c = {0};
+    md_allocator_i backing = { (struct md_allocator_o*)&c, counting_realloc };
+    md_allocator_i* arena = md_arena_allocator_create(&backing, MD_KILOBYTES(64));
+    const size_t base = c.held;
+
+    uint8_t* small = md_alloc(arena, 100);
+    md_memset(small, 0x5A, 100);
+    const size_t with_page = c.held;
+    EXPECT_GT(with_page, base);
+
+    uint8_t* big = md_alloc(arena, MD_KILOBYTES(40));
+    EXPECT_EQ(0ULL, (uint64_t)big % 16);
+    for (size_t i = 0; i < MD_KILOBYTES(40); ++i) big[i] = (uint8_t)i;
+    EXPECT_GE(c.held, with_page + MD_KILOBYTES(40));
+
+    // An array grown block by block holds the backing's one block, not each of its sizes
+    uint8_t* grown = md_realloc(arena, big, MD_KILOBYTES(40), MD_KILOBYTES(400));
+    for (size_t i = 0; i < MD_KILOBYTES(40); ++i) ASSERT_EQ((uint8_t)i, grown[i]);
+    EXPECT_LT(c.held, with_page + MD_KILOBYTES(400) + 1024);
+
+    md_free(arena, grown, MD_KILOBYTES(400));
+    EXPECT_EQ(with_page, c.held);
+
+    // Shrunk to a size of the pages, it is copied into them and its block given back
+    big = md_alloc(arena, MD_KILOBYTES(40));
+    md_memset(big, 0x77, MD_KILOBYTES(40));
+    uint8_t* shrunk = md_realloc(arena, big, MD_KILOBYTES(40), 1000);
+    for (int i = 0; i < 1000; ++i) ASSERT_EQ(0x77, shrunk[i]);
+    EXPECT_EQ(with_page, c.held);
+    for (int i = 0; i < 100; ++i) ASSERT_EQ(0x5A, small[i]);
+
+    // A block not freed goes with the arena
+    md_alloc(arena, MD_KILOBYTES(100));
+    md_arena_allocator_push(arena, MD_KILOBYTES(100));
+    md_arena_allocator_destroy(arena);
+    EXPECT_EQ(0ULL, (uint64_t)c.held);
+}
+
 UTEST(allocator, page_arena) {
     md_allocator_i* page = md_get_page_allocator();
     uint8_t* a = (uint8_t*)md_alloc(page, 1000);

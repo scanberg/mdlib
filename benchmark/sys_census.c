@@ -54,9 +54,25 @@ static void* counting_realloc(struct md_allocator_o* inst, void* ptr, size_t old
 static double footprint_mb(void);
 static md_allocator_i g_counting = { .inst = NULL, .realloc = counting_realloc };
 
+static md_allocator_i* g_core_arena;
+static md_system_t*    g_sys;
+
+// What the system's two arenas hold, and of their pages what is in use
+static void arenas_line(void) {
+    size_t used = 0;
+    const size_t core = g_core_arena ? md_arena_allocator_held(g_core_arena, &used) : 0;
+    printf("    core arena %.1f MB (pages in use %.1f)", core / 1048576.0, used / 1048576.0);
+    if (g_sys && g_sys->derived_arena) {
+        const size_t derived = md_arena_allocator_held(g_sys->derived_arena, &used);
+        printf(" | derived arena %.1f MB (pages in use %.1f)", derived / 1048576.0, used / 1048576.0);
+    }
+    printf("\n");
+}
+
 static void mem_line(const char* what) {
     printf("  [%s] footprint %.1f MB | heap in use %.1f MB | system arena pages %.1f MB (most %.1f)\n", what, footprint_mb(), heap_mb(),
            g_arena_live / 1048576.0, g_arena_peak / 1048576.0);
+    arenas_line();
 }
 
 static double footprint_mb(void) {
@@ -195,6 +211,8 @@ int main(int argc, char** argv) {
     printf("system arena pages from %s\n", heap ? "the heap (malloc)" : "the OS (md_get_page_allocator)");
     md_allocator_i* alloc = md_arena_allocator_create(&g_counting, MD_MEGABYTES(1));   // as viamd (main.cpp)
     md_system_t sys = { .alloc = alloc };
+    g_core_arena = alloc;
+    g_sys = &sys;
     md_system_state_t st = { .alloc = alloc };
     double t0 = md_tick_to_milliseconds(md_tick_now());
     if (!load(&sys, &st, md_str_from_cstr(files[0]))) { fprintf(stderr, "%s: cannot be loaded\n", files[0]); return 1; }

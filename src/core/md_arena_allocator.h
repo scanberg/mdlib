@@ -28,6 +28,10 @@ void* md_arena_allocator_push_aligned(struct md_allocator_i* arena, size_t size,
 
 void md_arena_allocator_reset(struct md_allocator_i* arena);
 
+// What the arena holds of its backing: its pages and its large blocks, in bytes, and of the pages what was pushed
+// into them (the rest: what was freed in them, and their unused ends). A diagnostic of where memory goes.
+size_t md_arena_allocator_held(const struct md_allocator_i* arena, size_t* out_page_used);
+
 // Get the backing allocator for the arena
 struct md_allocator_i* md_arena_allocator_backing(struct md_allocator_i* arena);
 

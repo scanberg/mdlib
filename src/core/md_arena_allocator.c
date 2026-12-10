@@ -25,14 +25,75 @@ typedef struct page_t {
     struct page_t* prev;
 } page_t;
 
+// A LARGE BLOCK, past half a page, is an allocation of the backing of its own, listed apart from the pages: freed, it
+// goes back to the backing there and then, and grown, the backing reallocates it. In the pages it would be held until
+// the arena is reset, and a growing array would leave each of its sizes behind, the largest of an arena's memory.
+// What a large block is, is told by the size it is freed or reallocated with (exactly the size it has, as md_free and
+// md_realloc are given), and checked by the header before it.
+#define BLOCK_MAGIC 0x3b5e1c27a94d06f1
+typedef struct block_t {
+    size_t size;
+    struct block_t* prev;
+    struct block_t* next;
+    uint64_t magic;
+} block_t;
+
+MD_STATIC_ASSERT(sizeof(block_t) % DEFAULT_ALIGNMENT == 0, "A block's memory is aligned as the backing's");
+
 typedef struct arena_t {
     struct md_allocator_i* backing;
     page_t *curr_page;
+    block_t* blocks;
     size_t default_page_size;
     uint64_t magic;
 } arena_t;
 
+static inline bool is_large(const arena_t* arena, size_t size) {
+    return size > arena->default_page_size / 2;
+}
+
+static inline void block_link(arena_t* arena, block_t* b) {
+    b->prev = NULL;
+    b->next = arena->blocks;
+    if (arena->blocks) arena->blocks->prev = b;
+    arena->blocks = b;
+}
+
+static inline void block_unlink(arena_t* arena, block_t* b) {
+    if (b->prev) b->prev->next = b->next; else arena->blocks = b->next;
+    if (b->next) b->next->prev = b->prev;
+}
+
+static inline void* block_alloc(arena_t* arena, size_t size) {
+    block_t* b = md_alloc(arena->backing, sizeof(block_t) + size);
+    b->size = size;
+    b->magic = BLOCK_MAGIC;
+    block_link(arena, b);
+    return b + 1;
+}
+
+static inline void block_free(arena_t* arena, block_t* b) {
+    block_unlink(arena, b);
+    b->magic = 0;
+    md_free(arena->backing, b, sizeof(block_t) + b->size);
+}
+
+// The large block of ptr, given the size it is said to have, else NULL
+static inline block_t* block_of(const arena_t* arena, void* ptr, size_t size) {
+    if (!is_large(arena, size)) return NULL;
+    block_t* b = (block_t*)ptr - 1;
+    return (b->magic == BLOCK_MAGIC && b->size == size) ? b : NULL;
+}
+
 static inline void arena_reset(arena_t* arena) {
+    block_t* b = arena->blocks;
+    while (b) {
+        block_t* next = b->next;
+        b->magic = 0;
+        md_free(arena->backing, b, sizeof(block_t) + b->size);
+        b = next;
+    }
+    arena->blocks = NULL;
     page_t* p = arena->curr_page;
     while (p) {
         page_t* prev = p->prev;
@@ -68,6 +129,12 @@ static inline void* arena_push(arena_t* arena, size_t size, size_t alignment) {
     return (char*)p->mem + aligned_curr;
 }
 
+// A large block where it may be one: aligned no more than the backing aligns
+static inline void* arena_alloc(arena_t* arena, size_t size, size_t alignment) {
+    if (is_large(arena, size) && alignment <= DEFAULT_ALIGNMENT) return block_alloc(arena, size);
+    return arena_push(arena, size, alignment);
+}
+
 static void* arena_realloc(struct md_allocator_o *inst, void *ptr, size_t old_size, size_t new_size, const char* file, size_t line) {
     (void)file;
     (void)line;
@@ -76,11 +143,29 @@ static void* arena_realloc(struct md_allocator_o *inst, void *ptr, size_t old_si
 
     // Realloc or Free
     if (ptr && old_size) {
+        block_t* b = block_of(arena, ptr, old_size);
+        if (b) {
+            if (new_size == 0) {
+                block_free(arena, b);
+                return NULL;
+            }
+            if (is_large(arena, new_size)) {
+                block_unlink(arena, b);
+                b = md_realloc(arena->backing, b, sizeof(block_t) + old_size, sizeof(block_t) + new_size);
+                b->size = new_size;
+                block_link(arena, b);
+                return b + 1;
+            }
+            void* new_ptr = arena_push(arena, new_size, DEFAULT_ALIGNMENT);
+            md_memcpy(new_ptr, ptr, new_size);
+            block_free(arena, b);
+            return new_ptr;
+        }
         if (new_size == 0) {
             // Free
             return NULL;
         }
-        if ((char*)ptr + old_size == (char*)arena->curr_page->mem + arena->curr_page->curr) {
+        if (!is_large(arena, new_size) && (char*)ptr + old_size == (char*)arena->curr_page->mem + arena->curr_page->curr) {
             // This is the last allocation that occured, then we can shrink or grow that sucker
             const int64_t diff = (int64_t)new_size - (int64_t)old_size;
             int64_t new_curr = (int64_t)arena->curr_page->curr + diff;
@@ -97,13 +182,13 @@ static void* arena_realloc(struct md_allocator_o *inst, void *ptr, size_t old_si
         }
         size_t alignment = new_size <= 2 ? new_size : DEFAULT_ALIGNMENT;
         // ptr is not the last allocation or the new size did not fit into the existing page.
-        void* new_ptr = arena_push(arena, new_size, alignment);
+        void* new_ptr = arena_alloc(arena, new_size, alignment);
         md_memcpy(new_ptr, ptr, old_size);
         return new_ptr;
     }
     // Alloc
     size_t alignment = new_size <= 2 ? new_size : DEFAULT_ALIGNMENT;
-    return arena_push(arena, new_size, alignment);
+    return arena_alloc(arena, new_size, alignment);
 }
 
 struct md_allocator_i* md_arena_allocator_create(struct md_allocator_i* backing, size_t page_size) {
@@ -111,6 +196,7 @@ struct md_allocator_i* md_arena_allocator_create(struct md_allocator_i* backing,
     arena_t* arena = (arena_t*)md_alloc(backing, sizeof(arena_t) + sizeof(md_allocator_i));
     arena->backing = backing;
     arena->curr_page = NULL;
+    arena->blocks = NULL;
     arena->default_page_size = page_size ? MD_MAX(MIN_PAGE_SIZE, page_size) : MD_ARENA_ALLOCATOR_DEFAULT_PAGE_SIZE;
     arena->magic = ARENA_MAGIC;
 
@@ -124,6 +210,15 @@ struct md_allocator_i* md_arena_allocator_create(struct md_allocator_i* backing,
 void md_arena_allocator_reset(struct md_allocator_i* alloc) {
     VALIDATE_AND_EXTRACT_ARENA(alloc);
     arena_reset(arena);
+}
+
+size_t md_arena_allocator_held(const md_allocator_i* alloc, size_t* out_page_used) {
+    VALIDATE_AND_EXTRACT_ARENA(alloc);
+    size_t held = 0, used = 0;
+    for (const page_t* p = arena->curr_page; p; p = p->prev) { held += sizeof(page_t) + p->size; used += p->curr; }
+    for (const block_t* b = arena->blocks; b; b = b->next) held += sizeof(block_t) + b->size;
+    if (out_page_used) *out_page_used = used;
+    return held;
 }
 
 md_allocator_i* md_arena_allocator_backing_of(const md_allocator_i* alloc) {
@@ -146,13 +241,13 @@ void md_arena_allocator_destroy(struct md_allocator_i* alloc) {
 void* md_arena_allocator_push(struct md_allocator_i* alloc, size_t size) {
     VALIDATE_AND_EXTRACT_ARENA(alloc);
     size_t alignment = size <= 2 ? size : DEFAULT_ALIGNMENT;
-    return arena_push(arena, size, alignment);
+    return arena_alloc(arena, size, alignment);
 }
 
 void* md_arena_allocator_push_zero(struct md_allocator_i* alloc, size_t size) {
     VALIDATE_AND_EXTRACT_ARENA(alloc);
     size_t alignment = size <= 2 ? size : DEFAULT_ALIGNMENT;
-    void* mem = arena_push(arena, size, alignment);
+    void* mem = arena_alloc(arena, size, alignment);
     md_memset(mem, 0, size);
     return mem;
 }
@@ -160,7 +255,7 @@ void* md_arena_allocator_push_zero(struct md_allocator_i* alloc, size_t size) {
 void* md_arena_allocator_push_aligned(struct md_allocator_i* alloc, size_t size, size_t alignment) {
     VALIDATE_AND_EXTRACT_ARENA(alloc);
     MD_ASSERT(MD_IS_POW2(alignment));
-    return arena_push(arena, size, alignment);
+    return arena_alloc(arena, size, alignment);
 }
 
 // VM
