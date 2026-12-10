@@ -8449,6 +8449,76 @@ UTEST(render, occlusion_under_jitter) {
     f_close(&fx);
 }
 
+/* The roots' cull: an instanced batch's instances culled whole before their clusters. Behind a wall of large
+   spheres, 200 instances of a molecule of 128 spheres (two clusters), in a grid wider than the view: some outside,
+   some behind the wall, some seen. Under jitter, with the roots' cull and without, each raster as the reference's
+   (no occlusion) to the pixel, and every element's fate counted the same (outside and occluded together: a cluster
+   of an occluded instance may be outside itself). */
+UTEST(render, roots_cull_as_clusters) {
+    fix_t fx;
+    if (!f_open(&fx)) UTEST_SKIP(f_skip_reason());
+    const uint32_t W = 320, H = 240, WN = 81, MN = 128, NI = 200;
+    cam_t c = { .tan_half = 0.6f, .aspect = (float)W / H, .n = 0.1f };
+    float wpos[81 * 3], mpos[128 * 3];
+    for (uint32_t i = 0; i < WN; ++i) { wpos[3 * i] = -4.0f + (float)(i % 9); wpos[3 * i + 1] = -4.0f + (float)(i / 9); wpos[3 * i + 2] = -6.0f; }
+    for (uint32_t i = 0; i < MN; ++i) {
+        mpos[3 * i + 0] = 0.3f * (float)(i % 4);
+        mpos[3 * i + 1] = 0.3f * (float)((i / 4) % 4);
+        mpos[3 * i + 2] = 0.3f * (float)(i / 16);
+    }
+    float* xf = malloc((size_t)NI * 64);
+    for (uint32_t k = 0; k < NI; ++k) {
+        float* m = xf + 16 * k;
+        memset(m, 0, 64);
+        m[0] = m[5] = m[10] = m[15] = 1.0f;
+        m[12] = -30.0f + 3.0f * (float)(k % 20);
+        m[13] = -14.0f + 3.0f * (float)(k / 20);
+        m[14] = -14.0f;
+    }
+    md_render_batch_t bb[2] = {0};
+    bb[0].key = 1; bb[0].kind = MD_RENDER_SPHERES; bb[0].count = WN; bb[0].points.count = WN;
+    bb[0].points.position = f_buf(&fx, wpos, sizeof(wpos));
+    bb[0].style.spheres.radius_add = 0.75f;
+    bb[0].color.mode = MD_RENDER_COLOR_UNIFORM; bb[0].color.uniform = 0xFF808080u;
+    bb[1].key = 2; bb[1].kind = MD_RENDER_SPHERES; bb[1].count = MN; bb[1].points.count = MN;
+    bb[1].points.position = f_buf(&fx, mpos, sizeof(mpos));
+    bb[1].style.spheres.radius_add = 0.16f;
+    bb[1].color.mode = MD_RENDER_COLOR_UNIFORM; bb[1].color.uniform = 0xFF3060C0u;
+    bb[1].transform = xf; bb[1].transform_count = NI;
+    md_render_frame_t f = frame_of(W, H, make_camera(&c), bb, 2);
+    f.jitter = MD_RENDER_JITTER_GIVEN;
+    md_render_view_t ref = md_render_view_create(fx.r, "reference");
+    md_render_debug_view(ref, MD_RENDER_DEBUG_NO_OCCLUSION | MD_RENDER_DEBUG_NO_COMPUTE_RASTER, 0.0f);
+    md_render_view_t vw[2] = { md_render_view_create(fx.r, "roots culled"), md_render_view_create(fx.r, "clusters alone") };
+    md_render_stats_t st[2];
+    for (int k = 0; k < 12; ++k) {
+        jitter_k(&f, k);
+        for (int m = 0; m < 2; ++m) {
+            md_render_debug_root_cull(m == 0);
+            md_render_frame_t fm = f;
+            ASSERT_TRUE(raster_stats(&fx, vw[m], &fm, &st[m]));
+            EXPECT_EQ(st[m].elements, (uint64_t)st[m].hidden + st[m].outside + st[m].occluded + st[m].hardware[0] + st[m].hardware[1] + st[m].compute[0] + st[m].compute[1]);
+        }
+        md_render_debug_root_cull(true);
+        md_render_frame_t fr = f;
+        ASSERT_TRUE(md_render_view_draw(fx.gfx, ref, &fr, NULL));
+        int covered = 0;
+        for (int m = 0; m < 2; ++m) EXPECT_EQ(0, compare_views(&fx, vw[m], ref, W, H, &covered));
+        EXPECT_GT(covered, (int)(W * H / 8));
+        EXPECT_EQ(st[1].outside + st[1].occluded, st[0].outside + st[0].occluded);
+        EXPECT_EQ(st[1].hardware[0] + st[1].hardware[1] + st[1].compute[0] + st[1].compute[1],
+                  st[0].hardware[0] + st[0].hardware[1] + st[0].compute[0] + st[0].compute[1]);
+    }
+    printf("    roots culled: outside %u, occluded %u, drawn %u; clusters alone: outside %u, occluded %u\n", st[0].outside, st[0].occluded,
+           st[0].hardware[0] + st[0].hardware[1] + st[0].compute[0] + st[0].compute[1], st[1].outside, st[1].occluded);
+    EXPECT_GT(st[0].outside, MN * NI / 4);
+    EXPECT_GT(st[0].occluded, MN * 4);
+    for (int m = 0; m < 2; ++m) md_render_view_destroy(fx.gfx, vw[m]);
+    md_render_view_destroy(fx.gfx, ref);
+    free(xf);
+    f_close(&fx);
+}
+
 /* Clusters small on screen (cluster_small) drawn whole by the compute
    raster (raster_clusters): the slab farther off, its spheres 2 to 2.5 px
    across, so that each is tested for occlusion too (above occl_min_px),

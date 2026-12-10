@@ -38,6 +38,9 @@ float md_render_debug_small_px(md_render_view_t view);
 void md_render_debug_occlusion(float min_px);
 /* Rasters an element or cluster found occluded stays in the visible set (1..14; 8) */
 void md_render_debug_visible_keep(uint32_t rasters);
+/* The roots' cull: an instanced batch's instances culled whole before their clusters (on by default; off: every
+   cluster tested itself, as before it). From the next draw. */
+void md_render_debug_root_cull(bool on);
 /* Pieces per box of a spline part in the hardware raster (above 16: the
    device's), and phase 1's spline boxes in this many buckets of depth,
    nearest first (0: the cull's order) */

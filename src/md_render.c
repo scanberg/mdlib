@@ -39,8 +39,11 @@ typedef struct gpu_view_t {
     uint32_t      spl_order;      /* md_render_debug_spline_order: buckets */
     float         spl_stride_px;  /* md_render_debug_spline_stride */
     float         jitter_x, jitter_y; /* the jitter itself: pixels move by (jitter_x, jitter_y), y down (small_prepare) */
+    uint32_t      total_roots;    /* the batches' roots: one per set (refit_roots) */
+    uint32_t      total_inst_work;/* the instanced batches' instances (cull_roots) */
+    uint32_t      _vpad[2];
 } gpu_view_t;
-_Static_assert(sizeof(gpu_view_t) == 624, "ViewData mirror");
+_Static_assert(sizeof(gpu_view_t) == 640, "ViewData mirror");
 
 /* Occlusion: elements no wider than occl_min_px pixels are not tested one by
    one (their clusters are): testing one costs about what drawing it does.
@@ -55,6 +58,8 @@ void md_render_debug_occlusion(float min_px) { g_occl_min_px = min_px; }
    687k, 372k, 156k elements; phase 1's hardware spheres 1.09M, 1.10M, 1.19M). At least 4 keeps an element
    through a 4-offset jitter's sequence (occlusion_under_jitter). */
 static uint32_t g_vis_keep = 8u;
+static bool g_root_cull = true;
+void md_render_debug_root_cull(bool on) { g_root_cull = on; }
 void md_render_debug_visible_keep(uint32_t rasters) { g_vis_keep = rasters < 1u ? 1u : rasters > 14u ? 14u : rasters; }
 
 /* A probe of the rasters' costs (md_render_debug.h): 1, the spline and
@@ -207,8 +212,12 @@ typedef struct gpu_batch_t {
     md_gpu_addr_t page_id_visible0, page_id_visible1, page_color, page_palette_index;
     uint32_t      attr_pages, attr_pages2;                        /* and its shift, 5 bits each in that order (0: flat),
                                                                      the colours' in the second word */
+    md_gpu_addr_t roots;                                          /* per set: 2 float4, its clusters' bounds' union (refit_roots) */
+    md_gpu_addr_t fate;                                           /* instanced: uint32 per instance, its root's (cull_roots) */
+    uint32_t      root_base, inst_work_offset;                    /* its first root, its first instance of the roots' cull */
+    uint32_t      _rpad[2];
 } gpu_batch_t;
-_Static_assert(sizeof(gpu_batch_t) == 528, "Batch mirror");
+_Static_assert(sizeof(gpu_batch_t) == 560, "Batch mirror");
 
 typedef struct gpu_args_t {
     md_gpu_addr_t        view;
@@ -229,7 +238,7 @@ typedef struct gpu_args_t {
     uint32_t             _vpad0, _vpad1;
     gpu_view_t           vd;        /* *view itself: the view the kernels read (with the arguments, a uniform buffer) */
 } gpu_args_t;
-_Static_assert(sizeof(gpu_args_t) == 800, "Args mirror");
+_Static_assert(sizeof(gpu_args_t) == 816, "Args mirror");
 
 typedef struct gpu_lists_t {
     md_gpu_addr_t cvis, cst, hw0, hw1, st0, st1, small, counters, vis64, hw2, st2, hw3, st3;
@@ -359,7 +368,8 @@ void md_render_debug_pass_hook(void (*hook)(void* user, const char* pass), void*
     md_gpu_kernel_t   k_resolve_layers; \
     /* the heavy twins (md_render.slang, kind_taken): run only for frames with splines or polygons */ \
     md_gpu_kernel_t   k_refit_heavy, k_cull_heavy, k_resolve_heavy, k_resolve_poly, k_spline_order; \
-    md_gpu_kernel_t   k_spline_records, k_spline_sections;
+    md_gpu_kernel_t   k_spline_records, k_spline_sections; \
+    md_gpu_kernel_t   k_refit_roots, k_cull_roots;
 
 typedef struct programs_t { MD_RENDER_PROGRAMS } programs_t;
 
@@ -510,6 +520,8 @@ static bool create_programs(md_render_ctx_t r, uint32_t attr_offsets) {
     kd = md_shader_md_render_spline_order_kernel();  r->k_spline_order  = kernel(device, &kd, &spec);
     kd = md_shader_md_render_spline_records_kernel(); r->k_spline_records = kernel(device, &kd, &spec);
     kd = md_shader_md_render_spline_sections_kernel(); r->k_spline_sections = kernel(device, &kd, &spec);
+    kd = md_shader_md_render_refit_roots_kernel();   r->k_refit_roots   = kernel(device, &kd, &spec);
+    kd = md_shader_md_render_cull_roots_kernel();    r->k_cull_roots    = kernel(device, &kd, &spec);
     kd = md_shader_md_render_resolve_layers_kernel(); r->k_resolve_layers = kernel(device, &kd, &spec);
     if (r->atomic_int64) {
         kd = md_shader_md_render_raster_small_kernel(); r->k_raster_small = kernel(device, &kd, &spec);
@@ -523,7 +535,8 @@ static bool create_programs(md_render_ctx_t r, uint32_t attr_offsets) {
         !r->sphere_depth || !r->capsule_depth || !r->spline_depth || !r->spline_full || !r->spline_full_depth || !r->polygon_depth || !r->triangle_depth || !r->merge_depth ||
         !r->k_resolve_layers ||
         !r->k_resolve || !r->k_mask_visible || !r->k_export || !r->k_pick || !r->k_cull || !r->k_finalize || !r->k_joints || !r->k_resolve_small || !r->k_hiz || !r->k_refit || !r->k_cull_clusters ||
-        !r->k_refit_heavy || !r->k_cull_heavy || !r->k_resolve_heavy || !r->k_resolve_poly || !r->k_spline_order || !r->k_spline_records || !r->k_spline_sections) {
+        !r->k_refit_heavy || !r->k_cull_heavy || !r->k_resolve_heavy || !r->k_resolve_poly || !r->k_spline_order || !r->k_spline_records || !r->k_spline_sections ||
+        !r->k_refit_roots || !r->k_cull_roots) {
         MD_LOG_ERROR("md_render: pipeline or kernel creation failed: %s", md_gpu_last_error());
         return false;
     }
@@ -595,6 +608,8 @@ static void programs_destroy(programs_t* p) {
     if (p->k_spline_order)   md_gpu_kernel_destroy(p->k_spline_order);
     if (p->k_spline_records) md_gpu_kernel_destroy(p->k_spline_records);
     if (p->k_spline_sections) md_gpu_kernel_destroy(p->k_spline_sections);
+    if (p->k_refit_roots)   md_gpu_kernel_destroy(p->k_refit_roots);
+    if (p->k_cull_roots)    md_gpu_kernel_destroy(p->k_cull_roots);
     if (p->k_resolve)      md_gpu_kernel_destroy(p->k_resolve);
     if (p->k_mask_visible) md_gpu_kernel_destroy(p->k_mask_visible);
     if (p->k_export)       md_gpu_kernel_destroy(p->k_export);
@@ -787,6 +802,9 @@ struct md_render_view {
     bool                kbuf_split;        /* by the two-pass fallback */
     md_gpu_addr_t       bounds_mem;        /* per cluster: 2 float4 bounds, 1 uint state */
     md_gpu_addr_t       smap_mem;          /* per spline part (elements times instances): its record and kept neighbours (Lists.smap) */
+    md_gpu_addr_t       fate_mem;          /* per instance of an instanced batch: its root's fate (cull_roots) */
+    size_t              fate_cap;
+    uint32_t            total_roots, total_inst_work;
     size_t              smap_cap;
     size_t              bounds_cap;
     bool                bounds_valid;      /* of the last raster's geometry   */
@@ -874,6 +892,7 @@ void md_render_view_destroy(md_gpu_stream_t s, md_render_view_t v) {
     if (v->lists_buf) md_gpu_free(s, v->lists_buf);
     if (v->bounds_mem) md_gpu_free(s, v->bounds_mem);
     if (v->smap_mem) md_gpu_free(s, v->smap_mem);
+    if (v->fate_mem) md_gpu_free(s, v->fate_mem);
     if (v->list_mem)  md_gpu_free(s, v->list_mem);
     if (v->sect_mem)  md_gpu_free(s, v->sect_mem);
     if (v->counters)  md_gpu_free(s, v->counters);
@@ -2005,21 +2024,29 @@ static bool upload_tables(md_gpu_stream_t s, md_render_view_t v, const md_render
         if (!ok) return false;
     }
     if (raster && !upload_sets(s, v, f)) return false;
-    /* Cluster bounds: 2 float4 per cluster, then a uint of state bits each */
-    uint32_t clusters = 0;
-    for (uint32_t i = 0; i < f->batch_count; ++i) clusters += batch_clusters(&f->batches[i]) * batch_sets(&f->batches[i]);    /* each set's */
+    /* Cluster bounds: 2 float4 per cluster, then 2 uint of state each, then 2 float4 per root (a batch's set) */
+    uint32_t clusters = 0, roots = 0, iwork = 0;
+    for (uint32_t i = 0; i < f->batch_count; ++i) {
+        clusters += batch_clusters(&f->batches[i]) * batch_sets(&f->batches[i]);    /* each set's */
+        if (batch_clusters(&f->batches[i])) {
+            roots += batch_sets(&f->batches[i]);
+            if (instance_count(&f->batches[i]) > 1u) iwork += instance_count(&f->batches[i]);
+        }
+    }
+    if (!gpu_realloc(s, &v->fate_mem, &v->fate_cap, (size_t)(iwork + 1u) * 4u)) return false;
     {
-        size_t need = (size_t)(clusters ? clusters : 1) * 40u + 256u;
+        size_t need = (size_t)(clusters ? clusters : 1) * 40u + (size_t)roots * 32u + 512u;
         md_gpu_addr_t old = v->bounds_mem;
         if (!gpu_realloc(s, &v->bounds_mem, &v->bounds_cap, need)) return false;
         if (v->bounds_mem != old) v->bounds_valid = false;
     }
     const md_gpu_addr_t cstate_base = align_addr(v->bounds_mem + (md_gpu_addr_t)clusters * 32u);   /* 2 uint per cluster */
+    const md_gpu_addr_t roots_base  = align_addr(cstate_base + (md_gpu_addr_t)clusters * 8u);      /* 2 float4 per root */
     if (!v->zero) {
         v->zero = md_gpu_malloc(s, MD_GPU_MEM_DEVICE, 256).gpu;
         if (!v->zero || !md_gpu_memset(s, v->zero, 0, 256)) return false;
     }
-    uint32_t work = 0, cbase = 0, cwork = 0, swork = 0;
+    uint32_t work = 0, cbase = 0, cwork = 0, swork = 0, rbase = 0, iw = 0;
     uint32_t* bowner = v->xform_owner;          /* scratch: the batches' owners of their bounds */
     if (!bounds_owners(v->r->alloc, bowner, f)) return false;
     for (uint32_t i = 0; i < f->batch_count; ++i) {
@@ -2047,17 +2074,27 @@ static bool upload_tables(md_gpu_stream_t s, md_render_view_t v, const md_render
         g->cluster_work_offset = cwork;
         g->bounds              = v->bounds_mem + (md_gpu_addr_t)cbase * 32u;
         g->cstate              = cstate_base + (md_gpu_addr_t)cbase * 8u;
+        g->root_base           = rbase;
+        g->roots               = g->cluster_count ? roots_base + (md_gpu_addr_t)rbase * 32u : 0;
         if (g->cluster_count && bowner[i] != i) {
             const uint32_t j = bowner[i];
             g->bounds = v->table[j].bounds;
             g->cstate = v->table[j].cstate;
+            g->roots  = v->table[j].roots;
             g->flags |= F_SHARED;
         }
+        /* an instanced batch's instances: culled as wholes first (cull_roots), their fates read by its clusters */
+        g->inst_work_offset    = iw;
+        g->fate                = g_root_cull && g->cluster_count && instance_count(b) > 1u ? v->fate_mem + (md_gpu_addr_t)iw * 4u : 0;
+        if (g->fate) iw += instance_count(b);
+        if (g->cluster_count && !(g->flags & F_SHARED)) rbase += batch_sets(b);
         work  += (uint32_t)batch_work(b);
         if (b->kind == MD_RENDER_SPLINES) swork += (uint32_t)batch_work(b);
         cbase += g->cluster_count * batch_sets(b);
         cwork += g->cluster_count * instance_count(b);
     }
+    v->total_roots = rbase;
+    v->total_inst_work = iw;
     if (!joints_resolve(s, v, f)) return false;
     /* the spline parts' records and kept neighbours, for the resolve (spline_records writes them; it checks them) */
     if (!gpu_realloc(s, &v->smap_mem, &v->smap_cap, (size_t)(swork + 1u) * 8u)) return false;
@@ -2952,6 +2989,8 @@ static bool view_draw(md_gpu_stream_t s, md_render_view_t v, const md_render_fra
             gv.total_clusters     += batch_clusters(&f->batches[i]) * batch_sets(&f->batches[i]);
             gv.total_cluster_work += batch_clusters(&f->batches[i]) * instance_count(&f->batches[i]);
         }
+        gv.total_roots     = v->total_roots;
+        gv.total_inst_work = v->total_inst_work;
         gv.refit_mode = refit ? 0u : 1u;
         gv.dbg_probe  = g_raster_probe;
         gv.spl_group  = spline_group_for(v->r->vendor_id);
@@ -3033,6 +3072,12 @@ static bool view_draw(md_gpu_stream_t s, md_render_view_t v, const md_render_fra
         if (refit || state_changed) PASS_DONE("refit");
         if ((refit || state_changed) && spl && !pass_per_cluster(s, v, r->k_refit_heavy, 0, gv.total_clusters)) return false;
         if ((refit || state_changed) && spl) PASS_DONE("refit heavy");
+        if (refit && v->total_roots) {      /* the roots' bounds: their clusters' union, a group each */
+            gpu_args_t ar = base_args(v);
+            const uint32_t g = v->total_roots < 65535u ? v->total_roots : 65535u;
+            if (!md_gpu_launch(s, r->k_refit_roots, md_gpu_grid(g, 1, 1), &ar, sizeof(ar))) return false;
+            PASS_DONE("refit roots");
+        }
         v->bounds_valid = true;
 
         /* Phase 1: the visible set's entries (cull_clusters), then the
@@ -3043,8 +3088,10 @@ static bool view_draw(md_gpu_stream_t s, md_render_view_t v, const md_render_fra
             a1.mode = 1;
             const md_gpu_addr_t vin_n = v->vis_mem + (v->vis_parity ? 16u : 0u);
             if (!md_gpu_launch_indirect(s, r->k_cull_clusters, vin_n + 4u, &a1, sizeof(a1))) return false;     /* its grid */
-        } else if (!pass(s, v, r->k_cull_clusters, 1, gv.total_cluster_work, 0)) {
-            return false;
+        } else {
+            /* every cluster: the instanced batches' instances culled whole first (the frustum) */
+            if (v->total_inst_work && !pass(s, v, r->k_cull_roots, 1, v->total_inst_work, 0)) return false;
+            if (!pass(s, v, r->k_cull_clusters, 1, gv.total_cluster_work, 0)) return false;
         }
         if (!fin(s, v, 11)) return false;
         PASS_DONE("clusters1");
@@ -3068,6 +3115,9 @@ static bool view_draw(md_gpu_stream_t s, md_render_view_t v, const md_render_fra
                did not draw tested and drawn, the new masks) */
             if (!build_hiz(s, v)) return false;
             PASS_DONE("hiz");
+            /* the instanced batches' instances culled whole first (the frustum, phase 1's pyramid) */
+            if (v->total_inst_work && !pass(s, v, r->k_cull_roots, 2, v->total_inst_work, 0)) return false;
+            if (v->total_inst_work) PASS_DONE("roots2");
             if (!pass(s, v, r->k_cull_clusters, 2, gv.total_cluster_work, 0)) return false;
             {
                 gpu_args_t a5 = base_args(v);       /* the set's entries again: retests, and the new set */
@@ -3537,6 +3587,7 @@ bool md_render_debug_kernel_info(md_render_ctx_t r, uint32_t i, const char** nam
         { "raster_small", r->k_raster_small }, { "raster_clusters_spheres", r->k_raster_spheres }, { "raster_clusters_capsules", r->k_raster_capsules }, { "hiz", r->k_hiz }, { "resolve", r->k_resolve },
         { "mask_visible", r->k_mask_visible }, { "export_targets", r->k_export }, { "pick", r->k_pick },
         { "refit_heavy", r->k_refit_heavy }, { "cull_heavy", r->k_cull_heavy }, { "resolve_heavy", r->k_resolve_heavy }, { "resolve_poly", r->k_resolve_poly }, { "spline_order", r->k_spline_order }, { "spline_records", r->k_spline_records }, { "spline_sections", r->k_spline_sections },
+        { "refit_roots", r->k_refit_roots }, { "cull_roots", r->k_cull_roots },
     };
     if (i >= sizeof(ks) / sizeof(ks[0])) return false;
     if (name) *name = ks[i].n;

@@ -60,6 +60,10 @@ struct ViewData {
     uint   spl_order;           // phase 1's spline boxes drawn nearest first in so many depth buckets (spline_bucket); 0: the cull's order
     float  spl_stride_px;       // splines subsampled where their control points are under this many pixels apart (0: off; spl_kept)
     float  jitter_x, jitter_y;  // the jitter itself: pixels move by (jitter_x, jitter_y), y down (small_prepare)
+    uint   total_roots;         // the batches' roots, one per set (refit_roots)
+    uint   total_inst_work;     // the instanced batches' instances (cull_roots)
+    uint   _vpad0;
+    uint   _vpad1;
 };
 
 Mat mat_of(float4 a, float4 b, float4 c, float4 d) { Mat m; m.c0 = a; m.c1 = b; m.c2 = c; m.c3 = d; return m; }
@@ -235,6 +239,12 @@ struct BatchData {
     uint    attr_pages;         // their shifts, 5 bits each in that order (0: flat)
     uint    attr_pages2;        // the colours' and palette indices'; bits 10 + 2k: array k's constant slots (k < 5:
                                 // bit 0 slot 0 zeros, bit 1 slot 1 ones)
+    float4* roots;              // per set: its clusters' bounds' union, as a cluster's two (refit_roots)
+    uint*   fate;               // instanced: per instance, its root's fate this raster (cull_roots; FATE_*)
+    uint    root_base;          // its first root (refit_roots' work)
+    uint    inst_work_offset;   // its first instance in the roots' cull's work
+    uint    _rpad0;
+    uint    _rpad1;
 };
 static const uint SM_POSITION = 1u, SM_VELOCITY = 2u, SM_RADIUS = 4u, SM_SPL_AXIS = 8u, SM_CAP_SIDE = 16u, SM_TRI_NORMAL = 32u;
 
@@ -3573,11 +3583,15 @@ struct ClusterSphere {
 };
 
 ClusterSphere cluster_sphere(ViewData v, Batch b, uint inst, uint c) {
-    ClusterSphere cs;
     b = with_inst_set(b, inst);
-    float4 lo = b.bounds[2u * c + 0u];
-    float4 hi = b.bounds[2u * c + 1u];
-    cs.count = b.cstate[2u * c + 1u];
+    return box_sphere(v, b, inst, b.bounds[2u * c + 0u], b.bounds[2u * c + 1u], b.cstate[2u * c + 1u]);
+}
+
+// The sphere of a box of the batch's (a cluster's bounds, or a root's: lo xyz min, w the largest radius factor; hi xyz
+// max, w the longest element) as instance inst places it
+ClusterSphere box_sphere(ViewData v, Batch b, uint inst, float4 lo, float4 hi, uint count) {
+    ClusterSphere cs;
+    cs.count = count;
     Mat   T  = load_transform(b.transforms, inst);
     float s  = length(T.c0.xyz);
     float3 ctr = 0.5 * (lo.xyz + hi.xyz);
@@ -3677,6 +3691,82 @@ bool set_block_whole(uint4 a0, uint4 a1, uint cnt, uint keep) {
     return true;
 }
 
+// The roots: an instanced batch's instances culled whole before their clusters. A root is a batch's set's clusters'
+// bounds' union (refit_roots, a group each); its instances' fates (cull_roots, mode 1 the frustum, mode 2 also phase
+// 1's pyramid) are read by the cluster cull over all clusters (modes 1 without occlusion, and 2): a cluster of an
+// instance outside or occluded is so without its own tests (a root's box holds its clusters' boxes, padded by the
+// largest pad; a box occluded, any box within it is). Its age and counts as its own tests would give them, but for
+// one of an occluded instance that is itself outside: occluded (in the set a few rasters longer, mode 5's frustum
+// test dropping it).
+static const uint FATE_SHOWN = 0u, FATE_OUTSIDE = 1u, FATE_OCCLUDED = 2u;
+groupshared float4 rr_lo[64];
+groupshared float4 rr_hi[64];
+
+uint find_batch_root(BatchData* batches, uint count, uint i) {
+    uint lo = 0u, hi = count;
+    while (hi - lo > 1u) { uint mid = (lo + hi) >> 1; if (batches[mid].root_base <= i) lo = mid; else hi = mid; }
+    return lo;
+}
+uint find_batch_inst_work(BatchData* batches, uint count, uint i) {
+    uint lo = 0u, hi = count;
+    while (hi - lo > 1u) { uint mid = (lo + hi) >> 1; if (batches[mid].inst_work_offset <= i) lo = mid; else hi = mid; }
+    return lo;
+}
+
+[shader("compute")]
+[numthreads(64, 1, 1)]
+void refit_roots(uint3 gid : SV_GroupID, uint gi : SV_GroupIndex) {
+    Args     a = MD_ARGS;
+    ViewData v = a.vd;
+    uint n = v.total_roots;
+    for (uint i = gid.x; i < n; i += min(n, 65535u)) {      // uniform over the group
+        uint  slot = find_batch_root(a.batches, v.batch_count, i);
+        Batch b    = with_set(batch_at(a.batches, slot), i - a.batches[slot].root_base);
+        float4 lo = float4(3.0e38, 3.0e38, 3.0e38, 0.0), hi = float4(-3.0e38, -3.0e38, -3.0e38, 0.0);
+        for (uint c = gi; c < b.cluster_count; c += 64u) {
+            if (b.cstate[2u * c + 1u] == 0u) continue;      // none visible: its bounds empty
+            float4 l = b.bounds[2u * c + 0u], h = b.bounds[2u * c + 1u];
+            lo = float4(min(lo.xyz, l.xyz), max(lo.w, l.w));
+            hi = float4(max(hi.xyz, h.xyz), max(hi.w, h.w));
+        }
+        rr_lo[gi] = lo;
+        rr_hi[gi] = hi;
+        GroupMemoryBarrierWithGroupSync();
+        for (uint off = 32u; off > 0u; off >>= 1u) {
+            if (gi < off) {
+                float4 l1 = rr_lo[gi + off], h1 = rr_hi[gi + off];
+                rr_lo[gi] = float4(min(rr_lo[gi].xyz, l1.xyz), max(rr_lo[gi].w, l1.w));
+                rr_hi[gi] = float4(max(rr_hi[gi].xyz, h1.xyz), max(rr_hi[gi].w, h1.w));
+            }
+            GroupMemoryBarrierWithGroupSync();
+        }
+        if (gi == 0u) { b.p->roots[2u * b.si_ + 0u] = rr_lo[0]; b.p->roots[2u * b.si_ + 1u] = rr_hi[0]; }
+        GroupMemoryBarrierWithGroupSync();
+    }
+}
+
+[shader("compute")]
+[numthreads(64, 1, 1)]
+void cull_roots(uint3 tid : SV_DispatchThreadID, uint gi : SV_GroupIndex) {
+    Args     a = MD_ARGS;
+    ViewData v = a.vd;
+    uint n = v.total_inst_work;
+    for (uint i = tid.x; i < n; i += grid_threads(n)) {
+        uint  slot = find_batch_inst_work(a.batches, v.batch_count, i);
+        Batch b    = batch_at(a.batches, slot);
+        uint  inst = i - b.p->inst_work_offset;
+        b = with_inst_set(b, inst);
+        float4 lo = b.p->roots[2u * b.si_ + 0u], hi = b.p->roots[2u * b.si_ + 1u];
+        uint fate = FATE_OUTSIDE;                           // none visible: as outside (its clusters count none)
+        if (lo.x <= hi.x) {
+            ClusterSphere cs = box_sphere(v, b, inst, lo, hi, 1u);
+            Bounds bd = box_bounds(v, cs);
+            fate = bd.outside ? FATE_OUTSIDE : (a.mode == 2u && !bd.near_clip && hiz_occluded(v, MD_ARGS.hiz, bd)) ? FATE_OCCLUDED : FATE_SHOWN;
+        }
+        b.p->fate[inst] = fate;
+    }
+}
+
 // mode 1: phase 1, over the visible set's entries (Lists.vin): those in the
 // frustum drawn, their elements in the set; without occlusion, over all
 // cluster work, every cluster in the frustum drawn whole.
@@ -3730,10 +3820,14 @@ void cull_clusters(uint3 tid : SV_DispatchThreadID, uint gi : SV_GroupIndex) {
         uint age = mode == 2u && valid ? vis_age(L.vbits, i) : 15u;
         bool was = age < v.vis_keep;
         uint2 rng = cluster_range(b, c);
-        ClusterSphere cs = cluster_sphere(v, b, inst, c);
+        // its instance's root's fate, over all clusters (cull_roots before): outside or occluded, no tests of its own
+        uint fate = valid && (mode == 2u || (mode == 1u && !from_set)) && b.p->fate != nullptr ? b.p->fate[inst] : FATE_SHOWN;
+        ClusterSphere cs;
+        if (fate == FATE_SHOWN) cs = cluster_sphere(v, b, inst, c);
+        else { cs = (ClusterSphere)0; cs.count = b.cstate[2u * c + 1u]; }
         if (!valid) cs.count = 0u;
         // a spline cluster's stride this raster (spl_kept), the same in both phases: of the view and its sphere alone
-        if (valid && mode != 3u && spl_strided(v, b)) {
+        if (valid && mode != 3u && fate == FATE_SHOWN && spl_strided(v, b)) {
             L.sbits[i] = asuint(spl_cluster_level(v, cs));
             // phase 1 takes the set alone: its clusters' neighbours too, whose first points and strides their walks reach
             if (mode == 1u) {
@@ -3753,7 +3847,7 @@ void cull_clusters(uint3 tid : SV_DispatchThreadID, uint gi : SV_GroupIndex) {
         // element pass leaves the fade out (a keyed one's two dependent
         // loads an element).
         bool faded = false, plain = false;
-        if (cs.count > 0u && mode != 3u && (b.flags & F_FADE) != 0u) {
+        if (cs.count > 0u && mode != 3u && fate == FATE_SHOWN && (b.flags & F_FADE) != 0u) {
             float  d  = -cs.c.z;
             float2 tn = fade_ts(b, d - cs.r);
             float2 tf = fade_ts(b, d + cs.r);
@@ -3763,7 +3857,9 @@ void cull_clusters(uint3 tid : SV_DispatchThreadID, uint gi : SV_GroupIndex) {
         }
         if (plain) ey |= E_PLAIN;
         bool untested = false;
-        if (cs.count > 0u && faded) {
+        if (cs.count > 0u && fate != FATE_SHOWN) {
+            out = fate == FATE_OUTSIDE ? OUT_OUTSIDE : OUT_OCCLUDED;
+        } else if (cs.count > 0u && faded) {
             out = OUT_LOD;
         } else if (cs.count > 0u) {
             Bounds bd = box_bounds(v, cs);
