@@ -7143,6 +7143,17 @@ UTEST(render, attr_pages_as_flat) {
         for (int k = 0; k < 2; ++k) { free(id[k]); free(mask[k]); free(col[k]); }
         md_gpu_free(fx.gfx, V0); md_gpu_free(fx.gfx, V1); md_gpu_free(fx.gfx, MK); md_gpu_free(fx.gfx, CL); md_gpu_free(fx.gfx, PI);
     }
+    {   /* all pages on one constant: said, so the caller may pass none */
+        md_render_paged_t P;
+        EXPECT_EQ(UINT32_MAX, md_render_pager_stats(pg[2]).all_const);
+        memset(mk, 0, A);
+        ASSERT_TRUE(md_render_pager_write(pg[2], fx.gfx, mk, A, 8, SH, &none, 1, &P));
+        EXPECT_EQ(0u, md_render_pager_stats(pg[2]).all_const);
+        EXPECT_EQ(1u, md_render_pager_stats(pg[2]).slots);
+        memset(v1, 0xFF, sizeof(v1));
+        ASSERT_TRUE(md_render_pager_write(pg[1], fx.gfx, v1, sizeof(v1), 1, SH, sets, 2, &P));
+        EXPECT_EQ(1u, md_render_pager_stats(pg[1]).all_const);
+    }
     for (int k = 0; k < 5; ++k) md_render_pager_destroy(pg[k], fx.gfx);
     free(pos); free(mk); free(cl); free(pi); free(sidx); free(saxis);
     f_close(&fx);

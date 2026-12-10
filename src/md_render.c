@@ -3357,6 +3357,8 @@ md_render_pager_stats_t md_render_pager_stats(const md_render_pager_t* p) {
     st.pages = p->pages;
     st.written = p->written;
     st.pool_bytes = p->pool_slots * p->page_bytes;
+    st.all_const = UINT32_MAX;
+    for (uint32_t k = 0; k < p->nc && p->pages; ++k) if (p->refs[k] == p->pages) st.all_const = k;
     return st;
 }
 

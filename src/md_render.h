@@ -258,8 +258,10 @@ bool md_render_pager_write(md_render_pager_t* p, md_gpu_stream_t s, const void* 
 /* A set over [0, count): its words, constants none set and all set */
 bool md_render_pager_write_set(md_render_pager_t* p, md_gpu_stream_t s, md_bitset_t set, uint32_t count, uint32_t page_shift,
                                md_render_paged_t* out);
-/* What it holds: slots (the constants' among them), pages, bytes of the pool, and the pages the last write wrote */
-typedef struct md_render_pager_stats_t { uint32_t slots, pages, written; uint64_t pool_bytes; } md_render_pager_stats_t;
+/* What it holds: slots (the constants' among them), pages, bytes of the pool, the pages the last write wrote, and
+   the constant every page is on (its index in the write's constants; UINT32_MAX: none, or no pages): an array the
+   caller may then not pass at all (no marks, a set all shown) */
+typedef struct md_render_pager_stats_t { uint32_t slots, pages, written, all_const; uint64_t pool_bytes; } md_render_pager_stats_t;
 md_render_pager_stats_t md_render_pager_stats(const md_render_pager_t* p);
 
 /* =========================================================================
