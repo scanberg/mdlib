@@ -960,6 +960,8 @@ typedef struct md_render_mol_rep_t {
 
     const float*             transform;        /* as md_render_batch_t: copied by md_render_view_draw */
     uint32_t                 transform_count;
+    const float*             copy;             /* as md_render_batch_t: the copies of the whole it is drawn in */
+    uint32_t                 copy_count;
 
     /* Fading with distance, on every batch it emits (md_render_fade_t;
        scales in pixels per Angstrom). The atom representations thin, keyed by

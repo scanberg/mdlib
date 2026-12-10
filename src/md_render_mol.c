@@ -3671,6 +3671,8 @@ static uint32_t emit_batches(const md_render_mol_topo_t* topo, md_gpu_addr_t dyn
     base.color           = rep->color;
     base.transform       = rep->transform;
     base.transform_count = rep->transform_count;
+    base.copy            = rep->copy;
+    base.copy_count      = rep->copy_count;
     base.fade            = rep->fade;
     base.fade.key        = 0;                   /* keys are the topology's (spacefill's residues) */
 
