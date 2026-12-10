@@ -8580,8 +8580,9 @@ UTEST(render, roots_cull_as_clusters) {
         float* m = xf + 16 * k;
         memset(m, 0, 64);
         m[0] = m[5] = m[10] = m[15] = 1.0f;
-        m[12] = -30.0f + 3.0f * (float)(k % 20);
-        m[13] = -14.0f + 3.0f * (float)(k / 20);
+        const uint32_t cc = k / 25, mm = k % 25;      /* in the copies' order (bc below): copy cc's instance mm */
+        m[12] = -30.0f + 15.0f * (float)(cc % 4) + 3.0f * (float)(mm % 5);
+        m[13] = -14.0f + 15.0f * (float)(cc / 4) + 3.0f * (float)(mm / 5);
         m[14] = -14.0f;
     }
     md_render_batch_t bb[2] = {0};
@@ -8594,17 +8595,33 @@ UTEST(render, roots_cull_as_clusters) {
     bb[1].style.spheres.radius_add = 0.16f;
     bb[1].color.mode = MD_RENDER_COLOR_UNIFORM; bb[1].color.uniform = 0xFF3060C0u;
     bb[1].transform = xf; bb[1].transform_count = NI;
+    /* the same 200 as 8 copies (4 x 2, 15 apart) of a block of 5 x 5 */
+    float xm[25 * 16], xc[8 * 16];
+    for (uint32_t k = 0; k < 25; ++k) {
+        float* m = xm + 16 * k;
+        memset(m, 0, 64); m[0] = m[5] = m[10] = m[15] = 1.0f;
+        m[12] = 3.0f * (float)(k % 5); m[13] = 3.0f * (float)(k / 5);
+    }
+    for (uint32_t k = 0; k < 8; ++k) {
+        float* m = xc + 16 * k;
+        memset(m, 0, 64); m[0] = m[5] = m[10] = m[15] = 1.0f;
+        m[12] = -30.0f + 15.0f * (float)(k % 4); m[13] = -14.0f + 15.0f * (float)(k / 4); m[14] = -14.0f;
+    }
+    md_render_batch_t bc[2] = { bb[0], bb[1] };
+    bc[1].transform = xm; bc[1].transform_count = 25; bc[1].copy = xc; bc[1].copy_count = 8;
     md_render_frame_t f = frame_of(W, H, make_camera(&c), bb, 2);
     f.jitter = MD_RENDER_JITTER_GIVEN;
     md_render_view_t ref = md_render_view_create(fx.r, "reference");
     md_render_debug_view(ref, MD_RENDER_DEBUG_NO_OCCLUSION | MD_RENDER_DEBUG_NO_COMPUTE_RASTER, 0.0f);
-    md_render_view_t vw[2] = { md_render_view_create(fx.r, "roots culled"), md_render_view_create(fx.r, "clusters alone") };
-    md_render_stats_t st[2];
+    md_render_view_t vw[3] = { md_render_view_create(fx.r, "roots culled"), md_render_view_create(fx.r, "clusters alone"),
+                               md_render_view_create(fx.r, "copies") };
+    md_render_stats_t st[3];
     for (int k = 0; k < 12; ++k) {
         jitter_k(&f, k);
-        for (int m = 0; m < 2; ++m) {
-            md_render_debug_root_cull(m == 0);
+        for (int m = 0; m < 3; ++m) {
+            md_render_debug_root_cull(m != 1);
             md_render_frame_t fm = f;
+            if (m == 2) fm.batches = bc;
             ASSERT_TRUE(raster_stats(&fx, vw[m], &fm, &st[m]));
             EXPECT_EQ(st[m].elements, (uint64_t)st[m].hidden + st[m].outside + st[m].occluded + st[m].hardware[0] + st[m].hardware[1] + st[m].compute[0] + st[m].compute[1]);
         }
@@ -8612,14 +8629,17 @@ UTEST(render, roots_cull_as_clusters) {
         md_render_frame_t fr = f;
         ASSERT_TRUE(md_render_view_draw(fx.gfx, ref, &fr, NULL));
         int covered = 0;
-        for (int m = 0; m < 2; ++m) EXPECT_EQ(0, compare_views(&fx, vw[m], ref, W, H, &covered));
+        for (int m = 0; m < 3; ++m) EXPECT_EQ(0, compare_views(&fx, vw[m], ref, W, H, &covered));
         EXPECT_GT(covered, (int)(W * H / 8));
-        EXPECT_EQ(st[1].outside + st[1].occluded, st[0].outside + st[0].occluded);
-        EXPECT_EQ(st[1].hardware[0] + st[1].hardware[1] + st[1].compute[0] + st[1].compute[1],
-                  st[0].hardware[0] + st[0].hardware[1] + st[0].compute[0] + st[0].compute[1]);
+        for (int m = 1; m < 3; ++m) {
+            EXPECT_EQ(st[m].outside + st[m].occluded, st[0].outside + st[0].occluded);
+            EXPECT_EQ(st[m].hardware[0] + st[m].hardware[1] + st[m].compute[0] + st[m].compute[1],
+                      st[0].hardware[0] + st[0].hardware[1] + st[0].compute[0] + st[0].compute[1]);
+        }
     }
-    printf("    roots culled: outside %u, occluded %u, drawn %u; clusters alone: outside %u, occluded %u\n", st[0].outside, st[0].occluded,
-           st[0].hardware[0] + st[0].hardware[1] + st[0].compute[0] + st[0].compute[1], st[1].outside, st[1].occluded);
+    printf("    roots culled: outside %u, occluded %u, drawn %u; clusters alone: outside %u, occluded %u; copies: outside %u, occluded %u\n",
+           st[0].outside, st[0].occluded, st[0].hardware[0] + st[0].hardware[1] + st[0].compute[0] + st[0].compute[1], st[1].outside, st[1].occluded,
+           st[2].outside, st[2].occluded);
     EXPECT_GT(st[0].outside, MN * NI / 4);
     EXPECT_GT(st[0].occluded, MN * 4);
     /* panning across: instances coming into view and leaving it, from behind the wall and out from it; each raster
@@ -8629,19 +8649,20 @@ UTEST(render, roots_cull_as_clusters) {
         jitter_k(&f, k);
         f.camera.view[12] = -12.0f + 0.6f * (float)k;
         f.camera.view[13] = 0.15f * (float)(k % 7);
-        for (int m = 0; m < 2; ++m) {
-            md_render_debug_root_cull(m == 0);
+        for (int m = 0; m < 3; ++m) {
+            md_render_debug_root_cull(m != 1);
             md_render_frame_t fm = f;
+            if (m == 2) fm.batches = bc;
             ASSERT_TRUE(raster_stats(&fx, vw[m], &fm, &st[m]));
         }
         md_render_debug_root_cull(true);
         md_render_frame_t fr = f;
         ASSERT_TRUE(md_render_view_draw(fx.gfx, ref, &fr, NULL));
         int covered = 0;
-        for (int m = 0; m < 2; ++m) bad += compare_views(&fx, vw[m], ref, W, H, &covered) != 0;
+        for (int m = 0; m < 3; ++m) bad += compare_views(&fx, vw[m], ref, W, H, &covered) != 0;
     }
     EXPECT_EQ(0, bad);
-    for (int m = 0; m < 2; ++m) md_render_view_destroy(fx.gfx, vw[m]);
+    for (int m = 0; m < 3; ++m) md_render_view_destroy(fx.gfx, vw[m]);
     md_render_view_destroy(fx.gfx, ref);
     free(xf);
     f_close(&fx);

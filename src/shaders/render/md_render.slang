@@ -64,9 +64,14 @@ struct ViewData {
     uint   total_inst_work;     // the batches' instances, each a root's (cull_roots)
     uint   root_cull;           // phase 2's clusters those of the instances seen (cull_roots' records)
     uint   root_rec_cap;        // the records' room
-    uint*  root_mem;            // per instance its root's word (fate bits 0..1, age 4..7), then the prefixes, then records
-    uint   inst_words;          // instances rounded up to 4: where each part of root_mem starts
-    uint   _vpad;
+    uint*  root_mem;            // per instance its root's word (fate bits 0..1, age 4..7); cull_roots' slots' prefixes and
+                                // instances; the clusters' records; per copy its word, prefixes, records (root_parts)
+    uint   inst_words;          // instances rounded up to 4
+    uint   slot_cap;            // cull_roots' slots: 64 a record of cull_copies'
+    uint   copy_off;            // where the copies' words start
+    uint   copy_rec_cap;        // cull_copies' records' room
+    uint   total_copy_work;     // the batches' copies (one without), each tested whole first (cull_copies)
+    uint   total_mol_work;      // the batches' instances of a copy, 64 a group of a batch's (bound_copies)
 };
 
 Mat mat_of(float4 a, float4 b, float4 c, float4 d) { Mat m; m.c0 = a; m.c1 = b; m.c2 = c; m.c3 = d; return m; }
@@ -251,7 +256,15 @@ struct BatchData {
     uint    _cpad;
     float4* copies;             // 4 columns per copy, after the instances' transforms; null without
     float4* copies_prev;
+    uint*   bbox;               // 16: its instances' bound in a copy's space (bound_copies; ordered floats, counts)
+    uint    copy_work_offset;   // its first copy in cull_copies' work
+    uint    copy_items;         // its copies (1 without)
+    uint    mols_per_copy;      // its instances in each
+    uint    mol_work_offset;    // its first in bound_copies' work (a multiple of 64)
+    uint    copy_mode;          // a copy's transform: COPY_NONE, COPY_COPIES, COPY_TRANSFORMS (its transforms are its copies)
+    uint    _bpad;
 };
+static const uint COPY_NONE = 0u, COPY_COPIES = 1u, COPY_TRANSFORMS = 2u;
 static const uint SM_POSITION = 1u, SM_VELOCITY = 2u, SM_RADIUS = 4u, SM_SPL_AXIS = 8u, SM_CAP_SIDE = 16u, SM_TRI_NORMAL = 32u;
 
 // A batch as the kernels and stages take it: its record's address, each field
@@ -588,6 +601,8 @@ static const uint C_HWSX2      = 169;  // and phase 2
 static const uint C_ICMDSX     = 170;  // md_gpu_draw_indexed_cmd_t of hw2x [phase - 1]: 170..179
 static const uint C_ROOTREC    = 180;  // cull_roots' records of the instances seen (phase 2)
 static const uint C_GRID_ROOT  = 184;  // the cluster cull's grid over them: 184..186
+static const uint C_COPYREC    = 188;  // cull_copies' records of the instances of the copies seen (phase 2)
+static const uint C_GRID_COPY  = 192;  // cull_roots' grid over them: 192..194
 static const uint C_CTILES     = 152;  // the compute raster's tiles listed (Lists.ctiles)
 static const uint C_ZRANGE     = 316;  // phase 1's visible clusters' view depths (spl_order): ~nearest (max), farthest (max)
 static const uint SPLINE_BUCKETS = 256u;   // at most (spl_order)
@@ -3626,9 +3641,13 @@ ClusterSphere cluster_sphere(ViewData v, Batch b, uint inst, uint c) {
 // The sphere of a box of the batch's (a cluster's bounds, or a root's: lo xyz min, w the largest radius factor; hi xyz
 // max, w the longest element) as instance inst places it
 ClusterSphere box_sphere(ViewData v, Batch b, uint inst, float4 lo, float4 hi, uint count) {
+    return box_sphere_t(v, b, inst_transform(b, inst), lo, hi, count);
+}
+
+// ... as transform T places it
+ClusterSphere box_sphere_t(ViewData v, Batch b, Mat T, float4 lo, float4 hi, uint count) {
     ClusterSphere cs;
     cs.count = count;
-    Mat   T  = inst_transform(b, inst);
     float s  = length(T.c0.xyz);
     float3 ctr = 0.5 * (lo.xyz + hi.xyz);
     float3 ext = 0.5 * (hi.xyz - lo.xyz);
@@ -3750,6 +3769,171 @@ uint find_batch_inst_work(BatchData* batches, uint count, uint i) {
     while (hi - lo > 1u) { uint mid = (lo + hi) >> 1; if (batches[mid].inst_work_offset <= i) lo = mid; else hi = mid; }
     return lo;
 }
+uint find_batch_copy_work(BatchData* batches, uint count, uint i) {
+    uint lo = 0u, hi = count;
+    while (hi - lo > 1u) { uint mid = (lo + hi) >> 1; if (batches[mid].copy_work_offset <= i) lo = mid; else hi = mid; }
+    return lo;
+}
+uint find_batch_mol_work(BatchData* batches, uint count, uint i) {
+    uint lo = 0u, hi = count;
+    while (hi - lo > 1u) { uint mid = (lo + hi) >> 1; if (batches[mid].mol_work_offset <= i) lo = mid; else hi = mid; }
+    return lo;
+}
+
+// root_mem's parts (md_render.c, upload_tables)
+uint*  root_pre(ViewData v)   { return v.root_mem + v.inst_words; }                    // cull_roots' slots' prefixes
+uint*  root_inst(ViewData v)  { return v.root_mem + v.inst_words + v.slot_cap; }       // ... their instances
+uint4* root_rec(ViewData v)   { return (uint4*)(v.root_mem + v.inst_words + 2u * v.slot_cap); }
+uint   copy_words(ViewData v) { return (v.total_copy_work + 4u) & ~3u; }
+uint*  copy_word(ViewData v)  { return v.root_mem + v.copy_off; }                      // per copy: fate, age
+uint*  copy_pre(ViewData v)   { return v.root_mem + v.copy_off + copy_words(v); }
+uint4* copy_rec(ViewData v)   { return (uint4*)(v.root_mem + v.copy_off + 2u * copy_words(v)); }
+
+// Floats ordered as uints (for atomic max): of_ord(ord(x)) == x
+uint  ord_f(float x) { uint u = asuint(x); return (u & 0x80000000u) != 0u ? ~u : u | 0x80000000u; }
+float of_ord(uint u) { return asfloat((u & 0x80000000u) != 0u ? u & 0x7FFFFFFFu : ~u); }
+
+// Copy c of a batch: its transform (the instances' transforms are of its space)
+Mat copy_xf(Batch b, uint c) {
+    uint m = b.p->copy_mode;
+    if (m == COPY_COPIES)     return load_transform(b.p->copies, c);
+    if (m == COPY_TRANSFORMS) return load_transform(b.p->transforms, c);
+    return mat_of(float4(1, 0, 0, 0), float4(0, 1, 0, 0), float4(0, 0, 1, 0), float4(0, 0, 0, 1));
+}
+
+// A batch's instances' bound in a copy's space (instance m of each copy, its root as its transform places it): a
+// group 64 instances of one batch's (mol_work_offset a multiple of 64), their union, then the batch's by atomics.
+// bbox: max of ord(-lo.xyz), ord(lo.w), ord(hi.xyz), ord(hi.w); sums of visible elements and clusters with any.
+// Zeroed before (empty: no clusters with any). Its w's scaled by the instance's scale (rigid or uniformly scaled).
+[shader("compute")]
+[numthreads(64, 1, 1)]
+void bound_copies(uint3 tid : SV_DispatchThreadID, uint gi : SV_GroupIndex) {
+    Args     a = MD_ARGS;
+    ViewData v = a.vd;
+    uint n = v.total_mol_work;
+    for (uint i0 = group_start(tid, gi); i0 < n; i0 += grid_threads(n)) {      // uniform over the group
+        uint  slot = find_batch_mol_work(a.batches, v.batch_count, i0);
+        Batch b    = batch_at(a.batches, slot);
+        uint  m    = i0 + gi - b.p->mol_work_offset;
+        float4 lo = float4(3.0e38, 3.0e38, 3.0e38, 0.0), hi = float4(-3.0e38, -3.0e38, -3.0e38, 0.0);
+        uint2  nv = uint2(0u, 0u);
+        if (b.p->bbox != nullptr && m < b.p->mols_per_copy) {
+            Batch bs = b.p->copy_mode == COPY_TRANSFORMS ? b : with_inst_set(b, m);
+            float4 l = bs.p->roots[3u * bs.si_ + 0u], h = bs.p->roots[3u * bs.si_ + 1u];
+            if (l.x <= h.x) {
+                nv = asuint(bs.p->roots[3u * bs.si_ + 2u].xy);
+                // its own transform (none where the batch's transforms are its copies)
+                Mat T = b.p->copy_mode == COPY_TRANSFORMS ? mat_of(float4(1, 0, 0, 0), float4(0, 1, 0, 0), float4(0, 0, 1, 0), float4(0, 0, 0, 1))
+                                                          : load_transform(b.p->transforms, m);
+                float sc = length(T.c0.xyz);
+                [ForceUnroll] for (uint k = 0u; k < 8u; ++k) {
+                    float3 q = mulp(T, float3((k & 1u) != 0u ? h.x : l.x, (k & 2u) != 0u ? h.y : l.y, (k & 4u) != 0u ? h.z : l.z));
+                    lo.xyz = min(lo.xyz, q);
+                    hi.xyz = max(hi.xyz, q);
+                }
+                lo.w = l.w * sc;
+                hi.w = h.w * sc;
+            }
+        }
+        rr_lo[gi] = lo;
+        rr_hi[gi] = hi;
+        rr_n[gi]  = nv;
+        GroupMemoryBarrierWithGroupSync();
+        for (uint off = 32u; off > 0u; off >>= 1u) {
+            if (gi < off) {
+                float4 l1 = rr_lo[gi + off], h1 = rr_hi[gi + off];
+                rr_lo[gi] = float4(min(rr_lo[gi].xyz, l1.xyz), max(rr_lo[gi].w, l1.w));
+                rr_hi[gi] = float4(max(rr_hi[gi].xyz, h1.xyz), max(rr_hi[gi].w, h1.w));
+                rr_n[gi] += rr_n[gi + off];
+            }
+            GroupMemoryBarrierWithGroupSync();
+        }
+        if (gi == 0u && b.p->bbox != nullptr && rr_n[0].y > 0u) {
+            uint* bb = b.p->bbox;
+            float4 l = rr_lo[0], h = rr_hi[0];
+            InterlockedMax(bb[0], ord_f(-l.x)); InterlockedMax(bb[1], ord_f(-l.y)); InterlockedMax(bb[2], ord_f(-l.z));
+            InterlockedMax(bb[3], ord_f(l.w));
+            InterlockedMax(bb[4], ord_f(h.x)); InterlockedMax(bb[5], ord_f(h.y)); InterlockedMax(bb[6], ord_f(h.z));
+            InterlockedMax(bb[7], ord_f(h.w));
+            InterlockedAdd(bb[8], rr_n[0].x);
+            InterlockedAdd(bb[9], rr_n[0].y);
+        }
+        GroupMemoryBarrierWithGroupSync();
+    }
+}
+
+// The copies' cull, a thread a copy (one of a batch without copies), phase 2: against the frustum and phase 1's
+// pyramid by its batch's instances' bound (bound_copies), and the copies' visible set, as the instances' (cull_roots):
+// a copy's age bounds how long its instances' clusters stay in the cluster set (mode 5), and the instances of those
+// seen alone are tested (cull_roots, from records: a group's 64 copies' instances, 64 items a record). A culled copy's
+// elements are counted here: hidden always, outside or occluded when it was out of the set.
+[shader("compute")]
+[numthreads(64, 1, 1)]
+void cull_copies(uint3 tid : SV_DispatchThreadID, uint gi : SV_GroupIndex) {
+    Args     a = MD_ARGS;
+    ViewData v = a.vd;
+    uint n = v.total_copy_work;
+    Lists L = lists_at(a.lists);
+    uint*  words = copy_word(v);
+    uint*  pre   = copy_pre(v);
+    uint4* rec   = copy_rec(v);
+    for (uint i0 = group_start(tid, gi); i0 < n; i0 += grid_threads(n)) {      // uniform over the group
+        uint i = i0 + gi;
+        bool valid = i < n;
+        uint cc = 0u;
+        uint n_hid = 0u, n_out = 0u, n_occ = 0u, n_clo = 0u;
+        if (valid) {
+            uint  slot = find_batch_copy_work(a.batches, v.batch_count, i);
+            Batch b    = batch_at(a.batches, slot);
+            uint  c    = i - b.p->copy_work_offset;
+            uint* bb   = b.p->bbox;
+            uint2 nv   = uint2(bb[8], bb[9]);
+            uint fate  = FATE_OUTSIDE;
+            if (nv.y > 0u) {
+                float4 lo = float4(-of_ord(bb[0]), -of_ord(bb[1]), -of_ord(bb[2]), of_ord(bb[3]));
+                float4 hi = float4(of_ord(bb[4]), of_ord(bb[5]), of_ord(bb[6]), of_ord(bb[7]));
+                ClusterSphere cs = box_sphere_t(v, b, copy_xf(b, c), lo, hi, 1u);
+                Bounds bd = box_bounds(v, cs);
+                fate = bd.outside ? FATE_OUTSIDE : (!bd.near_clip && hiz_occluded(v, MD_ARGS.hiz, bd)) ? FATE_OCCLUDED : FATE_SHOWN;
+            }
+            uint w    = words[i];
+            uint age  = (w >> 4) & 15u;
+            uint nage = fate == FATE_SHOWN ? 0u : fate == FATE_OCCLUDED ? min(age + 1u, 15u) : 15u;
+            words[i] = fate | (nage << 4);
+            if (fate == FATE_SHOWN) {
+                cc = b.p->mols_per_copy;
+            } else {
+                uint all = b.count * b.p->mols_per_copy;    // elements of a copy
+                bool counted = age >= v.vis_keep;           // out of the set: none of its clusters phase 1's
+                n_hid = all - min(nv.x, all);
+                n_out = counted && fate == FATE_OUTSIDE ? nv.x : 0u;
+                n_occ = counted && fate == FATE_OCCLUDED ? nv.x : 0u;
+                n_clo = counted && fate == FATE_OCCLUDED ? nv.y : 0u;
+            }
+        }
+        wave_add(L.counters + C_HIDDEN, n_hid);
+        wave_add(L.counters + C_OUTSIDE, n_out);
+        wave_add(L.counters + C_OCCLUDED, n_occ);
+        wave_add(L.counters + C_CL_OCC, n_clo);
+        // the group's instances to test: an inclusive prefix of the seen copies' instance counts, its records
+        rr_n[gi].x = cc;
+        GroupMemoryBarrierWithGroupSync();
+        for (uint off = 1u; off < 64u; off <<= 1u) {
+            uint add = gi >= off ? rr_n[gi - off].x : 0u;
+            GroupMemoryBarrierWithGroupSync();
+            rr_n[gi].x += add;
+            GroupMemoryBarrierWithGroupSync();
+        }
+        uint total = rr_n[63].x;
+        if (valid) pre[i] = rr_n[gi].x;
+        uint nrec = (total + 63u) / 64u;
+        if (gi == 0u) rr_base = nrec > 0u ? ((Atomic<uint>*)(L.counters + C_COPYREC))->add(nrec) : 0u;
+        GroupMemoryBarrierWithGroupSync();
+        uint base = rr_base;
+        for (uint q = gi; q < nrec; q += 64u) if (base + q < v.copy_rec_cap) rec[base + q] = uint4(i0, q * 64u, total, 0u);
+        GroupMemoryBarrierWithGroupSync();
+    }
+}
 
 [shader("compute")]
 [numthreads(64, 1, 1)]
@@ -3792,26 +3976,46 @@ void refit_roots(uint3 gid : SV_GroupID, uint gi : SV_GroupIndex) {
     }
 }
 
-// The roots' cull, a thread an instance. Mode 1 (phase 1 without occlusion): its fate against the frustum, read by
-// the cluster cull over all clusters. Mode 2 (phase 2): against the frustum and phase 1's pyramid, and the
-// instances' visible set: a root's age (0 seen, one more a raster occluded, 15 outside; in the set under vis_keep)
-// bounds how long its clusters stay in the cluster set (mode 5), and the clusters of those seen alone are tested,
-// from records (a group's 64 instances' clusters, a prefix of their counts, 64 work items a record). A culled
+// The roots' cull, a thread an instance. Mode 1 (phase 1 without occlusion): every instance, its fate against the
+// frustum, read by the cluster cull over all clusters. Mode 2 (phase 2): the instances of the copies seen alone
+// (cull_copies' records), against the frustum and phase 1's pyramid, and the instances' visible set: a root's age (0
+// seen, one more a raster occluded, 15 outside; in the set under vis_keep) bounds how long its clusters stay in the
+// cluster set (mode 5), and the clusters of those seen alone are tested, from records (a group's 64 slots' clusters, a
+// prefix of their counts, 64 work items a record; a slot an item of the group, its instance in root_inst). A culled
 // instance's elements are counted here: hidden always, outside or occluded when it was out of the set (else its
 // set's clusters phase 1 counted, and the rest go uncounted while it leaves the set).
+groupshared uint cp_n[64];          // cull_roots: the copies' prefix of its record
 [shader("compute")]
 [numthreads(64, 1, 1)]
 void cull_roots(uint3 tid : SV_DispatchThreadID, uint gi : SV_GroupIndex) {
     Args     a = MD_ARGS;
     ViewData v = a.vd;
-    uint n = v.total_inst_work;
+    bool from_copies = a.mode == 2u;
     Lists L = lists_at(a.lists);
+    uint n = from_copies ? 64u * min(L.counters[C_COPYREC], v.copy_rec_cap) : v.total_inst_work;
     uint* words = v.root_mem;
-    uint* pre   = v.root_mem + v.inst_words;
-    uint4* rec  = (uint4*)(v.root_mem + 2u * v.inst_words);
+    uint* pre   = root_pre(v);
+    uint* sinst = root_inst(v);
+    uint4* rec  = root_rec(v);
     for (uint i0 = group_start(tid, gi); i0 < n; i0 += grid_threads(n)) {      // uniform over the group
         uint i = i0 + gi;
         bool valid = i < n;
+        if (from_copies) {
+            // the group's record (a group starts at a multiple of 64): its 64 copies' prefix, the item's instance
+            uint4 rc = copy_rec(v)[i0 >> 6];
+            uint  j0 = rc.x;
+            cp_n[gi] = j0 + gi < v.total_copy_work ? copy_pre(v)[j0 + gi] : rc.z;
+            GroupMemoryBarrierWithGroupSync();
+            uint item = rc.y + gi;
+            valid = item < rc.z;
+            uint lo = 0u, hi = 63u;                         // the first copy whose prefix passes the item
+            while (lo < hi) { uint mid = (lo + hi) >> 1; if (cp_n[mid] > item) hi = mid; else lo = mid + 1u; }
+            uint before = lo > 0u ? cp_n[lo - 1u] : 0u;
+            GroupMemoryBarrierWithGroupSync();
+            uint cw = min(j0 + lo, v.total_copy_work - 1u);
+            BatchData* bp = a.batches + find_batch_copy_work(a.batches, v.batch_count, cw);
+            i = bp->inst_work_offset + (cw - bp->copy_work_offset) * bp->mols_per_copy + (valid ? item - before : 0u);
+        }
         uint fate = FATE_OUTSIDE, cc = 0u;
         uint n_hid = 0u, n_out = 0u, n_occ = 0u, n_clo = 0u;   // counted after, by every lane together
         if (valid) {
@@ -3860,7 +4064,8 @@ void cull_roots(uint3 tid : SV_DispatchThreadID, uint gi : SV_GroupIndex) {
             GroupMemoryBarrierWithGroupSync();
         }
         uint total = rr_n[63].x;
-        if (valid) pre[i] = rr_n[gi].x;
+        pre[i0 + gi]   = rr_n[gi].x;           // every slot of the group (its records read 64)
+        sinst[i0 + gi] = i;
         uint nrec = (total + 63u) / 64u;
         if (gi == 0u) rr_base = nrec > 0u ? ((Atomic<uint>*)(L.counters + C_ROOTREC))->add(nrec) : 0u;
         GroupMemoryBarrierWithGroupSync();
@@ -3915,9 +4120,9 @@ void cull_clusters(uint3 tid : SV_DispatchThreadID, uint gi : SV_GroupIndex) {
         if (from_set) { uint4 se = L.vin[3u * k]; i = se.x; blk = se.y; sblocks = se.z; }
         if (from_rec) {
             // the group's record (uniform: a group starts at a multiple of 64): its 64 instances' prefix, the item's
-            uint4 rc = ((uint4*)(v.root_mem + 2u * v.inst_words))[i0 >> 6];
+            uint4 rc = root_rec(v)[i0 >> 6];
             uint  j0 = rc.x;
-            rr_n[gi].x = j0 + gi < v.total_inst_work ? v.root_mem[v.inst_words + j0 + gi] : rc.z;
+            rr_n[gi].x = root_pre(v)[j0 + gi];
             GroupMemoryBarrierWithGroupSync();
             uint item = rc.y + gi;
             valid = valid && item < rc.z;
@@ -3925,7 +4130,7 @@ void cull_clusters(uint3 tid : SV_DispatchThreadID, uint gi : SV_GroupIndex) {
             while (lo < hi) { uint mid = (lo + hi) >> 1; if (rr_n[mid].x > item) hi = mid; else lo = mid + 1u; }
             uint before = lo > 0u ? rr_n[lo - 1u].x : 0u;
             GroupMemoryBarrierWithGroupSync();
-            uint iw   = j0 + lo;
+            uint iw   = root_inst(v)[j0 + lo];
             uint sl   = find_batch_inst_work(a.batches, v.batch_count, min(iw, v.total_inst_work - 1u));
             BatchData* bp = a.batches + sl;
             uint inst = iw - bp->inst_work_offset;
@@ -4045,10 +4250,13 @@ void cull_clusters(uint3 tid : SV_DispatchThreadID, uint gi : SV_GroupIndex) {
             // with the roots' set: kept while its instance is in it; an instance not seen this raster (its clusters
             // not tested, their ages not written) whose cluster leaves the set marks it out, so that an age under
             // vis_keep is a cluster in the set
-            uint rw = v.root_cull != 0u && b.p->fate != nullptr ? b.p->fate[inst] : 0u;
-            bool root_in = ((rw >> 4) & 15u) < v.vis_keep;
+            // ... and its copy (cull_copies: tested every raster; an instance of a copy not seen not visited)
+            bool rc_on = v.root_cull != 0u && b.p->fate != nullptr;
+            uint rw = rc_on ? b.p->fate[inst] : 0u;
+            uint cwd = rc_on ? copy_word(v)[b.p->copy_work_offset + inst / max(b.p->mols_per_copy, 1u)] : 0u;
+            bool root_in = ((rw >> 4) & 15u) < v.vis_keep && ((cwd >> 4) & 15u) < v.vis_keep;
             bool keep = vis && vis_age(L.vbits, i) < v.vis_keep && root_in;
-            if (valid && !keep && v.root_cull != 0u && b.p->fate != nullptr && (rw & 3u) != FATE_SHOWN && blk == 0u)
+            if (valid && !keep && rc_on && ((rw & 3u) != FATE_SHOWN || (cwd & 3u) != FATE_SHOWN) && blk == 0u)
                 InterlockedOr(L.vbits[i >> 3], 15u << ((i & 7u) * 4u));
             uint vk   = wave_append(L.counters + C_VNEW, keep);
             if (keep && vk < L.vis_cap) {
@@ -4489,6 +4697,11 @@ void finalize(uint3 tid : SV_DispatchThreadID) {
     if (mode == 41u) {      // after cull_roots, phase 2: a group a record of the clusters of the instances seen
         uint n = min(c[C_ROOTREC], a.vd.root_rec_cap);
         c[C_GRID_ROOT] = min(n, 65535u); c[C_GRID_ROOT + 1u] = 1u; c[C_GRID_ROOT + 2u] = 1u;
+        return;
+    }
+    if (mode == 42u) {      // after cull_copies, phase 2: a group a record of the instances of the copies seen
+        uint n = min(c[C_COPYREC], a.vd.copy_rec_cap);
+        c[C_GRID_COPY] = min(n, 65535u); c[C_GRID_COPY + 1u] = 1u; c[C_GRID_COPY + 2u] = 1u;
         return;
     }
     if (mode == 11u || mode == 21u || mode == 31u) {

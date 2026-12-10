@@ -43,11 +43,16 @@ typedef struct gpu_view_t {
     uint32_t      total_inst_work;/* the batches' instances, each a root's (cull_roots) */
     uint32_t      root_cull;      /* phase 2's clusters those of the instances seen (cull_roots' records) */
     uint32_t      root_rec_cap;   /* the records' room */
-    md_gpu_addr_t root_mem;       /* per instance its root's word (fate, age), then the prefixes, then the records */
-    uint32_t      inst_words;     /* instances rounded up to 4: where each part of root_mem starts */
-    uint32_t      _vpad;
+    md_gpu_addr_t root_mem;       /* per instance its root's word (fate, age); cull_roots' slots' prefixes and instances;
+                                     the clusters' records; per copy its word, prefixes, records; the batches' bounds */
+    uint32_t      inst_words;     /* instances rounded up to 4 */
+    uint32_t      slot_cap;       /* cull_roots' slots: 64 a record of cull_copies' */
+    uint32_t      copy_off;       /* where the copies' words start (uint) */
+    uint32_t      copy_rec_cap;   /* cull_copies' records' room */
+    uint32_t      total_copy_work;/* the batches' copies (one without), each tested whole first (cull_copies) */
+    uint32_t      total_mol_work; /* the batches' instances of a copy, 64 a group of a batch's (bound_copies) */
 } gpu_view_t;
-_Static_assert(sizeof(gpu_view_t) == 656, "ViewData mirror");
+_Static_assert(sizeof(gpu_view_t) == 672, "ViewData mirror");
 
 /* Occlusion: elements no wider than occl_min_px pixels are not tested one by
    one (their clusters are): testing one costs about what drawing it does.
@@ -222,8 +227,12 @@ typedef struct gpu_batch_t {
     uint32_t      root_base, inst_work_offset;                    /* its first root, its first instance of the roots' cull */
     uint32_t      mol_count, _cpad;                               /* with copies: the instances per copy (transform_count) */
     md_gpu_addr_t copies, copies_prev;                            /* 4 float4 per copy, after the instances' transforms; 0 without */
+    md_gpu_addr_t bbox;                                           /* 16 uint: its instances' bound in a copy's space (bound_copies) */
+    uint32_t      copy_work_offset, copy_items;                   /* its first copy of cull_copies' work; its copies (1 without) */
+    uint32_t      mols_per_copy, mol_work_offset;                 /* its instances per copy; its first of bound_copies' work */
+    uint32_t      copy_mode, _bpad;                               /* a copy's transform: 0 none, 1 copies, 2 its transforms (COPY_*) */
 } gpu_batch_t;
-_Static_assert(sizeof(gpu_batch_t) == 576, "Batch mirror");
+_Static_assert(sizeof(gpu_batch_t) == 608, "Batch mirror");
 
 typedef struct gpu_args_t {
     md_gpu_addr_t        view;
@@ -244,7 +253,7 @@ typedef struct gpu_args_t {
     uint32_t             _vpad0, _vpad1;
     gpu_view_t           vd;        /* *view itself: the view the kernels read (with the arguments, a uniform buffer) */
 } gpu_args_t;
-_Static_assert(sizeof(gpu_args_t) == 832, "Args mirror");
+_Static_assert(sizeof(gpu_args_t) == 848, "Args mirror");
 
 typedef struct gpu_lists_t {
     md_gpu_addr_t cvis, cst, hw0, hw1, st0, st1, small, counters, vis64, hw2, st2, hw3, st3;
@@ -308,6 +317,8 @@ enum {
     C_ICMDSX = 170,                 /* md_gpu_draw_indexed_cmd_t of hw2x, phase 1 and 2: 170..179 */
     C_ROOTREC = 180,                /* cull_roots' records of the instances seen (phase 2) */
     C_GRID_ROOT = 184,              /* the cluster cull's grid over them: 184..186 */
+    C_COPYREC = 188,                /* cull_copies' records of the instances of the copies seen (phase 2) */
+    C_GRID_COPY = 192,              /* cull_roots' grid over them: 192..194 */
     C_ZRANGE = 316,                 /* phase 1's visible clusters' view depths, for the order: 316, 317 */
     C_BKT = 320, C_BKO = 576,       /* phase 1's spline boxes' depth buckets: counts and starts, 256 each */
     C_TILES = 832,                  /* the resolve's tiles with spline, with polygon pixels: 832, 833 */
@@ -378,7 +389,7 @@ void md_render_debug_pass_hook(void (*hook)(void* user, const char* pass), void*
     /* the heavy twins (md_render.slang, kind_taken): run only for frames with splines or polygons */ \
     md_gpu_kernel_t   k_refit_heavy, k_cull_heavy, k_resolve_heavy, k_resolve_poly, k_spline_order; \
     md_gpu_kernel_t   k_spline_records, k_spline_sections; \
-    md_gpu_kernel_t   k_refit_roots, k_cull_roots;
+    md_gpu_kernel_t   k_refit_roots, k_cull_roots, k_bound_copies, k_cull_copies;
 
 typedef struct programs_t { MD_RENDER_PROGRAMS } programs_t;
 
@@ -532,6 +543,8 @@ static bool create_programs(md_render_ctx_t r, uint32_t attr_offsets) {
     kd = md_shader_md_render_spline_sections_kernel(); r->k_spline_sections = kernel(device, &kd, &spec);
     kd = md_shader_md_render_refit_roots_kernel();   r->k_refit_roots   = kernel(device, &kd, &spec);
     kd = md_shader_md_render_cull_roots_kernel();    r->k_cull_roots    = kernel(device, &kd, &spec);
+    kd = md_shader_md_render_bound_copies_kernel();  r->k_bound_copies  = kernel(device, &kd, &spec);
+    kd = md_shader_md_render_cull_copies_kernel();   r->k_cull_copies   = kernel(device, &kd, &spec);
     kd = md_shader_md_render_resolve_layers_kernel(); r->k_resolve_layers = kernel(device, &kd, &spec);
     if (r->atomic_int64) {
         kd = md_shader_md_render_raster_small_kernel(); r->k_raster_small = kernel(device, &kd, &spec);
@@ -546,7 +559,7 @@ static bool create_programs(md_render_ctx_t r, uint32_t attr_offsets) {
         !r->k_resolve_layers ||
         !r->k_resolve || !r->k_mask_visible || !r->k_export || !r->k_pick || !r->k_cull || !r->k_finalize || !r->k_joints || !r->k_resolve_small || !r->k_hiz || !r->k_refit || !r->k_cull_clusters ||
         !r->k_refit_heavy || !r->k_cull_heavy || !r->k_resolve_heavy || !r->k_resolve_poly || !r->k_spline_order || !r->k_spline_records || !r->k_spline_sections ||
-        !r->k_refit_roots || !r->k_cull_roots) {
+        !r->k_refit_roots || !r->k_cull_roots || !r->k_bound_copies || !r->k_cull_copies) {
         MD_LOG_ERROR("md_render: pipeline or kernel creation failed: %s", md_gpu_last_error());
         return false;
     }
@@ -620,6 +633,8 @@ static void programs_destroy(programs_t* p) {
     if (p->k_spline_sections) md_gpu_kernel_destroy(p->k_spline_sections);
     if (p->k_refit_roots)   md_gpu_kernel_destroy(p->k_refit_roots);
     if (p->k_cull_roots)    md_gpu_kernel_destroy(p->k_cull_roots);
+    if (p->k_bound_copies)  md_gpu_kernel_destroy(p->k_bound_copies);
+    if (p->k_cull_copies)   md_gpu_kernel_destroy(p->k_cull_copies);
     if (p->k_resolve)      md_gpu_kernel_destroy(p->k_resolve);
     if (p->k_mask_visible) md_gpu_kernel_destroy(p->k_mask_visible);
     if (p->k_export)       md_gpu_kernel_destroy(p->k_export);
@@ -812,9 +827,10 @@ struct md_render_view {
     bool                kbuf_split;        /* by the two-pass fallback */
     md_gpu_addr_t       bounds_mem;        /* per cluster: 2 float4 bounds, 1 uint state */
     md_gpu_addr_t       smap_mem;          /* per spline part (elements times instances): its record and kept neighbours (Lists.smap) */
-    md_gpu_addr_t       fate_mem;          /* per instance: its root's word (fate, age); prefixes; records (cull_roots) */
+    md_gpu_addr_t       fate_mem;          /* per instance: its root's word (fate, age); prefixes; records (cull_roots); the copies' */
     size_t              fate_cap;
     uint32_t            total_roots, total_inst_work, inst_words, root_rec_cap;
+    uint32_t            slot_cap, copy_off, copy_words, copy_rec_cap, total_copy_work, total_mol_work, bbox_off;
     size_t              smap_cap;
     size_t              bounds_cap;
     bool                bounds_valid;      /* of the last raster's geometry   */
@@ -2083,23 +2099,39 @@ static bool upload_tables(md_gpu_stream_t s, md_render_view_t v, const md_render
     }
     if (raster && !upload_sets(s, v, f)) return false;
     /* Cluster bounds: 2 float4 per cluster, then 2 uint of state each, then 2 float4 per root (a batch's set) */
-    uint32_t clusters = 0, roots = 0, iwork = 0;
+    uint32_t clusters = 0, roots = 0, iwork = 0, copy_work = 0, mol_work = 0;
     uint64_t cwork_all = 0;
     for (uint32_t i = 0; i < f->batch_count; ++i) {
-        clusters += batch_clusters(&f->batches[i]) * batch_sets(&f->batches[i]);    /* each set's */
-        if (batch_clusters(&f->batches[i])) {
-            roots += batch_sets(&f->batches[i]);
-            iwork += instance_count(&f->batches[i]);
-            cwork_all += (uint64_t)batch_clusters(&f->batches[i]) * instance_count(&f->batches[i]);
+        const md_render_batch_t* b = &f->batches[i];
+        clusters += batch_clusters(b) * batch_sets(b);    /* each set's */
+        if (batch_clusters(b)) {
+            roots += batch_sets(b);
+            iwork += instance_count(b);
+            cwork_all += (uint64_t)batch_clusters(b) * instance_count(b);
+            copy_work += copy_n(b) ? copy_n(b) : 1u;
+            mol_work  += (instance_count(b) / (copy_n(b) ? copy_n(b) : 1u) + 63u) & ~63u;
         }
     }
-    /* each instance's root word, its group's prefix, then the records of phase 2's clusters (at most one per 64
-       cluster work items and one per group of 64 instances) */
+    /* Words (uint) of fate_mem, each part's start a multiple of 4:
+       - each instance's root word (fate, age): inst_words
+       - cull_roots' slots, 64 a record of cull_copies': their inclusive prefixes of the clusters to test, their
+         instances (slot_cap each)
+       - the records of phase 2's clusters, a uint4 each (at most one per 64 cluster work items and one per 64 slots)
+       - each copy's word, its group's prefix (copy_words each), cull_copies' records (at most one per 64 instances of
+         the copies seen and one per 64 copies)
+       - the batches' bounds in a copy's space, 16 each (bound_copies) */
     v->inst_words   = (iwork + 4u) & ~3u;
-    v->root_rec_cap = (uint32_t)((cwork_all + 63u) / 64u + (iwork + 63u) / 64u + 2u);
+    v->copy_words   = (copy_work + 4u) & ~3u;
+    v->copy_rec_cap = (iwork + 63u) / 64u + (copy_work + 63u) / 64u + 2u;
+    v->slot_cap     = 64u * v->copy_rec_cap;
+    v->root_rec_cap = (uint32_t)((cwork_all + 63u) / 64u + v->copy_rec_cap + 2u);
+    v->copy_off     = v->inst_words + 2u * v->slot_cap + 4u * v->root_rec_cap;
+    v->bbox_off     = v->copy_off + 2u * v->copy_words + 4u * v->copy_rec_cap;
+    v->total_copy_work = copy_work;
+    v->total_mol_work  = mol_work;
     {
         const md_gpu_addr_t old = v->fate_mem;
-        if (!gpu_realloc(s, &v->fate_mem, &v->fate_cap, (size_t)v->inst_words * 8u + (size_t)v->root_rec_cap * 16u)) return false;
+        if (!gpu_realloc(s, &v->fate_mem, &v->fate_cap, ((size_t)v->bbox_off + 16u * (size_t)f->batch_count) * 4u)) return false;
         if (v->fate_mem != old) v->vis_ok = false;          /* the roots' ages lost: the set anew */
     }
     {
@@ -2114,7 +2146,7 @@ static bool upload_tables(md_gpu_stream_t s, md_render_view_t v, const md_render
         v->zero = md_gpu_malloc(s, MD_GPU_MEM_DEVICE, 256).gpu;
         if (!v->zero || !md_gpu_memset(s, v->zero, 0, 256)) return false;
     }
-    uint32_t work = 0, cbase = 0, cwork = 0, swork = 0, rbase = 0, iw = 0;
+    uint32_t work = 0, cbase = 0, cwork = 0, swork = 0, rbase = 0, iw = 0, cw = 0, mw = 0;
     uint32_t* bowner = v->xform_owner;          /* scratch: the batches' owners of their bounds */
     if (!bounds_owners(v->r->alloc, bowner, f)) return false;
     for (uint32_t i = 0; i < f->batch_count; ++i) {
@@ -2161,6 +2193,18 @@ static bool upload_tables(md_gpu_stream_t s, md_render_view_t v, const md_render
         g->inst_work_offset    = iw;
         g->fate                = g_root_cull && g->cluster_count ? v->fate_mem + (md_gpu_addr_t)iw * 4u : 0;
         if (g->fate) iw += instance_count(b);
+        /* its copies (one without), culled whole before their instances (cull_copies), by its instances' bound in a
+           copy's space (bound_copies) */
+        g->copy_work_offset    = cw;
+        g->mol_work_offset     = mw;
+        if (g->fate) {
+            g->copy_items    = copy_n(b) ? copy_n(b) : 1u;
+            g->mols_per_copy = instance_count(b) / g->copy_items;
+            g->copy_mode     = !copy_n(b) ? 0u : copies_composed(b) ? 1u : 2u;
+            g->bbox          = v->fate_mem + ((md_gpu_addr_t)v->bbox_off + 16u * i) * 4u;
+            cw += g->copy_items;
+            mw += (g->mols_per_copy + 63u) & ~63u;
+        }
         if (g->cluster_count && !(g->flags & F_SHARED)) rbase += batch_sets(b);
         work  += (uint32_t)batch_work(b);
         if (b->kind == MD_RENDER_SPLINES) swork += (uint32_t)batch_work(b);
@@ -2338,6 +2382,7 @@ static bool ensure_vis(md_gpu_stream_t s, md_render_view_t v, const md_render_fr
         if (!md_gpu_memset(s, v->vis_mem, 0, 256u)) return false;
         if (!md_gpu_memset(s, v->vis_mem + 256u, 0xFF, (size_t)words * 4u)) return false;
         if (v->fate_mem && !md_gpu_memset(s, v->fate_mem, 0xF0, (size_t)v->inst_words * 4u)) return false;   /* every root out (age 15) */
+        if (v->fate_mem && !md_gpu_memset(s, v->fate_mem + (md_gpu_addr_t)v->copy_off * 4u, 0xF0, (size_t)v->copy_words * 4u)) return false;   /* every copy */
         v->vis_sig    = sig;
         v->vis_parity = 0;
         v->vis_ok     = true;
@@ -3073,6 +3118,11 @@ static bool view_draw(md_gpu_stream_t s, md_render_view_t v, const md_render_fra
         gv.root_rec_cap    = v->root_rec_cap;
         gv.root_mem        = v->fate_mem;
         gv.inst_words      = v->inst_words;
+        gv.slot_cap        = v->slot_cap;
+        gv.copy_off        = v->copy_off;
+        gv.copy_rec_cap    = v->copy_rec_cap;
+        gv.total_copy_work = v->total_copy_work;
+        gv.total_mol_work  = v->total_mol_work;
         gv.refit_mode = refit ? 0u : 1u;
         gv.dbg_probe  = g_raster_probe;
         gv.spl_group  = spline_group_for(v->r->vendor_id);
@@ -3200,7 +3250,13 @@ static bool view_draw(md_gpu_stream_t s, md_render_view_t v, const md_render_fra
             /* the instances culled whole first (the frustum, phase 1's pyramid), their ages; the clusters of those
                seen alone then, from cull_roots' records */
             if (gv.root_cull) {
-                if (!pass(s, v, r->k_cull_roots, 2, v->total_inst_work, 0) || !fin(s, v, 41)) return false;
+                /* the copies first: each batch's instances' bound in a copy's space, each copy against it (their
+                   ages), then the instances of those seen, then the clusters of the instances seen */
+                if (!md_gpu_memset(s, v->fate_mem + (md_gpu_addr_t)v->bbox_off * 4u, 0, (size_t)f->batch_count * 64u) ||
+                    !pass(s, v, r->k_bound_copies, 2, v->total_mol_work, 0) ||
+                    !pass(s, v, r->k_cull_copies, 2, v->total_copy_work, 0) || !fin(s, v, 42)) return false;
+                PASS_DONE("copies2");
+                if (!pass(s, v, r->k_cull_roots, 2, 0, C_GRID_COPY) || !fin(s, v, 41)) return false;
                 PASS_DONE("roots2");
                 if (!pass(s, v, r->k_cull_clusters, 2, 0, C_GRID_ROOT)) return false;
             } else if (!pass(s, v, r->k_cull_clusters, 2, gv.total_cluster_work, 0)) {
@@ -3675,6 +3731,7 @@ bool md_render_debug_kernel_info(md_render_ctx_t r, uint32_t i, const char** nam
         { "mask_visible", r->k_mask_visible }, { "export_targets", r->k_export }, { "pick", r->k_pick },
         { "refit_heavy", r->k_refit_heavy }, { "cull_heavy", r->k_cull_heavy }, { "resolve_heavy", r->k_resolve_heavy }, { "resolve_poly", r->k_resolve_poly }, { "spline_order", r->k_spline_order }, { "spline_records", r->k_spline_records }, { "spline_sections", r->k_spline_sections },
         { "refit_roots", r->k_refit_roots }, { "cull_roots", r->k_cull_roots },
+        { "bound_copies", r->k_bound_copies }, { "cull_copies", r->k_cull_copies },
     };
     if (i >= sizeof(ks) / sizeof(ks[0])) return false;
     if (name) *name = ks[i].n;
