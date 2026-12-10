@@ -5,6 +5,7 @@
 #include <md_psf.h>
 #include <md_namdbin.h>
 #include <md_system.h>
+#include <md_infer.h>
 #include <core/md_common.h>
 #include <core/md_allocator.h>
 #include <core/md_arena_allocator.h>
@@ -61,9 +62,13 @@ UTEST(psf, builds_a_system_without_coordinates) {
     ASSERT_TRUE(charge != NULL);
     EXPECT_NEAR(-0.834f, ((const float*)charge->data)[0], 1e-5f);
 
-    // Applied to the same atoms: the bonds of the file
-    md_bond_data_clear(&sys.bond);
-    md_bond_build_connectivity(&sys.bond, sys.atom.count, arena);
+    // Applied to the same atoms: the bonds of the file, given; a system not inferred is left to its caller to infer
+    ASSERT_TRUE(md_psf_system_supplement_from_file(&sys, path, NULL));
+    EXPECT_EQ(3u, md_bond_list_count(&sys.given_bond));
+    EXPECT_EQ(0u, sys.bond.count);
+    ASSERT_TRUE(md_system_infer(&sys, &sys.reference, NULL));
+    EXPECT_EQ(3u, sys.bond.count);
+    // One which was inferred is inferred again by it
     ASSERT_TRUE(md_psf_system_supplement_from_file(&sys, path, NULL));
     EXPECT_EQ(3u, sys.bond.count);
 
