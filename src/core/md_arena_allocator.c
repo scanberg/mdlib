@@ -1,6 +1,7 @@
 ﻿#include <core/md_arena_allocator.h>
 
 #include <core/md_allocator.h>
+#include <core/md_log.h>
 #include <core/md_array.h>
 #include <core/md_os.h>
 
@@ -200,6 +201,8 @@ static inline void* vm_push(vm_arena_t* arena, size_t size, size_t alignment) {
             md_vm_commit((char*)arena->base + arena->commit_pos, commit_size);
             arena->commit_pos += commit_size;
         }
+    } else {
+        MD_LOG_ERROR("Arena: out of its reservation: %zu MB asked at %zu MB of %zu MB", size >> 20, pos >> 20, arena->size >> 20);
     }
 
     return mem;
@@ -333,7 +336,7 @@ void* md_vm_arena_push(struct md_allocator_i* alloc, size_t size) {
 void* md_vm_arena_push_zero(struct md_allocator_i* alloc, size_t size) {
     VALIDATE_AND_EXTRACT_VM_ARENA(alloc)
     void* mem = vm_push(arena, size, arena->align);
-    md_memset(mem, 0, size);
+    if (mem) md_memset(mem, 0, size);
     return mem;
 }
 

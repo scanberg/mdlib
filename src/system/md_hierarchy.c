@@ -1151,6 +1151,15 @@ bool md_molecule_infer(md_molecule_data_t* out, const md_system_t* sys, md_alloc
             for (uint32_t a = r.beg; a < r.end && a < atom_count; ++a) res_of[a] = (int32_t)ci;
         }
     }
+    // Scratch which the temporary arena could not give (a system too large for its reservation): no molecules rather
+    // than writes through null
+    if (!offset || !visited || !sweep_visited || !component || !sweep || !pred || (atom_count && !out->atom_slot) ||
+        (structures && (!res_of || !mol_of || !pos || !prev || !slot_src || !parent_src || !structure_of))) {
+        MD_LOG_ERROR("Molecules: not enough temporary memory for %zu atoms", atom_count);
+        md_temp_end(temp);
+        md_molecule_data_free(out, alloc);
+        return false;
+    }
     const structure_ctx_t sc = { .offset = offset, .atom_idx = out->atom_idx, .atom_slot = out->atom_slot, .bond = &sys->bond, .type = sys->atom.type_idx, .res_of = res_of };
     size_t prev_size = 0;
 
