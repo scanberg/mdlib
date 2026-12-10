@@ -280,8 +280,10 @@ bool md_topology_system_supplement(md_system_t* sys, const md_topology_desc_t* d
         md_attributes_publish_atom_column(&sys->attributes, MD_STR_LIT("atom/mass"), md_unit_dalton(), 1, column, N);
     }
 
-    // ## Derived topology, from the new bonds and the coordinates the system was inferred from
-    md_system_infer(sys, &sys->reference, NULL);
+    // ## Derived topology, from the new bonds and the coordinates the system was inferred from: of a system which was
+    // inferred. One straight from its loader, which has nothing derived yet, is left to its caller to infer (with the
+    // coordinates it loaded, on its threads): inferring it here as well was the whole of an inference thrown away.
+    if (sys->derived_arena) md_system_infer(sys, &sys->reference, NULL);
     result = true;
 
 done:

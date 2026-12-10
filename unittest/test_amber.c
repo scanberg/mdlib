@@ -10,6 +10,7 @@
 #include <md_amber_rst7.h>
 #include <md_amber_energy.h>
 #include <md_system.h>
+#include <md_infer.h>
 #include <md_run.h>
 #include <core/md_common.h>
 #include <core/md_allocator.h>
@@ -515,8 +516,10 @@ UTEST(amber_prmtop, supplements_a_system_of_the_same_atoms) {
     md_system_t sys = { .alloc = arena };
     md_system_state_t state = { .alloc = arena };
     ASSERT_TRUE(md_amber_prmtop_system_init_from_file(&sys, &state, path, NULL));
-    md_bond_data_clear(&sys.bond);
-    md_bond_build_connectivity(&sys.bond, sys.atom.count, arena);
+    // Inferred, then supplemented: inferred again, with the topology's bonds
+    ASSERT_TRUE(md_system_infer(&sys, &sys.reference, NULL));
+    md_bond_list_free(&sys.given_bond, sys.alloc);
+    ASSERT_TRUE(md_system_infer(&sys, &sys.reference, NULL));
     EXPECT_EQ(0u, sys.bond.count);
     ASSERT_TRUE(md_amber_prmtop_system_supplement_from_file(&sys, path, NULL));
     EXPECT_EQ(8u, sys.bond.count);
