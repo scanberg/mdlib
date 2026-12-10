@@ -6994,7 +6994,8 @@ UTEST(render, attr_offset_per_instance) {
    (attr_offset), 8192 attributes in pages of 32; visible[0] with pages all shown and all hidden (one slot each, shared
    by all such pages) and mixed ones, visible[1] mostly shown, the marks mostly none (one zero slot shared) with mixed
    pages of states and tags; the mixed pages' slots in reverse. The ids, the mask and the colour as of the arrays
-   flat, to the bit. */
+   flat, to the bit. With them each row a spline (a kind the resolve evaluates apart: its kind word, which says
+   whether there are pages, read whole there). */
 static uint32_t xs32(uint32_t* s) { *s ^= *s << 13; *s ^= *s >> 17; *s ^= *s << 5; return *s; }
 UTEST(render, attr_pages_as_flat) {
     fix_t fx;
@@ -7048,16 +7049,35 @@ UTEST(render, attr_pages_as_flat) {
     const md_gpu_addr_t V0 = f_buf(&fx, v0, sizeof(v0)), V1 = f_buf(&fx, v1, sizeof(v1)), MK = f_buf(&fx, mk, A);
     const md_gpu_addr_t PV0 = f_buf(&fx, pv0, n0 * 4), PV1 = f_buf(&fx, pv1, n1 * 4), PMK = f_buf(&fx, pmk, (size_t)nm * PG);
     const md_gpu_addr_t T0 = f_buf(&fx, t0, sizeof(t0)), T1 = f_buf(&fx, t1, sizeof(t1)), TM = f_buf(&fx, tm, sizeof(tm));
-    md_render_frame_t f = frame_of(W, H, make_camera(&c), &b, 1);
+    /* each row a spline over the same points, behind the spheres' centres */
+    uint32_t* sidx = malloc((size_t)N * 4);
+    float* saxis = calloc((size_t)N * 4, 4);
+    for (uint32_t i = 0; i < N; ++i) {
+        sidx[i] = i | (i % 64 == 0 ? MD_RENDER_SPLINE_FIRST : 0u) | (i % 64 == 63 ? MD_RENDER_SPLINE_LAST : 0u);
+        saxis[4 * i + 1] = 1.0f;
+    }
+    md_render_batch_t bb[2];
+    bb[0] = b;
+    bb[1] = b;
+    bb[1].key = 2; bb[1].kind = MD_RENDER_SPLINES;
+    bb[1].index = f_buf(&fx, sidx, (size_t)N * 4);
+    memset(&bb[1].style, 0, sizeof(bb[1].style));
+    bb[1].style.splines.axis = f_buf(&fx, saxis, (size_t)N * 16);
+    bb[1].style.splines.radius = 0.05f;
+    bb[1].color.uniform = 0xFF20C040u;
+    md_render_frame_t f = frame_of(W, H, make_camera(&c), bb, 2);
     uint32_t* id[2], *mask[2], *col[2];
     for (int paged = 0; paged < 2; ++paged) {
-        b.points.visible[0] = paged ? PV0 : V0;
-        b.points.visible[1] = paged ? PV1 : V1;
-        b.points.marks      = paged ? PMK : MK;
-        b.points.visible_pages[0] = paged ? T0 : 0;
-        b.points.visible_pages[1] = paged ? T1 : 0;
-        b.points.marks_pages      = paged ? TM : 0;
-        b.points.attr_page_shift  = paged ? SH : 0;
+      for (int q = 0; q < 2; ++q) {
+        md_render_batch_t* bq = &bb[q];
+        bq->points.visible[0] = paged ? PV0 : V0;
+        bq->points.visible[1] = paged ? PV1 : V1;
+        bq->points.marks      = paged ? PMK : MK;
+        bq->points.visible_pages[0] = paged ? T0 : 0;
+        bq->points.visible_pages[1] = paged ? T1 : 0;
+        bq->points.marks_pages      = paged ? TM : 0;
+        bq->points.attr_page_shift  = paged ? SH : 0;
+      }
         for (int k = 0; k < MD_RENDER_CONTENT_COUNT; ++k) f.content[k]++;
         ASSERT_TRUE(md_render_view_draw(fx.gfx, fx.view, &f, NULL));
         id[paged] = malloc((size_t)W * H * 8); mask[paged] = malloc((size_t)W * H * 4); col[paged] = malloc((size_t)W * H * 4);
@@ -7081,7 +7101,7 @@ UTEST(render, attr_pages_as_flat) {
     EXPECT_EQ((size_t)0, dm);
     EXPECT_EQ((size_t)0, dc);
     for (int k = 0; k < 2; ++k) { free(id[k]); free(mask[k]); free(col[k]); }
-    free(pos); free(mk); free(pmk);
+    free(pos); free(mk); free(pmk); free(sidx); free(saxis);
     f_close(&fx);
 }
 

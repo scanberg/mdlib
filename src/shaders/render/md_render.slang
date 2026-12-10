@@ -72,7 +72,8 @@ static const uint F_RADIUS       = 1u << 2;
 static const uint F_ATTR_INDEX   = 1u << 3;
 static const uint KIND_ATTR_OFFSET = 0x80000000u;   // in the record's kind word: the instances have attribute offsets
 static const uint KIND_COORD_SETS  = 0x40000000u;   // ... the instances read coordinate sets of their own (coord_set)
-static const uint KIND_FLAGS       = 0xC0000000u;
+static const uint KIND_ATTR_PAGES  = 0x20000000u;   // ... the attributes are in pages (attr_pages; Batch.ao_ bit 0)
+static const uint KIND_FLAGS       = 0xE0000000u;
 
 // Specialization constants (md_render.c, spec_t: one word each, in this order)
 // Batches with per instance attributes (attr_offset) are drawn: their path in. md_render makes a set of its programs
@@ -328,7 +329,7 @@ struct Batch {
     property uint spl_base { get { return p->spl_base; } }
 };
 Batch batch_at(BatchData* t, uint i) {
-    Batch b; b.p = t + i; uint k = b.p->kind; b.kind_ = k & 0xFu; b.ao_ = (ATTR_OFFSETS != 0u ? ((k >> 31) << 4) | (((k >> 30) & 1u) << 6) : 0u) | ((k >> 29) & 1u); b.count_ = b.p->count; b.flags_ = b.p->flags;
+    Batch b; b.p = t + i; uint k = b.p->kind; b.kind_ = k & 0xFu; b.ao_ = (ATTR_OFFSETS != 0u ? ((k >> 31) << 4) | (((k >> 30) & 1u) << 6) : 0u) | ((k & KIND_ATTR_PAGES) != 0u ? 1u : 0u); b.count_ = b.p->count; b.flags_ = b.p->flags;
     b.si_ = 0u; b.sd_ = 0; b.sm_ = 0u;
     return b;
 }
