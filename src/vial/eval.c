@@ -1938,11 +1938,15 @@ static uint32_t* filter_pair_flags(const md_system_t* sys, const vial_interp_t* 
     uint32_t* flags = md_alloc(alloc, MD_MAX(num_pairs, 1) * sizeof(uint32_t));
     md_hashmap32_t other = { .allocator = temp };
     md_hashmap32_t found = { .allocator = temp };
-    const size_t total = sys->bond.pairs && sys->bond.flags ? sys->bond.count + sys->bond.interaction_count : 0;
-    for (size_t i = 0; i < total; ++i) {
-        if (md_bond_is_graph(sys->bond.flags[i])) continue;
-        const md_atom_pair_t p = sys->bond.pairs[i];
-        md_hashmap_add(&other, filter_pair_key((uint32_t)p.idx[0], (uint32_t)p.idx[1]), (uint32_t)i);
+    // Those outside the graph: past the compact ones (md_bond_data_t, COMPACT), which are of it
+    {
+        md_atom_pair_t p;
+        md_bond_flags_t f;
+        const size_t total = sys->bond.count + sys->bond.interaction_count;
+        for (md_bond_walk_t w = md_bond_walk(&sys->bond, sys->bond.compact_count, total); md_bond_walk_next(&w, &p, &f);) {
+            if (md_bond_is_graph(f)) continue;
+            md_hashmap_add(&other, filter_pair_key((uint32_t)p.idx[0], (uint32_t)p.idx[1]), (uint32_t)(w.idx - 1));
+        }
     }
     const size_t num_found = in && in->found.epoch == in->frame_epoch ? md_array_size(in->found.flags) : 0;
     for (size_t i = 0; i < num_found; ++i) {
@@ -1956,7 +1960,7 @@ static uint32_t* filter_pair_flags(const md_system_t* sys, const vial_interp_t* 
         const md_bond_idx_t bi = a < na && b < na ? md_system_bond_find(sys, (md_atom_idx_t)a, (md_atom_idx_t)b) : -1;
         const uint32_t* o = NULL;
         if (bi >= 0)                                    flags[i] = (uint32_t)md_system_bond_flags(sys, bi);
-        else if ((o = md_hashmap_get(&other, key)))     flags[i] = (uint32_t)sys->bond.flags[*o];
+        else if ((o = md_hashmap_get(&other, key)))     flags[i] = (uint32_t)md_bond_flags(&sys->bond, (md_bond_idx_t)(*o));
         else if ((o = md_hashmap_get(&found, key)))     flags[i] = in->found.flags[*o];
         else                                            flags[i] = (uint32_t)MD_BOND_FLAG_INACTIVE;
     }

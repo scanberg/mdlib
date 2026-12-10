@@ -39,7 +39,12 @@ static size_t load_blocks_diff(const md_system_t* a, const md_system_state_t* as
     LOAD_BLOCKS_CHECK(load_blocks_eq(a->residue.seq_id, b->residue.seq_id, r * sizeof(md_sequence_id_t)), "residue.seq_id");
     LOAD_BLOCKS_CHECK(load_blocks_eq(a->residue.flags, b->residue.flags, r * sizeof(md_residue_flags_t)), "residue.flags");
     LOAD_BLOCKS_CHECK(a->bond.count == b->bond.count, "bond count");
-    if (a->bond.count == b->bond.count) d += !load_blocks_eq(a->bond.pairs, b->bond.pairs, a->bond.count * sizeof(md_atom_pair_t));
+    if (a->bond.count == b->bond.count) {
+        for (size_t i = 0; i < a->bond.count; ++i) {
+            const md_atom_pair_t p = md_bond_pair(&a->bond, (md_bond_idx_t)i), q = md_bond_pair(&b->bond, (md_bond_idx_t)i);
+            if (p.idx[0] != q.idx[0] || p.idx[1] != q.idx[1]) { d += 1; break; }
+        }
+    }
     LOAD_BLOCKS_CHECK(a->instance.count == b->instance.count, "instance count");
     if (a->instance.count == b->instance.count && a->instance.count) {
         LOAD_BLOCKS_CHECK(load_blocks_eq(a->instance.res_offset, b->instance.res_offset, (a->instance.count + 1) * sizeof(uint32_t)), "instance.res_offset");

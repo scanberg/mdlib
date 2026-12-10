@@ -137,7 +137,7 @@ UTEST(hierarchy, molecule_hierarchy) {
         sys.alloc = alloc;
         sys.atom.count = 3;
         md_atom_pair_t pair = {1, 2};
-        md_array_push(sys.bond.pairs, pair, md_system_derived_alloc(&sys));
+        md_array_push(sys.bond.explicit_pairs, pair, md_system_derived_alloc(&sys));
         sys.bond.count = 1;
         md_bond_build_connectivity(&sys.bond, 3, md_system_derived_alloc(&sys));
         ASSERT_TRUE(test_infer_molecules(&sys));
@@ -218,8 +218,8 @@ UTEST(hierarchy, molecule_hierarchy_coarse_grained_partial_bonds) {
         // SC1-SC2 bonded within each residue, nothing else
         md_atom_pair_t p0 = {{1, 2}};
         md_atom_pair_t p1 = {{4, 5}};
-        md_array_push(sys.bond.pairs, p0, alloc);
-        md_array_push(sys.bond.pairs, p1, alloc);
+        md_array_push(sys.bond.explicit_pairs, p0, alloc);
+        md_array_push(sys.bond.explicit_pairs, p1, alloc);
         sys.bond.count = 2;
         md_bond_build_connectivity(&sys.bond, sys.atom.count, alloc);
 
@@ -292,9 +292,10 @@ UTEST(hierarchy, coordinated_metals_are_molecules_of_their_own) {
         ASSERT_GE(mg, 0);
         EXPECT_EQ(1u, molecule_size_of_atom(&sys, mg));
         size_t num_coord = 0;
+        md_system_bonds_make_explicit(&sys);    // Changed by hand: explicit (md_bond_data_t, COMPACT)
         for (size_t b = 0; b < sys.bond.count; ++b) {
-            if (md_bond_kind(sys.bond.flags[b]) != MD_BOND_KIND_COORDINATE) continue;
-            sys.bond.flags[b] = md_bond_flags_set_origin(sys.bond.flags[b], MD_BOND_ORIGIN_TOPOLOGY);
+            if (md_bond_kind(md_bond_flags(&sys.bond, (md_bond_idx_t)(b))) != MD_BOND_KIND_COORDINATE) continue;
+            sys.bond.explicit_flags[b] = md_bond_flags_set_origin(sys.bond.explicit_flags[b], MD_BOND_ORIGIN_TOPOLOGY);
             num_coord += 1;
         }
         EXPECT_GT(num_coord, 0u);
@@ -1245,10 +1246,10 @@ UTEST(hierarchy, molecule_structures) {
             EXPECT_EQ(sys.atom.type_idx[a], sys.atom.type_idx[b]);
             EXPECT_EQ(md_atom_formal_charge(&sys.atom, a), md_atom_formal_charge(&sys.atom, b));
             EXPECT_EQ(md_atom_hybridization(&sys.atom, a), md_atom_hybridization(&sys.atom, b));
-            const uint32_t ao = sys.bond.conn.offset[a], bo = sys.bond.conn.offset[b];
-            ASSERT_EQ(sys.bond.conn.offset[a + 1] - ao, sys.bond.conn.offset[b + 1] - bo);
-            for (uint32_t j = 0; j < sys.bond.conn.offset[a + 1] - ao; ++j) {
-                EXPECT_EQ(md_bond_order(sys.bond.flags[sys.bond.conn.bond_idx[ao + j]]), md_bond_order(sys.bond.flags[sys.bond.conn.bond_idx[bo + j]]));
+            md_bond_iter_t ia = md_bond_iter(&sys.bond, (size_t)a), ib = md_bond_iter(&sys.bond, (size_t)b);
+            ASSERT_EQ(ia.end_idx - ia.i, ib.end_idx - ib.i);
+            for (; md_bond_iter_has_next(&ia); md_bond_iter_next(&ia), md_bond_iter_next(&ib)) {
+                EXPECT_EQ(md_bond_order(md_bond_iter_bond_flags(&ia)), md_bond_order(md_bond_iter_bond_flags(&ib)));
             }
         }
     }
@@ -1257,24 +1258,25 @@ UTEST(hierarchy, molecule_structures) {
     // The chemistry perceived again keeps them, and gives what md_system_infer gave
     const size_t B = sys.bond.count;
     md_bond_flags_t* flags = md_alloc(alloc, sizeof(md_bond_flags_t) * B);
-    md_memcpy(flags, sys.bond.flags, sizeof(md_bond_flags_t) * B);
+    md_bond_get(NULL, flags, &sys.bond, 0, B);
     ASSERT_TRUE(md_chem_perceive(&sys, &st, MD_CHEM_FLAG_PROTONATE_PH7));
     EXPECT_TRUE(md_system_molecule_structures_valid(&sys));
-    EXPECT_EQ(0, memcmp(flags, sys.bond.flags, sizeof(md_bond_flags_t) * B));
+    EXPECT_EQ(0, memcmp(flags, sys.bond.explicit_flags, sizeof(md_bond_flags_t) * B));
 
     // The bonds changed and changed back by hand (as code which changes the arrays itself may): valid again, from what
     // they were found from
     ASSERT_EQ(0u, sys.bond.interaction_count);
     const md_atom_pair_t extra = {{ 0, 100 }};
-    md_array_push(sys.bond.pairs, extra, md_system_derived_alloc(&sys));
-    md_array_push(sys.bond.flags, md_bond_flags_set_origin(MD_BOND_FLAG_NONE, MD_BOND_ORIGIN_USER), md_system_derived_alloc(&sys));
+    md_system_bonds_make_explicit(&sys);    // Changed by hand: explicit (md_bond_data_t, COMPACT)
+    md_array_push(sys.bond.explicit_pairs, extra, md_system_derived_alloc(&sys));
+    md_array_push(sys.bond.explicit_flags, md_bond_flags_set_origin(MD_BOND_FLAG_NONE, MD_BOND_ORIGIN_USER), md_system_derived_alloc(&sys));
     sys.bond.count += 1;
     md_system_bond_build_connectivity(&sys);
     md_system_topology_changed(&sys);
     EXPECT_FALSE(md_system_molecule_structures_valid(&sys));
     sys.bond.count -= 1;
-    md_array_shrink(sys.bond.pairs, sys.bond.count);
-    md_array_shrink(sys.bond.flags, sys.bond.count);
+    md_array_shrink(sys.bond.explicit_pairs, sys.bond.count);
+    md_array_shrink(sys.bond.explicit_flags, sys.bond.count);
     md_system_bond_build_connectivity(&sys);
     md_system_topology_changed(&sys);
     EXPECT_TRUE(md_system_molecule_structures_valid(&sys));
@@ -1295,10 +1297,10 @@ UTEST(hierarchy, structures_edge_cases) {
         md_system_t tail = {0};
         make_chain_system(&tail, alloc, 2, 4);
         for (size_t b = 0; b < tail.bond.count; ++b) {
-            md_atom_pair_t p = tail.bond.pairs[b];
+            md_atom_pair_t p = tail.bond.explicit_pairs[b];
             p.idx[0] += (md_atom_idx_t)sys.atom.count;
             p.idx[1] += (md_atom_idx_t)sys.atom.count;
-            md_array_push(sys.bond.pairs, p, alloc);
+            md_array_push(sys.bond.explicit_pairs, p, alloc);
         }
         sys.bond.count += tail.bond.count;
         sys.atom.count += tail.atom.count;
@@ -1482,7 +1484,7 @@ static void make_bonded_system(md_system_t* sys, md_allocator_i* alloc, size_t n
     sys->alloc = alloc;
     sys->atom.count = n;
     md_allocator_i* dalloc = md_system_derived_alloc(sys);
-    for (size_t b = 0; b < num_pairs; ++b) md_array_push(sys->bond.pairs, pairs[b], dalloc);
+    for (size_t b = 0; b < num_pairs; ++b) md_array_push(sys->bond.explicit_pairs, pairs[b], dalloc);
     sys->bond.count = num_pairs;
     md_bond_build_connectivity(&sys->bond, n, dalloc);
 }

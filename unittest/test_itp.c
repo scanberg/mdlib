@@ -76,7 +76,7 @@ static md_str_t make_msc_gro(md_allocator_i* alloc, int num_mol, int slices, con
 static size_t count_origin(const md_system_t* sys, md_bond_origin_t origin) {
     size_t n = 0;
     for (size_t i = 0; i < sys->bond.count; ++i) {
-        if (md_bond_origin(sys->bond.flags[i]) == origin) n += 1;
+        if (md_bond_origin(md_bond_flags(&sys->bond, (md_bond_idx_t)(i))) == origin) n += 1;
     }
     return n;
 }
@@ -357,8 +357,9 @@ UTEST(itp, supplement_replaces_only_covered_bonds) {
     ASSERT_TRUE(md_system_infer(&sys, &state, NULL));     // straight from its loader: inferred by its caller
 
     EXPECT_EQ(sys.bond.count, 1u + 13u + 1u);
-    EXPECT_EQ(sys.bond.pairs[0].idx[0], 14);
-    EXPECT_EQ(MD_BOND_ORIGIN_USER, md_bond_origin(sys.bond.flags[sys.bond.count - 1]));
+    // Held compact (md_bond_data_t, COMPACT), the bonds come by molecule: found by their atoms
+    EXPECT_GE(md_bond_find(&sys.bond, 14, 15), 0);
+    EXPECT_EQ(MD_BOND_ORIGIN_USER, md_bond_origin(md_bond_flags(&sys.bond, md_bond_find(&sys.bond, 3, 4))));
     EXPECT_EQ(md_bond_find(&sys.bond, 1, 2), -1);
     EXPECT_NE(md_bond_find(&sys.bond, 0, 7), -1);
 
@@ -415,9 +416,9 @@ UTEST(itp, elastic_bonds) {
     EXPECT_EQ(15u, sys.bond.count);
     size_t elastic = 0;
     for (size_t i = 0; i < sys.bond.count; ++i) {
-        if (md_bond_kind(sys.bond.flags[i]) != MD_BOND_KIND_ELASTIC) continue;
+        if (md_bond_kind(md_bond_flags(&sys.bond, (md_bond_idx_t)(i))) != MD_BOND_KIND_ELASTIC) continue;
         elastic += 1;
-        EXPECT_EQ(MD_BOND_ORIGIN_TOPOLOGY, md_bond_origin(sys.bond.flags[i]));
+        EXPECT_EQ(MD_BOND_ORIGIN_TOPOLOGY, md_bond_origin(md_bond_flags(&sys.bond, (md_bond_idx_t)(i))));
     }
     EXPECT_EQ(4u, elastic);
     // Out of the connectivity: 3-11 and 5-9 by their types, 1-7 (residues 1 and 4) and 2-4 (the side chains of residues 1

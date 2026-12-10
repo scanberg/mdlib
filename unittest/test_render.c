@@ -9403,7 +9403,7 @@ UTEST(render, mol_licorice_emit_and_pick) {
     ASSERT_TRUE(md_render_mol_decode_pick(&pk, &hit));
     EXPECT_EQ(MD_RENDER_MOL_HIT_BOND, hit.kind);
     ASSERT_LT(hit.bond, 8u);
-    md_atom_pair_t pr = sys.bond.pairs[hit.bond];
+    md_atom_pair_t pr = md_bond_pair(&sys.bond, (md_bond_idx_t)(hit.bond));
     EXPECT_TRUE((pr.idx[0] == 1 && pr.idx[1] == 2) || (pr.idx[0] == 2 && pr.idx[1] == 1));
 
     if (getenv("MD_RENDER_DUMP")) {
@@ -9521,11 +9521,11 @@ static int check_topo_image(const md_system_t* sys, const md_render_mol_topo_t* 
         if (i >= nb_sys || seen[i]) { FAIL("bond id %u at %u: out of range or twice", i, j); continue; }
         seen[i] = 1;
         if (pairs[2 * j] >= np || pairs[2 * j + 1] >= np ||
-            order[pairs[2 * j]] != (uint32_t)sys->bond.pairs[i].idx[0] || order[pairs[2 * j + 1]] != (uint32_t)sys->bond.pairs[i].idx[1]) FAIL("bond %u: points do not match its id", j);
+            order[pairs[2 * j]] != (uint32_t)md_bond_pair(&sys->bond, (md_bond_idx_t)(i)).idx[0] || order[pairs[2 * j + 1]] != (uint32_t)md_bond_pair(&sys->bond, (md_bond_idx_t)(i)).idx[1]) FAIL("bond %u: points do not match its id", j);
     }
     free(pairs);
     for (uint32_t i = 0; i < nb_sys; ++i) {
-        uint32_t a = (uint32_t)sys->bond.pairs[i].idx[0], b = (uint32_t)sys->bond.pairs[i].idx[1];
+        uint32_t a = (uint32_t)md_bond_pair(&sys->bond, (md_bond_idx_t)(i)).idx[0], b = (uint32_t)md_bond_pair(&sys->bond, (md_bond_idx_t)(i)).idx[1];
         bool expect = a < n && b < n && RES(a) && RES(b);
         if (expect != (bool)seen[i]) { FAIL("bond %u (%u-%u): %s", i, a, b, expect ? "missing" : "kept with an end not resident"); }
     }
@@ -10634,7 +10634,7 @@ UTEST(render, mol_clusters_follow_the_solvent) {
     EXPECT_EQ(topo.atom_cluster_count, batches[nbat - 1].cluster_count);
 
     uint32_t* plain_pairs = malloc(nb * 8);
-    for (uint32_t i = 0; i < nb; ++i) { plain_pairs[2 * i] = (uint32_t)sys.bond.pairs[i].idx[0]; plain_pairs[2 * i + 1] = (uint32_t)sys.bond.pairs[i].idx[1]; }
+    for (uint32_t i = 0; i < nb; ++i) { plain_pairs[2 * i] = (uint32_t)md_bond_pair(&sys.bond, (md_bond_idx_t)(i)).idx[0]; plain_pairs[2 * i + 1] = (uint32_t)md_bond_pair(&sys.bond, (md_bond_idx_t)(i)).idx[1]; }
     md_render_batch_t plain[2];
     memset(plain, 0, sizeof(plain));
     plain[0].key = 1; plain[0].kind = MD_RENDER_SPHERES; plain[0].count = n;
@@ -11160,7 +11160,7 @@ UTEST(render, mol_bonds_across_the_cell) {
     for (size_t m = 0; m < sys.molecule.count && bond < 0; ++m) {
         if (sys.molecule.offset[m + 1] - sys.molecule.offset[m] != 3) continue;
         for (size_t i = 0; i < sys.bond.count; ++i) {
-            const uint32_t a = sys.bond.pairs[i].idx[0], b = sys.bond.pairs[i].idx[1];
+            const uint32_t a = md_bond_pair(&sys.bond, (md_bond_idx_t)(i)).idx[0], b = md_bond_pair(&sys.bond, (md_bond_idx_t)(i)).idx[1];
             bool in_a = false, in_b = false;
             for (uint32_t s = sys.molecule.offset[m]; s < sys.molecule.offset[m + 1]; ++s) {
                 in_a |= md_system_molecule_slot_atom(&sys, s) == a;
@@ -11299,8 +11299,8 @@ UTEST(render, mol_pairs_draw_what_bonds_draw) {
     uint32_t np = 0;
     uint32_t* pairs = malloc(sys.bond.count * 8);
     for (size_t i = 0; i < sys.bond.count; ++i) {
-        if (MD_RENDER_MOL_BOND_KIND(md_bond_kind(sys.bond.flags[i])) != kv) continue;
-        pairs[2 * np] = sys.bond.pairs[i].idx[0]; pairs[2 * np + 1] = sys.bond.pairs[i].idx[1]; np++;
+        if (MD_RENDER_MOL_BOND_KIND(md_bond_kind(md_bond_flags(&sys.bond, (md_bond_idx_t)(i)))) != kv) continue;
+        pairs[2 * np] = md_bond_pair(&sys.bond, (md_bond_idx_t)(i)).idx[0]; pairs[2 * np + 1] = md_bond_pair(&sys.bond, (md_bond_idx_t)(i)).idx[1]; np++;
     }
     ASSERT_GT(np, 1000u);
     uint32_t* ids = malloc(np * 4);
@@ -11396,7 +11396,7 @@ UTEST(render, mol_pairs_draw_what_bonds_draw) {
     ASSERT_TRUE(md_render_view_pick_result(vb, &pk));
     ASSERT_TRUE(md_render_mol_decode_pick(&pk, &hb));
     EXPECT_EQ(MD_RENDER_MOL_HIT_BOND, hb.kind);
-    const md_atom_pair_t bp2 = sys.bond.pairs[hb.bond];
+    const md_atom_pair_t bp2 = md_bond_pair(&sys.bond, (md_bond_idx_t)(hb.bond));
     EXPECT_TRUE((bp2.idx[0] == pairs[2 * pi] && bp2.idx[1] == pairs[2 * pi + 1]) || (bp2.idx[1] == pairs[2 * pi] && bp2.idx[0] == pairs[2 * pi + 1]));
 
     /* refused: no pairs, or no offsets */
@@ -11480,10 +11480,10 @@ UTEST(render, mol_frame_bonds_draw_the_system) {
     md_bond_flags_t* fflag = md_alloc(alloc, ((size_t)count + 1) * sizeof(md_bond_flags_t));
     uint32_t nf = 0;
     for (uint32_t i = 0; i < count; ++i) {
-        if (i % 3 || md_bond_kind(sys.bond.flags[i]) != MD_BOND_KIND_COVALENT) continue;
+        if (i % 3 || md_bond_kind(md_bond_flags(&sys.bond, (md_bond_idx_t)(i))) != MD_BOND_KIND_COVALENT) continue;
         md_bitmask_set_bit(&broken, i);
-        fpair[nf] = sys.bond.pairs[i];
-        fflag[nf++] = sys.bond.flags[i];
+        fpair[nf] = md_bond_pair(&sys.bond, (md_bond_idx_t)(i));
+        fflag[nf++] = md_bond_flags(&sys.bond, (md_bond_idx_t)(i));
     }
     ASSERT_GT(nf, 1000u);
     md_bond_delta_t again  = { .broken = md_bitmask_view(&broken), .num_formed = nf, .formed_pair = fpair, .formed_flags = fflag };
@@ -11497,9 +11497,9 @@ UTEST(render, mol_frame_bonds_draw_the_system) {
     whole.bond_idx   = md_alloc(alloc, ((size_t)count + 1) * 4u);
     whole.bond_flags = md_alloc(alloc, ((size_t)count + 1) * sizeof(md_bond_flags_t));
     for (uint32_t i = 0; i < count; ++i) {
-        if (md_bond_kind(sys.bond.flags[i]) != MD_BOND_KIND_COVALENT) continue;
+        if (md_bond_kind(md_bond_flags(&sys.bond, (md_bond_idx_t)(i))) != MD_BOND_KIND_COVALENT) continue;
         whole.bond_idx[whole.num_bonds] = i;
-        whole.bond_flags[whole.num_bonds++] = sys.bond.flags[i];
+        whole.bond_flags[whole.num_bonds++] = md_bond_flags(&sys.bond, (md_bond_idx_t)(i));
     }
     whole.ring = sys.ring;
     const md_bond_delta_t none = {0};
@@ -11743,7 +11743,7 @@ static const float render_diels_alder_after[16][3] = {
 
 static int32_t find_bond_of(const md_system_t* sys, int a, int b) {
     for (size_t i = 0; i < sys->bond.count; ++i) {
-        const md_atom_pair_t p = sys->bond.pairs[i];
+        const md_atom_pair_t p = md_bond_pair(&sys->bond, (md_bond_idx_t)(i));
         if ((p.idx[0] == a && p.idx[1] == b) || (p.idx[0] == b && p.idx[1] == a)) return (int32_t)i;
     }
     return -1;
@@ -11912,7 +11912,7 @@ UTEST(render, mol_resident_set_draws_what_hiding_draws) {
     uint32_t* ids   = malloc((size_t)nb * 4);
     uint32_t kept = 0;
     for (uint32_t i = 0; i < nb; ++i) {
-        uint32_t a = (uint32_t)sys.bond.pairs[i].idx[0], b = (uint32_t)sys.bond.pairs[i].idx[1];
+        uint32_t a = (uint32_t)md_bond_pair(&sys.bond, (md_bond_idx_t)(i)).idx[0], b = (uint32_t)md_bond_pair(&sys.bond, (md_bond_idx_t)(i)).idx[1];
         if (!md_bitset_test(rset, a) || !md_bitset_test(rset, b)) continue;
         pairs[2 * kept] = a; pairs[2 * kept + 1] = b; ids[kept] = i; kept++;
     }
@@ -13035,11 +13035,11 @@ UTEST(render, mol_bond_orders) {
     int wrong = 0, both_ends = 0;
     uint8_t* is_ord = calloc(sys.bond.count + 1, 1);
     for (uint32_t k = 0; k < nd + nt; ++k) {
-        const uint32_t bi = ob[k], f = sys.bond.flags[bi];
+        const uint32_t bi = ob[k], f = md_bond_flags(&sys.bond, (md_bond_idx_t)(bi));
         is_ord[bi] = 1;
         wrong += md_bond_order(f) != (k < nd ? 2 : 3) || (f & (MD_BOND_FLAG_AROMATIC | MD_BOND_FLAG_DELOCALIZED)) || md_bond_kind(f) != MD_BOND_KIND_COVALENT;
         const uint32_t a = op[2 * k], b = op[2 * k + 1];
-        wrong += !((a == (uint32_t)sys.bond.pairs[bi].idx[0] && b == (uint32_t)sys.bond.pairs[bi].idx[1]));
+        wrong += !((a == (uint32_t)md_bond_pair(&sys.bond, (md_bond_idx_t)(bi)).idx[0] && b == (uint32_t)md_bond_pair(&sys.bond, (md_bond_idx_t)(bi)).idx[1]));
         if (k >= nd) continue;
         int ends = 0;
         for (int e = 0; e < 2; ++e) {
@@ -13107,9 +13107,9 @@ UTEST(render, mol_bond_orders) {
     uint32_t n_deloc = 0, n_small = 0;
     int32_t* mol_of = molecule_of_atoms(&sys);
     for (size_t i = 0; i < sys.bond.count; ++i) {
-        const uint32_t f = sys.bond.flags[i];
+        const uint32_t f = md_bond_flags(&sys.bond, (md_bond_idx_t)(i));
         if (!(md_bond_kind(f) == MD_BOND_KIND_COVALENT && (((f & MD_BOND_FLAG_DELOCALIZED) && !(f & MD_BOND_FLAG_AROMATIC)) || ((f & MD_BOND_FLAG_AROMATIC) && !in_circle[i])))) continue;
-        const int32_t m = mol_of[sys.bond.pairs[i].idx[0]];      /* a small molecule's (an ion) has one too */
+        const int32_t m = mol_of[md_bond_pair(&sys.bond, (md_bond_idx_t)(i)).idx[0]];      /* a small molecule's (an ion) has one too */
         const bool small = m >= 0 && sys.molecule.offset[m + 1] - sys.molecule.offset[m] <= MD_RENDER_MOL_SMALL;
         n_small += small;
         n_deloc++;
@@ -13118,9 +13118,9 @@ UTEST(render, mol_bond_orders) {
     const uint32_t* pbnd = (const uint32_t*)(img + L->orders.partner_id);
     const uint32_t* ppts = (const uint32_t*)(img + L->orders.partner_atoms);
     for (uint32_t k = 0; k < L->orders.partner_count; ++k) {
-        const uint32_t f = sys.bond.flags[pbnd[k]];
+        const uint32_t f = md_bond_flags(&sys.bond, (md_bond_idx_t)(pbnd[k]));
         wrong += !(((f & MD_BOND_FLAG_DELOCALIZED) && !(f & MD_BOND_FLAG_AROMATIC)) || ((f & MD_BOND_FLAG_AROMATIC) && !in_circle[pbnd[k]]));
-        wrong += ppts[2 * k] != (uint32_t)sys.bond.pairs[pbnd[k]].idx[0] || ppts[2 * k + 1] != (uint32_t)sys.bond.pairs[pbnd[k]].idx[1];
+        wrong += ppts[2 * k] != (uint32_t)md_bond_pair(&sys.bond, (md_bond_idx_t)(pbnd[k])).idx[0] || ppts[2 * k + 1] != (uint32_t)md_bond_pair(&sys.bond, (md_bond_idx_t)(pbnd[k])).idx[1];
     }
     printf("    %u aromatic rings, %u circles (%u dashed); %u partners of %u bonds that want one (%u in small molecules)\n", n_arom, n_circ, n_dash, L->orders.partner_count, n_deloc, n_small);
     EXPECT_EQ(n_deloc, L->orders.partner_count);
@@ -13417,7 +13417,7 @@ UTEST(render, mol_bond_orders) {
         const uint32_t* yob = (const uint32_t*)((const uint8_t*)yp.data + yp.layout.orders.order_id);
         const uint32_t  ta = yop[2], tb = yop[3], tbond = yob[1];
         (void)yo;
-        EXPECT_EQ(3, md_bond_order(ys.bond.flags[tbond]));
+        EXPECT_EQ(3, md_bond_order(md_bond_flags(&ys.bond, tbond)));
         md_gpu_addr_t ydyn = md_gpu_malloc(fx.gfx, MD_GPU_MEM_DEVICE, yt.dynamic_size).gpu;
         md_gpu_addr_t YP = md_gpu_malloc(fx.gfx, MD_GPU_MEM_DEVICE, (uint64_t)ys.atom.count * 12).gpu;
         ASSERT_TRUE(md_render_mol_upload_state(fx.gfx, YP, &yst, content));

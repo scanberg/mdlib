@@ -100,7 +100,10 @@ UTEST(system_invariants, copy) {
     ASSERT_TRUE(md_system_infer(&sys, &state, NULL));
     expect_valid_system(utest_result, __FILE__, __LINE__, &core);
     EXPECT_EQ(sys.bond.count, core.bond.count);
-    EXPECT_EQ(0, memcmp(sys.bond.pairs, core.bond.pairs, sys.bond.count * sizeof(md_atom_pair_t)));
+    for (size_t b = 0; b < sys.bond.count; ++b) {
+        const md_atom_pair_t p = md_bond_pair(&sys.bond, (md_bond_idx_t)b), q = md_bond_pair(&core.bond, (md_bond_idx_t)b);
+        if (p.idx[0] != q.idx[0] || p.idx[1] != q.idx[1]) { EXPECT_TRUE(false); break; }
+    }
     EXPECT_EQ(0, memcmp(sys.residue.flags, core.residue.flags, sys.residue.count * sizeof(md_residue_flags_t)));
     EXPECT_EQ(sys.part.count, core.part.count);
     EXPECT_EQ(md_system_molecule_count(&sys), md_system_molecule_count(&core));
@@ -178,16 +181,16 @@ UTEST(system_invariants, extract_molecule) {
         // its bonds: the graph's between its atoms, the same pairs
         size_t bonds = 0;
         for (size_t b = 0; b < sys.bond.count; ++b) {
-            const md_atom_pair_t p = sys.bond.pairs[b];
+            const md_atom_pair_t p = md_bond_pair(&sys.bond, (md_bond_idx_t)(b));
             bool in0 = false, in1 = false;
             for (size_t i = 0; i < n; ++i) { in0 |= atoms[i] == p.idx[0]; in1 |= atoms[i] == p.idx[1]; }
-            if (in0 && in1 && md_bond_is_graph(sys.bond.flags[b])) ++bonds;
+            if (in0 && in1 && md_bond_is_graph(md_bond_flags(&sys.bond, (md_bond_idx_t)(b)))) ++bonds;
         }
         size_t xbonds = 0;
-        for (size_t b = 0; b < x.bond.count; ++b) if (md_bond_is_graph(x.bond.flags[b])) ++xbonds;
+        for (size_t b = 0; b < x.bond.count; ++b) if (md_bond_is_graph(md_bond_flags(&x.bond, (md_bond_idx_t)(b)))) ++xbonds;
         EXPECT_EQ(bonds, xbonds);
         for (size_t b = 0; b < x.bond.count; ++b) {
-            const md_atom_pair_t p = x.bond.pairs[b];
+            const md_atom_pair_t p = md_bond_pair(&x.bond, (md_bond_idx_t)(b));
             EXPECT_TRUE(md_system_bond_find(&sys, atoms[p.idx[0]], atoms[p.idx[1]]) >= 0);
         }
         // its rings

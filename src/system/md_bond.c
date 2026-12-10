@@ -6,6 +6,7 @@
 #include <core/md_sort.h>
 #include <core/md_spatial_acc.h>
 #include <core/md_geom.h>
+#include <md_hierarchy.h>
 
 // Bond inference: covalent and metallic bonds from the coordinates, coordination and elastic bonds, and the bonds
 // formed and broken in a state (md_util.h).
@@ -173,18 +174,266 @@ static void build_connectivity(md_bond_conn_data_t* conn, const md_atom_pair_t* 
 void md_bond_build_connectivity(md_bond_data_t* in_out_bond, size_t atom_count, md_allocator_i* alloc) {
     MD_ASSERT(in_out_bond);
     MD_ASSERT(alloc);
-	build_connectivity(&in_out_bond->conn, in_out_bond->pairs, in_out_bond->flags, in_out_bond->count, atom_count, alloc);
+	build_connectivity(&in_out_bond->explicit_conn, in_out_bond->explicit_pairs, in_out_bond->explicit_flags, in_out_bond->count, atom_count, alloc);
 }
 
 void md_bond_data_free(md_bond_data_t* bond, md_allocator_i* alloc) {
     MD_ASSERT(bond);
     MD_ASSERT(alloc);
-    md_array_free(bond->pairs, alloc);
-    md_array_free(bond->flags, alloc);
-    md_array_free(bond->conn.atom_idx, alloc);
-    md_array_free(bond->conn.bond_idx, alloc);
-    md_array_free(bond->conn.offset, alloc);
+    md_array_free(bond->explicit_pairs, alloc);
+    md_array_free(bond->explicit_flags, alloc);
+    md_array_free(bond->explicit_conn.atom_idx, alloc);
+    md_array_free(bond->explicit_conn.bond_idx, alloc);
+    md_array_free(bond->explicit_conn.offset, alloc);
+    md_array_free(bond->unit_atom, alloc);
+    md_array_free(bond->unit_bond, alloc);
+    md_array_free(bond->unit_tmpl, alloc);
+    md_array_free(bond->atom_page, alloc);
+    md_array_free(bond->tmpl_atom, alloc);
+    md_array_free(bond->tmpl_bond, alloc);
+    md_array_free(bond->tmpl_conn_offset, alloc);
+    md_array_free(bond->tmpl_conn_atom, alloc);
+    md_array_free(bond->tmpl_conn_bond, alloc);
+    md_array_free(bond->tmpl_pairs, alloc);
+    md_array_free(bond->tmpl_flags, alloc);
     md_memset(bond, 0, sizeof(md_bond_data_t));
+}
+
+// ### COMPACT ###
+
+void md_bond_get(md_atom_pair_t* out_pairs, md_bond_flags_t* out_flags, const md_bond_data_t* b, size_t beg, size_t end) {
+    MD_ASSERT(b);
+    const size_t total = b->count + b->interaction_count;
+    end = MD_MIN(end, total);
+    if (beg >= end) return;
+    size_t i = beg;
+    if (i < b->compact_count) {
+        uint32_t u = md_bond_unit_of_bond(b, (uint32_t)i);
+        const size_t cend = MD_MIN(end, b->compact_count);
+        while (i < cend) {
+            const uint32_t t = b->unit_tmpl[u];
+            const int32_t base = (int32_t)b->unit_atom[u];
+            const size_t uend = MD_MIN((size_t)b->unit_bond[u + 1], cend);
+            for (; i < uend; ++i) {
+                const size_t k = b->tmpl_bond[t] + (i - b->unit_bond[u]);
+                if (out_pairs) {
+                    md_atom_pair_t p = b->tmpl_pairs[k];
+                    p.idx[0] += base;
+                    p.idx[1] += base;
+                    out_pairs[i - beg] = p;
+                }
+                if (out_flags) out_flags[i - beg] = b->tmpl_flags[k];
+            }
+            u += 1;
+        }
+    }
+    if (i < end) {
+        const size_t e = i - b->compact_count;
+        if (out_pairs) md_memcpy(out_pairs + (i - beg), b->explicit_pairs + e, (end - i) * sizeof(md_atom_pair_t));
+        if (out_flags) {
+            // Bonds made of pairs alone have no flags: none
+            if (b->explicit_flags) md_memcpy(out_flags + (i - beg), b->explicit_flags + e, (end - i) * sizeof(md_bond_flags_t));
+            else                   md_memset(out_flags + (i - beg), 0, (end - i) * sizeof(md_bond_flags_t));
+        }
+    }
+}
+
+void md_bond_data_expand(md_bond_data_t* out, const md_bond_data_t* b, size_t atom_count, md_allocator_i* alloc) {
+    MD_ASSERT(out);
+    MD_ASSERT(b);
+    if (!md_bond_data_compact(b)) {
+        *out = *b;
+        return;
+    }
+    md_memset(out, 0, sizeof(md_bond_data_t));
+    const size_t total = b->count + b->interaction_count;
+    out->count = b->count;
+    out->interaction_count = b->interaction_count;
+    md_array_resize(out->explicit_pairs, total, alloc);
+    md_array_resize(out->explicit_flags, total, alloc);
+    md_bond_get(out->explicit_pairs, out->explicit_flags, b, 0, total);
+    build_connectivity(&out->explicit_conn, out->explicit_pairs, out->explicit_flags, out->count, atom_count, alloc);
+}
+
+#define COPY_ARRAY(dst, src, alloc) do { (dst) = NULL; if (md_array_size(src)) md_array_push_array((dst), (src), md_array_size(src), (alloc)); } while (0)
+
+void md_bond_data_copy(md_bond_data_t* out, const md_bond_data_t* b, md_allocator_i* alloc) {
+    MD_ASSERT(out);
+    MD_ASSERT(b);
+    md_memset(out, 0, sizeof(md_bond_data_t));
+    out->count = b->count;
+    out->interaction_count = b->interaction_count;
+    out->compact_count = b->compact_count;
+    COPY_ARRAY(out->explicit_pairs, b->explicit_pairs, alloc);
+    COPY_ARRAY(out->explicit_flags, b->explicit_flags, alloc);
+    out->explicit_conn.count = b->explicit_conn.count;
+    out->explicit_conn.offset_count = b->explicit_conn.offset_count;
+    COPY_ARRAY(out->explicit_conn.atom_idx, b->explicit_conn.atom_idx, alloc);
+    COPY_ARRAY(out->explicit_conn.bond_idx, b->explicit_conn.bond_idx, alloc);
+    COPY_ARRAY(out->explicit_conn.offset, b->explicit_conn.offset, alloc);
+    out->unit_count = b->unit_count;
+    out->tmpl_count = b->tmpl_count;
+    COPY_ARRAY(out->unit_atom, b->unit_atom, alloc);
+    COPY_ARRAY(out->unit_bond, b->unit_bond, alloc);
+    COPY_ARRAY(out->unit_tmpl, b->unit_tmpl, alloc);
+    COPY_ARRAY(out->atom_page, b->atom_page, alloc);
+    COPY_ARRAY(out->tmpl_atom, b->tmpl_atom, alloc);
+    COPY_ARRAY(out->tmpl_bond, b->tmpl_bond, alloc);
+    COPY_ARRAY(out->tmpl_conn_offset, b->tmpl_conn_offset, alloc);
+    COPY_ARRAY(out->tmpl_conn_atom, b->tmpl_conn_atom, alloc);
+    COPY_ARRAY(out->tmpl_conn_bond, b->tmpl_conn_bond, alloc);
+    COPY_ARRAY(out->tmpl_pairs, b->tmpl_pairs, alloc);
+    COPY_ARRAY(out->tmpl_flags, b->tmpl_flags, alloc);
+}
+
+// The flags of a bond held explicitly: none for bonds of pairs alone
+static inline md_bond_flags_t explicit_flag(const md_bond_data_t* b, size_t i) {
+    return b->explicit_flags ? b->explicit_flags[i] : 0;
+}
+
+// Whether the bonds of unit [a0, a0 + n) are template t's: the same atoms bonded in the same order of the connectivity,
+// by the same pairs and flags
+static bool unit_is_template(const md_bond_data_t* out, uint32_t t, const md_bond_data_t* b, uint32_t a0, uint32_t n) {
+    if (out->tmpl_atom[t + 1] - out->tmpl_atom[t] != n) return false;
+    const md_bond_conn_data_t* c = &b->explicit_conn;
+    const uint32_t g0 = out->tmpl_atom[t];
+    const uint32_t* toff = out->tmpl_conn_offset;
+    for (uint32_t k = 0; k < n; ++k) {
+        const uint32_t ob = c->offset[a0 + k], oe = c->offset[a0 + k + 1];
+        const uint32_t tb = toff[g0 + k], te = toff[g0 + k + 1];
+        if (oe - ob != te - tb) return false;
+        for (uint32_t j = 0; j < oe - ob; ++j) {
+            if (c->atom_idx[ob + j] - (int32_t)a0 != out->tmpl_conn_atom[tb + j]) return false;
+            const md_bond_idx_t bi = c->bond_idx[ob + j];
+            const uint32_t lb = out->tmpl_bond[t] + (uint32_t)out->tmpl_conn_bond[tb + j];
+            if (explicit_flag(b, (size_t)bi) != out->tmpl_flags[lb]) return false;
+            const md_atom_pair_t p = b->explicit_pairs[bi], q = out->tmpl_pairs[lb];
+            if (p.idx[0] - (int32_t)a0 != q.idx[0] || p.idx[1] - (int32_t)a0 != q.idx[1]) return false;
+        }
+    }
+    return true;
+}
+
+// A template of the bonds of unit [a0, a0 + n): its bonds numbered as the connectivity meets them from their first atom,
+// bmap the local number of each bond of the system met (temporary)
+static bool push_template(md_bond_data_t* out, const md_bond_data_t* b, uint32_t a0, uint32_t n, int32_t* bmap, md_allocator_i* alloc) {
+    const md_bond_conn_data_t* c = &b->explicit_conn;
+    // Every bond within the unit, or it is none (compared against a template, a copy's are: the template's are)
+    for (uint32_t j = c->offset[a0]; j < c->offset[a0 + n]; ++j) {
+        if (c->atom_idx[j] < (int32_t)a0 || c->atom_idx[j] >= (int32_t)(a0 + n)) return false;
+    }
+    const uint32_t bond0 = (uint32_t)md_array_size(out->tmpl_pairs);
+    int32_t nb = 0;
+    for (uint32_t k = 0; k < n; ++k) {
+        for (uint32_t j = c->offset[a0 + k]; j < c->offset[a0 + k + 1]; ++j) {
+            const md_bond_idx_t bi = c->bond_idx[j];
+            if (c->atom_idx[j] < (int32_t)(a0 + k)) continue;
+            bmap[bi] = nb++;
+            md_atom_pair_t p = b->explicit_pairs[bi];
+            p.idx[0] -= (int32_t)a0;
+            p.idx[1] -= (int32_t)a0;
+            md_array_push(out->tmpl_pairs, p, alloc);
+            md_array_push(out->tmpl_flags, explicit_flag(b, (size_t)bi), alloc);
+        }
+    }
+    for (uint32_t k = 0; k < n; ++k) {
+        for (uint32_t j = c->offset[a0 + k]; j < c->offset[a0 + k + 1]; ++j) {
+            md_array_push(out->tmpl_conn_atom, c->atom_idx[j] - (int32_t)a0, alloc);
+            md_array_push(out->tmpl_conn_bond, bmap[c->bond_idx[j]], alloc);
+        }
+        md_array_push(out->tmpl_conn_offset, (uint32_t)md_array_size(out->tmpl_conn_atom), alloc);
+    }
+    md_array_push(out->tmpl_atom, out->tmpl_atom[out->tmpl_count] + n, alloc);
+    md_array_push(out->tmpl_bond, bond0 + (uint32_t)nb, alloc);
+    out->tmpl_count += 1;
+    return true;
+}
+
+bool md_bond_compact(md_bond_data_t* out, const md_bond_data_t* b, const md_molecule_data_t* mol, size_t N, md_allocator_i* alloc) {
+    MD_ASSERT(out);
+    MD_ASSERT(b);
+    MD_ASSERT(mol);
+    if (md_bond_data_compact(b) || !b->explicit_conn.offset || b->explicit_conn.offset_count < N + 1) return false;
+    if (!md_molecule_data_compact(mol) || !mol->structure_idx || mol->count == 0 || mol->offset[mol->count] != N) return false;
+    const md_bond_conn_data_t* c = &b->explicit_conn;
+    const size_t M = mol->count;
+
+    // The connectivity is the bonds of the graph (md_bond_build_connectivity), each twice
+    const size_t num_graph = c->offset[N] / 2;
+
+    md_temp_scope_t temp = md_temp_begin_avoid(alloc);
+    int32_t* bmap = md_temp_alloc_array(temp, int32_t, MD_MAX(b->count, 1));
+    // The templates of each structure, the first of them from its first unit; a list of those of a structure by next
+    const size_t S = mol->structure_count;
+    int32_t* first = md_temp_alloc_array(temp, int32_t, MD_MAX(S, 1));
+    for (size_t s = 0; s < S; ++s) first[s] = -1;
+    md_array(int32_t) next = NULL;
+
+    md_bond_data_t o = {0};
+    o.count = b->count;
+    o.interaction_count = b->interaction_count;
+    o.unit_count = M;
+    md_array_push(o.tmpl_atom, 0, alloc);
+    md_array_push(o.tmpl_bond, 0, alloc);
+    md_array_push(o.tmpl_conn_offset, 0, alloc);
+    md_array_resize(o.unit_tmpl, M, alloc);
+    md_array_resize(o.unit_bond, M + 1, alloc);
+    md_array_push_array(o.unit_atom, mol->offset, M + 1, alloc);
+    uint32_t bond = 0;
+    for (size_t m = 0; m < M; ++m) {
+        const uint32_t a0 = mol->offset[m], n = mol->offset[m + 1] - a0;
+        const int32_t s = mol->structure_idx[m];
+        int32_t t = (s >= 0 && (size_t)s < S) ? first[s] : -1;
+        // Its structure's templates, a few of them: a copy unlike these makes one of its own
+        int tries = 0;
+        while (t >= 0 && !unit_is_template(&o, (uint32_t)t, b, a0, n)) {
+            t = (++tries < 4) ? next[t] : -1;
+        }
+        if (t < 0) {
+            t = (int32_t)o.tmpl_count;
+            if (!push_template(&o, b, a0, n, bmap, alloc)) {
+                // A bond out of its unit: not compact. What was made is in alloc, an arena's typically, or freed.
+                md_bond_data_free(&o, alloc);
+                md_temp_end(temp);
+                return false;
+            }
+            md_array_push(next, -1, md_temp_allocator(temp));
+            if (s >= 0 && (size_t)s < S) { next[t] = first[s]; first[s] = t; }
+        }
+        o.unit_tmpl[m] = (uint32_t)t;
+        o.unit_bond[m] = bond;
+        bond += o.tmpl_bond[t + 1] - o.tmpl_bond[t];
+    }
+    o.unit_bond[M] = bond;
+    o.compact_count = bond;
+    MD_ASSERT(bond == num_graph);
+
+    // The pages: the unit of each one's first atom, and the last unit after them
+    const size_t P = (N - 1) / MD_BOND_ATOM_PAGE + 1;
+    md_array_resize(o.atom_page, P + 1, alloc);
+    {
+        uint32_t u = 0;
+        for (size_t p = 0; p < P; ++p) {
+            const uint32_t a = (uint32_t)(p * MD_BOND_ATOM_PAGE);
+            while (o.unit_atom[u + 1] <= a) ++u;
+            o.atom_page[p] = u;
+        }
+        o.atom_page[P] = (uint32_t)M - 1;
+    }
+
+    // The rest explicit, in their order: the bonds of the first range outside the graph, then the interactions
+    const size_t total = b->count + b->interaction_count;
+    const size_t rest = total - num_graph;
+    md_array_ensure(o.explicit_pairs, rest, alloc);
+    md_array_ensure(o.explicit_flags, rest, alloc);
+    for (size_t i = 0; i < total && rest; ++i) {
+        if (i < b->count && md_bond_is_graph(explicit_flag(b, i))) continue;
+        md_array_push_no_grow(o.explicit_pairs, b->explicit_pairs[i]);
+        md_array_push_no_grow(o.explicit_flags, explicit_flag(b, i));
+    }
+    md_temp_end(temp);
+    *out = o;
+    return true;
 }
 
 size_t md_bond_metallic_atoms(uint8_t* out, const md_bond_data_t* bond, size_t atom_count) {
@@ -192,10 +441,11 @@ size_t md_bond_metallic_atoms(uint8_t* out, const md_bond_data_t* bond, size_t a
     MD_ASSERT(bond);
     md_memset(out, 0, atom_count);
     size_t count = 0;
-    for (size_t i = 0; i < bond->count; ++i) {
-        if (md_bond_kind(bond->flags[i]) != MD_BOND_KIND_METALLIC) continue;
+    // Never of the graph: explicit in either form (COMPACT)
+    for (size_t i = 0; i < bond->count - bond->compact_count; ++i) {
+        if (md_bond_kind(bond->explicit_flags[i]) != MD_BOND_KIND_METALLIC) continue;
         for (int k = 0; k < 2; ++k) {
-            const md_atom_idx_t a = bond->pairs[i].idx[k];
+            const md_atom_idx_t a = bond->explicit_pairs[i].idx[k];
             if (a >= 0 && (size_t)a < atom_count && !out[a]) { out[a] = 1; count += 1; }
         }
     }
@@ -990,8 +1240,8 @@ static void infer_bonds(md_bond_list_t* bond, const md_system_state_t* state, co
             for (size_t i = 0; i < num_candidates; ++i) {
                 num_bonds += rules[i].factor > 0.0f && !metallic[cand[i].atom_i] && !metallic[cand[i].atom_j];
             }
-            md_array_resize(temp_bond.pairs, num_bonds, temp_arena);
-            md_array_resize(temp_bond.flags, num_bonds, temp_arena);
+            md_array_resize(temp_bond.explicit_pairs, num_bonds, temp_arena);
+            md_array_resize(temp_bond.explicit_flags, num_bonds, temp_arena);
             temp_bond_dist = md_temp_alloc_array(temp_scope, float, MD_MAX(num_bonds, 1));
             const md_bond_flags_t coordinate = md_bond_flags_set_kind(inferred, MD_BOND_KIND_COORDINATE);
             size_t b = 0;
@@ -1002,15 +1252,15 @@ static void infer_bonds(md_bond_list_t* bond, const md_system_state_t* state, co
                 // An atom of a metallic phase has its metallic bonds, below, and no other: what touches a metal moves
                 // across it, and has its contacts in a frame (md_bond_delta_compute)
                 if (metallic[ai] || metallic[aj]) continue;
-                temp_bond.pairs[b] = (md_atom_pair_t){{ ai, aj }};
-                temp_bond.flags[b] = rules[i].coordinate ? coordinate : inferred;
+                temp_bond.explicit_pairs[b] = (md_atom_pair_t){{ ai, aj }};
+                temp_bond.explicit_flags[b] = rules[i].coordinate ? coordinate : inferred;
                 temp_bond_dist[b]  = cand[i].dist;
                 b += 1;
             }
             const md_bond_flags_t flags = md_bond_flags_set_kind(inferred, MD_BOND_KIND_METALLIC);
             for (size_t k = 0; k < num_metallic; ++k) {
-                temp_bond.pairs[b] = (md_atom_pair_t){{ metallic_pairs[k].atom_i, metallic_pairs[k].atom_j }};
-                temp_bond.flags[b] = flags;
+                temp_bond.explicit_pairs[b] = (md_atom_pair_t){{ metallic_pairs[k].atom_i, metallic_pairs[k].atom_j }};
+                temp_bond.explicit_flags[b] = flags;
                 temp_bond_dist[b]  = metallic_pairs[k].dist;
                 b += 1;
             }
@@ -1037,15 +1287,15 @@ static void infer_bonds(md_bond_list_t* bond, const md_system_state_t* state, co
             int* max_cov   = md_temp_alloc_zero_array(temp_scope, int, num_atoms);
             for (size_t b = 0; b < num_temp; ++b) {
                 // A metallic bond counts towards nothing: its atoms have as many as their lattice gives them
-                if (md_bond_kind(temp_bond.flags[b]) == MD_BOND_KIND_METALLIC) continue;
-                const int x = temp_bond.pairs[b].idx[0];
-                const int y = temp_bond.pairs[b].idx[1];
-                int* n = md_bond_kind(temp_bond.flags[b]) == MD_BOND_KIND_COORDINATE ? num_coord : num_cov;
+                if (md_bond_kind(temp_bond.explicit_flags[b]) == MD_BOND_KIND_METALLIC) continue;
+                const int x = temp_bond.explicit_pairs[b].idx[0];
+                const int y = temp_bond.explicit_pairs[b].idx[1];
+                int* n = md_bond_kind(temp_bond.explicit_flags[b]) == MD_BOND_KIND_COORDINATE ? num_coord : num_cov;
                 n[x] += 1;
                 n[y] += 1;
                 // A third bond on an oxygen only within its own molecule (oxonium); one reaching into another
                 // molecule is a clash
-                if (md_bond_kind(temp_bond.flags[b]) != MD_BOND_KIND_COORDINATE && comp_id[x] != comp_id[y]) {
+                if (md_bond_kind(temp_bond.explicit_flags[b]) != MD_BOND_KIND_COORDINATE && comp_id[x] != comp_id[y]) {
                     if (atomic_nr[x] == O) max_cov[x] = 2;
                     if (atomic_nr[y] == O) max_cov[y] = 2;
                 }
@@ -1056,11 +1306,11 @@ static void infer_bonds(md_bond_list_t* bond, const md_system_state_t* state, co
 
             md_array(bond_excess_t) over = 0;
             for (size_t b = 0; b < num_temp; ++b) {
-                if (md_bond_kind(temp_bond.flags[b]) == MD_BOND_KIND_METALLIC) continue;
-                const int x = temp_bond.pairs[b].idx[0];
-                const int y = temp_bond.pairs[b].idx[1];
+                if (md_bond_kind(temp_bond.explicit_flags[b]) == MD_BOND_KIND_METALLIC) continue;
+                const int x = temp_bond.explicit_pairs[b].idx[0];
+                const int y = temp_bond.explicit_pairs[b].idx[1];
                 bool exceeds = false;
-                if (md_bond_kind(temp_bond.flags[b]) == MD_BOND_KIND_COORDINATE) {
+                if (md_bond_kind(temp_bond.explicit_flags[b]) == MD_BOND_KIND_COORDINATE) {
                     const int metal = is_metal(atomic_nr[x]) ? x : y;
                     exceeds = num_coord[metal] > max_coordination(atomic_nr[metal]);
                 } else {
@@ -1084,9 +1334,9 @@ static void infer_bonds(md_bond_list_t* bond, const md_system_state_t* state, co
                 qsort(over, num_over, sizeof(bond_excess_t), compare_bond_excess);
                 for (size_t k = 0; k < num_over; ++k) {
                     const uint32_t b = over[k].idx;
-                    const int x = temp_bond.pairs[b].idx[0];
-                    const int y = temp_bond.pairs[b].idx[1];
-                    if (md_bond_kind(temp_bond.flags[b]) == MD_BOND_KIND_COORDINATE) {
+                    const int x = temp_bond.explicit_pairs[b].idx[0];
+                    const int y = temp_bond.explicit_pairs[b].idx[1];
+                    if (md_bond_kind(temp_bond.explicit_flags[b]) == MD_BOND_KIND_COORDINATE) {
                         const int metal = is_metal(atomic_nr[x]) ? x : y;
                         if (num_coord[metal] <= max_coordination(atomic_nr[metal])) continue;
                         num_coord[x] -= 1;
@@ -1114,8 +1364,8 @@ static void infer_bonds(md_bond_list_t* bond, const md_system_state_t* state, co
                 continue; // Skip invalidated bonds
             }
 
-            int i = temp_bond.pairs[bij].idx[0];
-            int j = temp_bond.pairs[bij].idx[1];
+            int i = temp_bond.explicit_pairs[bij].idx[0];
+            int j = temp_bond.explicit_pairs[bij].idx[1];
             float dij = temp_bond_dist[bij];
 
             // Check if atoms i and j have a common neighbor k
@@ -1157,8 +1407,8 @@ static void infer_bonds(md_bond_list_t* bond, const md_system_state_t* state, co
         size_t n = 0;
         for (size_t i = 0; i < temp_bond.count; ++i) {
             if (!bitfield_test_bit(temp_bond_valid, i)) continue;
-            bond->pairs[n] = temp_bond.pairs[i];
-            bond->flags[n] = temp_bond.flags[i];
+            bond->pairs[n] = temp_bond.explicit_pairs[i];
+            bond->flags[n] = temp_bond.explicit_flags[i];
             n += 1;
         }
         MD_ASSERT(n == num_valid_bonds);
@@ -1273,20 +1523,20 @@ void md_bond_merge(md_bond_data_t* out, const md_bond_list_t* given, const md_bo
     // The bonds of the first range, then the interactions: of each the given, the inferred and the user's, the most
     // stable first, so that a bond's index changes only when bonds as stable as it or more do (md_bond_data_t)
     static const int by_stability[3] = { 1, 0, 2 };
-    md_array_ensure(out->pairs, num[0] + num[1] + num[2], alloc);
-    md_array_ensure(out->flags, num[0] + num[1] + num[2], alloc);
+    md_array_ensure(out->explicit_pairs, num[0] + num[1] + num[2], alloc);
+    md_array_ensure(out->explicit_flags, num[0] + num[1] + num[2], alloc);
     for (int range = 0; range < 2; ++range) {
         for (int s = 0; s < 3; ++s) {
             const int k = by_stability[s];
             for (size_t i = 0; i < num[k]; ++i) {
                 if (!keep[k][i] || md_bond_is_interaction(lists[k]->flags[i]) != (range == 1)) continue;
-                md_array_push_no_grow(out->pairs, lists[k]->pairs[i]);
-                md_array_push_no_grow(out->flags, lists[k]->flags[i]);
+                md_array_push_no_grow(out->explicit_pairs, lists[k]->pairs[i]);
+                md_array_push_no_grow(out->explicit_flags, lists[k]->flags[i]);
             }
         }
-        if (range == 0) out->count = md_array_size(out->pairs);
+        if (range == 0) out->count = md_array_size(out->explicit_pairs);
     }
-    out->interaction_count = md_array_size(out->pairs) - out->count;
+    out->interaction_count = md_array_size(out->explicit_pairs) - out->count;
     md_bond_build_connectivity(out, atom_count, alloc);
 
     md_temp_end(temp_scope);
@@ -1295,17 +1545,19 @@ void md_bond_merge(md_bond_data_t* out, const md_bond_list_t* given, const md_bo
 size_t md_system_infer_coordination(md_system_t* sys) {
     MD_ASSERT(sys);
     size_t count = 0;
-    if (!sys->bond.flags) return 0;
+    // A step of the inference, on bonds explicit: they are compact only after it (md_bond_compact)
+    md_system_bonds_make_explicit(sys);
+    if (!sys->bond.explicit_flags) return 0;
     for (size_t i = 0; i < sys->bond.count; ++i) {
-        const md_atom_pair_t p = sys->bond.pairs[i];
+        const md_atom_pair_t p = sys->bond.explicit_pairs[i];
         if (p.idx[0] < 0 || p.idx[1] < 0 || (size_t)p.idx[0] >= sys->atom.count || (size_t)p.idx[1] >= sys->atom.count) continue;
-        if (!md_bond_is_graph(sys->bond.flags[i])) continue;   // A spring, of no chemistry
+        if (!md_bond_is_graph(sys->bond.explicit_flags[i])) continue;   // A spring, of no chemistry
         const bool metal_a = is_metal(md_atom_atomic_number(&sys->atom, p.idx[0]));
         const bool metal_b = is_metal(md_atom_atomic_number(&sys->atom, p.idx[1]));
         // A kind which was given stays as it was given: a metal-ligand bond a user says is covalent
-        const md_bond_flags_t f = sys->bond.flags[i];
+        const md_bond_flags_t f = sys->bond.explicit_flags[i];
         if (metal_a != metal_b && md_bond_kind(f) == MD_BOND_KIND_COVALENT && !(f & MD_BOND_FLAG_KIND_GIVEN)) {
-            sys->bond.flags[i] = md_bond_flags_set_kind(f, MD_BOND_KIND_COORDINATE);
+            sys->bond.explicit_flags[i] = md_bond_flags_set_kind(f, MD_BOND_KIND_COORDINATE);
             count += 1;
         }
     }
@@ -1420,7 +1672,7 @@ bool md_bond_delta_compute(md_bond_delta_t* out, const md_system_t* sys, const m
     const size_t num_atoms = sys->atom.count;
     if (!state->xyz || state->num_atoms != num_atoms || num_atoms == 0) return false;
     if (md_system_is_coarse_grained(sys)) return false;
-    if (sys->bond.count > 0 && !sys->bond.conn.offset) {
+    if (sys->bond.count > 0 && !md_bond_has_conn(&sys->bond)) {
         MD_LOG_ERROR("The bonds of the system have no connectivity (md_bond_build_connectivity)");
         return false;
     }
@@ -1466,7 +1718,7 @@ bool md_bond_delta_compute(md_bond_delta_t* out, const md_system_t* sys, const m
                 const float cutoff = (rule.factor > 0.0f ? rule.factor : bond_k_coord) * sum_r;
                 const float d = delta_distance(state, a, o);
                 if (d > cutoff) md_bitmask_set_bit(&stretched, b);
-                const uint32_t origin_bit = 1u << md_bond_origin(sys->bond.flags[b]);
+                const uint32_t origin_bit = 1u << md_bond_origin(md_bond_flags(&sys->bond, (md_bond_idx_t)b));
                 if ((desc->breakable & origin_bit) && d > (1.0f + tol) * cutoff) {
                     md_bitmask_set_bit(&broken, b);
                 }
@@ -1507,7 +1759,7 @@ bool md_bond_delta_compute(md_bond_delta_t* out, const md_system_t* sys, const m
         // The interactions of the system, whose pairs form nothing
         const size_t num_nc = sys->bond.interaction_count;
         uint64_t* nc_keys = md_temp_alloc_array(temp, uint64_t, MD_MAX(num_nc, 1));
-        for (size_t k = 0; k < num_nc; ++k) nc_keys[k] = delta_pair_key(sys->bond.pairs[num_bonds + k]);
+        for (size_t k = 0; k < num_nc; ++k) nc_keys[k] = delta_pair_key(md_bond_pair(&sys->bond, (md_bond_idx_t)(num_bonds + k)));
         qsort(nc_keys, num_nc, sizeof(uint64_t), compare_u64);
 
         for (size_t k = 0; k < md_array_size(search.pairs); ++k) {
@@ -1727,7 +1979,8 @@ size_t md_system_infer_elastic_bonds(md_system_t* sys) {
     MD_ASSERT(sys);
     const size_t N = sys->atom.count;
     const size_t C = sys->residue.count;
-    if (sys->bond.count == 0 || !sys->bond.flags || N == 0 || C == 0 || !sys->residue.atom_offset) return 0;
+    md_system_bonds_make_explicit(sys);     // A step of the inference, on bonds explicit (md_bond_compact)
+    if (sys->bond.count == 0 || !sys->bond.explicit_flags || N == 0 || C == 0 || !sys->residue.atom_offset) return 0;
     if (!md_system_is_coarse_grained(sys)) return 0;
 
     md_temp_scope_t temp = md_temp_begin_avoid(sys->alloc);
@@ -1767,9 +2020,9 @@ size_t md_system_infer_elastic_bonds(md_system_t* sys) {
     md_array(uint32_t) candidates = 0;
 
     for (size_t b = 0; b < sys->bond.count; ++b) {
-        if (!md_bond_is_graph(sys->bond.flags[b])) continue;
-        int32_t x = sys->bond.pairs[b].idx[0];
-        int32_t y = sys->bond.pairs[b].idx[1];
+        if (!md_bond_is_graph(sys->bond.explicit_flags[b])) continue;
+        int32_t x = sys->bond.explicit_pairs[b].idx[0];
+        int32_t y = sys->bond.explicit_pairs[b].idx[1];
         if (x < 0 || y < 0 || (size_t)x >= N || (size_t)y >= N) continue;
         if (res_of[x] > res_of[y]) { const int32_t t = x; x = y; y = t; }
         const int32_t ca = res_of[x];
@@ -1796,8 +2049,8 @@ size_t md_system_infer_elastic_bonds(md_system_t* sys) {
     size_t count = 0;
     for (size_t k = 0; k < md_array_size(candidates); ++k) {
         const uint32_t b = candidates[k];
-        int32_t x = sys->bond.pairs[b].idx[0];
-        int32_t y = sys->bond.pairs[b].idx[1];
+        int32_t x = sys->bond.explicit_pairs[b].idx[0];
+        int32_t y = sys->bond.explicit_pairs[b].idx[1];
         if (res_of[x] > res_of[y]) { const int32_t t = x; x = y; y = t; }
         const int32_t ca = res_of[x];
         const int32_t cb = res_of[y];
@@ -1805,7 +2058,7 @@ size_t md_system_infer_elastic_bonds(md_system_t* sys) {
         const bool closure = cb > ca + 1 && x == first_bb[ca] && y == last_bb[cb] && !has_prev[ca] && !has_next[cb] && uf_find(chain, ca) == uf_find(chain, cb);
         if (closure) continue;
         // A spring has neither an order nor resonance
-        sys->bond.flags[b] = md_bond_flags_set_kind(sys->bond.flags[b] & ~(MD_BOND_FLAG_ORDER_MASK | MD_BOND_FLAG_RESONANCE_MASK), MD_BOND_KIND_ELASTIC);
+        sys->bond.explicit_flags[b] = md_bond_flags_set_kind(sys->bond.explicit_flags[b] & ~(MD_BOND_FLAG_ORDER_MASK | MD_BOND_FLAG_RESONANCE_MASK), MD_BOND_KIND_ELASTIC);
         count += 1;
     }
 

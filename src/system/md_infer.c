@@ -126,6 +126,9 @@ static bool infer_layer(md_system_t* sys, const md_executor_t* executor) {
 
     // What is written is of the derived (md_system_t, ALLOCATORS)
     md_allocator_i* alloc = md_system_derived_alloc(sys);
+    // But the bonds as they are made, explicit, which the steps read: in pages of their own, given back at the end when
+    // what is kept of them is in the derived (compact where it can be, md_bond_compact)
+    md_allocator_i* bond_arena = md_arena_allocator_create(md_get_page_allocator(), MD_MEGABYTES(1));
 
     const bool cg = md_system_is_coarse_grained(sys);
     const size_t N = sys->atom.count;
@@ -158,7 +161,7 @@ static bool infer_layer(md_system_t* sys, const md_executor_t* executor) {
         md_temp_scope_t temp = md_temp_begin_avoid(alloc);
         md_bond_list_t inferred = {0};
         if (num_complete < N) md_bond_infer(&inferred, sys, state, md_temp_allocator(temp), executor);
-        md_bond_merge(&bonds, &sys->given_bond, &sys->bond_edit, &inferred, num_complete ? sys->atom.bonds_complete : NULL, N, alloc);
+        md_bond_merge(&bonds, &sys->given_bond, &sys->bond_edit, &inferred, num_complete ? sys->atom.bonds_complete : NULL, N, bond_arena);
         md_temp_end(temp);
         sys->bond = bonds;
         PROFILE_STEP("bonds");
@@ -212,7 +215,7 @@ static bool infer_layer(md_system_t* sys, const md_executor_t* executor) {
             .backbone  = true,
         };
         const bool chemistry = sys->bond.count > 0;
-        if ((br.rings || br.molecules || chemistry) && sys->bond.count && !sys->bond.conn.offset) md_bond_build_connectivity(&sys->bond, sys->atom.count, alloc);
+        if ((br.rings || br.molecules || chemistry) && sys->bond.count && !sys->bond.explicit_conn.offset) md_bond_build_connectivity(&sys->bond, sys->atom.count, bond_arena);
         PROFILE_STEP("connectivity");
 
         // Side by side on the executor the system's allocator, which is not for several threads, is the molecules' alone:
@@ -296,6 +299,20 @@ static bool infer_layer(md_system_t* sys, const md_executor_t* executor) {
         // Last: made of the molecules, the rings, the chemistry, the roles of the atoms and the lipid tails
         md_system_infer_fragments(sys);
         PROFILE_STEP("fragments");
+    }
+
+    {
+        // The bonds kept: compact where the molecules are runs of atoms (md_bond_data_t, COMPACT), else explicit,
+        // into the derived; what they were made in given back
+        md_bond_data_t kept = {0};
+        if (!md_bond_compact(&kept, &sys->bond, &sys->molecule, N, alloc)) md_bond_data_copy(&kept, &sys->bond, alloc);
+        sys->bond = kept;
+        PROFILE_STEP("  bonds compact");
+        md_arena_allocator_destroy(bond_arena);
+        PROFILE_STEP("  bonds released");
+        // Compact, the bonds come in another order: what the structures were found from hashed as they are now
+        if (molecules_inferred && md_bond_data_compact(&sys->bond)) sys->molecule.structure_hash = md_system_molecule_structure_hash(sys);
+        PROFILE_STEP("bonds kept");
     }
 
     // The structures of the molecules inferred are of the topology as it is now (md_system_molecule_structures_valid)

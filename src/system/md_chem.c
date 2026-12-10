@@ -225,15 +225,15 @@ static void setup_system(chem_t* c, const md_system_t* sys, const md_ring_data_t
     }
 
     c->num_bonds = sys->bond.count;
-    c->pairs     = sys->bond.pairs;
-    c->bflags    = sys->bond.flags;
+    c->pairs     = sys->bond.explicit_pairs;
+    c->bflags    = sys->bond.explicit_flags;
     c->rings     = rings;
     c->metal_bound = md_alloc(c->alloc, MD_MAX(N, 1));
     md_memset(c->metal_bound, 0, MD_MAX(N, 1));
     for (size_t b = 0; b < c->num_bonds; ++b) {
-        const md_atom_pair_t p = sys->bond.pairs[b];
+        const md_atom_pair_t p = sys->bond.explicit_pairs[b];
         if (p.idx[0] < 0 || p.idx[1] < 0 || (size_t)p.idx[0] >= N || (size_t)p.idx[1] >= N) continue;
-        if (sys->bond.flags && !md_bond_is_graph(sys->bond.flags[b])) continue;   // A spring, which binds nothing
+        if (sys->bond.explicit_flags && !md_bond_is_graph(sys->bond.explicit_flags[b])) continue;   // A spring, which binds nothing
         const bool m0 = !c->part[p.idx[0]] && c->z[p.idx[0]] > 2;
         const bool m1 = !c->part[p.idx[1]] && c->z[p.idx[1]] > 2;
         if (m0 && c->part[p.idx[1]]) c->metal_bound[p.idx[1]] = 1;
@@ -1454,11 +1454,12 @@ bool md_chem_perceive(md_system_t* sys, const md_system_state_t* reference, uint
     }
     // The copies of a molecule take its chemistry (COPIES OF A MOLECULE) when the structures of the molecules are of the
     // system as it is, which the chemistry leaves them: it changes no bond they are found from
+    md_system_bonds_make_explicit(sys);     // Its orders are written into the bonds: explicit (md_bond_compact)
     const bool structures = md_system_molecule_structures_valid(sys);
     md_system_topology_changed(sys);
     if (structures) sys->molecule.topology_version = sys->topology_version;
 
-    if (sys->bond.count && (structures || md_ring_data_count(&sys->ring) == 0) && !sys->bond.conn.offset) md_bond_build_connectivity(&sys->bond, N, md_system_derived_alloc(sys));
+    if (sys->bond.count && (structures || md_ring_data_count(&sys->ring) == 0) && !sys->bond.explicit_conn.offset) md_bond_build_connectivity(&sys->bond, N, md_system_derived_alloc(sys));
     if (sys->bond.count && md_ring_data_count(&sys->ring) == 0) {
         md_ring_data_t rings = {0};
         md_ring_infer(&rings, sys, md_system_derived_alloc(sys));
@@ -1509,7 +1510,7 @@ static void perceive_system(mdi_chem_t* out, const md_system_t* sys, const md_ri
         const md_urange_t r = md_system_residue_atom_range(sys, ci);
         if (r.end - r.beg != 1 || r.beg >= N) continue;
         const uint32_t a = r.beg;
-        if (c.charge_fixed[a] || (sys->bond.conn.offset && md_bond_conn_count(&sys->bond, a))) continue;
+        if (c.charge_fixed[a] || (sys->bond.explicit_conn.offset && md_bond_conn_count(&sys->bond, a))) continue;
         const int q = monatomic_ion_charge(c.z[a] ? c.z[a] : md_atom_atomic_number(&sys->atom, a));
         if (q) c.charge[a] = (int8_t)q;
     }
@@ -1517,7 +1518,7 @@ static void perceive_system(mdi_chem_t* out, const md_system_t* sys, const md_ri
     // What is written: the orders of the bonds which take part, the charges, the hydrogens, the aromaticity and the
     // hybridization of the atoms
     for (size_t b = 0; b < c.num_bonds; ++b) {
-        out->bond_flags[b] = c.bond_part[b] ? perceived_bond_flags(&c, (uint32_t)b) : sys->bond.flags[b];
+        out->bond_flags[b] = c.bond_part[b] ? perceived_bond_flags(&c, (uint32_t)b) : sys->bond.explicit_flags[b];
     }
     for (size_t i = 0; i < N; ++i) {
         out->formal_charge[i] = c.charge[i];
@@ -1579,7 +1580,7 @@ static bool plan_copies(copy_plan_t* p, const md_system_t* sys, const md_molecul
     const size_t N = sys->atom.count;
     if (!mol || !mol->structure_idx || mol->structure_count >= mol->count || !mol->offset || mol->offset[mol->count] != N) return false;
     if (!md_molecule_data_compact(mol) && md_array_size(mol->atom_slot) != N) return false;
-    if (!sys->bond.conn.offset || !sys->residue.count || !sys->residue.atom_offset) return false;
+    if (!sys->bond.explicit_conn.offset || !sys->residue.count || !sys->residue.atom_offset) return false;
     if (md_molecule_data_compact(mol)) {
         p->view = *mol;
         const int32_t *atom_idx = NULL, *atom_slot = NULL;
@@ -1720,9 +1721,9 @@ static void perceive_planned(mdi_chem_t* out, uint8_t* perceived, const md_syste
     md_atom_pair_t*  pairs  = md_alloc(temp, sizeof(md_atom_pair_t) * MD_MAX(nb, 1));
     md_bond_flags_t* bflags = md_alloc(temp, sizeof(md_bond_flags_t) * MD_MAX(nb, 1));
     for (size_t k = 0; k < nb; ++k) {
-        const md_atom_pair_t g = sys->bond.pairs[bond_id[k]];
+        const md_atom_pair_t g = sys->bond.explicit_pairs[bond_id[k]];
         pairs[k] = (md_atom_pair_t){{ local[g.idx[0]], local[g.idx[1]] }};
-        bflags[k] = sys->bond.flags[bond_id[k]];
+        bflags[k] = sys->bond.explicit_flags[bond_id[k]];
     }
     c.num_bonds = nb;
     c.pairs  = pairs;
@@ -1762,7 +1763,7 @@ static void perceive_planned(mdi_chem_t* out, uint8_t* perceived, const md_syste
         if (q) c.charge[l] = (int8_t)q;
     }
 
-    md_memcpy(out->bond_flags, sys->bond.flags, sizeof(md_bond_flags_t) * out->num_bonds);
+    md_memcpy(out->bond_flags, sys->bond.explicit_flags, sizeof(md_bond_flags_t) * out->num_bonds);
     for (size_t k = 0; k < nb; ++k) {
         if (!c.bond_part[k]) continue;
         out->bond_flags[bond_id[k]] = perceived_bond_flags(&c, (uint32_t)k);
@@ -1783,7 +1784,7 @@ static void copy_planned(mdi_chem_t* out, const uint8_t* perceived, const md_sys
     const md_molecule_data_t* mol = p->mol;
     const md_atom_flags_t atom_mask = MD_ATOM_FLAG_AROMATIC | MD_ATOM_FLAG_HYBRIDIZATION_MASK;
     const md_bond_flags_t bond_mask = MD_BOND_FLAG_ORDER_MASK | MD_BOND_FLAG_RESONANCE_MASK | MD_BOND_FLAG_ORDER_PERCEIVED;
-    const uint32_t* off = sys->bond.conn.offset;
+    const uint32_t* off = sys->bond.explicit_conn.offset;
     for (size_t m = 0; m < mol->count; ++m) {
         if (!p->copy[m]) continue;
         const int32_t r = mol->structure_ref[mol->structure_idx[m]];
@@ -1795,10 +1796,10 @@ static void copy_planned(mdi_chem_t* out, const uint8_t* perceived, const md_sys
             out->atom_flags[a] = (sys->atom.flags[a] & ~atom_mask) | (out->atom_flags[b] & atom_mask);
             const uint32_t ao = off[a], bo = off[b], n = off[a + 1] - ao;
             for (uint32_t j = 0; j < n; ++j) {
-                const uint32_t bb = (uint32_t)sys->bond.conn.bond_idx[bo + j];
+                const uint32_t bb = (uint32_t)sys->bond.explicit_conn.bond_idx[bo + j];
                 if (!perceived[bb]) continue;
-                const uint32_t ba = (uint32_t)sys->bond.conn.bond_idx[ao + j];
-                out->bond_flags[ba] = (sys->bond.flags[ba] & ~bond_mask) | (out->bond_flags[bb] & bond_mask);
+                const uint32_t ba = (uint32_t)sys->bond.explicit_conn.bond_idx[ao + j];
+                out->bond_flags[ba] = (sys->bond.explicit_flags[ba] & ~bond_mask) | (out->bond_flags[bb] & bond_mask);
             }
         }
     }
@@ -1840,7 +1841,7 @@ mdi_chem_t* mdi_chem_compute(const md_system_t* sys, const md_ring_data_t* rings
 
 void mdi_chem_write(md_system_t* sys, const mdi_chem_t* chem) {
     const size_t N = chem->num_atoms;
-    if (chem->num_bonds) md_memcpy(sys->bond.flags, chem->bond_flags, sizeof(md_bond_flags_t) * chem->num_bonds);
+    if (chem->num_bonds) md_memcpy(sys->bond.explicit_flags, chem->bond_flags, sizeof(md_bond_flags_t) * chem->num_bonds);
     md_array_resize(sys->atom.formal_charge, N, md_system_derived_alloc(sys));
     md_array_resize(sys->atom.hydrogen_count, N, md_system_derived_alloc(sys));
     md_memcpy(sys->atom.formal_charge, chem->formal_charge, N);
@@ -2057,8 +2058,8 @@ static void delta_rings(md_ring_data_t* out, const delta_graph_t* g, const uint3
             const int64_t l = find_u32(ball, n, nbr[j].atom);
             if (l <= (int64_t)k) continue;
             const md_atom_pair_t p = {{ (md_atom_idx_t)k, (md_atom_idx_t)l }};
-            md_array_push(bonds.pairs, p, temp);
-            md_array_push(bonds.flags, nbr[j].flags, temp);
+            md_array_push(bonds.explicit_pairs, p, temp);
+            md_array_push(bonds.explicit_flags, nbr[j].flags, temp);
             bonds.count += 1;
         }
     }
@@ -2099,12 +2100,14 @@ bool md_chem_perceive_delta(md_chem_delta_t* out, const md_system_t* sys, const 
     }
     const size_t N = sys->atom.count;
     if (N == 0 || N > INT32_MAX / 4) return false;
-    if (!sys->atom.hydrogen_count || md_array_size(sys->atom.hydrogen_count) != N || !sys->bond.conn.offset) return false;
+    if (!sys->atom.hydrogen_count || md_array_size(sys->atom.hydrogen_count) != N || !md_bond_has_conn(&sys->bond)) return false;
     if (delta->num_formed == 0 && md_bitset_empty(delta->broken)) return true;
     const uint32_t num_sys_bonds = (uint32_t)sys->bond.count;
 
     md_temp_scope_t temp_scope = md_temp_begin_avoid(alloc);
     md_allocator_i* temp = md_temp_allocator(temp_scope);
+    md_system_t sys_view;                   // Compact bonds (md_bond_data_t, COMPACT) read as arrays
+    sys = md_system_bonds_explicit(&sys_view, sys, temp);
     bool result = false;
 
     delta_graph_t g = { .sys = sys, .delta = delta, .num_ends = 2 * delta->num_formed };
@@ -2137,8 +2140,8 @@ bool md_chem_perceive_delta(md_chem_delta_t* out, const md_system_t* sys, const 
         md_bitset_iter_t it = md_bitset_iter(delta->broken);
         while (md_bitset_iter_next(&it)) {
             if (it.idx >= num_sys_bonds) continue;
-            DELTA_SEED_ATOM(sys->bond.pairs[it.idx].idx[0]);
-            DELTA_SEED_ATOM(sys->bond.pairs[it.idx].idx[1]);
+            DELTA_SEED_ATOM(sys->bond.explicit_pairs[it.idx].idx[0]);
+            DELTA_SEED_ATOM(sys->bond.explicit_pairs[it.idx].idx[1]);
         }
     }
     #undef DELTA_SEED_ATOM
@@ -2390,7 +2393,7 @@ bool md_chem_perceive_delta(md_chem_delta_t* out, const md_system_t* sys, const 
                     bond_aromatic = b >= 0 && c.aromatic[b];
                 } else {
                     const md_bond_idx_t b = md_bond_find(&sys->bond, (md_atom_idx_t)x, (md_atom_idx_t)y);
-                    bond_aromatic = b >= 0 && !md_bitset_test(delta->broken, (uint32_t)b) && (sys->bond.flags[b] & MD_BOND_FLAG_AROMATIC);
+                    bond_aromatic = b >= 0 && !md_bitset_test(delta->broken, (uint32_t)b) && (sys->bond.explicit_flags[b] & MD_BOND_FLAG_AROMATIC);
                 }
                 aromatic &= bond_aromatic;
             }

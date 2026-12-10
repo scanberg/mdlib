@@ -1292,6 +1292,9 @@ static uint32_t coarse_grained_base(glyph_build_t* g, const md_system_t* sys, in
 bool md_render_mol_plan(md_render_mol_plan_t* out, const md_system_t* sys, const md_bitset_t* resident, md_temp_scope_t temp) {
     if (!out || !sys) return false;
     memset(out, 0, sizeof(*out));
+    // The bonds read as arrays here: compact ones (md_bond_data_t, COMPACT) expanded in the scope
+    md_system_t sys_view;
+    sys = md_system_bonds_explicit(&sys_view, sys, md_temp_allocator(temp));
     md_render_mol_topo_t* T = &out->layout;
     const uint32_t n      = (uint32_t)sys->atom.count;
     const uint32_t nb_sys = (uint32_t)(sys->bond.count + sys->bond.interaction_count);
@@ -1317,12 +1320,12 @@ bool md_render_mol_plan(md_render_mol_plan_t* out, const md_system_t* sys, const
     if (!kept) return false;
     uint32_t nb = 0;
     for (uint32_t i = 0; i < nb_sys; ++i) {
-        uint32_t a = (uint32_t)sys->bond.pairs[i].idx[0], b = (uint32_t)sys->bond.pairs[i].idx[1];
+        uint32_t a = (uint32_t)sys->bond.explicit_pairs[i].idx[0], b = (uint32_t)sys->bond.explicit_pairs[i].idx[1];
         if (a < n && b < n && RES(a) && RES(b)) kept[nb++] = i;
     }
     T->bond_count = nb;
-    #define BA(j) ((uint32_t)sys->bond.pairs[kept[j]].idx[0])
-    #define BB(j) ((uint32_t)sys->bond.pairs[kept[j]].idx[1])
+    #define BA(j) ((uint32_t)sys->bond.explicit_pairs[kept[j]].idx[0])
+    #define BB(j) ((uint32_t)sys->bond.explicit_pairs[kept[j]].idx[1])
 
     /* Molecules, and which are small */
     const md_molecule_data_t* M = &sys->molecule;
@@ -1462,7 +1465,7 @@ bool md_render_mol_plan(md_render_mol_plan_t* out, const md_system_t* sys, const
     const uint32_t SMALL_KEY = static_clusters + 1;
     uint32_t small_bonds = 0;
     for (uint32_t i = 0; i < nb; ++i) {
-        bkind[i] = MD_RENDER_MOL_BOND_KIND(md_bond_kind(sys->bond.flags ? sys->bond.flags[kept[i]] : 0));
+        bkind[i] = MD_RENDER_MOL_BOND_KIND(md_bond_kind(sys->bond.explicit_flags ? sys->bond.explicit_flags[kept[i]] : 0));
         uint32_t a = BA(i), b = BB(i);
         if (bkind[i] == COVALENT && IS_SMALL(a) && mol_of[a] == mol_of[b]) {
             key[i] = SMALL_KEY;
@@ -1850,21 +1853,21 @@ bool md_render_mol_plan(md_render_mol_plan_t* out, const md_system_t* sys, const
         uint8_t*  g_ok   = md_temp_alloc(temp, (size_t)n + 1);
         ocand_t*  cand   = md_temp_alloc(temp, ((size_t)cov_n + 1) * sizeof(ocand_t));
         uint32_t* no_off = NULL;        /* no connectivity: no neighbours */
-        const md_bond_conn_data_t* conn = &sys->bond.conn;
+        const md_bond_conn_data_t* conn = &sys->bond.explicit_conn;
         const bool has_conn = conn->offset && conn->offset_count >= (size_t)n + 1;
         if (!has_conn) no_off = md_temp_alloc_zero(temp, ((size_t)n + 1) * 4u);
         if (!g_ok || !cand || (!has_conn && !no_off)) return false;
         for (uint32_t i = 0; i < n; ++i) g_ok[i] = inv[i] != UINT32_MAX;
         const ograph_t g = {
             .n = n, .atom = NULL, .off = has_conn ? conn->offset : no_off, .nbr = conn->atom_idx, .nbr_edge = conn->bond_idx,
-            .edge_flags = sys->bond.flags, .edge_count = nb_sys, .hyb = NULL, .ok = g_ok, .sys = sys,
+            .edge_flags = sys->bond.explicit_flags, .edge_count = nb_sys, .hyb = NULL, .ok = g_ok, .sys = sys,
             .xyz = (md_system_state_has_coords(&sys->reference) && sys->reference.num_atoms >= n) ? (const float*)sys->reference.xyz : NULL,
         };
         uint32_t nc = 0;
-        if (sys->bond.flags) {
+        if (sys->bond.explicit_flags) {
             for (uint32_t j = 0; j < cov_n; ++j) {
                 const uint32_t i = sorted[cov_beg + j];
-                cand[nc++] = (ocand_t){ .a = BA(i), .b = BB(i), .flags = (uint32_t)sys->bond.flags[kept[i]], .id = kept[i], .edge = kept[i] };
+                cand[nc++] = (ocand_t){ .a = BA(i), .b = BB(i), .flags = (uint32_t)sys->bond.explicit_flags[kept[i]], .id = kept[i], .edge = kept[i] };
             }
         }
         if (!build_orders(&oh, &g, cand, nc, &sys->ring, 0, temp)) return false;
@@ -1974,8 +1977,8 @@ bool md_render_mol_plan(md_render_mol_plan_t* out, const md_system_t* sys, const
         }
         for (uint32_t k = 0; k < small_bonds; ++k) {
             const uint32_t i = sm_bids[k];
-            bp_pt[2 * (static_bonds0 + k) + 0] = inv[sys->bond.pairs[i].idx[0]];
-            bp_pt[2 * (static_bonds0 + k) + 1] = inv[sys->bond.pairs[i].idx[1]];
+            bp_pt[2 * (static_bonds0 + k) + 0] = inv[sys->bond.explicit_pairs[i].idx[0]];
+            bp_pt[2 * (static_bonds0 + k) + 1] = inv[sys->bond.explicit_pairs[i].idx[1]];
             bp_dyn[static_bonds0 + k] = 1;
         }
         uint32_t runs = 0;
@@ -2395,7 +2398,7 @@ bool md_render_mol_bonds_plan(md_render_mol_bonds_plan_t* out, const md_system_t
     for (size_t k = 0; chem && k < chem->num_bonds; ++k) {
         const uint32_t bi = chem->bond_idx[k];
         md_atom_pair_t p;
-        if (bi < count) p = sys->bond.pairs[bi];
+        if (bi < count) p = md_bond_pair(&sys->bond, (md_bond_idx_t)(bi));
         else if (bi - count < formed) p = delta->formed_pair[bi - count];
         else continue;
         if (!RESIDENT(p.idx[0]) || !RESIDENT(p.idx[1])) continue;

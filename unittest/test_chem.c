@@ -32,7 +32,7 @@
 
 static int find_bond(const md_system_t* sys, int a, int b) {
     for (size_t k = 0; k < sys->bond.count; ++k) {
-        const md_atom_pair_t p = sys->bond.pairs[k];
+        const md_atom_pair_t p = md_bond_pair(&sys->bond, (md_bond_idx_t)(k));
         if ((p.idx[0] == a && p.idx[1] == b) || (p.idx[0] == b && p.idx[1] == a)) return (int)k;
     }
     return -1;
@@ -53,7 +53,7 @@ static int compare_component(const md_system_t* sys, const int* map, const ref_c
     uint8_t* aromatic_atom = md_alloc(alloc, n + 1);
     md_memset(aromatic_atom, 0, n + 1);
     for (size_t b = 0; b < sys->bond.count; ++b) {
-        if (sys->bond.flags[b] & MD_BOND_FLAG_AROMATIC) aromatic_atom[sys->bond.pairs[b].idx[0]] = aromatic_atom[sys->bond.pairs[b].idx[1]] = 1;
+        if (md_bond_flags(&sys->bond, (md_bond_idx_t)(b)) & MD_BOND_FLAG_AROMATIC) aromatic_atom[md_bond_pair(&sys->bond, (md_bond_idx_t)(b)).idx[0]] = aromatic_atom[md_bond_pair(&sys->bond, (md_bond_idx_t)(b)).idx[1]] = 1;
     }
     int* group = md_alloc(alloc, sizeof(int) * (n + 1));
     for (int i = 0; i < n; ++i) group[i] = i;
@@ -67,7 +67,7 @@ static int compare_component(const md_system_t* sys, const int* map, const ref_c
             if (errors++ < 4) printf("  %s: bond %s-%s missing\n", c->id, c->atom[ref->i].name, c->atom[ref->j].name);
             continue;
         }
-        const md_bond_flags_t f = sys->bond.flags[k];
+        const md_bond_flags_t f = md_bond_flags(&sys->bond, (md_bond_idx_t)(k));
         const int order = md_bond_order(f);
         bool ok;
         if (ref->aromatic) {
@@ -201,8 +201,8 @@ UTEST_F(chem, residues_ph7) {
         int q = 0, ar = 0, dl = 0;
         for (size_t i = 0; i < sys.atom.count; ++i) q += md_atom_formal_charge(&sys.atom, i);
         for (size_t b = 0; b < sys.bond.count; ++b) {
-            ar += (sys.bond.flags[b] & MD_BOND_FLAG_AROMATIC) != 0;
-            dl += (sys.bond.flags[b] & MD_BOND_FLAG_DELOCALIZED) != 0;
+            ar += (md_bond_flags(&sys.bond, (md_bond_idx_t)(b)) & MD_BOND_FLAG_AROMATIC) != 0;
+            dl += (md_bond_flags(&sys.bond, (md_bond_idx_t)(b)) & MD_BOND_FLAG_DELOCALIZED) != 0;
         }
         EXPECT_EQ_MSG(expect[e].charge, q, expect[e].id);
         EXPECT_EQ_MSG(expect[e].aromatic, ar, expect[e].id);
@@ -255,8 +255,8 @@ UTEST(chem, ions) {
 
     // Every bond of the oxoanions is delocalized, one of each a formal double bond
     for (size_t b = 0; b < sys.bond.count; ++b) {
-        EXPECT_TRUE(sys.bond.flags[b] & MD_BOND_FLAG_DELOCALIZED);
-        EXPECT_TRUE(sys.bond.flags[b] & MD_BOND_FLAG_ORDER_PERCEIVED);
+        EXPECT_TRUE(md_bond_flags(&sys.bond, (md_bond_idx_t)(b)) & MD_BOND_FLAG_DELOCALIZED);
+        EXPECT_TRUE(md_bond_flags(&sys.bond, (md_bond_idx_t)(b)) & MD_BOND_FLAG_ORDER_PERCEIVED);
     }
     md_vm_arena_destroy(alloc);
 }
@@ -272,23 +272,26 @@ UTEST_F(chem, given_orders_and_rerun) {
     build_component(&sys, &st, map, c, false, false);
     ASSERT_TRUE(md_chem_perceive(&sys, &st, MD_CHEM_FLAG_NONE));
     md_bond_flags_t* first = md_alloc(alloc, sizeof(md_bond_flags_t) * sys.bond.count);
-    md_memcpy(first, sys.bond.flags, sizeof(md_bond_flags_t) * sys.bond.count);
+    md_bond_get(NULL, first, &sys.bond, 0, sys.bond.count);
     ASSERT_TRUE(md_chem_perceive(&sys, &st, MD_CHEM_FLAG_NONE));
-    EXPECT_EQ(0, memcmp(first, sys.bond.flags, sizeof(md_bond_flags_t) * sys.bond.count));
+    md_bond_flags_t* again = md_alloc(alloc, sizeof(md_bond_flags_t) * sys.bond.count);
+    md_bond_get(NULL, again, &sys.bond, 0, sys.bond.count);
+    EXPECT_EQ(0, memcmp(first, again, sizeof(md_bond_flags_t) * sys.bond.count));
 
     // A ring bond given as single by the file (one Kekule structure): kept, and the others follow it
     int k = -1;
-    for (size_t b = 0; b < sys.bond.count && k < 0; ++b) if ((sys.bond.flags[b] & MD_BOND_FLAG_AROMATIC) && md_bond_order(sys.bond.flags[b]) == 2) k = (int)b;
+    for (size_t b = 0; b < sys.bond.count && k < 0; ++b) if ((md_bond_flags(&sys.bond, (md_bond_idx_t)(b)) & MD_BOND_FLAG_AROMATIC) && md_bond_order(md_bond_flags(&sys.bond, (md_bond_idx_t)(b))) == 2) k = (int)b;
     ASSERT_GE(k, 0);
-    for (size_t b = 0; b < sys.bond.count; ++b) sys.bond.flags[b] = md_bond_flags_set_origin(MD_BOND_FLAG_NONE, MD_BOND_ORIGIN_TOPOLOGY);
-    sys.bond.flags[k] = md_bond_flags_set_order(sys.bond.flags[k], MD_BOND_ORDER_SINGLE);
+    md_system_bonds_make_explicit(&sys);    // Changed by hand: explicit (md_bond_data_t, COMPACT)
+    for (size_t b = 0; b < sys.bond.count; ++b) sys.bond.explicit_flags[b] = md_bond_flags_set_origin(MD_BOND_FLAG_NONE, MD_BOND_ORIGIN_TOPOLOGY);
+    sys.bond.explicit_flags[k] = md_bond_flags_set_order(sys.bond.explicit_flags[k], MD_BOND_ORDER_SINGLE);
     ASSERT_TRUE(md_chem_perceive(&sys, &st, MD_CHEM_FLAG_NONE));
-    EXPECT_EQ(MD_BOND_ORDER_SINGLE, md_bond_order(sys.bond.flags[k]));
-    EXPECT_FALSE(sys.bond.flags[k] & MD_BOND_FLAG_ORDER_PERCEIVED);
+    EXPECT_EQ(MD_BOND_ORDER_SINGLE, md_bond_order(md_bond_flags(&sys.bond, (md_bond_idx_t)(k))));
+    EXPECT_FALSE(md_bond_flags(&sys.bond, (md_bond_idx_t)(k)) & MD_BOND_FLAG_ORDER_PERCEIVED);
     int doubles = 0, aromatic = 0;
     for (size_t b = 0; b < sys.bond.count; ++b) {
-        doubles  += md_bond_order(sys.bond.flags[b]) == 2;
-        aromatic += (sys.bond.flags[b] & MD_BOND_FLAG_AROMATIC) != 0;
+        doubles  += md_bond_order(md_bond_flags(&sys.bond, (md_bond_idx_t)(b))) == 2;
+        aromatic += (md_bond_flags(&sys.bond, (md_bond_idx_t)(b)) & MD_BOND_FLAG_AROMATIC) != 0;
     }
     EXPECT_EQ(4, doubles);      // Three in the ring, the carboxyl C=O
     EXPECT_EQ(5, aromatic);     // The given bond keeps its flags (none)
@@ -323,7 +326,7 @@ UTEST_F(chem, given_charges) {
         ASSERT_TRUE(md_chem_perceive(&sys, &st, MD_CHEM_FLAG_NONE));
         int total = 0, aromatic = 0;
         for (size_t i = 0; i < sys.atom.count; ++i) total += md_atom_formal_charge(&sys.atom, i);
-        for (size_t b = 0; b < sys.bond.count; ++b) aromatic += (sys.bond.flags[b] & MD_BOND_FLAG_AROMATIC) != 0;
+        for (size_t b = 0; b < sys.bond.count; ++b) aromatic += (md_bond_flags(&sys.bond, (md_bond_idx_t)(b)) & MD_BOND_FLAG_AROMATIC) != 0;
         EXPECT_EQ(+1, md_atom_formal_charge(&sys.atom, nd1));
         EXPECT_EQ(1, md_atom_hydrogen_count(&sys.atom, nd1));
         EXPECT_EQ(1, md_atom_hydrogen_count(&sys.atom, ne2));
@@ -946,11 +949,11 @@ static int delta_bond_flags(const delta_fixture_chem_t* f, int a, int b) {
     const size_t count = f->before.bond.count;
     for (size_t k = 0; k < f->chem.num_bonds; ++k) {
         const uint32_t id = f->chem.bond_idx[k];
-        const md_atom_pair_t p = id < count ? f->before.bond.pairs[id] : f->delta.formed_pair[id - count];
+        const md_atom_pair_t p = id < count ? md_bond_pair(&f->before.bond, (md_bond_idx_t)id) : f->delta.formed_pair[id - count];
         if ((p.idx[0] == a && p.idx[1] == b) || (p.idx[0] == b && p.idx[1] == a)) return (int)f->chem.bond_flags[k];
     }
     const int i = find_bond(&f->before, a, b);
-    return (i >= 0 && !md_bitset_test(f->delta.broken, (uint32_t)i)) ? (int)f->before.bond.flags[i] : -1;
+    return (i >= 0 && !md_bitset_test(f->delta.broken, (uint32_t)i)) ? (int)md_bond_flags(&f->before.bond, i) : -1;
 }
 
 static int delta_order(const delta_fixture_chem_t* f, int a, int b) {
@@ -991,15 +994,15 @@ static void delta_expect_equivalent(int* utest_result, const delta_fixture_chem_
     // Every covalent bond of the products, with what it is
     size_t covalent = 0;
     for (size_t b = 0; b < after->bond.count; ++b) {
-        if (md_bond_kind(after->bond.flags[b]) != MD_BOND_KIND_COVALENT) continue;
+        if (md_bond_kind(md_bond_flags(&after->bond, (md_bond_idx_t)b)) != MD_BOND_KIND_COVALENT) continue;
         covalent += 1;
-        const int x = after->bond.pairs[b].idx[0] + 1, y = after->bond.pairs[b].idx[1] + 1;
+        const int x = md_bond_pair(&after->bond, (md_bond_idx_t)b).idx[0] + 1, y = md_bond_pair(&after->bond, (md_bond_idx_t)b).idx[1] + 1;
         const int fl = delta_bond_flags(f, x, y);
         snprintf(msg, sizeof(msg), "%s: bond %d-%d", name, x, y);
         EXPECT_NE_MSG(-1, fl, msg);
         // The Kekule structure of an aromatic ring is one of several, which the bond lengths choose: only that it is
         // aromatic is compared
-        md_bond_flags_t want = after->bond.flags[b] & BOND_MASK;
+        md_bond_flags_t want = md_bond_flags(&after->bond, (md_bond_idx_t)b) & BOND_MASK;
         md_bond_flags_t have = (md_bond_flags_t)fl & BOND_MASK;
         if ((want & MD_BOND_FLAG_AROMATIC) && (have & MD_BOND_FLAG_AROMATIC)) {
             want &= ~MD_BOND_FLAG_ORDER_MASK;
@@ -1010,7 +1013,7 @@ static void delta_expect_equivalent(int* utest_result, const delta_fixture_chem_
     // and no other
     size_t frame_covalent = 0;
     for (size_t b = 0; b < before->bond.count; ++b) {
-        frame_covalent += md_bond_kind(before->bond.flags[b]) == MD_BOND_KIND_COVALENT && !md_bitset_test(f->delta.broken, (uint32_t)b);
+        frame_covalent += md_bond_kind(md_bond_flags(&before->bond, (md_bond_idx_t)b)) == MD_BOND_KIND_COVALENT && !md_bitset_test(f->delta.broken, (uint32_t)b);
     }
     for (size_t j = 0; j < f->delta.num_formed; ++j) frame_covalent += md_bond_kind(f->delta.formed_flags[j]) == MD_BOND_KIND_COVALENT;
     snprintf(msg, sizeof(msg), "%s: covalent bonds", name);
@@ -1200,7 +1203,7 @@ UTEST(chem, delta_metal_contact) {
         for (size_t k = 0; k < chem.num_bonds; ++k) {
             if (chem.bond_idx[k] >= sys.bond.count) continue;
             const md_bond_flags_t mask = MD_BOND_FLAG_AROMATIC | MD_BOND_FLAG_DELOCALIZED;
-            EXPECT_EQ((int)(sys.bond.flags[chem.bond_idx[k]] & mask), (int)(chem.bond_flags[k] & mask));
+            EXPECT_EQ((int)(md_bond_flags(&sys.bond, (md_bond_idx_t)(chem.bond_idx[k])) & mask), (int)(chem.bond_flags[k] & mask));
         }
         md_chem_delta_free(&chem, alloc);
     }

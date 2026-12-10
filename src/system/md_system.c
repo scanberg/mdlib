@@ -924,14 +924,13 @@ bool md_system_extract(md_system_t* dst, const md_system_t* src, const int32_t* 
 
     // The bonds of the graph between two of the atoms, given; each once, from its lower atom
     const md_bond_data_t* B = &src->bond;
-    for (size_t i = 0; i < count && B->conn.offset; ++i) {
-        md_bond_iter_t it = md_bond_iter(B, (size_t)atoms[i]);
-        for (; it.i < it.end_idx; ++it.i) {
-            const int32_t other = B->conn.atom_idx[it.i];
+    for (size_t i = 0; i < count && md_bond_has_conn(B); ++i) {
+        for (md_bond_iter_t it = md_bond_iter(B, (size_t)atoms[i]); md_bond_iter_has_next(&it); md_bond_iter_next(&it)) {
+            const int32_t other = md_bond_iter_atom_index(&it);
             if (other <= atoms[i]) continue;
             const int32_t j = sorted_find(atoms, count, other);
             if (j < 0) continue;
-            const md_bond_flags_t f = B->flags ? B->flags[B->conn.bond_idx[it.i]] : 0;
+            const md_bond_flags_t f = md_bond_iter_bond_flags(&it);
             const md_atom_pair_t pair = {{ (md_atom_idx_t)i, (md_atom_idx_t)j }};
             md_array_push(dst->given_bond.pairs, pair, alloc);
             md_array_push(dst->given_bond.flags, (md_bond_flags_t)(f & (MD_BOND_FLAG_KIND_MASK | MD_BOND_FLAG_ORIGIN_MASK | MD_BOND_FLAG_KIND_GIVEN)), alloc);
@@ -956,6 +955,7 @@ void md_system_reset(md_system_t* sys) {
 
 void md_system_bond_build_connectivity(md_system_t* sys) {
     MD_ASSERT(sys);
+    md_system_bonds_make_explicit(sys);     // After the bonds were changed by hand, which compact ones cannot be
     md_bond_build_connectivity(&sys->bond, sys->atom.count, md_system_derived_alloc(sys));
 }
 
@@ -968,6 +968,16 @@ void md_system_set_bonds_complete(md_system_t* sys) {
 
 static inline bool is_pair(md_atom_pair_t p, md_atom_idx_t a, md_atom_idx_t b) {
     return (p.idx[0] == a && p.idx[1] == b) || (p.idx[0] == b && p.idx[1] == a);
+}
+
+void md_system_bonds_make_explicit(md_system_t* sys) {
+    MD_ASSERT(sys);
+    if (!md_bond_data_compact(&sys->bond)) return;
+    md_allocator_i* alloc = md_system_derived_alloc(sys);
+    md_bond_data_t x = {0};
+    md_bond_data_expand(&x, &sys->bond, sys->atom.count, alloc);
+    md_bond_data_free(&sys->bond, alloc);
+    sys->bond = x;
 }
 
 bool md_system_bond_insert(md_system_t* sys, md_atom_idx_t atom_idx_a, md_atom_idx_t atom_idx_b, md_bond_flags_t flags) {

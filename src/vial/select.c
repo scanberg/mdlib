@@ -1755,11 +1755,12 @@ vial_sets_t* vial_select_bonds(const vial_sys_t* s, const vial_sets_t* within, c
         }
     }
     md_array(uint32_t) idx = 0;
-    for (size_t i = 0; i < total; ++i) {
-        const md_atom_pair_t pr = bd->pairs[i];
+    md_atom_pair_t pr;
+    md_bond_flags_t pf;
+    for (md_bond_walk_t w = md_bond_walk(bd, 0, total); md_bond_walk_next(&w, &pr, &pf);) {
         if (pr.idx[0] < 0 || pr.idx[1] < 0 || (uint32_t)pr.idx[0] >= s->num_atoms || (uint32_t)pr.idx[1] >= s->num_atoms) continue;
         if (in && (!in[pr.idx[0]] || !in[pr.idx[1]])) continue;
-        if (!bond_passes(bd->flags ? bd->flags[i] : 0, filters, num_filters)) continue;
+        if (!bond_passes(pf, filters, num_filters)) continue;
         md_array_push(idx, (uint32_t)pr.idx[0], alloc);
         md_array_push(idx, (uint32_t)pr.idx[1], alloc);
     }
@@ -1781,9 +1782,11 @@ vial_sets_t* vial_select_stored_bonds(const vial_sys_t* s, md_allocator_i* alloc
     r->count = n2;
     r->idx = md_alloc(alloc, (n2 + 1) * sizeof(uint32_t));
     r->offset = md_alloc(alloc, (n2 + 1) * sizeof(uint32_t));
-    for (uint32_t i = 0; i < n2 / 2; ++i) {
-        r->idx[2 * i]     = (uint32_t)bd->pairs[i].idx[0];
-        r->idx[2 * i + 1] = (uint32_t)bd->pairs[i].idx[1];
+    md_atom_pair_t pr;
+    for (md_bond_walk_t w = md_bond_walk(bd, 0, n2 / 2); md_bond_walk_next(&w, &pr, NULL);) {
+        const size_t i = w.idx - 1;
+        r->idx[2 * i]     = (uint32_t)pr.idx[0];
+        r->idx[2 * i + 1] = (uint32_t)pr.idx[1];
     }
     for (uint32_t k = 0; k <= n2; ++k) r->offset[k] = k;
     return r;

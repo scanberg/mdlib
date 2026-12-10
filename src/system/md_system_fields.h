@@ -37,7 +37,9 @@
     X(lipid.head.offset) X(lipid.head.atom_idx) \
     X(lipid.tail.spine_offset) X(lipid.tail.spine_idx) X(lipid.tail.atom_offset) X(lipid.tail.atom_idx) \
     X(lipid.tail.anchor_beg) X(lipid.tail.anchor_end) X(lipid.tail.head_beg) X(lipid.tail.head_end) X(lipid.tail.kind) \
-    X(bond.pairs) X(bond.flags) X(bond.conn.atom_idx) X(bond.conn.bond_idx) X(bond.conn.offset) \
+    X(bond.explicit_pairs) X(bond.explicit_flags) X(bond.explicit_conn.atom_idx) X(bond.explicit_conn.bond_idx) X(bond.explicit_conn.offset) \
+    X(bond.unit_atom) X(bond.unit_bond) X(bond.unit_tmpl) X(bond.atom_page) X(bond.tmpl_atom) X(bond.tmpl_bond) \
+    X(bond.tmpl_conn_offset) X(bond.tmpl_conn_atom) X(bond.tmpl_conn_bond) X(bond.tmpl_pairs) X(bond.tmpl_flags) \
     X(ring.rings) \
     X(molecule.offset) X(molecule.atom_idx) X(molecule.parent_idx) X(molecule.atom_slot) X(molecule.local_offset) X(molecule.local_atom) X(molecule.local_parent) X(molecule.local_slot) X(molecule.type_idx) X(molecule.type.flags) \
     X(molecule.structure_idx) X(molecule.structure_ref) \

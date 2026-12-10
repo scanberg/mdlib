@@ -382,7 +382,7 @@ UTEST(match, modes) {
     // Ground truth from the bonds
     size_t num_cc = 0;
     for (size_t i = 0; i < sys->bond.count; ++i) {
-        const md_atom_pair_t p = sys->bond.pairs[i];
+        const md_atom_pair_t p = md_bond_pair(&sys->bond, (md_bond_idx_t)(i));
         num_cc += md_atom_atomic_number(&sys->atom, p.idx[0]) == MD_Z_C && md_atom_atomic_number(&sys->atom, p.idx[1]) == MD_Z_C;
     }
     ASSERT_LT(0, (int)num_cc);
@@ -1423,7 +1423,8 @@ UTEST(match, topology_changes) {
 
     const md_bond_idx_t b = md_system_bond_find(&sys, cb[0], cb[1]);
     ASSERT_TRUE(b >= 0);
-    sys.bond.flags[b] = md_bond_flags_set_kind(sys.bond.flags[b], MD_BOND_KIND_COORDINATE);
+    md_system_bonds_make_explicit(&sys);    // Changed by hand: explicit (md_bond_data_t, COMPACT)
+    sys.bond.explicit_flags[b] = md_bond_flags_set_kind(sys.bond.explicit_flags[b], MD_BOND_KIND_COORDINATE);
     md_system_topology_changed(&sys);
     EXPECT_EQ(0, (int)count_matches(&desc, &sys, NULL, NULL));
     md_system_free(&sys);

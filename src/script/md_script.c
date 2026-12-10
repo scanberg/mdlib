@@ -9476,8 +9476,8 @@ md_filter_result_t md_filter_bonds(md_array(md_atom_pair_t)* dst, md_str_t expr,
                     }
                     const md_bitset_t atoms = md_bitmask_extract(&b, temp_alloc);
                     const size_t total = sys->bond.count + sys->bond.interaction_count;
-                    for (size_t i = 0; i < total; ++i) {
-                        const md_atom_pair_t p = sys->bond.pairs[i];
+                    md_atom_pair_t p;
+                    for (md_bond_walk_t w = md_bond_walk(&sys->bond, 0, total); md_bond_walk_next(&w, &p, NULL);) {
                         if (md_bitset_test(atoms, (uint32_t)p.idx[0]) && md_bitset_test(atoms, (uint32_t)p.idx[1])) {
                             md_array_push(*dst, p, alloc);
                         }

@@ -138,8 +138,13 @@ static MD_THREAD_LOCAL topo_summary_t topo_cache[TOPO_CACHE_SIZE];
 static MD_THREAD_LOCAL uint32_t       topo_cache_next;
 
 static bool any_coordination(const md_system_t* sys) {
-    for (size_t b = 0; b < sys->bond.count && sys->bond.flags; ++b) {
-        if (md_bond_kind(sys->bond.flags[b]) == MD_BOND_KIND_COORDINATE) return true;
+    // Compact (md_bond_data_t, COMPACT), every bond of the templates is one of a copy: they and the explicit rest
+    const md_bond_data_t* bd = &sys->bond;
+    for (size_t k = 0; k < md_array_size(bd->tmpl_flags); ++k) {
+        if (md_bond_kind(bd->tmpl_flags[k]) == MD_BOND_KIND_COORDINATE) return true;
+    }
+    for (size_t b = 0; b + bd->compact_count < bd->count && bd->explicit_flags; ++b) {
+        if (md_bond_kind(bd->explicit_flags[b]) == MD_BOND_KIND_COORDINATE) return true;
     }
     return false;
 }
@@ -326,10 +331,11 @@ static void target_molecules(target_t* tg, md_allocator_i* arena) {
         for (size_t i = 0; i < N; ++i) root[i] = (int32_t)i;
         if (has_bonds) {
             for (size_t b = 0; b < sys->bond.count; ++b) {
-                const md_bond_flags_t f = sys->bond.flags ? sys->bond.flags[b] : MD_BOND_FLAG_NONE;
+                const md_bond_flags_t f = md_bond_flags(&sys->bond, (md_bond_idx_t)b);
                 // An elastic bond holds no molecule together (nor is it in the connectivity above)
-                if (sys->bond.flags && !md_bond_is_graph(f)) continue;
-                const int32_t i = sys->bond.pairs[b].idx[0], j = sys->bond.pairs[b].idx[1];
+                if (!md_bond_is_graph(f)) continue;
+                const md_atom_pair_t pb = md_bond_pair(&sys->bond, (md_bond_idx_t)b);
+                const int32_t i = pb.idx[0], j = pb.idx[1];
                 if (bond_left_out(tg, f, i, j)) continue;
                 uf_union(root, i, j);
             }
@@ -437,9 +443,12 @@ static void target_build(target_t* tg, const md_system_t* sys, uint32_t what, md
         ((uint8_t*)tg->vsite_type)[t] = 1;
     }
 
-    const md_bond_conn_data_t* conn = &sys->bond.conn;
+    // The bonds explicit (md_bond_data_t, COMPACT): in the arena where they are compact
+    md_bond_data_t* bd = md_alloc(arena, sizeof(md_bond_data_t));
+    md_bond_data_expand(bd, &sys->bond, N, arena);
+    const md_bond_conn_data_t* conn = &bd->explicit_conn;
     if (sys->bond.count > 0 && conn->offset && conn->offset_count >= N + 1 && conn->atom_idx && conn->bond_idx) {
-        tg->bond_flags = sys->bond.flags;
+        tg->bond_flags = bd->explicit_flags;
         tg->conn_off   = conn->offset;
         tg->conn_atom  = conn->atom_idx;
         tg->conn_bond  = conn->bond_idx;
@@ -2847,15 +2856,14 @@ void md_match_result_free(md_match_result_t* result) {
 
 // The atoms of one match, with the hydrogens of its atoms when asked for
 static void select_row(md_bitmask_t* bf, const int32_t* row, size_t width, const md_system_t* sys, bool hydrogens) {
-    const md_bond_conn_data_t* conn = sys ? &sys->bond.conn : NULL;
-    hydrogens = hydrogens && conn && conn->offset && conn->offset_count >= sys->atom.count + 1;
+    hydrogens = hydrogens && sys && md_bond_has_conn(&sys->bond);
     for (size_t j = 0; j < width; ++j) {
         const int32_t a = row[j];
         if (a < 0) continue;
         md_bitmask_set_bit(bf, (uint32_t)a);
         if (hydrogens && md_atom_atomic_number(&sys->atom, a) != MD_Z_H) {
-            for (uint32_t c = conn->offset[a]; c < conn->offset[a + 1]; ++c) {
-                const int32_t b = conn->atom_idx[c];
+            for (md_bond_iter_t it = md_bond_iter(&sys->bond, (size_t)a); md_bond_iter_has_next(&it); md_bond_iter_next(&it)) {
+                const int32_t b = md_bond_iter_atom_index(&it);
                 if (md_atom_atomic_number(&sys->atom, b) == MD_Z_H) md_bitmask_set_bit(bf, (uint32_t)b);
             }
         }

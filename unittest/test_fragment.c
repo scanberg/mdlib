@@ -113,9 +113,9 @@ static bool frag_system_from_smiles(md_system_t* sys, const char* smiles, const 
             snprintf(hn, sizeof(hn), "H%zu%c", i + 1, 'a' + h);
             sys->atom.type_idx[ai + 1 + h] = md_particle_type_find_or_add(&sys->atom.type, md_str_from_cstr(hn), MD_Z_H, 1.008f, 1.1f, 0, 0, alloc);
             md_atom_pair_t p = { .idx = { ai, ai + 1 + h } };
-            md_array_push(sys->bond.pairs, p, alloc);
+            md_array_push(sys->bond.explicit_pairs, p, alloc);
             md_bond_flags_t f = md_bond_flags_set_order(MD_BOND_FLAG_NONE, 1);
-            md_array_push(sys->bond.flags, md_bond_flags_set_origin(f, MD_BOND_ORIGIN_TOPOLOGY), alloc);
+            md_array_push(sys->bond.explicit_flags, md_bond_flags_set_origin(f, MD_BOND_ORIGIN_TOPOLOGY), alloc);
             sys->bond.count += 1;
         }
     }
@@ -128,8 +128,8 @@ static bool frag_system_from_smiles(md_system_t* sys, const char* smiles, const 
         if (arom) f |= MD_BOND_FLAG_AROMATIC;
         if (frag_is_metal_z(g.atoms[bd->a].z) != frag_is_metal_z(g.atoms[bd->b].z)) f = md_bond_flags_set_kind(f, MD_BOND_KIND_COORDINATE);
         md_atom_pair_t p = { .idx = { map[bd->a], map[bd->b] } };
-        md_array_push(sys->bond.pairs, p, alloc);
-        md_array_push(sys->bond.flags, md_bond_flags_set_origin(f, MD_BOND_ORIGIN_TOPOLOGY), alloc);
+        md_array_push(sys->bond.explicit_pairs, p, alloc);
+        md_array_push(sys->bond.explicit_flags, md_bond_flags_set_origin(f, MD_BOND_ORIGIN_TOPOLOGY), alloc);
         sys->bond.count += 1;
     }
 
@@ -366,17 +366,18 @@ UTEST(fragment, molecules_alike_share_a_template_whatever_order_their_bonds_came
     // connectivity is ordered by atom, so the molecules are walked alike and share their template.
     frag_case_t t = {0};
     ASSERT_TRUE(frag_case(&t, "CC(C)C(O)CN.CC(C)C(O)CN.CC(C)C(O)CN"));
+    md_system_bonds_make_explicit(&t.sys);  // Changed by hand: explicit (md_bond_data_t, COMPACT)
     md_bond_data_t* bond = &t.sys.bond;
     uint32_t seed = 12345;
     for (size_t i = bond->count; i > 1; --i) {   // shuffled: each molecule's bonds in an order of their own
         seed = seed * 1664525u + 1013904223u;
         const size_t j = (seed >> 8) % i;
-        const md_atom_pair_t p = bond->pairs[i - 1];
-        bond->pairs[i - 1] = bond->pairs[j];
-        bond->pairs[j] = p;
-        const md_bond_flags_t f = bond->flags[i - 1];
-        bond->flags[i - 1] = bond->flags[j];
-        bond->flags[j] = f;
+        const md_atom_pair_t p = bond->explicit_pairs[i - 1];
+        bond->explicit_pairs[i - 1] = bond->explicit_pairs[j];
+        bond->explicit_pairs[j] = p;
+        const md_bond_flags_t f = bond->explicit_flags[i - 1];
+        bond->explicit_flags[i - 1] = bond->explicit_flags[j];
+        bond->explicit_flags[j] = f;
     }
     md_bond_build_connectivity(bond, t.sys.atom.count, t.alloc);
     ASSERT_TRUE(test_infer_molecules(&t.sys));
