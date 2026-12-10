@@ -57,7 +57,8 @@ void md_geom_pbc(float* in_out_xyz, size_t stride, const int32_t* in_idx, size_t
 
 // Makes connected atoms whole across the cell, in place: atom in_idx[i] is moved to the minimum image of itself
 // relative to atom in_parent[i], in order, so a parent has to come before the atoms reached from it. That is the tree
-// of a molecule (md_molecule_t: atom_idx and parent_idx, a root its own parent and left where it is), and
+// of a molecule (md_molecule_t: atom and parent, a root its own parent and left where it is: with in_out_xyz from the
+// molecule's base atom, as its indices are from it), and
 // md_system_unwrap does it for every molecule of a system. Linear, allocation free, and without consulting bonds.
 // Without a cell, or a cell without periodic axes, nothing moves.
 void md_geom_unwrap(float* in_out_xyz, size_t stride, const int32_t* in_idx, const int32_t* in_parent, size_t count, const struct md_unitcell_t* cell);

@@ -940,9 +940,19 @@ bool md_system_infer_fragments(md_system_t* sys) {
     const md_molecule_data_t* mol = &sys->molecule;
     const size_t num_mols = mol->count;
     const size_t num_atoms = sys->atom.count;
-    if (num_mols == 0 || !mol->offset || !mol->atom_slot || num_atoms == 0) {
+    if (num_mols == 0 || !mol->offset || !(mol->atom_slot || md_molecule_data_compact(mol)) || num_atoms == 0) {
         md_temp_end(temp);
         return true;
+    }
+    // Compact molecules (md_molecule_data_t) are read as arrays here: made for the fragments in temporary memory and
+    // attached while they are found, so that the system reads as one of explicit molecules; taken off at the end
+    const bool compact = md_molecule_data_compact(mol);
+    if (compact) {
+        const int32_t *atom_idx = NULL, *parent_idx = NULL, *atom_slot = NULL;
+        md_molecule_data_expand(mol, num_atoms, &atom_idx, &parent_idx, &atom_slot, talloc);
+        sys->molecule.atom_idx   = (int32_t*)atom_idx;
+        sys->molecule.parent_idx = (int32_t*)parent_idx;
+        sys->molecule.atom_slot  = (int32_t*)atom_slot;
     }
 
     // The residue of each atom, and what a template knows of each residue (frag_atom_word)
@@ -1385,6 +1395,7 @@ bool md_system_infer_fragments(md_system_t* sys) {
     MD_LOG_DEBUG("Fragments: %zu molecules, %zu templates, %zu fragments, %zu cores identified, in ms: templates %.1f | analysis %.1f | "
         "library %.1f | types %.1f", num_mols, num_tmpl, out->count, md_array_size(queries), ms_encode, ms_analyse, ms_library,
         md_tick_to_milliseconds(md_tick_now() - tick));
+    if (compact) sys->molecule.atom_idx = sys->molecule.parent_idx = sys->molecule.atom_slot = NULL;
     md_temp_end(temp);
     md_system_topology_changed(sys);
     if (structures) sys->molecule.topology_version = sys->topology_version;
@@ -1420,7 +1431,7 @@ md_fragment_idx_t md_system_fragment_find_by_atom_idx(const md_system_t* sys, si
     const int32_t m = md_system_molecule_find_by_atom_idx(sys, atom_idx);
     if (m < 0 || (size_t)m >= md_array_size(d->mol_template)) return MD_FRAGMENT_NONE;
     const uint32_t t = d->mol_template[m];
-    const uint32_t local = (uint32_t)sys->molecule.atom_slot[atom_idx] - sys->molecule.offset[m];
+    const uint32_t local = (uint32_t)md_system_molecule_atom_slot(sys, atom_idx) - sys->molecule.offset[m];
     const uint32_t f = d->slot_frag[d->template_slot_offset[t] + local];
     return f == MD_FRAGMENT_NONE ? MD_FRAGMENT_NONE : d->frag_offset[m] + f;
 }
@@ -1462,13 +1473,15 @@ md_fragment_atom_iter_t md_fragment_atom_iter(const md_system_t* sys, md_fragmen
     const md_fragment_data_t* d = &sys->fragment;
     it.slot = d->frag_slot + d->frag_slot_offset[tf];
     it.end  = d->frag_slot + d->frag_slot_offset[tf + 1];
-    it.mol_atom = sys->molecule.atom_idx + sys->molecule.offset[m];
+    const md_molecule_t mol = md_system_molecule(sys, m);
+    it.mol_atom = mol.atom;
+    it.mol_base = mol.base;
     return it;
 }
 
 bool md_fragment_atom_iter_next(md_fragment_atom_iter_t* it) {
     if (!it || !it->slot || it->slot >= it->end) return false;
-    it->atom = it->mol_atom[*it->slot++];
+    it->atom = it->mol_atom[*it->slot++] + it->mol_base;
     return true;
 }
 

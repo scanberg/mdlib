@@ -270,7 +270,7 @@ UTEST(geom, unwrap_molecule_ortho) {
 
     const md_molecule_t mol = md_system_molecule(&sys, 0);
     ASSERT_LT(0u, (unsigned)mol.count);
-    md_geom_unwrap((float*)state.xyz, sizeof(md_float3_t), mol.atom_idx, mol.parent_idx, mol.count, &state.unitcell);
+    md_geom_unwrap((float*)(state.xyz + mol.base), sizeof(md_float3_t), mol.atom, mol.parent, mol.count, &state.unitcell);
     unpack_xyz(x, y, z, xyz, state.num_atoms);
 
     for (int i = 0; i < 8; ++i) {
@@ -314,7 +314,7 @@ UTEST(geom, unwrap_molecule_triclinic) {
 
     const md_molecule_t mol = md_system_molecule(&sys, 0);
     ASSERT_LT(0u, (unsigned)mol.count);
-    md_geom_unwrap((float*)state.xyz, sizeof(md_float3_t), mol.atom_idx, mol.parent_idx, mol.count, &state.unitcell);
+    md_geom_unwrap((float*)(state.xyz + mol.base), sizeof(md_float3_t), mol.atom, mol.parent, mol.count, &state.unitcell);
     unpack_xyz(x, y, z, xyz, state.num_atoms);
 
     const float ox = x[0] - tx[0];

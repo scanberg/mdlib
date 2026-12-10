@@ -95,10 +95,10 @@ static inline void check_molecule_invariants(int* utest_result, const md_system_
     for (size_t s = 0; s < md_system_molecule_count(sys); ++s) {
         const md_molecule_t mol = md_system_molecule(sys, s);
         total += mol.count;
-        EXPECT_EQ(mol.parent_idx[0], mol.atom_idx[0]);
+        EXPECT_EQ(md_molecule_parent(&mol, 0), md_molecule_atom(&mol, 0));
         for (size_t k = 0; k < mol.count; ++k) {
-            const int32_t atom   = mol.atom_idx[k];
-            const int32_t parent = mol.parent_idx[k];
+            const int32_t atom   = md_molecule_atom(&mol, k);
+            const int32_t parent = md_molecule_parent(&mol, k);
             EXPECT_EQ(md_system_molecule_atom_slot(sys, atom), (int32_t)(sys->molecule.offset[s] + k));
             if (k > 0) {
                 EXPECT_NE(parent, atom);
@@ -127,9 +127,9 @@ static inline bool structure_test_same(const md_system_t* sys, size_t m, size_t 
     const uint32_t mb = mol->offset[m], me = mol->offset[m + 1], rb = mol->offset[r], re = mol->offset[r + 1];
     if (me - mb != re - rb) return false;
     const md_bond_data_t* bd = &sys->bond;
-    const int32_t m0 = mol->atom_idx[mb], r0 = mol->atom_idx[rb];
+    const int32_t m0 = md_system_molecule_slot_atom(sys, mb), r0 = md_system_molecule_slot_atom(sys, rb);
     for (uint32_t k = 0; k < me - mb; ++k) {
-        const int32_t a = mol->atom_idx[mb + k], b = mol->atom_idx[rb + k];
+        const int32_t a = md_system_molecule_slot_atom(sys, mb + k), b = md_system_molecule_slot_atom(sys, rb + k);
         if (sys->atom.type_idx && sys->atom.type_idx[a] != sys->atom.type_idx[b]) return false;
         int64_t ra, rr;
         structure_test_res(sys, a, m0, &ra);
@@ -140,7 +140,7 @@ static inline bool structure_test_same(const md_system_t* sys, size_t m, size_t 
         if (na != nb) return false;
         for (uint32_t j = 0; j < na; ++j) {
             const int32_t oa = bd->conn.atom_idx[bd->conn.offset[a] + j], ob = bd->conn.atom_idx[bd->conn.offset[b] + j];
-            const uint32_t sa = (uint32_t)mol->atom_slot[oa], sb = (uint32_t)mol->atom_slot[ob];
+            const uint32_t sa = (uint32_t)md_system_molecule_atom_slot(sys, (size_t)oa), sb = (uint32_t)md_system_molecule_atom_slot(sys, (size_t)ob);
             const bool ia = sa >= mb && sa < me, ib = sb >= rb && sb < re;
             if (ia != ib) return false;
             if (ia && sa - mb != sb - rb) return false;

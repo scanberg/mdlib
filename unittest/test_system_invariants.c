@@ -144,7 +144,7 @@ UTEST(system_invariants, extract_molecule) {
         const md_molecule_t mol = md_system_molecule(&sys, mols[k]);
         const size_t n = mol.count;
         int32_t* atoms = md_alloc(a2, n * sizeof(int32_t));
-        memcpy(atoms, mol.atom_idx, n * sizeof(int32_t));
+        for (size_t k = 0; k < n; ++k) atoms[k] = md_molecule_atom(&mol, k);
         for (size_t i = 1; i < n; ++i) for (size_t j = i; j > 0 && atoms[j] < atoms[j - 1]; --j) { int32_t t = atoms[j]; atoms[j] = atoms[j - 1]; atoms[j - 1] = t; }
 
         md_system_t x = { .alloc = a2 };

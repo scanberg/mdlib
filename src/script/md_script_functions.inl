@@ -4574,14 +4574,14 @@ static int _chain_id(data_t* dst, data_t arg[], eval_context_t* ctx) {
 
 static inline void molecule_set_bits(md_bitmask_t* b, const md_system_t* sys, size_t mol_idx) {
     const md_molecule_t mol = md_system_molecule(sys, mol_idx);
-    for (size_t k = 0; k < mol.count; ++k) md_bitmask_set_bit(b, (uint32_t)mol.atom_idx[k]);
+    for (size_t k = 0; k < mol.count; ++k) md_bitmask_set_bit(b, (uint32_t)md_molecule_atom(&mol, k));
 }
 
 static inline bool molecule_in_context(const md_system_t* sys, size_t mol_idx, const md_bitset_t* bitfield) {
     if (!bitfield) return true;
     const md_molecule_t mol = md_system_molecule(sys, mol_idx);
     for (size_t k = 0; k < mol.count; ++k) {
-        if (md_bitset_test(*bitfield, (uint32_t)mol.atom_idx[k])) return true;
+        if (md_bitset_test(*bitfield, (uint32_t)md_molecule_atom(&mol, k))) return true;
     }
     return false;
 }
@@ -4637,7 +4637,7 @@ static int _fill_molecule(data_t* dst, data_t arg[], eval_context_t* ctx) {
     // The molecule of each selected atom, by its slot: the molecules are in the order of their slots
     md_array(int32_t) mols = 0;
     const size_t num_mols = md_system_molecule_count(sys);
-    if (num_mols && sys->molecule.atom_slot) {
+    if (num_mols && sys->molecule.offset) {
         uint8_t* taken = (uint8_t*)md_alloc(ctx->temp_alloc, num_mols);
         md_memset(taken, 0, num_mols);
         md_bitset_iter_t it = md_bitset_iter(*src_bf);
@@ -7245,7 +7245,7 @@ size_t internal_count(const md_bitset_t* bf_arr, size_t bf_len, count_type_t cou
 
                 // Counted when any of its atoms is in the set
                 for (size_t k = 0; k < mol.count; ++k) {
-                    if (md_bitset_test(bf, (uint32_t)mol.atom_idx[k])) {
+                    if (md_bitset_test(bf, (uint32_t)md_molecule_atom(&mol, k))) {
                         count += 1;
                         break;
                     }

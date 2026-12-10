@@ -1336,8 +1336,9 @@ bool md_render_mol_plan(md_render_mol_plan_t* out, const md_system_t* sys, const
     uint32_t small_mols = 0, small_atoms = 0;
     for (uint32_t m = 0; m < n_mol; ++m) {
         uint32_t b = M->offset[m], e = M->offset[m + 1], r = 0;
+        const md_molecule_t mm = md_system_molecule(sys, m);
         for (uint32_t k = b; k < e; ++k) {
-            int32_t a = M->atom_idx[k];
+            int32_t a = md_molecule_atom(&mm, k - b);
             if (a >= 0 && (uint32_t)a < n) { mol_of[a] = (int32_t)m; r += RES(a); }
         }
         if (e > b && e - b <= MD_RENDER_MOL_SMALL) {
@@ -1438,8 +1439,9 @@ bool md_render_mol_plan(md_render_mol_plan_t* out, const md_system_t* sys, const
             sm_index[m] = k;
             sm_aoff[k++] = a;
             uint32_t l = 0;                  /* its place among the molecule's resident atoms */
+            const md_molecule_t mm = md_system_molecule(sys, m);
             for (uint32_t s = M->offset[m]; s < M->offset[m + 1]; ++s) {
-                uint32_t at = (uint32_t)M->atom_idx[s];
+                uint32_t at = (uint32_t)md_molecule_atom(&mm, s - M->offset[m]);
                 if (!RES(at)) continue;
                 local[at] = (uint8_t)l++;
                 sm_atoms[a++] = at;

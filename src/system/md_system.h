@@ -502,11 +502,13 @@ static inline size_t md_system_molecule_count(const md_system_t* sys) {
 }
 
 // The molecule of the atom, -1 when the molecules have not been inferred (md_molecule_infer). The atoms
-// of a molecule need not be consecutive: it is found by the atom's slot (md_molecule_data_t).
+// of a molecule need not be consecutive: it is found by the atom's slot (md_molecule_data_t), or compact by the atom.
 static inline md_molecule_idx_t md_system_molecule_find_by_atom_idx(const md_system_t* sys, size_t atom_idx) {
     MD_ASSERT(sys);
     const md_molecule_data_t* st = &sys->molecule;
-    if (!st->atom_slot || !st->offset || atom_idx >= sys->atom.count) return -1;
+    if (!st->offset || atom_idx >= sys->atom.count) return -1;
+    if (md_molecule_data_compact(st)) return (md_molecule_idx_t)md_offset_range_find(st->offset, st->count, atom_idx);
+    if (!st->atom_slot) return -1;
     return (md_molecule_idx_t)md_offset_range_find(st->offset, st->count, (size_t)st->atom_slot[atom_idx]);
 }
 
@@ -546,9 +548,16 @@ static inline md_molecule_t md_system_molecule(const md_system_t* sys, size_t mo
     md_molecule_t mol = {0};
     if (st->offset && mol_idx < st->count) {
         const uint32_t beg = st->offset[mol_idx];
-        mol.count      = st->offset[mol_idx + 1] - beg;
-        mol.atom_idx   = st->atom_idx + beg;
-        mol.parent_idx = st->parent_idx + beg;
+        mol.count = st->offset[mol_idx + 1] - beg;
+        if (md_molecule_data_compact(st)) {
+            const uint32_t loc = st->local_offset[st->structure_idx[mol_idx]];
+            mol.atom   = st->local_atom + loc;
+            mol.parent = st->local_parent + loc;
+            mol.base   = (int32_t)beg;
+        } else {
+            mol.atom   = st->atom_idx + beg;
+            mol.parent = st->parent_idx + beg;
+        }
     }
     return mol;
 }
@@ -560,16 +569,51 @@ void md_system_unwrap(md_system_state_t* state, const md_system_t* sys);
 // (md_molecule_infer).
 static inline int32_t md_system_molecule_atom_slot(const md_system_t* sys, size_t atom_idx) {
     MD_ASSERT(sys);
-    MD_ASSERT(sys->molecule.atom_slot);
-    return sys->molecule.atom_slot[atom_idx];
+    const md_molecule_data_t* st = &sys->molecule;
+    if (md_molecule_data_compact(st)) {
+        const size_t m = md_offset_range_find(st->offset, st->count, atom_idx);
+        return (int32_t)st->offset[m] + st->local_slot[st->local_offset[st->structure_idx[m]] + (atom_idx - st->offset[m])];
+    }
+    MD_ASSERT(st->atom_slot);
+    return st->atom_slot[atom_idx];
+}
+
+// The atom of the slot (md_molecule_data_t::atom_idx, of either form). Requires the molecules (md_molecule_infer).
+static inline int32_t md_system_molecule_slot_atom(const md_system_t* sys, size_t slot) {
+    MD_ASSERT(sys);
+    const md_molecule_data_t* st = &sys->molecule;
+    if (md_molecule_data_compact(st)) {
+        const size_t m = md_offset_range_find(st->offset, st->count, slot);
+        return (int32_t)st->offset[m] + st->local_atom[st->local_offset[st->structure_idx[m]] + (slot - st->offset[m])];
+    }
+    MD_ASSERT(st->atom_idx);
+    return st->atom_idx[slot];
+}
+
+// The atom the atom of the slot was reached from (md_molecule_data_t::parent_idx, of either form). Requires the molecules.
+static inline int32_t md_system_molecule_slot_parent(const md_system_t* sys, size_t slot) {
+    MD_ASSERT(sys);
+    const md_molecule_data_t* st = &sys->molecule;
+    if (md_molecule_data_compact(st)) {
+        const size_t m = md_offset_range_find(st->offset, st->count, slot);
+        return (int32_t)st->offset[m] + st->local_parent[st->local_offset[st->structure_idx[m]] + (slot - st->offset[m])];
+    }
+    MD_ASSERT(st->parent_idx);
+    return st->parent_idx[slot];
 }
 
 // The atom the atom was reached from in the tree of its molecule; a root is its own parent. Requires the molecules
 // (md_molecule_infer).
 static inline int32_t md_system_molecule_atom_parent(const md_system_t* sys, size_t atom_idx) {
     MD_ASSERT(sys);
-    MD_ASSERT(sys->molecule.atom_slot);
-    return sys->molecule.parent_idx[sys->molecule.atom_slot[atom_idx]];
+    const md_molecule_data_t* st = &sys->molecule;
+    if (md_molecule_data_compact(st)) {
+        const size_t m = md_offset_range_find(st->offset, st->count, atom_idx);
+        const uint32_t loc = st->local_offset[st->structure_idx[m]];
+        return (int32_t)st->offset[m] + st->local_parent[loc + st->local_slot[loc + (atom_idx - st->offset[m])]];
+    }
+    MD_ASSERT(st->atom_slot);
+    return st->parent_idx[st->atom_slot[atom_idx]];
 }
 
 // The kind of the residue which holds the atom, MD_RESIDUE_KIND_OTHER when it is in none.

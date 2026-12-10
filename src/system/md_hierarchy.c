@@ -734,7 +734,7 @@ static void molecule_type_name(char* buf, size_t cap, const md_system_t* sys, co
 
     uint32_t count[MD_Z_Count] = {0};
     for (size_t i = 0; i < mol->count; ++i) {
-        const md_atomic_number_t z = md_atom_atomic_number(&sys->atom, (size_t)mol->atom_idx[i]);
+        const md_atomic_number_t z = md_atom_atomic_number(&sys->atom, (size_t)md_molecule_atom(mol, i));
         if (z < MD_Z_Count) count[z] += 1;
     }
     const md_atomic_number_t first[2] = {MD_Z_C, MD_Z_H};
@@ -852,17 +852,17 @@ static void infer_molecule_types(md_molecule_data_t* mol, const md_system_t* sys
 
     for (size_t m = 0; m < mol->count; ++m) {
         md_molecule_t molecule = {0};
-        molecule.count      = mol->offset[m + 1] - mol->offset[m];
-        molecule.atom_idx   = mol->atom_idx + mol->offset[m];
-        molecule.parent_idx = mol->parent_idx + mol->offset[m];
+        molecule.count  = mol->offset[m + 1] - mol->offset[m];
+        molecule.atom   = mol->atom_idx + mol->offset[m];
+        molecule.parent = mol->parent_idx + mol->offset[m];
 
         // All of one instance of a given type
         md_molecule_type_idx_t type = -1;
         if (sys->instance.mol_type_idx && molecule.count > 0) {
             int32_t lo = INT32_MAX, hi = -1;
             for (size_t i = 0; i < molecule.count; ++i) {
-                lo = MD_MIN(lo, molecule.atom_idx[i]);
-                hi = MD_MAX(hi, molecule.atom_idx[i]);
+                lo = MD_MIN(lo, md_molecule_atom(&molecule, i));
+                hi = MD_MAX(hi, md_molecule_atom(&molecule, i));
             }
             const md_instance_idx_t inst = md_system_instance_find_by_atom_idx(sys, (size_t)lo);
             if (inst >= 0) {
@@ -1002,7 +1002,7 @@ uint64_t md_system_molecule_structure_hash(const md_system_t* sys) {
 bool md_system_molecule_structures_valid(md_system_t* sys) {
     MD_ASSERT(sys);
     md_molecule_data_t* mol = &sys->molecule;
-    if (!mol->structure_idx || mol->count == 0 || md_array_size(mol->atom_slot) != sys->atom.count) return false;
+    if (!mol->structure_idx || mol->count == 0 || (!md_molecule_data_compact(mol) && md_array_size(mol->atom_slot) != sys->atom.count)) return false;
     if (mol->topology_version && mol->topology_version == sys->topology_version) return true;
     if (md_system_molecule_structure_hash(sys) != mol->structure_hash) return false;
     mol->topology_version = sys->topology_version;
@@ -1051,11 +1051,96 @@ void md_molecule_data_free(md_molecule_data_t* mol, md_allocator_i* alloc) {
     md_array_free(mol->atom_idx, alloc);
     md_array_free(mol->parent_idx, alloc);
     md_array_free(mol->atom_slot, alloc);
+    md_array_free(mol->local_offset, alloc);
+    md_array_free(mol->local_atom, alloc);
+    md_array_free(mol->local_parent, alloc);
+    md_array_free(mol->local_slot, alloc);
     md_array_free(mol->type_idx, alloc);
     md_molecule_type_data_free(&mol->type, alloc);
     md_array_free(mol->structure_idx, alloc);
     md_array_free(mol->structure_ref, alloc);
     md_memset(mol, 0, sizeof(*mol));
+}
+
+// Whether every molecule is a run of atoms, slot by slot the tree of its structure's reference local to its first atom
+// (md_molecule_data_t, COMPACT): then that tree is all there is to keep of it
+static bool molecules_compactable(const md_molecule_data_t* mol) {
+    if (!mol->structure_idx || !mol->structure_ref || !mol->count) return false;
+    for (size_t m = 0; m < mol->count; ++m) {
+        const uint32_t beg = mol->offset[m], n = mol->offset[m + 1] - beg;
+        const int32_t r = mol->structure_ref[mol->structure_idx[m]];
+        const uint32_t rb = mol->offset[r];
+        if (mol->offset[r + 1] - rb != n) return false;
+        for (uint32_t k = 0; k < n; ++k) {
+            const int32_t a = mol->atom_idx[beg + k] - (int32_t)beg, p = mol->parent_idx[beg + k] - (int32_t)beg;
+            if (a < 0 || (uint32_t)a >= n || p < 0 || (uint32_t)p >= n) return false;
+            if (a != mol->atom_idx[rb + k] - (int32_t)rb || p != mol->parent_idx[rb + k] - (int32_t)rb) return false;
+        }
+    }
+    return true;
+}
+
+// What the system keeps of the molecules out, whose explicit arrays are in temporary memory: the trees of their
+// structures where they are compact, else the arrays, in alloc
+static void molecules_keep(md_molecule_data_t* out, size_t atom_count, md_allocator_i* alloc) {
+    int32_t* atom_idx = out->atom_idx, *parent_idx = out->parent_idx, *atom_slot = out->atom_slot;
+    out->atom_idx = out->parent_idx = out->atom_slot = NULL;
+    const md_molecule_data_t tmp = { .count = out->count, .offset = out->offset, .atom_idx = atom_idx, .parent_idx = parent_idx,
+                                     .structure_idx = out->structure_idx, .structure_ref = out->structure_ref };
+    if (molecules_compactable(&tmp)) {
+        const size_t S = out->structure_count;
+        md_array_resize(out->local_offset, S + 1, alloc);
+        out->local_offset[0] = 0;
+        for (size_t t = 0; t < S; ++t) {
+            const int32_t r = out->structure_ref[t];
+            out->local_offset[t + 1] = out->local_offset[t] + (out->offset[r + 1] - out->offset[r]);
+        }
+        const size_t L = out->local_offset[S];
+        md_array_resize(out->local_atom, MD_MAX(L, 1), alloc);
+        md_array_resize(out->local_parent, MD_MAX(L, 1), alloc);
+        md_array_resize(out->local_slot, MD_MAX(L, 1), alloc);
+        for (size_t t = 0; t < S; ++t) {
+            const int32_t r = out->structure_ref[t];
+            const uint32_t rb = out->offset[r], n = out->offset[r + 1] - rb, loc = out->local_offset[t];
+            for (uint32_t k = 0; k < n; ++k) {
+                const int32_t a = atom_idx[rb + k] - (int32_t)rb;
+                out->local_atom[loc + k]   = a;
+                out->local_parent[loc + k] = parent_idx[rb + k] - (int32_t)rb;
+                out->local_slot[loc + (uint32_t)a] = (int32_t)k;
+            }
+        }
+        return;
+    }
+    md_array_push_array(out->atom_idx,   atom_idx,   atom_count, alloc);
+    md_array_push_array(out->parent_idx, parent_idx, atom_count, alloc);
+    md_array_push_array(out->atom_slot,  atom_slot,  atom_count, alloc);
+}
+
+void md_molecule_data_expand(const md_molecule_data_t* mol, size_t atom_count, const int32_t** out_atom_idx, const int32_t** out_parent_idx,
+                             const int32_t** out_atom_slot, md_allocator_i* alloc) {
+    MD_ASSERT(mol);
+    if (!md_molecule_data_compact(mol)) {
+        if (out_atom_idx)   *out_atom_idx   = mol->atom_idx;
+        if (out_parent_idx) *out_parent_idx = mol->parent_idx;
+        if (out_atom_slot)  *out_atom_slot  = mol->atom_slot;
+        return;
+    }
+    MD_ASSERT(alloc);
+    int32_t* atom_idx   = out_atom_idx   ? md_alloc(alloc, sizeof(int32_t) * MD_MAX(atom_count, 1)) : NULL;
+    int32_t* parent_idx = out_parent_idx ? md_alloc(alloc, sizeof(int32_t) * MD_MAX(atom_count, 1)) : NULL;
+    int32_t* atom_slot  = out_atom_slot  ? md_alloc(alloc, sizeof(int32_t) * MD_MAX(atom_count, 1)) : NULL;
+    for (size_t m = 0; m < mol->count; ++m) {
+        const uint32_t beg = mol->offset[m], n = mol->offset[m + 1] - beg, loc = mol->local_offset[mol->structure_idx[m]];
+        for (uint32_t k = 0; k < n; ++k) {
+            const int32_t a = (int32_t)beg + mol->local_atom[loc + k];
+            if (atom_idx)   atom_idx[beg + k] = a;
+            if (parent_idx) parent_idx[beg + k] = (int32_t)beg + mol->local_parent[loc + k];
+            if (atom_slot)  atom_slot[a] = (int32_t)(beg + k);
+        }
+    }
+    if (out_atom_idx)   *out_atom_idx   = atom_idx;
+    if (out_parent_idx) *out_parent_idx = parent_idx;
+    if (out_atom_slot)  *out_atom_slot  = atom_slot;
 }
 
 bool md_molecule_infer(md_molecule_data_t* out, const md_system_t* sys, md_allocator_i* alloc) {
@@ -1073,9 +1158,10 @@ bool md_molecule_infer(md_molecule_data_t* out, const md_system_t* sys, md_alloc
     // Reverse map from atom to slot, one entry per atom in the system. Every atom is in one molecule: the slots are as
     // many as the atoms, and made at once rather than grown (the system's allocator is often an arena, which keeps
     // what a growing array leaves behind). The molecules are at most as many: their offsets are copied out at the end.
-    md_array_resize(out->atom_slot, atom_count, alloc);
-    md_array_resize(out->atom_idx, atom_count, alloc);
-    md_array_resize(out->parent_idx, atom_count, alloc);
+    // In temporary memory: what the system keeps of them is made at the end, compact where it can be (molecules_keep)
+    out->atom_slot  = md_temp_alloc_array(temp, int32_t, MD_MAX(atom_count, 1));
+    out->atom_idx   = md_temp_alloc_array(temp, int32_t, MD_MAX(atom_count, 1));
+    out->parent_idx = md_temp_alloc_array(temp, int32_t, MD_MAX(atom_count, 1));
     uint32_t* offset = md_temp_alloc_array(temp, uint32_t, atom_count + 1);
 
     // Which atoms have been assigned to a molecule. Persists across components.
@@ -1156,6 +1242,7 @@ bool md_molecule_infer(md_molecule_data_t* out, const md_system_t* sys, md_alloc
     if (!offset || !visited || !sweep_visited || !component || !sweep || !pred || (atom_count && !out->atom_slot) ||
         (structures && (!res_of || !mol_of || !pos || !prev || !slot_src || !parent_src || !structure_of))) {
         MD_LOG_ERROR("Molecules: not enough temporary memory for %zu atoms", atom_count);
+        out->atom_slot = out->atom_idx = out->parent_idx = NULL;
         md_temp_end(temp);
         md_molecule_data_free(out, alloc);
         return false;
@@ -1264,9 +1351,9 @@ bool md_molecule_infer(md_molecule_data_t* out, const md_system_t* sys, md_alloc
         out->structure_hash = md_system_molecule_structure_hash(sys);
     }
 
-    md_temp_end(temp);
-
     infer_molecule_types(out, sys, alloc);
+    molecules_keep(out, atom_count, alloc);
+    md_temp_end(temp);
     return true;
 }
 

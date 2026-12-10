@@ -54,6 +54,10 @@ static void molecule_data_copy(md_molecule_data_t* dst, const md_molecule_data_t
     COPY_INTO(dst->atom_idx,   src->atom_idx,   alloc);
     COPY_INTO(dst->parent_idx, src->parent_idx, alloc);
     COPY_INTO(dst->atom_slot,  src->atom_slot,  alloc);
+    COPY_INTO(dst->local_offset, src->local_offset, alloc);
+    COPY_INTO(dst->local_atom,   src->local_atom,   alloc);
+    COPY_INTO(dst->local_parent, src->local_parent, alloc);
+    COPY_INTO(dst->local_slot,   src->local_slot,   alloc);
     COPY_INTO(dst->type_idx,   src->type_idx,   alloc);
     for (size_t t = 0; t < src->type.count; ++t) md_molecule_type_data_push(&dst->type, src->type.name[t], src->type.flags[t], alloc);
     COPY_INTO(dst->structure_idx, src->structure_idx, alloc);

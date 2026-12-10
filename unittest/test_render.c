@@ -9437,7 +9437,7 @@ static int32_t* molecule_of_atoms(const md_system_t* sys) {
     int32_t* mol = malloc((sys->atom.count + 1) * sizeof(int32_t));
     for (size_t i = 0; i < sys->atom.count; ++i) mol[i] = -1;
     for (size_t m = 0; m < sys->molecule.count; ++m)
-        for (uint32_t k = sys->molecule.offset[m]; k < sys->molecule.offset[m + 1]; ++k) mol[sys->molecule.atom_idx[k]] = (int32_t)m;
+        for (uint32_t k = sys->molecule.offset[m]; k < sys->molecule.offset[m + 1]; ++k) mol[md_system_molecule_slot_atom(sys, k)] = (int32_t)m;
     return mol;
 }
 
@@ -9477,7 +9477,7 @@ static int check_topo_image(const md_system_t* sys, const md_render_mol_topo_t* 
             if (dynamic && mol[a] >= 0) {
                 uint32_t mb = sys->molecule.offset[mol[a]], me = sys->molecule.offset[mol[a] + 1];
                 uint32_t rest[MD_RENDER_MOL_SMALL], nr = 0;
-                for (uint32_t j = mb; j < me; ++j) if (RES((uint32_t)sys->molecule.atom_idx[j])) rest[nr++] = (uint32_t)sys->molecule.atom_idx[j];
+                for (uint32_t j = mb; j < me; ++j) if (RES((uint32_t)md_system_molecule_slot_atom(sys, j))) rest[nr++] = (uint32_t)md_system_molecule_slot_atom(sys, j);
                 if (nr && rest[0] == a) {
                     if (k + nr > coff[c + 1]) FAIL("molecule %d split by cluster %u", mol[a], c);
                     for (uint32_t j = 1; j < nr; ++j) if (order[k + j] != rest[j]) { FAIL("molecule %d not contiguous", mol[a]); break; }
@@ -10556,8 +10556,8 @@ UTEST(render, mol_clusters_follow_the_solvent) {
         uint32_t sk = M->offset[k + 1] - M->offset[k], sj = M->offset[j + 1] - M->offset[j];
         if (sk != sj || sk > MD_RENDER_MOL_SMALL) continue;
         for (uint32_t s = 0; s < sk; ++s) {
-            float* a = xyz + 3 * M->atom_idx[M->offset[k] + s];
-            float* b = xyz + 3 * M->atom_idx[M->offset[j] + s];
+            float* a = xyz + 3 * md_system_molecule_slot_atom(&sys, M->offset[k] + s);
+            float* b = xyz + 3 * md_system_molecule_slot_atom(&sys, M->offset[j] + s);
             for (int d = 0; d < 3; ++d) { float t = a[d]; a[d] = b[d]; b[d] = t; }
         }
     }
@@ -10750,7 +10750,7 @@ static md_bitmask_t make_resident(const md_system_t* sys, bool partial) {
         if (small) w++;
         for (uint32_t k = b; k < e; ++k) {
             bool keep = !partial || !small || w % 3 == 0 || (w % 5 == 0 && k == b);
-            if (keep) md_bitmask_set_bit(&mask, (uint32_t)M->atom_idx[k]);
+            if (keep) md_bitmask_set_bit(&mask, (uint32_t)md_system_molecule_slot_atom(sys, k));
         }
     }
     return mask;
@@ -10819,8 +10819,8 @@ static void frames_case(int* utest_result, bool partial) {
         uint32_t sk = M->offset[k + 1] - M->offset[k], sj = M->offset[j + 1] - M->offset[j];
         if (sk != sj || sk > MD_RENDER_MOL_SMALL) continue;
         for (uint32_t q = 0; q < sk; ++q) {
-            float* a = xyz + 3 * M->atom_idx[M->offset[k] + q];
-            float* b = xyz + 3 * M->atom_idx[M->offset[j] + q];
+            float* a = xyz + 3 * md_system_molecule_slot_atom(&sys, M->offset[k] + q);
+            float* b = xyz + 3 * md_system_molecule_slot_atom(&sys, M->offset[j] + q);
             for (int d = 0; d < 3; ++d) { float t = a[d]; a[d] = b[d]; b[d] = t; }
         }
     }
@@ -11080,7 +11080,7 @@ UTEST(render, mol_velocity_derived) {
         const uint32_t sz = M->offset[m + 1] - M->offset[m];
         if (sz > MD_RENDER_MOL_SMALL || m % 5) continue;
         for (uint32_t s = M->offset[m]; s < M->offset[m + 1]; ++s) {
-            float* x = x1 + 3 * M->atom_idx[s];
+            float* x = x1 + 3 * md_system_molecule_slot_atom(&sys, s);
             for (int k = 0; k < 3; ++k) x[k] += cell[k] - cell[3 + k];
         }
         jumped++;
@@ -11163,8 +11163,8 @@ UTEST(render, mol_bonds_across_the_cell) {
             const uint32_t a = sys.bond.pairs[i].idx[0], b = sys.bond.pairs[i].idx[1];
             bool in_a = false, in_b = false;
             for (uint32_t s = sys.molecule.offset[m]; s < sys.molecule.offset[m + 1]; ++s) {
-                in_a |= sys.molecule.atom_idx[s] == a;
-                in_b |= sys.molecule.atom_idx[s] == b;
+                in_a |= md_system_molecule_slot_atom(&sys, s) == a;
+                in_b |= md_system_molecule_slot_atom(&sys, s) == b;
             }
             if (in_a && in_b) { o = (int32_t)a; h = (int32_t)b; bond = (int32_t)i; break; }
         }
@@ -11183,9 +11183,9 @@ UTEST(render, mol_bonds_across_the_cell) {
     uint32_t* vis = calloc((n + 31) / 32, 4);
     for (size_t m = 0; m < sys.molecule.count; ++m) {
         bool ours = false;
-        for (uint32_t s = sys.molecule.offset[m]; s < sys.molecule.offset[m + 1]; ++s) ours |= sys.molecule.atom_idx[s] == (uint32_t)o;
+        for (uint32_t s = sys.molecule.offset[m]; s < sys.molecule.offset[m + 1]; ++s) ours |= md_system_molecule_slot_atom(&sys, s) == (uint32_t)o;
         if (!ours) continue;
-        for (uint32_t s = sys.molecule.offset[m]; s < sys.molecule.offset[m + 1]; ++s) vis[sys.molecule.atom_idx[s] >> 5] |= 1u << (sys.molecule.atom_idx[s] & 31);
+        for (uint32_t s = sys.molecule.offset[m]; s < sys.molecule.offset[m + 1]; ++s) vis[md_system_molecule_slot_atom(&sys, s) >> 5] |= 1u << (md_system_molecule_slot_atom(&sys, s) & 31);
     }
 
     md_temp_scope_t temp = md_temp_begin();
@@ -11341,7 +11341,7 @@ UTEST(render, mol_pairs_draw_what_bonds_draw) {
             const md_molecule_data_t* M = &sys.molecule;
             for (size_t m = 0; m < M->count; ++m) {
                 if (M->offset[m + 1] - M->offset[m] > MD_RENDER_MOL_SMALL || m % 5) continue;
-                for (uint32_t s = M->offset[m]; s < M->offset[m + 1]; ++s) for (int k = 0; k < 3; ++k) x[3 * M->atom_idx[s] + k] += cell[k];
+                for (uint32_t s = M->offset[m]; s < M->offset[m + 1]; ++s) for (int k = 0; k < 3; ++k) x[3 * md_system_molecule_slot_atom(&sys, s) + k] += cell[k];
             }
             md_gpu_upload(fx.gfx, P, x, (size_t)n * 12);
         }
@@ -11556,7 +11556,7 @@ UTEST(render, mol_frame_bonds_draw_the_system) {
             const md_molecule_data_t* M = &sys.molecule;
             for (size_t m = 0; m < M->count; ++m) {
                 if (M->offset[m + 1] - M->offset[m] > MD_RENDER_MOL_SMALL || m % 5) continue;
-                for (uint32_t q = M->offset[m]; q < M->offset[m + 1]; ++q) for (int k = 0; k < 3; ++k) x[3 * M->atom_idx[q] + k] += cell[k];
+                for (uint32_t q = M->offset[m]; q < M->offset[m + 1]; ++q) for (int k = 0; k < 3; ++k) x[3 * md_system_molecule_slot_atom(&sys, q) + k] += cell[k];
             }
             md_gpu_upload(fx.gfx, P, x, (size_t)n * 12);
         }
@@ -12498,7 +12498,7 @@ UTEST(render, mol_derived_points) {
         const md_atom_idx_t* at = md_lipid_head_atoms(&sys.lipid, h);
         int32_t m = -1;
         for (size_t k = 0; k < sys.molecule.count && m < 0; ++k) {
-            for (uint32_t j = sys.molecule.offset[k]; j < sys.molecule.offset[k + 1]; ++j) if (sys.molecule.atom_idx[j] == at[0]) m = (int32_t)k;
+            for (uint32_t j = sys.molecule.offset[k]; j < sys.molecule.offset[k + 1]; ++j) if (md_system_molecule_slot_atom(&sys, j) == at[0]) m = (int32_t)k;
         }
         if (m >= 0 && sys.molecule.offset[m + 1] - sys.molecule.offset[m] <= MD_RENDER_MOL_SMALL) small_heads++;
     }

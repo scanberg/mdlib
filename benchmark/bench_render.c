@@ -232,7 +232,7 @@ static void pack_morton(packer_t* p, const sys_info_t* si, const md_float3_t* xy
         uint32_t b = m->offset[k], e = m->offset[k + 1];
         if (e - b <= si->small_max) {
             units[nu].begin = na; units[nu].count = e - b;
-            for (uint32_t s = b; s < e; ++s) ua[na++] = (uint32_t)m->atom_idx[s];
+            for (uint32_t s = b; s < e; ++s) ua[na++] = (uint32_t)md_system_molecule_slot_atom(sys, s);
             nu++;
         }
     }
@@ -324,7 +324,7 @@ static void build_grid(clusters_t* c, const sys_info_t* si, uint32_t S, const md
     for (size_t k = 0, u = 0; k < m->count; ++k) {
         uint32_t b = m->offset[k], e = m->offset[k + 1];
         if (e - b > si->small_max) continue;
-        for (uint32_t s2 = b; s2 < e; ++s2) ua[s2 - b] = (uint32_t)m->atom_idx[s2];
+        for (uint32_t s2 = b; s2 < e; ++s2) ua[s2 - b] = (uint32_t)md_system_molecule_slot_atom(sys, s2);
         unit_centroid(cen + 3 * u, xyz, ua, e - b, cell);
         for (int j = 0; j < 3; ++j) { if (cen[3 * u + j] < lo[j]) lo[j] = cen[3 * u + j]; if (cen[3 * u + j] > hi[j]) hi[j] = cen[3 * u + j]; }
         mol[u++] = (uint32_t)k;
@@ -349,7 +349,7 @@ static void build_grid(clusters_t* c, const sys_info_t* si, uint32_t S, const md
     for (size_t ci = 0; ci < ncell; ++ci) {
         for (uint32_t j = cnt[ci]; j < cnt[ci + 1]; ++j) {
             uint32_t k = mol[order[j]], b = m->offset[k], e = m->offset[k + 1];
-            for (uint32_t s2 = b; s2 < e; ++s2) ua[s2 - b] = (uint32_t)m->atom_idx[s2];
+            for (uint32_t s2 = b; s2 < e; ++s2) ua[s2 - b] = (uint32_t)md_system_molecule_slot_atom(sys, s2);
             pack_unit(&p, ua, e - b);
         }
         pack_close(&p);
@@ -465,7 +465,7 @@ static int run_clusters(int argc, char** argv) {
     for (size_t k = 0; k < sys.molecule.count; ++k) {
         uint32_t b = sys.molecule.offset[k], e = sys.molecule.offset[k + 1];
         si.mol_size[k] = e - b;
-        for (uint32_t s = b; s < e; ++s) si.mol_of_atom[sys.molecule.atom_idx[s]] = (int32_t)k;
+        for (uint32_t s = b; s < e; ++s) si.mol_of_atom[md_system_molecule_slot_atom(&sys, s)] = (int32_t)k;
         if (e - b <= si.small_max) small_atoms += e - b;
     }
 

@@ -974,8 +974,14 @@ UTEST(bonds, threads_molecules) {
         const md_molecule_data_t* m = &sys.molecule;
         ASSERT_EQ(rm->count, m->count);
         EXPECT_EQ(0, memcmp(rm->offset, m->offset, (rm->count + 1) * sizeof(*rm->offset)));
-        EXPECT_EQ(0, memcmp(rm->atom_idx, m->atom_idx, ref.atom.count * sizeof(*rm->atom_idx)));
-        EXPECT_EQ(0, memcmp(rm->parent_idx, m->parent_idx, ref.atom.count * sizeof(*rm->parent_idx)));
+        {
+            // Of either form (md_molecule_data_t, COMPACT): as arrays
+            const int32_t *ra = NULL, *rp = NULL, *ma = NULL, *mp = NULL;
+            md_molecule_data_expand(rm, ref.atom.count, &ra, &rp, NULL, a);
+            md_molecule_data_expand(m, sys.atom.count, &ma, &mp, NULL, a);
+            EXPECT_EQ(0, memcmp(ra, ma, ref.atom.count * sizeof(int32_t)));
+            EXPECT_EQ(0, memcmp(rp, mp, ref.atom.count * sizeof(int32_t)));
+        }
         EXPECT_EQ(rm->structure_count, m->structure_count);
         EXPECT_EQ(0, memcmp(rm->structure_idx, m->structure_idx, rm->count * sizeof(*rm->structure_idx)));
         EXPECT_TRUE(md_system_molecule_structures_valid(&sys));

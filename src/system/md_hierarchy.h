@@ -276,11 +276,18 @@ typedef struct md_part_data_t {
 // hierarchy instead (md_molecule_infer).
 // It also holds the iteration order of atoms and parent-child relationships for traversing the molecule as a tree,
 // which is what unwrapping uses (md_system_molecule).
+// Its atoms are atom[k] + base and the atom each was reached from parent[k] + base (md_molecule_atom,
+// md_molecule_parent): base is the molecule's first atom where its tree is its structure's, held once (COMPACT, below),
+// else 0 and the indices are the system's.
 typedef struct md_molecule_t {
-    const int32_t* atom_idx;
-    const int32_t* parent_idx;
+    const int32_t* atom;
+    const int32_t* parent;
     size_t   count;
+    int32_t  base;
 } md_molecule_t;
+
+static inline int32_t md_molecule_atom(const md_molecule_t* mol, size_t k) { return mol->atom[k] + mol->base; }
+static inline int32_t md_molecule_parent(const md_molecule_t* mol, size_t k) { return mol->parent[k] + mol->base; }
 
 // The molecules of a system, stored contiguously: offset indexes the atom_idx and parent_idx arrays for each molecule,
 // from which a single one (md_molecule_t) is read with md_system_molecule.
@@ -335,12 +342,24 @@ typedef struct md_molecule_t {
 // A system without bonds has them too (of the particle types and residues); one whose bonds have no connectivity for every
 // atom has none (structure_idx NULL).
 // They are of the system as it was when inferred: md_system_molecule_structures_valid tells whether they still are.
+// COMPACT. Where every molecule is a run of atoms, its slots in the order of its structure's reference (atom by atom the
+// same tree, local to the first atom: every system measured so far), the trees are held once per structure and
+// atom_idx, parent_idx and atom_slot are NULL: the slots of molecule m are its atoms [offset[m], offset[m + 1]), its
+// tree that of its structure s, local_atom[local_offset[s] + k] + offset[m] the atom of its slot offset[m] + k. A
+// system is 12 bytes an atom lighter so. Read the molecules through md_system_molecule and the md_system_molecule_*
+// accessors, which serve both forms; what needs the explicit arrays makes them (md_molecule_data_expand).
 typedef struct md_molecule_data_t {
     size_t count;
-    uint32_t* offset;    // [count + 1] The slots of molecule m: [offset[m], offset[m + 1])
-    int32_t* atom_idx;   // [slot] -> global atom index
-    int32_t* parent_idx; // [slot] -> global atom index of the atom it was reached from (a root is its own parent)
-    int32_t* atom_slot;  // [global atom index] -> slot. Length is the system atom count
+    uint32_t* offset;    // [count + 1] The slots of molecule m: [offset[m], offset[m + 1]); compact, also its atoms
+    int32_t* atom_idx;   // [slot] -> global atom index; NULL compact
+    int32_t* parent_idx; // [slot] -> global atom index of the atom it was reached from (a root is its own parent); NULL compact
+    int32_t* atom_slot;  // [global atom index] -> slot. Length is the system atom count; NULL compact
+
+    // Compact: the tree of each structure, local to the first atom of a molecule of it
+    uint32_t* local_offset;  // [structure_count + 1] The local slots of structure s: [local_offset[s], local_offset[s + 1])
+    int32_t*  local_atom;    // [local slot] -> local atom (atom - the molecule's first)
+    int32_t*  local_parent;  // [local slot] -> local atom it was reached from
+    int32_t*  local_slot;    // [local_offset[s] + local atom] -> its slot, local to the molecule's first
 
     md_molecule_type_idx_t* type_idx;   // [count]
     md_molecule_type_data_t type;
@@ -495,6 +514,15 @@ bool md_system_molecule_structures_valid(struct md_system_t* sys);
 void md_chain_data_free(md_chain_data_t* chain, md_allocator_i* alloc);
 void md_part_data_free(md_part_data_t* part, md_allocator_i* alloc);
 void md_molecule_data_free(md_molecule_data_t* mol, md_allocator_i* alloc);
+
+// Whether the molecules are held compact (md_molecule_data_t, COMPACT)
+static inline bool md_molecule_data_compact(const md_molecule_data_t* mol) { return mol->local_atom != NULL && mol->atom_idx == NULL; }
+
+// The explicit arrays of the molecules, of either form: atom_idx and parent_idx [slot], atom_slot [atom] (any of the
+// outputs may be NULL to skip it), of the molecules' own when not compact, else made in alloc. atom_count is the system's.
+// For what reads the molecules as arrays (a pass over all of them, matching): a pass by molecule reads md_system_molecule.
+void md_molecule_data_expand(const md_molecule_data_t* mol, size_t atom_count, const int32_t** atom_idx, const int32_t** parent_idx,
+                             const int32_t** atom_slot, md_allocator_i* alloc);
 
 // ### RESIDUE TYPES AND INSTANCES, IN PLACE ###
 

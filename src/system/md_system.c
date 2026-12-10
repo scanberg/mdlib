@@ -576,7 +576,7 @@ void md_system_unwrap(md_system_state_t* state, const md_system_t* sys) {
     MD_ASSERT(sys);
     for (size_t i = 0; i < sys->molecule.count; ++i) {
         const md_molecule_t mol = md_system_molecule(sys, i);
-        md_geom_unwrap((float*)state->xyz, sizeof(md_float3_t), mol.atom_idx, mol.parent_idx, mol.count, &state->unitcell);
+        md_geom_unwrap((float*)(state->xyz + mol.base), sizeof(md_float3_t), mol.atom, mol.parent, mol.count, &state->unitcell);
     }
 }
 

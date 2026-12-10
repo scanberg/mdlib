@@ -138,7 +138,7 @@ static void expect_valid_system(int* utest_result, const char* file, int line, c
                 inferred |= f;
             }
         }
-        if (sys->molecule.count && sys->molecule.atom_slot) {
+        if (sys->molecule.count && (sys->molecule.atom_slot || md_molecule_data_compact(&sys->molecule))) {
             for (size_t p = 0; p < sys->part.count; ++p) {
                 const md_urange_t r = md_system_part_atom_range(sys, p);
                 if (r.beg >= r.end) continue;
@@ -209,9 +209,11 @@ static void expect_valid_system(int* utest_result, const char* file, int line, c
         if (md_array_size(sys->molecule.offset) != sys->molecule.count + 1) {
             FAIL("structure.offset holds %zu entries, expected count+1 = %zu",
                  md_array_size(sys->molecule.offset), sys->molecule.count + 1);
-        } else if (sys->molecule.offset[sys->molecule.count] != md_array_size(sys->molecule.atom_idx)) {
+        } else if (!md_molecule_data_compact(&sys->molecule) && sys->molecule.offset[sys->molecule.count] != md_array_size(sys->molecule.atom_idx)) {
             FAIL("structure sentinel = %u, expected atom_idx length = %zu",
                  sys->molecule.offset[sys->molecule.count], md_array_size(sys->molecule.atom_idx));
+        } else if (md_molecule_data_compact(&sys->molecule) && sys->molecule.offset[sys->molecule.count] != sys->atom.count) {
+            FAIL("compact molecules: sentinel = %u, expected the atom count %zu", sys->molecule.offset[sys->molecule.count], sys->atom.count);
         }
     }
 
