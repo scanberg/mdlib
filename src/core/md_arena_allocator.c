@@ -11,7 +11,6 @@
 
 #define VM_MAGIC 0x87b716a78ccb2813
 #define VM_COMMIT_SIZE MD_MEGABYTES(1)
-#define VM_DECOMMIT_THRESHOLD MD_MEGABYTES(1)
 
 #define VALIDATE_AND_EXTRACT_ARENA(alloc) \
     MD_ASSERT(alloc); \
@@ -178,6 +177,7 @@ typedef struct vm_arena_t {
     size_t pos;
     size_t commit_pos;
     size_t align;
+    size_t retain;      // Committed memory kept when the position moves back (md_vm_arena_set_retain)
     uint64_t magic;
 } vm_arena_t;
 
@@ -208,17 +208,27 @@ static inline void* vm_push(vm_arena_t* arena, size_t size, size_t alignment) {
     return mem;
 }
 
+// Gives back what is committed past keep (rounded up to a commit block)
+static inline void vm_decommit_from(vm_arena_t* arena, size_t keep) {
+    keep = MD_ALIGN_TO(keep, VM_COMMIT_SIZE);
+    if (arena->commit_pos > keep) {
+        md_vm_decommit((char*)arena->base + keep, arena->commit_pos - keep);
+        arena->commit_pos = keep;
+    }
+}
+
+// Moving back keeps what was committed (the next push of as much costs nothing), up to the arena's retain limit:
+// what it grew to past that, and is no longer in use, goes back to the OS. Not a surplus smaller than
+// VM_RELEASE_MIN: a scope opened and ended in a loop, within one which holds more than the limit, would give back
+// and fault in its pages every time round.
+#define VM_RELEASE_MIN MD_MEGABYTES(64)
 static inline void vm_set_pos(vm_arena_t* arena, size_t pos) {
     MD_ASSERT(pos <= arena->pos);
     arena->pos = pos;
-#if 0
-    size_t decommit_pos = MD_ALIGN_TO(pos, VM_COMMIT_SIZE);
-    size_t over_commited = arena->commit_pos - decommit_pos;
-    if (decommit_pos > 0 && over_commited >= VM_DECOMMIT_THRESHOLD) {
-        md_vm_decommit((char*)arena->base + decommit_pos, over_commited);
-        arena->commit_pos -= over_commited;
+    const size_t keep = MD_MAX(pos, arena->retain);
+    if (arena->commit_pos > keep && arena->commit_pos - keep >= VM_RELEASE_MIN) {
+        vm_decommit_from(arena, keep);
     }
-#endif
 }
 
 static inline void vm_pop(vm_arena_t* arena, size_t size) {
@@ -289,6 +299,7 @@ struct md_allocator_i* md_vm_arena_create(size_t reservation_size) {
     arena->pos = MIN_VM_POS;
     arena->commit_pos = VM_COMMIT_SIZE;
     arena->align = DEFAULT_ALIGNMENT;
+    arena->retain = MD_VM_ARENA_RETAIN_DEFAULT;
     arena->magic = VM_MAGIC;
     md_allocator_i* alloc = (md_allocator_i*)((char*)base + sizeof(vm_arena_t));
     alloc->inst = (md_allocator_o*)arena;
@@ -362,11 +373,18 @@ size_t md_vm_arena_get_pos(struct md_allocator_i* alloc) {
 
 void md_vm_arena_trim(struct md_allocator_i* alloc) {
     VALIDATE_AND_EXTRACT_VM_ARENA(alloc)
-    const size_t keep = MD_ALIGN_TO(arena->pos, VM_COMMIT_SIZE);
-    if (arena->commit_pos > keep) {
-        md_vm_decommit((char*)arena->base + keep, arena->commit_pos - keep);
-        arena->commit_pos = keep;
-    }
+    vm_decommit_from(arena, arena->pos);
+}
+
+void md_vm_arena_set_retain(struct md_allocator_i* alloc, size_t bytes) {
+    VALIDATE_AND_EXTRACT_VM_ARENA(alloc)
+    arena->retain = bytes;
+    if (arena->commit_pos > bytes) vm_decommit_from(arena, MD_MAX(arena->pos, bytes));
+}
+
+size_t md_vm_arena_committed(struct md_allocator_i* alloc) {
+    VALIDATE_AND_EXTRACT_VM_ARENA(alloc)
+    return arena->commit_pos;
 }
 
 md_vm_arena_temp_t md_vm_arena_temp_begin(struct md_allocator_i* alloc) {

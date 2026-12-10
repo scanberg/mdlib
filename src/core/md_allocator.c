@@ -33,6 +33,7 @@ static md_thread_key_t g_arena_key;
 
 typedef struct thread_local_data_t{
     md_allocator_i* allocator[MD_TEMP_ALLOCATOR_COUNT];
+    uint64_t trim_epoch;    // The last md_temp_trim_all this thread answered
 #if MD_DEBUG
     md_temp_scope_t* scope_stack;
     size_t depth;
@@ -41,6 +42,9 @@ typedef struct thread_local_data_t{
 } thread_local_data_t;
 
 static MD_THREAD_LOCAL thread_local_data_t* _thread_local_data = NULL;
+
+// Bumped by md_temp_trim_all: a thread which has not trimmed since trims at its next md_temp_end
+static volatile uint64_t g_trim_epoch = 0;
 
 static thread_local_data_t* thread_local_data_get(void);
 
@@ -276,6 +280,13 @@ void md_temp_end(md_temp_scope_t temp) {
     thread_data->depth -= 1;
 #endif
     md_vm_arena_set_pos_back(temp.arena, temp.pos);
+    // Asked by md_temp_trim_all: this thread's arenas trimmed, here where it knows what of them is in use
+    const uint64_t epoch = md_atomic_load64(&g_trim_epoch);
+    thread_local_data_t* td = _thread_local_data;
+    if (td && td->trim_epoch != epoch) {
+        td->trim_epoch = epoch;
+        md_temp_trim();
+    }
 }
 
 md_temp_mark_t md_temp_mark(md_temp_scope_t temp) {
@@ -305,6 +316,12 @@ void md_temp_reset(md_temp_scope_t temp, md_temp_mark_t mark) {
     if (mark.pos <= md_vm_arena_get_pos(temp.arena)) {
         md_vm_arena_set_pos_back(temp.arena, mark.pos);
     }
+}
+
+void md_temp_trim_all(void) {
+    md_atomic_fetch_add64(&g_trim_epoch, 1);
+    md_temp_trim();
+    if (_thread_local_data) _thread_local_data->trim_epoch = md_atomic_load64(&g_trim_epoch);
 }
 
 void md_temp_trim(void) {

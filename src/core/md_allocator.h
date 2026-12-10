@@ -75,6 +75,12 @@ void md_temp_reset(md_temp_scope_t temp, md_temp_mark_t mark);
 // pool worker given a protein's orbitals - holds that much until it exits. For such a thread after such work.
 void md_temp_trim(void);
 
+// md_temp_trim for every thread: the calling thread's arenas now, every other thread's when it next ends a temporary
+// scope (md_temp_end), as only a thread knows what of its arenas is in use. A pool worker which is idle keeps what it
+// holds until it runs something; the retain limit (md_vm_arena_set_retain) bounds that. For after work that spread
+// over the pool - a load, an inference - which is not about to come again.
+void md_temp_trim_all(void);
+
 // Access the underlying allocator associated with the scope.
 struct md_allocator_i* md_temp_allocator(md_temp_scope_t temp);
 

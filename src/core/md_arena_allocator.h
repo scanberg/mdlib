@@ -60,6 +60,19 @@ size_t md_vm_arena_get_pos(struct md_allocator_i* vm_arena);
 // as much costs nothing), which an arena that once held a lot and is not about to again pays for in memory.
 void   md_vm_arena_trim(struct md_allocator_i* vm_arena);
 
+// The RETAIN LIMIT: what an arena keeps committed above its position when the position moves back (a pop, a reset, a
+// temporary scope ended). Up to it, what was committed stays, and the next push of as much costs no page faults; past
+// it, what is not in use goes back to the OS then and there. Arenas below it behave as if there were none. An arena
+// starts with MD_VM_ARENA_RETAIN_DEFAULT; SIZE_MAX keeps everything (only md_vm_arena_trim gives back), 0 keeps nothing.
+// Lowering it gives back at once what is committed past it and not in use.
+#ifndef MD_VM_ARENA_RETAIN_DEFAULT
+#define MD_VM_ARENA_RETAIN_DEFAULT ((size_t)256 << 20)
+#endif
+void   md_vm_arena_set_retain(struct md_allocator_i* vm_arena, size_t bytes);
+
+// What the arena has committed: in use, and kept
+size_t md_vm_arena_committed(struct md_allocator_i* vm_arena);
+
 // Convenience functions for storing the position upon begin and resetting to that position upon end
 md_vm_arena_temp_t md_vm_arena_temp_begin(struct md_allocator_i* vm_arena);
 void md_vm_arena_temp_end(md_vm_arena_temp_t temp);
