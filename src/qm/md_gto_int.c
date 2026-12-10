@@ -301,7 +301,12 @@ static const double gto_int_far_T[MD_GTO_INT_MAX_ORDER + 1] = { 14.2, 17.8, 20.9
 // opening distance is where the first term left out, at most this (see gto_int_far_field_build)
 #define GTO_INT_FAR_TOL        1.0e-5
 #define GTO_INT_FAR_MIN_ORDER  6
-#define GTO_INT_FAR_LEAF       32
+// Leaves of up to 256 members: as accurate as any (the error estimate decides where a node's multipoles
+// stand for it, whatever its size), and against leaves of 32 (protein.h5, 1152 atoms, def2-SV(P)) the band
+// of a surface 22% faster on a GTX 1060, points 31%, the CPU 37%, the tree built in half the time, with a
+// sixth of the nodes. 512 was 2% faster again on the 1060 but 8% slower on an M4 Pro; the cost model
+// (md_gto_int_charges_work_per_point) rose past 256 and does not predict this.
+#define GTO_INT_FAR_LEAF       256u
 #define GTO_INT_FAR_MAX_DEPTH  32
 #define GTO_INT_FAR_STACK      (GTO_INT_FAR_MAX_DEPTH * 8 + 8)
 

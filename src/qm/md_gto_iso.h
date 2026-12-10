@@ -256,6 +256,9 @@ void md_gto_iso_mesh_free(md_gto_iso_mesh_t* mesh);
 void md_gto_iso_gpu_initialize(md_gpu_device_t device);
 void md_gto_iso_gpu_shutdown(void);
 
+// The GPU extraction's revision (bumped with every change to its kernels or how they run), for benchmarks to print
+const char* md_gto_iso_gpu_revision(void);
+
 typedef struct md_gto_iso_gpu_set_t md_gto_iso_gpu_set_t;
 
 // A field may be given more than once (one density at several iso values): its copies share their
@@ -275,8 +278,9 @@ typedef struct md_gto_iso_gpu_set_t md_gto_iso_gpu_set_t;
 // A hint, as md_gto_iso_field_set_maxima_at_atoms: the density field's tiles on the device, made of the same density (for
 // one in tiles on the host, md_gto_gpu_dmat_upload of them), which a set of densities then takes rather than building
 // them from the field's functions, and builds its other densities into the same pattern (md_gto_gpu_dmat_create_like).
-// As the set's only matrix (the field alone, or at several iso values) they are read where they are, so that a density
-// is in device memory once however many sets show it; beside other densities they are copied into the set's own.
+// They are read where they are, alone or beside other densities, and so is their pattern (the others are built into
+// it, md_gto_gpu_dmat_create_like, which shares it): a density and its pattern are in device memory once however many
+// sets show it, and a set holds only the tiles it builds.
 // Taken where the tiles are of the set's basis, their pattern holds at the set's atom positions, and they were made for
 // the set's cutoff or a tighter one; else the set builds its own, as without. The dmat stays the caller's, and must
 // outlive every set made with it, its values unchanged (the set's bounds are made of them); complete on the set's stream

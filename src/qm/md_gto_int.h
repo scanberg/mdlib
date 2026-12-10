@@ -84,7 +84,7 @@ static inline uint32_t md_gto_int_num_hermite(uint32_t L) { return ((L + 1) * (L
 
 // Which far field this is, for benchmarks to print: bumped with every change to how it is built
 // or evaluated.
-#define MD_GTO_INT_FAR_FIELD_REVISION "r8 (order max(6, L), p r^2 >= 14.2-37.5 by the gaussian's order, a node opened until its first order left out is below 1e-5 au, leaves of 32; GPU: lists of up to 8192 per group of 64, points in Morton order as 4 spheres, dispatches of >= 256 groups, submitted every 4 dispatch budgets; jobs keep 8+ in flight, doubled when the GPU runs dry; Metal: 4096 command buffers a queue)"
+#define MD_GTO_INT_FAR_FIELD_REVISION "r10 (order max(6, L), p r^2 >= 14.2-37.5 by the gaussian's order, a node opened until its first order left out is below 1e-5 au, leaves of 256; GPU: lists of up to 8192 per group of 64, points in Morton order as 4 spheres, dispatches of >= 256 groups, submitted every 4 dispatch budgets; jobs keep 8+ in flight, doubled when the GPU runs dry; Metal: 4096 command buffers a queue)"
 
 // A node of the far field's octree (md_gto_int_charges_desc_t::far_field_theta). Its members are
 // item[item_begin, item_end): the gaussians and points inside its box. Its multipoles are about

@@ -1112,7 +1112,7 @@ typedef struct {
     uint32_t        num_mos;
     uint32_t        mo_mode;
     uint32_t        has_weights;
-    uint32_t        dm_pad;
+    uint32_t        dm_fmt;
     uint32_t        dm_nt;
     uint32_t        d_spin_offset;
     uint32_t        spin;
@@ -1281,19 +1281,83 @@ size_t md_gto_gpu_basis_num_atoms(md_gto_gpu_basis_t gb) {
 #define GTO_DMAT_NONE 0xFFFFFFFFu
 // The build's revision, reported by md_gto_gpu_dmat_info (the benchmark prints it, so a measurement says
 // which kernel it is of). Bump with every change to gto_dmat.slang or to how it is launched.
-#define GTO_DMAT_REVISION    "r3 (16 x 128 blocks on the GEMM core, 16 x 4 threads of 4 x 8)"
+#define GTO_DMAT_REVISION    "r5 (the tile pairs' index a table of every pair up to 65536 AOs, two levels past them; r4: two levels, blocks of 16 x 16 tiles: linear in the tiles kept, not nt^2; r3: 16 x 128 blocks on the GEMM core, 16 x 4 threads of 4 x 8)"
 
 struct md_gto_gpu_dmat {
     md_gto_dmat_t pat;                      // the pattern (md_gto_dmat_init), without host tiles
     uint32_t      num_ao, nt;               // of pat, for the kernels' arguments
     uint64_t      num_tiles, num_items;
+    uint64_t      map_words;                // the index (gto_dmat_index): nt^2, or nb^2 + 256 per kept block pair
+    uint32_t      map_format;               // GTO_DMAT_TABLE or GTO_DMAT_LEVELS
     md_gpu_addr_t tao, map, tiles, items, cols_buf;
     md_gpu_addr_t P, w;                     // the orbitals of md_gto_gpu_dmat_build, grown as needed
     size_t        P_cap, w_cap;             // floats
+    bool          pattern_shared;           // tao, map, items and cols_buf are another dmat's (md_gto_gpu_dmat_create_like)
 };
 
 // The device side of dm, whose pattern (dm->pat) is made: its tables uploaded on stream, its tiles zero. False when out
 // of memory (dm then for md_gto_gpu_dmat_destroy).
+// The tile pairs' index (gto_dmat_common.slang, gto_dmat_entry), in one of two formats:
+//   GTO_DMAT_TABLE   a table of every tile pair, nt^2 words: up to GTO_DMAT_TABLE_MAX_AO AOs, where it is the faster
+//                    (one read where the other takes two, a warp's reads of a row consecutive: 8-9% of the
+//                    isosurfaces on a GTX 1060 at 9636 AOs, 1-4% on an M4 Pro)
+//   GTO_DMAT_LEVELS  two levels, nb^2 words (nb = ceil(nt / 16)), one per pair of blocks of 16 x 16 tiles (block
+//                    I >> 4, J >> 4, I <= J), each the offset in the index of the block pair's 256 words or none;
+//                    after them those words, per tile pair of the block pair (row I & 15, column J & 15) its entry in
+//                    the pool or none. Linear in the tiles kept: past that, where the table grows to 1.08 GB at
+//                    263k AOs and this is tens of MB.
+// Built from the pattern's rows. GTO_DMAT_INDEX=table or levels overrides the choice (read at each build: for tests
+// and measurements). Returns the words (temp), their number in *out_words, the format in *out_format.
+#define GTO_DMAT_TABLE          0u
+#define GTO_DMAT_LEVELS         1u
+#define GTO_DMAT_TABLE_MAX_AO   65536u      // the table 64 MB
+static uint32_t* gto_dmat_index(md_temp_scope_t temp, const md_gto_dmat_t* pat, uint64_t* out_words, uint32_t* out_format) {
+    const uint32_t nt = pat->nt, nb = (nt + 15) / 16;
+    const char* force = md_os_env_get("GTO_DMAT_INDEX");
+    const bool table = force && force[0] ? !md_str_eq(md_str_from_cstr(force), MD_STR_LIT("levels")) : pat->num_ao <= GTO_DMAT_TABLE_MAX_AO;
+    *out_format = table ? GTO_DMAT_TABLE : GTO_DMAT_LEVELS;
+    if (table) {
+        const uint64_t words = (uint64_t)nt * nt;
+        uint32_t* map = (uint32_t*)md_temp_alloc(temp, sizeof(uint32_t) * MD_MAX(1, words));
+        if (!map) return NULL;
+        for (uint64_t i = 0; i < words; ++i) map[i] = GTO_DMAT_NONE;
+        for (uint32_t I = 0; I < nt; ++I) {
+            for (uint64_t e = pat->row_ptr[I]; e < pat->row_ptr[I + 1]; ++e) map[(uint64_t)I * nt + pat->cols[e]] = (uint32_t)e;
+        }
+        *out_words = words;
+        return map;
+    }
+    const uint64_t top = (uint64_t)nb * nb;
+    // the kept block pairs, numbered in the order met: first their number, in place of the offsets
+    uint32_t* idx = (uint32_t*)md_temp_alloc(temp, sizeof(uint32_t) * MD_MAX(1, top));
+    if (!idx) return NULL;
+    for (uint64_t i = 0; i < top; ++i) idx[i] = GTO_DMAT_NONE;
+    uint32_t nsub = 0;
+    for (uint32_t I = 0; I < nt; ++I) {
+        for (uint64_t e = pat->row_ptr[I]; e < pat->row_ptr[I + 1]; ++e) {
+            uint32_t* t = idx + (uint64_t)(I >> 4) * nb + (pat->cols[e] >> 4);
+            if (*t == GTO_DMAT_NONE) *t = nsub++;
+        }
+    }
+    const uint64_t words = top + 256 * (uint64_t)nsub;
+    if (words >= GTO_DMAT_NONE) {
+        MD_LOG_ERROR("md_gto_gpu_dmat: %u block pairs of tiles kept, more than the index's 32-bit offsets hold", nsub);
+        return NULL;
+    }
+    uint32_t* map = (uint32_t*)md_temp_alloc(temp, sizeof(uint32_t) * words);
+    if (!map) return NULL;
+    for (uint64_t i = 0; i < top; ++i) map[i] = idx[i] == GTO_DMAT_NONE ? GTO_DMAT_NONE : (uint32_t)(top + 256 * (uint64_t)idx[i]);
+    for (uint64_t i = top; i < words; ++i) map[i] = GTO_DMAT_NONE;
+    for (uint32_t I = 0; I < nt; ++I) {
+        for (uint64_t e = pat->row_ptr[I]; e < pat->row_ptr[I + 1]; ++e) {
+            const uint32_t J = pat->cols[e];
+            map[map[(uint64_t)(I >> 4) * nb + (J >> 4)] + (I & 15) * 16 + (J & 15)] = (uint32_t)e;
+        }
+    }
+    *out_words = words;
+    return map;
+}
+
 static bool gto_dmat_gpu_setup(md_gpu_stream_t stream, md_gto_gpu_dmat_t dm) {
     const md_gto_dmat_t* pat = &dm->pat;
     const uint32_t nt = pat->nt;
@@ -1304,15 +1368,17 @@ static bool gto_dmat_gpu_setup(md_gpu_stream_t stream, md_gto_gpu_dmat_t dm) {
     for (uint32_t I = 0; I < nt; ++I) dm->num_items += (pat->row_ptr[I + 1] - pat->row_ptr[I] + 7) / 8;
 
     md_temp_scope_t temp = md_temp_begin();
-    uint32_t* map   = (uint32_t*)md_temp_alloc(temp, sizeof(uint32_t) * (size_t)nt * nt);
+    uint64_t map_words = 0;
+    uint32_t map_format = GTO_DMAT_TABLE;
+    uint32_t* map   = gto_dmat_index(temp, pat, &map_words, &map_format);
     uint32_t* items = (uint32_t*)md_temp_alloc(temp, sizeof(uint32_t) * 4 * (size_t)MD_MAX(1, dm->num_items));
     bool ok = map && items;
+    dm->map_words = map_words;
+    dm->map_format = map_format;
     if (ok) {
-        // the map of the tile pairs to their entries, and work items of up to 8 entries of a row
+        // work items of up to 8 entries of a row
         uint64_t it = 0;
-        for (size_t i = 0; i < (size_t)nt * nt; ++i) map[i] = GTO_DMAT_NONE;
         for (uint32_t I = 0; I < nt; ++I) {
-            for (uint64_t e = pat->row_ptr[I]; e < pat->row_ptr[I + 1]; ++e) map[(size_t)I * nt + pat->cols[e]] = (uint32_t)e;
             for (uint64_t e0 = pat->row_ptr[I]; e0 < pat->row_ptr[I + 1]; e0 += 8) {
                 items[4 * it + 0] = I;
                 items[4 * it + 1] = (uint32_t)e0;
@@ -1322,20 +1388,25 @@ static bool gto_dmat_gpu_setup(md_gpu_stream_t stream, md_gto_gpu_dmat_t dm) {
             }
         }
         dm->tao      = md_gpu_malloc(stream, MD_GPU_MEM_DEVICE, sizeof(uint32_t) * dm->num_ao).gpu;
-        dm->map      = md_gpu_malloc(stream, MD_GPU_MEM_DEVICE, sizeof(uint32_t) * (size_t)nt * nt).gpu;
+        dm->map      = md_gpu_malloc(stream, MD_GPU_MEM_DEVICE, sizeof(uint32_t) * map_words).gpu;
         dm->items    = md_gpu_malloc(stream, MD_GPU_MEM_DEVICE, sizeof(uint32_t) * 4 * (size_t)MD_MAX(1, dm->num_items)).gpu;
         dm->cols_buf = md_gpu_malloc(stream, MD_GPU_MEM_DEVICE, sizeof(uint32_t) * (size_t)MD_MAX(1, dm->num_tiles)).gpu;
         dm->tiles    = md_gpu_malloc(stream, MD_GPU_MEM_DEVICE, sizeof(float) * 256 * (size_t)MD_MAX(1, dm->num_tiles)).gpu;
         ok = dm->tao && dm->map && dm->items && dm->cols_buf && dm->tiles;
         if (ok) {
             ok = md_gpu_upload(stream, dm->tao, pat->tao, sizeof(uint32_t) * dm->num_ao)
-              && md_gpu_upload(stream, dm->map, map, sizeof(uint32_t) * (size_t)nt * nt)
+              && md_gpu_upload(stream, dm->map, map, sizeof(uint32_t) * map_words)
               && md_gpu_upload(stream, dm->items, items, sizeof(uint32_t) * 4 * (size_t)MD_MAX(1, dm->num_items))
               && md_gpu_upload(stream, dm->cols_buf, pat->cols, sizeof(uint32_t) * (size_t)MD_MAX(1, dm->num_tiles))
               && md_gpu_memset(stream, dm->tiles, 0, sizeof(float) * 256 * (size_t)MD_MAX(1, dm->num_tiles));
         }
     }
     md_temp_end(temp);
+    if (ok) {
+        MD_LOG_DEBUG("md_gto_gpu_dmat: %u AOs, %llu of %llu tile pairs: tiles %.1f MB, index %.2f MB (%s)",
+                     dm->num_ao, (unsigned long long)dm->num_tiles, (unsigned long long)nt * (nt + 1) / 2, 1024.0 * (double)dm->num_tiles / 1.0e6,
+                     4.0 * (double)map_words / 1.0e6, map_format == GTO_DMAT_TABLE ? "a table of every pair" : "two levels");
+    }
     return ok;
 }
 
@@ -1381,7 +1452,32 @@ md_gto_gpu_dmat_t md_gto_gpu_dmat_create_like(md_gpu_stream_t stream, md_gto_gpu
         MD_LOG_ERROR("md_gto_gpu_dmat_create_like: invalid arguments");
         return NULL;
     }
-    return gto_dmat_create_pattern(stream, &like->pat, "md_gto_gpu_dmat_create_like");
+    md_gto_gpu_dmat_t dm = (md_gto_gpu_dmat_t)calloc(1, sizeof(struct md_gto_gpu_dmat));
+    if (!dm) return NULL;
+    // the host pattern copied (what same_pattern and the builds read), the device's read where like has it
+    if (!md_gto_dmat_init_like(&dm->pat, &like->pat, md_get_heap_allocator())) {
+        free(dm);
+        return NULL;
+    }
+    dm->num_ao = like->num_ao;
+    dm->nt = like->nt;
+    dm->num_tiles = like->num_tiles;
+    dm->num_items = like->num_items;
+    dm->map_words = like->map_words;
+    dm->map_format = like->map_format;
+    dm->tao = like->tao;
+    dm->map = like->map;
+    dm->items = like->items;
+    dm->cols_buf = like->cols_buf;
+    dm->pattern_shared = true;
+    const size_t n = 256 * (size_t)MD_MAX(1, dm->num_tiles);
+    dm->tiles = md_gpu_malloc(stream, MD_GPU_MEM_DEVICE, sizeof(float) * n).gpu;
+    if (!dm->tiles || !md_gpu_memset(stream, dm->tiles, 0, sizeof(float) * n)) {
+        MD_LOG_ERROR("md_gto_gpu_dmat_create_like: out of memory");
+        md_gto_gpu_dmat_destroy(stream, dm);
+        return NULL;
+    }
+    return dm;
 }
 
 md_gto_gpu_dmat_t md_gto_gpu_dmat_upload(md_gpu_stream_t stream, const md_gto_dmat_t* src) {
@@ -1413,10 +1509,12 @@ md_gto_gpu_dmat_t md_gto_gpu_dmat_upload(md_gpu_stream_t stream, const md_gto_dm
 
 void md_gto_gpu_dmat_destroy(md_gpu_stream_t stream, md_gto_gpu_dmat_t dm) {
     if (!dm) return;
-    md_gpu_free(stream, dm->tao);
-    md_gpu_free(stream, dm->map);
-    md_gpu_free(stream, dm->items);
-    md_gpu_free(stream, dm->cols_buf);
+    if (!dm->pattern_shared) {
+        md_gpu_free(stream, dm->tao);
+        md_gpu_free(stream, dm->map);
+        md_gpu_free(stream, dm->items);
+        md_gpu_free(stream, dm->cols_buf);
+    }
     md_gpu_free(stream, dm->tiles);
     md_gpu_free(stream, dm->P);
     md_gpu_free(stream, dm->w);
@@ -1525,6 +1623,7 @@ void md_gto_gpu_dmat_view(md_gto_gpu_dmat_view_t* out, md_gto_gpu_dmat_t dm) {
     out->num_tiles = dm->num_tiles;
     out->tao = dm->tao;
     out->map = dm->map;
+    out->map_format = dm->map_format;
     out->tiles = dm->tiles;
 }
 
@@ -1539,14 +1638,16 @@ bool md_gto_gpu_dmat_build(md_gpu_stream_t stream, md_gto_gpu_dmat_t dm, const d
 void md_gto_gpu_dmat_info(md_gto_gpu_dmat_info_t* out, md_gto_gpu_dmat_t dm) {
     if (!out) return;
     md_memset(out, 0, sizeof(*out));
+    out->revision = GTO_DMAT_REVISION;     // the build's, with or without a dmat
     if (!dm) return;
     out->num_ao = dm->num_ao;
     out->num_tiles = (size_t)dm->num_tiles;
     out->num_tiles_total = (size_t)dm->nt * (dm->nt + 1) / 2;
     out->cutoff = dm->pat.cutoff;
     out->margin = dm->pat.margin;
-    out->revision = GTO_DMAT_REVISION;
-    out->bytes = sizeof(float) * 256 * (size_t)dm->num_tiles + sizeof(uint32_t) * ((size_t)dm->nt * dm->nt + dm->num_ao + 4 * (size_t)dm->num_items + (size_t)dm->num_tiles);
+    out->index_bytes = sizeof(uint32_t) * (size_t)dm->map_words;
+    out->index_format = dm->map_format;
+    out->bytes = sizeof(float) * 256 * (size_t)dm->num_tiles + out->index_bytes + sizeof(uint32_t) * ((size_t)dm->num_ao + 4 * (size_t)dm->num_items + (size_t)dm->num_tiles);
 }
 
 size_t md_gto_gpu_atom_buffer_size(size_t num_atoms) {
@@ -1725,7 +1826,7 @@ typedef struct gto_gemm_loc_t {
     uint32_t        on;
     uint32_t        num_spins;
     md_gpu_addr_t   D[2], tao[2], map[2];   /* each spin's matrix: a dmat's tiles */
-    uint32_t        nt;
+    uint32_t        nt, fmt;                /* every spin's in one pattern: one format */
 } gto_gemm_loc_t;
 
 // The two-pass path: count, plan batches (blocks the calling thread for the counts),
@@ -2058,6 +2159,7 @@ static void gto_gemm_loc_spin(gto_gemm_plan_t* P, uint32_t sp) {
     a->d_spin_offset = (uint32_t)(sp * P->max_db);
     a->D_matrix      = P->loc.D[sp];
     a->dm_nt         = P->loc.nt;
+    a->dm_fmt        = P->loc.fmt;
     a->dm_tao        = P->loc.tao[sp];
     a->dm_map        = P->loc.map[sp];
 }
@@ -2222,13 +2324,14 @@ static int gto_loc_gemm_count(gto_gemm_pending_t* p, md_gpu_stream_t stream, con
     loc.on        = 1;
     loc.num_spins = desc->num_spins;
     loc.nt        = desc->dmat[0]->nt;
+    loc.fmt       = desc->dmat[0]->map_format;
     for (uint32_t s = 0; s < desc->num_spins; ++s) {
         loc.D[s]   = desc->dmat[s]->tiles;
         loc.tao[s] = desc->dmat[s]->tao;
         loc.map[s] = desc->dmat[s]->map;
     }
     /* spin 0's matrix in the arguments for the count (which reads none) */
-    a.D_matrix = loc.D[0]; a.dm_nt = loc.nt; a.dm_tao = loc.tao[0]; a.dm_map = loc.map[0];
+    a.D_matrix = loc.D[0]; a.dm_nt = loc.nt; a.dm_fmt = loc.fmt; a.dm_tao = loc.tao[0]; a.dm_map = loc.map[0];
 
     /* D_b gathered (d_mode 1): the core's B operand reads it */
     if (a.block_dim.x * a.block_dim.y * a.block_dim.z == 0) return 0;
@@ -2265,10 +2368,11 @@ static int gto_density_grad_count(gto_gemm_pending_t* p, md_gpu_stream_t stream,
     loc.on        = 1;
     loc.num_spins = 1;
     loc.nt        = dm->nt;
+    loc.fmt       = dm->map_format;
     loc.D[0]      = dm->tiles;
     loc.tao[0]    = dm->tao;
     loc.map[0]    = dm->map;
-    a.D_matrix = loc.D[0]; a.dm_nt = loc.nt; a.dm_tao = loc.tao[0]; a.dm_map = loc.map[0];
+    a.D_matrix = loc.D[0]; a.dm_nt = loc.nt; a.dm_fmt = loc.fmt; a.dm_tao = loc.tao[0]; a.dm_map = loc.map[0];
 
     if (a.block_dim.x * a.block_dim.y * a.block_dim.z == 0) return 0;
     if (!gto_gemm_count(p, stream, &a, desc->scratch_bytes, true, &cfg)) return -1;
@@ -2310,6 +2414,7 @@ static bool gto_density_gemm_setup(gto_density_gemm_args_t* a, gto_gemm_cfg_t* c
     gto_gemm_args_init(a, desc->grid, desc->sample_offset, desc->basis, desc->atom_xyz, desc->op, out);
     a->D_matrix = desc->dmat->tiles;
     a->dm_nt    = desc->dmat->nt;
+    a->dm_fmt   = desc->dmat->map_format;
     a->dm_tao   = desc->dmat->tao;
     a->dm_map   = desc->dmat->map;
     return true;
