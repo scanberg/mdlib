@@ -119,3 +119,9 @@ target_link_libraries(md_infer_bench PRIVATE mdlib $<$<PLATFORM_ID:Windows>:psap
 add_dependencies(md_infer_bench md_bench_rev)
 target_include_directories(md_infer_bench PRIVATE ${CMAKE_CURRENT_BINARY_DIR})
 target_compile_definitions(md_infer_bench PRIVATE MD_BENCHMARK_DATA_DIR=\"${CMAKE_CURRENT_SOURCE_DIR}/../test_data\" ${MD_DEFINES})
+
+# Where the bytes of a system go, per array, and how much of it is repeated molecules (see sys_census.c). Diagnostic.
+add_executable(md_sys_census sys_census.c bench_common.h)
+target_compile_options(md_sys_census PRIVATE ${MD_FLAGS} $<$<CONFIG:Debug>:${MD_FLAGS_DEB}> $<$<CONFIG:Release>:${MD_FLAGS_REL}>)
+target_link_options(md_sys_census PRIVATE ${MD_LINK_FLAGS} $<$<CONFIG:Debug>:${MD_LINK_FLAGS_DEB}> $<$<CONFIG:Release>:${MD_LINK_FLAGS_REL}>)
+target_link_libraries(md_sys_census PRIVATE mdlib)
