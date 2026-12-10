@@ -1293,6 +1293,12 @@ static uint32_t copy_n(const md_render_batch_t* b) {
     return (b->copy && b->copy_count) ? b->copy_count : 0u;
 }
 
+/* Copies that need the product with the instances' transforms: a batch without transforms of its own, attribute
+   offsets or coordinate sets has its copies for transforms (the identity before them, write_xforms, skipped) */
+static bool copies_composed(const md_render_batch_t* b) {
+    return copy_n(b) && ((b->transform && b->transform_count) || b->attr_offset || (b->coord_set_base && b->coord_set_count > 1));
+}
+
 /* Instances in all: per copy times copies */
 static uint32_t instance_count(const md_render_batch_t* b) {
     const uint32_t c = copy_n(b);
@@ -2064,8 +2070,10 @@ static bool upload_tables(md_gpu_stream_t s, md_render_view_t v, const md_render
         if (ok) md_gpu_upload(s, v->xform_buf, host, bytes);
         /* table addresses */
         for (uint32_t i = 0; ok && i < f->batch_count; ++i) {
-            v->table[i].transforms      = v->xform_buf + (md_gpu_addr_t)off[i] * sizeof(float);   /* filled again below, kept for resolves */
-            v->table[i].transforms_prev = v->xform_buf + (md_gpu_addr_t)(floats + off[i]) * sizeof(float);
+            /* copies not composed: the copies its transforms, past the identity (write_xforms) */
+            const md_gpu_addr_t skip = copy_n(&f->batches[i]) && !copies_composed(&f->batches[i]) ? 64u : 0u;
+            v->table[i].transforms      = v->xform_buf + (md_gpu_addr_t)off[i] * sizeof(float) + skip;   /* filled again below, kept for resolves */
+            v->table[i].transforms_prev = v->xform_buf + (md_gpu_addr_t)(floats + off[i]) * sizeof(float) + skip;
         }
         if (host)  md_free(a, host, bytes);
         if (prv)   md_free(a, prv, (f->batch_count + 1) * sizeof(*prv));
@@ -2114,7 +2122,7 @@ static bool upload_tables(md_gpu_stream_t s, md_render_view_t v, const md_render
         md_gpu_addr_t xf = v->table[i].transforms, xp = v->table[i].transforms_prev;
         const md_gpu_addr_t cs = v->table[i].coord_set, sd = v->table[i].set_delta;      /* the raster's (upload_tables) */
         fill_batch(&v->table[i], b, instance_count(b), xf, xp);
-        if (copy_n(b)) {        /* after its instances' transforms (write_xforms) */
+        if (copies_composed(b)) {      /* after its instances' transforms (write_xforms) */
             v->table[i].kind       |= KIND_COPIES;
             v->table[i].mol_count   = mol_count(b);
             v->table[i].copies      = xf + (md_gpu_addr_t)mol_count(b) * 64u;
@@ -2871,7 +2879,7 @@ static bool programs_use(md_render_ctx_t r, const md_render_frame_t* f) {
     uint32_t want = 0;
     for (uint32_t i = 0; i < f->batch_count; ++i) {
         if (f->batches[i].attr_offset || batch_sets(&f->batches[i]) > 1) want |= 1u;
-        if (copy_n(&f->batches[i])) want |= 2u;
+        if (copies_composed(&f->batches[i])) want |= 2u;
     }
     if (want == r->set_in_use) return true;
     r->sets[r->set_in_use] = r->prog;

@@ -8451,7 +8451,8 @@ UTEST(render, occlusion_under_jitter) {
 
 /* Copies (batch.copy): instance c * transform_count + m drawn with copy[c] * transform[m], its attribute offset and
    coordinate set m's. Spheres and capsules of a molecule, 10 instances in 6 rotated copies (the copies shared by the
-   two batches), each instance its own colours (attr_offset) and every other one a second conformation (coord_set):
+   two batches), each instance its own colours (attr_offset) and every other one a second conformation (coord_set),
+   and spheres without transforms of their own in the copies (the copies their transforms, no product):
    as the same 60 instances given expanded, their transforms the products, their offsets and sets repeated per copy,
    to the pixel (ids, depth, colour), under jitter and with the copies moving (motion, to a 1e-3 px). */
 static float half_to_float(uint32_t h);
@@ -8486,7 +8487,7 @@ UTEST(render, copies_as_expanded) {
     }
     md_gpu_addr_t base[2] = { f_buf(&fx, pos0, sizeof(pos0)), f_buf(&fx, pos1, sizeof(pos1)) };
     md_gpu_addr_t off_buf = f_buf(&fx, offs, sizeof(offs));
-    md_render_batch_t bb[2] = {0};
+    md_render_batch_t bb[3] = {0};
     for (int k = 0; k < 2; ++k) {
         md_render_batch_t* b = &bb[k];
         b->key = 1 + k; b->points.count = MN; b->points.position = base[0]; b->points.attr_count = NM * MN;
@@ -8498,7 +8499,11 @@ UTEST(render, copies_as_expanded) {
     }
     bb[0].kind = MD_RENDER_SPHERES; bb[0].count = MN; bb[0].style.spheres.radius_add = 0.2f;
     bb[1].kind = MD_RENDER_CAPSULES; bb[1].count = MN - 1; bb[1].index = f_buf(&fx, idx, sizeof(idx)); bb[1].style.capsules.radius = 0.08f;
-    md_render_batch_t be[2] = { bb[0], bb[1] };
+    /* and spheres of no transforms of their own: the copies their transforms */
+    bb[2].key = 3; bb[2].kind = MD_RENDER_SPHERES; bb[2].count = MN; bb[2].points.count = MN; bb[2].points.position = base[1];
+    bb[2].points.color.data = f_buf(&fx, col, sizeof(col)); bb[2].style.spheres.radius_add = 0.12f;
+    bb[2].copy = cp; bb[2].copy_count = NC;
+    md_render_batch_t be[3] = { bb[0], bb[1], bb[2] };
     md_gpu_addr_t ex_off_buf = 0;
     md_render_view_t vw[2] = { md_render_view_create(fx.r, "copies"), md_render_view_create(fx.r, "expanded") };
     uint32_t* ia = malloc(W * H * 8); uint32_t* ib = malloc(W * H * 8);
@@ -8522,7 +8527,8 @@ UTEST(render, copies_as_expanded) {
             be[j].transform = ex; be[j].transform_count = NE; be[j].copy = NULL; be[j].copy_count = 0;
             be[j].attr_offset = ex_off_buf; be[j].coord_set = ex_sets;
         }
-        md_render_frame_t f[2] = { frame_of(W, H, make_camera(&c), bb, 2), frame_of(W, H, make_camera(&c), be, 2) };
+        be[2].transform = cp; be[2].transform_count = NC; be[2].copy = NULL; be[2].copy_count = 0;
+        md_render_frame_t f[2] = { frame_of(W, H, make_camera(&c), bb, 3), frame_of(W, H, make_camera(&c), be, 3) };
         for (int m = 0; m < 2; ++m) {
             f[m].jitter = MD_RENDER_JITTER_GIVEN;
             jitter_k(&f[m], k);
