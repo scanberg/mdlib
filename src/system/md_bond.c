@@ -3,6 +3,7 @@
 #include <core/md_os.h>
 #include <core/md_executor.h>
 #include <core/md_log.h>
+#include <core/md_sort.h>
 #include <core/md_spatial_acc.h>
 #include <core/md_geom.h>
 
@@ -133,8 +134,26 @@ static void build_connectivity(md_bond_conn_data_t* conn, const md_atom_pair_t* 
     // Each atom's neighbours ascending by atom index, whatever order the bonds were found in (a spatial search finds
     // them in cell order). What walks the graph - the slot order of the molecules (md_molecule_data_t) above all -
     // then depends on the atoms' order alone, so that molecules alike, written alike, are walked alike.
+    // An insertion sort for the few neighbours an atom has; past a few dozen (a hub: the anchor of a residue of
+    // millions of beads, which the coarse grained hierarchy links make the neighbour of each) a radix sort of
+    // (atom, bond) keys, as the insertion sort's moves grow with the square of the count.
+    uint64_t* keys = NULL;
+    uint32_t  keys_cap = 0;
     for (size_t a = 0; a < atom_count; ++a) {
         const uint32_t beg = conn->offset[a], end = conn->offset[a + 1];
+        if (end - beg > 64) {
+            if (end - beg > keys_cap) {
+                keys_cap = end - beg;
+                keys = md_temp_alloc_array(temp, uint64_t, keys_cap);
+            }
+            for (uint32_t k = beg; k < end; ++k) keys[k - beg] = ((uint64_t)(uint32_t)conn->atom_idx[k] << 32) | (uint32_t)conn->bond_idx[k];
+            md_sort_radix_u64(keys, end - beg);
+            for (uint32_t k = beg; k < end; ++k) {
+                conn->atom_idx[k] = (md_atom_idx_t)(keys[k - beg] >> 32);
+                conn->bond_idx[k] = (md_bond_idx_t)(uint32_t)keys[k - beg];
+            }
+            continue;
+        }
         for (uint32_t k = beg + 1; k < end; ++k) {
             const md_atom_idx_t ai = conn->atom_idx[k];
             const md_bond_idx_t bi = conn->bond_idx[k];
