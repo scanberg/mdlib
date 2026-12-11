@@ -12551,6 +12551,47 @@ static uint16_t float_to_half(float f) {        /* round to nearest; tiny values
    its members, each at its image nearest the first (L: an orthorhombic cell,
    NULL none) */
 typedef struct der_ref_t { uint32_t count; const uint32_t* offset; const uint32_t* member; const float* weight; } der_ref_t;
+
+/* A plan's derived points flat, as derive resolves their runs: per point its members' atoms (offset [count + 1],
+   member, weight) and its radius. Allocated. */
+static void derived_flat(const md_render_mol_plan_t* plan, uint32_t** off_out, uint32_t** mem_out, float** w_out, float** rad_out) {
+    const uint8_t* img = plan->data;
+    const md_render_mol_topo_t* T = &plan->layout;
+    const uint32_t nd = T->derived_count;
+    const uint32_t* start = (const uint32_t*)(img + T->derived_run_start);
+    const uint32_t* info  = (const uint32_t*)(img + T->derived_run_info);
+    const uint32_t* tmpl  = (const uint32_t*)(img + T->derived_template);
+    const uint32_t* eoff  = (const uint32_t*)(img + T->derived_offset);
+    const uint32_t* emem  = (const uint32_t*)(img + T->derived_member);
+    const float*    ew    = (const float*)(img + T->derived_weight);
+    const float*    erad  = (const float*)(img + T->derived_radius);
+    const uint32_t* mp    = T->mixed_point ? (const uint32_t*)(img + T->mixed_point) : NULL;
+    uint32_t* po = point_order(img, 0, T, ALL_POINTS(T));
+    uint32_t n_mem = 0;
+    for (uint32_t r = 0; r < T->derived_run_count; ++r) {
+        const uint32_t t = info[2 * r] & 0x7FFFFFFFu;
+        for (uint32_t d = start[r]; d < start[r + 1]; ++d) { const uint32_t e = tmpl[t] + d - start[r]; n_mem += eoff[e + 1] - eoff[e]; }
+    }
+    uint32_t* off = malloc(((size_t)nd + 1) * 4); uint32_t* mem = malloc((size_t)n_mem * 4 + 4);
+    float* w = malloc((size_t)n_mem * 4 + 4); float* rad = malloc((size_t)nd * 4 + 4);
+    uint32_t k = 0;
+    off[0] = 0;
+    for (uint32_t r = 0; r < T->derived_run_count; ++r) {
+        const uint32_t t = info[2 * r] & 0x7FFFFFFFu;
+        const bool loc = (info[2 * r] & 0x80000000u) != 0;
+        for (uint32_t d = start[r]; d < start[r + 1]; ++d) {
+            const uint32_t e = tmpl[t] + d - start[r];
+            for (uint32_t j = eoff[e]; j < eoff[e + 1]; ++j, ++k) {
+                mem[k] = po[loc ? mp[info[2 * r + 1]] + emem[j] : ref_point_of(img, 0, T, emem[j])];
+                w[k] = ew[j];
+            }
+            off[d + 1] = k;
+            rad[d] = erad[e];
+        }
+    }
+    free(po);
+    *off_out = off; *mem_out = mem; *w_out = w; *rad_out = rad;
+}
 static void derived_expect(const der_ref_t* D, const float* xyz, const float L[3], uint32_t d, double out[3]) {
     const float* r = xyz + 3 * D->member[D->offset[d]];
     for (int k = 0; k < 3; ++k) out[k] = 0;
@@ -12590,16 +12631,12 @@ UTEST(render, mol_derived_points) {
     ASSERT_TRUE(md_render_mol_write(fx.gfx, &topo, &plan, md_gpu_malloc(fx.gfx, MD_GPU_MEM_DEVICE, plan.size).gpu, content));
     const uint32_t nd = topo.derived_count;
     der_ref_t D = { nd, NULL, NULL, NULL };
+    float* rad = NULL;
     {
-        const uint8_t* img = plan.data;
-        const uint32_t* off = (const uint32_t*)(img + plan.layout.derived_offset);
-        uint32_t* o2 = malloc(((size_t)nd + 1) * 4); memcpy(o2, off, ((size_t)nd + 1) * 4);
-        uint32_t* m2 = malloc((size_t)off[nd] * 4 + 4); memcpy(m2, img + plan.layout.derived_member, (size_t)off[nd] * 4);
-        uint32_t* po = point_order(img, 0, &plan.layout, ALL_POINTS(&plan.layout));      /* the members' atoms */
-        for (uint32_t i = 0; i < off[nd]; ++i) m2[i] = po[ref_point_of(img, 0, &plan.layout, m2[i])];
-        free(po);
-        float*    w2 = malloc((size_t)off[nd] * 4 + 4); memcpy(w2, img + plan.layout.derived_weight, (size_t)off[nd] * 4);
+        uint32_t* o2; uint32_t* m2; float* w2;
+        derived_flat(&plan, &o2, &m2, &w2, &rad);
         D.offset = o2; D.member = m2; D.weight = w2;
+        printf("    derived: %u points in %u runs of %u templates (%u entries)\n", nd, plan.layout.derived_run_count, plan.layout.derived_template_count, plan.layout.derived_entry_count);
     }
     md_temp_end(temp);
     uint32_t small_heads = 0, split = 0;
@@ -12628,7 +12665,6 @@ UTEST(render, mol_derived_points) {
     EXPECT_GT(split, 0u);
     {   /* a head's sphere: its radius viamd's, standing for its heaviest (a bead: the phosphate's, or its first) */
         uint32_t* sph = (uint32_t*)read_block(&fx, topo.lipid_spheres, ((size_t)sc[0] + sc[1] + sc[2]) * 4);
-        float* rad = (float*)read_block(&fx, topo.base + plan.layout.derived_radius, (size_t)nd * 4);
         int bad = 0;
         for (uint32_t k = 0; k < sc[0] + sc[1] + sc[2]; ++k) {
             const uint32_t d = sph[k] - topo.point_count;

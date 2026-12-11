@@ -176,6 +176,10 @@ struct Args {
     uint* pt_hint;              // per 64 small points + 1: the run of the first (md_render_point_runs_t)
     uint* mix0;                 // per slot: its mixed molecule (mixed_point's index) or ~0, in the records' order
     uint* mix1;                 // ... in the regroup's (copied back with the records)
+    uint* der_run_start;        // the derived points' runs (md_render_mol_topo_t): per run + 1, its first
+    uint* der_run_info;         // uint2 per run: its template (bit 31: places in a mixed molecule), the molecule
+    uint* der_run_hint;         // per 64 derived points + 1: the run of the first
+    uint* der_template;         // per template + 1: its first entry (der_offset's, der_radius's)
 };
 MD_SHADER_ARGS(Args);
 
@@ -1031,12 +1035,21 @@ void derive(uint3 tid : SV_DispatchThreadID) {
     cell.r  = float3(0.0);                          // no cell: mi leaves d as it is
     if (a.der_cell != 0u) cell = cell_p(a.der_cell == 1u ? a.fpar0 : a.fpar1);
     for (uint d = tid.x; d < n; d += grid_threads(n)) {
-        uint   o0  = a.der_offset[d], o1 = a.der_offset[d + 1u];
-        // members as references to their points (ref_point)
-        float3 ref = ld3(a.points, 4u * ref_point(a, a.der_member[o0]));
+        // its run and its entry in the run's template
+        uint lo = a.der_run_hint[d >> 6u], hi = a.der_run_hint[(d >> 6u) + 1u];
+        while (lo < hi) {
+            uint mid = (lo + hi + 1u) >> 1u;
+            if (a.der_run_start[mid] <= d) lo = mid; else hi = mid - 1u;
+        }
+        uint2 info = loadAligned<8>((uint2*)a.der_run_info + lo);
+        uint  e    = a.der_template[info.x & 0x7FFFFFFFu] + d - a.der_run_start[lo];
+        bool  loc  = (info.x & 0x80000000u) != 0u;      // members places in the run's molecule, else references
+        uint  base = loc ? a.mixed_point[info.y] : 0u;
+        uint   o0  = a.der_offset[e], o1 = a.der_offset[e + 1u];
+        float3 ref = ld3(a.points, 4u * (loc ? base + a.der_member[o0] : ref_point(a, a.der_member[o0])));
         float3 x = float3(0.0), v = float3(0.0);
         for (uint o = o0; o < o1; ++o) {
-            uint  p = ref_point(a, a.der_member[o]);
+            uint  p = loc ? base + a.der_member[o] : ref_point(a, a.der_member[o]);
             float w = asfloat(a.der_weight[o]);
             x += w * (ref + mi(cell, ld3(a.points, 4u * p) - ref));
             if (vel) {
@@ -1045,7 +1058,7 @@ void derive(uint3 tid : SV_DispatchThreadID) {
             }
         }
         uint q = a.atom_count + d;
-        store_point(a.points, q, asuint(x), a.der_radius[d]);
+        store_point(a.points, q, asuint(x), a.der_radius[e]);
         if (vel) storeAligned<8>((uint2*)a.vel_out + q, uint2(md_float_to_half(v.x) | (md_float_to_half(v.y) << 16u), md_float_to_half(v.z)));
     }
 }

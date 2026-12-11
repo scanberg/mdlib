@@ -51,7 +51,7 @@ typedef struct topo_layout_t {
     uint64_t bond_cluster_offset[MD_RENDER_MOL_BOND_KIND_COUNT];
     uint64_t backbone_index, backbone_segment, backbone_carbonyl, backbone_chain;
     uint64_t nucleic_index, nucleic_segment, nucleic_face;
-    uint64_t derived_offset, derived_member, derived_weight, derived_radius;
+    uint64_t derived_offset, derived_member, derived_weight, derived_radius, derived_run_start, derived_run_info, derived_run_hint, derived_template;
     uint64_t lod_range, lod_residue, lod_cluster_offset[MD_RENDER_MOL_LOD_LEVELS], lod_key[MD_RENDER_MOL_LOD_LEVELS];
     uint64_t ring_points[MD_RENDER_MOL_RING_SIZES], ring_segment[MD_RENDER_MOL_RING_SIZES], stick_points, stick_segment;
     uint64_t gap_points, gap_residue;
@@ -1961,6 +1961,105 @@ bool md_render_mol_plan(md_render_mol_plan_t* out, const md_system_t* sys, const
     /* An atom's point as a reference that survives regroups (MIX_REF): a static
        atom's point; a mixed molecule's atom as the molecule and its place */
     #define MIX_REF_OF(a) ((mol_of[a] >= 0 && small[mol_of[a]]) ? (MIX_REF | (mm_of[sm_index[mol_of[a]]] << 4) | (inv[a] - static_atoms - sm_aoff[sm_index[mol_of[a]]])) : inv[a])
+    /* The derived points as runs of templates (see the topology): consecutive points of one mixed molecule a run, its
+       members places in it (a template alike for every copy: found by a hash of its entries); the others in runs of
+       templates of their own, members as references (MIX_REF) */
+    uint32_t n_drun = 0, n_dtmpl = 0, n_dent = 0, n_dtmem = 0;
+    uint32_t* dr_start = md_temp_alloc(temp, ((size_t)n_der + 2) * 4u);
+    uint32_t* dr_info  = md_temp_alloc(temp, ((size_t)n_der + 1) * 8u);
+    uint32_t* dt_first = md_temp_alloc(temp, ((size_t)n_der + 2) * 4u);
+    uint32_t* de_off   = md_temp_alloc(temp, ((size_t)n_der + 2) * 4u);
+    uint32_t* de_mem   = md_temp_alloc(temp, ((size_t)n_dmem + 1) * 4u);
+    float*    de_w     = md_temp_alloc(temp, ((size_t)n_dmem + 1) * 4u);
+    float*    de_rad   = md_temp_alloc(temp, ((size_t)n_der + 1) * 4u);
+    int32_t*  d_owner  = md_temp_alloc(temp, ((size_t)n_der + 1) * 4u);
+    if (!dr_start || !dr_info || !dt_first || !de_off || !de_mem || !de_w || !de_rad || !d_owner) return false;
+    for (uint32_t d = 0; d < n_der; ++d) {
+        int32_t o = -1;
+        for (uint32_t j = der.offset[d]; j < der.offset[d + 1]; ++j) {
+            const uint32_t a = der.member[j];
+            const int32_t  k = (mol_of[a] >= 0 && small[mol_of[a]] == 2) ? (int32_t)sm_index[mol_of[a]] : -1;
+            if (k < 0 || !sm_mixed[k] || (j > der.offset[d] && k != o)) { o = -1; break; }
+            o = k;
+        }
+        d_owner[d] = o;
+    }
+    {
+        uint32_t  hcap = 1024, hn = 0;
+        uint32_t* htab = md_temp_alloc_zero(temp, (size_t)hcap * 4u);     /* template + 1 */
+        uint32_t* thash = md_temp_alloc(temp, ((size_t)n_der + 1) * 4u);
+        if (!htab || !thash) return false;
+        de_off[0] = 0;
+        dt_first[0] = 0;
+        for (uint32_t d = 0; d < n_der; ) {
+            const int32_t o = d_owner[d];
+            uint32_t e = d + 1;
+            while (e < n_der && d_owner[e] == o) e++;
+            /* the run's entries at the templates' end: kept as a new template, or dropped for an alike one */
+            const uint32_t ent0 = n_dent, mem0 = n_dtmem;
+            uint32_t h = 0x811C9DC5u ^ ((e - d) * 0x9E3779B1u);
+            for (uint32_t q = d; q < e; ++q) {
+                for (uint32_t j = der.offset[q]; j < der.offset[q + 1]; ++j) {
+                    const uint32_t a = der.member[j];
+                    const uint32_t m = o >= 0 ? inv[a] - static_atoms - sm_aoff[o] : MIX_REF_OF(a);
+                    de_mem[n_dtmem] = m;
+                    de_w[n_dtmem]   = der.weight[j];
+                    uint32_t wb; memcpy(&wb, &der.weight[j], 4);
+                    h ^= m; h *= 0x01000193u; h ^= wb; h *= 0x01000193u; h ^= h >> 15;
+                    n_dtmem++;
+                }
+                de_rad[n_dent] = der.radius[q];
+                uint32_t rb; memcpy(&rb, &der.radius[q], 4);
+                h ^= rb ^ ((der.offset[q + 1] - der.offset[q]) << 24); h *= 0x01000193u;
+                n_dent++;
+                de_off[n_dent] = n_dtmem;
+            }
+            uint32_t t = UINT32_MAX;
+            if (o >= 0) {
+                for (uint32_t slot = h & (hcap - 1); htab[slot]; slot = (slot + 1) & (hcap - 1)) {
+                    const uint32_t c = htab[slot] - 1, c0 = dt_first[c], c1 = dt_first[c + 1];
+                    if (thash[c] != h || c1 - c0 != n_dent - ent0 || de_off[c1] - de_off[c0] != n_dtmem - mem0) continue;
+                    bool same = true;
+                    for (uint32_t q = 0; same && q < c1 - c0; ++q) same = de_off[c0 + q + 1] - de_off[c0] == de_off[ent0 + q + 1] - mem0 && de_rad[c0 + q] == de_rad[ent0 + q];
+                    for (uint32_t j = 0; same && j < n_dtmem - mem0; ++j) same = de_mem[de_off[c0] + j] == de_mem[mem0 + j] && de_w[de_off[c0] + j] == de_w[mem0 + j];
+                    if (same) { t = c; break; }
+                }
+            }
+            if (t != UINT32_MAX) {
+                n_dent = ent0; n_dtmem = mem0;              /* alike: the one held */
+            } else {
+                t = n_dtmpl++;
+                thash[t] = h;
+                dt_first[n_dtmpl] = n_dent;
+                if (o >= 0) {
+                    if (2 * (hn + 1) > hcap) {                  /* grow: every local template again */
+                        const uint32_t ncap = hcap * 2;
+                        uint32_t* nt = md_temp_alloc_zero(temp, (size_t)ncap * 4u);
+                        if (!nt) return false;
+                        for (uint32_t i = 0; i < hcap; ++i) if (htab[i]) {
+                            uint32_t slot = thash[htab[i] - 1] & (ncap - 1);
+                            while (nt[slot]) slot = (slot + 1) & (ncap - 1);
+                            nt[slot] = htab[i];
+                        }
+                        htab = nt; hcap = ncap;
+                    }
+                    uint32_t slot = h & (hcap - 1);
+                    while (htab[slot]) slot = (slot + 1) & (hcap - 1);
+                    htab[slot] = t + 1;
+                    hn++;
+                }
+            }
+            dr_start[n_drun] = d;
+            dr_info[2 * (size_t)n_drun + 0] = t | (o >= 0 ? 0x80000000u : 0u);
+            dr_info[2 * (size_t)n_drun + 1] = o >= 0 ? mm_of[o] : 0u;
+            n_drun++;
+            d = e;
+        }
+        dr_start[n_drun] = n_der;
+    }
+    T->derived_run_count      = n_drun;
+    T->derived_template_count = n_dtmpl;
+    T->derived_entry_count    = n_dent;
     /* The kinds of small molecule (see small_layout), by a hash of each one's pattern */
     uint32_t* kind_of = md_temp_alloc(temp, ((size_t)small_mols + 1) * 4u);
     uint32_t* kinfo   = md_temp_alloc(temp, ((size_t)small_mols + 1) * 16u);
@@ -2118,10 +2217,14 @@ bool md_render_mol_plan(md_render_mol_plan_t* out, const md_system_t* sys, const
     L.lipid_tubes         = o; o = align256(o + (uint64_t)n_tub * 4u);
     L.lipid_slab_profile  = o; o = align256(o + (uint64_t)n_slab * 16u);
     L.lipid_slab_side     = o; o = align256(o + (uint64_t)n_slab * 4u);
-    L.derived_offset      = o; o = align256(o + ((uint64_t)n_der + 1u) * 4u);
-    L.derived_member      = o; o = align256(o + (uint64_t)n_dmem * 4u);
-    L.derived_weight      = o; o = align256(o + (uint64_t)n_dmem * 4u);
-    L.derived_radius      = o; o = align256(o + (uint64_t)n_der * 4u);
+    L.derived_run_start   = o; o = align256(o + ((uint64_t)n_drun + 1u) * 4u);
+    L.derived_run_info    = o; o = align256(o + (uint64_t)n_drun * 8u);
+    L.derived_run_hint    = o; o = align256(o + ((uint64_t)(n_der + 63u) / 64u + 1u) * 4u);
+    L.derived_template    = o; o = align256(o + ((uint64_t)n_dtmpl + 1u) * 4u);
+    L.derived_offset      = o; o = align256(o + ((uint64_t)n_dent + 1u) * 4u);
+    L.derived_member      = o; o = align256(o + (uint64_t)n_dtmem * 4u);
+    L.derived_weight      = o; o = align256(o + (uint64_t)n_dtmem * 4u);
+    L.derived_radius      = o; o = align256(o + (uint64_t)n_dent * 4u);
     L.lod_range           = o; o = align256(o + (uint64_t)n_lp * 8u);
     L.lod_residue         = o; o = align256(o + (uint64_t)n_lp * 4u);
     for (uint32_t j = 0; j < MD_RENDER_MOL_LOD_LEVELS; ++j) {
@@ -2238,13 +2341,18 @@ bool md_render_mol_plan(md_render_mol_plan_t* out, const md_system_t* sys, const
         memset(single, 0xFF, (size_t)single_words * 4u);
         for (uint32_t k = 0; k < n_ord_all; ++k) single[oh.od_id[k] >> 5] &= ~(1u << (oh.od_id[k] & 31u));
     }
-    memcpy(img + L.derived_offset,    der.offset, ((size_t)n_der + 1u) * 4u);
-    if (n_dmem) {
-        uint32_t* dm = (uint32_t*)(img + L.derived_member);      /* their points as references (MIX_REF) */
-        for (uint32_t i = 0; i < n_dmem; ++i) dm[i] = MIX_REF_OF(der.member[i]);
-        memcpy(img + L.derived_weight, der.weight, (size_t)n_dmem * 4u);
+    memcpy(img + L.derived_run_start, dr_start, ((size_t)n_drun + 1u) * 4u);
+    memcpy(img + L.derived_run_info,  dr_info,  (size_t)n_drun * 8u);
+    {
+        uint32_t* hint = (uint32_t*)(img + L.derived_run_hint);
+        for (uint32_t r = 0; r < n_drun; ++r) for (uint32_t q = (dr_start[r] + 63u) / 64u; 64u * q < dr_start[r + 1]; ++q) hint[q] = r;
+        hint[(n_der + 63u) / 64u] = n_drun ? n_drun - 1u : 0u;
     }
-    if (n_der) memcpy(img + L.derived_radius, der.radius, (size_t)n_der * 4u);
+    memcpy(img + L.derived_template,  dt_first, ((size_t)n_dtmpl + 1u) * 4u);
+    memcpy(img + L.derived_offset,    de_off,   ((size_t)n_dent + 1u) * 4u);
+    memcpy(img + L.derived_member,    de_mem,   (size_t)n_dtmem * 4u);
+    memcpy(img + L.derived_weight,    de_w,     (size_t)n_dtmem * 4u);
+    memcpy(img + L.derived_radius,    de_rad,   (size_t)n_dent * 4u);
     if (small_mols) {
         uint8_t* st = img + L.small_tables;
         memcpy(st + SL.kinds,           kinfo,   (size_t)n_kinds * 16u);
@@ -2320,6 +2428,10 @@ bool md_render_mol_plan(md_render_mol_plan_t* out, const md_system_t* sys, const
     T->lipid_tubes         = L.lipid_tubes;
     T->lipid_slab_profile  = L.lipid_slab_profile;
     T->lipid_slab_side     = L.lipid_slab_side;
+    T->derived_run_start   = L.derived_run_start;
+    T->derived_run_info    = L.derived_run_info;
+    T->derived_run_hint    = L.derived_run_hint;
+    T->derived_template    = L.derived_template;
     T->derived_offset      = L.derived_offset;
     T->derived_member      = L.derived_member;
     T->derived_weight      = L.derived_weight;
@@ -2380,6 +2492,10 @@ bool md_render_mol_write(md_gpu_stream_t s, md_render_mol_topo_t* out, const md_
     out->lipid_tubes         = base + plan->layout.lipid_tubes;
     out->lipid_slab_profile  = base + plan->layout.lipid_slab_profile;
     out->lipid_slab_side     = base + plan->layout.lipid_slab_side;
+    out->derived_run_start   = base + plan->layout.derived_run_start;
+    out->derived_run_info    = base + plan->layout.derived_run_info;
+    out->derived_run_hint    = base + plan->layout.derived_run_hint;
+    out->derived_template    = base + plan->layout.derived_template;
     out->derived_offset      = base + plan->layout.derived_offset;
     out->derived_member      = base + plan->layout.derived_member;
     out->derived_weight      = base + plan->layout.derived_weight;
@@ -2635,8 +2751,9 @@ typedef struct gpu_mol_args_t {
     md_gpu_addr_t page_table;
     uint32_t page_base, has_pages;
     md_gpu_addr_t pt_start, pt_hint, mix0, mix1;
+    md_gpu_addr_t der_run_start, der_run_info, der_run_hint, der_template;
 } gpu_mol_args_t;
-_Static_assert(sizeof(gpu_mol_args_t) == 71 * 8 + 56 * 4, "gpu_mol_args_t mirrors Args");
+_Static_assert(sizeof(gpu_mol_args_t) == 75 * 8 + 56 * 4, "gpu_mol_args_t mirrors Args");
 
 /* The bench's probes of the regroup's write (not in the header): what it
    leaves out (see Args.dbg in the shader: the atoms' order, the bonds; never
@@ -2790,6 +2907,10 @@ static void base_args(gpu_mol_args_t* a, const md_render_mol_topo_t* topo, md_gp
     a->na_index            = topo->nucleic_index;
     a->na_face             = topo->nucleic_face;
     a->na_count            = topo->nucleic_count;
+    a->der_run_start       = topo->derived_run_start;
+    a->der_run_info        = topo->derived_run_info;
+    a->der_run_hint        = topo->derived_run_hint;
+    a->der_template        = topo->derived_template;
     a->der_offset          = topo->derived_offset;
     a->der_member          = topo->derived_member;
     a->der_weight          = topo->derived_weight;

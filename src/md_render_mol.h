@@ -411,16 +411,31 @@ typedef struct md_render_mol_topo_t {
        of lipids and of coarse grained nucleic acids are made of them. An
        atom of a small molecule moves among the points with every regroup,
        and the derived points find it where it is now (mixed_point: its
-       molecule's first point). */
+       molecule's first point). Held as runs of templates: derived point d
+       is of run r, the last whose start <= d (a hint per 64), entry
+       template[t] + d - start[r] of its template t. A run of one mixed
+       molecule's derived points (alike for every molecule of its pattern:
+       a template held once) has its members as places in the molecule; the
+       others' templates are their own, members as references. */
     uint32_t      derived_count;
-    md_gpu_addr_t derived_offset;          /* internal: uint32 [derived_count + 1]     */
-    md_gpu_addr_t derived_member;          /* internal: uint32 per member, its point: a
-                                              static one, or bit 31 and a mixed
-                                              molecule (bits 4..30) and the place in it
-                                              (0..3); the first the reference          */
+    uint32_t      derived_run_count;
+    uint32_t      derived_template_count;
+    uint32_t      derived_entry_count;     /* the templates' derived points            */
+    md_gpu_addr_t derived_run_start;       /* internal: uint32 [derived_run_count + 1]: its first */
+    md_gpu_addr_t derived_run_info;        /* internal: uint2 per run: its template (bit 31: of
+                                              places in a mixed molecule), the molecule
+                                              (mixed_point's index)                    */
+    md_gpu_addr_t derived_run_hint;        /* internal: per 64 derived points + 1: the run of the first */
+    md_gpu_addr_t derived_template;        /* internal: uint32 [template_count + 1]: its first entry */
+    md_gpu_addr_t derived_offset;          /* internal: uint32 [entry_count + 1]: its first member */
+    md_gpu_addr_t derived_member;          /* internal: uint32 per member: its place in the run's
+                                              molecule (0..15), or its point as a reference
+                                              (a static one, or bit 31 and a mixed
+                                              molecule, bits 4..30, and the place in it,
+                                              0..3); the first the reference           */
     md_gpu_addr_t derived_weight;          /* internal: float per member               */
-    md_gpu_addr_t derived_radius;          /* internal: float per derived point, the w
-                                              it is written with (a sphere's radius)    */
+    md_gpu_addr_t derived_radius;          /* internal: float per entry, the w it is
+                                              written with (a sphere's radius)         */
 
     /* Spacefill's level of detail (its `lod` band): levels of spheres,
        each over runs of the static atoms of one molecule, each level
