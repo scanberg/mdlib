@@ -26,6 +26,8 @@
 #include <core/md_str.h>
 #include "bench_common.h"
 #include <md_render_mol.h>
+#include <core/md_vec_math.h>
+#include <math.h>
 
 #include <stdio.h>
 #include <stdlib.h>
@@ -262,6 +264,114 @@ static void molecules(const md_system_t* sys) {
            contiguous, m->count, 100.0 * contiguous_atoms / sys->atom.count, same_order, 100.0 * same_order_atoms / sys->atom.count);
 }
 
+// The repeated large molecules (past MD_RENDER_MOL_SMALL atoms, contiguous and in their reference's order) in chunks as
+// md_render_mol makes them (consecutive residues up to 64 atoms; a larger residue in pieces of 64), each chunk fitted
+// rigidly (Kabsch) to the same atoms of its structure's reference molecule: how far a copy is from template x transform.
+// Each chunk unwrapped about its first atom (orthorhombic minimum image). Also each whole molecule as one rigid body.
+static double fit_rmsd(const md_float3_t* ref, const md_float3_t* cur, uint32_t n, const double cell[3], double* out_max) {
+    md_float3_t* r = malloc(n * sizeof(md_float3_t));
+    md_float3_t* c = malloc(n * sizeof(md_float3_t));
+    double cr[3] = { 0, 0, 0 }, cc[3] = { 0, 0, 0 };
+    for (uint32_t k = 0; k < n; ++k) {
+        const float* pr = &ref[k].x; const float* pc = &cur[k].x;
+        float* qr = &r[k].x; float* qc = &c[k].x;
+        for (int d = 0; d < 3; ++d) {
+            double vr = pr[d], vc = pc[d];
+            if (cell[d] > 0 && k) {
+                vr -= cell[d] * round((vr - (&r[0].x)[d]) / cell[d]);
+                vc -= cell[d] * round((vc - (&c[0].x)[d]) / cell[d]);
+            }
+            qr[d] = (float)vr; qc[d] = (float)vc;
+            cr[d] += vr; cc[d] += vc;
+        }
+    }
+    for (int d = 0; d < 3; ++d) { cr[d] /= n; cc[d] /= n; }
+    const md_float3_t com[2] = { { (float)cr[0], (float)cr[1], (float)cr[2] }, { (float)cc[0], (float)cc[1], (float)cc[2] } };
+    const md_float3_t* xyz[2] = { r, c };
+    const md_float3x3_t R = md_float3x3_optimal_rotation(xyz, NULL, NULL, n, com);
+    double best = 1e30, best_max = 0;
+    for (int tr = 0; tr < 2; ++tr) {         // R or its transpose: whichever way the helper maps
+        double ss = 0, mx = 0;
+        for (uint32_t k = 0; k < n; ++k) {
+            const double v[3] = { (&r[k].x)[0] - cr[0], (&r[k].x)[1] - cr[1], (&r[k].x)[2] - cr[2] };
+            double d2 = 0;
+            for (int i = 0; i < 3; ++i) {
+                double w = cc[i];
+                for (int j = 0; j < 3; ++j) w += (tr ? R.elem[i][j] : R.elem[j][i]) * v[j];
+                const double e = w - (&c[k].x)[i];
+                d2 += e * e;
+            }
+            ss += d2; mx = d2 > mx ? d2 : mx;
+        }
+        if (ss < best) { best = ss; best_max = sqrt(mx); }
+    }
+    free(r); free(c);
+    *out_max = best_max;
+    return sqrt(best / n);
+}
+
+static void fit_report(const md_system_t* sys, const md_system_state_t* st) {
+    const md_molecule_data_t* m = &sys->molecule;
+    if (!m->count || !m->structure_idx) { printf("fit: no structures\n"); return; }
+    double cell[3] = { 0, 0, 0 };
+    if (st->unitcell.flags & MD_UNITCELL_ORTHO) { cell[0] = st->unitcell.x; cell[1] = st->unitcell.y; cell[2] = st->unitcell.z; }
+    size_t* mols = calloc(m->structure_count, sizeof(size_t));
+    for (size_t i = 0; i < m->count; ++i) if (m->structure_idx[i] >= 0) mols[m->structure_idx[i]]++;
+    static const double edge[] = { 0.25, 0.5, 1.0, 2.0, 3.0, 5.0, 10.0, 1e30 };
+    enum { NB = 8 };
+    uint64_t ch_rms[NB] = {0}, ch_max[NB] = {0}, at_max[NB] = {0}, mol_rms[NB] = {0}, mat_rms[NB] = {0};
+    uint64_t chunks = 0, atoms = 0, skipped = 0, refs = 0;
+    double sum_rms = 0;
+    for (size_t i = 0; i < m->count; ++i) {
+        const int32_t s = m->structure_idx[i];
+        const uint32_t beg = m->offset[i], n = m->offset[i + 1] - beg;
+        if (s < 0 || mols[s] < 2 || n <= MD_RENDER_MOL_SMALL) continue;
+        const size_t ri = (size_t)m->structure_ref[s];
+        if (ri == i) { refs++; continue; }
+        int32_t lo = INT32_MAX, hi = -1, rlo = INT32_MAX;
+        for (uint32_t k = 0; k < n; ++k) { const int32_t a = md_system_molecule_slot_atom(sys, beg + k); lo = a < lo ? a : lo; hi = a > hi ? a : hi; }
+        for (uint32_t k = 0; k < n; ++k) { const int32_t a = md_system_molecule_slot_atom(sys, m->offset[ri] + k); rlo = a < rlo ? a : rlo; }
+        if ((uint32_t)(hi - lo + 1) != n) { skipped++; continue; }
+        // the chunks: residue runs up to 64 atoms
+        uint32_t o = 0;
+        while (o < n) {
+            uint32_t e = o;
+            while (e < n) {
+                const md_residue_idx_t r = md_system_residue_find_by_atom_idx(sys, (size_t)(lo + e));
+                const md_urange_t rr = r >= 0 ? md_system_residue_atom_range(sys, (size_t)r) : (md_urange_t){ (uint32_t)(lo + e), (uint32_t)(lo + e + 1) };
+                uint32_t re = MD_MIN(rr.end, (uint32_t)hi + 1) - (uint32_t)lo;
+                if (re - o > 64) {
+                    if (e > o) break;            // the run so far; this residue next
+                    re = MD_MIN(o + 64, re);     // a residue larger than a chunk: in pieces
+                }
+                e = re;
+                if (e - o >= 64) break;
+            }
+            if (e - o >= 3) {
+                double mx;
+                const double rms = fit_rmsd(st->xyz + rlo + o, st->xyz + lo + o, e - o, cell, &mx);
+                int b = 0; while (rms > edge[b]) ++b; ch_rms[b]++;
+                int c = 0; while (mx > edge[c]) ++c; ch_max[c]++; at_max[c] += e - o;
+                chunks++; atoms += e - o; sum_rms += rms;
+            }
+            o = e;
+        }
+        double mx;
+        const double rms = fit_rmsd(st->xyz + rlo, st->xyz + lo, n, cell, &mx);
+        int b = 0; while (rms > edge[b]) ++b; mol_rms[b]++; mat_rms[b] += n;
+    }
+    printf("\nfit of repeated large molecules (> %d atoms) to their reference: %llu chunks, %llu atoms (references %llu, not runs %llu); mean chunk rmsd %.3f A\n",
+           MD_RENDER_MOL_SMALL, (unsigned long long)chunks, (unsigned long long)atoms, (unsigned long long)refs, (unsigned long long)skipped, chunks ? sum_rms / chunks : 0.0);
+    printf("  %10s %12s %12s %14s %14s\n", "up to A", "chunk rmsd", "chunk max", "atoms by max", "molecule rmsd (atoms)");
+    for (int b = 0; b < NB; ++b) {
+        char lab[16]; if (edge[b] > 1e29) snprintf(lab, sizeof lab, "more"); else snprintf(lab, sizeof lab, "%.2f", edge[b]);
+        printf("  %10s %11.1f%% %11.1f%% %13.1f%% %13.1f%%\n", lab, chunks ? 100.0 * ch_rms[b] / chunks : 0.0, chunks ? 100.0 * ch_max[b] / chunks : 0.0,
+               atoms ? 100.0 * at_max[b] / atoms : 0.0, atoms ? 100.0 * mat_rms[b] / atoms : 0.0);
+    }
+    (void)mol_rms;
+    free(mols);
+}
+
 static bool load(md_system_t* sys, md_system_state_t* st, md_str_t path) {
     if (md_str_ends_with(path, MD_STR_LIT(".gro"))) return md_gro_system_init_from_file(sys, st, path, NULL);
     if (md_str_ends_with(path, MD_STR_LIT(".pdb"))) return md_pdb_system_init_from_file(sys, st, path, NULL);
@@ -271,7 +381,7 @@ static bool load(md_system_t* sys, md_system_state_t* st, md_str_t path) {
 }
 
 int main(int argc, char** argv) {
-    bool infer = true, trim = false, heap = false, profile = false, plan = false, kinds = false;
+    bool infer = true, trim = false, heap = false, profile = false, plan = false, kinds = false, fit = false, topo = false;
     int threads = 8;
     size_t max_atoms = 20000000;
     const char* files[2] = {0};
@@ -283,11 +393,13 @@ int main(int argc, char** argv) {
         else if (!strcmp(argv[i], "--profile")) profile = true;
         else if (!strcmp(argv[i], "--plan")) plan = true;
         else if (!strcmp(argv[i], "--kinds")) kinds = true;
+        else if (!strcmp(argv[i], "--fit")) fit = true;
+        else if (!strcmp(argv[i], "--topo")) { topo = true; plan = true; }
         else if (!strcmp(argv[i], "--threads") && i + 1 < argc) threads = atoi(argv[++i]);
         else if (!strcmp(argv[i], "--max-atoms") && i + 1 < argc) max_atoms = strtoull(argv[++i], NULL, 10);
         else if (nf < 2) files[nf++] = argv[i];
     }
-    if (!nf) { fprintf(stderr, "usage: md_sys_census [--no-infer] [--trim] [--heap] [--profile] [--plan] [--threads n] [--max-atoms n] file [supplement.psf|.top|.itp]\n"); return 1; }
+    if (!nf) { fprintf(stderr, "usage: md_sys_census [--no-infer] [--trim] [--heap] [--profile] [--plan] [--topo] [--fit] [--threads n] [--max-atoms n] file [supplement.psf|.top|.itp]\n"); return 1; }
 
     printf("footprint at start %.1f MB\n", footprint_mb());
     g_backing = heap ? md_get_heap_allocator() : md_get_page_allocator();
@@ -366,6 +478,7 @@ int main(int argc, char** argv) {
         }
         free(key); free(cnt); free(res1);
     }
+    if (fit) fit_report(&sys, &st);
     if (plan) {      // md_render_mol's plan: its counts and the topology's size
         md_temp_scope_t temp = md_temp_begin();
         md_render_mol_plan_t pl;
@@ -379,6 +492,46 @@ int main(int argc, char** argv) {
                T->packed_points ? "packed" : "float4");
         for (int j = 0; j < MD_RENDER_MOL_LOD_LEVELS; ++j)
             printf("  lod level %d: first %u, %u points (%u keyed), %u clusters\n", j, T->lod_first[j], T->lod_count[j], T->lod_keyed[j], T->lod_cluster_count[j]);
+        if (topo) {      // the topology block's arrays by size: each from its offset to the next one's
+            struct { char n[48]; uint64_t off, sz; } es[256];
+            int ne = 0;
+            #define ADD(NAME, ADDR) do { if (ne < 256) { es[ne].off = (uint64_t)(ADDR); snprintf(es[ne].n, sizeof es[ne].n, "%s", NAME); ne++; } } while (0)
+            #define ADDK(NAME, ARR, K) for (int k_ = 0; k_ < (K); ++k_) { char nm_[48]; snprintf(nm_, sizeof nm_, "%s[%d]", NAME, k_); ADD(nm_, (ARR)[k_]); }
+            ADD("resident", T->resident); ADD("regroups", T->regroups); ADD("atom_type", T->atom_type); ADD("type_radius", T->type_radius);
+            ADD("atom_order", T->atom_order); ADD("static_runs", T->static_runs); ADD("atom_cluster_offset", T->atom_cluster_offset);
+            ADD("bond_pairs", T->bond_pairs); ADD("bond_ids", T->bond_ids); ADDK("bond_cluster_offset", T->bond_cluster_offset, MD_RENDER_MOL_BOND_KIND_COUNT);
+            ADD("backbone_index", T->backbone_index); ADD("backbone_segment", T->backbone_segment); ADD("backbone_carbonyl", T->backbone_carbonyl);
+            ADD("backbone_chain", T->backbone_chain); ADD("nucleic_index", T->nucleic_index); ADD("nucleic_segment", T->nucleic_segment);
+            ADD("nucleic_face", T->nucleic_face); ADDK("ring_points", T->ring_points, MD_RENDER_MOL_RING_SIZES);
+            ADDK("ring_segment", T->ring_segment, MD_RENDER_MOL_RING_SIZES); ADD("stick_points", T->stick_points); ADD("stick_segment", T->stick_segment);
+            ADD("gap_points", T->gap_points); ADD("gap_residue", T->gap_residue); ADD("single_bonds", T->single_bonds);
+            ADD("lipid_spheres", T->lipid_spheres); ADD("lipid_tubes", T->lipid_tubes); ADD("lipid_slab_profile", T->lipid_slab_profile);
+            ADD("lipid_slab_side", T->lipid_slab_side); ADD("derived_run_start", T->derived_run_start); ADD("derived_run_info", T->derived_run_info);
+            ADD("derived_run_hint", T->derived_run_hint); ADD("derived_template", T->derived_template); ADD("derived_attr", T->derived_attr);
+            ADD("derived_offset", T->derived_offset); ADD("derived_member", T->derived_member); ADD("derived_weight", T->derived_weight);
+            ADD("derived_radius", T->derived_radius); ADDK("lod_cluster_offset", T->lod_cluster_offset, MD_RENDER_MOL_LOD_LEVELS);
+            ADDK("lod_key", T->lod_key, MD_RENDER_MOL_LOD_LEVELS); ADD("lod_range", T->lod_range); ADD("lod_residue", T->lod_residue);
+            ADD("small_tables", T->small_tables); ADD("mixed_point", T->mixed_point);
+            ADD("orders.order_atoms", T->orders.order_atoms); ADD("orders.order_id", T->orders.order_id); ADD("orders.order_ref", T->orders.order_ref);
+            ADD("orders.order_points", T->orders.order_points); ADDK("orders.aromatic_atoms", T->orders.aromatic_atoms, MD_RENDER_MOL_RING_SIZES);
+            ADDK("orders.aromatic_points", T->orders.aromatic_points, MD_RENDER_MOL_RING_SIZES);
+            ADDK("orders.aromatic_id", T->orders.aromatic_id, MD_RENDER_MOL_RING_SIZES); ADD("orders.partner_atoms", T->orders.partner_atoms);
+            ADD("orders.partner_points", T->orders.partner_points); ADD("orders.partner_id", T->orders.partner_id); ADD("orders.partner_ref", T->orders.partner_ref);
+            ADD("orders.side", T->orders.side);
+            #undef ADDK
+            #undef ADD
+            for (int i = 1; i < ne; ++i) for (int j = i; j > 0 && es[j].off < es[j - 1].off; --j) { __typeof__(es[0]) t = es[j]; es[j] = es[j - 1]; es[j - 1] = t; }
+            for (int i = 0; i < ne; ++i) {
+                uint64_t next = pl.size;
+                for (int j = i + 1; j < ne; ++j) if (es[j].off > es[i].off) { next = es[j].off; break; }
+                es[i].sz = next - es[i].off;
+                if (i + 1 < ne && es[i + 1].off == es[i].off) es[i].sz = 0;    // absent ones share an offset: the last takes it
+            }
+            for (int i = 1; i < ne; ++i) for (int j = i; j > 0 && es[j].sz > es[j - 1].sz; --j) { __typeof__(es[0]) t = es[j]; es[j] = es[j - 1]; es[j - 1] = t; }
+            printf("  topology by array:\n");
+            for (int i = 0; i < ne && es[i].sz; ++i)
+                printf("    %-30s %9.1f MB %6.2f B an atom\n", es[i].n, es[i].sz / 1048576.0, (double)es[i].sz / (double)sys.atom.count);
+        }
         md_temp_end(temp);
         return 0;
     }
