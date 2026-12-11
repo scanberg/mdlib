@@ -36,10 +36,11 @@
     X(part.res_offset) X(part.type_idx) X(part.type.id) X(part.type.flags) X(part.strand) \
     X(protein_backbone.range.offset) X(protein_backbone.range.part_idx) X(protein_backbone.segment.atoms) X(protein_backbone.segment.res_idx) \
     X(nucleic_backbone.range.offset) X(nucleic_backbone.range.part_idx) X(nucleic_backbone.segment.atoms) X(nucleic_backbone.segment.res_idx) \
-    X(lipid.residue_offset) X(lipid.residue_idx) X(lipid.head_offset) X(lipid.tail_offset) \
-    X(lipid.head.offset) X(lipid.head.atom_idx) \
-    X(lipid.tail.spine_offset) X(lipid.tail.spine_idx) X(lipid.tail.atom_offset) X(lipid.tail.atom_idx) \
-    X(lipid.tail.anchor_beg) X(lipid.tail.anchor_end) X(lipid.tail.head_beg) X(lipid.tail.head_end) X(lipid.tail.kind) \
+    X(lipid.head_offset) X(lipid.tail_offset) X(lipid.tmpl) X(lipid.atom_base) X(lipid.res_base) \
+    X(lipid.templ.res_offset) X(lipid.templ.res) X(lipid.templ.head_offset) X(lipid.templ.tail_offset) \
+    X(lipid.templ.head_atom_offset) X(lipid.templ.head_atom) X(lipid.templ.spine_offset) X(lipid.templ.spine) \
+    X(lipid.templ.tail_atom_offset) X(lipid.templ.tail_atom) X(lipid.templ.anchor_beg) X(lipid.templ.anchor_end) \
+    X(lipid.templ.head_beg) X(lipid.templ.head_end) X(lipid.templ.kind) \
     X(bond.explicit_pairs) X(bond.explicit_flags) X(bond.explicit_conn.atom_idx) X(bond.explicit_conn.bond_idx) X(bond.explicit_conn.offset) \
     X(bond.unit_atom) X(bond.unit_bond) X(bond.unit_tmpl) X(bond.atom_page) X(bond.tmpl_atom) X(bond.tmpl_bond) \
     X(bond.tmpl_conn_offset) X(bond.tmpl_conn_atom) X(bond.tmpl_conn_bond) X(bond.tmpl_pairs) X(bond.tmpl_flags) \

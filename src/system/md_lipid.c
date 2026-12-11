@@ -1,5 +1,6 @@
 ﻿#include "md_infer_internal.h"
 #include <core/md_arena_allocator.h>
+#include <core/md_hash.h>
 
 // Lipid inference: the lipids of a system, their heads and tails (md_util.h).
 
@@ -178,8 +179,43 @@ static void push_index_range(uint32_t** offset, int32_t** idx, const int32_t* sr
     md_array_push(*offset, (uint32_t)md_array_size(*idx), alloc);
 }
 
-// The empty lipid data, whose offsets start at 0
-static void init_lipid_data(md_lipid_data_t* lipid, md_allocator_i* alloc) {
+// The lipid of one molecule as found, of the indices of the system: made into a template after (lipid_emit)
+typedef struct lipid_scratch_t {
+    size_t    count;
+    uint32_t* residue_offset;
+    int32_t*  residue_idx;
+    uint32_t* head_offset;
+    uint32_t* tail_offset;
+    struct {
+        size_t    count;
+        uint32_t* offset;
+        int32_t*  atom_idx;
+    } head;
+    struct {
+        size_t    count;
+        uint32_t* spine_offset;
+        int32_t*  spine_idx;
+        uint32_t* atom_offset;
+        int32_t*  atom_idx;
+        int32_t*  anchor_beg;
+        int32_t*  anchor_end;
+        uint32_t* head_beg;
+        uint32_t* head_end;
+        md_lipid_tail_kind_t* kind;
+    } tail;
+} lipid_scratch_t;
+
+// The empty scratch, whose offsets start at 0; its arrays kept
+static void init_lipid_data(lipid_scratch_t* lipid, md_allocator_i* alloc) {
+    lipid->count = lipid->head.count = lipid->tail.count = 0;
+    md_array_shrink(lipid->residue_offset, 0); md_array_shrink(lipid->residue_idx, 0);
+    md_array_shrink(lipid->head_offset, 0); md_array_shrink(lipid->tail_offset, 0);
+    md_array_shrink(lipid->head.offset, 0); md_array_shrink(lipid->head.atom_idx, 0);
+    md_array_shrink(lipid->tail.spine_offset, 0); md_array_shrink(lipid->tail.spine_idx, 0);
+    md_array_shrink(lipid->tail.atom_offset, 0); md_array_shrink(lipid->tail.atom_idx, 0);
+    md_array_shrink(lipid->tail.anchor_beg, 0); md_array_shrink(lipid->tail.anchor_end, 0);
+    md_array_shrink(lipid->tail.head_beg, 0); md_array_shrink(lipid->tail.head_end, 0);
+    md_array_shrink(lipid->tail.kind, 0);
     md_array_push(lipid->residue_offset, 0, alloc);
     md_array_push(lipid->head_offset, 0, alloc);
     md_array_push(lipid->tail_offset, 0, alloc);
@@ -190,7 +226,7 @@ static void init_lipid_data(md_lipid_data_t* lipid, md_allocator_i* alloc) {
 
 // Records a lipid of the residues residues (ascending), with the heads and tails pushed for it since the last one (none
 // when its anatomy is not known)
-static void record_lipid(md_lipid_data_t* lipid, const int32_t* residues, size_t num_residues, md_allocator_i* alloc) {
+static void record_lipid(lipid_scratch_t* lipid, const int32_t* residues, size_t num_residues, md_allocator_i* alloc) {
     push_index_range(&lipid->residue_offset, &lipid->residue_idx, residues, num_residues, alloc);
     md_array_push(lipid->head_offset, (uint32_t)lipid->head.count, alloc);
     md_array_push(lipid->tail_offset, (uint32_t)lipid->tail.count, alloc);
@@ -279,7 +315,7 @@ static void lipid_extent(uint8_t* in_lipid, const md_system_t* sys, const lipid_
 }
 
 // The lipid of a molecule, if it is or holds one
-static void infer_lipid_molecule(md_lipid_data_t* lipid, const md_system_t* sys, const lipid_mol_t* mol, const uint8_t* in_fused_ring, md_allocator_i* temp_arena, md_allocator_i* alloc) {
+static void infer_lipid_molecule(lipid_scratch_t* lipid, const md_system_t* sys, const lipid_mol_t* mol, const uint8_t* in_fused_ring, md_allocator_i* temp_arena, md_allocator_i* alloc) {
     const int32_t n = mol->n;
     const int32_t* atoms = mol->atoms;
     const int32_t nc = mol->num_residues;
@@ -620,21 +656,146 @@ done:
     md_vm_arena_set_pos_back(temp_arena, pos);
 }
 
+static void lipid_scratch_free(lipid_scratch_t* l, md_allocator_i* a) {
+    md_array_free(l->residue_offset, a); md_array_free(l->residue_idx, a);
+    md_array_free(l->head_offset, a); md_array_free(l->tail_offset, a);
+    md_array_free(l->head.offset, a); md_array_free(l->head.atom_idx, a);
+    md_array_free(l->tail.spine_offset, a); md_array_free(l->tail.spine_idx, a);
+    md_array_free(l->tail.atom_offset, a); md_array_free(l->tail.atom_idx, a);
+    md_array_free(l->tail.anchor_beg, a); md_array_free(l->tail.anchor_end, a);
+    md_array_free(l->tail.head_beg, a); md_array_free(l->tail.head_end, a);
+    md_array_free(l->tail.kind, a);
+}
+
+// The templates found: each as its key (what it is, local, as a sequence of numbers), found by its hash
+typedef struct lipid_templates_t {
+    md_array(uint32_t) key;          // the keys one after the other
+    md_array(uint32_t) key_offset;   // [templates + 1]
+    md_array(uint32_t) next;         // [template] the next of the same hash, UINT32_MAX for none
+    md_hashmap32_t     first;        // hash -> first template of it
+    bool               init;
+} lipid_templates_t;
+
+static void lipid_templates_free(lipid_templates_t* tm, md_allocator_i* a) {
+    md_array_free(tm->key, a);
+    md_array_free(tm->key_offset, a);
+    md_array_free(tm->next, a);
+    if (tm->init) md_hashmap_free(&tm->first);
+}
+
+static inline void lipid_key_range(md_array(uint32_t)* key, const uint32_t* offset, const int32_t* idx, size_t i, int32_t base, md_allocator_i* a) {
+    const uint32_t beg = offset[i], end = offset[i + 1];
+    md_array_push(*key, end - beg, a);
+    for (uint32_t k = beg; k < end; ++k) md_array_push(*key, (uint32_t)(idx[k] - base), a);
+}
+
+// The lipid of one molecule (one.count == 1) into out: its template, found among those alike or made
+static void lipid_emit(md_lipid_data_t* out, lipid_templates_t* tm, const lipid_scratch_t* one, const md_system_t* sys, md_allocator_i* heap, md_allocator_i* alloc) {
+    MD_ASSERT(one->count == 1);
+    const int32_t* res = one->residue_idx;
+    const size_t nres = md_array_size(one->residue_idx);
+    // Its bases: its first residue (they are ascending) and that residue's first atom; a lipid without residues
+    // (none is) of none
+    const int32_t res_base = nres ? res[0] : 0;
+    const int32_t atom_base = nres ? (int32_t)md_system_residue_atom_range(sys, (size_t)res_base).beg : 0;
+
+    if (!tm->init) {
+        tm->first = (md_hashmap32_t){ .allocator = heap };
+        md_array_push(tm->key_offset, 0, heap);
+        tm->init = true;
+    }
+    // Its key: the residues, the heads, the tails, all local
+    const size_t key_beg = md_array_size(tm->key);
+    md_array_push(tm->key, (uint32_t)nres, heap);
+    for (size_t k = 0; k < nres; ++k) md_array_push(tm->key, (uint32_t)(res[k] - res_base), heap);
+    md_array_push(tm->key, (uint32_t)one->head.count, heap);
+    for (size_t h = 0; h < one->head.count; ++h) lipid_key_range(&tm->key, one->head.offset, one->head.atom_idx, h, atom_base, heap);
+    md_array_push(tm->key, (uint32_t)one->tail.count, heap);
+    for (size_t t = 0; t < one->tail.count; ++t) {
+        lipid_key_range(&tm->key, one->tail.spine_offset, one->tail.spine_idx, t, atom_base, heap);
+        lipid_key_range(&tm->key, one->tail.atom_offset, one->tail.atom_idx, t, atom_base, heap);
+        md_array_push(tm->key, (uint32_t)(one->tail.anchor_beg[t] - atom_base), heap);
+        md_array_push(tm->key, one->tail.anchor_end[t] == -1 ? (uint32_t)MD_LIPID_NO_ANCHOR : (uint32_t)(one->tail.anchor_end[t] - atom_base), heap);
+        md_array_push(tm->key, one->tail.head_beg[t], heap);
+        md_array_push(tm->key, one->tail.head_end[t], heap);
+        md_array_push(tm->key, (uint32_t)one->tail.kind[t], heap);
+    }
+    const size_t key_len = md_array_size(tm->key) - key_beg;
+    const uint64_t hash = md_hash64(tm->key + key_beg, key_len * sizeof(uint32_t), 0) | 1;   // never a reserved key
+
+    uint32_t found = UINT32_MAX;
+    const uint32_t* first = md_hashmap_get(&tm->first, hash);
+    for (uint32_t t = first ? *first : UINT32_MAX; t != UINT32_MAX; t = tm->next[t]) {
+        const uint32_t b = tm->key_offset[t], n = tm->key_offset[t + 1] - b;
+        if (n == key_len && md_memcmp(tm->key + b, tm->key + key_beg, key_len * sizeof(uint32_t)) == 0) { found = t; break; }
+    }
+
+    if (found != UINT32_MAX) {
+        md_array_shrink(tm->key, key_beg);
+    } else {
+        found = (uint32_t)out->templ.count;
+        md_array_push(tm->key_offset, (uint32_t)md_array_size(tm->key), heap);
+        md_array_push(tm->next, first ? *first : UINT32_MAX, heap);
+        md_hashmap_add(&tm->first, hash, found);
+
+        // The template, local
+        for (size_t k = 0; k < nres; ++k) md_array_push(out->templ.res, res[k] - res_base, alloc);
+        md_array_push(out->templ.res_offset, (uint32_t)md_array_size(out->templ.res), alloc);
+        for (size_t h = 0; h < one->head.count; ++h) {
+            for (uint32_t k = one->head.offset[h]; k < one->head.offset[h + 1]; ++k) md_array_push(out->templ.head_atom, one->head.atom_idx[k] - atom_base, alloc);
+            md_array_push(out->templ.head_atom_offset, (uint32_t)md_array_size(out->templ.head_atom), alloc);
+        }
+        md_array_push(out->templ.head_offset, (uint32_t)(md_array_size(out->templ.head_atom_offset) - 1), alloc);
+        for (size_t t = 0; t < one->tail.count; ++t) {
+            for (uint32_t k = one->tail.spine_offset[t]; k < one->tail.spine_offset[t + 1]; ++k) md_array_push(out->templ.spine, one->tail.spine_idx[k] - atom_base, alloc);
+            md_array_push(out->templ.spine_offset, (uint32_t)md_array_size(out->templ.spine), alloc);
+            for (uint32_t k = one->tail.atom_offset[t]; k < one->tail.atom_offset[t + 1]; ++k) md_array_push(out->templ.tail_atom, one->tail.atom_idx[k] - atom_base, alloc);
+            md_array_push(out->templ.tail_atom_offset, (uint32_t)md_array_size(out->templ.tail_atom), alloc);
+            md_array_push(out->templ.anchor_beg, one->tail.anchor_beg[t] - atom_base, alloc);
+            md_array_push(out->templ.anchor_end, one->tail.anchor_end[t] == -1 ? MD_LIPID_NO_ANCHOR : one->tail.anchor_end[t] - atom_base, alloc);
+            md_array_push(out->templ.head_beg, one->tail.head_beg[t], alloc);
+            md_array_push(out->templ.head_end, one->tail.head_end[t], alloc);
+            md_array_push(out->templ.kind, one->tail.kind[t], alloc);
+        }
+        md_array_push(out->templ.tail_offset, (uint32_t)(md_array_size(out->templ.spine_offset) - 1), alloc);
+        out->templ.count += 1;
+    }
+
+    md_array_push(out->tmpl, found, alloc);
+    md_array_push(out->atom_base, atom_base, alloc);
+    md_array_push(out->res_base, res_base, alloc);
+    out->head.count += one->head.count;
+    out->tail.count += one->tail.count;
+    md_array_push(out->head_offset, (uint32_t)out->head.count, alloc);
+    md_array_push(out->tail_offset, (uint32_t)out->tail.count, alloc);
+    out->count += 1;
+}
+
 bool md_lipid_infer(md_lipid_data_t* out, const md_system_t* sys, md_allocator_i* alloc) {
     MD_ASSERT(out);
     MD_ASSERT(sys);
     MD_ASSERT(alloc);
     MD_ASSERT(out != &sys->lipid);
     md_lipid_data_free(out, alloc);
-    md_lipid_data_t* lipid = out;
-    init_lipid_data(lipid, alloc);
-    // Without bonds every lipid by name is a molecule of its own residue, without heads and tails
+    md_array_push(out->head_offset, 0, alloc);
+    md_array_push(out->tail_offset, 0, alloc);
+    md_array_push(out->templ.res_offset, 0, alloc);
+    md_array_push(out->templ.head_offset, 0, alloc);
+    md_array_push(out->templ.tail_offset, 0, alloc);
+    md_array_push(out->templ.head_atom_offset, 0, alloc);
+    md_array_push(out->templ.spine_offset, 0, alloc);
+    md_array_push(out->templ.tail_atom_offset, 0, alloc);
     if (sys->atom.count == 0 || sys->residue.count == 0) {
         return true;
     }
 
     md_temp_scope_t temp = md_temp_begin_avoid(alloc);
     md_allocator_i* temp_arena = md_temp_allocator(temp);
+    // The lipid of each molecule as found, and the templates found so far: on the heap, as the temporary arena is
+    // rewound molecule by molecule
+    md_allocator_i* heap = md_get_heap_allocator();
+    lipid_scratch_t one = {0};
+    lipid_templates_t tm = {0};
 
     // The atoms of fused rings: a skeleton (a sterol) rather than a chain
     uint8_t* in_fused_ring = NULL;
@@ -723,10 +884,14 @@ bool md_lipid_infer(md_lipid_data_t* out, const md_system_t* sys, md_allocator_i
             }
             mol.contiguous = n > 0 && mol.atoms[n - 1] - mol.atoms[0] == (int32_t)n - 1;
         }
-        infer_lipid_molecule(lipid, sys, &mol, in_fused_ring, temp_arena, alloc);
+        init_lipid_data(&one, heap);
+        infer_lipid_molecule(&one, sys, &mol, in_fused_ring, temp_arena, heap);
+        if (one.count) lipid_emit(out, &tm, &one, sys, heap, alloc);
         md_vm_arena_set_pos_back(temp_arena, mark);
     }
 
+    lipid_scratch_free(&one, heap);
+    lipid_templates_free(&tm, heap);
     md_temp_end(temp);
     return true;
 }
@@ -737,10 +902,10 @@ void md_system_infer_lipid_kinds(md_system_t* sys) {
     md_temp_scope_t temp = md_temp_begin_avoid(sys->alloc);
     uint8_t* in_lipid = md_temp_alloc_zero_array(temp, uint8_t, MD_MAX(sys->residue.count, 1));
     for (size_t l = 0; l < lipid->count; ++l) {
-        const int32_t* res = md_lipid_residues(lipid, l);
-        const size_t n = md_lipid_residue_count(lipid, l);
-        for (size_t k = 0; k < n; ++k) {
-            if (res[k] >= 0 && (size_t)res[k] < sys->residue.count) in_lipid[res[k]] = 1;
+        const md_lipid_span_t res = md_lipid_residues(lipid, l);
+        for (size_t k = 0; k < res.count; ++k) {
+            const int32_t r = md_lipid_span_at(res, k);
+            if (r >= 0 && (size_t)r < sys->residue.count) in_lipid[r] = 1;
         }
     }
     for (size_t r = 0; r < sys->residue.count; ++r) {
@@ -763,10 +928,15 @@ size_t md_lipid_tail_atom_mask(uint8_t* out, const md_lipid_data_t* lipid, size_
     MD_ASSERT(lipid);
     md_memset(out, 0, atom_count);
     size_t count = 0;
-    const size_t n = md_array_size(lipid->tail.atom_idx);
-    for (size_t k = 0; k < n; ++k) {
-        const md_atom_idx_t a = lipid->tail.atom_idx[k];
-        if (a >= 0 && (size_t)a < atom_count && !out[a]) { out[a] = 1; count += 1; }
+    for (size_t l = 0; l < lipid->count; ++l) {
+        const uint32_t t = lipid->tmpl[l];
+        const int32_t base = lipid->atom_base[l];
+        for (uint32_t k = lipid->templ.tail_offset[t]; k < lipid->templ.tail_offset[t + 1]; ++k) {
+            for (uint32_t j = lipid->templ.tail_atom_offset[k]; j < lipid->templ.tail_atom_offset[k + 1]; ++j) {
+                const md_atom_idx_t a = lipid->templ.tail_atom[j] + base;
+                if (a >= 0 && (size_t)a < atom_count && !out[a]) { out[a] = 1; count += 1; }
+            }
+        }
     }
     return count;
 }

@@ -419,8 +419,9 @@ void md_system_split_lipid_parts(md_system_t* sys) {
     uint8_t* core  = md_temp_alloc_zero_array(temp, uint8_t, num_res);
     uint8_t* sugar = md_temp_alloc_zero_array(temp, uint8_t, num_res);
     for (size_t t = 0; t < sys->lipid.tail.count; ++t) {
-        for (uint32_t k = sys->lipid.tail.atom_offset[t]; k < sys->lipid.tail.atom_offset[t + 1]; ++k) {
-            const md_residue_idx_t r = md_system_residue_find_by_atom_idx(sys, (size_t)sys->lipid.tail.atom_idx[k]);
+        const md_lipid_span_t atoms = md_lipid_tail_atoms(&sys->lipid, t);
+        for (size_t k = 0; k < atoms.count; ++k) {
+            const md_residue_idx_t r = md_system_residue_find_by_atom_idx(sys, (size_t)md_lipid_span_at(atoms, k));
             if (r >= 0) core[r] = 1;
         }
     }

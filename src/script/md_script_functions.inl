@@ -3925,14 +3925,14 @@ static int _lipid(data_t* dst, data_t arg[], eval_context_t* ctx) {
     // The atoms of each lipid: a run when its residues are consecutive, as they mostly are
     md_array(md_bitset_t) sets = 0;
     for (size_t l = 0; l < lipid->count; ++l) {
-        const int32_t* residues = md_lipid_residues(lipid, l);
-        const size_t num_residues = md_lipid_residue_count(lipid, l);
+        const md_lipid_span_t residues = md_lipid_residues(lipid, l);
+        const size_t num_residues = residues.count;
         if (num_residues == 0) continue;
         md_bitset_t set = md_bitset_empty_set();
         bool in_ctx = !ctx->mol_ctx;
-        md_urange_t run = md_system_residue_atom_range(sys, (size_t)residues[0]);
+        md_urange_t run = md_system_residue_atom_range(sys, (size_t)md_lipid_span_at(residues, 0));
         for (size_t i = 1; i <= num_residues; ++i) {
-            const md_urange_t r = i < num_residues ? md_system_residue_atom_range(sys, (size_t)residues[i]) : (md_urange_t){0, 0};
+            const md_urange_t r = i < num_residues ? md_system_residue_atom_range(sys, (size_t)md_lipid_span_at(residues, i)) : (md_urange_t){0, 0};
             if (i < num_residues && r.beg == run.end) {
                 run.end = r.end;
                 continue;
@@ -4109,10 +4109,9 @@ static int _head(data_t* dst, data_t arg[], eval_context_t* ctx) {
         md_lipid_tail_atom_mask(in_tail, &sys->lipid, sys->atom.count);
         for (size_t l = 0; l < sys->lipid.count; ++l) {
             if (sys->lipid.head_offset[l + 1] == sys->lipid.head_offset[l]) continue;
-            const int32_t* residues = md_lipid_residues(&sys->lipid, l);
-            const size_t num_residues = md_lipid_residue_count(&sys->lipid, l);
-            for (size_t c = 0; c < num_residues; ++c) {
-                const md_urange_t r = md_system_residue_atom_range(sys, (size_t)residues[c]);
+            const md_lipid_span_t residues = md_lipid_residues(&sys->lipid, l);
+            for (size_t c = 0; c < residues.count; ++c) {
+                const md_urange_t r = md_system_residue_atom_range(sys, (size_t)md_lipid_span_at(residues, c));
                 for (uint32_t i = r.beg; i < r.end; ++i) {
                     if (!in_tail[i]) md_bitmask_set_bit(&b, i);
                 }
@@ -4137,10 +4136,9 @@ static int _tail(data_t* dst, data_t arg[], eval_context_t* ctx) {
     md_array(uint32_t) tails = 0;
     for (size_t t = 0; t < lipid->tail.count; ++t) {
         if (ctx->mol_ctx) {
-            const int32_t* atoms = md_lipid_tail_atoms(lipid, t);
-            const size_t n = md_lipid_tail_atom_count(lipid, t);
+            const md_lipid_span_t atoms = md_lipid_tail_atoms(lipid, t);
             bool inside = true;
-            for (size_t k = 0; k < n && inside; ++k) inside = md_bitset_test(*ctx->mol_ctx, (uint32_t)atoms[k]);
+            for (size_t k = 0; k < atoms.count && inside; ++k) inside = md_bitset_test(*ctx->mol_ctx, (uint32_t)md_lipid_span_at(atoms, k));
             if (!inside) continue;
         }
         md_array_push(tails, (uint32_t)t, ctx->temp_alloc);
@@ -4164,9 +4162,8 @@ static int _tail(data_t* dst, data_t arg[], eval_context_t* ctx) {
                 md_bitmask_clear(&b);
                 slot = s;
             }
-            const int32_t* atoms = md_lipid_tail_atoms(lipid, tails[i]);
-            const size_t n = md_lipid_tail_atom_count(lipid, tails[i]);
-            for (size_t k = 0; k < n; ++k) md_bitmask_set_bit(&b, (uint32_t)atoms[k]);
+            const md_lipid_span_t atoms = md_lipid_tail_atoms(lipid, tails[i]);
+            for (size_t k = 0; k < atoms.count; ++k) md_bitmask_set_bit(&b, (uint32_t)md_lipid_span_at(atoms, k));
         }
         if (count > 0) bf_arr[slot] = md_bitmask_extract(&b, alloc);
         md_bitmask_free(&b);
@@ -4176,11 +4173,10 @@ static int _tail(data_t* dst, data_t arg[], eval_context_t* ctx) {
     if (ctx->vis) {
         const md_float3_t* xyz = ctx->cur_state->xyz;
         for (int i = 0; i < count; ++i) {
-            const int32_t* spine = md_lipid_tail_spine(lipid, tails[i]);
-            const size_t n = md_lipid_tail_spine_size(lipid, tails[i]);
-            for (size_t k = 1; k < n; ++k) {
-                const md_float3_t a = xyz[spine[k - 1]];
-                const md_float3_t c = xyz[spine[k]];
+            const md_lipid_span_t spine = md_lipid_tail_spine(lipid, tails[i]);
+            for (size_t k = 1; k < spine.count; ++k) {
+                const md_float3_t a = xyz[md_lipid_span_at(spine, k - 1)];
+                const md_float3_t c = xyz[md_lipid_span_at(spine, k)];
                 push_line(vertex(md_float3_set(a.x, a.y, a.z), COLOR_WHITE), vertex(md_float3_set(c.x, c.y, c.z), COLOR_WHITE), ctx->vis);
             }
         }

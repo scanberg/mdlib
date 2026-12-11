@@ -753,21 +753,13 @@ bool md_system_state_copy(md_system_state_t* dst, const md_system_state_t* src) 
 
 void md_lipid_data_free(md_lipid_data_t* lipid, md_allocator_i* alloc) {
     MD_ASSERT(lipid);
-    md_array_free(lipid->residue_offset, alloc);
-    md_array_free(lipid->residue_idx, alloc);
-    md_array_free(lipid->head_offset, alloc);
-    md_array_free(lipid->tail_offset, alloc);
-    md_array_free(lipid->head.offset, alloc);
-    md_array_free(lipid->head.atom_idx, alloc);
-    md_array_free(lipid->tail.spine_offset, alloc);
-    md_array_free(lipid->tail.spine_idx, alloc);
-    md_array_free(lipid->tail.atom_offset, alloc);
-    md_array_free(lipid->tail.atom_idx, alloc);
-    md_array_free(lipid->tail.anchor_beg, alloc);
-    md_array_free(lipid->tail.anchor_end, alloc);
-    md_array_free(lipid->tail.head_beg, alloc);
-    md_array_free(lipid->tail.head_end, alloc);
-    md_array_free(lipid->tail.kind, alloc);
+#define LIPID_FREE(f) md_array_free(lipid->f, alloc);
+    LIPID_FREE(head_offset) LIPID_FREE(tail_offset) LIPID_FREE(tmpl) LIPID_FREE(atom_base) LIPID_FREE(res_base)
+    LIPID_FREE(templ.res_offset) LIPID_FREE(templ.res) LIPID_FREE(templ.head_offset) LIPID_FREE(templ.tail_offset)
+    LIPID_FREE(templ.head_atom_offset) LIPID_FREE(templ.head_atom) LIPID_FREE(templ.spine_offset) LIPID_FREE(templ.spine)
+    LIPID_FREE(templ.tail_atom_offset) LIPID_FREE(templ.tail_atom) LIPID_FREE(templ.anchor_beg) LIPID_FREE(templ.anchor_end)
+    LIPID_FREE(templ.head_beg) LIPID_FREE(templ.head_end) LIPID_FREE(templ.kind)
+#undef LIPID_FREE
     md_memset(lipid, 0, sizeof(md_lipid_data_t));
 }
 

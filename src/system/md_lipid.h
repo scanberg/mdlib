@@ -42,32 +42,59 @@ typedef enum md_lipid_tail_kind_t {
 // to the lipid but no part of it, nor of its heads, and keeps its kind. Every lipid molecule of the system is here, also
 // one whose heads and tails could not be found (a lipid by name in a system without bonds): it has none. The atoms of
 // the tails: md_lipid_tail_atom_mask.
+// TEMPLATES. Lipids alike have the same anatomy relative to their first atom and first residue: it is held once, a
+// template, and each lipid is its template and these two (a membrane of millions of lipids holds a few dozen
+// templates). A lipid is the same as any other of its template atom for atom, as found: the templates are of what is
+// found, whatever the lipids are named. Read through the accessors, which give the indices of the system: a range of
+// them is a span, its indices local to its base (md_lipid_span_at).
+//
+// The heads and tails are numbered over all lipids: those of lipid i are head_offset[i] .. head_offset[i + 1] and
+// tail_offset[i] .. tail_offset[i + 1].
 typedef struct md_lipid_data_t {
     size_t count;                       // Lipid molecules
-    uint32_t* residue_offset;           // [count + 1] The residues of lipid i are residue_idx[residue_offset[i] .. residue_offset[i + 1]]
-    int32_t*  residue_idx;              // Ascending within a lipid (not necessarily consecutive)
     uint32_t* head_offset;              // [count + 1] The heads of lipid i are head_offset[i] .. head_offset[i + 1]
     uint32_t* tail_offset;              // [count + 1] Its tails, tail_offset[i] .. tail_offset[i + 1]
+    uint32_t* tmpl;                     // [count] Its template
+    int32_t*  atom_base;                // [count] Its first atom: the atoms of its template are local to it
+    int32_t*  res_base;                 // [count] Its first residue: the residues of its template are local to it
+
+    struct { size_t count; } head;      // All heads
+    struct { size_t count; } tail;      // All tails
 
     struct {
         size_t count;
-        uint32_t* offset;               // [count + 1] The atoms of head h are atom_idx[offset[h] .. offset[h + 1]]
-        md_atom_idx_t* atom_idx;        // The heavy atoms (beads) of each head, ascending
-    } head;
+        uint32_t* res_offset;           // [count + 1] The residues of template t: res[res_offset[t] .. res_offset[t + 1]]
+        int32_t*  res;                  // Local, ascending within a lipid (not necessarily consecutive)
+        uint32_t* head_offset;          // [count + 1] Its heads (index into the heads of the templates)
+        uint32_t* tail_offset;          // [count + 1] Its tails (index into the tails of the templates)
 
-    struct {
-        size_t count;
-        uint32_t* spine_offset;         // [count + 1] The spine of tail t is spine_idx[spine_offset[t] .. spine_offset[t + 1]]
-        md_atom_idx_t* spine_idx;       // The spine of each tail, in order from its head
-        uint32_t* atom_offset;          // [count + 1] The atoms of tail t are atom_idx[atom_offset[t] .. atom_offset[t + 1]]
-        md_atom_idx_t* atom_idx;        // All atoms of each tail (branches and hydrogens too), ascending
-        md_atom_idx_t* anchor_beg;      // [count] The atom of the head the tail hangs off (the carbonyl C of an ester, a GL bead)
-        md_atom_idx_t* anchor_end;      // [count] The atom of the other head a spanning chain joins, -1 for a free tip
-        uint32_t* head_beg;             // [count] The head (index into head) the tail hangs off
-        uint32_t* head_end;             // [count] The head a spanning chain joins, UINT32_MAX for a free tip
-        md_lipid_tail_kind_t* kind;     // [count]
-    } tail;
+        uint32_t* head_atom_offset;     // [heads + 1] The atoms of each head: head_atom[head_atom_offset[h] .. [h + 1]]
+        int32_t*  head_atom;            // The heavy atoms (beads) of each head, local, ascending
+
+        uint32_t* spine_offset;         // [tails + 1] The spine of each tail, in order from its head
+        int32_t*  spine;                // Local
+        uint32_t* tail_atom_offset;     // [tails + 1] All atoms of each tail (branches and hydrogens too)
+        int32_t*  tail_atom;            // Local, ascending
+        int32_t*  anchor_beg;           // [tails] The atom of the head the tail hangs off (the carbonyl C of an ester,
+                                        // a GL bead), local
+        int32_t*  anchor_end;           // [tails] The atom of the other head a spanning chain joins, local;
+                                        // MD_LIPID_NO_ANCHOR for a free tip
+        uint32_t* head_beg;             // [tails] The head the tail hangs off, of the lipid's (0 its first)
+        uint32_t* head_end;             // [tails] The head a spanning chain joins, UINT32_MAX for a free tip
+        md_lipid_tail_kind_t* kind;     // [tails]
+    } templ;
 } md_lipid_data_t;
+
+#define MD_LIPID_NO_ANCHOR INT32_MIN
+
+// A range of indices of the system: idx[k] + base for k < count (md_lipid_span_at)
+typedef struct md_lipid_span_t {
+    const int32_t* idx;
+    size_t  count;
+    int32_t base;
+} md_lipid_span_t;
+
+static inline int32_t md_lipid_span_at(md_lipid_span_t s, size_t k) { return s.idx[k] + s.base; }
 
 #ifdef __cplusplus
 extern "C" {
@@ -76,45 +103,138 @@ extern "C" {
 // Frees the lipids of a system (allocated from alloc, the system's) and leaves them empty
 void md_lipid_data_free(md_lipid_data_t* lipid, struct md_allocator_i* alloc);
 
-// The ranges of a lipid: NULL and 0 when the index is out of range
-static inline const int32_t* md_lipid_residues(const md_lipid_data_t* lipid, size_t lipid_idx) {
+// The range i of offset[0 .. count] which holds value: the last with offset[i] <= value (empty ranges before it skipped)
+static inline int32_t md_lipid_offset_find(const uint32_t* offset, size_t count, size_t value) {
+    if (!offset || count == 0 || value < offset[0] || value >= offset[count]) return -1;
+    size_t lo = 0, hi = count;
+    while (hi - lo > 1) {
+        const size_t mid = lo + (hi - lo) / 2;
+        if (offset[mid] <= value) lo = mid; else hi = mid;
+    }
+    return (int32_t)lo;
+}
+
+// The lipid of a head and of a tail, -1 for an index out of range
+static inline int32_t md_lipid_of_head(const md_lipid_data_t* lipid, size_t head_idx) {
+    return head_idx < lipid->head.count ? md_lipid_offset_find(lipid->head_offset, lipid->count, head_idx) : -1;
+}
+static inline int32_t md_lipid_of_tail(const md_lipid_data_t* lipid, size_t tail_idx) {
+    return tail_idx < lipid->tail.count ? md_lipid_offset_find(lipid->tail_offset, lipid->count, tail_idx) : -1;
+}
+
+// The residues of a lipid: an empty span when the index is out of range
+static inline md_lipid_span_t md_lipid_residues(const md_lipid_data_t* lipid, size_t lipid_idx) {
     MD_ASSERT(lipid);
-    return lipid_idx < lipid->count ? lipid->residue_idx + lipid->residue_offset[lipid_idx] : NULL;
+    md_lipid_span_t s = {0};
+    if (lipid_idx < lipid->count) {
+        const uint32_t t = lipid->tmpl[lipid_idx];
+        s.idx   = lipid->templ.res + lipid->templ.res_offset[t];
+        s.count = lipid->templ.res_offset[t + 1] - lipid->templ.res_offset[t];
+        s.base  = lipid->res_base[lipid_idx];
+    }
+    return s;
 }
 
 static inline size_t md_lipid_residue_count(const md_lipid_data_t* lipid, size_t lipid_idx) {
-    MD_ASSERT(lipid);
-    return lipid_idx < lipid->count ? lipid->residue_offset[lipid_idx + 1] - lipid->residue_offset[lipid_idx] : 0;
+    return md_lipid_residues(lipid, lipid_idx).count;
 }
 
-static inline const md_atom_idx_t* md_lipid_head_atoms(const md_lipid_data_t* lipid, size_t head_idx) {
+// The index of a head (tail) in the heads (tails) of the templates, and the lipid's base atom; -1 out of range
+static inline int64_t md_lipid__head_templ(const md_lipid_data_t* lipid, size_t head_idx, int32_t* base) {
+    const int32_t l = md_lipid_of_head(lipid, head_idx);
+    if (l < 0) return -1;
+    *base = lipid->atom_base[l];
+    return (int64_t)lipid->templ.head_offset[lipid->tmpl[l]] + (int64_t)(head_idx - lipid->head_offset[l]);
+}
+static inline int64_t md_lipid__tail_templ(const md_lipid_data_t* lipid, size_t tail_idx, int32_t* base, int32_t* lipid_idx) {
+    const int32_t l = md_lipid_of_tail(lipid, tail_idx);
+    if (l < 0) return -1;
+    *base = lipid->atom_base[l];
+    if (lipid_idx) *lipid_idx = l;
+    return (int64_t)lipid->templ.tail_offset[lipid->tmpl[l]] + (int64_t)(tail_idx - lipid->tail_offset[l]);
+}
+
+// The heavy atoms (beads) of a head, ascending
+static inline md_lipid_span_t md_lipid_head_atoms(const md_lipid_data_t* lipid, size_t head_idx) {
     MD_ASSERT(lipid);
-    return head_idx < lipid->head.count ? lipid->head.atom_idx + lipid->head.offset[head_idx] : NULL;
+    md_lipid_span_t s = {0};
+    const int64_t h = md_lipid__head_templ(lipid, head_idx, &s.base);
+    if (h >= 0) {
+        s.idx   = lipid->templ.head_atom + lipid->templ.head_atom_offset[h];
+        s.count = lipid->templ.head_atom_offset[h + 1] - lipid->templ.head_atom_offset[h];
+    }
+    return s;
 }
 
 static inline size_t md_lipid_head_atom_count(const md_lipid_data_t* lipid, size_t head_idx) {
-    MD_ASSERT(lipid);
-    return head_idx < lipid->head.count ? lipid->head.offset[head_idx + 1] - lipid->head.offset[head_idx] : 0;
+    return md_lipid_head_atoms(lipid, head_idx).count;
 }
 
-static inline const md_atom_idx_t* md_lipid_tail_spine(const md_lipid_data_t* lipid, size_t tail_idx) {
+// The spine of a tail, in order from its head
+static inline md_lipid_span_t md_lipid_tail_spine(const md_lipid_data_t* lipid, size_t tail_idx) {
     MD_ASSERT(lipid);
-    return tail_idx < lipid->tail.count ? lipid->tail.spine_idx + lipid->tail.spine_offset[tail_idx] : NULL;
+    md_lipid_span_t s = {0};
+    const int64_t t = md_lipid__tail_templ(lipid, tail_idx, &s.base, NULL);
+    if (t >= 0) {
+        s.idx   = lipid->templ.spine + lipid->templ.spine_offset[t];
+        s.count = lipid->templ.spine_offset[t + 1] - lipid->templ.spine_offset[t];
+    }
+    return s;
 }
 
 static inline size_t md_lipid_tail_spine_size(const md_lipid_data_t* lipid, size_t tail_idx) {
-    MD_ASSERT(lipid);
-    return tail_idx < lipid->tail.count ? lipid->tail.spine_offset[tail_idx + 1] - lipid->tail.spine_offset[tail_idx] : 0;
+    return md_lipid_tail_spine(lipid, tail_idx).count;
 }
 
-static inline const md_atom_idx_t* md_lipid_tail_atoms(const md_lipid_data_t* lipid, size_t tail_idx) {
+// All atoms of a tail (branches and hydrogens too), ascending
+static inline md_lipid_span_t md_lipid_tail_atoms(const md_lipid_data_t* lipid, size_t tail_idx) {
     MD_ASSERT(lipid);
-    return tail_idx < lipid->tail.count ? lipid->tail.atom_idx + lipid->tail.atom_offset[tail_idx] : NULL;
+    md_lipid_span_t s = {0};
+    const int64_t t = md_lipid__tail_templ(lipid, tail_idx, &s.base, NULL);
+    if (t >= 0) {
+        s.idx   = lipid->templ.tail_atom + lipid->templ.tail_atom_offset[t];
+        s.count = lipid->templ.tail_atom_offset[t + 1] - lipid->templ.tail_atom_offset[t];
+    }
+    return s;
 }
 
 static inline size_t md_lipid_tail_atom_count(const md_lipid_data_t* lipid, size_t tail_idx) {
-    MD_ASSERT(lipid);
-    return tail_idx < lipid->tail.count ? lipid->tail.atom_offset[tail_idx + 1] - lipid->tail.atom_offset[tail_idx] : 0;
+    return md_lipid_tail_atoms(lipid, tail_idx).count;
+}
+
+// What a tail is, MD_LIPID_TAIL_CHAIN for an index out of range
+static inline md_lipid_tail_kind_t md_lipid_tail_kind(const md_lipid_data_t* lipid, size_t tail_idx) {
+    int32_t base;
+    const int64_t t = md_lipid__tail_templ(lipid, tail_idx, &base, NULL);
+    return t >= 0 ? lipid->templ.kind[t] : MD_LIPID_TAIL_CHAIN;
+}
+
+// The atom of the head a tail hangs off; -1 out of range
+static inline md_atom_idx_t md_lipid_tail_anchor_beg(const md_lipid_data_t* lipid, size_t tail_idx) {
+    int32_t base;
+    const int64_t t = md_lipid__tail_templ(lipid, tail_idx, &base, NULL);
+    return t >= 0 ? lipid->templ.anchor_beg[t] + base : -1;
+}
+
+// The atom of the other head a spanning chain joins, -1 for a free tip
+static inline md_atom_idx_t md_lipid_tail_anchor_end(const md_lipid_data_t* lipid, size_t tail_idx) {
+    int32_t base;
+    const int64_t t = md_lipid__tail_templ(lipid, tail_idx, &base, NULL);
+    return t >= 0 && lipid->templ.anchor_end[t] != MD_LIPID_NO_ANCHOR ? lipid->templ.anchor_end[t] + base : -1;
+}
+
+// The head (of all heads) a tail hangs off; UINT32_MAX out of range
+static inline uint32_t md_lipid_tail_head_beg(const md_lipid_data_t* lipid, size_t tail_idx) {
+    int32_t base, l;
+    const int64_t t = md_lipid__tail_templ(lipid, tail_idx, &base, &l);
+    return t >= 0 ? lipid->head_offset[l] + lipid->templ.head_beg[t] : UINT32_MAX;
+}
+
+// The head a spanning chain joins, UINT32_MAX for a free tip
+static inline uint32_t md_lipid_tail_head_end(const md_lipid_data_t* lipid, size_t tail_idx) {
+    int32_t base, l;
+    const int64_t t = md_lipid__tail_templ(lipid, tail_idx, &base, &l);
+    return t >= 0 && lipid->templ.head_end[t] != UINT32_MAX ? lipid->head_offset[l] + lipid->templ.head_end[t] : UINT32_MAX;
 }
 
 // ### INFERENCE ###

@@ -1001,11 +1001,21 @@ static void gtube_end(glyph_build_t* g, uint32_t k) {
    grained one); a section a share of the ring atoms on either side of the
    long axis, about STEROL_SECTION along it, its axis towards those on the
    one side. False where they cannot lay it out: a round tube then. */
+/* The atoms of a span of the lipids (md_lipid_span_t) as indices of the
+   system, in buf (reused: emptied first) */
+static const int32_t* span_atoms(md_array(int32_t)* buf, md_lipid_span_t s, md_allocator_i* alloc) {
+    md_array_resize(*buf, s.count, alloc);
+    for (size_t k = 0; k < s.count; ++k) (*buf)[k] = md_lipid_span_at(s, k);
+    return *buf;
+}
+
 static bool sterol_slab(glyph_build_t* g, const md_system_t* sys, const md_lipid_data_t* L, uint32_t t, uint32_t head_point, const uint8_t* in_ring, md_allocator_i* temp) {
-    const md_atom_idx_t* atoms = md_lipid_tail_atoms(L, t);
+    md_array(int32_t) atoms_buf = NULL;
+    md_array(int32_t) spine_buf = NULL;
     const size_t num_atoms = md_lipid_tail_atom_count(L, t);
-    const md_atom_idx_t* spine = md_lipid_tail_spine(L, t);
+    const int32_t* atoms = span_atoms(&atoms_buf, md_lipid_tail_atoms(L, t), temp);
     const size_t len = md_lipid_tail_spine_size(L, t);
+    const int32_t* spine = span_atoms(&spine_buf, md_lipid_tail_spine(L, t), temp);
     const md_system_state_t* refs = &sys->reference;
     if (!refs->xyz || refs->num_atoms != sys->atom.count || len == 0) return false;
     md_array(int32_t) ring = NULL;
@@ -1022,7 +1032,7 @@ static bool sterol_slab(glyph_build_t* g, const md_system_t* sys, const md_lipid
     }
     const size_t n = md_array_size(ring);
     if (n < 3) return false;
-    const int32_t anchor = L->tail.anchor_beg[t];
+    const int32_t anchor = md_lipid_tail_anchor_beg(L, t);
     md_float3_t* d = md_alloc(temp, n * sizeof(md_float3_t));
     for (size_t k = 0; k < n; ++k) d[k] = md_float3_sub(refs->xyz[ring[k]], refs->xyz[anchor]);
     if (md_unitcell_flags(&refs->unitcell)) md_geom_min_image((float*)d, 0, n, &refs->unitcell);
@@ -1137,6 +1147,8 @@ static void build_lipids(glyph_build_t* g, const md_system_t* sys, md_allocator_
     }
     md_array(tube_root_t) roots = NULL;
     md_array(int32_t) anchors = NULL;
+    md_array(int32_t) head_buf = NULL;    /* a head's atoms, of the system */
+    md_array(int32_t) spine_buf = NULL;   /* a tail's spine, of the system */
     md_array(int32_t) whole = NULL;
     for (size_t l = 0; l < L->count; ++l) {
         const uint32_t h0 = L->head_offset[l], h1 = L->head_offset[l + 1];
@@ -1144,9 +1156,9 @@ static void build_lipids(glyph_build_t* g, const md_system_t* sys, md_allocator_
         g->ref = -1;
         if (h1 == h0) {
             md_array_shrink(whole, 0);
-            const int32_t* residues = md_lipid_residues(L, l);
-            for (size_t c = 0; c < md_lipid_residue_count(L, l); ++c) {
-                const md_urange_t r = md_system_residue_atom_range(sys, (size_t)residues[c]);
+            const md_lipid_span_t residues = md_lipid_residues(L, l);
+            for (size_t c = 0; c < residues.count; ++c) {
+                const md_urange_t r = md_system_residue_atom_range(sys, (size_t)md_lipid_span_at(residues, c));
                 for (uint32_t i = r.beg; i < r.end; ++i) if (md_atom_atomic_number(&sys->atom, i) != MD_Z_H) md_array_push(whole, (int32_t)i, temp);
             }
             const size_t n = md_array_size(whole);
@@ -1156,16 +1168,16 @@ static void build_lipids(glyph_build_t* g, const md_system_t* sys, md_allocator_
             continue;
         }
         md_array_shrink(roots, 0);
-        g->ref = md_lipid_head_atom_count(L, h0) ? md_lipid_head_atoms(L, h0)[0] : -1;     /* every point in its first head atom's image */
+        g->ref = md_lipid_head_atom_count(L, h0) ? md_lipid_span_at(md_lipid_head_atoms(L, h0), 0) : -1;     /* every point in its first head atom's image */
         for (uint32_t h = h0; h < h1; ++h) {
-            const md_atom_idx_t* atoms = md_lipid_head_atoms(L, h);
             const size_t n = md_lipid_head_atom_count(L, h);
+            const int32_t* atoms = span_atoms(&head_buf, md_lipid_head_atoms(L, h), temp);
             if (!n) continue;
             const int32_t color = head_color_atom(sys, atoms, n);
             md_array_shrink(anchors, 0);
             for (uint32_t t = t0; t < t1; ++t) {
-                if (L->tail.head_beg[t] == h) md_array_push(anchors, L->tail.anchor_beg[t], temp);
-                if (L->tail.head_end[t] == h && L->tail.anchor_end[t] != -1) md_array_push(anchors, L->tail.anchor_end[t], temp);
+                if (md_lipid_tail_head_beg(L, t) == h) md_array_push(anchors, md_lipid_tail_anchor_beg(L, t), temp);
+                if (md_lipid_tail_head_end(L, t) == h && md_lipid_tail_anchor_end(L, t) != -1) md_array_push(anchors, md_lipid_tail_anchor_end(L, t), temp);
             }
             head_split_t split = { 0 };
             if (!split_head(&split, sys, atoms, n, anchors, md_array_size(anchors), temp)) {
@@ -1190,17 +1202,18 @@ static void build_lipids(glyph_build_t* g, const md_system_t* sys, md_allocator_
             }
         }
         for (uint32_t t = t0; t < t1; ++t) {
-            const md_atom_idx_t* spine = md_lipid_tail_spine(L, t);
             const size_t len = md_lipid_tail_spine_size(L, t);
             if (!len) continue;
-            const bool skeleton = L->tail.kind && L->tail.kind[t] == MD_LIPID_TAIL_SKELETON;
+            const int32_t* spine = span_atoms(&spine_buf, md_lipid_tail_spine(L, t), temp);
+            const bool skeleton = md_lipid_tail_kind(L, t) == MD_LIPID_TAIL_SKELETON;
             const uint32_t kind = skeleton ? LIPID_TUBE_SKELETON : LIPID_TUBE_CHAIN;
             const bool beads = atom_is_bead(sys, (size_t)spine[0]);
             /* from the head's (or its part's) point, over the atom it hangs off */
-            const int32_t anchor_beg = L->tail.anchor_beg[t];
-            tube_root_t beg = { L->tail.head_beg[t], -1, UINT32_MAX, 0 };
+            const int32_t anchor_beg = md_lipid_tail_anchor_beg(L, t);
+            const uint32_t head_beg = md_lipid_tail_head_beg(L, t);
+            tube_root_t beg = { head_beg, -1, UINT32_MAX, 0 };
             for (size_t i = 0; i < md_array_size(roots); ++i) {
-                if (roots[i].head != L->tail.head_beg[t]) continue;
+                if (roots[i].head != head_beg) continue;
                 if (roots[i].anchor == anchor_beg) { beg = roots[i]; break; }
                 if (roots[i].anchor == -1) beg = roots[i];
             }
@@ -1215,11 +1228,12 @@ static void build_lipids(glyph_build_t* g, const md_system_t* sys, md_allocator_
             }
             for (; k < len; ++k) gtube_point(g, kind, gpoint(g, spine + k, 1, spine[k], 0.0f, NULL), 0.0f, 0.0f, UINT32_MAX);
             /* a spanning chain on to its other head */
-            if (L->tail.anchor_end[t] != -1 && L->tail.head_end[t] != UINT32_MAX) {
-                const int32_t anchor_end = L->tail.anchor_end[t];
-                tube_root_t end = { L->tail.head_end[t], -1, UINT32_MAX, 0 };
+            const int32_t  anchor_end = md_lipid_tail_anchor_end(L, t);
+            const uint32_t head_end   = md_lipid_tail_head_end(L, t);
+            if (anchor_end != -1 && head_end != UINT32_MAX) {
+                tube_root_t end = { head_end, -1, UINT32_MAX, 0 };
                 for (size_t i = 0; i < md_array_size(roots); ++i) {
-                    if (roots[i].head != L->tail.head_end[t]) continue;
+                    if (roots[i].head != head_end) continue;
                     if (roots[i].anchor == anchor_end) { end = roots[i]; break; }
                     if (roots[i].anchor == -1) end = roots[i];
                 }

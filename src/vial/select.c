@@ -149,10 +149,10 @@ static void need_tails(vial_sys_t* s) {
     for (uint32_t t = 0; t < s->num_tails; ++t) s->tail_offset[t + 1] = total += (uint32_t)md_lipid_tail_atom_count(lip, t);
     s->tail_atoms = md_alloc(s->alloc, (total + 1) * sizeof(uint32_t));
     for (uint32_t t = 0; t < s->num_tails; ++t) {
-        const md_atom_idx_t* a = md_lipid_tail_atoms(lip, t);
+        const md_lipid_span_t a = md_lipid_tail_atoms(lip, t);
         uint32_t* dst = s->tail_atoms + s->tail_offset[t];
         const uint32_t n = s->tail_offset[t + 1] - s->tail_offset[t];
-        for (uint32_t k = 0; k < n; ++k) dst[k] = (uint32_t)a[k];
+        for (uint32_t k = 0; k < n; ++k) dst[k] = (uint32_t)md_lipid_span_at(a, k);
         qsort(dst, n, sizeof(uint32_t), cmp_u32);
     }
 }
@@ -168,19 +168,20 @@ static void need_heads(vial_sys_t* s) {
     int32_t* head_of = md_alloc(s->alloc, (s->num_atoms + 1) * sizeof(int32_t));
     for (uint32_t a = 0; a < s->num_atoms; ++a) head_of[a] = -1;
     for (uint32_t h = 0; h < s->num_heads; ++h) {
-        const md_atom_idx_t* a = md_lipid_head_atoms(lip, h);
-        const size_t n = md_lipid_head_atom_count(lip, h);
-        for (size_t k = 0; k < n; ++k) if ((uint32_t)a[k] < s->num_atoms) head_of[a[k]] = (int32_t)h;
+        const md_lipid_span_t a = md_lipid_head_atoms(lip, h);
+        for (size_t k = 0; k < a.count; ++k) {
+            const int32_t i = md_lipid_span_at(a, k);
+            if ((uint32_t)i < s->num_atoms) head_of[i] = (int32_t)h;
+        }
     }
     uint8_t* in_tail = md_alloc(s->alloc, s->num_atoms + 1);
     md_lipid_tail_atom_mask(in_tail, lip, s->num_atoms);
     for (size_t l = 0; l < lip->count; ++l) {
         const uint32_t h0 = lip->head_offset[l], h1 = lip->head_offset[l + 1];
         if (h0 == h1) continue;
-        const int32_t* res = md_lipid_residues(lip, l);
-        const size_t nr = md_lipid_residue_count(lip, l);
-        for (size_t c = 0; c < nr; ++c) {
-            const md_urange_t r = md_system_residue_atom_range(sys, (size_t)res[c]);
+        const md_lipid_span_t res = md_lipid_residues(lip, l);
+        for (size_t c = 0; c < res.count; ++c) {
+            const md_urange_t r = md_system_residue_atom_range(sys, (size_t)md_lipid_span_at(res, c));
             for (uint32_t a = r.beg; a < r.end && a < s->num_atoms; ++a) {
                 if (head_of[a] >= 0 || in_tail[a]) continue;
                 if (h1 - h0 == 1) { head_of[a] = (int32_t)h0; continue; }

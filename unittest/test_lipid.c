@@ -35,7 +35,7 @@ static size_t lipid_num_heads(const md_system_t* sys, size_t i) { return sys->li
 static size_t lipid_num_tails(const md_system_t* sys, size_t i) { return sys->lipid.tail_offset[i + 1] - sys->lipid.tail_offset[i]; }
 static size_t tail_spine_len(const md_system_t* sys, size_t t) { return md_lipid_tail_spine_size(&sys->lipid, t); }
 static size_t lipid_num_residues(const md_system_t* sys, size_t i) { return md_lipid_residue_count(&sys->lipid, i); }
-static int32_t lipid_res(const md_system_t* sys, size_t i, size_t k) { return md_lipid_residues(&sys->lipid, i)[k]; }
+static int32_t lipid_res(const md_system_t* sys, size_t i, size_t k) { return md_lipid_span_at(md_lipid_residues(&sys->lipid, i), k); }
 
 // What holds for every lipid of every system: the heads and tails partition the heavy atoms of the lipid, the spine is a
 // path of bonds which begins at an atom bonded to its anchor, the tail atoms carry the flag and nothing else does, and
@@ -43,10 +43,13 @@ static int32_t lipid_res(const md_system_t* sys, size_t i, size_t k) { return md
 static bool lipid_invariants_hold(const md_system_t* sys) {
     const md_lipid_data_t* L = &sys->lipid;
     if (md_array_size(L->head_offset) != L->count + 1 || md_array_size(L->tail_offset) != L->count + 1) return false;
-    if (md_array_size(L->residue_offset) != L->count + 1) return false;
-    if (md_array_size(L->head.offset) != L->head.count + 1) return false;
-    if (md_array_size(L->tail.spine_offset) != L->tail.count + 1) return false;
-    if (md_array_size(L->tail.atom_offset) != L->tail.count + 1) return false;
+    if (md_array_size(L->tmpl) != L->count || md_array_size(L->atom_base) != L->count || md_array_size(L->res_base) != L->count) return false;
+    if (md_array_size(L->templ.res_offset) != L->templ.count + 1) return false;
+    if (md_array_size(L->templ.head_offset) != L->templ.count + 1 || md_array_size(L->templ.tail_offset) != L->templ.count + 1) return false;
+    const size_t tmpl_heads = L->templ.head_offset[L->templ.count], tmpl_tails = L->templ.tail_offset[L->templ.count];
+    if (md_array_size(L->templ.head_atom_offset) != tmpl_heads + 1) return false;
+    if (md_array_size(L->templ.spine_offset) != tmpl_tails + 1 || md_array_size(L->templ.tail_atom_offset) != tmpl_tails + 1) return false;
+    if (L->templ.count > L->count) return false;
 
     uint8_t* in_tail = md_alloc(sys->alloc, sys->atom.count + 1);
     const size_t num_flagged = md_lipid_tail_atom_mask(in_tail, L, sys->atom.count);
@@ -63,38 +66,38 @@ static bool lipid_invariants_hold(const md_system_t* sys) {
         }
         // The heads and tails are of its residues
         for (uint32_t h = L->head_offset[l]; h < L->head_offset[l + 1]; ++h) {
-            const int32_t* atoms = md_lipid_head_atoms(L, h);
+            const md_lipid_span_t atoms = md_lipid_head_atoms(L, h);
             for (size_t k = 0; k < md_lipid_head_atom_count(L, h); ++k) {
-                const md_residue_idx_t c = md_system_residue_find_by_atom_idx(sys, (size_t)atoms[k]);
+                const md_residue_idx_t c = md_system_residue_find_by_atom_idx(sys, (size_t)md_lipid_span_at(atoms, k));
                 bool of_it = false;
                 for (size_t q = 0; q < num_residues; ++q) of_it |= lipid_res(sys, l, q) == c;
                 if (!of_it) return false;
             }
         }
         for (uint32_t t = L->tail_offset[l]; t < L->tail_offset[l + 1]; ++t) {
-            const int32_t* spine = md_lipid_tail_spine(L, t);
+            const md_lipid_span_t spine = md_lipid_tail_spine(L, t);
             const size_t len = md_lipid_tail_spine_size(L, t);
             if (len == 0) return false;
-            if (md_bond_find(&sys->bond, spine[0], L->tail.anchor_beg[t]) < 0) return false;
+            if (md_bond_find(&sys->bond, md_lipid_span_at(spine, 0), md_lipid_tail_anchor_beg(L, t)) < 0) return false;
             for (size_t k = 1; k < len; ++k) {
-                if (md_bond_find(&sys->bond, spine[k - 1], spine[k]) < 0) return false;
+                if (md_bond_find(&sys->bond, md_lipid_span_at(spine, k - 1), md_lipid_span_at(spine, k)) < 0) return false;
             }
-            if (L->tail.anchor_end[t] != -1 && md_bond_find(&sys->bond, spine[len - 1], L->tail.anchor_end[t]) < 0) return false;
-            if (L->tail.head_beg[t] < L->head_offset[l] || L->tail.head_beg[t] >= L->head_offset[l + 1]) return false;
-            const int32_t* atoms = md_lipid_tail_atoms(L, t);
+            if (md_lipid_tail_anchor_end(L, t) != -1 && md_bond_find(&sys->bond, md_lipid_span_at(spine, len - 1), md_lipid_tail_anchor_end(L, t)) < 0) return false;
+            if (md_lipid_tail_head_beg(L, t) < L->head_offset[l] || md_lipid_tail_head_beg(L, t) >= L->head_offset[l + 1]) return false;
+            const md_lipid_span_t atoms = md_lipid_tail_atoms(L, t);
             const size_t num_atoms = md_lipid_tail_atom_count(L, t);
             for (size_t k = 0; k < num_atoms; ++k) {
-                if (!in_tail[atoms[k]]) return false;
-                if (k > 0 && atoms[k] <= atoms[k - 1]) return false;
+                if (!in_tail[md_lipid_span_at(atoms, k)]) return false;
+                if (k > 0 && md_lipid_span_at(atoms, k) <= md_lipid_span_at(atoms, k - 1)) return false;
             }
             num_tail_atoms += num_atoms;
         }
         for (uint32_t h = L->head_offset[l]; h < L->head_offset[l + 1]; ++h) {
-            const int32_t* atoms = md_lipid_head_atoms(L, h);
+            const md_lipid_span_t atoms = md_lipid_head_atoms(L, h);
             const size_t num_atoms = md_lipid_head_atom_count(L, h);
             if (num_atoms == 0) return false;
             for (size_t k = 0; k < num_atoms; ++k) {
-                if (in_tail[atoms[k]]) return false;
+                if (in_tail[md_lipid_span_at(atoms, k)]) return false;
             }
         }
     }
@@ -113,27 +116,29 @@ UTEST(lipid, dppc_united_atom_pdb) {
     EXPECT_EQ(64, (int)sys.lipid.head.count);
     EXPECT_EQ(128, (int)sys.lipid.tail.count);
     EXPECT_TRUE(lipid_invariants_hold(&sys));
+    // The 64 alike, their anatomy held once (md_lipid_data_t, TEMPLATES)
+    EXPECT_EQ(1, (int)sys.lipid.templ.count);
     for (size_t l = 0; l < sys.lipid.count; ++l) {
         EXPECT_EQ(1, (int)lipid_num_heads(&sys, l));
         ASSERT_EQ(2, (int)lipid_num_tails(&sys, l));
         // Choline, phosphate, glycerol and the two ester groups
         EXPECT_EQ(20, (int)md_lipid_head_atom_count(&sys.lipid, sys.lipid.head_offset[l]));
         for (uint32_t t = sys.lipid.tail_offset[l]; t < sys.lipid.tail_offset[l + 1]; ++t) {
-            EXPECT_EQ(MD_LIPID_TAIL_CHAIN, sys.lipid.tail.kind[t]);
-            EXPECT_EQ(-1, sys.lipid.tail.anchor_end[t]);
+            EXPECT_EQ(MD_LIPID_TAIL_CHAIN, md_lipid_tail_kind(&sys.lipid, t));
+            EXPECT_EQ(-1, md_lipid_tail_anchor_end(&sys.lipid, t));
             // C2 .. C16 of a palmitoyl chain, hanging off its carbonyl carbon
             EXPECT_EQ(15, (int)tail_spine_len(&sys, t));
-            EXPECT_EQ(MD_Z_C, md_atom_atomic_number(&sys.atom, sys.lipid.tail.anchor_beg[t]));
+            EXPECT_EQ(MD_Z_C, md_atom_atomic_number(&sys.atom, md_lipid_tail_anchor_beg(&sys.lipid, t)));
         }
     }
     // The first lipid: tails C17 .. C31 off C15 and C36 .. C50 off C34
-    const int32_t* spine0 = md_lipid_tail_spine(&sys.lipid, 0);
-    EXPECT_TRUE(md_str_eq_cstr(md_atom_name(&sys.atom, spine0[0]), "C17"));
-    EXPECT_TRUE(md_str_eq_cstr(md_atom_name(&sys.atom, spine0[14]), "C31"));
-    EXPECT_TRUE(md_str_eq_cstr(md_atom_name(&sys.atom, sys.lipid.tail.anchor_beg[0]), "C15"));
-    const int32_t* spine1 = md_lipid_tail_spine(&sys.lipid, 1);
-    EXPECT_TRUE(md_str_eq_cstr(md_atom_name(&sys.atom, spine1[0]), "C36"));
-    EXPECT_TRUE(md_str_eq_cstr(md_atom_name(&sys.atom, spine1[14]), "C50"));
+    const md_lipid_span_t spine0 = md_lipid_tail_spine(&sys.lipid, 0);
+    EXPECT_TRUE(md_str_eq_cstr(md_atom_name(&sys.atom, md_lipid_span_at(spine0, 0)), "C17"));
+    EXPECT_TRUE(md_str_eq_cstr(md_atom_name(&sys.atom, md_lipid_span_at(spine0, 14)), "C31"));
+    EXPECT_TRUE(md_str_eq_cstr(md_atom_name(&sys.atom, md_lipid_tail_anchor_beg(&sys.lipid, 0)), "C15"));
+    const md_lipid_span_t spine1 = md_lipid_tail_spine(&sys.lipid, 1);
+    EXPECT_TRUE(md_str_eq_cstr(md_atom_name(&sys.atom, md_lipid_span_at(spine1, 0)), "C36"));
+    EXPECT_TRUE(md_str_eq_cstr(md_atom_name(&sys.atom, md_lipid_span_at(spine1, 14)), "C50"));
 
     // The water is no lipid
     size_t num_lipid_residues = 0;
@@ -171,10 +176,10 @@ static bool martini_membrane_ok(const md_system_t* sys, int num_two_tailed, int 
         }
         if (md_str_eq_cstr(name, "CHOL")) {
             const uint32_t t = sys->lipid.tail_offset[l];
-            const int32_t* head = md_lipid_head_atoms(&sys->lipid, sys->lipid.head_offset[l]);
-            if (lipid_num_tails(sys, l) != 1 || sys->lipid.tail.kind[t] != MD_LIPID_TAIL_SKELETON ||
-                md_lipid_head_atom_count(&sys->lipid, sys->lipid.head_offset[l]) != 1 || !md_str_eq_cstr(md_atom_name(&sys->atom, head[0]), "ROH")) {
-                printf("lipid %zu (CHOL): %zu tails, kind %d, head of %zu beads\n", l, lipid_num_tails(sys, l), (int)sys->lipid.tail.kind[t], md_lipid_head_atom_count(&sys->lipid, sys->lipid.head_offset[l]));
+            const md_lipid_span_t head_s = md_lipid_head_atoms(&sys->lipid, sys->lipid.head_offset[l]);
+            if (lipid_num_tails(sys, l) != 1 || md_lipid_tail_kind(&sys->lipid, t) != MD_LIPID_TAIL_SKELETON ||
+                md_lipid_head_atom_count(&sys->lipid, sys->lipid.head_offset[l]) != 1 || !md_str_eq_cstr(md_atom_name(&sys->atom, md_lipid_span_at(head_s, 0)), "ROH")) {
+                printf("lipid %zu (CHOL): %zu tails, kind %d, head of %zu beads\n", l, lipid_num_tails(sys, l), (int)md_lipid_tail_kind(&sys->lipid, t), md_lipid_head_atom_count(&sys->lipid, sys->lipid.head_offset[l]));
                 return false;
             }
             sterols += 1;
@@ -185,9 +190,9 @@ static bool martini_membrane_ok(const md_system_t* sys, int num_two_tailed, int 
             }
             for (uint32_t t = sys->lipid.tail_offset[l]; t < sys->lipid.tail_offset[l + 1]; ++t) {
                 const size_t len = tail_spine_len(sys, t);
-                const md_str_t anchor = md_atom_name(&sys->atom, sys->lipid.tail.anchor_beg[t]);
-                if (sys->lipid.tail.kind[t] != MD_LIPID_TAIL_CHAIN || (len != 4 && len != 5) || !(md_str_eq_cstr(anchor, "GL1") || md_str_eq_cstr(anchor, "GL2"))) {
-                    printf("lipid %zu (" MD_STR_FMT "): tail of kind %d, %zu beads, off " MD_STR_FMT "\n", l, MD_STR_ARG(name), (int)sys->lipid.tail.kind[t], len, MD_STR_ARG(anchor));
+                const md_str_t anchor = md_atom_name(&sys->atom, md_lipid_tail_anchor_beg(&sys->lipid, t));
+                if (md_lipid_tail_kind(&sys->lipid, t) != MD_LIPID_TAIL_CHAIN || (len != 4 && len != 5) || !(md_str_eq_cstr(anchor, "GL1") || md_str_eq_cstr(anchor, "GL2"))) {
+                    printf("lipid %zu (" MD_STR_FMT "): tail of kind %d, %zu beads, off " MD_STR_FMT "\n", l, MD_STR_ARG(name), (int)md_lipid_tail_kind(&sys->lipid, t), len, MD_STR_ARG(anchor));
                     return false;
                 }
             }
@@ -322,19 +327,19 @@ UTEST(lipid, cholesterol) {
         EXPECT_TRUE(lipid_invariants_hold(&sys));
         EXPECT_EQ(MD_RESIDUE_KIND_LIPID, md_system_residue_kind(&sys, 0));
         ASSERT_EQ(1, (int)sys.lipid.tail.count);
-        EXPECT_EQ(MD_LIPID_TAIL_SKELETON, sys.lipid.tail.kind[0]);
+        EXPECT_EQ(MD_LIPID_TAIL_SKELETON, md_lipid_tail_kind(&sys.lipid, 0));
         // The head is the hydroxyl, the anchor the C3 it is on
         ASSERT_EQ(1, (int)sys.lipid.head.count);
-        const int32_t* head = md_lipid_head_atoms(&sys.lipid, 0);
+        const md_lipid_span_t head_s = md_lipid_head_atoms(&sys.lipid, 0);
         EXPECT_EQ(2, (int)md_lipid_head_atom_count(&sys.lipid, 0));
-        EXPECT_EQ(MD_Z_O, md_atom_atomic_number(&sys.atom, head[1]));
+        EXPECT_EQ(MD_Z_O, md_atom_atomic_number(&sys.atom, md_lipid_span_at(head_s, 1)));
         // The skeleton is the 26 carbons but C3, and its spine runs the shortest way through the rings from C4 (or C2)
         // out to the end of the side chain: C4 C5 C6 C7 C8 C14 C13 C17 C20 C22 C23 C24 C25 C26
         EXPECT_EQ(26, (int)md_lipid_tail_atom_count(&sys.lipid, 0));
-        const int32_t* spine = md_lipid_tail_spine(&sys.lipid, 0);
+        const md_lipid_span_t spine = md_lipid_tail_spine(&sys.lipid, 0);
         const size_t len = tail_spine_len(&sys, 0);
         EXPECT_EQ(14, (int)len);
-        const size_t tip_degree = md_bond_conn_count(&sys.bond, spine[len - 1]);
+        const size_t tip_degree = md_bond_conn_count(&sys.bond, md_lipid_span_at(spine, len - 1));
         EXPECT_EQ(1, (int)tip_degree);
         md_system_free(&sys);
         md_arena_allocator_destroy(alloc);
@@ -408,9 +413,9 @@ UTEST(lipid, bolalipid) {
     ASSERT_EQ(2, (int)sys.lipid.head.count);
     ASSERT_EQ(2, (int)sys.lipid.tail.count);
     for (int t = 0; t < 2; ++t) {
-        EXPECT_EQ(MD_LIPID_TAIL_CHAIN, sys.lipid.tail.kind[t]);
-        EXPECT_NE(-1, sys.lipid.tail.anchor_end[t]);
-        EXPECT_NE(sys.lipid.tail.head_beg[t], sys.lipid.tail.head_end[t]);
+        EXPECT_EQ(MD_LIPID_TAIL_CHAIN, md_lipid_tail_kind(&sys.lipid, t));
+        EXPECT_NE(-1, md_lipid_tail_anchor_end(&sys.lipid, t));
+        EXPECT_NE(md_lipid_tail_head_beg(&sys.lipid, t), md_lipid_tail_head_end(&sys.lipid, t));
         // The 32 carbons of the main chain of biphytanyl but the two bonded to the ether oxygens; the 8 methyl branches
         // are in the tail, off the spine
         EXPECT_EQ(30, (int)tail_spine_len(&sys, t));
@@ -587,9 +592,9 @@ static void lipid_head_names(char* buf, size_t cap, const md_system_t* sys, int 
     buf[0] = '\0';
     size_t len = 0;
     for (uint32_t h = sys->lipid.head_offset[l]; h < sys->lipid.head_offset[l + 1]; ++h) {
-        const int32_t* atoms = md_lipid_head_atoms(&sys->lipid, h);
+        const md_lipid_span_t atoms = md_lipid_head_atoms(&sys->lipid, h);
         for (size_t k = 0; k < md_lipid_head_atom_count(&sys->lipid, h); ++k) {
-            const md_str_t s = md_atom_name(&sys->atom, atoms[k]);
+            const md_str_t s = md_atom_name(&sys->atom, md_lipid_span_at(atoms, k));
             len += snprintf(buf + len, cap - len, "%s" MD_STR_FMT, len ? " " : "", MD_STR_ARG(s));
         }
     }
@@ -615,7 +620,7 @@ UTEST(lipid, martini_renamed_by_beads) {
     const int chl = lipid_of_res(&sys, 1);
     ASSERT_TRUE(chl >= 0);
     EXPECT_EQ(1u, lipid_num_tails(&sys, chl));
-    EXPECT_EQ(MD_LIPID_TAIL_SKELETON, sys.lipid.tail.kind[sys.lipid.tail_offset[chl]]);
+    EXPECT_EQ(MD_LIPID_TAIL_SKELETON, md_lipid_tail_kind(&sys.lipid, sys.lipid.tail_offset[chl]));
     lipid_head_names(head, sizeof(head), &sys, chl);
     EXPECT_STREQ("ROH", head);
     // Its beads are those of Martini 3 cholesterol: no carbons C1 and C2, the mass of the rings on R1 and R2 and none on
@@ -665,7 +670,7 @@ UTEST(lipid, martini_renamed_tpr) {
         if (!md_str_eq_cstr(md_system_residue_name(&sys, (size_t)lipid_res(&sys, l, 0)), "CHL")) continue;
         const uint32_t t = sys.lipid.tail_offset[l];
         EXPECT_EQ(1u, lipid_num_tails(&sys, l));
-        EXPECT_EQ(MD_LIPID_TAIL_SKELETON, sys.lipid.tail.kind[t]);
+        EXPECT_EQ(MD_LIPID_TAIL_SKELETON, md_lipid_tail_kind(&sys.lipid, t));
         sterols += 1;
     }
     EXPECT_EQ(16u, sterols);
@@ -726,12 +731,12 @@ UTEST(lipid, martini2_cholesterol_optlincs) {
         ASSERT_TRUE(l >= 0);
         ASSERT_EQ(1u, lipid_num_tails(&sys, l));
         const uint32_t t = sys.lipid.tail_offset[l];
-        EXPECT_EQ(MD_LIPID_TAIL_SKELETON, sys.lipid.tail.kind[t]);
+        EXPECT_EQ(MD_LIPID_TAIL_SKELETON, md_lipid_tail_kind(&sys.lipid, t));
         lipid_head_names(head, sizeof(head), &sys, l);
         EXPECT_STREQ("ROH", head);
         EXPECT_EQ(c == 1 ? 11u : 7u, md_lipid_tail_atom_count(&sys.lipid, t));
-        const int32_t* spine = md_lipid_tail_spine(&sys.lipid, t);
-        EXPECT_TRUE(md_str_eq_cstr(md_atom_name(&sys.atom, spine[tail_spine_len(&sys, t) - 1]), "C2"));
+        const md_lipid_span_t spine = md_lipid_tail_spine(&sys.lipid, t);
+        EXPECT_TRUE(md_str_eq_cstr(md_atom_name(&sys.atom, md_lipid_span_at(spine, tail_spine_len(&sys, t) - 1)), "C2"));
     }
     md_vm_arena_destroy(alloc);
 }
@@ -812,7 +817,7 @@ UTEST(lipid, martini2_cardiolipin_of_either_name) {
         ASSERT_EQ(4, (int)lipid_num_tails(&sys, l));
         for (uint32_t t = sys.lipid.tail_offset[l]; t < sys.lipid.tail_offset[l + 1]; ++t) {
             EXPECT_EQ(5, (int)tail_spine_len(&sys, t));
-            EXPECT_EQ(MD_LIPID_TAIL_CHAIN, sys.lipid.tail.kind[t]);
+            EXPECT_EQ(MD_LIPID_TAIL_CHAIN, md_lipid_tail_kind(&sys.lipid, t));
         }
     }
     md_vm_arena_destroy(alloc);
@@ -850,7 +855,7 @@ UTEST(lipid, martini2_letterless_chains) {
         EXPECT_STREQ(expected[c].head, head);
         EXPECT_EQ(expected[c].tails, lipid_num_tails(&sys, l));
         for (uint32_t t = sys.lipid.tail_offset[l]; t < sys.lipid.tail_offset[l + 1]; ++t) {
-            EXPECT_EQ(MD_LIPID_TAIL_CHAIN, sys.lipid.tail.kind[t]);
+            EXPECT_EQ(MD_LIPID_TAIL_CHAIN, md_lipid_tail_kind(&sys.lipid, t));
             EXPECT_EQ(expected[c].spine, tail_spine_len(&sys, t));
         }
     }
@@ -1150,7 +1155,7 @@ UTEST(lipid, amber_tail_kept_on_its_head_over_a_clash) {
     EXPECT_EQ(2, lipid_res(&sys, l, 2));
     bool tail = false;
     for (uint32_t t = sys.lipid.tail_offset[l]; t < sys.lipid.tail_offset[l + 1]; ++t) {
-        tail |= sys.lipid.tail.anchor_beg[t] == c11 && md_lipid_tail_spine(&sys.lipid, t)[0] == c12 && tail_spine_len(&sys, t) == 17;
+        tail |= md_lipid_tail_anchor_beg(&sys.lipid, t) == c11 && md_lipid_span_at(md_lipid_tail_spine(&sys.lipid, t), 0) == c12 && tail_spine_len(&sys, t) == 17;
     }
     EXPECT_TRUE(tail);
     md_vm_arena_destroy(alloc);

@@ -12495,10 +12495,10 @@ UTEST(render, mol_derived_points) {
     md_temp_end(temp);
     uint32_t small_heads = 0, split = 0;
     for (size_t h = 0; h < nh; ++h) {
-        const md_atom_idx_t* at = md_lipid_head_atoms(&sys.lipid, h);
+        const md_atom_idx_t at0 = md_lipid_span_at(md_lipid_head_atoms(&sys.lipid, h), 0);
         int32_t m = -1;
         for (size_t k = 0; k < sys.molecule.count && m < 0; ++k) {
-            for (uint32_t j = sys.molecule.offset[k]; j < sys.molecule.offset[k + 1]; ++j) if (md_system_molecule_slot_atom(&sys, j) == at[0]) m = (int32_t)k;
+            for (uint32_t j = sys.molecule.offset[k]; j < sys.molecule.offset[k + 1]; ++j) if (md_system_molecule_slot_atom(&sys, j) == at0) m = (int32_t)k;
         }
         if (m >= 0 && sys.molecule.offset[m + 1] - sys.molecule.offset[m] <= MD_RENDER_MOL_SMALL) small_heads++;
     }
