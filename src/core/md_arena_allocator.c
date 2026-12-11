@@ -221,6 +221,11 @@ size_t md_arena_allocator_held(const md_allocator_i* alloc, size_t* out_page_use
     return held;
 }
 
+void md_arena_allocator_each_block(const md_allocator_i* alloc, void (*fn)(const void* ptr, size_t size, void* user), void* user) {
+    VALIDATE_AND_EXTRACT_ARENA(alloc);
+    for (const block_t* b = arena->blocks; b; b = b->next) fn(b + 1, b->size, user);
+}
+
 md_allocator_i* md_arena_allocator_backing_of(const md_allocator_i* alloc) {
     if (!alloc || !alloc->inst || alloc->realloc != arena_realloc) return NULL;
     const arena_t* arena = (const arena_t*)alloc->inst;

@@ -32,6 +32,10 @@ void md_arena_allocator_reset(struct md_allocator_i* arena);
 // into them (the rest: what was freed in them, and their unused ends). A diagnostic of where memory goes.
 size_t md_arena_allocator_held(const struct md_allocator_i* arena, size_t* out_page_used);
 
+// Calls fn with the memory and size of each of the arena's large blocks (those over half a page, each a backing
+// allocation of its own), most recent first. A diagnostic of where memory goes.
+void md_arena_allocator_each_block(const struct md_allocator_i* arena, void (*fn)(const void* ptr, size_t size, void* user), void* user);
+
 // Get the backing allocator for the arena
 struct md_allocator_i* md_arena_allocator_backing(struct md_allocator_i* arena);
 

@@ -101,14 +101,16 @@ static void print_rows(const char* title, row_t* rows, int n, size_t atoms) {
     size_t total = 0, total_cap = 0;
     for (int i = 0; i < n; ++i) { total += rows[i].esize * rows[i].len; total_cap += rows[i].esize * rows[i].cap; }
     printf("\n%s: %.1f MB (capacity %.1f MB), %.2f B/atom\n", title, total / 1048576.0, total_cap / 1048576.0, atoms ? (double)total / atoms : 0);
-    printf("  %-40s %5s %12s %10s %8s\n", "array", "esize", "length", "MB", "B/atom");
+    printf("  %-40s %5s %12s %10s %8s %9s\n", "array", "esize", "length", "MB", "B/atom", "spare MB");
     for (int i = 0; i < n; ++i) {
         const size_t b = rows[i].esize * rows[i].len;
         if (!b) continue;
-        printf("  %-40s %5zu %12zu %10.1f %8.2f\n", rows[i].name, rows[i].esize, rows[i].len, b / 1048576.0, atoms ? (double)b / atoms : 0);
+        printf("  %-40s %5zu %12zu %10.1f %8.2f %9.1f\n", rows[i].name, rows[i].esize, rows[i].len, b / 1048576.0, atoms ? (double)b / atoms : 0,
+               rows[i].esize * (rows[i].cap - rows[i].len) / 1048576.0);
     }
 }
 
+static void derived_blocks(const md_system_t* sys);
 #define ROW(f) rows[n++] = (row_t){ #f, sizeof(*sys->f), md_array_size(sys->f), md_array_capacity(sys->f) };
 
 static void census(const md_system_t* sys) {
@@ -119,6 +121,33 @@ static void census(const md_system_t* sys) {
     n = 0;
     MD_SYSTEM_DERIVED_ARRAYS(ROW)
     print_rows("DERIVED", rows, n, atoms);
+    derived_blocks(sys);
+}
+
+// The derived arena's large blocks which hold no array of the system: what it keeps that nothing uses
+typedef struct blk_t { const void* p; size_t size; } blk_t;
+static void blk_push(const void* p, size_t size, void* user) { md_array(blk_t)* a = user; md_array_push(*a, ((blk_t){p, size}), md_get_heap_allocator()); }
+#define FIELD_PTR(f) ptrs[np++] = (const void*)sys->f;
+static void derived_blocks(const md_system_t* sys) {
+    if (!sys->derived_arena) return;
+    md_array(blk_t) blk = 0;
+    md_arena_allocator_each_block(sys->derived_arena, blk_push, &blk);
+    const void* ptrs[256]; int np = 0;
+    MD_SYSTEM_DERIVED_ARRAYS(FIELD_PTR)
+    size_t used = 0, unused = 0, nu = 0;
+    md_array(size_t) sizes = 0;
+    for (size_t i = 0; i < md_array_size(blk); ++i) {
+        const char* lo = blk[i].p, *hi = lo + blk[i].size;
+        bool hit = false;
+        for (int k = 0; k < np && !hit; ++k) hit = ptrs[k] && (const char*)ptrs[k] >= lo && (const char*)ptrs[k] < hi;
+        if (hit) used += blk[i].size; else { unused += blk[i].size; nu++; md_array_push(sizes, blk[i].size, md_get_heap_allocator()); }
+    }
+    printf("derived arena blocks: %zu, holding arrays of the system %.1f MB, holding none %.1f MB (%zu blocks)\n",
+           md_array_size(blk), used / 1048576.0, unused / 1048576.0, nu);
+    for (size_t i = 0; i < md_array_size(sizes); ++i) for (size_t j = i + 1; j < md_array_size(sizes); ++j) if (sizes[j] > sizes[i]) { size_t t = sizes[i]; sizes[i] = sizes[j]; sizes[j] = t; }
+    printf("  largest unreferenced:");
+    for (size_t i = 0; i < md_array_size(sizes) && i < 24; ++i) printf(" %.1f", sizes[i] / 1048576.0);
+    printf(" MB\n");
 }
 
 static void molecules(const md_system_t* sys) {
@@ -165,7 +194,25 @@ static void molecules(const md_system_t* sys) {
         const uint32_t beg = m->offset[i], n = m->offset[i + 1] - beg;
         int32_t lo = INT32_MAX, hi = -1;
         for (uint32_t k = 0; k < n; ++k) { const int32_t a = md_system_molecule_slot_atom(sys, beg + k); lo = a < lo ? a : lo; hi = a > hi ? a : hi; }
-        if ((uint32_t)(hi - lo + 1) != n) continue;
+        if ((uint32_t)(hi - lo + 1) != n) {
+            // Not a run of atoms: what it is (the first few)
+            static int shown = 0;
+            if (shown++ < 16) {
+                const md_residue_idx_t r0 = md_system_residue_find_by_atom_idx(sys, (size_t)lo), r1 = md_system_residue_find_by_atom_idx(sys, (size_t)hi);
+                const md_str_t n0 = r0 >= 0 ? md_system_residue_name(sys, (size_t)r0) : (md_str_t){0}, n1 = r1 >= 0 ? md_system_residue_name(sys, (size_t)r1) : (md_str_t){0};
+                size_t gaps = 0;   // runs it is made of
+                {
+                    int32_t* at = malloc(n * sizeof(int32_t));
+                    for (uint32_t k = 0; k < n; ++k) at[k] = md_system_molecule_slot_atom(sys, beg + k);
+                    for (uint32_t x = 1; x < n; ++x) { int32_t v = at[x]; uint32_t y = x; while (y > 0 && at[y - 1] > v) { at[y] = at[y - 1]; --y; } at[y] = v; if (x > 200000) break; }
+                    for (uint32_t k = 1; k < n; ++k) gaps += at[k] != at[k - 1] + 1;
+                    free(at);
+                }
+                printf("  not a run: molecule %zu, %u atoms over [%d, %d] (span %d), %zu breaks; residues %d '%.*s' .. %d '%.*s' (%d residues spanned)\n",
+                       i, n, lo, hi, hi - lo + 1, gaps, (int)r0, (int)n0.len, n0.ptr, (int)r1, (int)n1.len, n1.ptr, (int)(r1 - r0 + 1));
+            }
+            continue;
+        }
         contiguous++; contiguous_atoms += n;
         const int32_t s = m->structure_idx[i];
         if (s < 0) continue;
