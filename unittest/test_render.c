@@ -11589,7 +11589,8 @@ UTEST(render, mol_pairs_draw_what_bonds_draw) {
 
     md_render_mol_rep_t rp = {0}, rb = {0};
     rp.key = 7; rp.type = MD_RENDER_MOL_REP_PAIRS; rp.params.pairs.radius = 0.25f;
-    rp.pairs = f_buf(&fx, pairs, (size_t)np * 8); rp.pair_id = f_buf(&fx, ids, (size_t)np * 4); rp.pair_offset = offset;
+    const md_gpu_addr_t pair_atoms = f_buf(&fx, pairs, (size_t)np * 8);
+    rp.pair_points = f_buf(&fx, NULL, (size_t)np * 8); rp.pair_id = f_buf(&fx, ids, (size_t)np * 4); rp.pair_offset = offset;   /* the points: after each update */
     rb.key = 8; rb.type = MD_RENDER_MOL_REP_BONDS; rb.params.bonds.radius = 0.25f; rb.bond_kinds = MD_RENDER_MOL_BONDS(MD_BOND_KIND_COVALENT);
 
     float lo[3] = { 1e30f, 1e30f, 1e30f }, hi[3] = { -1e30f, -1e30f, -1e30f };
@@ -11615,6 +11616,7 @@ UTEST(render, mol_pairs_draw_what_bonds_draw) {
             md_gpu_upload(fx.gfx, P, x, (size_t)n * 12);
         }
         ASSERT_TRUE(md_render_mol_update(kernels, fx.gfx, &topo, dyn, &atoms, MD_RENDER_MOL_UPDATE_REGROUP, content));
+        ASSERT_TRUE(md_render_mol_points_of(kernels, fx.gfx, &topo, pair_atoms, rp.pair_points, 2u * np));
         md_render_batch_t bp[8], bb[8];
         const uint32_t np_b = md_render_mol_emit(&topo, dyn, &atoms, &rp, bp, 8);
         const uint32_t nb_b = md_render_mol_emit(&topo, dyn, &atoms, &rb, bb, 8);
@@ -11833,6 +11835,7 @@ UTEST(render, mol_frame_bonds_draw_the_system) {
            kept in their block, so the other draws need none) */
         atoms.bonds = &fb[2];
         ASSERT_TRUE(md_render_mol_update(kernels, fx.gfx, &topo, dyn, &atoms, MD_RENDER_MOL_UPDATE_REGROUP, content));
+        for (int k = 0; k < 2; ++k) ASSERT_TRUE(md_render_mol_bonds_points(kernels, fx.gfx, &topo, &fb[k]));   /* the others' points */
         for (int orders = 0; orders < 2; ++orders) {
             rep.bond_orders = orders != 0;
             atoms.bonds = NULL;
@@ -11887,7 +11890,7 @@ UTEST(render, mol_frame_bonds_draw_the_system) {
     /* refused: pairs on anything but PAIRS */
     md_render_mol_rep_t bad = rep;
     uint32_t offs[MD_RENDER_MOL_BOND_KIND_COUNT + 1] = {0};
-    bad.pairs = fb[0].pairs; bad.pair_offset = offs;
+    bad.pair_points = fb[0].pair_points; bad.pair_offset = offs;
     EXPECT_EQ(0u, md_render_mol_emit(&topo, dyn, &atoms, &bad, NULL, 0));
 
     free(d0); free(d1); free(m0); free(m1); free(x);
@@ -11907,6 +11910,68 @@ UTEST(render, mol_frame_bonds_draw_the_system) {
 /* Benzene, a small molecule (12 atoms): its circle drawn (md_render_mol's
    small molecules regroup, their orders through each atom's point), picked
    where the molecule is, before and after the regroup moves them */
+/* Every atom's point from the topology (md_render_mol_points_of: no map of every atom) is the point the copy has it
+   at: before and after regroups that move the small molecules, in systems of static and small molecules; an atom
+   that is not resident at 0 */
+UTEST(render, mol_points_of_atoms) {
+    fix_t fx;
+    if (!f_open(&fx)) UTEST_SKIP(f_skip_reason());
+    const char* files[] = { MD_UNITTEST_DATA_DIR "/tryptophan-md.gro", MD_UNITTEST_DATA_DIR "/1a64.pdb", MD_UNITTEST_DATA_DIR "/tubulin-A-B.pdb",
+                            MD_UNITTEST_DATA_DIR "/1LAF.pdb" };
+    md_render_mol_ctx_t kernels = md_render_mol_create(fx.dev, NULL);
+    ASSERT_TRUE(kernels != NULL);
+    for (size_t f = 0; f < sizeof(files) / sizeof(files[0]); ++f) {
+        md_allocator_i* alloc = md_vm_arena_create(MD_GIGABYTES(1));
+        md_system_t sys = { .alloc = alloc };
+        md_system_state_t state = { .alloc = alloc };
+        ASSERT_TRUE(load_system(&sys, &state, files[f]));
+        const uint32_t n = (uint32_t)sys.atom.count;
+        md_temp_scope_t temp = md_temp_begin();
+        md_render_mol_plan_t plan;
+        ASSERT_TRUE(md_render_mol_plan(&plan, &sys, NULL, temp));
+        md_render_mol_topo_t topo;
+        ASSERT_TRUE(md_render_mol_write(fx.gfx, &topo, &plan, md_gpu_malloc(fx.gfx, MD_GPU_MEM_DEVICE, plan.size).gpu, NULL));
+        md_temp_end(temp);
+        md_gpu_addr_t dyn = md_gpu_malloc(fx.gfx, MD_GPU_MEM_DEVICE, topo.dynamic_size).gpu;
+        float* x = malloc((size_t)n * 12);
+        memcpy(x, state.xyz, (size_t)n * 12);
+        md_gpu_addr_t P = f_buf(&fx, x, (size_t)n * 12);
+        md_render_mol_atoms_t atoms = {0};
+        atoms.position = P;
+        uint32_t* idx = malloc((size_t)n * 4);
+        for (uint32_t i = 0; i < n; ++i) idx[i] = i;
+        md_gpu_addr_t A = f_buf(&fx, idx, (size_t)n * 4), Q = f_buf(&fx, NULL, (size_t)n * 4);
+        for (int step = 0; step < 3; ++step) {
+            if (step) {                     /* everything a third of the system along x: the small molecules regrouped */
+                float lo = 1e30f, hi = -1e30f;
+                for (uint32_t i = 0; i < n; ++i) { lo = fminf(lo, x[3 * i]); hi = fmaxf(hi, x[3 * i]); }
+                for (uint32_t i = 0; i < n; ++i) { x[3 * i] += (hi - lo) / 3.0f; if (x[3 * i] > hi) x[3 * i] -= hi - lo; }
+                md_gpu_upload(fx.gfx, P, x, (size_t)n * 12);
+            }
+            ASSERT_TRUE(md_render_mol_update(kernels, fx.gfx, &topo, dyn, &atoms, MD_RENDER_MOL_UPDATE_REGROUP, NULL));
+            ASSERT_TRUE(md_render_mol_points_of(kernels, fx.gfx, &topo, A, Q, n));
+            uint32_t* got = (uint32_t*)read_block(&fx, Q, (size_t)n * 4);
+            uint32_t* ord = (uint32_t*)point_order_dev(&fx, &topo, topo.point_count);
+            uint32_t* want = calloc(n, 4);
+            for (uint32_t p = 0; p < topo.point_count; ++p) want[ord[p]] = p;
+            int wrong = 0, first = -1;
+            for (uint32_t i = 0; i < n; ++i) if (got[i] != want[i]) { wrong++; if (first < 0) first = (int)i; }
+            printf("    %s, step %d: %u atoms (%u small, %u static runs), %d off%s\n", files[f] + strlen(MD_UNITTEST_DATA_DIR) + 1, step, n,
+                   topo.small_atom_count, topo.static_run_count, wrong, wrong ? " (the first:" : "");
+            if (wrong) printf("      atom %d: point %u, the copy's %u\n", first, got[first], want[first]);
+            EXPECT_EQ(0, wrong);
+            free(got); free(ord); free(want);
+        }
+        free(x); free(idx);
+        md_gpu_free(fx.gfx, A); md_gpu_free(fx.gfx, Q); md_gpu_free(fx.gfx, P);
+        md_gpu_free(fx.gfx, dyn);
+        md_gpu_free(fx.gfx, topo.base);
+        md_vm_arena_destroy(alloc);
+    }
+    md_render_mol_destroy(kernels);
+    f_close(&fx);
+}
+
 UTEST(render, mol_small_molecule_orders) {
     fix_t fx;
     if (!f_open(&fx)) UTEST_SKIP(f_skip_reason());

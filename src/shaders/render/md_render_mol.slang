@@ -111,7 +111,7 @@ struct Args {
     uint* der_member;           // per member its atom
     uint* der_weight;           // float per member
     uint* der_radius;           // float per derived point: its w
-    uint* ord_points;           // the multiple bonds: uint2 per bond, its atoms (the doubles first; atom_point: their points)
+    uint* ord_points;           // the multiple bonds: uint2 per bond, its atoms (the doubles first; atom_point_of: their points)
     uint* ord_ref;              // uint4 per double: the atoms by its ends that give its plane
     uint* ord_side;             // float4 per double: its side (md_render's capsule side)
     uint* prt_points;           // the partners: uint2 per partner, its bond's atoms
@@ -166,9 +166,9 @@ struct Args {
     float vel_inv_dt;           // 1 / velocity_dt
     uint  vel_instance;         // the topology's instance: the stamp a last update's copy carries
     uint  packed;               // the copy packed: pk_words, pk_w, pk_box (md_render_points_t.packed), not points
-    uint  _apad1;
+    uint  static_run_count;     // static_runs
     uint  page_shift;           // the caller's arrays in pages of 1 << page_shift atoms (page_table)
-    uint* atom_point;           // sol_atom_point: per atom of the system, its point
+    uint* static_runs;          // uint2 per run of the static points in atom order: its first atom, its first point (by atom)
     uint* page_table;           // per page: its slot in position's and velocity's pools (has_pages)
     uint  page_base;            // the page table's index of the topology's atom 0
     uint  has_pages;
@@ -184,6 +184,14 @@ struct Args {
     uint* pk_w;                 // packed: per point, its w (the type, or a radius)
     uint* pk_box;               // packed: float4 per block (min corner, step); blocks of 64 of each region (pk_block)
     uint* pk_vbox;              // packed, with velocities: float4 per block, the velocities' box (vel_out: a word per point)
+    uint* mol_first;            // per small molecule, ascending: its record's atom (x; not always its lowest)
+    uint* slot_of_mol;          // per small molecule: its slot, its record's (sol_write moves it with the record)
+    uint* pts_src;              // points_of: atoms
+    uint* pts_dst;              // ... their points
+    uint  mol_count;            // small molecules
+    uint  pts_count;
+    uint  mol_back;             // an atom's molecule: within mol_back before, mol_ahead after the last whose first is at most it
+    uint  mol_ahead;
 };
 MD_SHADER_ARGS(Args);
 
@@ -495,6 +503,10 @@ void sol_write(uint3 tid : SV_DispatchThreadID) {
         if (a.mix0 != nullptr) a.mix1[slot] = a.mix0[j];
         if (a.has_bonds != 0u && (a.dbg & 4u) == 0u) a.run_start[slot] = k.y;
         storeAligned<16>(nxt + slot, r);
+        if (a.mol_count != 0u) {    // molecule j's slot (atom_point_of): its last slot's destination, as its record's above
+            uint4 sm = loadAligned<16>((uint4*)a.mol_slot + a.slot_of_mol[j]);
+            a.slot_of_mol[j] = a.cnt[4u * sm.x + 2u] + sm.w;
+        }
     }
 }
 
@@ -834,14 +846,51 @@ float3 mi(CellP c, float3 d) {
     return d;
 }
 
-// Each atom's point, of the order the copy was just gathered in: the index map
-// of the caller's pairs (md_render_mol_rep_t.pairs), whose index holds atoms
+// An atom's point, from the topology (no map of every atom): a static atom's
+// by the run of static points it is in (its point verified by atom_order), a
+// small molecule's atom by its molecule (the last whose first atom is at most
+// it), the molecule's record (its slot, its first point, its kind) and its
+// place among the kind's atoms. 0 for an atom without a point (as md_render's
+// index maps had it)
+uint atom_point_of(Args a, uint atom) {
+    if (a.static_run_count != 0u) {
+        uint lo = 0u, hi = a.static_run_count - 1u;
+        while (lo < hi) {
+            uint mid = (lo + hi + 1u) >> 1u;
+            if (a.static_runs[2u * mid] <= atom) lo = mid; else hi = mid - 1u;
+        }
+        uint a0 = a.static_runs[2u * lo];
+        if (a0 <= atom) {
+            uint p = a.static_runs[2u * lo + 1u] + (atom - a0);
+            if (p < a.static_atoms && a.atom_order[p] == atom) return p;
+        }
+    }
+    if (a.mol_count != 0u) {
+        uint lo = 0u, hi = a.mol_count;                 // the molecules whose atom is at most it: [0, lo)
+        while (lo < hi) {
+            uint mid = (lo + hi) >> 1u;
+            if (a.mol_first[mid] <= atom) lo = mid + 1u; else hi = mid;
+        }
+        int c  = int(lo) - 1;                           // the last of them (-1: none), and about it
+        int m0 = max(c - int(a.mol_back), 0), m1 = min(c + int(a.mol_ahead), int(a.mol_count) - 1);
+        for (int m = m0; m <= m1; ++m) {
+            uint4 r = loadAligned<16>(recs_cur(a) + a.slot_of_mol[m]);
+            uint4 k = loadAligned<16>((uint4*)a.kinds + (r.z & ~REC_MIXED));
+            uint off = atom - r.x;                      // (wrapping, as the kinds' offsets)
+            for (uint e = 0u; e < k.x; ++e)
+                if (a.kind_atom[k.z + e] == off) return r.w + e;
+        }
+    }
+    return 0u;
+}
+
+// Atoms to their points (atom_point_of): the lists md_render reads as points
 [shader("compute")]
 [numthreads(64, 1, 1)]
-void sol_atom_point(uint3 tid : SV_DispatchThreadID) {
+void points_of(uint3 tid : SV_DispatchThreadID) {
     Args a = MD_ARGS;
-    uint n = a.atom_count;
-    for (uint p = tid.x; p < n; p += grid_threads(n)) a.atom_point[point_atom(a, p)] = p;
+    uint n = a.pts_count;
+    for (uint i = tid.x; i < n; i += grid_threads(n)) a.pts_dst[i] = atom_point_of(a, a.pts_src[i]);
 }
 
 // The velocities from the positions (md_render_mol_atoms_t.velocity_dt): each
@@ -1296,7 +1345,7 @@ float2 ord_doubled(float3 c, float3 u, float3 v) {
 }
 
 // An atom's position, at its point of the order just gathered
-float3 atom_point_pos(Args a, uint atom) { return pos(a, a.atom_point[atom]); }
+float3 atom_point_pos(Args a, uint atom) { return pos(a, atom_point_of(a, atom)); }
 
 float2 ord_end_lines(Args a, float3 ax, float3 p, uint r0, uint r1, float3 u, float3 v) {
     float3 c0 = float3(0.0), c1 = float3(0.0);

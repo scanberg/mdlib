@@ -221,6 +221,8 @@ typedef struct md_render_mol_orders_t {
        side (md_render's) the update's. */
     uint32_t      order_count[2];          /* doubles, triples                        */
     md_gpu_addr_t order_atoms;             /* uint32 [2 * (doubles + triples)]        */
+    md_gpu_addr_t order_points;            /* ... their points, the update's (what is
+                                              drawn: md_render reads points)          */
     md_gpu_addr_t order_id;                /* uint32 per bond                         */
     md_gpu_addr_t order_ref;               /* internal: uint32 [4] per double, two atoms
                                               by either end (UINT32_MAX: none)        */
@@ -232,6 +234,7 @@ typedef struct md_render_mol_orders_t {
     uint32_t      aromatic_count[MD_RENDER_MOL_RING_SIZES];    /* of 3 + k atoms     */
     uint32_t      aromatic_dashed[MD_RENDER_MOL_RING_SIZES];   /* of them, the last  */
     md_gpu_addr_t aromatic_atoms[MD_RENDER_MOL_RING_SIZES];    /* uint32 [(3 + k) * count] */
+    md_gpu_addr_t aromatic_points[MD_RENDER_MOL_RING_SIZES];   /* ... their points, the update's */
     md_gpu_addr_t aromatic_id[MD_RENDER_MOL_RING_SIZES];       /* uint32 per ring    */
 
     /* The dashed partners: of the delocalized bonds (carboxylate, nitro,
@@ -242,6 +245,7 @@ typedef struct md_render_mol_orders_t {
        ends) the update's. */
     uint32_t      partner_count;
     md_gpu_addr_t partner_atoms;           /* uint32 [2 * partner_count]              */
+    md_gpu_addr_t partner_points;          /* ... their points, the update's          */
     md_gpu_addr_t partner_id;              /* uint32 per partner                      */
     md_gpu_addr_t partner_ref;             /* internal: uint32 [2] per partner        */
 
@@ -293,10 +297,18 @@ typedef struct md_render_mol_topo_t {
        small_atom_count + derived_count. */
     md_gpu_addr_t atom_order;              /* uint32 [point_count - small_atom_count +
                                               lod_point_count]:
-                                              point -> atom (the other way: invert it; a
-                                              map kept from atom to point would cost every
-                                              regroup a write scattered over all of it);
+                                              point -> atom (the other way, for the atoms
+                                              asked: md_render_mol_points_of, from the
+                                              topology; no map of every atom is kept);
                                               of a derived point the atom it stands for  */
+    md_gpu_addr_t static_runs;             /* internal: uint32 [2] per run of the static
+                                              points of consecutive atoms, by its first
+                                              atom: the atom, the point. With the small
+                                              molecules' records an atom's point, no map */
+    uint32_t      static_run_count;
+    uint32_t      small_search[2]; /* internal: an atom's small molecule is within
+                                      [0] before and [1] after the last whose
+                                      record's atom is at most it                   */
     uint32_t      atom_cluster_count;
     md_gpu_addr_t atom_cluster_offset;     /* uint32 [atom_cluster_count + 1]          */
 
@@ -595,6 +607,7 @@ typedef struct md_render_mol_bonds_t {
        triple bonds): uint32 atom indices, two per pair, those of bond kind k
        at pair_offset[k] .. pair_offset[k + 1]; each with its id */
     md_gpu_addr_t          pairs;
+    md_gpu_addr_t          pair_points;    /* their points, the update's (drawn) */
     md_gpu_addr_t          pair_id;
     uint32_t               pair_offset[MD_RENDER_MOL_BOND_KIND_COUNT + 1];
     /* their bond orders (without bond_orders: the doubles and triples as one
@@ -744,6 +757,23 @@ enum {
    curve and the way to the base (the point the band faces), so that its
    flat faces face the base. That side is the same all along a strand: no
    sign to decide, no memory. */
+/* Atom indices (uint32, `count` at `atoms`) to their points in the copy as
+   the last update grouped it (points: count uint32, the caller's), from the
+   topology: no map of every atom is kept (the static points' runs, the
+   small molecules' records). An atom without a point (not resident): 0.
+   What md_render draws is points: the caller's lists of atoms (PAIRS)
+   through this, after every update that regroups (the small molecules'
+   points move; the others' never do) */
+bool md_render_mol_points_of(md_render_mol_ctx_t kernels, md_gpu_stream_t stream, const md_render_mol_topo_t* topo,
+                             md_gpu_addr_t atoms, md_gpu_addr_t points, uint32_t count);
+
+/* A frame's bonds' points (their lists of atoms' twins, what is drawn), as
+   md_render_mol_points_of: the update writes those of the bonds it is given
+   (md_render_mol_atoms_t.bonds); another frame's drawn with the same copy,
+   through this after every update that regroups */
+bool md_render_mol_bonds_points(md_render_mol_ctx_t kernels, md_gpu_stream_t stream, const md_render_mol_topo_t* topo,
+                                const md_render_mol_bonds_t* bonds);
+
 bool md_render_mol_update(md_render_mol_ctx_t kernels, md_gpu_stream_t stream, const md_render_mol_topo_t* topo,
                           md_gpu_addr_t dynamic, const md_render_mol_atoms_t* atoms,
                           md_render_mol_update_flags_t flags, uint64_t content[MD_RENDER_CONTENT_COUNT]);
@@ -960,16 +990,16 @@ typedef struct md_render_mol_rep_t {
 
     /* PAIRS: the caller's pairs of atoms, sticks as the bonds are, in
        params.pairs.radius, kinds (bond_kinds) and styles, without bond
-       orders. In the caller's memory: uint32 atom indices, two per pair,
-       those of bond kind k (MD_RENDER_MOL_BOND_KIND) at pair_offset[k] ..
-       pair_offset[k + 1] (MD_RENDER_MOL_BOND_KIND_COUNT + 1 entries, read by
-       emit). Through the per-frame block's points (each atom's, of the last
-       update's order): their velocities, regroups, and the atoms' colours,
-       visibility and marks. The atoms must be resident (md_render_mol_plan):
-       one that is not stands at point 0. pair_id: uint32 per pair, optional,
-       what a pick of it reports (MD_RENDER_MOL_HIT_PAIR); 0: its index within
-       its kind. */
-    md_gpu_addr_t                     pairs;
+       orders. In the caller's memory: the pairs' points, uint32, two per
+       pair (md_render_mol_points_of of its atom indices, again after every
+       update that regroups), those of bond kind k (MD_RENDER_MOL_BOND_KIND)
+       at pair_offset[k] .. pair_offset[k + 1] (MD_RENDER_MOL_BOND_KIND_COUNT
+       + 1 entries, read by emit). Through the per-frame block's points:
+       their velocities, and the atoms' colours, visibility and marks. The
+       atoms must be resident (md_render_mol_plan): one that is not stands at
+       point 0. pair_id: uint32 per pair, optional, what a pick of it reports
+       (MD_RENDER_MOL_HIT_PAIR); 0: its index within its kind. */
+    md_gpu_addr_t                     pair_points;
     md_gpu_addr_t                     pair_id;
     const uint32_t*                   pair_offset;
 
