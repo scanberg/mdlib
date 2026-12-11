@@ -69,7 +69,14 @@ static uint64_t system_hash(const md_system_t* sys, const md_system_state_t* st)
     }
     if (nr) h = fnv(h, sys->residue.atom_offset, (nr + 1) * sizeof(uint32_t));
     h = fnv(h, sys->residue.seq_id, nr * sizeof(md_sequence_id_t));
-    h = fnv(h, sys->bond.pairs, sys->bond.count * sizeof(md_atom_pair_t));
+    if (sys->bond.count) {
+        // of either form (compact or explicit: md_bond_get)
+        md_temp_scope_t temp = md_temp_begin();
+        md_atom_pair_t* pairs = md_temp_alloc_array(temp, md_atom_pair_t, sys->bond.count);
+        md_bond_get(pairs, NULL, &sys->bond, 0, sys->bond.count);
+        h = fnv(h, pairs, sys->bond.count * sizeof(md_atom_pair_t));
+        md_temp_end(temp);
+    }
     if (sys->instance.count) h = fnv(h, sys->instance.res_offset, (sys->instance.count + 1) * sizeof(uint32_t));
     return h;
 }

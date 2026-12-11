@@ -110,11 +110,17 @@ static void stages_print(const stages_t* st, const int counts[], int num_counts)
     printf("\n");
 }
 
+// The bonds of the first range, of either form (compact or explicit: md_bond_get), as the pairs and then the flags
 static uint64_t bonds_hash(uint64_t h, const md_bond_data_t* b) {
     h = fnv(h, &b->count, sizeof(b->count));
     if (b->count) {
-        h = fnv(h, b->pairs, b->count * sizeof(md_atom_pair_t));
-        h = fnv(h, b->flags, b->count * sizeof(md_bond_flags_t));
+        md_temp_scope_t temp = md_temp_begin();
+        md_atom_pair_t*  pairs = md_temp_alloc_array(temp, md_atom_pair_t, b->count);
+        md_bond_flags_t* flags = md_temp_alloc_array(temp, md_bond_flags_t, b->count);
+        md_bond_get(pairs, flags, b, 0, b->count);
+        h = fnv(h, pairs, b->count * sizeof(md_atom_pair_t));
+        h = fnv(h, flags, b->count * sizeof(md_bond_flags_t));
+        md_temp_end(temp);
     }
     return h;
 }
