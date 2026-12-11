@@ -486,7 +486,7 @@ static uint32_t kind_hash(const uint32_t* atoms, uint32_t na, const md_particle_
 /* The per-frame block (scratch of the update) */
 #define SCAN_BLOCK 1024u
 typedef struct dyn_layout_t {
-    uint64_t points, velocity, src_point, params, cell, mol_slot, cnt, sums, run_sums, bb_axis, bb_flip, na_axis, ord_side, prt_side, lip_axis, size, size_velocity;
+    uint64_t points, velocity, params, cell, mol_slot, cnt, sums, run_sums, bb_axis, bb_flip, na_axis, ord_side, prt_side, lip_axis, size, size_velocity;
     uint64_t pk_words, pk_w, pk_box, pk_blocks;    /* packed points (md_render_mol_topo_t.packed_points); 0 without */
     uint64_t pk_vbox;                              /* packed, with velocities: the velocities' boxes per block */
     uint32_t scan_n, scan_blocks, run_blocks;
@@ -559,7 +559,6 @@ static dyn_layout_t dyn_layout(uint32_t n_sys, uint32_t n_atoms, uint32_t n_smal
     L.size = o;
     L.velocity  = o; o = align256(o + ((uint64_t)n_atoms + n_der + n_lod) * (packed ? 4u : 8u));   /* packed: 10 bits an axis */
     L.pk_vbox   = o; o = align256(o + L.pk_blocks * 16u);
-    L.src_point = o; o = align256(o + (uint64_t)n_small * 4u);  /* velocities derived: a regroup's old points */
     L.size_velocity = o;
     return L;
 }
@@ -568,22 +567,21 @@ static dyn_layout_t dyn_of(const md_render_mol_topo_t* t) {
     return dyn_layout(t->atom_count, t->point_count, t->small_atom_count, t->small_molecule_count, t->small_bond_count, t->grid_cells, t->backbone_count, t->nucleic_count, t->derived_count, t->orders.order_count[0], t->orders.partner_count, t->lipid_tube_count[2], t->lod_point_count, t->packed_points != 0);
 }
 
-/* The frames block: each slot's parameters (32 words), the slots' frames
-   (x, y, z per point in 16 bits each, three words to two points), then the
-   old points of the small atoms (a regroup's) */
+/* The frames block: each slot's parameters (32 words), then the slots' frames
+   (x, y, z per point in 16 bits each, three words to two points). A regroup's
+   old points of the small atoms are the upload's temp memory */
 typedef struct frames_layout_t {
-    uint64_t params, frame, buffers, src_point, size;
+    uint64_t params, frame, buffers, size;
 } frames_layout_t;
 
 static uint64_t frame_bytes(uint32_t n_atoms) { return ((3ull * n_atoms + 1u) / 2u) * 4u; }
 
-static frames_layout_t frames_layout(uint32_t n_atoms, uint32_t n_small, uint32_t slots) {
+static frames_layout_t frames_layout(uint32_t n_atoms, uint32_t slots) {
     frames_layout_t L;
     uint64_t o = 0;
     L.params    = o; o = align256(o + (uint64_t)slots * 128u);
     L.frame     = align256(frame_bytes(n_atoms));
     L.buffers   = o; o += (uint64_t)slots * L.frame;
-    L.src_point = o; o = align256(o + (uint64_t)n_small * 4u);
     L.size = o;
     return L;
 }
@@ -3119,12 +3117,12 @@ static bool frames_match(const md_render_mol_frames_t* fr, const md_render_mol_t
 }
 
 static md_gpu_addr_t frame_buffer(const md_render_mol_frames_t* fr, uint32_t b) {
-    const frames_layout_t L = frames_layout(fr->point_count, 0, fr->slots);
+    const frames_layout_t L = frames_layout(fr->point_count, fr->slots);
     return fr->base + L.buffers + (uint64_t)b * L.frame;
 }
 
 static md_gpu_addr_t frame_params(const md_render_mol_frames_t* fr, uint32_t slot) {
-    return fr->base + frames_layout(fr->point_count, 0, fr->slots).params + (uint64_t)slot * 128u;
+    return fr->base + frames_layout(fr->point_count, fr->slots).params + (uint64_t)slot * 128u;
 }
 
 /* Velocities are written (and drawn) when given, or from frames with a
@@ -3272,9 +3270,16 @@ static bool update_impl(md_render_mol_ctx_t r, md_gpu_stream_t s, const md_rende
         a.vel_inv_dt   = 1.0f / atoms->velocity_dt;
         a.vel_instance = (flags & MD_RENDER_MOL_UPDATE_RESET_VELOCITY) ? ~topo->instance : topo->instance;   /* no last copy: at rest */
         a.fpar[0]      = dynamic + D.cell;
-        a.has_src      = regroup ? 1u : 0u;
-        a.src_point    = dynamic + D.src_point;
         a.has_fvel     = 1u;    /* the derived points' and residues' velocities from their atoms' */
+    }
+    /* a regroup's old points of the small atoms, for sol_velocity: this update's alone (temp memory, its own
+       chunk at this size, given back once the GPU is past it and no later regroup takes it) */
+    md_gpu_temp_t src_scope = {0};
+    if (ok && derive && regroup && topo->small_atom_count) {
+        src_scope   = md_gpu_temp_begin(s);
+        a.src_point = md_gpu_temp_alloc(src_scope, MD_GPU_MEM_DEVICE, (size_t)topo->small_atom_count * 4u).gpu;
+        a.has_src   = 1u;
+        ok = a.src_point != 0;
     }
     /* the radii are the types' table's: a change of them is a copy of it, and md_render reads it at draw time */
     if (ok && radii && atoms->radius_table && topo->type_count) ok = md_gpu_copy(s, topo->type_radius, atoms->radius_table, (size_t)topo->type_count * 4u);
@@ -3371,6 +3376,7 @@ static bool update_impl(md_render_mol_ctx_t r, md_gpu_stream_t s, const md_rende
        just made */
     if (ok) ok = orders_points(r, s, &a, &topo->orders, hook, user);
     if (ok && fb) ok = bonds_points(r, s, &a, fb, hook, user);
+    if (src_scope.stream) md_gpu_temp_end(src_scope);
     if (ok && content) content[MD_RENDER_CONTENT_GEOMETRY]++;
     return ok;
 }
@@ -3672,7 +3678,7 @@ static bool frame_param_words(uint32_t out[32], const md_render_mol_frame_t* f) 
 
 uint64_t md_render_mol_frames_size(const md_render_mol_topo_t* topo, uint32_t slots) {
     if (!topo || slots < 1 || slots > MD_RENDER_MOL_FRAME_SLOTS) return 0;
-    return frames_layout(topo->point_count, topo->small_atom_count, slots).size;
+    return frames_layout(topo->point_count, slots).size;
 }
 
 bool md_render_mol_frames_init(md_render_mol_frames_t* out, const md_render_mol_topo_t* topo, md_gpu_addr_t base, uint32_t slots) {
@@ -3713,7 +3719,6 @@ static bool frame_upload_impl(md_render_mol_ctx_t r, md_gpu_stream_t s, const md
         return false;
     }
     const uint32_t n = topo->point_count;
-    const frames_layout_t L = frames_layout(n, topo->small_atom_count, fr->slots);
     uint32_t par[32];
     if (!frame_param_words(par, f)) {
         MD_LOG_ERROR("md_render_mol_frame_upload: the cell must have a along x and b in the xy plane (as md_unitcell_t)");
@@ -3752,9 +3757,15 @@ static bool frame_upload_impl(md_render_mol_ctx_t r, md_gpu_stream_t s, const md
         a.quantized = 1;
         a.qsrc      = src;
         a.qpar      = frame_params(fr, slot);
-        a.has_src   = others ? 1u : 0u;
-        a.src_point = fr->base + L.src_point;
-        ok = run_regroup(r, s, &a, topo, hook, user);
+        /* the old points of the small atoms, for the other slots' permutes: this upload's alone (temp memory) */
+        md_gpu_temp_t src_scope = {0};
+        if (others && topo->small_atom_count) {
+            src_scope   = md_gpu_temp_begin(s);
+            a.src_point = md_gpu_temp_alloc(src_scope, MD_GPU_MEM_DEVICE, (size_t)topo->small_atom_count * 4u).gpu;
+            a.has_src   = 1u;
+            ok = a.src_point != 0;
+        }
+        ok = ok && run_regroup(r, s, &a, topo, hook, user);
         a.quantized = 0;
         for (uint32_t j = 0; ok && j < fr->slots; ++j) {
             if (!(others & (1u << j))) continue;
@@ -3763,6 +3774,7 @@ static bool frame_upload_impl(md_render_mol_ctx_t r, md_gpu_stream_t s, const md
             ok = launch(s, r->k_fr_permute, groups_for((n + 1) / 2, 64), &a, hook, user, "permute");
             uint32_t t = fr->buffer[j]; fr->buffer[j] = free_buf; free_buf = t;
         }
+        if (src_scope.stream) md_gpu_temp_end(src_scope);
     }
     a.qsrc = src;
     a.qdst = frame_buffer(fr, free_buf);
