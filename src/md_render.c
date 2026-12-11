@@ -239,8 +239,10 @@ typedef struct gpu_batch_t {
         md_gpu_addr_t record, start, hint, templates, attrs, types;
         uint32_t      has_types, end;                             /* 1: types given; the points past the runs: from end on */
     } pr[2];
+    md_gpu_addr_t pk_words, pk_box;   /* packed positions (md_render_points_t.packed) */
+    uint32_t      pk_base, pk_on, pk_split0, pk_split1;
 } gpu_batch_t;
-_Static_assert(sizeof(gpu_batch_t) == 800, "Batch mirror");
+_Static_assert(sizeof(gpu_batch_t) == 832, "Batch mirror");
 
 typedef struct gpu_args_t {
     md_gpu_addr_t        view;
@@ -1052,6 +1054,7 @@ static void canonical_geometry(md_render_batch_t* out, const md_render_batch_t* 
     out->points.marks           = b->points.marks;      /* addresses: the mask pass draws from them */
     out->points.runs[0]         = b->points.runs[0];
     out->points.runs[1]         = b->points.runs[1];
+    out->points.packed          = b->points.packed;
     out->index           = b->index;
     out->index_base      = b->kind == MD_RENDER_CAPSULES ? b->index_base : 0;
     out->runs            = b->kind == MD_RENDER_CAPSULES ? b->runs : (md_render_runs_t){0};
@@ -1670,7 +1673,8 @@ static void no_null(gpu_batch_t* g, md_gpu_addr_t zero) {
                              &g->page_color, &g->page_palette_index,
                              &g->run_record, &g->run_start, &g->run_hint, &g->run_templates, &g->run_pairs, &g->run_ids,
                              &g->pr[0].record, &g->pr[0].start, &g->pr[0].hint, &g->pr[0].templates, &g->pr[0].attrs, &g->pr[0].types,
-                             &g->pr[1].record, &g->pr[1].start, &g->pr[1].hint, &g->pr[1].templates, &g->pr[1].attrs, &g->pr[1].types };
+                             &g->pr[1].record, &g->pr[1].start, &g->pr[1].hint, &g->pr[1].templates, &g->pr[1].attrs, &g->pr[1].types,
+                             &g->pk_words, &g->pk_box };
     for (size_t i = 0; i < sizeof(opt) / sizeof(opt[0]); ++i) if (!*opt[i]) *opt[i] = zero;
 }
 
@@ -1697,6 +1701,14 @@ static void fill_batch(gpu_batch_t* g, const md_render_batch_t* b, uint32_t n_in
     g->radius_table   = radii ? p->radius_table : 0;
     g->radius_table_count = g->radius_table ? (p->radius_table_count < 0x10000u ? p->radius_table_count : 0x10000u) : 0;
     g->attr_index     = p->attr_index;
+    if (p->packed.words) {
+        g->pk_words  = p->packed.words;
+        g->pk_box    = p->packed.box;
+        g->pk_base   = p->packed.base;
+        g->pk_split0 = p->packed.split[0];
+        g->pk_split1 = p->packed.split[1];
+        g->pk_on     = 1u;
+    }
     for (int k = 0; k < 2; ++k) {
         const md_render_point_runs_t* r = &p->runs[k];
         if (!r->count) continue;

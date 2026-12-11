@@ -375,6 +375,8 @@ int main(int argc, char** argv) {
         printf("plan in %.0f ms: topology %.1f MB; %u points (%u small), %u derived (%u runs, %u templates), %u lod points\n",
                md_tick_to_milliseconds(md_tick_now()) - t0, pl.size / 1048576.0, T->point_count, T->small_atom_count, T->derived_count,
                T->derived_run_count, T->derived_template_count, T->lod_point_count);
+        printf("  per-frame block %.1f MB (%.1f MB with velocities), points %s\n", T->dynamic_size / 1048576.0, T->dynamic_size_velocity / 1048576.0,
+               T->packed_points ? "packed" : "float4");
         for (int j = 0; j < MD_RENDER_MOL_LOD_LEVELS; ++j)
             printf("  lod level %d: first %u, %u points (%u keyed), %u clusters\n", j, T->lod_first[j], T->lod_count[j], T->lod_keyed[j], T->lod_cluster_count[j]);
         md_temp_end(temp);

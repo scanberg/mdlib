@@ -9717,8 +9717,32 @@ UTEST(render, mol_plan_clusters) {
    positions flat: byte for byte without a regroup, given velocities and those
    derived from the positions (velocity_dt); with one (whose order of the small
    molecules is the atomics', flat or not), the same points. */
-static int cmp_point16(const void* x, const void* y) { return memcmp(x, y, 16); }
+static void* point_order_dev(fix_t* fx, const md_render_mol_topo_t* T, size_t n);
 static uint8_t* read_block(fix_t* fx, md_gpu_addr_t base, uint64_t size);
+
+/* The copy's points [first, first + count) as float4 (md_render_mol_read_points: decoded where packed); err (optional):
+   a new array of each one's bound of the packing's error */
+static float* read_points(fix_t* fx, const md_render_mol_topo_t* topo, md_gpu_addr_t dyn, uint32_t first, uint32_t count, float** err) {
+    uint8_t* blk = read_block(fx, dyn, topo->dynamic_size);
+    float* out = malloc((size_t)count * 16 + 16);
+    if (err) *err = malloc((size_t)count * 4 + 4);
+    md_render_mol_read_points(topo, blk, first, count, out, err ? *err : NULL);
+    free(blk);
+    return out;
+}
+
+/* Each atom's position where the copy has it (packed: decoded), the state's for the others: a new buffer of float3 */
+static md_gpu_addr_t copy_positions(fix_t* fx, const md_render_mol_topo_t* topo, md_gpu_addr_t dyn, const md_system_state_t* st, uint32_t n) {
+    float* xyz = malloc((size_t)n * 12);
+    for (uint32_t i = 0; i < n; ++i) memcpy(xyz + 3 * (size_t)i, &st->xyz[i].x, 12);
+    uint32_t* po = (uint32_t*)point_order_dev(fx, topo, topo->point_count);
+    float* pp = read_points(fx, topo, dyn, 0, topo->point_count, NULL);
+    for (uint32_t p = 0; p < topo->point_count; ++p) memcpy(xyz + 3 * (size_t)po[p], pp + 4 * (size_t)p, 12);
+    md_gpu_addr_t b = f_buf(fx, xyz, (size_t)n * 12);
+    free(xyz); free(po); free(pp);
+    return b;
+}
+
 UTEST(render, mol_pages_as_flat) {
     const char* files[] = { MD_UNITTEST_DATA_DIR "/tryptophan-md.gro", MD_UNITTEST_DATA_DIR "/tubulin-A-B.pdb" };
     fix_t fx;
@@ -9760,6 +9784,7 @@ UTEST(render, mol_pages_as_flat) {
         for (int mode = 0; mode < 4; ++mode) {          /* & 1: velocities derived, & 2: regrouped */
             const md_render_mol_update_flags_t rg = (mode & 2) ? MD_RENDER_MOL_UPDATE_REGROUP : 0;
             uint8_t* img[2];
+            uint32_t* pord[2] = {0}; float* perr[2] = {0}; float* ppts[2] = {0};
             for (int paged = 0; paged < 2; ++paged) {
                 const md_gpu_addr_t dyn = md_gpu_malloc(fx.gfx, MD_GPU_MEM_DEVICE, topo.dynamic_size_velocity).gpu;
                 md_render_mol_atoms_t a = {0};
@@ -9770,15 +9795,34 @@ UTEST(render, mol_pages_as_flat) {
                 a.position = paged ? P1 : F1;
                 ASSERT_TRUE(md_render_mol_update(kernels, fx.gfx, &topo, dyn, &a, rg, NULL));
                 img[paged] = read_block(&fx, dyn, topo.dynamic_size_velocity);
+                if (rg) {                               /* the points by atom (each run regroups to an order of its own) */
+                    pord[paged] = (uint32_t*)point_order_dev(&fx, &topo, topo.point_count);
+                    perr[paged] = malloc((size_t)topo.point_count * 4);
+                    ppts[paged] = malloc((size_t)topo.point_count * 16);
+                    md_render_mol_read_points(&topo, img[paged], 0, topo.point_count, ppts[paged], perr[paged]);
+                }
                 md_gpu_free(fx.gfx, dyn);
             }
             uint64_t bytes = topo.dynamic_size_velocity;
-            if (rg) {                                   /* the points (first in the block) as sets */
-                bytes = (uint64_t)topo.point_count * 16u;
-                for (int k = 0; k < 2; ++k) qsort(img[k], topo.point_count, 16, cmp_point16);
-            }
             size_t diff = 0;
-            for (uint64_t k = 0; k < bytes; ++k) diff += img[0][k] != img[1][k];
+            if (rg) {                                   /* the points (first in the block): each atom's, within the packing's error */
+                bytes = (uint64_t)topo.point_count * 16u;
+                float* by_atom[2]; float* e_atom[2];
+                for (int k = 0; k < 2; ++k) {
+                    by_atom[k] = calloc((size_t)n, 16); e_atom[k] = calloc((size_t)n, 4);
+                    for (uint32_t p = 0; p < topo.point_count; ++p) {
+                        memcpy(by_atom[k] + 4 * (size_t)pord[k][p], ppts[k] + 4 * (size_t)p, 16);
+                        e_atom[k][pord[k][p]] = perr[k][p];
+                    }
+                }
+                for (uint32_t i = 0; i < n; ++i) {
+                    for (int d = 0; d < 3; ++d) diff += fabsf(by_atom[0][4 * i + d] - by_atom[1][4 * i + d]) > e_atom[0][i] + e_atom[1][i] + 1e-5f ? 4 : 0;
+                    diff += memcmp(&by_atom[0][4 * i + 3], &by_atom[1][4 * i + 3], 4) != 0 ? 4 : 0;
+                }
+                for (int k = 0; k < 2; ++k) { free(by_atom[k]); free(e_atom[k]); free(pord[k]); free(perr[k]); free(ppts[k]); }
+            } else {
+                for (uint64_t k = 0; k < bytes; ++k) diff += img[0][k] != img[1][k];
+            }
             printf("    %s, velocities %s%s: %u atoms, %zu of %llu bytes differ\n", strrchr(files[f], '/') + 1, (mode & 1) ? "derived" : "given",
                    rg ? ", regrouped (the points)" : "", n, diff, (unsigned long long)bytes);
             EXPECT_EQ((size_t)0, diff);
@@ -9853,7 +9897,8 @@ static int radii_wrong(fix_t* fx, const md_render_mol_topo_t* topo, md_gpu_addr_
     const uint32_t* order = (const uint32_t*)ord;
     float* table = read_radius_table(fx, &b);
     int wrong = 0;
-    for (uint32_t p = 0; p < topo->point_count; ++p) wrong += radius_at(r, 4, p, table, b.points.radius_table_count) != expect[order[p]];
+    const uint32_t rs = b.points.radius_stride / 4;     /* in w: 16 bytes apart as floats, 4 packed */
+    for (uint32_t p = 0; p < topo->point_count; ++p) wrong += radius_at(r, rs, p, table, b.points.radius_table_count) != expect[order[p]];
     free(blk); free(ord); free(table);
     return wrong;
 }
@@ -10231,7 +10276,17 @@ UTEST(render, mol_lod_of_large_residues) {
     md_gpu_addr_t dyn = md_gpu_malloc(fx.gfx, MD_GPU_MEM_DEVICE, topo.dynamic_size).gpu;
     ASSERT_TRUE(md_render_mol_update(kernels, fx.gfx, &topo, dyn, &atoms, 0, content));
     md_gpu_stream_sync(fx.gfx);
-    float* pts = (float*)read_block(&fx, dyn + (uint64_t)h.first * 16u, (uint64_t)h.total * 16u);
+    float* perr = NULL;
+    float* pts = read_points(&fx, &topo, dyn, h.first, h.total, &perr);
+    float ptol = 0.0f;                                   /* the packing's error (of the points the pieces are of, alike) */
+    {
+        float* aerr = NULL;
+        free(read_points(&fx, &topo, dyn, 0, h.first + h.total, &aerr));
+        for (uint32_t i = 0; i < h.first + h.total; ++i) ptol = MD_MAX(ptol, aerr[i]);
+        free(aerr);
+    }
+    free(perr);
+    (void)ptol;
     ASSERT_TRUE(pts != NULL);
     /* the pieces' radii: of 10 carbons along the chain, about 3.5 A; none across the halves to be 0, nor any level's */
     float lo = 1e9f, hi = 0.0f;
@@ -10327,7 +10382,17 @@ UTEST(render, mol_lod_of_lipids) {
     md_gpu_addr_t dyn = md_gpu_malloc(fx.gfx, MD_GPU_MEM_DEVICE, topo.dynamic_size).gpu;
     ASSERT_TRUE(md_render_mol_update(kernels, fx.gfx, &topo, dyn, &atoms, 0, content));
     md_gpu_stream_sync(fx.gfx);
-    float* pts = (float*)read_block(&fx, dyn + (uint64_t)h.first * 16u, (uint64_t)h.total * 16u);
+    float* perr = NULL;
+    float* pts = read_points(&fx, &topo, dyn, h.first, h.total, &perr);
+    float ptol = 0.0f;                                   /* the packing's error (of the points the pieces are of, alike) */
+    {
+        float* aerr = NULL;
+        free(read_points(&fx, &topo, dyn, 0, h.first + h.total, &aerr));
+        for (uint32_t i = 0; i < h.first + h.total; ++i) ptol = MD_MAX(ptol, aerr[i]);
+        free(aerr);
+    }
+    free(perr);
+    (void)ptol;
     ASSERT_TRUE(pts != NULL);
     float hi[2] = { 0, 0 }, lo1 = 1e9f;
     uint32_t zero = 0;
@@ -10404,13 +10469,23 @@ UTEST(render, mol_spacefill_lod) {
     md_gpu_addr_t dyn = md_gpu_malloc(fx.gfx, MD_GPU_MEM_DEVICE, topo.dynamic_size).gpu;
     ASSERT_TRUE(md_render_mol_update(kernels, fx.gfx, &topo, dyn, &atoms, 0, content));
     md_gpu_stream_sync(fx.gfx);
-    float* pts = (float*)read_block(&fx, dyn + (uint64_t)h.first * 16u, (uint64_t)h.total * 16u);
+    float* perr = NULL;
+    float* pts = read_points(&fx, &topo, dyn, h.first, h.total, &perr);
+    float ptol = 0.0f;                                   /* the packing's error (of the points the pieces are of, alike) */
+    {
+        float* aerr = NULL;
+        free(read_points(&fx, &topo, dyn, 0, h.first + h.total, &aerr));
+        for (uint32_t i = 0; i < h.first + h.total; ++i) ptol = MD_MAX(ptol, aerr[i]);
+        free(aerr);
+    }
+    free(perr);
+    (void)ptol;
     ASSERT_TRUE(pts != NULL);
     {
         double wc, wr;
         lod_fit_errors(&h, &sys, &state, pts, &wc, &wr);
-        EXPECT_LT(wc, 1e-4);
-        EXPECT_LT(wr, 1e-4);
+        EXPECT_LT(wc, 1e-4 + 2.0 * ptol);
+        EXPECT_LT(wr, 1e-4 + 2.0 * ptol);
         printf("    centroids within %.2g A, radii within %.2g A of the host's\n", wc, wr);
     }
 
@@ -10749,11 +10824,12 @@ UTEST(render, mol_clusters_follow_the_solvent) {
     for (uint32_t i = 0; i < nb; ++i) { plain_pairs[2 * i] = (uint32_t)md_bond_pair(&sys.bond, (md_bond_idx_t)(i)).idx[0]; plain_pairs[2 * i + 1] = (uint32_t)md_bond_pair(&sys.bond, (md_bond_idx_t)(i)).idx[1]; }
     md_render_batch_t plain[2];
     memset(plain, 0, sizeof(plain));
+    const md_gpu_addr_t PC = copy_positions(&fx, &topo, dyn, &state, n);    /* where the copy has them (packed: within its error) */
     plain[0].key = 1; plain[0].kind = MD_RENDER_SPHERES; plain[0].count = n;
-    plain[0].points.count = n; plain[0].points.position = P;
+    plain[0].points.count = n; plain[0].points.position = PC;
     plain[0].style.spheres.radius_add = 0.3f;
     plain[1].key = 2; plain[1].kind = MD_RENDER_CAPSULES; plain[1].count = nb;
-    plain[1].points.count = n; plain[1].points.position = P; plain[1].index = f_buf(&fx, plain_pairs, nb * 8);
+    plain[1].points.count = n; plain[1].points.position = PC; plain[1].index = f_buf(&fx, plain_pairs, nb * 8);
     plain[1].style.capsules.radius = 0.3f;
 
     /* the 40 A box from outside, in perspective */
@@ -11036,11 +11112,12 @@ static void frames_case(int* utest_result, bool partial) {
 
         uint8_t* blk = read_block(&fx, dyn, topo.dynamic_size_velocity);
         uint8_t* ord = point_order_dev(&fx, &topo, ALL_POINTS(&topo));
-        const float* pts = (const float*)(blk + (b.points.position - dyn));
-        const float* rad = (const float*)(blk + (b.points.radius - dyn));
+        float* perr = NULL;
+        float* pts = read_points(&fx, &topo, dyn, 0, ALL_POINTS(&topo), &perr);
+        const float* rad = pts + 3;                 /* w */
         float* rtab = read_radius_table(&fx, &b);
-        EXPECT_EQ(16u, b.points.stride);
-        EXPECT_EQ(16u, b.points.radius_stride);
+        EXPECT_EQ(topo.packed_points ? 4u : 16u, b.points.stride);
+        EXPECT_EQ(topo.packed_points ? 4u : 16u, b.points.radius_stride);
         EXPECT_TRUE(rtab != NULL);                  /* the types' table: w is the type */
         const uint32_t* vel = with_v ? (const uint32_t*)(blk + (b.points.velocity - dyn)) : NULL;
         const uint32_t* order = (const uint32_t*)ord;
@@ -11059,7 +11136,7 @@ static void frames_case(int* utest_result, bool partial) {
                 #undef MI
                 double pr = 0, vr = 0;
                 for (uint32_t k = 0; k < cases[ci].count; ++k) { pr += atoms.frame_w[k] * x[k][d]; vr += atoms.frame_dw[k] * x[k][d]; }
-                double e = fabs(pts[4 * p + d] - pr);
+                double e = fabs(pts[4 * p + d] - pr) - perr[p];      /* past the packing's error */
                 if (e > pos_err) pos_err = e;
                 if (with_v) {
                     uint32_t h = d == 0 ? vel[2 * p] & 0xFFFFu : d == 1 ? vel[2 * p] >> 16 : vel[2 * p + 1] & 0xFFFFu;
@@ -11082,12 +11159,15 @@ static void frames_case(int* utest_result, bool partial) {
             ASSERT_TRUE(md_render_mol_update(kernels, fx.gfx, &topo, dyn, &atoms, 0, NULL));
             md_render_mol_debug_frame_groups(0);
             uint8_t* blk1 = read_block(&fx, dyn, topo.dynamic_size_velocity);
-            const size_t po = (size_t)(b.points.position - dyn);
-            EXPECT_EQ(0, memcmp(blk + po, blk1 + po, (size_t)nres * 16));
+            float* q0 = malloc((size_t)nres * 16), *q1 = malloc((size_t)nres * 16);
+            md_render_mol_read_points(&topo, blk, 0, nres, q0, NULL);
+            md_render_mol_read_points(&topo, blk1, 0, nres, q1, NULL);
+            EXPECT_EQ(0, memcmp(q0, q1, (size_t)nres * 16));
+            free(q0); free(q1);
             if (with_v) { const size_t vo = (size_t)(b.points.velocity - dyn); EXPECT_EQ(0, memcmp(blk + vo, blk1 + vo, (size_t)nres * 8)); }
             free(blk1);
         }
-        free(blk); free(ord); free(rtab);
+        free(blk); free(ord); free(rtab); free(pts); free(perr);
     }
     /* the topology after the regroups: whole and consistent */
     uint8_t* img = read_block(&fx, topo.base, topo.size);
@@ -11199,13 +11279,21 @@ UTEST(render, mol_velocity_derived) {
     }
     ASSERT_GT(jumped, 20u);
     md_gpu_upload(fx.gfx, P, x1, (size_t)n * 12);
+    float vtol = 0.0f;              /* the old copy's packing error, over the time between */
+    {
+        float* oerr = NULL;
+        free(read_points(&fx, &topo, dyn, 0, topo.point_count, &oerr));
+        for (uint32_t p = 0; p < topo.point_count; ++p) vtol = MD_MAX(vtol, oerr[p] / 0.5f);
+        free(oerr);
+    }
     ASSERT_TRUE(md_render_mol_update(kernels, fx.gfx, &topo, dyn, &atoms, MD_RENDER_MOL_UPDATE_REGROUP, content));
     ASSERT_EQ(1u, md_render_mol_emit(&topo, dyn, &atoms, &rep, &b, 1));
     {
         uint8_t* blk  = read_block(&fx, dyn, topo.dynamic_size_velocity);
         uint8_t* topb = read_block(&fx, topo.base, topo.size);
         const uint32_t* v     = (const uint32_t*)(blk + (b.points.velocity - dyn));
-        const float*    pts   = (const float*)(blk + (b.points.position - dyn));
+        float* perr = NULL;
+        float* pts  = read_points(&fx, &topo, dyn, 0, topo.point_count, &perr);
         const uint32_t* order = point_order(topb, topo.base, &topo, ALL_POINTS(&topo));
         int wrong = 0, misplaced = 0;
         double worst = 0.0;
@@ -11215,14 +11303,14 @@ UTEST(render, mol_velocity_derived) {
             for (int k = 0; k < 3; ++k) {
                 const double want = d[3 * a + k] / 0.5, err = fabs(got[k] - want);
                 worst = err > worst ? err : worst;
-                wrong += err > 2e-3 + 1e-3 * fabs(want);
-                misplaced += pts[4 * p + k] != x1[3 * a + k];
+                wrong += err > 2e-3 + 1e-3 * fabs(want) + vtol;
+                misplaced += fabs(pts[4 * p + k] - x1[3 * a + k]) > perr[p];
             }
         }
         printf("    velocities derived: %u molecules jumped, worst error %.2g\n", jumped, worst);
         EXPECT_EQ(0, wrong);
         EXPECT_EQ(0, misplaced);
-        free(blk); free(topb);
+        free(blk); free(topb); free(pts); free(perr);
     }
 
     /* a jump: at rest */
@@ -12031,12 +12119,13 @@ UTEST(render, mol_resident_set_draws_what_hiding_draws) {
     EXPECT_EQ(kept, topo.bond_count);
     md_render_batch_t plain[2];
     memset(plain, 0, sizeof(plain));
+    const md_gpu_addr_t PC = copy_positions(&fx, &topo, dyn, &state, n);    /* where the copy has them (packed: within its error) */
     plain[0].key = 1; plain[0].kind = MD_RENDER_SPHERES; plain[0].count = n;
-    plain[0].points.count = n; plain[0].points.position = P;
+    plain[0].points.count = n; plain[0].points.position = PC;
     plain[0].points.visible[0].data = f_buf(&fx, bits, (n + 31) / 32 * 4);
     plain[0].style.spheres.radius_add = 0.3f;
     plain[1].key = 2; plain[1].kind = MD_RENDER_CAPSULES; plain[1].count = kept;
-    plain[1].points.count = n; plain[1].points.position = P;
+    plain[1].points.count = n; plain[1].points.position = PC;
     plain[1].index = f_buf(&fx, pairs, (size_t)kept * 8);
     plain[1].id    = f_buf(&fx, ids, (size_t)kept * 4);
     plain[1].style.capsules.radius = 0.3f;
@@ -12055,7 +12144,8 @@ UTEST(render, mol_resident_set_draws_what_hiding_draws) {
     ASSERT_TRUE(md_render_view_draw(fx.gfx, fx.view, &f, NULL));
     md_gpu_stream_sync(fx.gfx);
     int covered = 0;
-    EXPECT_EQ(0, compare_views_ex(&fx, fx.view, ref, W, H, &covered, true));
+    /* packed: the reference's positions decoded on the host, the copy's on the GPU, may differ in their last bit */
+    EXPECT_LE(compare_views_ex(&fx, fx.view, ref, W, H, &covered, true), topo.packed_points ? 2 : 0);
     printf("    %u of %u atoms resident, %u of %u bonds; %d pixels covered\n", nres, n, kept, nb, covered);
     EXPECT_GT(covered, (int)(W * H / 8));
 
@@ -12214,13 +12304,14 @@ UTEST(render, mol_cartoon_backbone) {
         float* ax = (float*)read_block(&fx, axes, (uint64_t)ncp * 16);
         uint32_t* idx = (uint32_t*)read_block(&fx, topo.backbone_index, (uint64_t)ncp * 4);
         uint32_t* order = (uint32_t*)point_order_dev(&fx, &topo, ALL_POINTS(&topo));
+        float* cpts = read_points(&fx, &topo, dyn, 0, ALL_POINTS(&topo), NULL);   /* the copy's (packed: decoded) */
         int bad = 0;
         for (uint32_t j = 0; j < ncp; ++j) {
             const float* a = ax + 4 * j;
             float l = sqrtf(a[0] * a[0] + a[1] * a[1] + a[2] * a[2]);
             uint32_t jp = (idx[j] & MD_RENDER_SPLINE_FIRST) ? j : j - 1, jn = (idx[j] & MD_RENDER_SPLINE_LAST) ? j : j + 1;
-            const float* xp = &state.xyz[order[idx[jp] & 0x3FFFFFFFu]].x;
-            const float* xn = &state.xyz[order[idx[jn] & 0x3FFFFFFFu]].x;
+            const float* xp = cpts + 4 * (size_t)(idx[jp] & 0x3FFFFFFFu);
+            const float* xn = cpts + 4 * (size_t)(idx[jn] & 0x3FFFFFFFu);
             float t[3] = { xn[0] - xp[0], xn[1] - xp[1], xn[2] - xp[2] };
             float tl = sqrtf(t[0] * t[0] + t[1] * t[1] + t[2] * t[2]);
             float across = fabsf(a[0] * t[0] + a[1] * t[1] + a[2] * t[2]) / (tl * l);
@@ -12229,6 +12320,7 @@ UTEST(render, mol_cartoon_backbone) {
             if (fabsf(l - 1.0f) > 1e-4f || across > 1e-3f || prev < 0.0f) bad++;
         }
         EXPECT_EQ(0, bad);
+        free(cpts);
         free(ax); free(idx); free(order);
     }
 
@@ -12445,15 +12537,16 @@ UTEST(render, mol_cartoon_nucleic) {
         uint32_t* idx  = (uint32_t*)read_block(&fx, topo.nucleic_index, (uint64_t)n * 4);
         uint32_t* face = (uint32_t*)read_block(&fx, topo.nucleic_face, (uint64_t)n * 4);
         uint32_t* ord  = (uint32_t*)point_order_dev(&fx, &topo, ALL_POINTS(&topo));
+        float*    cpts = read_points(&fx, &topo, dyn, 0, ALL_POINTS(&topo), NULL);   /* the copy's (packed: decoded) */
         int bad = 0;
         float worst = 0;
         for (uint32_t j = 0; j < n; ++j) {
             const float* a = ax + 4 * j;
             uint32_t jp = (idx[j] & MD_RENDER_SPLINE_FIRST) ? j : j - 1, jn = (idx[j] & MD_RENDER_SPLINE_LAST) ? j : j + 1;
-            const float* xp = &state.xyz[ord[idx[jp] & 0x3FFFFFFFu]].x;
-            const float* xn = &state.xyz[ord[idx[jn] & 0x3FFFFFFFu]].x;
-            const float* c4 = &state.xyz[ord[idx[j] & 0x3FFFFFFFu]].x;
-            const float* fc = &state.xyz[ord[face[j]]].x;
+            const float* xp = cpts + 4 * (size_t)(idx[jp] & 0x3FFFFFFFu);
+            const float* xn = cpts + 4 * (size_t)(idx[jn] & 0x3FFFFFFFu);
+            const float* c4 = cpts + 4 * (size_t)(idx[j] & 0x3FFFFFFFu);
+            const float* fc = cpts + 4 * (size_t)face[j];
             float t[3] = { xn[0] - xp[0], xn[1] - xp[1], xn[2] - xp[2] }, F[3] = { fc[0] - c4[0], fc[1] - c4[1], fc[2] - c4[2] };
             float l  = sqrtf(a[0] * a[0] + a[1] * a[1] + a[2] * a[2]);
             float tl = sqrtf(t[0] * t[0] + t[1] * t[1] + t[2] * t[2]), fl = sqrtf(F[0] * F[0] + F[1] * F[1] + F[2] * F[2]);
@@ -12463,7 +12556,7 @@ UTEST(render, mol_cartoon_nucleic) {
         }
         EXPECT_EQ(0, bad);
         printf("    axes: across the chord and the way to the base within %.1e\n", worst);
-        free(ax); free(idx); free(face); free(ord);
+        free(ax); free(idx); free(face); free(ord); free(cpts);
     }
 
     /* Picks: of one nucleotide alone (the representation's filter), viewed
@@ -12688,15 +12781,17 @@ UTEST(render, mol_derived_points) {
     md_gpu_addr_t dyn = md_gpu_malloc(fx.gfx, MD_GPU_MEM_DEVICE, topo.dynamic_size_velocity).gpu;
     const uint32_t np = topo.point_count;
     #define CHECK_DERIVED(cellL, tol, label) do { \
-        float* pts = (float*)read_block(&fx, dyn, ((size_t)np + nd) * 16); \
-        double worst = 0; \
+        float* perr = NULL; \
+        float* pts = read_points(&fx, &topo, dyn, 0, np + nd, &perr); \
+        double worst = 0, ptol = 0; \
+        for (uint32_t i = 0; i < np + nd; ++i) ptol = fmax(ptol, perr[i]);  /* the members' packing and the point's own */ \
         for (uint32_t d = 0; d < nd; ++d) { \
             double e[3]; derived_expect(&D, &state.xyz[0].x, cellL, d, e); \
             for (int k = 0; k < 3; ++k) worst = fmax(worst, fabs(pts[4 * (np + d) + k] - e[k])); \
         } \
         printf("    %s: the derived points within %.2e A of their sums\n", label, worst); \
-        EXPECT_LT(worst, tol); \
-        free(pts); \
+        EXPECT_LT(worst, (tol) + 2.0 * ptol); \
+        free(pts); free(perr); \
     } while (0)
 
     /* as given, no cell; with velocities (packed half3) */
@@ -13339,16 +13434,25 @@ UTEST(render, mol_bond_orders) {
     EXPECT_EQ(d0->style.capsules.side, d1->style.capsules.side);
     EXPECT_EQ(nd, d0->count);
     const float* side = (const float*)(blk + (d0->style.capsules.side - dyn));
+    /* the atoms where the copy has them (packed: within its error of the state's), what the sides are of */
+    float* at_xyz = malloc((size_t)sys.atom.count * 12);
+    {
+        uint32_t* po = (uint32_t*)point_order_dev(&fx, &topo, topo.point_count);
+        float* pp = read_points(&fx, &topo, dyn, 0, topo.point_count, NULL);
+        for (size_t i = 0; i < sys.atom.count; ++i) memcpy(at_xyz + 3 * i, &state.xyz[i].x, 12);
+        for (uint32_t p = 0; p < topo.point_count; ++p) memcpy(at_xyz + 3 * (size_t)po[p], pp + 4 * (size_t)p, 12);
+        free(po); free(pp);
+    }
     double worst = 0;
     int strong = 0, first_strong = -1;
     for (uint32_t k = 0; k < nd; ++k) {
         double pa[3], pb[3], c[4][3];
-        const float* xa = &state.xyz[op[2 * k]].x;
-        const float* xb = &state.xyz[op[2 * k + 1]].x;
+        const float* xa = at_xyz + 3 * (size_t)op[2 * k];
+        const float* xb = at_xyz + 3 * (size_t)op[2 * k + 1];
         for (int i = 0; i < 3; ++i) { pa[i] = xa[i]; pb[i] = xb[i]; }
         for (int q = 0; q < 4; ++q) {
             const uint32_t r = orf[4 * k + q];
-            if (r != UINT32_MAX) for (int i = 0; i < 3; ++i) c[q][i] = (&state.xyz[r].x)[i];
+            if (r != UINT32_MAX) for (int i = 0; i < 3; ++i) c[q][i] = at_xyz[3 * (size_t)r + i];
         }
         double ax[3] = { pb[0] - pa[0], pb[1] - pa[1], pb[2] - pa[2] }, l = sqrt(dot3(ax, ax));
         for (int i = 0; i < 3; ++i) ax[i] /= l;
@@ -13431,10 +13535,10 @@ UTEST(render, mol_bond_orders) {
         int carbox = -1;
         for (uint32_t k = 0; k < topo.orders.partner_count; ++k) {
             double pa[3], pb[3], ca[3] = { 0, 0, 0 }, cb[3] = { 0, 0, 0 };
-            for (int i = 0; i < 3; ++i) { pa[i] = (&state.xyz[ppt[2 * k]].x)[i]; pb[i] = (&state.xyz[ppt[2 * k + 1]].x)[i]; }
+            for (int i = 0; i < 3; ++i) { pa[i] = at_xyz[3 * (size_t)ppt[2 * k] + i]; pb[i] = at_xyz[3 * (size_t)ppt[2 * k + 1] + i]; }
             const bool ha = pref[2 * k] != UINT32_MAX, hb = pref[2 * k + 1] != UINT32_MAX;
-            if (ha) for (int i = 0; i < 3; ++i) ca[i] = (&state.xyz[pref[2 * k]].x)[i] - pa[i];
-            if (hb) for (int i = 0; i < 3; ++i) cb[i] = (&state.xyz[pref[2 * k + 1]].x)[i] - pb[i];
+            if (ha) for (int i = 0; i < 3; ++i) ca[i] = at_xyz[3 * (size_t)pref[2 * k] + i] - pa[i];
+            if (hb) for (int i = 0; i < 3; ++i) cb[i] = at_xyz[3 * (size_t)pref[2 * k + 1] + i] - pb[i];
             double ax[3] = { pb[0] - pa[0], pb[1] - pa[1], pb[2] - pa[2] }, l = sqrt(dot3(ax, ax));
             for (int i = 0; i < 3; ++i) ax[i] /= l;
             double nv[3] = { 0, 0, 0 }, c2 = 0, sd[3] = { 0, 0, 0 };
@@ -13465,6 +13569,7 @@ UTEST(render, mol_bond_orders) {
         }
         printf("    partners: the worst off the reference %.2e\n", pworst);
         EXPECT_LT(pworst, 2e-4);
+        free(at_xyz); at_xyz = NULL;
         ASSERT_GE(carbox, 0);
         const uint32_t k = (uint32_t)carbox;
         const float* g = ps + 4 * k;
@@ -13682,7 +13787,7 @@ UTEST(render, mol_cartoon_coarse_grained) {
         atoms.position = P;
         md_render_mol_frame_cell(atoms.cell, &state.unitcell);
         ASSERT_TRUE(md_render_mol_update(kernels, fx.gfx, &topo, dyn, &atoms, 0, content));
-        float* pts = (float*)read_block(&fx, dyn, ((size_t)topo.point_count + topo.derived_count) * 16);
+        float* pts = read_points(&fx, &topo, dyn, 0, topo.point_count + topo.derived_count, NULL);
         double lmin = 1e9, lmax = 0, worst_plane = 0;
         for (uint32_t r = 0; r < n6; ++r) {
             double q[6][3];
@@ -13748,7 +13853,7 @@ UTEST(render, mol_cartoon_coarse_grained) {
         EXPECT_NEAR(0.55f, bs[2].style.splines.radius, 1e-6f);
         EXPECT_NEAR(0.5f, bs[3].style.splines.scale, 1e-6f);
         /* the slabs' axes: from each control point to its side */
-        float* pts = (float*)read_block(&fx, dyn, ((size_t)topo.point_count + topo.derived_count) * 16);
+        float* pts = read_points(&fx, &topo, dyn, 0, topo.point_count + topo.derived_count, NULL);
         float* ax  = (float*)read_block(&fx, bt[3].style.splines.axis, (size_t)nsl * 16);
         double worst = 0;
         for (uint32_t j = 0; j < nsl; ++j) {
@@ -13757,7 +13862,7 @@ UTEST(render, mol_cartoon_coarse_grained) {
         }
         printf("    membrane: %zu lipids; spheres %u + %u (or %u parts), control points %u + %u; the slabs' axes within %.2e\n", sys.lipid.count,
                topo.lipid_sphere_count[0], topo.lipid_sphere_count[1], topo.lipid_sphere_count[2], topo.lipid_tube_count[0], nsl, worst);
-        EXPECT_LT(worst, 1e-5);
+        EXPECT_LT(worst, 1e-4);         /* the same decoded points (a fused multiply-add apart) */
         /* a head's sphere, the first, face on: a LIPID hit, its point's atom */
         uint32_t* sph = (uint32_t*)read_block(&fx, topo.lipid_spheres, 4);
         uint32_t* ord = (uint32_t*)point_order_dev(&fx, &topo, ALL_POINTS(&topo));

@@ -289,6 +289,12 @@ struct BatchData {
     uint    _rpad;
     PointRuns pr0;              // point runs (md_render_point_runs_t), two sets, the second's after the first's
     PointRuns pr1;
+    uint*   pk_words;           // packed positions (md_render_points_t.packed)
+    uint*   pk_box;
+    uint    pk_base;
+    uint    pk_on;
+    uint    pk_split0;
+    uint    pk_split1;
 };
 static const uint COPY_NONE = 0u, COPY_COPIES = 1u, COPY_TRANSFORMS = 2u;
 static const uint SM_POSITION = 1u, SM_VELOCITY = 2u, SM_RADIUS = 4u, SM_SPL_AXIS = 8u, SM_CAP_SIDE = 16u, SM_TRI_NORMAL = 32u;
@@ -711,6 +717,14 @@ MD_SHADER_ARGS(Args);
 uint gated(Batch b, uint flag, uint i) { return (b.flags & flag) != 0u ? i : 0u; }
 
 float3 load_pos(Batch b, uint i) {
+    if (b.p->pk_on != 0u) {                         // 10 bits an axis in its block's box (md_render_points_t.packed)
+        BatchData* d = b.p;
+        uint w = d->pk_words[i];
+        uint g = i + d->pk_base, s0 = d->pk_split0, s1 = d->pk_split1;
+        uint blk = g < s0 ? g >> 6u : (g < s1 ? ((s0 + 63u) >> 6u) + ((g - s0) >> 6u) : ((s0 + 63u) >> 6u) + ((s1 - s0 + 63u) >> 6u) + ((g - s1) >> 6u));
+        float4 bx = loadAligned<16>((float4*)d->pk_box + blk);
+        return bx.xyz + float3(float(w & 1023u), float((w >> 10u) & 1023u), float((w >> 20u) & 1023u)) * bx.w;
+    }
     uint* p = b.position + i * (b.stride >> 2);
     return float3(asfloat(p[0]), asfloat(p[1]), asfloat(p[2]));
 }

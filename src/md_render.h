@@ -263,6 +263,19 @@ typedef struct md_render_points_t {
                                       zero; none: none set                           */
     md_render_point_runs_t runs[2]; /* points of copies of templates, two sets (count
                                       0: none), the second's after the first's     */
+    struct {                       /* positions packed, read instead of `position`
+                                      when words is given: uint32 per point, 10
+                                      bits an axis (x low, then y, z) in its
+                                      block's box, float4 (min corner, step): x =
+                                      box.xyz + q * box.w. Point i is base + i of
+                                      three regions, [0, split[0]), [split[0],
+                                      split[1]) and [split[1], ...), each of
+                                      blocks of 64 from its start: block j of a
+                                      region is box[the blocks of the regions
+                                      before + j]                                  */
+        md_gpu_addr_t words, box;
+        uint32_t      base, split[2];
+    } packed;
 } md_render_points_t;
 
 /* The marks of `count` attributes into `dst`: the states from two sets (empty:

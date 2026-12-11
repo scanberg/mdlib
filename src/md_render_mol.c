@@ -473,6 +473,7 @@ static uint32_t kind_hash(const uint32_t* atoms, uint32_t na, const md_particle_
 #define SCAN_BLOCK 1024u
 typedef struct dyn_layout_t {
     uint64_t points, atom_point, velocity, src_point, params, cell, mol_slot, cnt, sums, run_sums, bb_axis, bb_flip, na_axis, ord_side, prt_side, lip_axis, size, size_velocity;
+    uint64_t pk_words, pk_w, pk_box, pk_blocks;    /* packed points (md_render_mol_topo_t.packed_points); 0 without */
     uint32_t scan_n, scan_blocks, run_blocks;
 } dyn_layout_t;
 
@@ -490,14 +491,35 @@ typedef struct dyn_layout_t {
    Not packed positions apart (1dd0efd6): fewer bytes per update, but
    md_render reads the points several times a frame, much of it scattered,
    and a 12-byte position straddles 32-byte sectors (raster after positions
-   changed 15.66 -> 16.60 ms on the GTX 1060, +0.3 on the M4). */
-static dyn_layout_t dyn_layout(uint32_t n_sys, uint32_t n_atoms, uint32_t n_small, uint32_t n_mol, uint32_t n_sbonds, uint32_t cells, uint32_t n_cp, uint32_t n_na, uint32_t n_der, uint32_t n_dbl, uint32_t n_prt, uint32_t n_slab, uint32_t n_lod) {
+   changed 15.66 -> 16.60 ms on the GTX 1060, +0.3 on the M4).
+   Packed (packed_points): no float4 points but per point a word (10 bits an
+   axis in its block's box) and its w, and per block of 64 of a region (the
+   atoms', the derived points', the level of detail's) a float4 box: 8.25
+   bytes a point, not 16; the raster as fast (M4, 1M atoms: 2.27 / 1.79 /
+   12.49 ms spacefill near / far / licorice near against 2.27 / 1.90 / 12.19
+   as floats). */
+/* Points packed (md_render_mol_topo_t.packed_points) unless MDR_FLOAT_POINTS=1, for comparisons */
+static bool mdr_packed_points(void) {
+    extern char* getenv(const char*);
+    const char* e = getenv("MDR_FLOAT_POINTS");
+    return !(e && e[0] == '1');
+}
+
+static dyn_layout_t dyn_layout(uint32_t n_sys, uint32_t n_atoms, uint32_t n_small, uint32_t n_mol, uint32_t n_sbonds, uint32_t cells, uint32_t n_cp, uint32_t n_na, uint32_t n_der, uint32_t n_dbl, uint32_t n_prt, uint32_t n_slab, uint32_t n_lod, bool packed) {
     dyn_layout_t L;
     L.scan_n      = cells + 1;
     L.scan_blocks = (L.scan_n + SCAN_BLOCK - 1) / SCAN_BLOCK;
     L.run_blocks  = n_mol ? (n_mol + SCAN_BLOCK - 1) / SCAN_BLOCK : 0;   /* the runs' starts: a scan over the molecules */
     uint64_t o = 0;
-    L.points   = o; o = align256(o + ((uint64_t)n_atoms + n_der + n_lod) * 16u);
+    const uint64_t all = (uint64_t)n_atoms + n_der + n_lod;
+    L.pk_blocks = packed ? ((uint64_t)n_atoms + 63u) / 64u + ((uint64_t)n_der + 63u) / 64u + ((uint64_t)n_lod + 63u) / 64u : 0;
+    L.pk_words = L.pk_w = L.pk_box = 0;
+    L.points   = o; o = align256(o + (packed ? 0 : all * 16u));
+    if (packed) {
+        L.pk_words = o; o = align256(o + all * 4u);
+        L.pk_w     = o; o = align256(o + all * 4u);
+        L.pk_box   = o; o = align256(o + L.pk_blocks * 16u);
+    }
     L.atom_point = o; o = align256(o + (uint64_t)n_sys * 4u);   /* each atom's point (the pairs' index map) */
     L.params   = o; o = align256(o + 16u * 4u);
     L.cell     = o; o = align256(o + 32u * 4u);        /* the positions' cell, as a frame's words */
@@ -519,7 +541,7 @@ static dyn_layout_t dyn_layout(uint32_t n_sys, uint32_t n_atoms, uint32_t n_smal
 }
 
 static dyn_layout_t dyn_of(const md_render_mol_topo_t* t) {
-    return dyn_layout(t->atom_count, t->point_count, t->small_atom_count, t->small_molecule_count, t->small_bond_count, t->grid_cells, t->backbone_count, t->nucleic_count, t->derived_count, t->orders.order_count[0], t->orders.partner_count, t->lipid_tube_count[2], t->lod_point_count);
+    return dyn_layout(t->atom_count, t->point_count, t->small_atom_count, t->small_molecule_count, t->small_bond_count, t->grid_cells, t->backbone_count, t->nucleic_count, t->derived_count, t->orders.order_count[0], t->orders.partner_count, t->lipid_tube_count[2], t->lod_point_count, t->packed_points != 0);
 }
 
 /* The frames block: each slot's parameters (32 words), the slots' frames
@@ -2414,8 +2436,9 @@ bool md_render_mol_plan(md_render_mol_plan_t* out, const md_system_t* sys, const
     #undef MIX_REF_OF
 
     T->size                = L.size;
-    T->dynamic_size           = dyn_layout(n, n_res, small_atoms, small_mols, small_bonds, cells, n_cp, n_na, n_der, oh.n_ord[0], oh.n_prt, n_slab, n_lp).size;
-    T->dynamic_size_velocity  = dyn_layout(n, n_res, small_atoms, small_mols, small_bonds, cells, n_cp, n_na, n_der, oh.n_ord[0], oh.n_prt, n_slab, n_lp).size_velocity;
+    T->packed_points          = mdr_packed_points() ? 1u : 0u;
+    T->dynamic_size           = dyn_layout(n, n_res, small_atoms, small_mols, small_bonds, cells, n_cp, n_na, n_der, oh.n_ord[0], oh.n_prt, n_slab, n_lp, T->packed_points != 0).size;
+    T->dynamic_size_velocity  = dyn_layout(n, n_res, small_atoms, small_mols, small_bonds, cells, n_cp, n_na, n_der, oh.n_ord[0], oh.n_prt, n_slab, n_lp, T->packed_points != 0).size_velocity;
     T->resident            = L.resident;
     T->regroups            = L.state;
     T->atom_type           = L.atom_type;
@@ -2767,14 +2790,15 @@ typedef struct gpu_mol_args_t {
     uint32_t dbg, na_count, der_count, der_cell, ord_count, prt_count, lip_count, lod_count;
     uint32_t vel_derive;
     float    vel_inv_dt;
-    uint32_t vel_instance, _apad0, _apad1, page_shift;
+    uint32_t vel_instance, packed, _apad1, page_shift;
     md_gpu_addr_t atom_point;
     md_gpu_addr_t page_table;
     uint32_t page_base, has_pages;
     md_gpu_addr_t pt_start, pt_hint, mix0, mix1;
     md_gpu_addr_t der_run_start, der_run_info, der_run_hint, der_template;
+    md_gpu_addr_t pk_words, pk_w, pk_box, _pkpad;    /* packed points (topo->packed_points) */
 } gpu_mol_args_t;
-_Static_assert(sizeof(gpu_mol_args_t) == 75 * 8 + 56 * 4, "gpu_mol_args_t mirrors Args");
+_Static_assert(sizeof(gpu_mol_args_t) == 79 * 8 + 56 * 4, "gpu_mol_args_t mirrors Args");
 
 /* The bench's probes of the regroup's write (not in the header): what it
    leaves out (see Args.dbg in the shader: the atoms' order, the bonds; never
@@ -2874,6 +2898,10 @@ static void base_args(gpu_mol_args_t* a, const md_render_mol_topo_t* topo, md_gp
     a->dbg = g_write_dbg;
     if (dynamic) {
         a->points         = dynamic + D.points;
+        a->packed         = topo->packed_points ? 1u : 0u;
+        a->pk_words       = topo->packed_points ? dynamic + D.pk_words : 0;   /* (at offset 0) */
+        a->pk_w           = topo->packed_points ? dynamic + D.pk_w : 0;
+        a->pk_box         = topo->packed_points ? dynamic + D.pk_box : 0;
         a->vel_out        = dynamic + D.velocity;
         a->params         = dynamic + D.params;
         a->mol_slot       = dynamic + D.mol_slot;
@@ -3688,6 +3716,32 @@ void md_render_mol_frame_weights(float w[4], float dw[4], uint32_t frame_count, 
     }
 }
 
+void md_render_mol_read_points(const md_render_mol_topo_t* topo, const void* block, uint32_t first, uint32_t count, float* out, float* err) {
+    const dyn_layout_t D = dyn_of(topo);
+    const uint8_t* b = (const uint8_t*)block;
+    if (!topo->packed_points) {
+        memcpy(out, b + D.points + (uint64_t)first * 16u, (size_t)count * 16u);
+        if (err) memset(err, 0, (size_t)count * 4u);
+        return;
+    }
+    const uint32_t* words = (const uint32_t*)(b + D.pk_words);
+    const uint32_t* w     = (const uint32_t*)(b + D.pk_w);
+    const float*    box   = (const float*)(b + D.pk_box);
+    const uint32_t  s0 = topo->point_count, s1 = topo->point_count + topo->derived_count;
+    const uint32_t  nb0 = (s0 + 63u) / 64u, nb1 = (s1 - s0 + 63u) / 64u;
+    for (uint32_t i = 0; i < count; ++i) {
+        const uint32_t p = first + i;
+        const uint32_t blk = p < s0 ? p / 64u : (p < s1 ? nb0 + (p - s0) / 64u : nb0 + nb1 + (p - s1) / 64u);
+        const float* bx = box + 4 * (size_t)blk;
+        const uint32_t q = words[p];
+        out[4 * (size_t)i + 0] = bx[0] + (float)(q & 1023u) * bx[3];                /* (the GPU's may differ in the last bit) */
+        out[4 * (size_t)i + 1] = bx[1] + (float)((q >> 10) & 1023u) * bx[3];
+        out[4 * (size_t)i + 2] = bx[2] + (float)((q >> 20) & 1023u) * bx[3];
+        memcpy(&out[4 * (size_t)i + 3], &w[p], 4);
+        if (err) err[i] = 0.8661f * bx[3] + 1.0e-6f * (fabsf(bx[0]) + fabsf(bx[1]) + fabsf(bx[2]) + 1024.0f * bx[3]);   /* half a step an axis, and the floats' rounding */
+    }
+}
+
 /* ---- Emit ------------------------------------------------------------------------ */
 
 /* The copy in the per-frame block: points in cluster order, each its atom's
@@ -3701,6 +3755,16 @@ static md_render_points_t atom_points(const md_render_mol_topo_t* topo, md_gpu_a
     p.stride          = 16;
     p.radius          = dynamic + D.points + 12;
     p.radius_stride   = 16;
+    if (topo->packed_points) {                 /* the words in place of the positions (moved alike), w apart */
+        p.position        = dynamic + D.pk_words;
+        p.stride          = 4;
+        p.radius          = dynamic + D.pk_w;
+        p.radius_stride   = 4;
+        p.packed.words    = dynamic + D.pk_words;
+        p.packed.box      = dynamic + D.pk_box;
+        p.packed.split[0] = topo->point_count;
+        p.packed.split[1] = topo->point_count + topo->derived_count;
+    }
     if (!atoms->radius) {                      /* w: the type, the radius from the types' table */
         p.radius_table       = topo->type_radius;
         p.radius_table_count = topo->type_count;
@@ -3729,6 +3793,7 @@ static void move_points(md_render_points_t* p, uint32_t first) {
     p->radius    += (md_gpu_addr_t)first * p->radius_stride;
     if (p->velocity) p->velocity += (md_gpu_addr_t)first * p->velocity_stride;
     p->attr_index += (md_gpu_addr_t)first * 4u;
+    if (p->packed.words) { p->packed.words += (md_gpu_addr_t)first * 4u; p->packed.base += first; }
     for (int k = 0; k < 2; ++k) {
         md_render_point_runs_t* r = &p->runs[k];     /* whole, or none: a batch starts before them or past them */
         if (r->count && first > r->first) {
@@ -3739,7 +3804,9 @@ static void move_points(md_render_points_t* p, uint32_t first) {
             r->first -= first;
         }
     }
-    if (!p->runs[0].count && p->runs[1].count) { p->runs[0] = p->runs[1]; memset(&p->runs[1], 0, sizeof(p->runs[1])); }
+    if (!p->runs[0].count && p->runs[1].count) {
+        p->runs[0] = p->runs[1]; memset(&p->runs[1], 0, sizeof(p->runs[1]));
+    }
 }
 
 static void put(md_render_batch_t* out, uint32_t cap, uint32_t* n, const md_render_batch_t* b) {
