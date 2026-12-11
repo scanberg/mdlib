@@ -410,12 +410,14 @@ typedef struct md_render_mol_topo_t {
        atom (atom_order: its colour, visibility, state, pick). The cartoons
        of lipids and of coarse grained nucleic acids are made of them. An
        atom of a small molecule moves among the points with every regroup,
-       and the derived points find it where it is now (mixed_point). */
+       and the derived points find it where it is now (mixed_point: its
+       molecule's first point). */
     uint32_t      derived_count;
     md_gpu_addr_t derived_offset;          /* internal: uint32 [derived_count + 1]     */
-    md_gpu_addr_t derived_member;          /* internal: uint32 per member, its atom (its
-                                              point where there is no mixed_point);
-                                              the first the reference                  */
+    md_gpu_addr_t derived_member;          /* internal: uint32 per member, its point: a
+                                              static one, or bit 31 and a mixed
+                                              molecule (bits 4..30) and the place in it
+                                              (0..3); the first the reference          */
     md_gpu_addr_t derived_weight;          /* internal: float per member               */
     md_gpu_addr_t derived_radius;          /* internal: float per derived point, the w
                                               it is written with (a sphere's radius)    */
@@ -499,10 +501,11 @@ typedef struct md_render_mol_topo_t {
     uint32_t      kind_count;              /* internal: the kinds of small molecule     */
     uint32_t      kind_atom_count;         /* internal: their atoms and bonds            */
     uint32_t      kind_bond_count;
-    md_gpu_addr_t mixed_point;             /* internal: atom -> point, valid for the
-                                              static atoms and those of small molecules
-                                              with mixed bonds; 0 without small
-                                              molecules (it never changes then)         */
+    md_gpu_addr_t mixed_point;             /* internal: uint32 per mixed molecule (a
+                                              small one with mixed bonds or whose atoms
+                                              derived points read): its first point now;
+                                              0 without them                            */
+    uint32_t      mixed_molecule_count;
     uint32_t      instance;                /* internal: md_render_mol_write's, one per
                                               write (a copy or frames made for another
                                               topology written at the same base are

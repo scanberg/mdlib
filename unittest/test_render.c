@@ -9469,6 +9469,14 @@ static void* point_order(const void* blk_, md_gpu_addr_t base, const md_render_m
     return out;
 }
 
+/* A derived member's or mixed bond's reference (bit 31: a mixed molecule, bits 4..30, its place, 0..3; else a static
+   point) as its point, from the topology's bytes from base on */
+static uint32_t ref_point_of(const uint8_t* blk, md_gpu_addr_t base, const md_render_mol_topo_t* T, uint32_t ref) {
+    if (!(ref & 0x80000000u)) return ref;
+    const uint32_t* mp = (const uint32_t*)(blk + (T->mixed_point - base));
+    return mp[(ref & 0x7FFFFFFFu) >> 4] + (ref & 15u);
+}
+
 static int check_topo_image(const md_system_t* sys, const md_render_mol_topo_t* T, const uint8_t* img, const md_bitset_t* resident) {
     int bad = 0;
     #define FAIL(...) do { if (bad++ < 6) { printf("    "); printf(__VA_ARGS__); printf("\n"); } } while (0)
@@ -9509,13 +9517,23 @@ static int check_topo_image(const md_system_t* sys, const md_render_mol_topo_t* 
             }
         }
     }
-    /* the internal map from atom to point: the inverse for the static atoms
-       (a small molecule's are kept only with mixed bonds; those show in the
-       bonds' points below) */
-    const uint32_t* point = (const uint32_t*)(img + T->mixed_point);
-    const uint32_t n_static_pts = np - T->small_atom_count;
-    for (uint32_t p = 0; p < n_static_pts; ++p) if (order[p] < n && point[order[p]] != p) { FAIL("mixed_point is not the inverse at static point %u", p); break; }
-    for (uint32_t a = 0; a < n; ++a) if (!RES(a) && point[a] != UINT32_MAX) { FAIL("atom %u is not resident but has point %u", a, point[a]); break; }
+    /* the mixed molecules' first points (mixed_point): each a record's marked mixed, one each (their bonds' and the
+       derived points' references show below and in the derived tests) */
+    {
+        const md_render_point_runs_t pr = md_render_mol_point_runs(T);
+        const uint32_t* rec = pr.count ? (const uint32_t*)(img + pr.record) : NULL;
+        uint32_t n_rm = 0;
+        uint8_t* is_first = calloc((size_t)np + 1, 1);
+        for (uint32_t r = 0; r < pr.count; ++r) if (rec[4 * (size_t)r + 2] & 0x80000000u) { n_rm++; if (rec[4 * (size_t)r + 3] < np) is_first[rec[4 * (size_t)r + 3]] = 1; }
+        if (n_rm != T->mixed_molecule_count) FAIL("%u records marked mixed, %u mixed molecules", n_rm, T->mixed_molecule_count);
+        if (T->mixed_molecule_count && !T->mixed_point) FAIL("mixed molecules without their points");
+        const uint32_t* mp = T->mixed_molecule_count ? (const uint32_t*)(img + T->mixed_point) : NULL;
+        for (uint32_t k = 0; k < T->mixed_molecule_count; ++k) {
+            if (mp[k] >= np || !is_first[mp[k]]) { FAIL("mixed molecule %u at point %u, no mixed record's first", k, mp[k]); break; }
+            is_first[mp[k]] = 0;          /* one each */
+        }
+        free(is_first);
+    }
     /* the small molecules' points of runs (md_render_point_runs_t), resolved as md_render does: their atoms and types */
     {
         const md_render_point_runs_t pr = md_render_mol_point_runs(T);
@@ -12577,6 +12595,9 @@ UTEST(render, mol_derived_points) {
         const uint32_t* off = (const uint32_t*)(img + plan.layout.derived_offset);
         uint32_t* o2 = malloc(((size_t)nd + 1) * 4); memcpy(o2, off, ((size_t)nd + 1) * 4);
         uint32_t* m2 = malloc((size_t)off[nd] * 4 + 4); memcpy(m2, img + plan.layout.derived_member, (size_t)off[nd] * 4);
+        uint32_t* po = point_order(img, 0, &plan.layout, ALL_POINTS(&plan.layout));      /* the members' atoms */
+        for (uint32_t i = 0; i < off[nd]; ++i) m2[i] = po[ref_point_of(img, 0, &plan.layout, m2[i])];
+        free(po);
         float*    w2 = malloc((size_t)off[nd] * 4 + 4); memcpy(w2, img + plan.layout.derived_weight, (size_t)off[nd] * 4);
         D.offset = o2; D.member = m2; D.weight = w2;
     }

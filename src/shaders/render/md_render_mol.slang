@@ -76,8 +76,7 @@ struct Args {
     uint* mixed_pos;            // per mixed bond: its pair's first word in bond_pairs (an escape run's)
     uint* mixed_atoms;          // uint2 per mixed bond
     uint* atom_order;           // the topology's: the static points' atoms (the small ones' through point_atom)
-    uint* mixed_point;          // the topology's: atom -> point, for the static atoms and the atoms of
-                                // molecules with mixed bonds (sol_mixed's)
+    uint* mixed_point;          // per mixed molecule (a small one with mixed bonds or derived points' atoms): its first point now
     uint* atom_cluster_offset;  // the topology's: from static_atom_clusters on
     uint* bond_pairs;           // the topology's (the covalent bonds first): from static_bonds on
     uint* run_hint;             // per 64 small bonds + 1: the run of the first (md_render_runs_t)
@@ -175,6 +174,8 @@ struct Args {
     uint  has_pages;
     uint* pt_start;             // per small molecule + 1, in cluster order: its first point among the small ones
     uint* pt_hint;              // per 64 small points + 1: the run of the first (md_render_point_runs_t)
+    uint* mix0;                 // per slot: its mixed molecule (mixed_point's index) or ~0, in the records' order
+    uint* mix1;                 // ... in the regroup's (copied back with the records)
 };
 MD_SHADER_ARGS(Args);
 
@@ -483,6 +484,7 @@ void sol_write(uint3 tid : SV_DispatchThreadID) {
         // its points and bonds at its slot (sol_run_scan makes its run's starts of them); its record with its last
         // grouping's first point, until sol_place places it
         a.pt_start[slot] = k.x;
+        if (a.mix0 != nullptr) a.mix1[slot] = a.mix0[j];
         if (a.has_bonds != 0u && (a.dbg & 4u) == 0u) a.run_start[slot] = k.y;
         storeAligned<16>(nxt + slot, r);
     }
@@ -558,12 +560,11 @@ void sol_place(uint3 tid : SV_DispatchThreadID) {
         uint4 k = loadAligned<16>((uint4*)a.kinds + (r.z & ~REC_MIXED));
         uint pt = a.pt_start[slot];
         uint p0 = a.static_atoms + pt;
-        for (uint i = 0u; i < k.x; ++i) {
-            uint atom = r.x + a.kind_atom[k.z + i];
-            if (a.has_src != 0u) a.src_point[p0 + i - a.static_atoms] = r.w + i;   // its point in the last grouping
-            if ((r.z & REC_MIXED) != 0u) a.mixed_point[atom] = p0 + i;
+        if (a.has_src != 0u) {
+            for (uint i = 0u; i < k.x; ++i) a.src_point[pt + i] = r.w + i;   // its point in the last grouping
         }
         recs[slot].w = p0;
+        if ((r.z & REC_MIXED) != 0u) a.mixed_point[a.mix0[slot]] = p0;
         for (uint q = (pt + 63u) >> 6u; (q << 6u) < pt + k.x; ++q) a.pt_hint[q] = slot;
         if (a.has_bonds != 0u && (a.dbg & 4u) == 0u) {
             uint bt = a.run_start[slot], be = a.run_start[slot + 1u];
@@ -595,11 +596,17 @@ void sol_mixed(uint3 tid : SV_DispatchThreadID) {
     uint n = a.mixed_count;
     for (uint i = tid.x; i < n; i += grid_threads(n)) {
         uint w = a.mixed_pos[i];                                   // its pair's first word (an escape's)
-        a.bond_pairs[w]      = a.mixed_point[a.mixed_atoms[2u * i]];
-        a.bond_pairs[w + 1u] = a.mixed_point[a.mixed_atoms[2u * i + 1u]];
+        a.bond_pairs[w]      = ref_point(a, a.mixed_atoms[2u * i]);
+        a.bond_pairs[w + 1u] = ref_point(a, a.mixed_atoms[2u * i + 1u]);
     }
 }
 
+
+// A reference to a point that survives regroups (MIX_REF in md_render_mol.c):
+// a static point, or bit 31, a mixed molecule (bits 4..30) and its place (0..3)
+uint ref_point(Args a, uint r) {
+    return (r & 0x80000000u) != 0u ? a.mixed_point[(r & 0x7FFFFFFFu) >> 4u] + (r & 15u) : r;
+}
 
 // Point p's atom: a static point's from atom_order; a small molecule's
 // through its run (md_render_point_runs_t: its record's first atom and its
@@ -1008,7 +1015,7 @@ void na_axis(uint3 tid : SV_DispatchThreadID) {
 }
 
 // The derived points (md_render_mol_topo_t): each the weighted sum of its
-// members' points, found where they are now (mixed_point: the atoms of a
+// members' points, found where they are now (ref_point: the atoms of a
 // small molecule move among the points with every regroup), each at its
 // image nearest the first's where the update has a cell (the reference
 // frame's, der_cell). Written after the atoms' points, with the radius it
@@ -1025,12 +1032,11 @@ void derive(uint3 tid : SV_DispatchThreadID) {
     if (a.der_cell != 0u) cell = cell_p(a.der_cell == 1u ? a.fpar0 : a.fpar1);
     for (uint d = tid.x; d < n; d += grid_threads(n)) {
         uint   o0  = a.der_offset[d], o1 = a.der_offset[d + 1u];
-        // members as atoms through mixed_point, or (a system without small molecules: none) as points
-        bool   mp  = a.mixed_point != nullptr;
-        float3 ref = ld3(a.points, 4u * (mp ? a.mixed_point[a.der_member[o0]] : a.der_member[o0]));
+        // members as references to their points (ref_point)
+        float3 ref = ld3(a.points, 4u * ref_point(a, a.der_member[o0]));
         float3 x = float3(0.0), v = float3(0.0);
         for (uint o = o0; o < o1; ++o) {
-            uint  p = mp ? a.mixed_point[a.der_member[o]] : a.der_member[o];
+            uint  p = ref_point(a, a.der_member[o]);
             float w = asfloat(a.der_weight[o]);
             x += w * (ref + mi(cell, ld3(a.points, 4u * p) - ref));
             if (vel) {
