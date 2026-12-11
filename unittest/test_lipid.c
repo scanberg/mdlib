@@ -1205,3 +1205,26 @@ UTEST(lipid, martini_unknown_by_tail_beads) {
     EXPECT_STREQ("GM1 GM2 GM3 AM1 AM2", head);
     md_vm_arena_destroy(alloc);
 }
+
+UTEST(lipid, martini_biopolymer_beads_of_any_residue) {
+    // A Bentopy model names all copies of a placed RNA or protein as one residue of its own name (rm, pm01): its BB and
+    // SC beads are beads in a Martini system, not the boron and sulfur their names read as
+    md_allocator_i* alloc = md_arena_allocator_create(md_get_heap_allocator(), MD_MEGABYTES(4));
+    md_system_t sys = { .alloc = alloc };
+    md_system_state_t st = { .alloc = alloc };
+    const martini_residue_t res[] = {
+        {"POPC", "NC3 PO4 GL1 GL2 C1A D2A C3A C4A C1B C2B C3B C4B"},
+        {"rm",   "BB1 BB2 BB3 SC1 SC2 SC3 SC4 BB1 BB2 BB3 SC1 SC2"},
+        {"pm01", "BB SC1 SC2 BB SC1 BB"},
+    };
+    ASSERT_TRUE(martini_system_from_beads(&sys, &st, res, MD_COUNTOF(res)));
+    for (size_t r = 1; r < sys.residue.count; ++r) {
+        const md_urange_t range = md_system_residue_atom_range(&sys, r);
+        for (uint32_t i = range.beg; i < range.end; ++i) {
+            EXPECT_EQ(0, (int)md_atom_atomic_number(&sys.atom, i));
+            EXPECT_EQ(MD_PARTICLE_BEAD, md_atom_particle_kind(&sys.atom, i));
+            EXPECT_TRUE(md_atom_hydrogen_count(&sys.atom, i) <= 0);
+        }
+    }
+    md_arena_allocator_destroy(alloc);
+}

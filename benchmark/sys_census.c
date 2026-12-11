@@ -122,6 +122,27 @@ static void census(const md_system_t* sys) {
     MD_SYSTEM_DERIVED_ARRAYS(ROW)
     print_rows("DERIVED", rows, n, atoms);
     derived_blocks(sys);
+    {   // How much of the per-atom annotations is not the default
+        size_t nf = 0, nh = 0, nq = 0, nfv = 0; uint32_t seen[64] = {0}; int ns = 0;
+        for (size_t i = 0; i < sys->atom.count; ++i) {
+            const uint32_t f = sys->atom.flags ? (uint32_t)sys->atom.flags[i] : 0;
+            nf += f != 0;
+            if (f) { bool found = false; for (int k = 0; k < ns; ++k) found |= seen[k] == f; if (!found && ns < 64) seen[ns++] = f; }
+            nh += sys->atom.hydrogen_count && sys->atom.hydrogen_count[i] != 0 && sys->atom.hydrogen_count[i] != (uint8_t)-1;
+            nq += sys->atom.formal_charge && sys->atom.formal_charge[i] != 0;
+        }
+        nfv = (size_t)ns;
+        printf("atom annotations: flags set on %zu atoms (%zu distinct values), hydrogen counts on %zu, formal charges on %zu\n", nf, nfv, nh, nq);
+        for (size_t i = 0, shown = 0; i < sys->atom.count && shown < 6; ++i) {
+            if (!(sys->atom.hydrogen_count && sys->atom.hydrogen_count[i] && sys->atom.hydrogen_count[i] != (uint8_t)-1)) continue;
+            const md_residue_idx_t r = md_system_residue_find_by_atom_idx(sys, i);
+            const md_str_t rn = r >= 0 ? md_system_residue_name(sys, (size_t)r) : (md_str_t){0}, an = md_atom_name(&sys->atom, i);
+            printf("  atom %zu '%.*s' of '%.*s': z %d, H %d, charge %d, flags 0x%x, bonds %zu\n", i, (int)an.len, an.ptr, (int)rn.len, rn.ptr,
+                   (int)md_atom_atomic_number(&sys->atom, i), sys->atom.hydrogen_count[i], sys->atom.formal_charge ? sys->atom.formal_charge[i] : 0,
+                   sys->atom.flags ? (unsigned)sys->atom.flags[i] : 0u, md_bond_conn_count(&sys->bond, i));
+            shown++;
+        }
+    }
 }
 
 // The derived arena's large blocks which hold no array of the system: what it keeps that nothing uses

@@ -223,6 +223,15 @@ static bool resname_of_kind(md_str_t res_name, md_residue_kind_t kind) {
     }
 }
 
+// A name Martini gives the backbone and side chain beads of amino acids and nucleotides: BB, BB1 .. BB9, SC1 .. SC9
+static bool martini_biopolymer_bead_name(md_str_t name) {
+    if (name.len < 2 || name.len > 3) return false;
+    const bool bb = name.ptr[0] == 'B' && name.ptr[1] == 'B', sc = name.ptr[0] == 'S' && name.ptr[1] == 'C';
+    if (!bb && !sc) return false;
+    if (name.len == 2) return bb;
+    return name.ptr[2] >= '1' && name.ptr[2] <= '9';
+}
+
 static particle_type_t* find_predefined_particle_type(md_str_t res_name, md_str_t atom_name) {
     // The patterns are matched against C strings, and the names need not end in a zero (a label of 8 characters, a
     // name read from a file)
@@ -526,6 +535,16 @@ static void infer_particle_types(md_system_t* sys, md_str_t (*label)(const void*
                                 flags  = md_particle_type_flags_set_particle_kind(MD_PARTICLE_TYPE_FLAG_NONE, bead->particle);
                             }
                         }
+                    } else if (martini.martini && martini_biopolymer_bead_name(atom_name)) {
+                        // The backbone and side chain beads of a residue named as no amino acid or nucleotide, in a
+                        // Martini system: beads rather than the elements their names would read as (BB boron, SC1
+                        // sulfur). A Bentopy model names all copies of a placed protein or RNA as one residue of its
+                        // own name (rm, pm01): regular beads, as nothing tells which residue each is of
+                        z       = 0;
+                        mass    = 72.0f;
+                        radius  = MARTINI_R;
+                        color   = 0;
+                        flags   = md_particle_type_flags_set_particle_kind(flags, MD_PARTICLE_BEAD);
                     } else {
                         z       = md_atomic_number_infer_from_label(atom_name, res_name, res_size);
                         mass    = md_atomic_number_mass(z);
