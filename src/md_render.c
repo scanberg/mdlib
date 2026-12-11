@@ -1044,6 +1044,7 @@ static void canonical_geometry(md_render_batch_t* out, const md_render_batch_t* 
     if (b->kind == MD_RENDER_SPHERES && b->style.spheres.radius_scale != 0.0f && b->points.radius) {   /* as fill_batch reads them */
         out->points.radius             = b->points.radius;
         out->points.radius_stride      = b->points.radius_stride;
+        out->points.radius_by_attr     = b->points.radius_by_attr;
         out->points.radius_table       = b->points.radius_table;
         out->points.radius_table_count = b->points.radius_table ? b->points.radius_table_count : 0;
     }
@@ -1686,7 +1687,7 @@ static void fill_batch(gpu_batch_t* g, const md_render_batch_t* b, uint32_t n_in
     g->instance_count = n_inst;
     g->stride         = p->stride ? p->stride : 12u;
     g->vel_stride     = p->velocity_stride ? p->velocity_stride : 8u;
-    g->rad_stride     = p->radius_stride ? p->radius_stride : 4u;
+    g->rad_stride     = p->radius_stride ? p->radius_stride : 4u;     /* bit 16: uint16 at an odd half word; bit 17: per attribute */
     g->attr_count     = p->attr_count ? p->attr_count : p->count;
     g->color_mode     = (uint32_t)b->color.mode;
     g->position       = p->position;
@@ -1700,6 +1701,8 @@ static void fill_batch(gpu_batch_t* g, const md_render_batch_t* b, uint32_t n_in
     g->radius         = radii ? p->radius : 0;
     g->radius_table   = radii ? p->radius_table : 0;
     g->radius_table_count = g->radius_table ? (p->radius_table_count < 0x10000u ? p->radius_table_count : 0x10000u) : 0;
+    if (g->rad_stride == 2u && (g->radius & 2u)) { g->radius -= 2u; g->rad_stride |= 1u << 16; }   /* the word it is in */
+    if (p->radius_by_attr) g->rad_stride |= 1u << 17;
     g->attr_index     = p->attr_index;
     if (p->packed.words) {
         g->pk_words  = p->packed.words;
@@ -1720,7 +1723,7 @@ static void fill_batch(gpu_batch_t* g, const md_render_batch_t* b, uint32_t n_in
         g->pr[k].templates = r->templates;
         g->pr[k].attrs     = r->attrs;
         g->pr[k].types     = r->types;
-        g->pr[k].has_types = r->types && g->radius_table ? 1u : 0u;
+        g->pr[k].has_types = r->types && radii ? (r->types_radii ? 2u : g->radius_table ? 1u : 0u) : 0u;   /* 2: radii */
         g->pr[k].end       = r->first + r->points;
     }
     g->color          = p->color.data;

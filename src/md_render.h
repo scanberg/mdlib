@@ -218,7 +218,8 @@ typedef struct md_render_paged_t {
                   place of attr_index)
        types      uint32 per entry: its type, an index into radius_table (in
                   place of the radius read per point, where radius_table is
-                  given); 0: none
+                  given); 0: none. With types_radii: its radius, a float,
+                  read with or without radius_table
    Before first and past the runs, points are as without them. */
 typedef struct md_render_point_runs_t {
     uint32_t      first;
@@ -230,6 +231,7 @@ typedef struct md_render_point_runs_t {
     md_gpu_addr_t templates;
     md_gpu_addr_t attrs;
     md_gpu_addr_t types;
+    uint32_t      types_radii;     /* 1: `types` holds float radii, not types       */
 } md_render_point_runs_t;
 
 typedef struct md_render_points_t {
@@ -246,7 +248,11 @@ typedef struct md_render_points_t {
                                       a radius_scale other than 0                     */
     uint32_t      radius_stride;   /* multiple of 4; 0: 4. Points stored as float4
                                       (x, y, z, radius or type): position with stride
-                                      16 and radius = position + 12 with stride 16    */
+                                      16 and radius = position + 12 with stride 16.
+                                      2: uint16 types (with radius_table), the
+                                      address 2-byte aligned                          */
+    uint32_t      radius_by_attr;  /* 1: `radius` per attribute index (attr_index's,
+                                      or the runs' attrs), not per point             */
     md_gpu_addr_t radius_table;    /* float per type: the radius of a point is
                                       radius_table[type]; 0: `radius` holds radii     */
     uint32_t      radius_table_count; /* entries                                    */

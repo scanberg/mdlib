@@ -56,7 +56,8 @@ lifetime:
   * What md_render draws is a copy of the atoms in cluster order, in the
     per-frame block: float4 (position, w) and the velocity per point,
     gathered by every md_render_mol_update. w is the point's type
-    (its atom's, topo.atom_type), or its radius when the caller gives radii per atom. Read through the cluster order
+    (its atom's, topo.atom_type), or its radius when the caller gives radii per atom
+    (packed, topo.packed_points: 10 bits an axis, the radii the topology's). Read through the cluster order
     instead, the caller's arrays in file order cost a scattered fetch in
     every pass over the elements; the copy costs one per position change.
     Everything per atom that is not geometry (colours, palette indices,
@@ -262,9 +263,11 @@ typedef struct md_render_mol_topo_t {
     uint32_t      atom_count;      /* the system's: per-atom arrays are this long     */
     uint32_t      packed_points;   /* the copy of the per-frame block packed: per
                                       point 10 bits an axis in the box of its block
-                                      of 64 (md_render_points_t.packed) and its w,
-                                      8.25 bytes; 0: float4 per point (the variable
-                                      MDR_FLOAT_POINTS=1 at the plan)                */
+                                      of 64 (md_render_points_t.packed), 4.25 bytes;
+                                      radii from the topology (the static points'
+                                      types, the runs' templates), the level of
+                                      detail's alone 4 bytes more. 0: float4 per
+                                      point (MDR_FLOAT_POINTS=1 at the plan)         */
     uint32_t      point_count;     /* the resident atoms: what has a point, what
                                       frames hold (atom_count when all are)          */
     md_gpu_addr_t resident;        /* internal: the resident atoms as bits and ranks;
@@ -646,7 +649,9 @@ typedef struct md_render_mol_atoms_t {
                                       two, in frame.time's units). At rest after no
                                       update of this topology. The same for update
                                       and emit; a block of dynamic_size_velocity    */
-    md_gpu_addr_t radius;          /* float per atom, optional: instead of the types' */
+    md_gpu_addr_t radius;          /* float per atom, optional: instead of the types'.
+                                      With packed_points read where drawn (keep it
+                                      while batches emitted with it are drawn)       */
     md_gpu_addr_t radius_table;    /* float per particle type [topo.type_count]: for
                                       MD_RENDER_MOL_UPDATE_RADII                      */
     md_render_paged_t visible;     /* set over atoms: globally shown, optional (flat,
@@ -1125,7 +1130,8 @@ bool md_render_mol_decode_pick(const md_render_pick_t* pick, md_render_mol_hit_t
 
 /* The points [first, first + count) of the copy in a host copy of the
    per-frame block (its first dynamic_size bytes) as float4 each, (x, y, z,
-   w: its type or radius bits), into out: decoded where packed_points. err
+   w: its type or radius bits; packed, the level of detail's radius alone, 0
+   for the others), into out: decoded where packed_points. err
    (optional, count floats): each point's bound of the packing's error, the
    distance to where it was written (0 unpacked) */
 void md_render_mol_read_points(const md_render_mol_topo_t* topo, const void* block, uint32_t first, uint32_t count, float* out, float* err);

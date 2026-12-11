@@ -493,11 +493,16 @@ typedef struct dyn_layout_t {
    and a 12-byte position straddles 32-byte sectors (raster after positions
    changed 15.66 -> 16.60 ms on the GTX 1060, +0.3 on the M4).
    Packed (packed_points): no float4 points but per point a word (10 bits an
-   axis in its block's box) and its w, and per block of 64 of a region (the
-   atoms', the derived points', the level of detail's) a float4 box: 8.25
-   bytes a point, not 16; the raster as fast (M4, 1M atoms: 2.27 / 1.79 /
-   12.49 ms spacefill near / far / licorice near against 2.27 / 1.90 / 12.19
-   as floats). */
+   axis in its block's box), and per block of 64 of a region (the atoms',
+   the derived points', the level of detail's) a float4 box: 4.25 bytes a
+   point, not 16; the raster as fast (M4, 1M atoms: 2.27 / 1.79 / 12.49 ms
+   spacefill near / far / licorice near against 2.27 / 1.90 / 12.19 as
+   floats). No w but the level of detail's radii (they change with the
+   frame): md_render reads the others' from the topology, the static
+   points' types (atom_type, uint16), the small molecules' and the derived
+   points' from their runs' templates (types; radii), the caller's radii per
+   atom (md_render_points_t.radius_by_attr). Mitochondrion: 4126 MB
+   unpacked, 2421 packed with w, 1599 without. */
 /* Points packed (md_render_mol_topo_t.packed_points) unless MDR_FLOAT_POINTS=1, for comparisons */
 static bool mdr_packed_points(void) {
     extern char* getenv(const char*);
@@ -517,7 +522,7 @@ static dyn_layout_t dyn_layout(uint32_t n_sys, uint32_t n_atoms, uint32_t n_smal
     L.points   = o; o = align256(o + (packed ? 0 : all * 16u));
     if (packed) {
         L.pk_words = o; o = align256(o + all * 4u);
-        L.pk_w     = o; o = align256(o + all * 4u);
+        L.pk_w     = o; o = align256(o + (uint64_t)n_lod * 4u);   /* the level of detail's radii: the others' are the topology's */
         L.pk_box   = o; o = align256(o + L.pk_blocks * 16u);
     }
     L.atom_point = o; o = align256(o + (uint64_t)n_sys * 4u);   /* each atom's point (the pairs' index map) */
@@ -3737,7 +3742,8 @@ void md_render_mol_read_points(const md_render_mol_topo_t* topo, const void* blo
         out[4 * (size_t)i + 0] = bx[0] + (float)(q & 1023u) * bx[3];                /* (the GPU's may differ in the last bit) */
         out[4 * (size_t)i + 1] = bx[1] + (float)((q >> 10) & 1023u) * bx[3];
         out[4 * (size_t)i + 2] = bx[2] + (float)((q >> 20) & 1023u) * bx[3];
-        memcpy(&out[4 * (size_t)i + 3], &w[p], 4);
+        if (p >= s1) memcpy(&out[4 * (size_t)i + 3], &w[p - s1], 4);
+        else out[4 * (size_t)i + 3] = 0.0f;                                          /* (the topology's: its type, or its template's radius) */
         if (err) err[i] = 0.8661f * bx[3] + 1.0e-6f * (fabsf(bx[0]) + fabsf(bx[1]) + fabsf(bx[2]) + 1024.0f * bx[3]);   /* half a step an axis, and the floats' rounding */
     }
 }
@@ -3755,11 +3761,12 @@ static md_render_points_t atom_points(const md_render_mol_topo_t* topo, md_gpu_a
     p.stride          = 16;
     p.radius          = dynamic + D.points + 12;
     p.radius_stride   = 16;
-    if (topo->packed_points) {                 /* the words in place of the positions (moved alike), w apart */
+    if (topo->packed_points) {                 /* the words in place of the positions (moved alike); the radii the topology's */
         p.position        = dynamic + D.pk_words;
         p.stride          = 4;
-        p.radius          = dynamic + D.pk_w;
-        p.radius_stride   = 4;
+        p.radius          = atoms->radius ? atoms->radius : topo->atom_type;   /* the caller's per atom, or the static points' types */
+        p.radius_stride   = atoms->radius ? 4 : 2;
+        p.radius_by_attr  = atoms->radius ? 1 : 0;
         p.packed.words    = dynamic + D.pk_words;
         p.packed.box      = dynamic + D.pk_box;
         p.packed.split[0] = topo->point_count;
@@ -3790,7 +3797,7 @@ static md_render_points_t atom_points(const md_render_mol_topo_t* topo, md_gpu_a
 static void move_points(md_render_points_t* p, uint32_t first) {
     p->count     -= first;
     p->position  += (md_gpu_addr_t)first * p->stride;
-    p->radius    += (md_gpu_addr_t)first * p->radius_stride;
+    if (!p->radius_by_attr) p->radius += (md_gpu_addr_t)first * p->radius_stride;
     if (p->velocity) p->velocity += (md_gpu_addr_t)first * p->velocity_stride;
     p->attr_index += (md_gpu_addr_t)first * 4u;
     if (p->packed.words) { p->packed.words += (md_gpu_addr_t)first * 4u; p->packed.base += first; }
@@ -4326,6 +4333,11 @@ static uint32_t emit_batches(const md_render_mol_topo_t* topo, md_gpu_addr_t dyn
             md_render_batch_t bl = base;
             bl.kind  = MD_RENDER_SPHERES;
             bl.id    = topo->lod_residue + (md_gpu_addr_t)topo->lod_first[j] * 4u;
+            if (topo->packed_points) {             /* its radii apart, after the others' places */
+                bl.points.radius         = dynamic + dyn_of(topo).pk_w - (md_gpu_addr_t)(topo->point_count + topo->derived_count) * 4u;
+                bl.points.radius_stride  = 4;
+                bl.points.radius_by_attr = 0;
+            }
             move_points(&bl.points, topo->point_count + topo->derived_count + topo->lod_first[j]);
             bl.points.radius_table       = 0;      /* w: the sphere's radius */
             bl.points.radius_table_count = 0;
@@ -4408,6 +4420,8 @@ md_render_point_runs_t md_render_mol_derived_runs(const md_render_mol_topo_t* to
         .hint      = topo->derived_run_hint,
         .templates = topo->derived_template,
         .attrs     = topo->derived_attr,
+        .types     = topo->derived_radius,         /* each entry's radius */
+        .types_radii = 1,
     };
 }
 

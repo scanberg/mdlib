@@ -683,8 +683,17 @@ float3 pos(Args a, uint p) {
     return ld3(a.points, 4u * p);
 }
 
-// Point p's w: its type, or a radius
-uint pt_w(Args a, uint p) { return a.packed != 0u ? a.pk_w[p] : a.points[4u * p + 3u]; }
+// Point p's w: its type, or a radius. Packed, the level of detail's alone are
+// held; an atom's from the topology (the derived points': not read)
+uint pt_w(Args a, uint p) {
+    if (a.packed == 0u) return a.points[4u * p + 3u];
+    uint s1 = a.atom_count + a.der_count;
+    if (p >= s1) return a.pk_w[p - s1];
+    if (p >= a.atom_count) return 0u;
+    uint type;
+    uint atom = point_atom_type(a, p, type);
+    return point_w(a, atom, type);
+}
 
 groupshared uint g_pk[6];
 
@@ -717,7 +726,8 @@ void put_point(Args a, uint gi, bool valid, uint p, float3 x, uint w, uint blk) 
     if (valid) {
         uint3 q = uint3(clamp(round((x - l) / st), float3(0.0), float3(1023.0)));
         a.pk_words[p] = q.x | (q.y << 10u) | (q.z << 20u);
-        a.pk_w[p] = w;
+        uint s1 = a.atom_count + a.der_count;
+        if (p >= s1) a.pk_w[p - s1] = w;              // the level of detail's: the others' are the topology's
     }
     GroupMemoryBarrierWithGroupSync();               // the next block's box may reuse g_pk
 }

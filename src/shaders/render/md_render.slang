@@ -965,13 +965,20 @@ Mat load_transform(float4* t, uint inst) {
 float point_radius(Batch b, uint pi) {
     if ((b.flags & F_RADIUS) == 0u) return 0.0;
     uint t;
-    uint rs = (b.flags & F_RADIUS_TABLE) != 0u ? point_runs_set(b, pi) : 2u;
+    uint rs = (b.p->pr0.has_types | b.p->pr1.has_types) != 0u ? point_runs_set(b, pi) : 2u;
+    uint rst = b.rad_stride;                          // bit 16: uint16 at an odd half word; bit 17: per attribute
     if (rs < 2u && point_runs(b, rs).has_types != 0u) {
         uint4 rec;
         uint2 re = point_run_entry(b, rs, pi, rec);
         t = point_runs(b, rs).types[re.y];            // its template's
+        if (point_runs(b, rs).has_types == 2u) return asfloat(t);   // a radius
+    } else if ((rst & 0xFFFFu) == 2u) {               // uint16 types
+        uint i = ((rst & (1u << 17)) != 0u ? attr_of(b, pi) : pi) + ((rst >> 16) & 1u);
+        t = (asuint(b.radius[i >> 1u]) >> ((i & 1u) * 16u)) & 0xFFFFu;
+        if ((b.flags & F_RADIUS_TABLE) == 0u) return 0.0;
     } else {
-        float v = b.radius[gated(b, F_RADIUS, pi) * (b.rad_stride >> 2)];
+        uint i = (rst & (1u << 17)) != 0u ? attr_of(b, pi) : gated(b, F_RADIUS, pi);
+        float v = b.radius[i * ((rst & 0xFFFFu) >> 2)];
         if ((b.flags & F_RADIUS_TABLE) == 0u) return v;
         t = asuint(v);
     }

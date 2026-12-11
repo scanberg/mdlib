@@ -9877,11 +9877,64 @@ static float* read_radius_table(fix_t* fx, const md_render_batch_t* b) {
     if (!b->points.radius_table) return NULL;
     return (float*)read_block(fx, b->points.radius_table, (uint64_t)b->points.radius_table_count * 4u + 4u);
 }
-static float radius_at(const float* r, uint32_t stride_floats, uint32_t p, const float* table, uint32_t count) {
-    float v = r[(size_t)stride_floats * p];
-    if (!table) return v;
-    uint32_t w; memcpy(&w, &v, 4);
-    return (w & 0xFFFFu) < count ? table[w & 0xFFFFu] : 0.0f;
+
+/* Each point's radius as md_render reads it for the batch (point_radius): the
+   runs' types or radii, else the radius per point (uint16 types at stride 2) or
+   per attribute, through the table if given. Points [0, b->points.count) */
+static float* batch_radii(fix_t* fx, const md_render_batch_t* b) {
+    const md_render_points_t* P = &b->points;
+    const uint32_t n = P->count;
+    float* out = calloc(n ? n : 1, 4);
+    float* table = read_radius_table(fx, b);
+    const uint32_t tn = P->radius_table ? P->radius_table_count : 0;
+    uint32_t* attr = P->attr_index ? (uint32_t*)read_block(fx, P->attr_index, (uint64_t)n * 4u + 4u) : NULL;
+    int8_t* in_run = calloc(n ? n : 1, 1);
+    uint32_t* run_attr = calloc(n ? n : 1, 4);
+    for (int k = 0; k < 2; ++k) {
+        const md_render_point_runs_t* R = &P->runs[k];
+        if (!R->count) continue;
+        uint32_t* rec = (uint32_t*)read_block(fx, R->record, (uint64_t)R->count * 16u);
+        uint32_t* st  = (uint32_t*)read_block(fx, R->start, ((uint64_t)R->count + 1) * 4u);
+        uint32_t ntp = 0;
+        for (uint32_t r = 0; r < R->count; ++r) ntp = MD_MAX(ntp, (rec[4 * r + 2] & 0x7FFFFFFFu) + 1);
+        uint32_t* tpl = (uint32_t*)read_block(fx, R->templates, (uint64_t)ntp * 16u);
+        uint32_t ne = 0;
+        for (uint32_t r = 0; r < R->count; ++r) ne = MD_MAX(ne, tpl[4 * (rec[4 * r + 2] & 0x7FFFFFFFu) + 2] + st[r + 1] - st[r]);
+        uint32_t* at = (uint32_t*)read_block(fx, R->attrs, (uint64_t)ne * 4u + 4u);
+        uint32_t* ty = R->types ? (uint32_t*)read_block(fx, R->types, (uint64_t)ne * 4u + 4u) : NULL;
+        for (uint32_t r = 0; r < R->count; ++r)
+            for (uint32_t x = st[r]; x < st[r + 1]; ++x) {
+                const uint32_t pi = R->first + x, e = tpl[4 * (rec[4 * r + 2] & 0x7FFFFFFFu) + 2] + x - st[r];
+                if (pi >= n) continue;
+                in_run[pi] = 1;
+                run_attr[pi] = rec[4 * r] + at[e];
+                if (ty && R->types_radii) { memcpy(&out[pi], &ty[e], 4); in_run[pi] = 2; }
+                else if (ty && table) { out[pi] = ty[e] < tn ? table[ty[e]] : 0.0f; in_run[pi] = 2; }
+            }
+        free(rec); free(st); free(tpl); free(at); free(ty);
+    }
+    if (P->radius) {
+        const uint32_t rs = P->radius_stride ? P->radius_stride : 4;
+        uint32_t na = 0;                                  /* the attributes', when per attribute */
+        uint32_t held = 0;
+        if (P->radius_by_attr) na = P->attr_count ? P->attr_count : n;
+        const uint64_t bytes = P->radius_by_attr ? (uint64_t)na * rs : (uint64_t)n * rs;
+        uint8_t* r = read_block(fx, P->radius, (bytes + 3u) & ~3ull);     /* no further: a copy past the buffer fails */
+        for (uint32_t pi = 0; pi < n; ++pi) {
+            if (in_run[pi] == 2) continue;
+            uint32_t i = pi;
+            if (P->radius_by_attr) i = in_run[pi] ? run_attr[pi] : (attr ? attr[held] : pi);
+            if (!in_run[pi]) held++;
+            if (rs == 2) { uint16_t t; memcpy(&t, r + 2 * (size_t)i, 2); out[pi] = table && t < tn ? table[t] : 0.0f; continue; }
+            float v; memcpy(&v, r + (size_t)rs * i, 4);
+            if (!table) { out[pi] = v; continue; }
+            uint32_t w; memcpy(&w, &v, 4);
+            out[pi] = (w & 0xFFFFu) < tn ? table[w & 0xFFFFu] : 0.0f;
+        }
+        free(r);
+    }
+    free(table); free(attr); free(in_run); free(run_attr);
+    return out;
 }
 
 /* The copy's radii follow their source across regroups: the types' (the
@@ -9893,13 +9946,11 @@ static int radii_wrong(fix_t* fx, const md_render_mol_topo_t* topo, md_gpu_addr_
     if (md_render_mol_emit(topo, dyn, atoms, rep, &b, 1) != 1) return -1;
     uint8_t* blk = read_block(fx, dyn, topo->dynamic_size);
     uint8_t* ord = point_order_dev(fx, topo, ALL_POINTS(topo));
-    const float* r = (const float*)(blk + (b.points.radius - dyn));
     const uint32_t* order = (const uint32_t*)ord;
-    float* table = read_radius_table(fx, &b);
+    float* rad = batch_radii(fx, &b);                   /* as md_render reads them */
     int wrong = 0;
-    const uint32_t rs = b.points.radius_stride / 4;     /* in w: 16 bytes apart as floats, 4 packed */
-    for (uint32_t p = 0; p < topo->point_count; ++p) wrong += radius_at(r, rs, p, table, b.points.radius_table_count) != expect[order[p]];
-    free(blk); free(ord); free(table);
+    for (uint32_t p = 0; p < topo->point_count; ++p) wrong += rad[p] != expect[order[p]];
+    free(blk); free(ord); free(rad);
     return wrong;
 }
 
@@ -11114,10 +11165,10 @@ static void frames_case(int* utest_result, bool partial) {
         uint8_t* ord = point_order_dev(&fx, &topo, ALL_POINTS(&topo));
         float* perr = NULL;
         float* pts = read_points(&fx, &topo, dyn, 0, ALL_POINTS(&topo), &perr);
-        const float* rad = pts + 3;                 /* w */
         float* rtab = read_radius_table(&fx, &b);
+        float* brad = batch_radii(&fx, &b);         /* as md_render reads them: w, or packed the topology's types */
         EXPECT_EQ(topo.packed_points ? 4u : 16u, b.points.stride);
-        EXPECT_EQ(topo.packed_points ? 4u : 16u, b.points.radius_stride);
+        EXPECT_EQ(topo.packed_points ? 2u : 16u, b.points.radius_stride);
         EXPECT_TRUE(rtab != NULL);                  /* the types' table: w is the type */
         const uint32_t* vel = with_v ? (const uint32_t*)(blk + (b.points.velocity - dyn)) : NULL;
         const uint32_t* order = (const uint32_t*)ord;
@@ -11146,7 +11197,7 @@ static void frames_case(int* utest_result, bool partial) {
                     if (fabs(vr) > vmax) vmax = fabs(vr);
                 }
             }
-            rad_bad += radius_at(rad, 4, p, rtab, b.points.radius_table_count) != sys.atom.type.radius[sys.atom.type_idx[i]];
+            rad_bad += brad[p] != sys.atom.type.radius[sys.atom.type_idx[i]];
         }
         printf("    %u frame(s), t %.1f: position error %.2g A, velocity error %.2g of the tolerance (max |v| %.2f)\n",
                cases[ci].count, cases[ci].t, pos_err, vel_err, vmax);
@@ -11167,7 +11218,7 @@ static void frames_case(int* utest_result, bool partial) {
             if (with_v) { const size_t vo = (size_t)(b.points.velocity - dyn); EXPECT_EQ(0, memcmp(blk + vo, blk1 + vo, (size_t)nres * 8)); }
             free(blk1);
         }
-        free(blk); free(ord); free(rtab); free(pts); free(perr);
+        free(blk); free(ord); free(rtab); free(brad); free(pts); free(perr);
     }
     /* the topology after the regroups: whole and consistent */
     uint8_t* img = read_block(&fx, topo.base, topo.size);
@@ -12144,8 +12195,9 @@ UTEST(render, mol_resident_set_draws_what_hiding_draws) {
     ASSERT_TRUE(md_render_view_draw(fx.gfx, fx.view, &f, NULL));
     md_gpu_stream_sync(fx.gfx);
     int covered = 0;
-    /* packed: the reference's positions decoded on the host, the copy's on the GPU, may differ in their last bit */
-    EXPECT_LE(compare_views_ex(&fx, fx.view, ref, W, H, &covered, true), topo.packed_points ? 2 : 0);
+    /* packed: the reference's positions decoded on the host, the copy's on the GPU, may differ in their last bit
+       (1 to 4 pixels of some 4000 seen, from run to run) */
+    EXPECT_LE(compare_views_ex(&fx, fx.view, ref, W, H, &covered, true), topo.packed_points ? 8 : 0);
     printf("    %u of %u atoms resident, %u of %u bonds; %d pixels covered\n", nres, n, kept, nb, covered);
     EXPECT_GT(covered, (int)(W * H / 8));
 
