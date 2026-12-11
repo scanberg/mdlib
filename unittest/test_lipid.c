@@ -776,6 +776,49 @@ UTEST(lipid, martini_unknown_variant_is_beads) {
     md_vm_arena_destroy(alloc);
 }
 
+// Molecules of no Martini topology in a Martini system whose particles are named as no atoms are regular beads, not
+// the elements their names would read as: the metabolites of a Bentopy model (miATP: ADN1 no element, RBS1 rubidium,
+// PO4A phosphorus), whose copies Bentopy writes as one residue. Each copy (the period of the names) is one molecule,
+// its beads joined by their spanning tree. A molecule of no hydrogens whose names all read as atoms of organic
+// molecules stays atoms (a united atom ligand), as does a molecule with hydrogens.
+UTEST(lipid, martini_unknown_molecule_is_beads) {
+    md_allocator_i* alloc = md_vm_arena_create(MD_GIGABYTES(1));
+    md_system_t sys = { .alloc = alloc };
+    md_system_state_t st = { .alloc = alloc };
+    static const martini_residue_t res[] = {
+        {"DPPC",  "NC3 PO4 GL1 GL2 C1A C2A C3A C4A C1B C2B C3B C4B"},
+        {"miATP", "ADN1 ADN2 ADN3 RBS1 RBS2 PO4A PO4B PO4C ADN1 ADN2 ADN3 RBS1 RBS2 PO4A PO4B PO4C"},
+        {"LIG",   "C1 C2 O3 N4"},
+        {"LIH",   "C1 SID H1"},
+    };
+    ASSERT_TRUE(martini_system_from_beads(&sys, &st, res, MD_COUNTOF(res)));
+
+    const md_urange_t r = md_system_residue_atom_range(&sys, 1);
+    for (uint32_t i = r.beg; i < r.end; ++i) {
+        EXPECT_EQ(0, (int)md_atom_atomic_number(&sys.atom, i));
+        EXPECT_EQ(MD_PARTICLE_BEAD, md_atom_particle_kind(&sys.atom, i));
+    }
+    EXPECT_NE(MD_RESIDUE_KIND_LIPID, md_system_residue_kind(&sys, 1));
+    EXPECT_EQ(14u, res_num_bonds(&sys, 1));      // 7 a copy, none between them
+    bool across = false;
+    for (uint32_t i = r.beg; i < r.end; ++i) {
+        md_bond_iter_t it = md_bond_iter(&sys.bond, i);
+        while (md_bond_iter_has_next(&it)) {
+            const uint32_t j = (uint32_t)md_bond_iter_atom_index(&it);
+            if (j >= r.beg && j < r.end) across |= (i - r.beg) / 8 != (j - r.beg) / 8;
+            md_bond_iter_next(&it);
+        }
+    }
+    EXPECT_FALSE(across);
+
+    const md_urange_t a = md_system_residue_atom_range(&sys, 2);
+    EXPECT_EQ(MD_Z_C, md_atom_atomic_number(&sys.atom, a.beg));
+    EXPECT_EQ(MD_Z_O, md_atom_atomic_number(&sys.atom, a.beg + 2));
+    const md_urange_t h = md_system_residue_atom_range(&sys, 3);
+    EXPECT_EQ(MD_Z_H, md_atom_atomic_number(&sys.atom, h.beg + 2));
+    md_vm_arena_destroy(alloc);
+}
+
 // Martini 2 molecules whose chains are named without the letter of a tail: fatty acids, detergents, the lyso PC whose
 // tail is one bead. The inositol of a phosphatidylinositol is named so too (C1 C2 C3) and stays in its head: a ring.
 // The cardiolipins of the Martini 2 lipidome name the first glycerol bead of their second phosphatidyl GL21, as the

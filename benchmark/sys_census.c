@@ -271,7 +271,7 @@ static bool load(md_system_t* sys, md_system_state_t* st, md_str_t path) {
 }
 
 int main(int argc, char** argv) {
-    bool infer = true, trim = false, heap = false, profile = false, plan = false;
+    bool infer = true, trim = false, heap = false, profile = false, plan = false, kinds = false;
     int threads = 8;
     size_t max_atoms = 20000000;
     const char* files[2] = {0};
@@ -282,6 +282,7 @@ int main(int argc, char** argv) {
         else if (!strcmp(argv[i], "--heap")) heap = true;
         else if (!strcmp(argv[i], "--profile")) profile = true;
         else if (!strcmp(argv[i], "--plan")) plan = true;
+        else if (!strcmp(argv[i], "--kinds")) kinds = true;
         else if (!strcmp(argv[i], "--threads") && i + 1 < argc) threads = atoi(argv[++i]);
         else if (!strcmp(argv[i], "--max-atoms") && i + 1 < argc) max_atoms = strtoull(argv[++i], NULL, 10);
         else if (nf < 2) files[nf++] = argv[i];
@@ -328,6 +329,42 @@ int main(int argc, char** argv) {
         printf("  malloc_zone_pressure_relief gave back %.1f MB\n", relieved / 1048576.0);
         mem_line("relieved");
         if (getenv("CENSUS_VMMAP")) { char cmd[128]; snprintf(cmd, sizeof(cmd), "vmmap -summary %d 1>&2", getpid()); system(cmd); }
+    }
+    if (kinds) {     // each (residue type, atom type): its particles, kind, element, residue kind; atoms (not beads) first
+        const size_t CAP = (size_t)1 << 20;
+        uint64_t* key = calloc(CAP, 8); uint64_t* cnt = calloc(CAP, 8); uint32_t* res1 = calloc(CAP, 4);
+        size_t used = 0;
+        for (size_t r = 0; r < sys.residue.count; ++r) {
+            const md_urange_t rr = md_system_residue_atom_range(&sys, r);
+            const uint64_t rt = (uint64_t)(uint32_t)md_system_residue_type_idx(&sys, r);
+            for (uint32_t i = rr.beg; i < rr.end; ++i) {
+                const uint64_t k = (rt << 32 | (uint32_t)sys.atom.type_idx[i]) + 1;
+                size_t h = (size_t)((k * 0x9E3779B97F4A7C15ull) >> 44);
+                while (key[h] && key[h] != k) h = (h + 1) & (CAP - 1);
+                if (!key[h]) { key[h] = k; res1[h] = (uint32_t)r; ++used; }
+                ++cnt[h];
+            }
+        }
+        printf("\n(residue, atom) kinds: %zu\n  %-8s %-6s %-8s %3s %-8s %12s\n", used, "resname", "atom", "particle", "Z", "res kind", "count");
+        for (int pass = 0; pass < 2; ++pass) {
+            for (size_t h = 0; h < CAP; ++h) {
+                if (!key[h]) continue;
+                const size_t r = res1[h];
+                const md_urange_t rr = md_system_residue_atom_range(&sys, r);
+                size_t i = rr.beg;
+                const uint32_t at = (uint32_t)(key[h] - 1);
+                while (i < rr.end && (uint32_t)sys.atom.type_idx[i] != at) ++i;
+                const md_particle_kind_t pk = md_atom_particle_kind(&sys.atom, i);
+                const int z = md_atom_atomic_number(&sys.atom, i);
+                const bool bead = pk != MD_PARTICLE_ATOM && z == 0;
+                if (bead != (pass == 1)) continue;
+                const md_str_t rn = md_system_residue_name(&sys, r), an = md_atom_name(&sys.atom, i);
+                printf("  %-8.*s %-6.*s %-8s %3d %-8d %12llu%s\n", (int)rn.len, rn.ptr, (int)an.len, an.ptr,
+                       pk == MD_PARTICLE_ATOM ? "atom" : pk == MD_PARTICLE_BEAD ? "bead" : "virtual", z, (int)md_system_residue_kind(&sys, r),
+                       (unsigned long long)cnt[h], bead ? "" : "   <- not a bead");
+            }
+        }
+        free(key); free(cnt); free(res1);
     }
     if (plan) {      // md_render_mol's plan: its counts and the topology's size
         md_temp_scope_t temp = md_temp_begin();

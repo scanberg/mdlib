@@ -411,6 +411,47 @@ void mdi_infer_coarse_grained_bonds(md_array(bond_pair_t)* candidates, const md_
         }
         if (!biopolymer) {
             prev_last_bb = prev_also_bb = -1;
+            // Molecules of regular beads of no topology, not variants of one of the force field (whose beads are left
+            // unbonded, md_atom.c): the metabolites of a Bentopy model, beads by their names. Bentopy writes all copies
+            // of a molecule as one residue (miATP: ADN1 .. PO4C, ADN1 .. PO4C, ...): its copies are the shortest period
+            // of its bead names, up to 64 beads. Each copy one molecule, the beads within tree_cap of each other joined
+            // by their minimum spanning tree. Not a protein or an RNA renamed (Bentopy's pm01, rm: backbone and side
+            // chain beads, BB SC1, of a residue of whole chains).
+            const size_t n_res = range.end - range.beg;
+            if (!res && n_res > 1 && kind != MD_RESIDUE_KIND_LIPID) {
+                bool beads = true;
+                for (uint32_t i = range.beg; i < range.end && beads; ++i) {
+                    const md_str_t name = md_atom_name(&sys->atom, i);
+                    beads = md_atom_particle_kind(&sys->atom, i) == MD_PARTICLE_BEAD && md_atom_atomic_number(&sys->atom, i) == 0 &&
+                            !(name.len >= 2 && ((name.ptr[0] == 'B' && name.ptr[1] == 'B') || (name.ptr[0] == 'S' && name.ptr[1] == 'C')));
+                }
+                size_t period = 0;
+                for (size_t p = 2; beads && p <= MD_MIN(n_res, (size_t)64) && !period; ++p) {
+                    if (n_res % p) continue;
+                    bool same = true;
+                    for (size_t i = p; i < n_res && same; ++i) same = md_str_eq(md_atom_name(&sys->atom, range.beg + i), md_atom_name(&sys->atom, range.beg + i % p));
+                    if (same) period = p;
+                }
+                for (size_t i = 0; i < period; ++i) labels[i] = md_atom_name(&sys->atom, range.beg + i);
+                if (period && !mdi_martini_db_unknown_variant(md_system_residue_name(sys, ci), labels, period)) {
+                    const int n = (int)period;
+                    for (uint32_t c = range.beg; c < range.end; c += (uint32_t)period) {
+                        for (int k = 0; k < n; ++k) { tree[k] = (int)c + k; best[k] = FLT_MAX; parent[k] = -1; done[k] = false; }
+                        best[0] = 0.0f;
+                        for (int iter = 0; iter < n; ++iter) {
+                            int k = -1;
+                            for (int m = 0; m < n; ++m) if (!done[m] && (k == -1 || best[m] < best[k])) k = m;
+                            done[k] = true;
+                            if (parent[k] >= 0 && best[k] <= tree_cap) cg_push_bond(candidates, tree[parent[k]], tree[k], best[k], alloc);
+                            for (int m = 0; m < n; ++m) {
+                                if (done[m]) continue;
+                                const float d = cg_bead_distance(state, tree[k], tree[m]);
+                                if (d < best[m]) { best[m] = d; parent[m] = k; }
+                            }
+                        }
+                    }
+                }
+            }
             continue;
         }
         const bool  amino_acid = kind == MD_RESIDUE_KIND_AMINO_ACID;
