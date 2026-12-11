@@ -263,6 +263,26 @@ struct BatchData {
     uint    mol_work_offset;    // its first in bound_copies' work (a multiple of 64)
     uint    copy_mode;          // a copy's transform: COPY_NONE, COPY_COPIES, COPY_TRANSFORMS (its transforms are its copies)
     uint    _bpad;
+    uint    run_first;          // CAPSULES runs (md_render_runs_t): elements from this one on are copies of templates,
+    uint    run_count;          // ... of this many runs; 0: none
+    uint*   run_record;         // uint4 per run: y its first id, z its template (bits 0..30), w its base point
+    uint*   run_start;          // per run + 1: its first element less run_first
+    uint*   run_hint;           // per 64 elements + 1: the run of element 64 q
+    uint*   run_templates;      // uint4 per template: w its first entry
+    uint*   run_pairs;          // per entry: its points less the base, k0 | k1 << 16
+    uint*   run_ids;            // per entry: its id less the run's first (run_has_ids)
+    uint    run_has_ids;        // 1: run_ids given; 0: an entry's id is its place
+    uint    _rpad;
+    uint    pr_first;           // point runs (md_render_point_runs_t): points from this one on, to pr_end, are of runs
+    uint    pr_count;           // ... of this many; 0: none
+    uint*   pr_record;          // uint4 per run: x its first attribute, z its template (bits 0..30)
+    uint*   pr_start;           // per run + 1: its first point less pr_first
+    uint*   pr_hint;            // per 64 points + 1: the run of point 64 q
+    uint*   pr_templates;       // uint4 per template: z its first entry
+    uint*   pr_attrs;           // per entry: its attribute less the run's first
+    uint*   pr_types;           // per entry: its type (pr_has_types)
+    uint    pr_has_types;
+    uint    pr_end;
 };
 static const uint COPY_NONE = 0u, COPY_COPIES = 1u, COPY_TRANSFORMS = 2u;
 static const uint SM_POSITION = 1u, SM_VELOCITY = 2u, SM_RADIUS = 4u, SM_SPL_AXIS = 8u, SM_CAP_SIDE = 16u, SM_TRI_NORMAL = 32u;
@@ -697,8 +717,35 @@ float3 load_vel(Batch b, uint i) {
     return float3(md_half_to_float(w0 & 0xFFFFu), md_half_to_float(w0 >> 16), md_half_to_float(w1 & 0xFFFFu));
 }
 
+// ---- Point runs (md_render_point_runs_t): points of copies of templates ----
+bool in_point_runs(Batch b, uint pi) { return b.p->pr_count != 0u && pi >= b.p->pr_first && pi < b.p->pr_end; }
+uint pr_gate(Batch b, uint i) { return b.p->pr_count != 0u ? i : 0u; }
+
+// Point pi's run's record (in_point_runs) and its entry in the run's template
+uint2 point_run_entry(Batch b, uint pi, out uint4 rec) {
+    BatchData* p = b.p;
+    uint x = pi - p->pr_first;
+    uint q = x >> 6u;
+    uint lo = p->pr_hint[pr_gate(b, q)], hi = p->pr_hint[pr_gate(b, q + 1u)];
+    while (lo < hi) {
+        uint mid = (lo + hi + 1u) >> 1u;
+        if (p->pr_start[pr_gate(b, mid)] <= x) lo = mid; else hi = mid - 1u;
+    }
+    rec = loadAligned<16>((uint4*)p->pr_record + pr_gate(b, lo));
+    uint place = x - p->pr_start[pr_gate(b, lo)];
+    uint entry = loadAligned<16>((uint4*)p->pr_templates + pr_gate(b, rec.z & 0x7FFFFFFFu)).z + place;
+    return uint2(lo, entry);
+}
+
 uint attr_of(Batch b, uint pi) {
-    uint ai = ((b.flags & F_ATTR_INDEX) != 0u) ? b.attr_index[gated(b, F_ATTR_INDEX, pi)] : pi;
+    uint ai;
+    if (in_point_runs(b, pi)) {
+        uint4 rec;
+        uint2 re = point_run_entry(b, pi, rec);
+        ai = rec.x + b.p->pr_attrs[pr_gate(b, re.y)];
+    } else {
+        ai = ((b.flags & F_ATTR_INDEX) != 0u) ? b.attr_index[gated(b, F_ATTR_INDEX, pi)] : pi;
+    }
     if ((ATTR_OFFSETS & 1u) != 0u && (b.ao_ & 0x20u) != 0u) ai += b.p->attr_offset[b.ao_ >> 7];    // the instance's (with_inst)
     return ai;
 }
@@ -742,7 +789,7 @@ bool attr_visible(Batch b, uint a) {
 // Element e by its id (F_ID_VISIBLE0, 1): what it stands for shown
 bool id_visible(Batch b, uint e) {
     if ((b.flags & (F_ID_VISIBLE0 | F_ID_VISIBLE1)) == 0u) return true;
-    uint id = ((b.flags & F_ID) != 0u) ? b.id[gated(b, F_ID, e)] : e;
+    uint id = elem_id(b, e);
     uint pg = batch_pages(b);
     if ((b.flags & F_ID_VISIBLE0) != 0u && !paged_bit(b, F_ID_VISIBLE0, b.id_visible0, b.p->page_id_visible0, pg, 15u, 3u, id)) return false;
     if ((b.flags & F_ID_VISIBLE1) != 0u && !paged_bit(b, F_ID_VISIBLE1, b.id_visible1, b.p->page_id_visible1, pg, 20u, 4u, id)) return false;
@@ -785,12 +832,61 @@ uint compact_point(Batch b, uint e, uint k) {
     return k == 0u ? a : a + uint(int(w) >> 16);
 }
 
+// ---- Runs (md_render_runs_t): copies of templates ----
+// Whether element e is of a run
+bool in_runs(Batch b, uint e) { return b.p->run_count != 0u && e >= b.p->run_first; }
+uint run_gate(Batch b, uint i) { return b.p->run_count != 0u ? i : 0u; }
+
+// The run of element e (in_runs) and e's place in it: from the hint of its 64,
+// the last run starting at or before it (runs of no elements share their
+// start with the next; the search lands past them)
+uint2 run_of(Batch b, uint e) {
+    BatchData* p = b.p;
+    uint x = e - p->run_first;
+    uint q = x >> 6u;
+    uint lo = p->run_hint[run_gate(b, q)], hi = p->run_hint[run_gate(b, q + 1u)];
+    while (lo < hi) {
+        uint mid = (lo + hi + 1u) >> 1u;
+        if (p->run_start[run_gate(b, mid)] <= x) lo = mid; else hi = mid - 1u;
+    }
+    return uint2(lo, x - p->run_start[run_gate(b, lo)]);
+}
+
+// A run's record, and the entry of a place in its template
+uint4 run_record(Batch b, uint r) { return loadAligned<16>((uint4*)b.p->run_record + run_gate(b, r)); }
+uint run_entry(Batch b, uint4 rec, uint place) {
+    return loadAligned<16>((uint4*)b.p->run_templates + run_gate(b, rec.z & 0x7FFFFFFFu)).w + place;
+}
+
+// Both points of element e of a run
+uint2 run_pair(Batch b, uint e) {
+    uint2 rl = run_of(b, e);
+    uint4 rec = run_record(b, rl.x);
+    uint w = b.p->run_pairs[run_gate(b, run_entry(b, rec, rl.y))];
+    return uint2(rec.w + (w & 0xFFFFu), rec.w + (w >> 16u));
+}
+
+// The id of element e of a run: its run's first plus its entry's (or its place)
+uint run_id(Batch b, uint e) {
+    uint2 rl = run_of(b, e);
+    uint4 rec = run_record(b, rl.x);
+    uint has = b.p->run_has_ids;
+    return rec.y + (has != 0u ? b.p->run_ids[has != 0u ? run_gate(b, run_entry(b, rec, rl.y)) : 0u] : rl.y);
+}
+
+// The id of element e: of its run, else its batch's (`id`), else e
+uint elem_id(Batch b, uint e) {
+    if (in_runs(b, e)) return run_id(b, e);
+    return ((b.flags & F_ID) != 0u) ? b.id[gated(b, F_ID, e)] : e;
+}
+
 // Both points of capsule e: of a compact index one base and one word (or its
 // run's pair), where point_of(b, e, 0u, 2u) and point_of(b, e, 1u, 2u) would read
 // them twice
 uint2 capsule_pair(Batch b, uint e) {
     uint2 v;
-    if ((b.flags & F_INDEX) == 0u) v = uint2(2u * e, 2u * e + 1u);
+    if (in_runs(b, e)) v = run_pair(b, e);
+    else if ((b.flags & F_INDEX) == 0u) v = uint2(2u * e, 2u * e + 1u);
     else if ((b.flags & F_INDEX16) != 0u) {
         uint base = b.index_base[gated(b, F_INDEX16, e >> 6u)];
         if ((base & 0x80000000u) != 0u) {
@@ -809,6 +905,11 @@ uint2 capsule_pair(Batch b, uint e) {
 // Point k (0 or 1) of element e with `per` points per element
 uint point_of(Batch b, uint e, uint k, uint per) {
     uint i = e * per + k;
+    if (b.kind == KIND_CAPSULES && in_runs(b, e)) {
+        uint2 pr = run_pair(b, e);
+        uint w = k == 0u ? pr.x : pr.y;
+        return ((b.flags & F_INDEX_MAP) != 0u) ? b.index_map[gated(b, F_INDEX_MAP, w)] : w;
+    }
     uint v = ((b.flags & F_INDEX) == 0u) ? i
            : (b.kind == KIND_CAPSULES && (b.flags & F_INDEX16) != 0u) ? compact_point(b, e, k)
            : b.index[gated(b, F_INDEX, i)];
@@ -833,9 +934,16 @@ Mat load_transform(float4* t, uint inst) {
 // raster 80 -> 96).
 float point_radius(Batch b, uint pi) {
     if ((b.flags & F_RADIUS) == 0u) return 0.0;
-    float v = b.radius[gated(b, F_RADIUS, pi) * (b.rad_stride >> 2)];
-    if ((b.flags & F_RADIUS_TABLE) == 0u) return v;
-    uint t = asuint(v);
+    uint t;
+    if ((b.flags & F_RADIUS_TABLE) != 0u && b.p->pr_has_types != 0u && in_point_runs(b, pi)) {
+        uint4 rec;
+        uint2 re = point_run_entry(b, pi, rec);
+        t = b.p->pr_types[pr_gate(b, re.y)];          // its template's
+    } else {
+        float v = b.radius[gated(b, F_RADIUS, pi) * (b.rad_stride >> 2)];
+        if ((b.flags & F_RADIUS_TABLE) == 0u) return v;
+        t = asuint(v);
+    }
     return t < b.radius_table_count ? b.radius_table[t < b.radius_table_count ? t : 0u] : 0.0;
 }
 
@@ -6442,7 +6550,7 @@ Hit eval_hit<let SPL : int>(ViewData v, BatchData* batches, uint2 idv, float2 pi
     h.instance = ie.x;
     h.element  = ie.y;
     b = with_inst(b, h.instance);
-    h.id       = ((b.flags & F_ID) != 0u) ? b.id[gated(b, F_ID, h.element)] : h.element;
+    h.id       = elem_id(b, h.element);
     h.attr     = 0xFFFFFFFFu;
     if (b.kind == KIND_EXTERNAL) return h;
 

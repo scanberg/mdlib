@@ -62,32 +62,42 @@ typedef struct topo_layout_t {
 
 /* The small tables, as offsets from small_tables */
 typedef struct small_layout_t {
-    uint64_t kinds, kind_atom, kind_type, kind_bond_local, recs0, recs1, mixed_pos, mixed_atoms, size;
+    uint64_t kinds, kind_atom, kind_type, kind_bond_local, kind_bond_id, recs0, recs1, run_start, run_hint, pt_start, pt_hint, mixed_pos, mixed_atoms, size;
 } small_layout_t;
 
 /* The kinds of small molecule: per kind its atom and bond counts and where
    its entries start (uint4), then per atom of a kind its atom less the
    molecule's first and its particle type (the regroup's write fills the
    points' types from those, in order), and per bond its atoms' places in the
-   molecule (k0 | k1 << 16; a molecule's bonds sorted by that). A box of
-   water is one kind or a few. Not the bonds' ids: inferred bonds are in no order a kind could
-   share (tryptophan-md.gro's 2156 molecules were 339 kinds with them). Then
-   the molecules' records (uint4: first atom, first bond's place in the
-   small bonds of the last grouping, kind with bit 31 for one with mixed
-   bonds, first point), in cluster order, twice: the last grouping's and the
-   next (the regroups' parity says which is which). A regroup reads the
-   bonds' ids from the last grouping's (copied aside first). Then the mixed
-   bonds: those that touch a small molecule without being within one (their
-   place in the bond arrays, and their atoms), rewritten by every regroup. */
-static small_layout_t small_layout(uint32_t n_mol, uint32_t n_kinds, uint32_t n_katoms, uint32_t n_kbonds, uint32_t n_mixed) {
+   molecule (k0 | k1 << 16; a molecule's bonds sorted by that) and its id
+   less the molecule's least (with compact bonds, md_bond_data_t, alike for
+   every copy of a molecule; else a molecule whose ids run otherwise is a
+   kind of its own). A box of water is one kind or a few. The kinds are the
+   templates of the small bonds' runs (md_render_runs_t). Then the
+   molecules' records (uint4: first atom, its bonds' least id, kind with bit
+   31 for one with mixed bonds, first point), in cluster order: the runs'
+   records; and the regroup's output, copied back over them. Then the runs'
+   starts (per molecule + 1, its first bond among the small bonds) and
+   hints (per 64 small bonds + 1), written by the regroup with the records;
+   and the same of their points (md_render_point_runs_t: its first point
+   among the small ones; per 64 small points the run of the first).
+   Then the mixed bonds: those that touch a small molecule without being
+   within one (their place in the bond arrays, and their atoms), rewritten by
+   every regroup. */
+static small_layout_t small_layout(uint32_t n_mol, uint32_t n_kinds, uint32_t n_katoms, uint32_t n_kbonds, uint32_t n_sbonds, uint32_t n_satoms, uint32_t n_mixed) {
     small_layout_t L;
     uint64_t o = 0;
     L.kinds           = o; o = align256(o + (uint64_t)n_kinds * 16u);
     L.kind_atom       = o; o = align256(o + (uint64_t)n_katoms * 4u);
     L.kind_type       = o; o = align256(o + (uint64_t)n_katoms * 4u);
     L.kind_bond_local = o; o = align256(o + (uint64_t)n_kbonds * 4u);
+    L.kind_bond_id    = o; o = align256(o + (uint64_t)n_kbonds * 4u);
     L.recs0           = o; o = align256(o + (uint64_t)n_mol * 16u);
     L.recs1           = o; o = align256(o + (uint64_t)n_mol * 16u);
+    L.run_start       = o; o = align256(o + ((uint64_t)n_mol + 1u) * 4u);
+    L.run_hint        = o; o = align256(o + ((uint64_t)(n_sbonds + 63u) / 64u + 1u) * 4u);
+    L.pt_start        = o; o = align256(o + ((uint64_t)n_mol + 1u) * 4u);
+    L.pt_hint         = o; o = align256(o + ((uint64_t)(n_satoms + 63u) / 64u + 1u) * 4u);
     L.mixed_pos       = o; o = align256(o + (uint64_t)n_mixed * 4u);
     L.mixed_atoms     = o; o = align256(o + (uint64_t)n_mixed * 8u);
     L.size = o;
@@ -447,8 +457,8 @@ static uint32_t kind_hash(const uint32_t* atoms, uint32_t na, const md_particle_
 /* The per-frame block (scratch of the update) */
 #define SCAN_BLOCK 1024u
 typedef struct dyn_layout_t {
-    uint64_t points, atom_point, velocity, src_point, params, cell, mol_slot, ids_old, cnt, sums, bb_axis, bb_flip, na_axis, ord_side, prt_side, lip_axis, size, size_velocity;
-    uint32_t scan_n, scan_blocks;
+    uint64_t points, atom_point, velocity, src_point, params, cell, mol_slot, cnt, sums, run_sums, bb_axis, bb_flip, na_axis, ord_side, prt_side, lip_axis, size, size_velocity;
+    uint32_t scan_n, scan_blocks, run_blocks;
 } dyn_layout_t;
 
 /* The points in cluster order, what is drawn: float4 (position, w),
@@ -470,15 +480,16 @@ static dyn_layout_t dyn_layout(uint32_t n_sys, uint32_t n_atoms, uint32_t n_smal
     dyn_layout_t L;
     L.scan_n      = cells + 1;
     L.scan_blocks = (L.scan_n + SCAN_BLOCK - 1) / SCAN_BLOCK;
+    L.run_blocks  = n_mol ? (n_mol + SCAN_BLOCK - 1) / SCAN_BLOCK : 0;   /* the runs' starts: a scan over the molecules */
     uint64_t o = 0;
     L.points   = o; o = align256(o + ((uint64_t)n_atoms + n_der + n_lod) * 16u);
     L.atom_point = o; o = align256(o + (uint64_t)n_sys * 4u);   /* each atom's point (the pairs' index map) */
     L.params   = o; o = align256(o + 16u * 4u);
     L.cell     = o; o = align256(o + 32u * 4u);        /* the positions' cell, as a frame's words */
     L.mol_slot = o; o = align256(o + (uint64_t)n_mol * 16u);
-    L.ids_old  = o; o = align256(o + (uint64_t)n_sbonds * 4u);   /* the regroup's: the small bonds' ids before it */
     L.cnt      = o; o = align256(o + (uint64_t)L.scan_n * 16u);
     L.sums     = o; o = align256(o + (uint64_t)L.scan_blocks * 16u);
+    L.run_sums = o; o = align256(o + (uint64_t)L.run_blocks * 4u);
     L.bb_axis  = o; o = align256(o + (uint64_t)n_cp * 16u);
     L.bb_flip  = o; o = align256(o + ((uint64_t)n_cp + 1u) * 4u);
     L.na_axis  = o; o = align256(o + (uint64_t)n_na * 16u);
@@ -1928,10 +1939,12 @@ bool md_render_mol_plan(md_render_mol_plan_t* out, const md_system_t* sys, const
     uint32_t* katom   = md_temp_alloc(temp, ((size_t)small_atoms + 1) * 4u);
     uint32_t* ktype   = md_temp_alloc(temp, ((size_t)small_atoms + 1) * 4u);
     uint32_t* kblocal = md_temp_alloc(temp, ((size_t)small_bonds + 1) * 4u);
+    uint32_t* kbid    = md_temp_alloc(temp, ((size_t)small_bonds + 1) * 4u);
+    uint32_t* sm_idb  = md_temp_alloc(temp, ((size_t)small_mols + 1) * 4u);    /* each one's bonds' least id */
     uint32_t  hsize   = 16;
     while (hsize < 2u * small_mols) hsize <<= 1;
     uint32_t* htab    = md_temp_alloc_zero(temp, (size_t)hsize * 4u);
-    if (!kind_of || !kinfo || !katom || !ktype || !kblocal || !htab) return false;
+    if (!kind_of || !kinfo || !katom || !ktype || !kblocal || !kbid || !sm_idb || !htab) return false;
     const md_particle_type_idx_t* tidx = sys->atom.type_idx;
     #define TYPE_OF(a) (tidx ? (uint32_t)tidx[a] : 0u)
     uint32_t n_kinds = 0, n_katoms = 0, n_kbonds = 0;
@@ -1940,7 +1953,14 @@ bool md_render_mol_plan(md_render_mol_plan_t* out, const md_system_t* sys, const
         const uint32_t  na = sm_aoff[k + 1] - sm_aoff[k];
         const uint32_t* bl = sm_blocal + sm_boff[k];
         const uint32_t  nbk = sm_boff[k + 1] - sm_boff[k];
-        uint32_t slot = kind_hash(at, na, tidx, bl, nbk) & (hsize - 1);
+        const uint32_t* bid = sm_bids + sm_boff[k];
+        uint32_t idb = UINT32_MAX;
+        for (uint32_t j = 0; j < nbk; ++j) idb = bid[j] < idb ? bid[j] : idb;
+        if (!nbk) idb = 0;
+        sm_idb[k] = idb;
+        uint32_t h = kind_hash(at, na, tidx, bl, nbk);
+        for (uint32_t j = 0; j < nbk; ++j) { h ^= bid[j] - idb; h *= 0x01000193u; h ^= h >> 15; }
+        uint32_t slot = h & (hsize - 1);
         uint32_t kind = UINT32_MAX;
         for (; htab[slot]; slot = (slot + 1) & (hsize - 1)) {
             const uint32_t c = htab[slot] - 1, *ki = kinfo + 4 * (size_t)c;
@@ -1948,7 +1968,7 @@ bool md_render_mol_plan(md_render_mol_plan_t* out, const md_system_t* sys, const
             bool same = true;
             for (uint32_t i = 1; same && i < na; ++i) same = katom[ki[2] + i] == at[i] - at[0];
             for (uint32_t i = 0; same && i < na; ++i) same = ktype[ki[2] + i] == TYPE_OF(at[i]);
-            for (uint32_t j = 0; same && j < nbk; ++j) same = kblocal[ki[3] + j] == bl[j];
+            for (uint32_t j = 0; same && j < nbk; ++j) same = kblocal[ki[3] + j] == bl[j] && kbid[ki[3] + j] == bid[j] - idb;
             if (same) { kind = c; break; }
         }
         if (kind == UINT32_MAX) {
@@ -1957,7 +1977,7 @@ bool md_render_mol_plan(md_render_mol_plan_t* out, const md_system_t* sys, const
             uint32_t* ki = kinfo + 4 * (size_t)kind;
             ki[0] = na; ki[1] = nbk; ki[2] = n_katoms; ki[3] = n_kbonds;
             for (uint32_t i = 0; i < na; ++i) { ktype[n_katoms] = TYPE_OF(at[i]); katom[n_katoms++] = at[i] - at[0]; }
-            for (uint32_t j = 0; j < nbk; ++j) kblocal[n_kbonds++] = bl[j];
+            for (uint32_t j = 0; j < nbk; ++j) { kbid[n_kbonds] = bid[j] - idb; kblocal[n_kbonds++] = bl[j]; }
         }
         kind_of[k] = kind;
     }
@@ -1975,6 +1995,13 @@ bool md_render_mol_plan(md_render_mol_plan_t* out, const md_system_t* sys, const
        base point and a word per bond (its first point less the base, its second less its first), or the run's pairs
        whole past the words (an escape) where they do not fit or the regroups rewrite them: the small molecules'
        bonds (the covalent kind's tail, its runs the last and in order) and the mixed bonds */
+    /* The words of each kind: the small molecules' bonds (runs) have none */
+    uint32_t bw_off[MD_RENDER_MOL_BOND_KIND_COUNT + 1];
+    for (uint32_t c = 0; c <= MD_RENDER_MOL_BOND_KIND_COUNT; ++c) {
+        bw_off[c] = T->bond_kind_offset[c] - (c > COVALENT ? small_bonds : 0);
+        T->bond_word_offset[c] = bw_off[c];
+    }
+    const uint32_t nbw = nb - small_bonds;                          /* the words held */
     uint32_t* bp_pt  = md_temp_alloc(temp, ((size_t)nb + 1) * 8u);     /* the two points, in bond order */
     uint8_t*  bp_dyn = md_temp_alloc_zero(temp, (size_t)nb + 1);       /* rewritten by the regroups */
     uint32_t  bp_run_off[MD_RENDER_MOL_BOND_KIND_COUNT + 1];
@@ -1989,24 +2016,17 @@ bool md_render_mol_plan(md_render_mol_plan_t* out, const md_system_t* sys, const
                 bp_dyn[beg + j] = (mol_of[a] >= 0 && small[mol_of[a]]) || (mol_of[b] >= 0 && small[mol_of[b]]);
             }
         }
-        for (uint32_t k = 0; k < small_bonds; ++k) {
-            const uint32_t i = sm_bids[k];
-            bp_pt[2 * (static_bonds0 + k) + 0] = inv[sys->bond.explicit_pairs[i].idx[0]];
-            bp_pt[2 * (static_bonds0 + k) + 1] = inv[sys->bond.explicit_pairs[i].idx[1]];
-            bp_dyn[static_bonds0 + k] = 1;
-        }
         uint32_t runs = 0;
         for (uint32_t c = 0; c < MD_RENDER_MOL_BOND_KIND_COUNT; ++c) {
             bp_run_off[c] = runs;
-            runs += (bonds_of_kind[c] + 63u) / 64u;
+            runs += (bonds_of_kind[c] - (c == COVALENT ? small_bonds : 0) + 63u) / 64u;
         }
         bp_run_off[MD_RENDER_MOL_BOND_KIND_COUNT] = runs;
     }
     uint32_t* bp_base = md_temp_alloc(temp, ((size_t)bp_run_off[MD_RENDER_MOL_BOND_KIND_COUNT] + 1) * 4u);
-    uint32_t  bp_esc  = 0;          /* escapes: their pairs at word bond_count + 128 k of bond_pairs, k in run order */
-    uint32_t  bp_tail_word = 0, bp_tail_first = 0;
+    uint32_t  bp_esc  = 0;          /* escapes: their pairs at word nbw + 128 k of bond_pairs, k in run order */
     for (uint32_t c = 0; c < MD_RENDER_MOL_BOND_KIND_COUNT; ++c) {
-        const uint32_t beg = T->bond_kind_offset[c], cnt = bonds_of_kind[c];
+        const uint32_t beg = T->bond_kind_offset[c], cnt = bonds_of_kind[c] - (c == COVALENT ? small_bonds : 0);
         for (uint32_t r = 0; r * 64u < cnt; ++r) {
             const uint32_t e0 = beg + 64u * r, e1 = beg + (cnt - 64u * r < 64u ? cnt : 64u * r + 64u);
             uint32_t lo = UINT32_MAX, hi = 0;
@@ -2019,22 +2039,16 @@ bool md_render_mol_plan(md_render_mol_plan_t* out, const md_system_t* sys, const
             }
             fits = fits && hi - lo <= 0xFFFFu;
             if (fits) { bp_base[bp_run_off[c] + r] = lo; continue; }
-            if (c == COVALENT && small_bonds && e1 > static_bonds0 && !bp_tail_word) {
-                bp_tail_word  = nb + 128u * bp_esc;      /* the small bonds' first run's pairs */
-                bp_tail_first = e0;
-            }
-            bp_base[bp_run_off[c] + r] = 0x80000000u | (nb + 128u * bp_esc - beg);   /* words from the kind's first */
+            bp_base[bp_run_off[c] + r] = 0x80000000u | (nbw + 128u * bp_esc - bw_off[c]);   /* words from the kind's first */
             bp_esc++;
         }
     }
-    T->small_bond_word  = bp_tail_word;
-    T->small_bond_first = bp_tail_first;
     for (uint32_t c = 0; c <= MD_RENDER_MOL_BOND_KIND_COUNT; ++c) T->bond_run_offset[c] = bp_run_off[c];
     T->bond_escape_runs = bp_esc;
 
     /* Layout of the block */
     topo_layout_t L;
-    small_layout_t SL = small_layout(small_mols, n_kinds, n_katoms, n_kbonds, n_mixed);
+    small_layout_t SL = small_layout(small_mols, n_kinds, n_katoms, n_kbonds, small_bonds, small_atoms, n_mixed);
     T->kind_count      = n_kinds;
     T->kind_atom_count = n_katoms;
     T->kind_bond_count = n_kbonds;
@@ -2049,9 +2063,9 @@ bool md_render_mol_plan(md_render_mol_plan_t* out, const md_system_t* sys, const
     const uint32_t rwords = (n + 31) / 32;
     L.resident            = res ? o : 0; o = res ? align256(o + (uint64_t)rwords * 8u) : o;
     L.atom_cluster_offset = o; o = align256(o + (uint64_t)(T->atom_cluster_count + 1) * 4u);
-    L.bond_pairs          = o; o = align256(o + ((uint64_t)nb + 128u * (uint64_t)bp_esc) * 4u);
+    L.bond_pairs          = o; o = align256(o + ((uint64_t)nbw + 128u * (uint64_t)bp_esc) * 4u);
     L.bond_base           = o; o = align256(o + ((uint64_t)bp_run_off[MD_RENDER_MOL_BOND_KIND_COUNT] + 1) * 4u);
-    L.bond_ids            = o; o = align256(o + (uint64_t)nb * 4u);
+    L.bond_ids            = o; o = align256(o + (uint64_t)nbw * 4u);
     for (uint32_t c = 0; c < MD_RENDER_MOL_BOND_KIND_COUNT; ++c) L.bond_cluster_offset[c] = o + (uint64_t)boff_base[c] * 4u;
     o = align256(o + (uint64_t)nboff * 4u);
     L.backbone_index      = o; o = align256(o + (uint64_t)n_cp * 4u);
@@ -2134,18 +2148,19 @@ bool md_render_mol_plan(md_render_mol_plan_t* out, const md_system_t* sys, const
         uint32_t  nm    = 0;
         memcpy(img + L.bond_base, bp_base, (size_t)bp_run_off[MD_RENDER_MOL_BOND_KIND_COUNT] * 4u);
         /* where bond e's points are: an escape's pair, else its word from its run's base */
-        #define BP_WORD(c, e) ((bp_base[bp_run_off[c] + ((e) - T->bond_kind_offset[c]) / 64u] & 0x7FFFFFFFu) + T->bond_kind_offset[c] + 2u * (((e) - T->bond_kind_offset[c]) & 63u))
+        #define BP_WORD(c, e) ((bp_base[bp_run_off[c] + ((e) - T->bond_kind_offset[c]) / 64u] & 0x7FFFFFFFu) + bw_off[c] + 2u * (((e) - T->bond_kind_offset[c]) & 63u))
         for (uint32_t c = 0; c < MD_RENDER_MOL_BOND_KIND_COUNT; ++c) {
-            const uint32_t beg = T->bond_kind_offset[c];
-            for (uint32_t e = beg; e < beg + bonds_of_kind[c]; ++e) {
+            const uint32_t beg = T->bond_kind_offset[c], held = bonds_of_kind[c] - (c == COVALENT ? small_bonds : 0);
+            for (uint32_t e = beg; e < beg + held; ++e) {
                 const uint32_t base = bp_base[bp_run_off[c] + (e - beg) / 64u], a = bp_pt[2 * e], b = bp_pt[2 * e + 1];
+                const uint32_t we = bw_off[c] + (e - beg);
                 if (base & 0x80000000u) {
                     const uint32_t w = BP_WORD(c, e);
-                    words[e] = 0;
+                    words[we] = 0;
                     words[w] = a;
                     words[w + 1] = b;
                 } else {
-                    words[e] = (a - base) | (((b - a) & 0xFFFFu) << 16);
+                    words[we] = (a - base) | (((b - a) & 0xFFFFu) << 16);
                 }
             }
         }
@@ -2155,7 +2170,7 @@ bool md_render_mol_plan(md_render_mol_plan_t* out, const md_system_t* sys, const
             for (uint32_t j = 0; j < n_static; ++j) {
                 uint32_t i = sorted[beg + j];
                 uint32_t a = BA(i), b = BB(i);
-                ids[beg + j] = kept[i];
+                ids[bw_off[c] + j] = kept[i];
                 if ((mol_of[a] >= 0 && small[mol_of[a]]) || (mol_of[b] >= 0 && small[mol_of[b]])) {
                     mixed_pos[nm] = BP_WORD(c, beg + j);     /* its pair's first word (sol_mixed) */
                     mixed_atoms[2 * nm + 0] = a;
@@ -2163,11 +2178,6 @@ bool md_render_mol_plan(md_render_mol_plan_t* out, const md_system_t* sys, const
                     nm++;
                 }
             }
-        }
-        /* the small molecules' bonds, in the initial grouping: molecule order */
-        for (uint32_t k = 0; k < small_bonds; ++k) {
-            uint32_t i = sm_bids[k];         /* an index in sys->bond */
-            ids[static_bonds0 + k] = i;
         }
         #undef BP_WORD
     }
@@ -2217,15 +2227,30 @@ bool md_render_mol_plan(md_render_mol_plan_t* out, const md_system_t* sys, const
         memcpy(st + SL.kind_atom,       katom,   (size_t)n_katoms * 4u);
         memcpy(st + SL.kind_type,       ktype,   (size_t)n_katoms * 4u);
         memcpy(st + SL.kind_bond_local, kblocal, (size_t)n_kbonds * 4u);
-        /* the records in the initial grouping: molecule order (recs1 is the
-           first regroup's output) */
-        uint32_t* rec = (uint32_t*)(st + SL.recs0);
+        memcpy(st + SL.kind_bond_id,    kbid,    (size_t)n_kbonds * 4u);
+        /* the records and runs in the initial grouping: molecule order (recs1 is
+           the regroups' output) */
+        uint32_t* rec   = (uint32_t*)(st + SL.recs0);
+        uint32_t* start = (uint32_t*)(st + SL.run_start);
+        uint32_t* hint  = (uint32_t*)(st + SL.run_hint);
         for (uint32_t k = 0; k < small_mols; ++k) {
             rec[4 * (size_t)k + 0] = sm_atoms[sm_aoff[k]];
-            rec[4 * (size_t)k + 1] = sm_boff[k];      /* its bonds' place among the small ones: molecule order too */
+            rec[4 * (size_t)k + 1] = sm_idb[k];
             rec[4 * (size_t)k + 2] = kind_of[k] | (sm_mixed[k] ? 0x80000000u : 0u);
             rec[4 * (size_t)k + 3] = static_atoms + sm_aoff[k];
+            start[k] = sm_boff[k];
+            for (uint32_t q = (sm_boff[k] + 63u) / 64u; 64u * q < sm_boff[k + 1]; ++q) hint[q] = k;
         }
+        start[small_mols] = small_bonds;
+        hint[(small_bonds + 63u) / 64u] = small_mols ? small_mols - 1u : 0u;
+        uint32_t* pstart = (uint32_t*)(st + SL.pt_start);
+        uint32_t* phint  = (uint32_t*)(st + SL.pt_hint);
+        for (uint32_t k = 0; k < small_mols; ++k) {
+            pstart[k] = sm_aoff[k];
+            for (uint32_t q = (sm_aoff[k] + 63u) / 64u; 64u * q < sm_aoff[k + 1]; ++q) phint[q] = k;
+        }
+        pstart[small_mols] = small_atoms;
+        phint[(small_atoms + 63u) / 64u] = small_mols ? small_mols - 1u : 0u;
     }
 
     T->size                = L.size;
@@ -2538,7 +2563,7 @@ bool md_render_mol_bonds_write(md_gpu_stream_t s, md_render_mol_bonds_t* out, co
 
 struct md_render_mol {
     md_allocator_i* alloc;
-    md_gpu_kernel_t k_clear, k_bounds, k_dims, k_count, k_scan, k_write, k_offsets, k_mixed, k_gather, k_velocity, k_atom_point;
+    md_gpu_kernel_t k_clear, k_bounds, k_dims, k_count, k_scan, k_write, k_run_scan, k_place, k_offsets, k_mixed, k_gather, k_velocity, k_atom_point;
     md_gpu_kernel_t k_fr_gather[3], k_fr_reorder, k_fr_permute;     /* gather: 1, 2, 4 frames */
     md_gpu_kernel_t k_bb_support, k_bb_orient, k_bb_profile;        /* the cartoon */
     md_gpu_kernel_t k_na_axis;                                       /* the nucleic band */
@@ -2553,8 +2578,8 @@ struct md_render_mol {
 typedef struct gpu_mol_args_t {
     md_gpu_addr_t position, velocity, radius_override, points, vel_out;
     md_gpu_addr_t params, mol_slot, cnt, sums, types, type_radius;
-    md_gpu_addr_t kinds, kind_atom, kind_type, kind_bond_local, ids_old, recs0, recs1, mixed_pos, mixed_atoms;
-    md_gpu_addr_t atom_order, mixed_point, atom_cluster_offset, bond_pairs, bond_ids, bond_cluster_offset;
+    md_gpu_addr_t kinds, kind_atom, kind_type, kind_bond_local, run_start, recs0, recs1, mixed_pos, mixed_atoms;
+    md_gpu_addr_t atom_order, mixed_point, atom_cluster_offset, bond_pairs, run_hint, bond_cluster_offset;
     md_gpu_addr_t frame[4], fpar[4], qsrc, qdst, qpar, src_point, resident, regroups;
     md_gpu_addr_t bb_index, bb_segment, bb_carbonyl, bb_chain, bb_axis, bb_flip, bb_ss, bb_out;
     md_gpu_addr_t na_index, na_face, na_axis;
@@ -2571,12 +2596,13 @@ typedef struct gpu_mol_args_t {
     uint32_t dbg, na_count, der_count, der_cell, ord_count, prt_count, lip_count, lod_count;
     uint32_t vel_derive;
     float    vel_inv_dt;
-    uint32_t vel_instance, small_bond_word, small_bond_first, page_shift;
+    uint32_t vel_instance, _apad0, _apad1, page_shift;
     md_gpu_addr_t atom_point;
     md_gpu_addr_t page_table;
     uint32_t page_base, has_pages;
+    md_gpu_addr_t pt_start, pt_hint;
 } gpu_mol_args_t;
-_Static_assert(sizeof(gpu_mol_args_t) == 67 * 8 + 56 * 4, "gpu_mol_args_t mirrors Args");
+_Static_assert(sizeof(gpu_mol_args_t) == 69 * 8 + 56 * 4, "gpu_mol_args_t mirrors Args");
 
 /* The bench's probes of the regroup's write (not in the header): what it
    leaves out (see Args.dbg in the shader: the atoms' order, the bonds; never
@@ -2600,6 +2626,8 @@ md_render_mol_ctx_t md_render_mol_create(md_gpu_device_t device, md_allocator_i*
     kd = md_shader_md_render_mol_sol_scan_kernel();    r->k_scan    = md_gpu_kernel_create(device, &kd);
     kd = md_shader_md_render_mol_sol_write_kernel();   r->k_write   = md_gpu_kernel_create(device, &kd);
     kd = md_shader_md_render_mol_sol_offsets_kernel(); r->k_offsets = md_gpu_kernel_create(device, &kd);
+    kd = md_shader_md_render_mol_sol_run_scan_kernel(); r->k_run_scan = md_gpu_kernel_create(device, &kd);
+    kd = md_shader_md_render_mol_sol_place_kernel();    r->k_place   = md_gpu_kernel_create(device, &kd);
     kd = md_shader_md_render_mol_sol_mixed_kernel();   r->k_mixed   = md_gpu_kernel_create(device, &kd);
     kd = md_shader_md_render_mol_sol_gather_kernel();  r->k_gather  = md_gpu_kernel_create(device, &kd);
     kd = md_shader_md_render_mol_sol_velocity_kernel(); r->k_velocity = md_gpu_kernel_create(device, &kd);
@@ -2618,7 +2646,7 @@ md_render_mol_ctx_t md_render_mol_create(md_gpu_device_t device, md_allocator_i*
     kd = md_shader_md_render_mol_bond_sides_kernel();  r->k_bond_sides = md_gpu_kernel_create(device, &kd);
     kd = md_shader_md_render_mol_bond_partners_kernel(); r->k_bond_partners = md_gpu_kernel_create(device, &kd);
     kd = md_shader_md_render_mol_slab_axes_kernel();   r->k_slab_axes  = md_gpu_kernel_create(device, &kd);
-    if (!r->k_clear || !r->k_bounds || !r->k_dims || !r->k_count || !r->k_scan || !r->k_write || !r->k_offsets ||
+    if (!r->k_clear || !r->k_bounds || !r->k_dims || !r->k_count || !r->k_scan || !r->k_write || !r->k_offsets || !r->k_run_scan || !r->k_place ||
         !r->k_mixed || !r->k_gather || !r->k_velocity || !r->k_atom_point || !r->k_fr_gather[0] || !r->k_fr_gather[1] || !r->k_fr_gather[2] ||
         !r->k_fr_reorder || !r->k_fr_permute || !r->k_bb_support || !r->k_bb_orient || !r->k_bb_profile || !r->k_na_axis || !r->k_derive || !r->k_lod || !r->k_bond_sides || !r->k_bond_partners || !r->k_slab_axes) {
         MD_LOG_ERROR("md_render_mol: kernel creation failed: %s", md_gpu_last_error());
@@ -2630,7 +2658,7 @@ md_render_mol_ctx_t md_render_mol_create(md_gpu_device_t device, md_allocator_i*
 
 void md_render_mol_destroy(md_render_mol_ctx_t r) {
     if (!r) return;
-    md_gpu_kernel_t* k[] = { &r->k_clear, &r->k_bounds, &r->k_dims, &r->k_count, &r->k_scan, &r->k_write, &r->k_offsets,
+    md_gpu_kernel_t* k[] = { &r->k_clear, &r->k_bounds, &r->k_dims, &r->k_count, &r->k_scan, &r->k_write, &r->k_offsets, &r->k_run_scan, &r->k_place,
                              &r->k_mixed, &r->k_gather, &r->k_velocity, &r->k_atom_point, &r->k_fr_gather[0], &r->k_fr_gather[1], &r->k_fr_gather[2],
                              &r->k_fr_reorder, &r->k_fr_permute, &r->k_bb_support, &r->k_bb_orient, &r->k_bb_profile, &r->k_na_axis, &r->k_derive, &r->k_lod, &r->k_bond_sides, &r->k_bond_partners, &r->k_slab_axes };
     for (size_t i = 0; i < sizeof(k) / sizeof(k[0]); ++i) if (*k[i]) md_gpu_kernel_destroy(*k[i]);
@@ -2668,7 +2696,7 @@ static bool launch(md_gpu_stream_t s, md_gpu_kernel_t k, md_gpu_grid_t g, const 
 static void base_args(gpu_mol_args_t* a, const md_render_mol_topo_t* topo, md_gpu_addr_t dynamic) {
     const uint32_t cells = topo->grid_cells, n_mol = topo->small_molecule_count;
     const dyn_layout_t   D  = dyn_of(topo);
-    const small_layout_t SL = small_layout(n_mol, topo->kind_count, topo->kind_atom_count, topo->kind_bond_count, topo->mixed_bond_count);
+    const small_layout_t SL = small_layout(n_mol, topo->kind_count, topo->kind_atom_count, topo->kind_bond_count, topo->small_bond_count, topo->small_atom_count, topo->mixed_bond_count);
     memset(a, 0, sizeof(*a));
     a->dbg = g_write_dbg;
     if (dynamic) {
@@ -2676,7 +2704,6 @@ static void base_args(gpu_mol_args_t* a, const md_render_mol_topo_t* topo, md_gp
         a->vel_out        = dynamic + D.velocity;
         a->params         = dynamic + D.params;
         a->mol_slot       = dynamic + D.mol_slot;
-        a->ids_old        = dynamic + D.ids_old;
         a->cnt            = dynamic + D.cnt;
         a->sums           = dynamic + D.sums;
     }
@@ -2695,6 +2722,10 @@ static void base_args(gpu_mol_args_t* a, const md_render_mol_topo_t* topo, md_gp
         a->kind_bond_local = topo->small_tables + SL.kind_bond_local;
         a->recs0           = topo->small_tables + SL.recs0;
         a->recs1           = topo->small_tables + SL.recs1;
+        a->run_start       = topo->small_tables + SL.run_start;
+        a->run_hint        = topo->small_tables + SL.run_hint;
+        a->pt_start        = topo->small_tables + SL.pt_start;
+        a->pt_hint         = topo->small_tables + SL.pt_hint;
         a->mixed_pos       = topo->small_tables + SL.mixed_pos;
         a->mixed_atoms     = topo->small_tables + SL.mixed_atoms;
     }
@@ -2702,7 +2733,6 @@ static void base_args(gpu_mol_args_t* a, const md_render_mol_topo_t* topo, md_gp
     a->mixed_point         = topo->mixed_point;
     a->atom_cluster_offset = topo->atom_cluster_offset;
     a->bond_pairs          = topo->bond_pairs;      /* the covalent bonds are first: they start at 0 */
-    a->bond_ids            = topo->bond_ids;
     a->bond_cluster_offset = topo->bond_cluster_offset[COVALENT];
     a->n_mol               = n_mol;
     a->cells               = cells;
@@ -2713,8 +2743,6 @@ static void base_args(gpu_mol_args_t* a, const md_render_mol_topo_t* topo, md_gp
     a->static_bonds        = (topo->bond_kind_offset[COVALENT + 1] - topo->bond_kind_offset[COVALENT]) - topo->small_bond_count;
     a->static_bond_clusters= a->has_bonds ? topo->bond_cluster_count[COVALENT] - cells : 0;
     a->mixed_count         = topo->mixed_bond_count;
-    a->small_bond_word     = topo->small_bond_word;
-    a->small_bond_first    = topo->small_bond_first;
     a->n                   = D.scan_n;
     a->bb_index            = topo->backbone_index;
     a->bb_segment          = topo->backbone_segment;
@@ -2768,14 +2796,35 @@ static bool run_regroup(md_render_mol_ctx_t r, md_gpu_stream_t s, gpu_mol_args_t
         a->mode = 2;
         ok = ok && launch(s, r->k_scan, md_gpu_grid(D.scan_blocks, 1, 1), a, hook, user, "scan add");
     }
-    /* the small bonds' ids of the last grouping, where the write reads them
-       while it rewrites the tail they come from */
-    const uint64_t ids_tail = (uint64_t)a->static_bonds * 4u, ids_bytes = (uint64_t)topo->small_bond_count * 4u;
-    if (ids_bytes) {
-        ok = ok && md_gpu_copy(s, a->ids_old, topo->bond_ids + ids_tail, (size_t)ids_bytes);
-        if (ok && hook) hook(user, "ids");
-    }
     ok = ok && launch(s, r->k_write,   groups_for(n_mol, 64), a, hook, user, "write");
+    /* the records in the new order back where they are read (the runs', md_render's), for the next regroup too */
+    ok = ok && md_gpu_copy(s, a->recs0, a->recs1, (size_t)n_mol * 16u);
+    if (ok && hook) hook(user, "records");
+    {
+        /* the runs' starts: the write left each molecule's points and bonds at its slot; their exclusive prefix in slot
+           order (each cell's own counted apart would not follow its molecules' order: separate atomics). Then each
+           molecule placed at its first point (sol_place): its atoms' points, its record's, the hints. */
+        const uint32_t n_saved = a->n, blocks = D.run_blocks;
+        const md_gpu_addr_t sums_saved = a->sums, bonds_start = a->run_start;
+        a->n = n_mol;
+        a->sums = a->sums - D.sums + D.run_sums;       /* the same block */
+        for (int k = 0; k < 2; ++k) {
+            if (k == 1 && !topo->small_bond_count) break;
+            a->run_start = k == 0 ? a->pt_start : bonds_start;      /* the scan's array */
+            a->mode = 0;
+            ok = ok && launch(s, r->k_run_scan, md_gpu_grid(blocks, 1, 1), a, hook, user, "run scan");
+            if (blocks > 1) {
+                a->mode = 1;
+                ok = ok && launch(s, r->k_run_scan, md_gpu_grid(1, 1, 1), a, hook, user, "run scan sums");
+                a->mode = 2;
+                ok = ok && launch(s, r->k_run_scan, md_gpu_grid(blocks, 1, 1), a, hook, user, "run scan add");
+            }
+        }
+        a->run_start = bonds_start;
+        ok = ok && launch(s, r->k_place, groups_for(n_mol, 64), a, hook, user, "place");
+        a->n = n_saved;
+        a->sums = sums_saved;
+    }
     ok = ok && launch(s, r->k_offsets, groups_for(cells + 1, 64), a, hook, user, "offsets");
     if (topo->mixed_bond_count) ok = ok && launch(s, r->k_mixed, groups_for(topo->mixed_bond_count, 64), a, hook, user, "mixed");
     return ok;
@@ -3485,6 +3534,8 @@ static md_render_points_t atom_points(const md_render_mol_topo_t* topo, md_gpu_a
     p.visible[0]      = rep->visible;
     p.visible[1]      = atoms->visible;
     p.marks           = atoms->marks;
+    p.runs            = md_render_mol_point_runs(topo);   /* the small molecules' points: their kinds' atoms and types */
+    if (atoms->radius) p.runs.types = 0;                  /* the caller's radii are in w */
     return p;
 }
 
@@ -3497,6 +3548,11 @@ static void move_points(md_render_points_t* p, uint32_t first) {
     p->radius    += (md_gpu_addr_t)first * p->radius_stride;
     if (p->velocity) p->velocity += (md_gpu_addr_t)first * p->velocity_stride;
     p->attr_index += (md_gpu_addr_t)first * 4u;
+    md_render_point_runs_t* r = &p->runs;           /* whole, or none: a batch starting within them has none */
+    if (r->count) {
+        if (first <= r->first) r->first -= first;
+        else memset(r, 0, sizeof(*r));
+    }
 }
 
 static void put(md_render_batch_t* out, uint32_t cap, uint32_t* n, const md_render_batch_t* b) {
@@ -3926,9 +3982,11 @@ static uint32_t emit_batches(const md_render_mol_topo_t* topo, md_gpu_addr_t dyn
             md_render_batch_t b = kind_batch(&base, &style[c], stick_radius, dash_ends);
             b.key   = (rep->key << 8) | (MD_RENDER_MOL_PART_BONDS + c);
             b.count = end - beg;
-            b.index = topo->bond_pairs + (md_gpu_addr_t)beg * 4u;            /* compact: a word per bond */
+            const md_gpu_addr_t w0 = (md_gpu_addr_t)topo->bond_word_offset[c] * 4u;
+            b.index = topo->bond_pairs + w0;                                   /* compact: a word per bond */
             b.index_base = topo->bond_base + (md_gpu_addr_t)topo->bond_run_offset[c] * 4u;
-            b.id    = topo->bond_ids   + (md_gpu_addr_t)beg * 4u;
+            b.id    = topo->bond_ids + w0;
+            if (c == COVALENT) b.runs = md_render_mol_bond_runs(topo);   /* the small molecules' bonds */
             b.id_visible[0].data = c == COVALENT && orders ? topo->single_bonds : 0;
             b.id_visible[1].data = bond_visible;
             b.cluster_offset = topo->bond_cluster_offset[c];
@@ -4068,6 +4126,40 @@ static bool positions_periodic(const md_render_mol_atoms_t* atoms) {
    update's copy of the cell: itself the first halves of those across the
    boundary (and those not across it whole), a twin after all the batches
    the second halves (md_render_capsule_style_t.cell) */
+md_render_point_runs_t md_render_mol_point_runs(const md_render_mol_topo_t* topo) {
+    if (!topo || !topo->small_atom_count || !topo->small_tables) return (md_render_point_runs_t){0};
+    const small_layout_t SL = small_layout(topo->small_molecule_count, topo->kind_count, topo->kind_atom_count, topo->kind_bond_count,
+                                           topo->small_bond_count, topo->small_atom_count, topo->mixed_bond_count);
+    return (md_render_point_runs_t){
+        .first     = topo->point_count - topo->small_atom_count,
+        .count     = topo->small_molecule_count,
+        .points    = topo->small_atom_count,
+        .record    = topo->small_tables + SL.recs0,
+        .start     = topo->small_tables + SL.pt_start,
+        .hint      = topo->small_tables + SL.pt_hint,
+        .templates = topo->small_tables + SL.kinds,
+        .attrs     = topo->small_tables + SL.kind_atom,
+        .types     = topo->small_tables + SL.kind_type,
+    };
+}
+
+md_render_runs_t md_render_mol_bond_runs(const md_render_mol_topo_t* topo) {
+    if (!topo || !topo->small_bond_count || !topo->small_tables) return (md_render_runs_t){0};
+    const small_layout_t SL = small_layout(topo->small_molecule_count, topo->kind_count, topo->kind_atom_count, topo->kind_bond_count,
+                                           topo->small_bond_count, topo->small_atom_count, topo->mixed_bond_count);
+    const uint32_t cov = topo->bond_kind_offset[COVALENT + 1] - topo->bond_kind_offset[COVALENT];
+    return (md_render_runs_t){
+        .first     = cov - topo->small_bond_count,
+        .count     = topo->small_molecule_count,
+        .record    = topo->small_tables + SL.recs0,
+        .start     = topo->small_tables + SL.run_start,
+        .hint      = topo->small_tables + SL.run_hint,
+        .templates = topo->small_tables + SL.kinds,
+        .pairs     = topo->small_tables + SL.kind_bond_local,
+        .ids       = topo->small_tables + SL.kind_bond_id,
+    };
+}
+
 uint32_t md_render_mol_emit(const md_render_mol_topo_t* topo, md_gpu_addr_t dynamic, const md_render_mol_atoms_t* atoms,
                             const md_render_mol_rep_t* rep, md_render_batch_t* out, uint32_t cap) {
     const uint32_t n = emit_batches(topo, dynamic, atoms, rep, out, cap);

@@ -9492,25 +9492,81 @@ static int check_topo_image(const md_system_t* sys, const md_render_mol_topo_t* 
     const uint32_t n_static_pts = np - T->small_atom_count;
     for (uint32_t p = 0; p < n_static_pts; ++p) if (order[p] < n && point[order[p]] != p) { FAIL("mixed_point is not the inverse at static point %u", p); break; }
     for (uint32_t a = 0; a < n; ++a) if (!RES(a) && point[a] != UINT32_MAX) { FAIL("atom %u is not resident but has point %u", a, point[a]); break; }
+    /* the small molecules' points of runs (md_render_point_runs_t), resolved as md_render does: their atoms and types */
+    {
+        const md_render_point_runs_t pr = md_render_mol_point_runs(T);
+        if (T->small_atom_count && (!pr.count || pr.first != np - T->small_atom_count || pr.points != T->small_atom_count)) FAIL("point runs: %u from %u over %u", pr.count, pr.first, pr.points);
+        if (pr.count) {
+            const uint32_t* start = (const uint32_t*)(img + pr.start);
+            const uint32_t* hint  = (const uint32_t*)(img + pr.hint);
+            const uint32_t* rec   = (const uint32_t*)(img + pr.record);
+            const uint32_t* tmpl  = (const uint32_t*)(img + pr.templates);
+            const uint32_t* attrs = (const uint32_t*)(img + pr.attrs);
+            const uint32_t* types = (const uint32_t*)(img + pr.types);
+            uint32_t bad_pts = 0;
+            if (start[pr.count] != pr.points) FAIL("point runs end at %u, not %u", start[pr.count], pr.points);
+            for (uint32_t x = 0; x < pr.points && bad_pts < 5; ++x) {
+                uint32_t lo = hint[x >> 6], hi = hint[(x >> 6) + 1];
+                if (lo > hi || hi >= pr.count) { FAIL("point %u: hints %u..%u of %u runs", pr.first + x, lo, hi, pr.count); bad_pts++; continue; }
+                while (lo < hi) { const uint32_t mid = (lo + hi + 1) >> 1; if (start[mid] <= x) lo = mid; else hi = mid - 1; }
+                const uint32_t* r = rec + 4 * (size_t)lo;
+                const uint32_t place = x - start[lo];
+                const uint32_t* t = tmpl + 4 * (size_t)(r[2] & 0x7FFFFFFFu);
+                if (place >= t[0]) { FAIL("point %u: place %u past its run's %u atoms", pr.first + x, place, t[0]); bad_pts++; continue; }
+                if (r[3] != pr.first + start[lo]) { FAIL("run %u: first point %u, its start says %u", lo, r[3], pr.first + start[lo]); bad_pts++; continue; }
+                const uint32_t atom = r[0] + attrs[t[2] + place];
+                const uint32_t type = sys->atom.type_idx ? (uint32_t)sys->atom.type_idx[atom] : 0u;
+                if (atom != order[pr.first + x] || types[t[2] + place] != type) { FAIL("point %u: run %u gives atom %u type %u, the order atom %u type %u", pr.first + x, lo, atom, types[t[2] + place], order[pr.first + x], type); bad_pts++; }
+            }
+        }
+    }
     /* bonds are between points: atom order[p] is at point p */
-    /* compact (md_render_batch_t.index_base): per kind, runs of 64 with a base, or escapes' whole pairs */
+    /* compact (md_render_batch_t.index_base): per kind, runs of 64 with a base, or escapes' whole pairs, from the
+       kind's first word; the small molecules' bonds (the covalent kind's tail) of runs, resolved as md_render does */
     const uint32_t* words = (const uint32_t*)(img + T->bond_pairs);
     const uint32_t* bases = (const uint32_t*)(img + T->bond_base);
-    const uint32_t* ids   = (const uint32_t*)(img + T->bond_ids);
+    const uint32_t* wids  = (const uint32_t*)(img + T->bond_ids);
     uint32_t*       pairs = (uint32_t*)calloc((size_t)nb * 2 + 2, 4);
+    uint32_t*       ids   = (uint32_t*)calloc((size_t)nb + 1, 4);
     uint32_t        escapes = 0;
+    const uint32_t  nbw = nb - T->small_bond_count;
+    const md_render_runs_t rn = md_render_mol_bond_runs(T);
     for (uint32_t c = 0; c < MD_RENDER_MOL_BOND_KIND_COUNT; ++c) {
-        const uint32_t beg = T->bond_kind_offset[c];
+        const uint32_t beg = T->bond_kind_offset[c], wb = T->bond_word_offset[c];
+        const uint32_t held = T->bond_kind_offset[c + 1] - beg - (c == 0 ? T->small_bond_count : 0);
+        if (T->bond_word_offset[c + 1] - wb != held) FAIL("kind %u: %u words for %u bonds held", c, T->bond_word_offset[c + 1] - wb, held);
         for (uint32_t j = beg; j < T->bond_kind_offset[c + 1]; ++j) {
-            const uint32_t e = j - beg, base = bases[T->bond_run_offset[c] + e / 64];
+            const uint32_t e = j - beg;
+            if (c == 0 && rn.count && e >= rn.first) {
+                const uint32_t* start = (const uint32_t*)(img + rn.start);
+                const uint32_t* hint  = (const uint32_t*)(img + rn.hint);
+                const uint32_t* rec   = (const uint32_t*)(img + rn.record);
+                const uint32_t* tmpl  = (const uint32_t*)(img + rn.templates);
+                const uint32_t* tp    = (const uint32_t*)(img + rn.pairs);
+                const uint32_t* tid   = (const uint32_t*)(img + rn.ids);
+                const uint32_t x = e - rn.first;
+                uint32_t lo = hint[x >> 6], hi = hint[(x >> 6) + 1];
+                if (lo > hi || hi >= rn.count) { FAIL("bond %u: hints %u..%u of %u runs", j, lo, hi, rn.count); continue; }
+                while (lo < hi) { const uint32_t mid = (lo + hi + 1) >> 1; if (start[mid] <= x) lo = mid; else hi = mid - 1; }
+                const uint32_t place = x - start[lo];
+                if (start[lo] > x || place >= start[lo + 1] - start[lo]) { FAIL("bond %u: not of run %u (%u..%u)", j, lo, start[lo], start[lo + 1]); continue; }
+                const uint32_t* r = rec + 4 * (size_t)lo;
+                const uint32_t entry = tmpl[4 * (size_t)(r[2] & 0x7FFFFFFFu) + 3] + place;
+                pairs[2 * j]     = r[3] + (tp[entry] & 0xFFFFu);
+                pairs[2 * j + 1] = r[3] + (tp[entry] >> 16);
+                ids[j] = r[1] + tid[entry];
+                continue;
+            }
+            const uint32_t base = bases[T->bond_run_offset[c] + e / 64];
+            ids[j] = wids[wb + e];
             if (base & 0x80000000u) {
-                const uint32_t w = beg + (base & 0x7FFFFFFFu) + 2 * (e & 63);
-                if (w + 1 >= nb + 128 * T->bond_escape_runs) { FAIL("bond %u: its escape is past the pairs", j); continue; }
+                const uint32_t w = wb + (base & 0x7FFFFFFFu) + 2 * (e & 63);
+                if (w + 1 >= nbw + 128 * T->bond_escape_runs) { FAIL("bond %u: its escape is past the pairs", j); continue; }
                 pairs[2 * j] = words[w]; pairs[2 * j + 1] = words[w + 1];
                 escapes += (e & 63) == 0;
             } else {
-                pairs[2 * j]     = base + (words[j] & 0xFFFFu);
-                pairs[2 * j + 1] = pairs[2 * j] + (uint32_t)((int32_t)words[j] >> 16);
+                pairs[2 * j]     = base + (words[wb + e] & 0xFFFFu);
+                pairs[2 * j + 1] = pairs[2 * j] + (uint32_t)((int32_t)words[wb + e] >> 16);
             }
         }
     }
@@ -9523,7 +9579,7 @@ static int check_topo_image(const md_system_t* sys, const md_render_mol_topo_t* 
         if (pairs[2 * j] >= np || pairs[2 * j + 1] >= np ||
             order[pairs[2 * j]] != (uint32_t)md_bond_pair(&sys->bond, (md_bond_idx_t)(i)).idx[0] || order[pairs[2 * j + 1]] != (uint32_t)md_bond_pair(&sys->bond, (md_bond_idx_t)(i)).idx[1]) FAIL("bond %u: points do not match its id", j);
     }
-    free(pairs);
+    free(pairs); free(ids);
     for (uint32_t i = 0; i < nb_sys; ++i) {
         uint32_t a = (uint32_t)md_bond_pair(&sys->bond, (md_bond_idx_t)(i)).idx[0], b = (uint32_t)md_bond_pair(&sys->bond, (md_bond_idx_t)(i)).idx[1];
         bool expect = a < n && b < n && RES(a) && RES(b);
@@ -9587,7 +9643,7 @@ UTEST(render, mol_plan_clusters) {
             atoms.position = P;
             md_render_mol_topo_t rel = topo;
             rel.atom_order -= topo.base; rel.mixed_point -= topo.base; rel.atom_cluster_offset -= topo.base;
-            rel.bond_pairs -= topo.base; rel.bond_base -= topo.base; rel.bond_ids -= topo.base;
+            rel.bond_pairs -= topo.base; rel.bond_base -= topo.base; rel.bond_ids -= topo.base; rel.small_tables -= topo.base;
             for (int c = 0; c < MD_RENDER_MOL_BOND_KIND_COUNT; ++c) rel.bond_cluster_offset[c] -= topo.base;
             /* twice: the second from the first's records (the other buffer),
                mixed bonds and all */
@@ -10571,7 +10627,7 @@ UTEST(render, mol_clusters_follow_the_solvent) {
     uint8_t* after = read_block(&fx, topo.base, topo.size);
     /* the block's own image: rebase the addresses to offsets */
     md_render_mol_topo_t rel = topo;
-    rel.atom_order -= topo.base; rel.mixed_point -= topo.base; rel.atom_cluster_offset -= topo.base; rel.bond_pairs -= topo.base; rel.bond_base -= topo.base; rel.bond_ids -= topo.base;
+    rel.atom_order -= topo.base; rel.mixed_point -= topo.base; rel.atom_cluster_offset -= topo.base; rel.bond_pairs -= topo.base; rel.bond_base -= topo.base; rel.bond_ids -= topo.base; rel.small_tables -= topo.base;
     for (int c = 0; c < MD_RENDER_MOL_BOND_KIND_COUNT; ++c) rel.bond_cluster_offset[c] -= topo.base;
     EXPECT_EQ(0, check_topo_image(&sys, &rel, after, NULL));
     double e0 = grid_cluster_extent(&rel, before, xyz), e1 = grid_cluster_extent(&rel, after, xyz);
@@ -10980,7 +11036,7 @@ static void frames_case(int* utest_result, bool partial) {
     /* the topology after the regroups: whole and consistent */
     uint8_t* img = read_block(&fx, topo.base, topo.size);
     md_render_mol_topo_t rel = topo;
-    rel.atom_order -= topo.base; rel.mixed_point -= topo.base; rel.atom_cluster_offset -= topo.base; rel.bond_pairs -= topo.base; rel.bond_base -= topo.base; rel.bond_ids -= topo.base;
+    rel.atom_order -= topo.base; rel.mixed_point -= topo.base; rel.atom_cluster_offset -= topo.base; rel.bond_pairs -= topo.base; rel.bond_base -= topo.base; rel.bond_ids -= topo.base; rel.small_tables -= topo.base;
     for (int c = 0; c < MD_RENDER_MOL_BOND_KIND_COUNT; ++c) rel.bond_cluster_offset[c] -= topo.base;
     EXPECT_EQ(0, check_topo_image(&sys, &rel, img, resident));
     /* refused: a regroup in the update, a slot without a frame, a cell with a

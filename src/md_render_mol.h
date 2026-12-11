@@ -284,25 +284,30 @@ typedef struct md_render_mol_topo_t {
     uint32_t      atom_cluster_count;
     md_gpu_addr_t atom_cluster_offset;     /* uint32 [atom_cluster_count + 1]          */
 
-    /* Bonds, grouped by kind: kind k (MD_RENDER_MOL_BOND_KIND) is
-       bond_pairs[kind_offset[k] .. kind_offset[k + 1]), in cluster order:
-       with the cluster of their first atom's (64 at most per cluster); the
-       covalent bonds within small molecules last, by grid cell. Between
-       points, not atoms (atom_order maps back); the order within a kind
-       changes with every regroup. The covalent bonds come first. */
+    /* Bonds, grouped by kind: kind k (MD_RENDER_MOL_BOND_KIND) is bonds
+       kind_offset[k] .. kind_offset[k + 1], in cluster order: with the
+       cluster of their first atom's (64 at most per cluster); the covalent
+       bonds within small molecules last, by grid cell. Between points, not
+       atoms (atom_order maps back); the order within a kind changes with
+       every regroup. The covalent bonds come first. The bonds within small
+       molecules are held once per kind of molecule (md_render_runs_t: the
+       kinds' bonds, and a record per molecule), not one by one: neither in
+       bond_pairs nor in bond_ids, whose words skip them (bond_word_offset). */
     uint32_t      bond_count;
     uint32_t      bond_kind_offset[MD_RENDER_MOL_BOND_KIND_COUNT + 1];
+    uint32_t      bond_word_offset[MD_RENDER_MOL_BOND_KIND_COUNT + 1];   /* each kind's first
+                                              word of bond_pairs and bond_ids          */
     md_gpu_addr_t bond_pairs;              /* the points, compact (md_render_batch_t.
-                                              index_base): uint32 [bond_count] then the
-                                              escapes' pairs, uint32 [128 *
+                                              index_base): uint32 per bond held then
+                                              the escapes' pairs, uint32 [128 *
                                               bond_escape_runs]; each kind's from word
-                                              bond_kind_offset[kind]                     */
+                                              bond_word_offset[kind]                     */
     md_gpu_addr_t bond_base;               /* uint32 per run of 64 of a kind's bonds: its
                                               index_base, from bond_run_offset[kind]     */
     uint32_t      bond_run_offset[MD_RENDER_MOL_BOND_KIND_COUNT + 1];
     uint32_t      bond_escape_runs;        /* runs whose pairs are whole (far apart, or
                                               rewritten by the regroups)                 */
-    md_gpu_addr_t bond_ids;                /* uint32 [bond_count]: index in sys->bond  */
+    md_gpu_addr_t bond_ids;                /* uint32 per bond held: index in sys->bond  */
     uint32_t      bond_cluster_count[MD_RENDER_MOL_BOND_KIND_COUNT];
     md_gpu_addr_t bond_cluster_offset[MD_RENDER_MOL_BOND_KIND_COUNT];   /* uint32 [count + 1],
                                                        relative to the kind's first bond */
@@ -480,10 +485,8 @@ typedef struct md_render_mol_topo_t {
     /* The small molecules, regrouped by md_render_mol_update */
     uint32_t      small_molecule_count;
     uint32_t      small_atom_count;        /* the tail of atom_order                    */
-    uint32_t      small_bond_count;        /* the tail of the covalent bonds            */
-    uint32_t      small_bond_word;         /* internal: the pairs of their runs (escapes,
-                                              in order) from this word of bond_pairs,    */
-    uint32_t      small_bond_first;        /* the first run's from this bond on          */
+    uint32_t      small_bond_count;        /* the tail of the covalent bonds: runs, a
+                                              molecule each (md_render_runs_t)          */
     uint32_t      grid_cells;              /* the last clusters of the atoms (and of the
                                               covalent bonds, when small_bond_count)    */
     uint32_t      mixed_bond_count;        /* other bonds touching small molecules:
@@ -1012,6 +1015,18 @@ enum {
    gaps between the points' nearest images in the update's copy of the cell:
    each of their batches followed, after all of them, by its twin of the
    second halves (MD_RENDER_MOL_PART_HALF). */
+/* The runs of the small molecules' bonds (md_render_runs_t): the covalent
+   bonds' from runs.first on (topo->bond_kind_offset[covalent] being 0), a
+   run per small molecule, its kind's bonds; count 0 without them. A
+   record's x is its molecule's first atom, its z's bit 31 set where it has
+   mixed bonds. What emit gives md_render; for a reader of the block. */
+md_render_runs_t md_render_mol_bond_runs(const md_render_mol_topo_t* topo);
+
+/* The runs of the small molecules' points (md_render_point_runs_t): the
+   points from point_count - small_atom_count on, a run per small molecule,
+   its kind's atoms (their atoms and types); count 0 without them */
+md_render_point_runs_t md_render_mol_point_runs(const md_render_mol_topo_t* topo);
+
 uint32_t md_render_mol_emit(const md_render_mol_topo_t* topo, md_gpu_addr_t dynamic, const md_render_mol_atoms_t* atoms,
                             const md_render_mol_rep_t* rep, md_render_batch_t* out, uint32_t cap);
 

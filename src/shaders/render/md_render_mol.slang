@@ -69,11 +69,10 @@ struct Args {
     uint* kind_atom;            // per atom of a kind: its atom less the molecule's first
     uint* kind_type;            // and its particle type
     uint* kind_bond_local;      // per bond of a kind: its atoms' places in the molecule, k0 | k1 << 16
-    uint* ids_old;              // the small bonds' ids of the last grouping (copied aside by the regroup)
-    uint* recs0;                // uint4 per small molecule, in cluster order: first atom, its bonds' place
-                                // among the small bonds,
-    uint* recs1;                // kind (bit 31: has mixed bonds), its first point. Two: one per parity
-                                // of regroups[0], the other the regroup's output
+    uint* run_start;            // per small molecule + 1, in cluster order: its first bond among the small bonds
+    uint* recs0;                // uint4 per small molecule, in cluster order: first atom, its bonds' least
+                                // id, kind (bit 31: has mixed bonds), its first point (the runs' records);
+    uint* recs1;                // the regroup's output, copied back over recs0
     uint* mixed_pos;            // per mixed bond: its pair's first word in bond_pairs (an escape run's)
     uint* mixed_atoms;          // uint2 per mixed bond
     uint* atom_order;           // the topology's: the tail from static_atoms on
@@ -81,7 +80,7 @@ struct Args {
                                 // molecules with mixed bonds (sol_mixed's)
     uint* atom_cluster_offset;  // the topology's: from static_atom_clusters on
     uint* bond_pairs;           // the topology's (the covalent bonds first): from static_bonds on
-    uint* bond_ids;
+    uint* run_hint;             // per 64 small bonds + 1: the run of the first (md_render_runs_t)
     uint* bond_cluster_offset;  // the covalent bonds': from static_bond_clusters on
     uint* frame0;               // frames: the slots combined
     uint* frame1;
@@ -167,13 +166,15 @@ struct Args {
     uint  vel_derive;           // sol_velocity: the velocities from the positions (velocity_dt)
     float vel_inv_dt;           // 1 / velocity_dt
     uint  vel_instance;         // the topology's instance: the stamp a last update's copy carries
-    uint  small_bond_word;      // the small bonds' runs' pairs (escapes, bond_pairs compact) from this word,
-    uint  small_bond_first;     // the first run's from this bond on
+    uint  _apad0;
+    uint  _apad1;
     uint  page_shift;           // the caller's arrays in pages of 1 << page_shift atoms (page_table)
     uint* atom_point;           // sol_atom_point: per atom of the system, its point
     uint* page_table;           // per page: its slot in position's and velocity's pools (has_pages)
     uint  page_base;            // the page table's index of the topology's atom 0
     uint  has_pages;
+    uint* pt_start;             // per small molecule + 1, in cluster order: its first point among the small ones
+    uint* pt_hint;              // per 64 small points + 1: the run of the first (md_render_point_runs_t)
 };
 MD_SHADER_ARGS(Args);
 
@@ -253,8 +254,8 @@ float3 atom_pos(Args a, uint i) {
 // The small molecules' records: those of the last grouping (by the parity of
 // the regroups so far: sol_offsets counts this one after the write), and
 // those this regroup writes
-uint4* recs_cur(Args a)  { return (uint4*)(((a.regroups[0] & 1u) != 0u) ? a.recs1 : a.recs0); }
-uint4* recs_next(Args a) { return (uint4*)(((a.regroups[0] & 1u) != 0u) ? a.recs0 : a.recs1); }
+uint4* recs_cur(Args a)  { return (uint4*)a.recs0; }
+uint4* recs_next(Args a) { return (uint4*)a.recs1; }
 static const uint REC_MIXED = 0x80000000u;
 
 [shader("compute")]
@@ -478,25 +479,97 @@ void sol_write(uint3 tid : SV_DispatchThreadID) {
         uint4 st = loadAligned<16>((uint4*)a.mol_slot + j);
         uint c = st.x;
         uint4 k = loadAligned<16>((uint4*)a.kinds + (r.z & ~REC_MIXED));
-        uint p0 = a.static_atoms + a.cnt[4u * c] + st.y;      // the molecule's first point
+        uint slot = a.cnt[4u * c + 2u] + st.w;                   // its record's, its run's
+        // its points and bonds at its slot (sol_run_scan makes its run's starts of them); its record with its last
+        // grouping's first point, until sol_place places it
+        a.pt_start[slot] = k.x;
+        if (a.has_bonds != 0u && (a.dbg & 4u) == 0u) a.run_start[slot] = k.y;
+        storeAligned<16>(nxt + slot, r);
+    }
+}
+
+// ---- The runs' starts (md_render_runs_t) ------------------------------------
+// The molecules' bonds in slot order (sol_write's) made their exclusive
+// prefix: each run's first bond among the small bonds, in the order of its
+// molecule. The cells' bond counts (sol_count's) are the same sums, so the
+// bonds' clusters follow. A scan of uint elements, as sol_scan's of uint4.
+
+groupshared uint sh_scan1[256];
+
+uint load1(uint* p, uint e, uint n) { return e < n ? p[e] : 0u; }
+void store1(uint* p, uint e, uint n, uint v) { if (e < n) p[e] = v; }
+
+uint scan1_block(uint* p, uint first, uint n, uint t, uint carry) {
+    uint e = first + 4u * t;
+    uint v0 = load1(p, e, n), v1 = load1(p, e + 1u, n), v2 = load1(p, e + 2u, n), v3 = load1(p, e + 3u, n);
+    uint s = v0 + v1 + v2 + v3;
+    sh_scan1[t] = s;
+    GroupMemoryBarrierWithGroupSync();
+    for (uint off = 1u; off < SCAN_THREADS; off <<= 1u) {
+        uint x = t >= off ? sh_scan1[t - off] : 0u;
+        GroupMemoryBarrierWithGroupSync();
+        sh_scan1[t] += x;
+        GroupMemoryBarrierWithGroupSync();
+    }
+    uint excl  = carry + sh_scan1[t] - s;
+    uint total = sh_scan1[SCAN_THREADS - 1u];
+    GroupMemoryBarrierWithGroupSync();
+    store1(p, e, n, excl);
+    store1(p, e + 1u, n, excl + v0);
+    store1(p, e + 2u, n, excl + v0 + v1);
+    store1(p, e + 3u, n, excl + v0 + v1 + v2);
+    return total;
+}
+
+[shader("compute")]
+[numthreads(256, 1, 1)]
+void sol_run_scan(uint3 gid : SV_GroupID, uint gi : SV_GroupIndex) {
+    Args a = MD_ARGS;
+    if (a.mode == 0u) {
+        uint total = scan1_block(a.run_start, gid.x * SCAN_BLOCK, a.n, gi, 0u);
+        if (gi == 0u) a.sums[gid.x] = total;
+    } else if (a.mode == 1u) {
+        uint nb = (a.n + SCAN_BLOCK - 1u) / SCAN_BLOCK;
+        uint carry = 0u;
+        for (uint first = 0u; first < nb; first += SCAN_BLOCK) carry += scan1_block(a.sums, first, nb, gi, carry);
+    } else {
+        uint b = gid.x;
+        if (b == 0u) return;
+        uint off = a.sums[b];
+        for (uint k = 0u; k < 4u; ++k) {
+            uint e = b * SCAN_BLOCK + 4u * gi + k;
+            if (e < a.n) a.run_start[e] += off;
+        }
+    }
+}
+
+// Each molecule at its first point, in slot order (the records copied back,
+// the starts scanned): its atoms' points, its point in the last grouping for
+// each (src_point), the map of those with mixed bonds; its record's first
+// point; the hints of the 64s of the small points and bonds whose first is its
+[shader("compute")]
+[numthreads(64, 1, 1)]
+void sol_place(uint3 tid : SV_DispatchThreadID) {
+    Args a = MD_ARGS;
+    uint n = a.n;
+    uint4* recs = recs_cur(a);
+    for (uint slot = tid.x; slot < n; slot += grid_threads(n)) {
+        uint4 r = loadAligned<16>(recs + slot);
+        uint4 k = loadAligned<16>((uint4*)a.kinds + (r.z & ~REC_MIXED));
+        uint pt = a.pt_start[slot];
+        uint p0 = a.static_atoms + pt;
         for (uint i = 0u; i < k.x; ++i) {
             uint atom = r.x + a.kind_atom[k.z + i];
             if ((a.dbg & 1u) == 0u) a.atom_order[p0 + i] = atom;
             if (a.has_src != 0u) a.src_point[p0 + i - a.static_atoms] = r.w + i;   // its point in the last grouping
             if ((r.z & REC_MIXED) != 0u) a.mixed_point[atom] = p0 + i;
         }
+        recs[slot].w = p0;
+        for (uint q = (pt + 63u) >> 6u; (q << 6u) < pt + k.x; ++q) a.pt_hint[q] = slot;
         if (a.has_bonds != 0u && (a.dbg & 4u) == 0u) {
-            uint bt = a.static_bonds + a.cnt[4u * c + 1u] + st.z;
-            for (uint b = 0u; b < k.y; ++b) {
-                uint l = a.kind_bond_local[k.w + b];
-                uint w = a.small_bond_word + 2u * (bt + b - a.small_bond_first);    // its run's pair (an escape)
-                a.bond_pairs[w]      = p0 + (l & 0xFFFFu);
-                a.bond_pairs[w + 1u] = p0 + (l >> 16u);
-                a.bond_ids[bt + b]               = a.ids_old[r.y + b];
-            }
+            uint bt = a.run_start[slot], be = a.run_start[slot + 1u];
+            for (uint q = (bt + 63u) >> 6u; (q << 6u) < be; ++q) a.run_hint[q] = slot;
         }
-        uint bt_new = a.cnt[4u * c + 1u] + st.z;                 // among the small bonds
-        storeAligned<16>(nxt + a.cnt[4u * c + 2u] + st.w, uint4(r.x, bt_new, r.z, p0));
     }
 }
 

@@ -231,8 +231,14 @@ typedef struct gpu_batch_t {
     uint32_t      copy_work_offset, copy_items;                   /* its first copy of cull_copies' work; its copies (1 without) */
     uint32_t      mols_per_copy, mol_work_offset;                 /* its instances per copy; its first of bound_copies' work */
     uint32_t      copy_mode, _bpad;                               /* a copy's transform: 0 none, 1 copies, 2 its transforms (COPY_*) */
+    uint32_t      run_first, run_count;                           /* CAPSULES runs (md_render_runs_t): none for a count of 0 */
+    md_gpu_addr_t run_record, run_start, run_hint, run_templates, run_pairs, run_ids;
+    uint32_t      run_has_ids, _rpad;                             /* 1: run_ids given */
+    uint32_t      pr_first, pr_count;                             /* point runs (md_render_point_runs_t): none for a count of 0 */
+    md_gpu_addr_t pr_record, pr_start, pr_hint, pr_templates, pr_attrs, pr_types;
+    uint32_t      pr_has_types, pr_end;                           /* 1: pr_types given; the points past the runs: from pr_end on */
 } gpu_batch_t;
-_Static_assert(sizeof(gpu_batch_t) == 608, "Batch mirror");
+_Static_assert(sizeof(gpu_batch_t) == 736, "Batch mirror");
 
 typedef struct gpu_args_t {
     md_gpu_addr_t        view;
@@ -1042,8 +1048,10 @@ static void canonical_geometry(md_render_batch_t* out, const md_render_batch_t* 
     out->points.visible[0]      = b->points.visible[0];
     out->points.visible[1]      = b->points.visible[1];
     out->points.marks           = b->points.marks;      /* addresses: the mask pass draws from them */
+    out->points.runs            = b->points.runs;
     out->index           = b->index;
     out->index_base      = b->kind == MD_RENDER_CAPSULES ? b->index_base : 0;
+    out->runs            = b->kind == MD_RENDER_CAPSULES ? b->runs : (md_render_runs_t){0};
     out->index_map       = b->index_map;
     out->attr_offset     = b->attr_offset;
     /* the sets by their contents, not their (host) arrays: remember keeps this form */
@@ -1198,6 +1206,11 @@ static bool validate(const md_render_frame_t* f) {
             MD_LOG_ERROR("md_render: batch %u: transparency is for spheres, capsules and triangles (not yet splines and polygons)", i);
             return false;
         }
+        const md_render_point_runs_t* pr = &b->points.runs;
+        if (pr->count && (!pr->record || !pr->start || !pr->hint || !pr->templates || !pr->attrs || pr->first + (uint64_t)pr->points > b->points.count)) {
+            MD_LOG_ERROR("md_render: batch %u: point runs need their records, starts, hints, templates and attributes, over points of the batch", i);
+            return false;
+        }
         switch (b->kind) {
         case MD_RENDER_SPHERES:
             break;
@@ -1205,6 +1218,15 @@ static bool validate(const md_render_frame_t* f) {
             const md_render_capsule_style_t* cs = &b->style.capsules;
             if (b->index_base && !b->index) {
                 MD_LOG_ERROR("md_render: batch %u: a compact index (index_base) is of an index", i);
+                return false;
+            }
+            const md_render_runs_t* rn = &b->runs;
+            if (rn->count && (rn->first > b->count || !rn->record || !rn->start || !rn->hint || !rn->templates || !rn->pairs)) {
+                MD_LOG_ERROR("md_render: batch %u: runs need their records, starts, hints, templates and pairs, from an element of the batch", i);
+                return false;
+            }
+            if (rn->count && rn->first > 0 && !b->index) {
+                MD_LOG_ERROR("md_render: batch %u: the elements before the runs are of an index", i);
                 return false;
             }
             if (cs->cell && (cs->half > 1 || cs->flat || cs->tapered || cs->radius_px > 0.0f)) {
@@ -1638,7 +1660,9 @@ static void no_null(gpu_batch_t* g, md_gpu_addr_t zero) {
                              &g->radius_table, &g->cluster_offset, &g->spl_axis, &g->spl_profile, &g->cap_side, &g->fade_key, &g->tri_normal,
                              &g->cap_cell, &g->index_base, &g->attr_offset, &g->coord_set, &g->set_delta,
                              &g->page_visible0, &g->page_visible1, &g->page_marks, &g->page_id_visible0, &g->page_id_visible1,
-                             &g->page_color, &g->page_palette_index };
+                             &g->page_color, &g->page_palette_index,
+                             &g->run_record, &g->run_start, &g->run_hint, &g->run_templates, &g->run_pairs, &g->run_ids,
+                             &g->pr_record, &g->pr_start, &g->pr_hint, &g->pr_templates, &g->pr_attrs, &g->pr_types };
     for (size_t i = 0; i < sizeof(opt) / sizeof(opt[0]); ++i) if (!*opt[i]) *opt[i] = zero;
 }
 
@@ -1665,6 +1689,18 @@ static void fill_batch(gpu_batch_t* g, const md_render_batch_t* b, uint32_t n_in
     g->radius_table   = radii ? p->radius_table : 0;
     g->radius_table_count = g->radius_table ? (p->radius_table_count < 0x10000u ? p->radius_table_count : 0x10000u) : 0;
     g->attr_index     = p->attr_index;
+    if (p->runs.count) {
+        g->pr_first      = p->runs.first;
+        g->pr_count      = p->runs.count;
+        g->pr_record     = p->runs.record;
+        g->pr_start      = p->runs.start;
+        g->pr_hint       = p->runs.hint;
+        g->pr_templates  = p->runs.templates;
+        g->pr_attrs      = p->runs.attrs;
+        g->pr_types      = p->runs.types;
+        g->pr_has_types  = p->runs.types && g->radius_table ? 1u : 0u;
+        g->pr_end        = p->runs.first + p->runs.points;
+    }
     g->color          = p->color.data;
     g->palette_index  = p->palette_index.data;
     g->palette        = b->color.palette;
@@ -1688,6 +1724,17 @@ static void fill_batch(gpu_batch_t* g, const md_render_batch_t* b, uint32_t n_in
     g->index          = b->index;
     g->index_base     = b->kind == MD_RENDER_CAPSULES && b->index ? b->index_base : 0;
     g->index_map      = b->index_map;
+    if (b->kind == MD_RENDER_CAPSULES && b->runs.count) {
+        g->run_first     = b->runs.first;
+        g->run_count     = b->runs.count;
+        g->run_record    = b->runs.record;
+        g->run_start     = b->runs.start;
+        g->run_hint      = b->runs.hint;
+        g->run_templates = b->runs.templates;
+        g->run_pairs     = b->runs.pairs;
+        g->run_ids       = b->runs.ids;
+        g->run_has_ids   = b->runs.ids ? 1u : 0u;
+    }
     g->attr_offset    = b->attr_offset;
     g->id             = b->id;
     g->id_visible0    = b->id_visible[0].data;

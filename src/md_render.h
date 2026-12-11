@@ -206,6 +206,32 @@ typedef struct md_render_paged_t {
                                       read from the table alone. The pager sets them */
 } md_render_paged_t;
 
+/* Points of copies of templates: repeated structure held once. Point
+   first + x (x below `points`, start[count]) is of run r, the last whose start[r] <= x,
+   its place in it x - start[r]:
+       record     uint4 per run: x its first attribute; z its template (bits
+                  0..30; bit 31 the caller's); y, w the caller's
+       start      uint32 per run + 1: its first point, less first; ascending
+       hint       uint32 per 64 points from first, + 1: the run of point 64 q
+       templates  uint4 per template: z its first entry in attrs and types
+       attrs      uint32 per entry: its attribute less the run's first (in
+                  place of attr_index)
+       types      uint32 per entry: its type, an index into radius_table (in
+                  place of the radius read per point, where radius_table is
+                  given); 0: none
+   Before first and past the runs, points are as without them. */
+typedef struct md_render_point_runs_t {
+    uint32_t      first;
+    uint32_t      count;
+    uint32_t      points;          /* the points of the runs: start[count]          */
+    md_gpu_addr_t record;
+    md_gpu_addr_t start;
+    md_gpu_addr_t hint;
+    md_gpu_addr_t templates;
+    md_gpu_addr_t attrs;
+    md_gpu_addr_t types;
+} md_render_point_runs_t;
+
 typedef struct md_render_points_t {
     uint32_t      count;
 
@@ -233,6 +259,7 @@ typedef struct md_render_points_t {
     md_render_paged_t marks;       /* uint8 per attribute: bit 0 state 0, bit 1 state
                                       1, bits 2..4 the tag (MD_RENDER_MARK_*), 5..7
                                       zero; none: none set                           */
+    md_render_point_runs_t runs;   /* points of copies of templates; count 0: none */
 } md_render_points_t;
 
 /* The marks of `count` attributes into `dst`: the states from two sets (empty:
@@ -574,6 +601,32 @@ typedef struct md_render_fade_t {
                                       (an index into the same points); 0: itself  */
 } md_render_fade_t;
 
+/* Copies of templates (CAPSULES): repeated structure held once. Element
+   runs.first + x (x from 0) is of run r, the last whose start[r] <= x, its
+   place in it x - start[r]; a run is a copy of a template at a base point:
+       record     uint4 per run: y its first id, z its template (bits 0..30;
+                  bit 31 the caller's), w its base point; x the caller's
+       start      uint32 per run + 1: its first element, less first; ascending
+       hint       uint32 per 64 elements, + 1: the run of element 64 q (its
+                  last entry the last run), where the search starts
+       templates  uint4 per template: w its first entry in pairs and ids
+       pairs      uint32 per entry: its two points less the base, k0 | k1 << 16
+       ids        uint32 per entry: its id less the run's first (`id`, its
+                  pick and its bits in id_visible); 0: its place in the template
+   so the points and ids of a copy cost its record, not its elements: the
+   capsules of molecules alike, written once for all their copies. The
+   elements before first are of the index as without runs. */
+typedef struct md_render_runs_t {
+    uint32_t      first;
+    uint32_t      count;
+    md_gpu_addr_t record;
+    md_gpu_addr_t start;
+    md_gpu_addr_t hint;
+    md_gpu_addr_t templates;
+    md_gpu_addr_t pairs;
+    md_gpu_addr_t ids;
+} md_render_runs_t;
+
 typedef struct md_render_batch_t {
     /* Identity across frames, chosen by the caller: non-zero, unique in a
        frame. Carries the previous instance transforms into motion, and comes
@@ -604,6 +657,10 @@ typedef struct md_render_batch_t {
        % 64), 2 (i % 64) + 1); for runs that do not fit, or that are rewritten
        as whole points. 0: two uint32 points per capsule. */
     md_gpu_addr_t      index_base;
+
+    /* CAPSULES, optional: elements from runs.first on are copies of
+       templates, held once (runs.count runs; 0: none). */
+    md_render_runs_t   runs;
 
     /* uint32 per value of `index` (or per index, without one): the point it
        stands for, so an index can hold something else the points are of
