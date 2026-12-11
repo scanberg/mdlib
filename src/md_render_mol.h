@@ -269,17 +269,21 @@ typedef struct md_render_mol_topo_t {
 
     /* Particle types and radii, per atom */
     uint32_t      type_count;              /* entries a radius table has: sys->atom.type.count */
-    md_gpu_addr_t atom_type;               /* uint16 [atom_count]                      */
+    md_gpu_addr_t atom_type;               /* uint16 per static point (the first
+                                              point_count - small_atom_count): its
+                                              atom's type (a small molecule's: its kind's) */
     md_gpu_addr_t type_radius;             /* float [type_count]: each type's radius   */
 
     /* The resident atoms in cluster order: residue clusters first, then one
        cluster per grid cell (grid_cells of them, some empty) for the small
        molecules. Point p (of the per-frame copy) is atom atom_order[p], but
-       the small molecules' points (from point_count - small_atom_count on):
-       those are their runs' (md_render_mol_point_runs), not held here, and
-       the points after them are at their index less small_atom_count. */
+       the small molecules' points (from point_count - small_atom_count on)
+       and the derived points: those are their runs'
+       (md_render_mol_point_runs, md_render_mol_derived_runs), not held here,
+       and the level of detail's after them are at their index less
+       small_atom_count + derived_count. */
     md_gpu_addr_t atom_order;              /* uint32 [point_count - small_atom_count +
-                                              derived_count + lod_point_count]:
+                                              lod_point_count]:
                                               point -> atom (the other way: invert it; a
                                               map kept from atom to point would cost every
                                               regroup a write scattered over all of it);
@@ -422,11 +426,16 @@ typedef struct md_render_mol_topo_t {
     uint32_t      derived_template_count;
     uint32_t      derived_entry_count;     /* the templates' derived points            */
     md_gpu_addr_t derived_run_start;       /* internal: uint32 [derived_run_count + 1]: its first */
-    md_gpu_addr_t derived_run_info;        /* internal: uint2 per run: its template (bit 31: of
-                                              places in a mixed molecule), the molecule
-                                              (mixed_point's index)                    */
+    md_gpu_addr_t derived_run_info;        /* internal: uint4 per run: its atoms' base, its
+                                              molecule (mixed_point's index), its template
+                                              (bit 31: of places in a mixed molecule), 0:
+                                              the records of md_render_mol_derived_runs */
     md_gpu_addr_t derived_run_hint;        /* internal: per 64 derived points + 1: the run of the first */
-    md_gpu_addr_t derived_template;        /* internal: uint32 [template_count + 1]: its first entry */
+    md_gpu_addr_t derived_template;        /* internal: uint4 [template_count + 1]: its entries, 0,
+                                              its first entry, 0                       */
+    md_gpu_addr_t derived_attr;            /* internal: uint32 per entry: the atom it stands
+                                              for, less its run's base (atom_order holds
+                                              none for the derived points)              */
     md_gpu_addr_t derived_offset;          /* internal: uint32 [entry_count + 1]: its first member */
     md_gpu_addr_t derived_member;          /* internal: uint32 per member: its place in the run's
                                               molecule (0..15), or its point as a reference
@@ -1042,6 +1051,10 @@ enum {
    record's x is its molecule's first atom, its z's bit 31 set where it has
    mixed bonds. What emit gives md_render; for a reader of the block. */
 md_render_runs_t md_render_mol_bond_runs(const md_render_mol_topo_t* topo);
+
+/* The runs of the derived points (md_render_point_runs_t): the points from
+   point_count on, their atoms (no types: their w is a radius) */
+md_render_point_runs_t md_render_mol_derived_runs(const md_render_mol_topo_t* topo);
 
 /* The runs of the small molecules' points (md_render_point_runs_t): the
    points from point_count - small_atom_count on, a run per small molecule,

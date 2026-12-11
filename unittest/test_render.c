@@ -9453,17 +9453,23 @@ static void* point_order(const void* blk_, md_gpu_addr_t base, const md_render_m
     const uint8_t* blk = blk_;
     uint32_t* out = malloc(n * 4 + 4);
     const uint32_t* ord = (const uint32_t*)(blk + (T->atom_order - base));
-    const md_render_point_runs_t pr = md_render_mol_point_runs(T);
-    const size_t first = pr.count ? pr.first : (size_t)T->point_count, hole = pr.count ? pr.points : 0;
-    for (size_t p = 0; p < n; ++p) out[p] = p < first ? ord[p] : (p >= first + hole ? ord[p - hole] : 0);
-    if (pr.count) {
+    const md_render_point_runs_t sets[2] = { md_render_mol_point_runs(T), md_render_mol_derived_runs(T) };
+    for (size_t p = 0, k = 0; p < n; ++p) {           /* atom_order's: the points of no set */
+        bool in = false;
+        for (int s2 = 0; s2 < 2; ++s2) in |= sets[s2].count && p >= sets[s2].first && p < (size_t)sets[s2].first + sets[s2].points;
+        out[p] = in ? 0 : ord[k];
+        k += in ? 0 : 1;
+    }
+    for (int s2 = 0; s2 < 2; ++s2) {
+        const md_render_point_runs_t pr = sets[s2];
+        if (!pr.count) continue;
         const uint32_t* start = (const uint32_t*)(blk + (pr.start - base));
         const uint32_t* rec   = (const uint32_t*)(blk + (pr.record - base));
         const uint32_t* tmpl  = (const uint32_t*)(blk + (pr.templates - base));
         const uint32_t* attrs = (const uint32_t*)(blk + (pr.attrs - base));
         for (uint32_t r = 0; r < pr.count; ++r) {
             const uint32_t* t = tmpl + 4 * (size_t)(rec[4 * (size_t)r + 2] & 0x7FFFFFFFu);
-            for (uint32_t k = start[r]; k < start[r + 1] && first + k < n; ++k) out[first + k] = rec[4 * (size_t)r] + attrs[t[2] + k - start[r]];
+            for (uint32_t k = start[r]; k < start[r + 1] && pr.first + k < n; ++k) out[pr.first + k] = rec[4 * (size_t)r] + attrs[t[2] + k - start[r]];
         }
     }
     return out;
@@ -12569,20 +12575,20 @@ static void derived_flat(const md_render_mol_plan_t* plan, uint32_t** off_out, u
     uint32_t* po = point_order(img, 0, T, ALL_POINTS(T));
     uint32_t n_mem = 0;
     for (uint32_t r = 0; r < T->derived_run_count; ++r) {
-        const uint32_t t = info[2 * r] & 0x7FFFFFFFu;
-        for (uint32_t d = start[r]; d < start[r + 1]; ++d) { const uint32_t e = tmpl[t] + d - start[r]; n_mem += eoff[e + 1] - eoff[e]; }
+        const uint32_t t = info[4 * r + 2] & 0x7FFFFFFFu;
+        for (uint32_t d = start[r]; d < start[r + 1]; ++d) { const uint32_t e = tmpl[4 * t + 2] + d - start[r]; n_mem += eoff[e + 1] - eoff[e]; }
     }
     uint32_t* off = malloc(((size_t)nd + 1) * 4); uint32_t* mem = malloc((size_t)n_mem * 4 + 4);
     float* w = malloc((size_t)n_mem * 4 + 4); float* rad = malloc((size_t)nd * 4 + 4);
     uint32_t k = 0;
     off[0] = 0;
     for (uint32_t r = 0; r < T->derived_run_count; ++r) {
-        const uint32_t t = info[2 * r] & 0x7FFFFFFFu;
-        const bool loc = (info[2 * r] & 0x80000000u) != 0;
+        const uint32_t t = info[4 * r + 2] & 0x7FFFFFFFu;
+        const bool loc = (info[4 * r + 2] & 0x80000000u) != 0;
         for (uint32_t d = start[r]; d < start[r + 1]; ++d) {
-            const uint32_t e = tmpl[t] + d - start[r];
+            const uint32_t e = tmpl[4 * t + 2] + d - start[r];
             for (uint32_t j = eoff[e]; j < eoff[e + 1]; ++j, ++k) {
-                mem[k] = po[loc ? mp[info[2 * r + 1]] + emem[j] : ref_point_of(img, 0, T, emem[j])];
+                mem[k] = po[loc ? mp[info[4 * r + 1]] + emem[j] : ref_point_of(img, 0, T, emem[j])];
                 w[k] = ew[j];
             }
             off[d + 1] = k;

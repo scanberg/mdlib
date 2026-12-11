@@ -63,7 +63,7 @@ struct Args {
                                 // molecules' place in it (count)
     uint* cnt;                  // uint4 per cell, [cells + 1]: atoms, bonds, molecules
     uint* sums;                 // uint4 per scan block
-    uint* types;                // uint16 per atom: particle type
+    uint* types;                // uint16 per static point: its atom's particle type
     uint* type_radius;          // float per particle type (the topology's)
     uint* kinds;                // uint4 per kind of small molecule: atoms, bonds, first of each below
     uint* kind_atom;            // per atom of a kind: its atom less the molecule's first
@@ -177,9 +177,9 @@ struct Args {
     uint* mix0;                 // per slot: its mixed molecule (mixed_point's index) or ~0, in the records' order
     uint* mix1;                 // ... in the regroup's (copied back with the records)
     uint* der_run_start;        // the derived points' runs (md_render_mol_topo_t): per run + 1, its first
-    uint* der_run_info;         // uint2 per run: its template (bit 31: places in a mixed molecule), the molecule
+    uint* der_run_info;         // uint4 per run: its atoms' base, the molecule, its template (bit 31: places in a mixed molecule)
     uint* der_run_hint;         // per 64 derived points + 1: the run of the first
-    uint* der_template;         // per template + 1: its first entry (der_offset's, der_radius's)
+    uint* der_template;         // uint4 per template: z its first entry (der_offset's, der_radius's)
 };
 MD_SHADER_ARGS(Args);
 
@@ -615,8 +615,14 @@ uint ref_point(Args a, uint r) {
 // Point p's atom: a static point's from atom_order; a small molecule's
 // through its run (md_render_point_runs_t: its record's first atom and its
 // kind's atom at its place). Not atom_order's tail: held once per kind.
-uint point_atom(Args a, uint p) {
-    if (p < a.static_atoms) return a.atom_order[p];
+uint point_atom(Args a, uint p) { uint t; return point_atom_type(a, p, t); }
+
+// ... and its type: a static point's from atom_type (per point), a small molecule's from its kind
+uint point_atom_type(Args a, uint p, out uint type) {
+    if (p < a.static_atoms) {
+        type = (a.types[p >> 1u] >> ((p & 1u) * 16u)) & 0xFFFFu;
+        return a.atom_order[p];
+    }
     uint x = p - a.static_atoms;
     uint q = x >> 6u;
     uint lo = a.pt_hint[q], hi = a.pt_hint[q + 1u];
@@ -626,12 +632,14 @@ uint point_atom(Args a, uint p) {
     }
     uint4 r = loadAligned<16>(recs_cur(a) + lo);
     uint kz = loadAligned<16>((uint4*)a.kinds + (r.z & ~REC_MIXED)).z;
-    return r.x + a.kind_atom[kz + x - a.pt_start[lo]];
+    uint e = kz + x - a.pt_start[lo];
+    type = a.kind_type[e];
+    return r.x + a.kind_atom[e];
 }
 
 // A point's w: its atom's type (the topology's atom_type, 16 bits an atom), or the caller's radius for its atom
-uint point_w(Args a, uint p, uint atom) {
-    return a.has_radius != 0u ? a.radius_override[atom] : (a.types[atom >> 1u] >> ((atom & 1u) * 16u)) & 0xFFFFu;
+uint point_w(Args a, uint atom, uint type) {
+    return a.has_radius != 0u ? a.radius_override[atom] : type;
 }
 
 // A point into the copy: one aligned 16-byte store, whole, so a wave writes
@@ -654,10 +662,11 @@ void sol_gather(uint3 tid : SV_DispatchThreadID) {
     Args a = MD_ARGS;
     uint n = a.atom_count;
     for (uint p = tid.x; p < n; p += grid_threads(n)) {
-        uint atom = point_atom(a, p);
+        uint type;
+        uint atom = point_atom_type(a, p, type);
         uint at = atom_at(a, atom);
         uint* q = a.position + at * (a.stride >> 2u);
-        store_point(a.points, p, uint3(q[0], q[1], q[2]), point_w(a, p, atom));
+        store_point(a.points, p, uint3(q[0], q[1], q[2]), point_w(a, atom, type));
         if (a.has_velocity != 0u) {
             uint* w = a.velocity + at * (a.vel_stride >> 2u);
             storeAligned<8>((uint2*)a.vel_out + p, uint2(w[0], w[1]));
@@ -772,7 +781,9 @@ void fr_gather_body(uint3 tid, const uint COUNT) {
             pos = a.w0 * x0 + a.w1 * x1 + a.w2 * x2 + a.w3 * x3;
             vel = a.dw0 * x0 + a.dw1 * x1 + a.dw2 * x2 + a.dw3 * x3;
         }
-        store_point(points, p, asuint(pos), point_w(a, p, point_atom(a, p)));
+        uint type;
+        uint atom = point_atom_type(a, p, type);
+        store_point(points, p, asuint(pos), point_w(a, atom, type));
         if (vel_out) storeAligned<8>((uint2*)a.vel_out + p, uint2(md_float_to_half(vel.x) | (md_float_to_half(vel.y) << 16u), md_float_to_half(vel.z)));
     }
 }
@@ -1041,9 +1052,9 @@ void derive(uint3 tid : SV_DispatchThreadID) {
             uint mid = (lo + hi + 1u) >> 1u;
             if (a.der_run_start[mid] <= d) lo = mid; else hi = mid - 1u;
         }
-        uint2 info = loadAligned<8>((uint2*)a.der_run_info + lo);
-        uint  e    = a.der_template[info.x & 0x7FFFFFFFu] + d - a.der_run_start[lo];
-        bool  loc  = (info.x & 0x80000000u) != 0u;      // members places in the run's molecule, else references
+        uint4 info = loadAligned<16>((uint4*)a.der_run_info + lo);
+        uint  e    = loadAligned<16>((uint4*)a.der_template + (info.z & 0x7FFFFFFFu)).z + d - a.der_run_start[lo];
+        bool  loc  = (info.z & 0x80000000u) != 0u;      // members places in the run's molecule, else references
         uint  base = loc ? a.mixed_point[info.y] : 0u;
         uint   o0  = a.der_offset[e], o1 = a.der_offset[e + 1u];
         float3 ref = ld3(a.points, 4u * (loc ? base + a.der_member[o0] : ref_point(a, a.der_member[o0])));

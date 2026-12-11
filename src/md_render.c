@@ -234,11 +234,13 @@ typedef struct gpu_batch_t {
     uint32_t      run_first, run_count;                           /* CAPSULES runs (md_render_runs_t): none for a count of 0 */
     md_gpu_addr_t run_record, run_start, run_hint, run_templates, run_pairs, run_ids;
     uint32_t      run_has_ids, _rpad;                             /* 1: run_ids given */
-    uint32_t      pr_first, pr_count;                             /* point runs (md_render_point_runs_t): none for a count of 0 */
-    md_gpu_addr_t pr_record, pr_start, pr_hint, pr_templates, pr_attrs, pr_types;
-    uint32_t      pr_has_types, pr_end;                           /* 1: pr_types given; the points past the runs: from pr_end on */
+    struct {                                                      /* point runs (md_render_point_runs_t), two sets: none for a count of 0 */
+        uint32_t      first, count;
+        md_gpu_addr_t record, start, hint, templates, attrs, types;
+        uint32_t      has_types, end;                             /* 1: types given; the points past the runs: from end on */
+    } pr[2];
 } gpu_batch_t;
-_Static_assert(sizeof(gpu_batch_t) == 736, "Batch mirror");
+_Static_assert(sizeof(gpu_batch_t) == 800, "Batch mirror");
 
 typedef struct gpu_args_t {
     md_gpu_addr_t        view;
@@ -1048,7 +1050,8 @@ static void canonical_geometry(md_render_batch_t* out, const md_render_batch_t* 
     out->points.visible[0]      = b->points.visible[0];
     out->points.visible[1]      = b->points.visible[1];
     out->points.marks           = b->points.marks;      /* addresses: the mask pass draws from them */
-    out->points.runs            = b->points.runs;
+    out->points.runs[0]         = b->points.runs[0];
+    out->points.runs[1]         = b->points.runs[1];
     out->index           = b->index;
     out->index_base      = b->kind == MD_RENDER_CAPSULES ? b->index_base : 0;
     out->runs            = b->kind == MD_RENDER_CAPSULES ? b->runs : (md_render_runs_t){0};
@@ -1206,10 +1209,14 @@ static bool validate(const md_render_frame_t* f) {
             MD_LOG_ERROR("md_render: batch %u: transparency is for spheres, capsules and triangles (not yet splines and polygons)", i);
             return false;
         }
-        const md_render_point_runs_t* pr = &b->points.runs;
-        if (pr->count && (!pr->record || !pr->start || !pr->hint || !pr->templates || !pr->attrs || pr->first + (uint64_t)pr->points > b->points.count)) {
-            MD_LOG_ERROR("md_render: batch %u: point runs need their records, starts, hints, templates and attributes, over points of the batch", i);
-            return false;
+        for (int k = 0; k < 2; ++k) {
+            const md_render_point_runs_t* pr = &b->points.runs[k];
+            const md_render_point_runs_t* p0 = &b->points.runs[0];
+            if (pr->count && (!pr->record || !pr->start || !pr->hint || !pr->templates || !pr->attrs || pr->first + (uint64_t)pr->points > b->points.count ||
+                              (k == 1 && p0->count && pr->first < p0->first + p0->points))) {
+                MD_LOG_ERROR("md_render: batch %u: point runs need their records, starts, hints, templates and attributes, over points of the batch, the second set's after the first's", i);
+                return false;
+            }
         }
         switch (b->kind) {
         case MD_RENDER_SPHERES:
@@ -1662,7 +1669,8 @@ static void no_null(gpu_batch_t* g, md_gpu_addr_t zero) {
                              &g->page_visible0, &g->page_visible1, &g->page_marks, &g->page_id_visible0, &g->page_id_visible1,
                              &g->page_color, &g->page_palette_index,
                              &g->run_record, &g->run_start, &g->run_hint, &g->run_templates, &g->run_pairs, &g->run_ids,
-                             &g->pr_record, &g->pr_start, &g->pr_hint, &g->pr_templates, &g->pr_attrs, &g->pr_types };
+                             &g->pr[0].record, &g->pr[0].start, &g->pr[0].hint, &g->pr[0].templates, &g->pr[0].attrs, &g->pr[0].types,
+                             &g->pr[1].record, &g->pr[1].start, &g->pr[1].hint, &g->pr[1].templates, &g->pr[1].attrs, &g->pr[1].types };
     for (size_t i = 0; i < sizeof(opt) / sizeof(opt[0]); ++i) if (!*opt[i]) *opt[i] = zero;
 }
 
@@ -1689,17 +1697,19 @@ static void fill_batch(gpu_batch_t* g, const md_render_batch_t* b, uint32_t n_in
     g->radius_table   = radii ? p->radius_table : 0;
     g->radius_table_count = g->radius_table ? (p->radius_table_count < 0x10000u ? p->radius_table_count : 0x10000u) : 0;
     g->attr_index     = p->attr_index;
-    if (p->runs.count) {
-        g->pr_first      = p->runs.first;
-        g->pr_count      = p->runs.count;
-        g->pr_record     = p->runs.record;
-        g->pr_start      = p->runs.start;
-        g->pr_hint       = p->runs.hint;
-        g->pr_templates  = p->runs.templates;
-        g->pr_attrs      = p->runs.attrs;
-        g->pr_types      = p->runs.types;
-        g->pr_has_types  = p->runs.types && g->radius_table ? 1u : 0u;
-        g->pr_end        = p->runs.first + p->runs.points;
+    for (int k = 0; k < 2; ++k) {
+        const md_render_point_runs_t* r = &p->runs[k];
+        if (!r->count) continue;
+        g->pr[k].first     = r->first;
+        g->pr[k].count     = r->count;
+        g->pr[k].record    = r->record;
+        g->pr[k].start     = r->start;
+        g->pr[k].hint      = r->hint;
+        g->pr[k].templates = r->templates;
+        g->pr[k].attrs     = r->attrs;
+        g->pr[k].types     = r->types;
+        g->pr[k].has_types = r->types && g->radius_table ? 1u : 0u;
+        g->pr[k].end       = r->first + r->points;
     }
     g->color          = p->color.data;
     g->palette_index  = p->palette_index.data;

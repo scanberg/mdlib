@@ -139,6 +139,20 @@ static const uint COLOR_POINTS  = 0u;
 static const uint COLOR_UNIFORM = 1u;
 static const uint COLOR_PALETTE = 2u;
 
+// A set of point runs (md_render_point_runs_t)
+struct PointRuns {
+    uint    first;              // points from this one on, to end, are of runs
+    uint    count;              // ... of this many; 0: none
+    uint*   record;             // uint4 per run: x its first attribute, z its template (bits 0..30)
+    uint*   start;              // per run + 1: its first point less first
+    uint*   hint;               // per 64 points + 1: the run of point 64 q
+    uint*   templates;          // uint4 per template: z its first entry
+    uint*   attrs;              // per entry: its attribute less the run's first
+    uint*   types;              // per entry: its type (has_types)
+    uint    has_types;
+    uint    end;
+};
+
 struct BatchData {
     uint    kind;
     uint    count;
@@ -273,16 +287,8 @@ struct BatchData {
     uint*   run_ids;            // per entry: its id less the run's first (run_has_ids)
     uint    run_has_ids;        // 1: run_ids given; 0: an entry's id is its place
     uint    _rpad;
-    uint    pr_first;           // point runs (md_render_point_runs_t): points from this one on, to pr_end, are of runs
-    uint    pr_count;           // ... of this many; 0: none
-    uint*   pr_record;          // uint4 per run: x its first attribute, z its template (bits 0..30)
-    uint*   pr_start;           // per run + 1: its first point less pr_first
-    uint*   pr_hint;            // per 64 points + 1: the run of point 64 q
-    uint*   pr_templates;       // uint4 per template: z its first entry
-    uint*   pr_attrs;           // per entry: its attribute less the run's first
-    uint*   pr_types;           // per entry: its type (pr_has_types)
-    uint    pr_has_types;
-    uint    pr_end;
+    PointRuns pr0;              // point runs (md_render_point_runs_t), two sets, the second's after the first's
+    PointRuns pr1;
 };
 static const uint COPY_NONE = 0u, COPY_COPIES = 1u, COPY_TRANSFORMS = 2u;
 static const uint SM_POSITION = 1u, SM_VELOCITY = 2u, SM_RADIUS = 4u, SM_SPL_AXIS = 8u, SM_CAP_SIDE = 16u, SM_TRI_NORMAL = 32u;
@@ -718,33 +724,42 @@ float3 load_vel(Batch b, uint i) {
 }
 
 // ---- Point runs (md_render_point_runs_t): points of copies of templates ----
-bool in_point_runs(Batch b, uint pi) { return b.p->pr_count != 0u && pi >= b.p->pr_first && pi < b.p->pr_end; }
-uint pr_gate(Batch b, uint i) { return b.p->pr_count != 0u ? i : 0u; }
-
-// Point pi's run's record (in_point_runs) and its entry in the run's template
-uint2 point_run_entry(Batch b, uint pi, out uint4 rec) {
+// The set point pi is of (0, 1), or 2 for none
+PointRuns point_runs(Batch b, uint s) { return s == 0u ? b.p->pr0 : b.p->pr1; }
+uint point_runs_set(Batch b, uint pi) {
     BatchData* p = b.p;
-    uint x = pi - p->pr_first;
+    if (p->pr0.count != 0u && pi >= p->pr0.first && pi < p->pr0.end) return 0u;
+    if (p->pr1.count != 0u && pi >= p->pr1.first && pi < p->pr1.end) return 1u;
+    return 2u;
+}
+
+// Point pi's run's record (of set s) and its entry in the run's template
+uint2 point_run_entry(Batch b, uint s, uint pi, out uint4 rec) {
+    PointRuns r = point_runs(b, s);
+    uint x = pi - r.first;
     uint q = x >> 6u;
-    uint lo = p->pr_hint[pr_gate(b, q)], hi = p->pr_hint[pr_gate(b, q + 1u)];
+    uint lo = r.hint[q], hi = r.hint[q + 1u];
     while (lo < hi) {
         uint mid = (lo + hi + 1u) >> 1u;
-        if (p->pr_start[pr_gate(b, mid)] <= x) lo = mid; else hi = mid - 1u;
+        if (r.start[mid] <= x) lo = mid; else hi = mid - 1u;
     }
-    rec = loadAligned<16>((uint4*)p->pr_record + pr_gate(b, lo));
-    uint place = x - p->pr_start[pr_gate(b, lo)];
-    uint entry = loadAligned<16>((uint4*)p->pr_templates + pr_gate(b, rec.z & 0x7FFFFFFFu)).z + place;
+    rec = loadAligned<16>((uint4*)r.record + lo);
+    uint place = x - r.start[lo];
+    uint entry = loadAligned<16>((uint4*)r.templates + (rec.z & 0x7FFFFFFFu)).z + place;
     return uint2(lo, entry);
 }
 
 uint attr_of(Batch b, uint pi) {
     uint ai;
-    if (in_point_runs(b, pi)) {
+    uint rs = point_runs_set(b, pi);
+    if (rs < 2u) {
         uint4 rec;
-        uint2 re = point_run_entry(b, pi, rec);
-        ai = rec.x + b.p->pr_attrs[pr_gate(b, re.y)];
+        uint2 re = point_run_entry(b, rs, pi, rec);
+        ai = rec.x + point_runs(b, rs).attrs[re.y];
     } else {
-        uint k = (b.p->pr_count != 0u && pi >= b.p->pr_end) ? pi - (b.p->pr_end - b.p->pr_first) : pi;   // the runs' points not held
+        uint k = pi;                                    // the runs' points not held
+        if (b.p->pr0.count != 0u && pi >= b.p->pr0.end) k -= b.p->pr0.end - b.p->pr0.first;
+        if (b.p->pr1.count != 0u && pi >= b.p->pr1.end) k -= b.p->pr1.end - b.p->pr1.first;
         ai = ((b.flags & F_ATTR_INDEX) != 0u) ? b.attr_index[gated(b, F_ATTR_INDEX, k)] : pi;
     }
     if ((ATTR_OFFSETS & 1u) != 0u && (b.ao_ & 0x20u) != 0u) ai += b.p->attr_offset[b.ao_ >> 7];    // the instance's (with_inst)
@@ -936,10 +951,11 @@ Mat load_transform(float4* t, uint inst) {
 float point_radius(Batch b, uint pi) {
     if ((b.flags & F_RADIUS) == 0u) return 0.0;
     uint t;
-    if ((b.flags & F_RADIUS_TABLE) != 0u && b.p->pr_has_types != 0u && in_point_runs(b, pi)) {
+    uint rs = (b.flags & F_RADIUS_TABLE) != 0u ? point_runs_set(b, pi) : 2u;
+    if (rs < 2u && point_runs(b, rs).has_types != 0u) {
         uint4 rec;
-        uint2 re = point_run_entry(b, pi, rec);
-        t = b.p->pr_types[pr_gate(b, re.y)];          // its template's
+        uint2 re = point_run_entry(b, rs, pi, rec);
+        t = point_runs(b, rs).types[re.y];            // its template's
     } else {
         float v = b.radius[gated(b, F_RADIUS, pi) * (b.rad_stride >> 2)];
         if ((b.flags & F_RADIUS_TABLE) == 0u) return v;

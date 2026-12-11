@@ -51,7 +51,7 @@ typedef struct topo_layout_t {
     uint64_t bond_cluster_offset[MD_RENDER_MOL_BOND_KIND_COUNT];
     uint64_t backbone_index, backbone_segment, backbone_carbonyl, backbone_chain;
     uint64_t nucleic_index, nucleic_segment, nucleic_face;
-    uint64_t derived_offset, derived_member, derived_weight, derived_radius, derived_run_start, derived_run_info, derived_run_hint, derived_template;
+    uint64_t derived_offset, derived_member, derived_weight, derived_radius, derived_run_start, derived_run_info, derived_run_hint, derived_template, derived_attr;
     uint64_t lod_range, lod_residue, lod_cluster_offset[MD_RENDER_MOL_LOD_LEVELS], lod_key[MD_RENDER_MOL_LOD_LEVELS];
     uint64_t ring_points[MD_RENDER_MOL_RING_SIZES], ring_segment[MD_RENDER_MOL_RING_SIZES], stick_points, stick_segment;
     uint64_t gap_points, gap_residue;
@@ -1966,14 +1966,15 @@ bool md_render_mol_plan(md_render_mol_plan_t* out, const md_system_t* sys, const
        templates of their own, members as references (MIX_REF) */
     uint32_t n_drun = 0, n_dtmpl = 0, n_dent = 0, n_dtmem = 0;
     uint32_t* dr_start = md_temp_alloc(temp, ((size_t)n_der + 2) * 4u);
-    uint32_t* dr_info  = md_temp_alloc(temp, ((size_t)n_der + 1) * 8u);
+    uint32_t* dr_info  = md_temp_alloc(temp, ((size_t)n_der + 1) * 16u);
+    uint32_t* de_attr  = md_temp_alloc(temp, ((size_t)n_der + 1) * 4u);
     uint32_t* dt_first = md_temp_alloc(temp, ((size_t)n_der + 2) * 4u);
     uint32_t* de_off   = md_temp_alloc(temp, ((size_t)n_der + 2) * 4u);
     uint32_t* de_mem   = md_temp_alloc(temp, ((size_t)n_dmem + 1) * 4u);
     float*    de_w     = md_temp_alloc(temp, ((size_t)n_dmem + 1) * 4u);
     float*    de_rad   = md_temp_alloc(temp, ((size_t)n_der + 1) * 4u);
     int32_t*  d_owner  = md_temp_alloc(temp, ((size_t)n_der + 1) * 4u);
-    if (!dr_start || !dr_info || !dt_first || !de_off || !de_mem || !de_w || !de_rad || !d_owner) return false;
+    if (!dr_start || !dr_info || !de_attr || !dt_first || !de_off || !de_mem || !de_w || !de_rad || !d_owner) return false;
     for (uint32_t d = 0; d < n_der; ++d) {
         int32_t o = -1;
         for (uint32_t j = der.offset[d]; j < der.offset[d + 1]; ++j) {
@@ -2008,9 +2009,11 @@ bool md_render_mol_plan(md_render_mol_plan_t* out, const md_system_t* sys, const
                     h ^= m; h *= 0x01000193u; h ^= wb; h *= 0x01000193u; h ^= h >> 15;
                     n_dtmem++;
                 }
-                de_rad[n_dent] = der.radius[q];
+                de_rad[n_dent]  = der.radius[q];
+                de_attr[n_dent] = o >= 0 ? der.atom[q] - sm_atoms[sm_aoff[o]] : der.atom[q];   /* less the molecule's first atom */
                 uint32_t rb; memcpy(&rb, &der.radius[q], 4);
                 h ^= rb ^ ((der.offset[q + 1] - der.offset[q]) << 24); h *= 0x01000193u;
+                h ^= de_attr[n_dent]; h *= 0x01000193u;
                 n_dent++;
                 de_off[n_dent] = n_dtmem;
             }
@@ -2020,7 +2023,8 @@ bool md_render_mol_plan(md_render_mol_plan_t* out, const md_system_t* sys, const
                     const uint32_t c = htab[slot] - 1, c0 = dt_first[c], c1 = dt_first[c + 1];
                     if (thash[c] != h || c1 - c0 != n_dent - ent0 || de_off[c1] - de_off[c0] != n_dtmem - mem0) continue;
                     bool same = true;
-                    for (uint32_t q = 0; same && q < c1 - c0; ++q) same = de_off[c0 + q + 1] - de_off[c0] == de_off[ent0 + q + 1] - mem0 && de_rad[c0 + q] == de_rad[ent0 + q];
+                    for (uint32_t q = 0; same && q < c1 - c0; ++q) same = de_off[c0 + q + 1] - de_off[c0] == de_off[ent0 + q + 1] - mem0 && de_rad[c0 + q] == de_rad[ent0 + q] &&
+                                                                         de_attr[c0 + q] == de_attr[ent0 + q];
                     for (uint32_t j = 0; same && j < n_dtmem - mem0; ++j) same = de_mem[de_off[c0] + j] == de_mem[mem0 + j] && de_w[de_off[c0] + j] == de_w[mem0 + j];
                     if (same) { t = c; break; }
                 }
@@ -2050,8 +2054,10 @@ bool md_render_mol_plan(md_render_mol_plan_t* out, const md_system_t* sys, const
                 }
             }
             dr_start[n_drun] = d;
-            dr_info[2 * (size_t)n_drun + 0] = t | (o >= 0 ? 0x80000000u : 0u);
-            dr_info[2 * (size_t)n_drun + 1] = o >= 0 ? mm_of[o] : 0u;
+            dr_info[4 * (size_t)n_drun + 0] = o >= 0 ? sm_atoms[sm_aoff[o]] : 0u;     /* its attributes' base (md_render_point_runs_t) */
+            dr_info[4 * (size_t)n_drun + 1] = o >= 0 ? mm_of[o] : 0u;
+            dr_info[4 * (size_t)n_drun + 2] = t | (o >= 0 ? 0x80000000u : 0u);
+            dr_info[4 * (size_t)n_drun + 3] = 0u;
             n_drun++;
             d = e;
         }
@@ -2181,9 +2187,9 @@ bool md_render_mol_plan(md_render_mol_plan_t* out, const md_system_t* sys, const
     T->kind_bond_count = n_kbonds;
     uint64_t o = 0;
     L.state               = o; o = align256(o + 4u);            /* the regroups' count: word 0 */
-    L.atom_type           = o; o = align256(o + ((uint64_t)n + 1) / 2 * 4u);
+    L.atom_type           = o; o = align256(o + ((uint64_t)n_res - small_atoms + 1) / 2 * 4u);   /* the static points' (the small ones': their kinds') */
     L.type_radius         = o; o = align256(o + ((uint64_t)sys->atom.type.count + 1) * 4u);
-    L.atom_order          = o; o = align256(o + ((uint64_t)n_res - small_atoms + n_der + n_lp) * 4u);   /* not the small points: their kinds' */
+    L.atom_order          = o; o = align256(o + ((uint64_t)n_res - small_atoms + n_lp) * 4u);   /* not the small or derived points: their runs' */
     /* atom -> point, read where it changes with the regroups (small molecules); without them the derived points'
        members are written as points, and there is none (H1N1: 53 MB, 4 B an atom) */
     const uint32_t rwords = (n + 31) / 32;
@@ -2218,9 +2224,10 @@ bool md_render_mol_plan(md_render_mol_plan_t* out, const md_system_t* sys, const
     L.lipid_slab_profile  = o; o = align256(o + (uint64_t)n_slab * 16u);
     L.lipid_slab_side     = o; o = align256(o + (uint64_t)n_slab * 4u);
     L.derived_run_start   = o; o = align256(o + ((uint64_t)n_drun + 1u) * 4u);
-    L.derived_run_info    = o; o = align256(o + (uint64_t)n_drun * 8u);
+    L.derived_run_info    = o; o = align256(o + (uint64_t)n_drun * 16u);
     L.derived_run_hint    = o; o = align256(o + ((uint64_t)(n_der + 63u) / 64u + 1u) * 4u);
-    L.derived_template    = o; o = align256(o + ((uint64_t)n_dtmpl + 1u) * 4u);
+    L.derived_template    = o; o = align256(o + ((uint64_t)n_dtmpl + 1u) * 16u);
+    L.derived_attr        = o; o = align256(o + (uint64_t)n_dent * 4u);
     L.derived_offset      = o; o = align256(o + ((uint64_t)n_dent + 1u) * 4u);
     L.derived_member      = o; o = align256(o + (uint64_t)n_dtmem * 4u);
     L.derived_weight      = o; o = align256(o + (uint64_t)n_dtmem * 4u);
@@ -2240,19 +2247,18 @@ bool md_render_mol_plan(md_render_mol_plan_t* out, const md_system_t* sys, const
         const md_particle_type_data_t* PT = &sys->atom.type;
         uint16_t* type   = (uint16_t*)(img + L.atom_type);
         float*    radius = (float*)(img + L.type_radius);
-        for (uint32_t i = 0; i < n; ++i) type[i] = sys->atom.type_idx ? sys->atom.type_idx[i] : 0;
+        for (uint32_t p = 0; p < n_res - small_atoms; ++p) type[p] = sys->atom.type_idx ? sys->atom.type_idx[order[p]] : 0;
         for (size_t t = 0; t < PT->count; ++t) radius[t] = PT->radius ? PT->radius[t] : 0.0f;
         T->type_count = (uint32_t)PT->count;
     }
     const size_t n_ord = (size_t)n_res - small_atoms;      /* atom_order's points before the derived */
     memcpy(img + L.atom_order, order, n_ord * 4u);
-    if (n_der) memcpy(img + L.atom_order + n_ord * 4u, der.atom, (size_t)n_der * 4u);
     for (uint32_t j = 0; j < n_lod; ++j) {
         /* each level's points after the derived: their atom, static points and residue, their clusters; the keys of
            the elements of the level before (the static points; else its keyed points) as their batch numbers its
            points (from its first): the level's after them */
         const uint32_t f = T->lod_first[j], m = lv[j].count;
-        memcpy(img + L.atom_order + (n_ord + n_der + f) * 4u, lv[j].atom, (size_t)m * 4u);
+        memcpy(img + L.atom_order + (n_ord + f) * 4u, lv[j].atom, (size_t)m * 4u);
         memcpy(img + L.lod_range + (size_t)f * 8u, lv[j].range, (size_t)m * 8u);
         memcpy(img + L.lod_residue + (size_t)f * 4u, lv[j].res, (size_t)m * 4u);
         memcpy(img + L.lod_cluster_offset[j], lv[j].coff, ((size_t)lv[j].clusters + 1u) * 4u);
@@ -2342,13 +2348,20 @@ bool md_render_mol_plan(md_render_mol_plan_t* out, const md_system_t* sys, const
         for (uint32_t k = 0; k < n_ord_all; ++k) single[oh.od_id[k] >> 5] &= ~(1u << (oh.od_id[k] & 31u));
     }
     memcpy(img + L.derived_run_start, dr_start, ((size_t)n_drun + 1u) * 4u);
-    memcpy(img + L.derived_run_info,  dr_info,  (size_t)n_drun * 8u);
+    memcpy(img + L.derived_run_info,  dr_info,  (size_t)n_drun * 16u);
+    memcpy(img + L.derived_attr,      de_attr,  (size_t)n_dent * 4u);
     {
         uint32_t* hint = (uint32_t*)(img + L.derived_run_hint);
         for (uint32_t r = 0; r < n_drun; ++r) for (uint32_t q = (dr_start[r] + 63u) / 64u; 64u * q < dr_start[r + 1]; ++q) hint[q] = r;
         hint[(n_der + 63u) / 64u] = n_drun ? n_drun - 1u : 0u;
     }
-    memcpy(img + L.derived_template,  dt_first, ((size_t)n_dtmpl + 1u) * 4u);
+    {
+        uint32_t* tm = (uint32_t*)(img + L.derived_template);       /* uint4: its entries, 0, its first, 0 */
+        for (uint32_t t = 0; t <= n_dtmpl; ++t) {
+            tm[4 * (size_t)t + 0] = t < n_dtmpl ? dt_first[t + 1] - dt_first[t] : 0u;
+            tm[4 * (size_t)t + 2] = dt_first[t];
+        }
+    }
     memcpy(img + L.derived_offset,    de_off,   ((size_t)n_dent + 1u) * 4u);
     memcpy(img + L.derived_member,    de_mem,   (size_t)n_dtmem * 4u);
     memcpy(img + L.derived_weight,    de_w,     (size_t)n_dtmem * 4u);
@@ -2432,6 +2445,7 @@ bool md_render_mol_plan(md_render_mol_plan_t* out, const md_system_t* sys, const
     T->derived_run_info    = L.derived_run_info;
     T->derived_run_hint    = L.derived_run_hint;
     T->derived_template    = L.derived_template;
+    T->derived_attr        = L.derived_attr;
     T->derived_offset      = L.derived_offset;
     T->derived_member      = L.derived_member;
     T->derived_weight      = L.derived_weight;
@@ -2496,6 +2510,7 @@ bool md_render_mol_write(md_gpu_stream_t s, md_render_mol_topo_t* out, const md_
     out->derived_run_info    = base + plan->layout.derived_run_info;
     out->derived_run_hint    = base + plan->layout.derived_run_hint;
     out->derived_template    = base + plan->layout.derived_template;
+    out->derived_attr        = base + plan->layout.derived_attr;
     out->derived_offset      = base + plan->layout.derived_offset;
     out->derived_member      = base + plan->layout.derived_member;
     out->derived_weight      = base + plan->layout.derived_weight;
@@ -3693,8 +3708,9 @@ static md_render_points_t atom_points(const md_render_mol_topo_t* topo, md_gpu_a
     p.visible[0]      = rep->visible;
     p.visible[1]      = atoms->visible;
     p.marks           = atoms->marks;
-    p.runs            = md_render_mol_point_runs(topo);   /* the small molecules' points: their kinds' atoms and types */
-    if (atoms->radius) p.runs.types = 0;                  /* the caller's radii are in w */
+    p.runs[0]         = md_render_mol_point_runs(topo);   /* the small molecules' points: their kinds' atoms and types */
+    if (atoms->radius) p.runs[0].types = 0;               /* the caller's radii are in w */
+    p.runs[1]         = md_render_mol_derived_runs(topo); /* the derived points' atoms */
     return p;
 }
 
@@ -3707,14 +3723,17 @@ static void move_points(md_render_points_t* p, uint32_t first) {
     p->radius    += (md_gpu_addr_t)first * p->radius_stride;
     if (p->velocity) p->velocity += (md_gpu_addr_t)first * p->velocity_stride;
     p->attr_index += (md_gpu_addr_t)first * 4u;
-    md_render_point_runs_t* r = &p->runs;           /* whole, or none: a batch starts before them or past them */
-    if (r->count && first > r->first) {
-        MD_ASSERT(first >= r->first + r->points);
-        p->attr_index -= (md_gpu_addr_t)r->points * 4u;      /* attr_index holds no entries for them */
-        memset(r, 0, sizeof(*r));
-    } else if (r->count) {
-        r->first -= first;
+    for (int k = 0; k < 2; ++k) {
+        md_render_point_runs_t* r = &p->runs[k];     /* whole, or none: a batch starts before them or past them */
+        if (r->count && first > r->first) {
+            MD_ASSERT(first >= r->first + r->points);
+            p->attr_index -= (md_gpu_addr_t)r->points * 4u;      /* attr_index holds no entries for them */
+            memset(r, 0, sizeof(*r));
+        } else if (r->count) {
+            r->first -= first;
+        }
     }
+    if (!p->runs[0].count && p->runs[1].count) { p->runs[0] = p->runs[1]; memset(&p->runs[1], 0, sizeof(p->runs[1])); }
 }
 
 static void put(md_render_batch_t* out, uint32_t cap, uint32_t* n, const md_render_batch_t* b) {
@@ -4302,6 +4321,20 @@ md_render_point_runs_t md_render_mol_point_runs(const md_render_mol_topo_t* topo
         .templates = topo->small_tables + SL.kinds,
         .attrs     = topo->small_tables + SL.kind_atom,
         .types     = topo->small_tables + SL.kind_type,
+    };
+}
+
+md_render_point_runs_t md_render_mol_derived_runs(const md_render_mol_topo_t* topo) {
+    if (!topo || !topo->derived_count || !topo->derived_run_count) return (md_render_point_runs_t){0};
+    return (md_render_point_runs_t){
+        .first     = topo->point_count,
+        .count     = topo->derived_run_count,
+        .points    = topo->derived_count,
+        .record    = topo->derived_run_info,
+        .start     = topo->derived_run_start,
+        .hint      = topo->derived_run_hint,
+        .templates = topo->derived_template,
+        .attrs     = topo->derived_attr,
     };
 }
 
