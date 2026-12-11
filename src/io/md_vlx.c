@@ -245,6 +245,8 @@ typedef struct vlx_mm_t {
 	size_t    num_polarizable;	// Sites for which 'polarizable' holds
 	uint32_t* order;			// [count] the file row of the k-th site as an atom of the system
 	bool      in_system;		// The sites were appended to the system's atoms, after the QM atoms
+	uint32_t* sample;			// [count] the sample of the environment each site is of, by file row (vlx_read_mm_samples); NULL for one
+	size_t    num_samples;
 } vlx_mm_t;
 
 
@@ -3397,6 +3399,57 @@ static void vlx_read_mm_environment(vlx_t* vlx, hid_t scf_handle, md_str_t filen
 	MD_LOG_INFO("VeloxChem: %zu embedding sites read from '%s'", vlx->mm.count, path);
 }
 
+// An environment of SAMPLES: the sites of N snapshots of a fluctuating environment around the same QM region,
+// each charge and induced dipole weighted 1/N, so that the potential of all of them is the average of the
+// snapshots' (pe_frame_total.py, which merges VeloxChem's per frame results). The file says which rows are of
+// which sample in pe_frame_total/frame_site_count: [N] integers, the number of consecutive rows of the potential
+// file each sample contributes, in row order. Published per site as atom/embedding_sample, so that what the
+// average is made of - how far the samples scatter about it - can be told from it. Absent, or not adding up to
+// the sites: no samples, logged, and the environment is unaffected.
+#define VLX_H5_SAMPLE_SITE_COUNT "pe_frame_total/frame_site_count"
+
+static void vlx_read_mm_samples(vlx_t* vlx, hid_t file_handle) {
+	vlx_mm_t* mm = &vlx->mm;
+	if (mm->pot.num_sites == 0 || !h5_link_exists(file_handle, VLX_H5_SAMPLE_SITE_COUNT)) {
+		return;
+	}
+	size_t dim[2] = {0};
+	if (h5_read_dataset_dims(dim, 2, file_handle, VLX_H5_SAMPLE_SITE_COUNT) != 1 || dim[0] == 0) {
+		MD_LOG_ERROR("VeloxChem: " VLX_H5_SAMPLE_SITE_COUNT " is not a list of site counts; the samples are not read");
+		return;
+	}
+	const size_t num_samples = dim[0];
+	md_temp_scope_t temp = md_temp_begin_avoid(vlx->arena);
+	int64_t* count = md_temp_alloc_array(temp, int64_t, num_samples);
+	if (!h5_read_dataset_data(count, num_samples, file_handle, H5T_NATIVE_INT64, VLX_H5_SAMPLE_SITE_COUNT)) {
+		MD_LOG_ERROR("VeloxChem: failed to read " VLX_H5_SAMPLE_SITE_COUNT);
+		goto done;
+	}
+	size_t total = 0;
+	for (size_t s = 0; s < num_samples; ++s) {
+		if (count[s] <= 0) {
+			MD_LOG_ERROR("VeloxChem: sample %zu of " VLX_H5_SAMPLE_SITE_COUNT " has no sites; the samples are not read", s);
+			goto done;
+		}
+		total += (size_t)count[s];
+	}
+	if (total != mm->pot.num_sites) {
+		MD_LOG_ERROR("VeloxChem: the samples of " VLX_H5_SAMPLE_SITE_COUNT " count %zu sites, the potential %zu; the samples are not read",
+			total, mm->pot.num_sites);
+		goto done;
+	}
+	mm->sample = md_alloc(vlx->arena, sizeof(uint32_t) * total);
+	for (size_t s = 0, row = 0; s < num_samples; ++s) {
+		for (int64_t i = 0; i < count[s]; ++i) {
+			mm->sample[row++] = (uint32_t)s;
+		}
+	}
+	mm->num_samples = num_samples;
+	MD_LOG_INFO("VeloxChem: the embedding environment is %zu samples", num_samples);
+done:
+	md_temp_end(temp);
+}
+
 // The fragment's residue. VeloxChem names the fragments it writes '<residue>_pe' and '<residue>_npe'
 // (EnsembleDriver.write_pot_files): the tag says HOW a fragment is embedded, which the polarizability
 // column carries, not WHAT it is, which is what a component's name says - and a label holds 6
@@ -3476,19 +3529,24 @@ static void vlx_publish_mm(const vlx_t* vlx) {
 	md_temp_scope_t temp = md_temp_begin_avoid(vlx->arena);
 	double* charge = md_temp_alloc_array(temp, double, num_atoms);
 	double* polar  = md_temp_alloc_array(temp, double, num_atoms);
+	double* sample = vlx->mm.sample ? md_temp_alloc_array(temp, double, num_atoms) : NULL;
 	for (size_t i = 0; i < num_qm; ++i) {
 		charge[i] = NAN;
 		polar[i]  = NAN;
+		if (sample) sample[i] = NAN;
 	}
 	// The parameters are by file row, the atoms in fragment order
 	for (size_t k = 0; k < vlx->mm.count; ++k) {
 		const uint32_t row = vlx->mm.order[k];
 		charge[num_qm + k] = vlx->mm.charge[row];
 		polar [num_qm + k] = vlx->mm.polarizability[row];
+		if (sample) sample[num_qm + k] = (double)vlx->mm.sample[row];
 	}
 
 	md_qm_publish_series(sys, MD_STR_LIT("atom/charge"),         MD_STR_LIT("Embedding Charge"),         md_unit_elementary_charge(),               charge, num_atoms);
 	md_qm_publish_series(sys, MD_STR_LIT("atom/polarizability"), MD_STR_LIT("Embedding Polarizability"), md_unit_pow(md_unit_bohr_radius(), 3),     polar,  num_atoms);
+	// Which sample of the environment (vlx_read_mm_samples) a site is of: 0 to N-1
+	if (sample) md_qm_publish_series(sys, MD_STR_LIT("atom/embedding_sample"), MD_STR_LIT("Embedding Sample"), md_unit_none(), sample, num_atoms);
 
 	md_temp_end(temp);
 }
@@ -4160,6 +4218,7 @@ static bool vlx_read_h5_file(vlx_t* vlx, md_str_t filename, md_system_state_t* s
 			H5Gclose(scf_id);
 		}
 	}
+	vlx_read_mm_samples(vlx, file_id);
 
 	if (!vlx_system_begin(vlx, state)) {
 		goto done;
