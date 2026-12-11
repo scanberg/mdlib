@@ -652,7 +652,7 @@ static bool scene_make(md_gpu_stream_t s, scene_t* sc, uint32_t molecules, clust
         float type_radius[3] = { 0.0f, 1.52f, 1.1f };
         sys.atom.type_idx = types;
         sys.atom.type.count = 3; sys.atom.type.radius = type_radius;
-        sys.bond.count = sc->bonds; sys.bond.pairs = pairs;
+        sys.bond.count = sc->bonds; sys.bond.explicit_pairs = pairs;   /* explicit: compact_count 0 */
         /* --resident: that fraction of the molecules, one block in file order
            (as a structure is); --resident-random: spread at random (the worst
            case, a set no representation makes) */
