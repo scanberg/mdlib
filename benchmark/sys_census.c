@@ -133,6 +133,18 @@ static void census(const md_system_t* sys) {
         }
         nfv = (size_t)ns;
         printf("atom annotations: flags set on %zu atoms (%zu distinct values), hydrogen counts on %zu, formal charges on %zu\n", nf, nfv, nh, nq);
+        // DIAGNOSTIC: the large residues, how many molecules each holds and of how many atoms
+        for (size_t r = 0; r < sys->residue.count; ++r) {
+            const md_urange_t rr = md_system_residue_atom_range(sys, r);
+            if (rr.end - rr.beg < 1024) continue;
+            const md_molecule_idx_t m0 = md_system_molecule_find_by_atom_idx(sys, rr.beg), m1 = md_system_molecule_find_by_atom_idx(sys, rr.end - 1);
+            const md_str_t rn = md_system_residue_name(sys, r);
+            const int32_t a0 = rr.beg;
+            printf("  residue %zu '%.*s' seq %d: %u atoms, molecules %d .. %d (%d), first molecule %zu atoms; first atoms:", r, (int)rn.len, rn.ptr,
+                   sys->residue.seq_id ? sys->residue.seq_id[r] : -1, rr.end - rr.beg, m0, m1, m1 - m0 + 1, md_system_molecule_atom_count(sys, (size_t)m0));
+            for (int k = 0; k < 8; ++k) { const md_str_t an = md_atom_name(&sys->atom, (size_t)(a0 + k)); printf(" %.*s", (int)an.len, an.ptr); }
+            printf("\n");
+        }
         for (size_t i = 0, shown = 0; i < sys->atom.count && shown < 6; ++i) {
             if (!(sys->atom.hydrogen_count && sys->atom.hydrogen_count[i] && sys->atom.hydrogen_count[i] != (uint8_t)-1)) continue;
             const md_residue_idx_t r = md_system_residue_find_by_atom_idx(sys, i);

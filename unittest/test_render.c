@@ -10036,9 +10036,9 @@ static md_render_camera_t lod_camera(const lod_host_t* h, const md_system_state_
    the next atom is not within two bonds of the piece. One of 134 carbons
    packed in a chain (a lipid's size) is 14 points of 9 or 10 atoms, across
    the clusters it is packed into; one of 268 in two halves 600 A apart (two
-   lipids a file made one residue: one molecule) is pieces of either half
-   alone, all drawn, 4 atoms at the end of the first (where the bonds end);
-   one of 600 is 60 of 10. Up the levels, the packed 134 comes to one
+   lipids a file made one residue: a molecule each, a residue of copies) is
+   pieces of either half alone, all drawn, 14 of 9 or 10 each; one of 600 is
+   60 of 10. Up the levels, the packed 134 comes to one
    sphere, and none spans the halves. */
 static void pdb_blob(md_array(char)* text, md_allocator_i* alloc, int* serial, const char* res, int seq, int n, float x0, float x1) {
     for (int i = 0; i < n; ++i) {
@@ -10093,7 +10093,7 @@ UTEST(render, mol_lod_of_large_residues) {
         if (r == 1) across += p0 < 134u + 134u && p1 > 134u + 134u;     /* the second residue's halves: its points 134 .. */
     }
     EXPECT_EQ(9u, sizes[0][0]);  EXPECT_EQ(10u, sizes[0][1]);
-    EXPECT_EQ(4u, sizes[1][0]);  EXPECT_EQ(10u, sizes[1][1]);
+    EXPECT_EQ(9u, sizes[1][0]);  EXPECT_EQ(10u, sizes[1][1]);
     EXPECT_EQ(10u, sizes[2][0]); EXPECT_EQ(10u, sizes[2][1]);
     EXPECT_EQ(0u, across);
     /* the packed chain one sphere at some level (it stays there); nothing at any level spans the halves */

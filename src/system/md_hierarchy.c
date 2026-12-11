@@ -572,8 +572,56 @@ static void link_topology_molecules(const md_system_t* sys, int32_t* set, md_arr
 //
 // The links are returned as pairs and never written to sys->bond: they are not bonds, must not be drawn and
 // must not feed ring detection.
+// UNITS. Residues and molecules are two partitions of the atoms, neither within the other: a molecule may hold several
+// residues (a protein), and a residue several molecules, where the data files copies of a molecule as one residue (a
+// Bentopy model names all copies of a placed protein, RNA or metabolite as one residue: rm, pm01, miGLU, of up to
+// millions of beads). What the links make one molecule of a residue is so its unit: the residue, or each copy of a
+// residue of copies.
+// The smallest run of a residue's particle types which the residue is copies of, one after the other: its size if
+// none shorter is (the prefix function of the types). buf is scratch.
+// A residue is copies only past this size: a residue of a force field names its atoms apart (the types of its atoms
+// are no run over and over), and a builder which files its copies as one residue files many
+#define COPIES_MIN_RESIDUE 32
+static uint32_t residue_period(const md_system_t* sys, md_urange_t range, md_array(int32_t)* buf, md_allocator_i* alloc) {
+    const uint32_t n = range.end - range.beg;
+    if (!sys->atom.type_idx || n == 0) return n;
+    const md_particle_type_idx_t* t = sys->atom.type_idx + range.beg;
+    md_array_resize(*buf, n, alloc);
+    int32_t* pi = *buf;
+    pi[0] = 0;
+    for (uint32_t i = 1; i < n; ++i) {
+        int32_t k = pi[i - 1];
+        while (k > 0 && t[i] != t[k]) k = pi[k - 1];
+        if (t[i] == t[k]) k += 1;
+        pi[i] = k;
+    }
+    const uint32_t p0 = n - (uint32_t)pi[n - 1];
+    if (p0 >= n || n % p0 != 0) return n;
+    // Copies are what the bonds keep apart: the least multiple of the run (of the copies of the types) which no bond
+    // (of those which hold molecules) crosses, from a copy to the next. A residue of atoms all of one type bonded in a
+    // chain is no copies of its atom: its chains are, if any.
+    if (sys->bond.count == 0) return p0;
+    if (!sys->bond.explicit_conn.offset) return n;
+    for (uint32_t p = p0; p < n; p += p0) {
+        if (n % p) continue;
+        bool apart = true;
+        for (uint32_t i = 0; i < n && apart; ++i) {
+            const md_urange_t c = conn_range(&sys->bond, (int32_t)(range.beg + i));
+            for (uint32_t j = c.beg; j < c.end && apart; ++j) {
+                const int32_t o = sys->bond.explicit_conn.atom_idx[j] - (int32_t)range.beg;
+                if (o < 0 || (uint32_t)o >= n) continue;    // out of the residue
+                if (!bond_holds_molecule(sys, (size_t)sys->bond.explicit_conn.bond_idx[j])) continue;
+                apart = (uint32_t)o / p == i / p;
+            }
+        }
+        if (apart) return p;
+    }
+    return n;
+}
+
 static md_array(md_atom_pair_t) synthesize_hierarchy_links(const md_system_t* sys, md_allocator_i* alloc) {
     md_array(md_atom_pair_t) links = 0;
+    md_array(int32_t) period_buf = 0;
 
     const size_t atom_count = md_system_atom_count(sys);
     const size_t res_count = sys->residue.count;
@@ -614,18 +662,26 @@ static md_array(md_atom_pair_t) synthesize_hierarchy_links(const md_system_t* sy
             continue;
         }
 
-        int32_t anchor = (int32_t)range.beg;
-        for (uint32_t i = range.beg; i < range.end; ++i) {
-            if (md_atom_flags(&sys->atom, i) & MD_ATOM_FLAG_BACKBONE) {
-                anchor = (int32_t)i;
-                break;
-            }
-        }
+        // Its units (UNITS above): the residue, or each copy of a residue of copies
+        const uint32_t size = range.end - range.beg;
+        const uint32_t period = size >= COPIES_MIN_RESIDUE ? residue_period(sys, range, &period_buf, alloc) : size;
 
-        for (uint32_t i = range.beg; i < range.end; ++i) {
-            if ((int32_t)i != anchor && uf_union(set, anchor, (int32_t)i)) {
-                md_atom_pair_t pair = {{ anchor, (int32_t)i }};
-                md_array_push(links, pair, alloc);
+        int32_t anchor = -1;
+        for (uint32_t cb = range.beg; cb < range.end; cb += period) {
+            const uint32_t ce = cb + period;
+            int32_t a = (int32_t)cb;
+            for (uint32_t i = cb; i < ce; ++i) {
+                if (md_atom_flags(&sys->atom, i) & MD_ATOM_FLAG_BACKBONE) {
+                    a = (int32_t)i;
+                    break;
+                }
+            }
+            if (anchor < 0) anchor = a;
+            for (uint32_t i = cb; i < ce; ++i) {
+                if ((int32_t)i != a && uf_union(set, a, (int32_t)i)) {
+                    md_atom_pair_t pair = {{ a, (int32_t)i }};
+                    md_array_push(links, pair, alloc);
+                }
             }
         }
 
@@ -673,19 +729,26 @@ static md_array(md_atom_pair_t) synthesize_molecule_links(const md_system_t* sys
         }
     }
 
+    md_array(int32_t) period_buf = 0;
     for (size_t ci = 0; ci < sys->residue.count; ++ci) {
         md_urange_t range = md_system_residue_atom_range(sys, ci);
         if (range.end > atom_count) range.end = (uint32_t)atom_count;
         if (range.beg >= range.end) continue;
-        int32_t anchor = -1;
-        for (uint32_t i = range.beg; i < range.end && anchor < 0; ++i) {
-            if (md_atom_particle_kind(&sys->atom, i) != MD_PARTICLE_VIRTUAL_SITE && md_atom_atomic_number(&sys->atom, i) > MD_Z_H) anchor = (int32_t)i;
-        }
-        if (anchor < 0) anchor = (int32_t)range.beg;
-        for (uint32_t i = range.beg; i < range.end; ++i) {
-            if (uf_union(set, anchor, (int32_t)i)) {
-                md_atom_pair_t pair = {{ anchor, (int32_t)i }};
-                md_array_push(links, pair, alloc);
+        // Its units (UNITS above): the residue, or each copy of a residue of copies
+        const uint32_t size = range.end - range.beg;
+        const uint32_t period = size >= COPIES_MIN_RESIDUE ? residue_period(sys, range, &period_buf, alloc) : size;
+        for (uint32_t cb = range.beg; cb < range.end; cb += period) {
+            const uint32_t ce = cb + period;
+            int32_t anchor = -1;
+            for (uint32_t i = cb; i < ce && anchor < 0; ++i) {
+                if (md_atom_particle_kind(&sys->atom, i) != MD_PARTICLE_VIRTUAL_SITE && md_atom_atomic_number(&sys->atom, i) > MD_Z_H) anchor = (int32_t)i;
+            }
+            if (anchor < 0) anchor = (int32_t)cb;
+            for (uint32_t i = cb; i < ce; ++i) {
+                if (uf_union(set, anchor, (int32_t)i)) {
+                    md_atom_pair_t pair = {{ anchor, (int32_t)i }};
+                    md_array_push(links, pair, alloc);
+                }
             }
         }
     }
@@ -796,16 +859,25 @@ static void infer_molecule_types(md_molecule_data_t* mol, const md_system_t* sys
     uint64_t* bond_sum = md_temp_alloc_zero_array(temp, uint64_t, mol->count);
     uint32_t* first_part = md_temp_alloc_array(temp, uint32_t, mol->count);
     uint32_t* num_parts  = md_temp_alloc_zero_array(temp, uint32_t, mol->count);
-    for (size_t m = 0; m < mol->count; ++m) first_part[m] = UINT32_MAX;
+    uint32_t* last_part  = md_temp_alloc_array(temp, uint32_t, mol->count);
+    for (size_t m = 0; m < mol->count; ++m) first_part[m] = last_part[m] = UINT32_MAX;
 
+    // A part counts for each molecule it overlaps (UNITS: a part of a residue of copies overlaps each copy), once
     for (size_t p = 0; p < sys->part.count; ++p) {
         const md_urange_t atoms = md_system_part_atom_range(sys, p);
         if (atoms.beg >= atoms.end || atoms.beg >= atom_count) continue;
-        const int32_t m = mol_of_atom[atoms.beg];
         const md_part_type_idx_t t = md_system_part_type_idx(sys, p);
-        seq_key[m] = md_hash64(&t, sizeof(t), seq_key[m] + 1);
-        if (first_part[m] == UINT32_MAX) first_part[m] = (uint32_t)p;
-        num_parts[m] += 1;
+        int32_t prev = -1;
+        for (uint32_t a = atoms.beg; a < atoms.end && a < atom_count; ++a) {
+            const int32_t m = mol_of_atom[a];
+            if (m < 0 || m == prev) continue;
+            prev = m;
+            if (last_part[m] == (uint32_t)p) continue;     // a molecule whose atoms the part's interleave
+            last_part[m] = (uint32_t)p;
+            seq_key[m] = md_hash64(&t, sizeof(t), seq_key[m] + 1);
+            if (first_part[m] == UINT32_MAX) first_part[m] = (uint32_t)p;
+            num_parts[m] += 1;
+        }
     }
     if (mol->structure_idx) {
         // A copy is made of what its reference is (STRUCTURES): its sums are its reference's. The bonds of a molecule are
@@ -890,12 +962,21 @@ static void infer_molecule_types(md_molecule_data_t* mol, const md_system_t* sys
             if (found) {
                 type = (md_molecule_type_idx_t)*found;
             } else {
+                // The parts it overlaps, ascending: by its atoms (a part may hold other molecules too, UNITS)
                 md_array_shrink(parts, 0);
-                for (uint32_t p = first_part[m]; p < sys->part.count && md_array_size(parts) < num_parts[m]; ++p) {
-                    const md_urange_t atoms = md_system_part_atom_range(sys, p);
-                    if (atoms.beg < atoms.end && atoms.beg < atom_count && mol_of_atom[atoms.beg] == (int32_t)m) {
-                        md_array_push(parts, (md_part_idx_t)p, temp_arena);
-                    }
+                for (uint32_t slot = mol->offset[m]; slot < mol->offset[m + 1]; ++slot) {
+                    const md_residue_idx_t r = md_system_residue_find_by_atom_idx(sys, (size_t)mol->atom_idx[slot]);
+                    const md_part_idx_t p = r >= 0 ? md_system_part_find_by_residue_idx(sys, (size_t)r) : -1;
+                    if (p < 0) continue;
+                    bool have = false;
+                    for (size_t q = 0; q < md_array_size(parts) && !have; ++q) have = parts[q] == p;
+                    if (!have) md_array_push(parts, p, temp_arena);
+                }
+                for (size_t x = 1; x < md_array_size(parts); ++x) {
+                    const md_part_idx_t v = parts[x];
+                    size_t y = x;
+                    while (y > 0 && parts[y - 1] > v) { parts[y] = parts[y - 1]; --y; }
+                    parts[y] = v;
                 }
                 molecule_type_name(name, sizeof(name), sys, parts, md_array_size(parts), &molecule);
                 type = md_molecule_type_data_push(&mol->type, md_str_from_cstr(name), MD_MOLECULE_TYPE_FLAG_INFERRED, alloc);

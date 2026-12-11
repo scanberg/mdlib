@@ -238,7 +238,8 @@ typedef struct md_chain_data_t {
 // Part: a piece of a molecule by its chemistry: one segment of a polymer strand, one glycan tree, one ligand, one lipid,
 // one ion or one water, each a run of consecutive residues bonded together. A molecule may hold several (a
 // glycoprotein, a strand and its glycans; a glycolipid, its lipid and its glycan; the two strands of a duplex a topology
-// gives as one molecule type). Every part is within one molecule. The labels of the data (chain ids, asyms, the
+// gives as one molecule type). Every part is within one molecule, but that of a residue of copies, which holds a
+// molecule per copy (md_molecule_data_t). The labels of the data (chain ids, asyms, the
 // instances) find no part: they name the residues, they do not say what is bonded. Their one say is where a polymer
 // ends between pieces nothing bonds: no strand goes on over a boundary of the instances (a TER).
 //   - A segment of a strand is a run of residues of a polymer whose backbones are bonded. A residue of no polymer
@@ -267,12 +268,17 @@ typedef struct md_part_data_t {
 // Molecule: one molecule of the system, molecule() of the script. A connected component of the graph of the
 // persistent bonds, closed over what holds a molecule together where the bonds do not say so: the atoms of a residue
 // (an atom no bond reaches, a virtual site) and the residues of a polymer chain (over a gap, residues missing from a
-// crystal structure). So a residue and a polymer chain are always within one molecule; a molecule may hold several
-// chains (joined by a disulfide), and a ligand bonded to a protein is of its molecule. A metal coordinated by other
+// crystal structure). So a residue and a polymer chain are within one molecule; a molecule may hold several
+// chains (joined by a disulfide), and a ligand bonded to a protein is of its molecule. But a residue of copies is a
+// molecule per copy: where the types of its atoms are a run of them over and over (a builder files the copies of a
+// molecule as one residue: a Bentopy model all copies of a placed protein, RNA or metabolite, up to millions of
+// beads), each copy is what is held together. Residues and molecules are so two partitions of the atoms, neither
+// always within the other: what needs both works with their intersections (a residue's atoms of one molecule). A metal coordinated by other
 // residues is not, nor are the waters of its shell: the coordination bonds between residues hold no molecule together,
 // unless a topology gives them (a bond within one of its molecules, as GROMACS has it). A molecule of a topology is
 // one molecule whatever its bonds (md_instance_data_t::mol_type_idx): the two strands of a DNA duplex which martinize-dna
-// writes as one molecule type, held together by an elastic network. A molecule is whole parts. Coarse grained systems are held together by their
+// writes as one molecule type, held together by an elastic network. A molecule is whole parts but those of residues of
+// copies (a part of one holds its copies). Coarse grained systems are held together by their
 // hierarchy instead (md_molecule_infer).
 // It also holds the iteration order of atoms and parent-child relationships for traversing the molecule as a tree,
 // which is what unwrapping uses (md_system_molecule).

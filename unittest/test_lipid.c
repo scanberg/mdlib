@@ -1228,3 +1228,77 @@ UTEST(lipid, martini_biopolymer_beads_of_any_residue) {
     }
     md_arena_allocator_destroy(alloc);
 }
+
+UTEST(lipid, martini_residue_of_copies_is_a_molecule_per_copy) {
+    // A Bentopy model names all copies of a placed protein as one residue (pm01): without its topology the residue is
+    // a molecule per copy, of one structure, rather than one molecule of all of them
+    enum { COPIES = 300, PER = 4 };
+    const char* names[PER] = { "BB", "SC1", "SC2", "BB" };
+    const char* popc = "NC3 PO4 GL1 GL2 C1A D2A C3A C4A C1B C2B C3B C4B";
+    const size_t cap = 128 * (COPIES * PER + 32);
+    char* gro = malloc(cap);
+    int len = snprintf(gro, cap, "copies\n%5d\n", 12 + COPIES * PER);
+    int n = 0;
+    char beads[128];
+    snprintf(beads, sizeof(beads), "%s", popc);
+    for (char* b = strtok(beads, " "); b; b = strtok(NULL, " ")) {
+        len += snprintf(gro + len, cap - len, "%5d%-5s%5s%5d%8.3f%8.3f%8.3f\n", 1, "POPC", b, n + 1, 1.0 + 0.4 * n, 1.0, 1.0);
+        n += 1;
+    }
+    for (int c = 0; c < COPIES; ++c) {
+        for (int k = 0; k < PER; ++k) {
+            len += snprintf(gro + len, cap - len, "%5d%-5s%5s%5d%8.3f%8.3f%8.3f\n", 2, "pm01", names[k], (n + 1) % 100000,
+                            5.0 + 0.4 * k, 5.0 + 1.5 * (c % 20), 5.0 + 1.5 * (c / 20));
+            n += 1;
+        }
+    }
+    len += snprintf(gro + len, cap - len, "%10.5f%10.5f%10.5f\n", 60.0, 60.0, 60.0);
+
+    md_allocator_i* alloc = md_arena_allocator_create(md_get_heap_allocator(), MD_MEGABYTES(4));
+    md_system_t sys = { .alloc = alloc };
+    md_system_state_t st = { .alloc = alloc };
+    ASSERT_TRUE(md_gro_system_init_from_str(&sys, &st, (md_str_t){gro, (size_t)len}, NULL));
+    ASSERT_TRUE(md_system_infer(&sys, &st, NULL));
+    ASSERT_EQ(2u, sys.residue.count);
+    EXPECT_EQ((size_t)(1 + COPIES), md_system_molecule_count(&sys));
+    // One structure and one molecule type for the copies: the part of the residue counts for each (UNITS)
+    const int32_t s0 = sys.molecule.structure_idx[1];
+    const md_molecule_type_idx_t t0 = md_system_molecule_type_idx(&sys, 1);
+    for (size_t m = 1; m < md_system_molecule_count(&sys); ++m) {
+        EXPECT_EQ((size_t)PER, md_system_molecule_atom_count(&sys, m));
+        EXPECT_EQ(s0, sys.molecule.structure_idx[m]);
+        EXPECT_EQ(t0, md_system_molecule_type_idx(&sys, m));
+    }
+    EXPECT_NE(md_system_molecule_type_idx(&sys, 0), t0);
+    md_arena_allocator_destroy(alloc);
+    free(gro);
+}
+
+UTEST(lipid, atomistic_residue_of_copies_is_a_molecule_per_copy) {
+    // Waters a builder files as one residue: each water its molecule, not one molecule of all of them
+    enum { COPIES = 20 };
+    const size_t cap = 64 * (3 * COPIES + 8);
+    char* gro = malloc(cap);
+    int len = snprintf(gro, cap, "waters\n%5d\n", 3 * COPIES);
+    for (int c = 0; c < COPIES; ++c) {
+        const double x = 1.0 + 0.4 * (c % 5), y = 1.0 + 0.4 * (c / 5);
+        len += snprintf(gro + len, cap - len, "%5d%-5s%5s%5d%8.3f%8.3f%8.3f\n", 1, "SOL", "OW",  3 * c + 1, x, y, 1.0);
+        len += snprintf(gro + len, cap - len, "%5d%-5s%5s%5d%8.3f%8.3f%8.3f\n", 1, "SOL", "HW1", 3 * c + 2, x + 0.0957, y, 1.0);
+        len += snprintf(gro + len, cap - len, "%5d%-5s%5s%5d%8.3f%8.3f%8.3f\n", 1, "SOL", "HW2", 3 * c + 3, x - 0.024, y + 0.0927, 1.0);
+    }
+    len += snprintf(gro + len, cap - len, "%10.5f%10.5f%10.5f\n", 5.0, 5.0, 5.0);
+
+    md_allocator_i* alloc = md_arena_allocator_create(md_get_heap_allocator(), MD_MEGABYTES(4));
+    md_system_t sys = { .alloc = alloc };
+    md_system_state_t st = { .alloc = alloc };
+    ASSERT_TRUE(md_gro_system_init_from_str(&sys, &st, (md_str_t){gro, (size_t)len}, NULL));
+    ASSERT_TRUE(md_system_infer(&sys, &st, NULL));
+    ASSERT_EQ(1u, sys.residue.count);
+    EXPECT_EQ((size_t)COPIES, md_system_molecule_count(&sys));
+    for (size_t m = 0; m < md_system_molecule_count(&sys); ++m) {
+        EXPECT_EQ(3u, md_system_molecule_atom_count(&sys, m));
+        EXPECT_EQ(md_system_molecule_type_idx(&sys, 0), md_system_molecule_type_idx(&sys, m));
+    }
+    md_arena_allocator_destroy(alloc);
+    free(gro);
+}

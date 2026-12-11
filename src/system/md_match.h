@@ -52,7 +52,8 @@ struct md_smiles_error_t;
 //   - Virtual sites (MD_PARTICLE_VIRTUAL_SITE: the M site of a TIP4P water) are not atoms of the graph.
 //   - Elastic bonds (MD_BOND_KIND_ELASTIC: an elastic network, a restraint) are springs, not bonds of the graph.
 // A MOLECULE is a connected part of this graph, closed as a molecule of the system is (md_molecule_data_t): the
-// atoms of a residue are of one molecule, and so are the residues of a polymer chain, over a gap in it as well, and
+// atoms of a residue are of one molecule (of each copy, in a residue of copies), and so are the residues of a polymer
+// chain, over a gap in it as well, and
 // the atoms of a molecule of a topology (md_instance_data_t::mol_type_idx).
 // Molecules are numbered in the order of their first atom, as sys->molecule numbers its own: in a system without
 // coordination bonds between residues and virtual sites, which is not coarse grained, they are the molecules of the
