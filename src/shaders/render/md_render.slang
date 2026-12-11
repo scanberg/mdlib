@@ -5384,9 +5384,14 @@ MergeOut merge_fs(FullV i) {
     return o;
 }
 
-// A depth-only frame's: the compute raster's depth alone
+// A depth-only frame's: the compute raster's depth alone. In a struct: a bare `float f(...) : SV_Depth` lowers to
+// Metal as colour 0, which a pass without colour attachments drops (the sub-pixel elements were missing)
+struct MergeDepthOut {
+    float depth : SV_Depth;
+};
+
 [shader("fragment")]
-float merge_depth_fs(FullV i) : SV_Depth {
+MergeDepthOut merge_depth_fs(FullV i) {
     Args a = MD_ARGS;
     uint2 px = uint2(i.pos.xy);
     if (!in_target(a, px)) discard;
@@ -5394,7 +5399,9 @@ float merge_depth_fs(FullV i) : SV_Depth {
     uint64_t val = *pv;
     if (val == 0ull) discard;
     *pv = 0ull;     // as merge_fs
-    return asfloat(uint(val >> 32));
+    MergeDepthOut o;
+    o.depth = asfloat(uint(val >> 32));
+    return o;
 }
 
 // ---------------------------------------------------------------------------

@@ -8119,7 +8119,11 @@ static void dense_scene(fix_t* fx, dense_t* d) {
    in its header) */
 
 /* ids and depths equal; with depth_only, depths (an index renumbers the elements) */
-static int compare_views_ex(fix_t* fx, md_render_view_t a, md_render_view_t b, uint32_t W, uint32_t H, int* covered, bool depth_only) {
+/* depth_tol: the relative depth difference a pixel may have (0: exact). For surfaces that coincide by design (a licorice's
+   sphere and its bonds' caps, the same sphere): where they meet the two formulas round apart by an ulp or two, and
+   which element wins there is the raster's order */
+static int compare_views_tol(fix_t* fx, md_render_view_t a, md_render_view_t b, uint32_t W, uint32_t H, int* covered, bool depth_only,
+                             double depth_tol) {
     uint32_t* ia = malloc(W * H * 8); uint32_t* ib = malloc(W * H * 8);
     float* da = malloc(W * H * 4); float* db = malloc(W * H * 4);
     int bad = -1;
@@ -8128,7 +8132,9 @@ static int compare_views_ex(fix_t* fx, md_render_view_t a, md_render_view_t b, u
         bad = 0; *covered = 0;
         for (uint32_t i = 0; i < W * H; ++i) {
             if (ib[2 * i + 1]) (*covered)++;
-            if ((!depth_only && (ia[2 * i] != ib[2 * i] || ia[2 * i + 1] != ib[2 * i + 1])) || da[i] != db[i]) {
+            const bool depth_off = da[i] != db[i] && !(depth_tol > 0.0 && da[i] > 0.0f && db[i] > 0.0f &&
+                                                       fabs((double)da[i] - (double)db[i]) <= depth_tol * fmax(da[i], db[i]));
+            if ((!depth_only && (ia[2 * i] != ib[2 * i] || ia[2 * i + 1] != ib[2 * i + 1])) || depth_off) {
                 if (bad < 8) printf("    pixel (%u, %u): id %u/%x depth %.9g  vs reference %u/%x depth %.9g\n", i % W, i / W,
                                     ia[2 * i], ia[2 * i + 1], da[i], ib[2 * i], ib[2 * i + 1], db[i]);
                 bad++;
@@ -8137,6 +8143,10 @@ static int compare_views_ex(fix_t* fx, md_render_view_t a, md_render_view_t b, u
     }
     free(ia); free(ib); free(da); free(db);
     return bad;
+}
+
+static int compare_views_ex(fix_t* fx, md_render_view_t a, md_render_view_t b, uint32_t W, uint32_t H, int* covered, bool depth_only) {
+    return compare_views_tol(fx, a, b, W, H, covered, depth_only, 0.0);
 }
 
 static int compare_views(fix_t* fx, md_render_view_t a, md_render_view_t b, uint32_t W, uint32_t H, int* covered) {
@@ -8561,15 +8571,21 @@ UTEST(render, copies_as_expanded) {
    some behind the wall, some seen. Under jitter, with the roots' cull and without, each raster as the reference's
    (no occlusion) to the pixel, and every element's fate counted the same (outside and occluded together: a cluster
    of an occluded instance may be outside itself); then panning across, instances entering and leaving the view and
-   the wall's shadow, each raster as the reference's. (The wall's spheres at depths apart: two at the same depth
-   meet where either may win.) */
+   the wall's shadow, each raster as the reference's. (The wall's spheres apart: two that meet tie where they meet.) */
 UTEST(render, roots_cull_as_clusters) {
     fix_t fx;
     if (!f_open(&fx)) UTEST_SKIP(f_skip_reason());
     const uint32_t W = 320, H = 240, WN = 81, MN = 128, NI = 200;
     cam_t c = { .tan_half = 0.6f, .aspect = (float)W / H, .n = 0.1f };
     float wpos[81 * 3], mpos[128 * 3];
-    for (uint32_t i = 0; i < WN; ++i) { wpos[3 * i] = -4.0f + (float)(i % 9); wpos[3 * i + 1] = -4.0f + (float)(i / 9); wpos[3 * i + 2] = -6.0f - 0.01f * (float)(i % 7); }
+    /* the wall in four layers by (x, y) parity, 1.6 apart in depth: no two of its spheres (1.5 across) meet, so no pixel
+       is a tie between two at the same depth (spheres that meet tie along where they meet, whatever their depths;
+       which wins there is the order they are drawn in, which the cull's phases change) */
+    for (uint32_t i = 0; i < WN; ++i) {
+        wpos[3 * i] = -4.0f + (float)(i % 9);
+        wpos[3 * i + 1] = -4.0f + (float)(i / 9);
+        wpos[3 * i + 2] = -6.0f - 1.6f * (float)((i % 9) % 2 + 2 * ((i / 9) % 2));
+    }
     for (uint32_t i = 0; i < MN; ++i) {
         mpos[3 * i + 0] = 0.3f * (float)(i % 4);
         mpos[3 * i + 1] = 0.3f * (float)((i / 4) % 4);
@@ -10920,7 +10936,8 @@ UTEST(render, mol_clusters_follow_the_solvent) {
     printf("    clusters %u, expanded %u + %u, occluded %u; elements %llu, occluded %u\n", st.clusters,
            st.clusters_expanded[0], st.clusters_expanded[1], st.clusters_occluded, (unsigned long long)st.elements, st.occluded);
     int covered = 0;
-    EXPECT_EQ(0, compare_views_ex(&fx, fx.view, ref, W, H, &covered, true));
+    /* the depth alone, to rounding: the spheres and the bonds' caps coincide (licorice) */
+    EXPECT_EQ(0, compare_views_tol(&fx, fx.view, ref, W, H, &covered, true, 1e-6));
     EXPECT_GT(covered, (int)(W * H / 4));
 
     /* Picks: the same atom or bond under the same pixel */
