@@ -386,6 +386,7 @@ static void infer_particle_types(md_system_t* sys, md_str_t (*label)(const void*
         // The molecules of the force field of beads of none of its topologies, by name and size: the first and how many
         typedef struct { md_str_t name; size_t size; size_t first; size_t count; } unknown_variant_t;
         md_array(unknown_variant_t) unknown_variants = 0;
+        md_array(unknown_variant_t) unknown_molecules = 0;     // of no Martini topology and no hydrogens: beads
         md_array(md_str_t) res_labels = 0;
         // The residues whose atoms were typed by a look at each: by their key, the types their atoms got
         md_hashmap32_t residue_template_cache = {.allocator = temp_alloc };
@@ -498,6 +499,52 @@ static void infer_particle_types(md_system_t* sys, md_str_t (*label)(const void*
                 }
             }
 
+            // A molecule of no Martini topology in a Martini system, of several particles, whose names read as no atoms:
+            // beads, rather than the elements their names would read as (the metabolites of a Bentopy model, miATP of
+            // ADN1 .. ADN3 RBS1 RBS2 PO4A .. PO4C: no element, rubidium, phosphorus; miGLU of BAS SID: boron, sulfur).
+            // Atoms when one is named as a hydrogen, or when every name reads as an element of organic molecules or as
+            // an element by its own symbol (FE, ZN1): a united atom molecule of the atomistic (CHOL of C1 .. C27 O3).
+            // Regular beads, as nothing tells their masses and sizes; without a topology, no bonds. A particle alone
+            // (an ion) keeps its element; amino acids and nucleotides are told by their names below.
+            if (martini.martini && res_size > 1 && !md_resname_amino_acid(res_name) && !md_resname_nucleotide(res_name) && !mdi_martini_db_linked(res_name)) {
+                // not when a particle is of a type it is known by, or a backbone or side chain bead (BB, SC1: a protein
+                // or an RNA renamed, as Bentopy does: below, by the names of the beads)
+                bool other = false, odd = false;
+                for (size_t k = 0; k < res_size && !other; ++k) {
+                    if (sys->atom.type_idx[res_range.beg + k] != 0) continue;
+                    const md_str_t name = labels[k];
+                    const md_atomic_number_t z = md_atomic_number_infer_from_label(name, res_name, res_size);
+                    other = find_predefined_particle_type(res_name, name) || martini_biopolymer_bead_name(name) || z == 1;
+                    if (other || odd) continue;
+                    switch (z) {
+                    case 6: case 7: case 8: case 9: case 15: case 16: case 17: case 35: case 53: break;    // C N O F P S Cl Br I
+                    default: {
+                        // an element named by its symbol alone, digits after it
+                        const md_str_t sym = z ? md_atomic_number_symbol(z) : (md_str_t){0};
+                        size_t n = 0;
+                        while (n < name.len && !(name.ptr[n] >= '0' && name.ptr[n] <= '9')) ++n;
+                        odd = !(sym.len && n == sym.len && md_str_eq_ignore_case(md_str_substr(name, 0, n), sym));
+                    }
+                    }
+                }
+                if (!other && odd) {
+                    const md_particle_type_flags_t flags = md_particle_type_flags_set_particle_kind(MD_PARTICLE_TYPE_FLAG_NONE, MD_PARTICLE_BEAD);
+                    for (size_t i = res_range.beg; i < res_range.end; ++i) {
+                        if (sys->atom.type_idx[i] != 0) continue;
+                        sys->atom.type_idx[i] = mdi_find_or_add_particle_type(&sys->atom.type, labels[i - res_range.beg], 0, 72.0f, MARTINI_R, 0, flags, alloc);
+                    }
+                    apply_predefined_res_kind(sys, res_idx, MD_RESIDUE_KIND_OTHER);
+                    size_t u = 0;
+                    while (u < md_array_size(unknown_molecules) && !(md_str_eq(unknown_molecules[u].name, res_name) && unknown_molecules[u].size == res_size)) ++u;
+                    if (u == md_array_size(unknown_molecules)) {
+                        unknown_variant_t v = { res_name, res_size, res_idx, 0 };
+                        md_array_push(unknown_molecules, v, temp_alloc);
+                    }
+                    if (untyped) add_residue_template(&residue_template_cache, &templates, &tmpl, res_key, temp_alloc);
+                    continue;
+                }
+            }
+
             // What the predefined types of its atoms say the residue is
             md_residue_kind_t res_kind = MD_RESIDUE_KIND_OTHER;
             for (size_t i = res_range.beg; i < res_range.end; ++i) {
@@ -568,6 +615,16 @@ static void infer_particle_types(md_system_t* sys, md_str_t (*label)(const void*
         if (num_hits > 0) {
             infer_apply_t task = { sys, tmpl_of, templates };
             md_parallel_for(ex, num_chunks, 1, infer_apply_templates, &task);
+        }
+        if (md_array_size(unknown_molecules)) {
+            char names[256];
+            size_t len = 0;
+            names[0] = '\0';
+            for (size_t u = 0; u < md_array_size(unknown_molecules) && len + 16 < sizeof(names); ++u) {
+                len += (size_t)snprintf(names + len, sizeof(names) - len, "%s" MD_STR_FMT, len ? " " : "", MD_STR_ARG(unknown_molecules[u].name));
+            }
+            MD_LOG_INFO("%zu residue names of no Martini topology whose particles are named as no atoms (%s%s): shown as regular beads, without bonds",
+                md_array_size(unknown_molecules), names, len + 16 < sizeof(names) ? "" : " ...");
         }
         for (size_t u = 0; u < md_array_size(unknown_variants); ++u) {
             const unknown_variant_t* v = &unknown_variants[u];
