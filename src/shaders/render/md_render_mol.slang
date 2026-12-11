@@ -75,7 +75,7 @@ struct Args {
     uint* recs1;                // the regroup's output, copied back over recs0
     uint* mixed_pos;            // per mixed bond: its pair's first word in bond_pairs (an escape run's)
     uint* mixed_atoms;          // uint2 per mixed bond
-    uint* atom_order;           // the topology's: the tail from static_atoms on
+    uint* atom_order;           // the topology's: the static points' atoms (the small ones' through point_atom)
     uint* mixed_point;          // the topology's: atom -> point, for the static atoms and the atoms of
                                 // molecules with mixed bonds (sol_mixed's)
     uint* atom_cluster_offset;  // the topology's: from static_atom_clusters on
@@ -560,7 +560,6 @@ void sol_place(uint3 tid : SV_DispatchThreadID) {
         uint p0 = a.static_atoms + pt;
         for (uint i = 0u; i < k.x; ++i) {
             uint atom = r.x + a.kind_atom[k.z + i];
-            if ((a.dbg & 1u) == 0u) a.atom_order[p0 + i] = atom;
             if (a.has_src != 0u) a.src_point[p0 + i - a.static_atoms] = r.w + i;   // its point in the last grouping
             if ((r.z & REC_MIXED) != 0u) a.mixed_point[atom] = p0 + i;
         }
@@ -602,6 +601,23 @@ void sol_mixed(uint3 tid : SV_DispatchThreadID) {
 }
 
 
+// Point p's atom: a static point's from atom_order; a small molecule's
+// through its run (md_render_point_runs_t: its record's first atom and its
+// kind's atom at its place). Not atom_order's tail: held once per kind.
+uint point_atom(Args a, uint p) {
+    if (p < a.static_atoms) return a.atom_order[p];
+    uint x = p - a.static_atoms;
+    uint q = x >> 6u;
+    uint lo = a.pt_hint[q], hi = a.pt_hint[q + 1u];
+    while (lo < hi) {
+        uint mid = (lo + hi + 1u) >> 1u;
+        if (a.pt_start[mid] <= x) lo = mid; else hi = mid - 1u;
+    }
+    uint4 r = loadAligned<16>(recs_cur(a) + lo);
+    uint kz = loadAligned<16>((uint4*)a.kinds + (r.z & ~REC_MIXED)).z;
+    return r.x + a.kind_atom[kz + x - a.pt_start[lo]];
+}
+
 // A point's w: its atom's type (the topology's atom_type, 16 bits an atom), or the caller's radius for its atom
 uint point_w(Args a, uint p, uint atom) {
     return a.has_radius != 0u ? a.radius_override[atom] : (a.types[atom >> 1u] >> ((atom & 1u) * 16u)) & 0xFFFFu;
@@ -618,7 +634,7 @@ void store_point(uint* points, uint p, uint3 v, uint r) {
     storeAligned<16>((uint4*)points + p, uint4(v, r));
 }
 
-// The copy that is drawn: point p is atom atom_order[p]. Writes in order,
+// The copy that is drawn: point p is atom point_atom(p). Writes in order,
 // reads where the atoms are (in runs: the atoms of a residue or a molecule
 // are neighbours in both orders).
 [shader("compute")]
@@ -627,7 +643,7 @@ void sol_gather(uint3 tid : SV_DispatchThreadID) {
     Args a = MD_ARGS;
     uint n = a.atom_count;
     for (uint p = tid.x; p < n; p += grid_threads(n)) {
-        uint atom = a.atom_order[p];
+        uint atom = point_atom(a, p);
         uint at = atom_at(a, atom);
         uint* q = a.position + at * (a.stride >> 2u);
         store_point(a.points, p, uint3(q[0], q[1], q[2]), point_w(a, p, atom));
@@ -681,7 +697,7 @@ float3 mi(CellP c, float3 d) {
 void sol_atom_point(uint3 tid : SV_DispatchThreadID) {
     Args a = MD_ARGS;
     uint n = a.atom_count;
-    for (uint p = tid.x; p < n; p += grid_threads(n)) a.atom_point[a.atom_order[p]] = p;
+    for (uint p = tid.x; p < n; p += grid_threads(n)) a.atom_point[point_atom(a, p)] = p;
 }
 
 // The velocities from the positions (md_render_mol_atoms_t.velocity_dt): each
@@ -701,7 +717,7 @@ void sol_velocity(uint3 tid : SV_DispatchThreadID) {
         float3 v = float3(0.0);
         if (last) {
             uint q    = (a.has_src != 0u && p >= a.static_atoms) ? a.src_point[p - a.static_atoms] : p;
-            uint atom = a.atom_order[p];
+            uint atom = point_atom(a, p);
             uint* x   = a.position + atom_at(a, atom) * (a.stride >> 2u);
             float3 old = asfloat(loadAligned<16>((uint4*)a.points + q).xyz);
             v = mi(c, float3(asfloat(x[0]), asfloat(x[1]), asfloat(x[2])) - old) * a.vel_inv_dt;
@@ -745,7 +761,7 @@ void fr_gather_body(uint3 tid, const uint COUNT) {
             pos = a.w0 * x0 + a.w1 * x1 + a.w2 * x2 + a.w3 * x3;
             vel = a.dw0 * x0 + a.dw1 * x1 + a.dw2 * x2 + a.dw3 * x3;
         }
-        store_point(points, p, asuint(pos), point_w(a, p, a.atom_order[p]));
+        store_point(points, p, asuint(pos), point_w(a, p, point_atom(a, p)));
         if (vel_out) storeAligned<8>((uint2*)a.vel_out + p, uint2(md_float_to_half(vel.x) | (md_float_to_half(vel.y) << 16u), md_float_to_half(vel.z)));
     }
 }
@@ -774,8 +790,8 @@ void fr_reorder(uint3 tid : SV_DispatchThreadID) {
     uint n = a.atom_count, pairs = (n + 1u) >> 1u;
     for (uint j = tid.x; j < pairs; j += grid_threads(pairs)) {
         bool has_b = 2u * j + 1u < n;
-        uint3 qa = load_q(a.qsrc, upload_index(a, a.atom_order[2u * j]));
-        uint3 qb = has_b ? load_q(a.qsrc, upload_index(a, a.atom_order[2u * j + 1u])) : uint3(0u);
+        uint3 qa = load_q(a.qsrc, upload_index(a, point_atom(a, 2u * j)));
+        uint3 qb = has_b ? load_q(a.qsrc, upload_index(a, point_atom(a, 2u * j + 1u))) : uint3(0u);
         store_pair(a.qdst, j, qa, qb, has_b);
     }
 }

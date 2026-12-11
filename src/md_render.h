@@ -252,7 +252,9 @@ typedef struct md_render_points_t {
     uint32_t      radius_table_count; /* entries                                    */
 
     uint32_t      attr_count;      /* entries of the attribute arrays; 0: count       */
-    md_gpu_addr_t attr_index;      /* uint32 per point; 0: the point itself           */
+    md_gpu_addr_t attr_index;      /* uint32 per point not of runs (a point past them
+                                      at its index less runs.points); 0: the point
+                                      itself                                          */
     md_render_paged_t color;         /* uint32 RGBA8 per attribute, COLOR_POINTS      */
     md_render_paged_t palette_index; /* uint16 per attribute, COLOR_PALETTE           */
     md_render_paged_t visible[2];  /* sets over the attributes, ANDed; none: all set */

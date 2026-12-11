@@ -274,9 +274,12 @@ typedef struct md_render_mol_topo_t {
 
     /* The resident atoms in cluster order: residue clusters first, then one
        cluster per grid cell (grid_cells of them, some empty) for the small
-       molecules. Point p (of the per-frame copy) is atom atom_order[p]. */
-    md_gpu_addr_t atom_order;              /* uint32 [point_count + derived_count +
-                                              lod_point_count]:
+       molecules. Point p (of the per-frame copy) is atom atom_order[p], but
+       the small molecules' points (from point_count - small_atom_count on):
+       those are their runs' (md_render_mol_point_runs), not held here, and
+       the points after them are at their index less small_atom_count. */
+    md_gpu_addr_t atom_order;              /* uint32 [point_count - small_atom_count +
+                                              derived_count + lod_point_count]:
                                               point -> atom (the other way: invert it; a
                                               map kept from atom to point would cost every
                                               regroup a write scattered over all of it);
@@ -484,7 +487,7 @@ typedef struct md_render_mol_topo_t {
 
     /* The small molecules, regrouped by md_render_mol_update */
     uint32_t      small_molecule_count;
-    uint32_t      small_atom_count;        /* the tail of atom_order                    */
+    uint32_t      small_atom_count;        /* the tail of the points (runs)             */
     uint32_t      small_bond_count;        /* the tail of the covalent bonds: runs, a
                                               molecule each (md_render_runs_t)          */
     uint32_t      grid_cells;              /* the last clusters of the atoms (and of the

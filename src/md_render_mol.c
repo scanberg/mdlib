@@ -2056,7 +2056,7 @@ bool md_render_mol_plan(md_render_mol_plan_t* out, const md_system_t* sys, const
     L.state               = o; o = align256(o + 4u);            /* the regroups' count: word 0 */
     L.atom_type           = o; o = align256(o + ((uint64_t)n + 1) / 2 * 4u);
     L.type_radius         = o; o = align256(o + ((uint64_t)sys->atom.type.count + 1) * 4u);
-    L.atom_order          = o; o = align256(o + ((uint64_t)n_res + n_der + n_lp) * 4u);
+    L.atom_order          = o; o = align256(o + ((uint64_t)n_res - small_atoms + n_der + n_lp) * 4u);   /* not the small points: their kinds' */
     /* atom -> point, read where it changes with the regroups (small molecules); without them the derived points'
        members are written as points, and there is none (H1N1: 53 MB, 4 B an atom) */
     L.mixed_point         = small_mols ? o : 0; o = small_mols ? align256(o + (uint64_t)n * 4u) : o;
@@ -2114,14 +2114,15 @@ bool md_render_mol_plan(md_render_mol_plan_t* out, const md_system_t* sys, const
         for (size_t t = 0; t < PT->count; ++t) radius[t] = PT->radius ? PT->radius[t] : 0.0f;
         T->type_count = (uint32_t)PT->count;
     }
-    memcpy(img + L.atom_order, order, (size_t)n_res * 4u);
-    if (n_der) memcpy(img + L.atom_order + (size_t)n_res * 4u, der.atom, (size_t)n_der * 4u);
+    const size_t n_ord = (size_t)n_res - small_atoms;      /* atom_order's points before the derived */
+    memcpy(img + L.atom_order, order, n_ord * 4u);
+    if (n_der) memcpy(img + L.atom_order + n_ord * 4u, der.atom, (size_t)n_der * 4u);
     for (uint32_t j = 0; j < n_lod; ++j) {
         /* each level's points after the derived: their atom, static points and residue, their clusters; the keys of
            the elements of the level before (the static points; else its keyed points) as their batch numbers its
            points (from its first): the level's after them */
         const uint32_t f = T->lod_first[j], m = lv[j].count;
-        memcpy(img + L.atom_order + ((size_t)n_res + n_der + f) * 4u, lv[j].atom, (size_t)m * 4u);
+        memcpy(img + L.atom_order + (n_ord + n_der + f) * 4u, lv[j].atom, (size_t)m * 4u);
         memcpy(img + L.lod_range + (size_t)f * 8u, lv[j].range, (size_t)m * 8u);
         memcpy(img + L.lod_residue + (size_t)f * 4u, lv[j].res, (size_t)m * 4u);
         memcpy(img + L.lod_cluster_offset[j], lv[j].coff, ((size_t)lv[j].clusters + 1u) * 4u);
@@ -3548,10 +3549,13 @@ static void move_points(md_render_points_t* p, uint32_t first) {
     p->radius    += (md_gpu_addr_t)first * p->radius_stride;
     if (p->velocity) p->velocity += (md_gpu_addr_t)first * p->velocity_stride;
     p->attr_index += (md_gpu_addr_t)first * 4u;
-    md_render_point_runs_t* r = &p->runs;           /* whole, or none: a batch starting within them has none */
-    if (r->count) {
-        if (first <= r->first) r->first -= first;
-        else memset(r, 0, sizeof(*r));
+    md_render_point_runs_t* r = &p->runs;           /* whole, or none: a batch starts before them or past them */
+    if (r->count && first > r->first) {
+        MD_ASSERT(first >= r->first + r->points);
+        p->attr_index -= (md_gpu_addr_t)r->points * 4u;      /* attr_index holds no entries for them */
+        memset(r, 0, sizeof(*r));
+    } else if (r->count) {
+        r->first -= first;
     }
 }
 

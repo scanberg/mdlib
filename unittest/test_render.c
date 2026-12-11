@@ -9445,13 +9445,37 @@ static int32_t* molecule_of_atoms(const md_system_t* sys) {
    resident atom at one point, no other atom at any; static clusters whole
    residues of one molecule; a small molecule's resident atoms contiguous;
    exactly the bonds with both ends resident, between their atoms' points */
+/* Every point's atom (point_count + derived_count + lod_point_count of them), as md_render resolves them: atom_order
+   but the small molecules' points, those through their runs (md_render_mol_point_runs). blk holds the topology's bytes
+   from address base on (a plan's image: base 0). Allocated. */
+#define ALL_POINTS(T) ((size_t)(T)->point_count + (T)->derived_count + (T)->lod_point_count)
+static void* point_order(const void* blk_, md_gpu_addr_t base, const md_render_mol_topo_t* T, size_t n) {
+    const uint8_t* blk = blk_;
+    uint32_t* out = malloc(n * 4 + 4);
+    const uint32_t* ord = (const uint32_t*)(blk + (T->atom_order - base));
+    const md_render_point_runs_t pr = md_render_mol_point_runs(T);
+    const size_t first = pr.count ? pr.first : (size_t)T->point_count, hole = pr.count ? pr.points : 0;
+    for (size_t p = 0; p < n; ++p) out[p] = p < first ? ord[p] : (p >= first + hole ? ord[p - hole] : 0);
+    if (pr.count) {
+        const uint32_t* start = (const uint32_t*)(blk + (pr.start - base));
+        const uint32_t* rec   = (const uint32_t*)(blk + (pr.record - base));
+        const uint32_t* tmpl  = (const uint32_t*)(blk + (pr.templates - base));
+        const uint32_t* attrs = (const uint32_t*)(blk + (pr.attrs - base));
+        for (uint32_t r = 0; r < pr.count; ++r) {
+            const uint32_t* t = tmpl + 4 * (size_t)(rec[4 * (size_t)r + 2] & 0x7FFFFFFFu);
+            for (uint32_t k = start[r]; k < start[r + 1] && first + k < n; ++k) out[first + k] = rec[4 * (size_t)r] + attrs[t[2] + k - start[r]];
+        }
+    }
+    return out;
+}
+
 static int check_topo_image(const md_system_t* sys, const md_render_mol_topo_t* T, const uint8_t* img, const md_bitset_t* resident) {
     int bad = 0;
     #define FAIL(...) do { if (bad++ < 6) { printf("    "); printf(__VA_ARGS__); printf("\n"); } } while (0)
     const uint32_t n = T->atom_count, np = T->point_count, nb = T->bond_count;
     const uint32_t nb_sys = (uint32_t)(sys->bond.count + sys->bond.interaction_count);
     #define RES(a) (!resident || md_bitset_test(*resident, (a)))
-    const uint32_t* order = (const uint32_t*)(img + T->atom_order);
+    const uint32_t* order = point_order(img, 0, T, ALL_POINTS(T));
     const uint32_t* coff  = (const uint32_t*)(img + T->atom_cluster_offset);
     int32_t* mol = molecule_of_atoms(sys);
     uint8_t* seen = calloc(n + nb_sys + 1, 1);
@@ -9748,6 +9772,7 @@ UTEST(render, mol_pages_as_flat) {
     f_close(&fx);
 }
 
+static void* point_order_dev(fix_t* fx, const md_render_mol_topo_t* T, size_t n);
 static uint8_t* read_block(fix_t* fx, md_gpu_addr_t base, uint64_t size) {
     md_gpu_mem_t rb = md_gpu_malloc(fx->gfx, MD_GPU_MEM_HOST_READ, size);
     if (!rb.cpu) return NULL;
@@ -9761,7 +9786,7 @@ static uint8_t* read_block(fix_t* fx, md_gpu_addr_t base, uint64_t size) {
 
 /* Mean bounding-box diagonal of the grid clusters */
 static double grid_cluster_extent(const md_render_mol_topo_t* T, const uint8_t* img, const float* xyz) {
-    const uint32_t* order = (const uint32_t*)(img + T->atom_order);
+    const uint32_t* order = point_order(img, 0, T, ALL_POINTS(T));
     const uint32_t* coff  = (const uint32_t*)(img + T->atom_cluster_offset);
     double sum = 0; uint32_t cnt = 0;
     for (uint32_t c = T->atom_cluster_count - T->grid_cells; c < T->atom_cluster_count; ++c) {
@@ -9799,7 +9824,7 @@ static int radii_wrong(fix_t* fx, const md_render_mol_topo_t* topo, md_gpu_addr_
     md_render_batch_t b;
     if (md_render_mol_emit(topo, dyn, atoms, rep, &b, 1) != 1) return -1;
     uint8_t* blk = read_block(fx, dyn, topo->dynamic_size);
-    uint8_t* ord = read_block(fx, topo->atom_order, (size_t)topo->point_count * 4);
+    uint8_t* ord = point_order_dev(fx, topo, ALL_POINTS(topo));
     const float* r = (const float*)(blk + (b.points.radius - dyn));
     const uint32_t* order = (const uint32_t*)ord;
     float* table = read_radius_table(fx, &b);
@@ -9831,6 +9856,13 @@ typedef struct lod_host_t {
     uint32_t* key[MD_RENDER_MOL_LOD_LEVELS];      /* [0] per static point, [j] per keyed point of level j - 1 (0-based) */
 } lod_host_t;
 
+static void* point_order_dev(fix_t* fx, const md_render_mol_topo_t* T, size_t n) {
+    uint8_t* topb = read_block(fx, T->base, T->size);
+    void* out = point_order(topb, T->base, T, n);
+    free(topb);
+    return out;
+}
+
 static void* lod_copy(const md_render_mol_plan_t* plan, md_gpu_addr_t off, size_t bytes) {
     void* p = malloc(bytes + 4);
     memcpy(p, (const uint8_t*)plan->data + off, bytes);
@@ -9844,7 +9876,7 @@ static void lod_host_read(lod_host_t* h, const md_render_mol_plan_t* plan) {
     h->first    = T->point_count + T->derived_count;
     h->n_static = T->point_count - T->small_atom_count;
     h->total    = T->lod_point_count;
-    h->order = lod_copy(plan, T->atom_order, ((size_t)h->first + h->total) * 4);
+    h->order = point_order(plan->data, 0, T, ALL_POINTS(T));
     h->range = lod_copy(plan, T->lod_range, (size_t)h->total * 8);
     h->res   = lod_copy(plan, T->lod_residue, (size_t)h->total * 4);
     for (uint32_t j = 0; j < h->levels; ++j) {
@@ -10657,7 +10689,7 @@ UTEST(render, mol_clusters_follow_the_solvent) {
         uint8_t* blk  = read_block(&fx, dyn_v, topo.dynamic_size_velocity);
         uint8_t* topb = read_block(&fx, topo.base, topo.size);
         const uint32_t* cv    = (const uint32_t*)(blk + (bv.points.velocity - dyn_v));
-        const uint32_t* order = (const uint32_t*)(topb + (topo.atom_order - topo.base));
+        const uint32_t* order = point_order(topb, topo.base, &topo, ALL_POINTS(&topo));
         int wrong = 0;
         for (uint32_t p = 0; p < n; ++p) wrong += cv[2 * p] != vel[2 * order[p]] || cv[2 * p + 1] != vel[2 * order[p] + 1];
         EXPECT_EQ(0, wrong);
@@ -10938,13 +10970,13 @@ static void frames_case(int* utest_result, bool partial) {
     ASSERT_TRUE(md_render_mol_frames_init(&fr, &topo, md_gpu_malloc(fx.gfx, MD_GPU_MEM_DEVICE, fsize).gpu, 4));
     const md_render_mol_update_flags_t RG = MD_RENDER_MOL_UPDATE_REGROUP;
     /* frames 0..3 into slots 0..3, regrouping with the first and the last */
-    uint8_t* order0 = read_block(&fx, topo.atom_order, (size_t)nres * 4);
+    uint8_t* order0 = point_order_dev(&fx, &topo, ALL_POINTS(&topo));
     ASSERT_TRUE(md_render_mol_frame_upload(kernels, fx.gfx, &topo, dyn, &fr, 0, &frames[0], RG));
-    uint8_t* order1 = read_block(&fx, topo.atom_order, (size_t)nres * 4);
+    uint8_t* order1 = point_order_dev(&fx, &topo, ALL_POINTS(&topo));
     ASSERT_TRUE(md_render_mol_frame_upload(kernels, fx.gfx, &topo, 0,   &fr, 1, &frames[1], 0));
     ASSERT_TRUE(md_render_mol_frame_upload(kernels, fx.gfx, &topo, 0,   &fr, 2, &frames[2], 0));
     ASSERT_TRUE(md_render_mol_frame_upload(kernels, fx.gfx, &topo, dyn, &fr, 3, &frames[3], RG));
-    uint8_t* order2 = read_block(&fx, topo.atom_order, (size_t)nres * 4);
+    uint8_t* order2 = point_order_dev(&fx, &topo, ALL_POINTS(&topo));
     EXPECT_NE(0, memcmp(order0, order1, (size_t)nres * 4));
     EXPECT_NE(0, memcmp(order1, order2, (size_t)nres * 4));
     EXPECT_EQ(15u, fr.valid);
@@ -10979,7 +11011,7 @@ static void frames_case(int* utest_result, bool partial) {
         EXPECT_EQ(with_v, b.points.velocity != 0);
 
         uint8_t* blk = read_block(&fx, dyn, topo.dynamic_size_velocity);
-        uint8_t* ord = read_block(&fx, topo.atom_order, (size_t)nres * 4);
+        uint8_t* ord = point_order_dev(&fx, &topo, ALL_POINTS(&topo));
         const float* pts = (const float*)(blk + (b.points.position - dyn));
         const float* rad = (const float*)(blk + (b.points.radius - dyn));
         float* rtab = read_radius_table(&fx, &b);
@@ -11150,7 +11182,7 @@ UTEST(render, mol_velocity_derived) {
         uint8_t* topb = read_block(&fx, topo.base, topo.size);
         const uint32_t* v     = (const uint32_t*)(blk + (b.points.velocity - dyn));
         const float*    pts   = (const float*)(blk + (b.points.position - dyn));
-        const uint32_t* order = (const uint32_t*)(topb + (topo.atom_order - topo.base));
+        const uint32_t* order = point_order(topb, topo.base, &topo, ALL_POINTS(&topo));
         int wrong = 0, misplaced = 0;
         double worst = 0.0;
         for (uint32_t p = 0; p < topo.point_count; ++p) {
@@ -12064,7 +12096,7 @@ UTEST(render, mol_cartoon_backbone) {
     ASSERT_GT(ncp, 50u);
     {
         const uint8_t*  img   = (const uint8_t*)plan.data;
-        const uint32_t* order = (const uint32_t*)(img + L->atom_order);
+        const uint32_t* order = point_order(img, 0, L, ALL_POINTS(L));
         const uint32_t* idx   = (const uint32_t*)(img + L->backbone_index);
         const uint32_t* seg   = (const uint32_t*)(img + L->backbone_segment);
         const uint32_t* chain = (const uint32_t*)(img + L->backbone_chain);
@@ -12157,7 +12189,7 @@ UTEST(render, mol_cartoon_backbone) {
     {
         float* ax = (float*)read_block(&fx, axes, (uint64_t)ncp * 16);
         uint32_t* idx = (uint32_t*)read_block(&fx, topo.backbone_index, (uint64_t)ncp * 4);
-        uint32_t* order = (uint32_t*)read_block(&fx, topo.atom_order, (uint64_t)topo.point_count * 4);
+        uint32_t* order = (uint32_t*)point_order_dev(&fx, &topo, ALL_POINTS(&topo));
         int bad = 0;
         for (uint32_t j = 0; j < ncp; ++j) {
             const float* a = ax + 4 * j;
@@ -12195,7 +12227,7 @@ UTEST(render, mol_cartoon_backbone) {
     EXPECT_GT(st.hardware[0] + st.hardware[1], ncp / 2);
     {
         uint32_t* idx = (uint32_t*)read_block(&fx, topo.backbone_index, (uint64_t)ncp * 4);
-        uint32_t* order = (uint32_t*)read_block(&fx, topo.atom_order, (uint64_t)topo.point_count * 4);
+        uint32_t* order = (uint32_t*)point_order_dev(&fx, &topo, ALL_POINTS(&topo));
         uint32_t* seg = (uint32_t*)read_block(&fx, topo.backbone_segment, (uint64_t)ncp * 4);
         uint32_t best = 0;
         float bz = -1e30f, bp[3] = { 0, 0, 0 };
@@ -12300,7 +12332,7 @@ UTEST(render, mol_cartoon_nucleic) {
     ASSERT_TRUE(md_render_mol_plan(&plan, &sys, NULL, temp));
     const md_render_mol_topo_t* L = &plan.layout;
     const uint8_t*  img   = (const uint8_t*)plan.data;
-    const uint32_t* order = (const uint32_t*)(img + L->atom_order);
+    const uint32_t* order = point_order(img, 0, L, ALL_POINTS(L));
     printf("    %u nucleotides (%u purines) in %u strands: band %u, rings of 5 %u, of 6 %u, sticks %u\n", nseg, purines,
            (uint32_t)NB->range.count, L->nucleic_count, L->ring_count[2], L->ring_count[3], L->stick_count);
     /* Every nucleotide: a control point, a sugar, a ring of six, a purine's
@@ -12388,7 +12420,7 @@ UTEST(render, mol_cartoon_nucleic) {
         float*    ax   = (float*)read_block(&fx, bt[1].style.splines.axis, (uint64_t)n * 16);
         uint32_t* idx  = (uint32_t*)read_block(&fx, topo.nucleic_index, (uint64_t)n * 4);
         uint32_t* face = (uint32_t*)read_block(&fx, topo.nucleic_face, (uint64_t)n * 4);
-        uint32_t* ord  = (uint32_t*)read_block(&fx, topo.atom_order, (uint64_t)topo.point_count * 4);
+        uint32_t* ord  = (uint32_t*)point_order_dev(&fx, &topo, ALL_POINTS(&topo));
         int bad = 0;
         float worst = 0;
         for (uint32_t j = 0; j < n; ++j) {
@@ -12425,7 +12457,7 @@ UTEST(render, mol_cartoon_nucleic) {
         /* the ring of six: its atoms, its centre */
         uint32_t* pts = (uint32_t*)read_block(&fx, topo.ring_points[3], (uint64_t)topo.ring_count[3] * 24);
         uint32_t* rs  = (uint32_t*)read_block(&fx, topo.ring_segment[3], (uint64_t)topo.ring_count[3] * 4);
-        uint32_t* ord = (uint32_t*)read_block(&fx, topo.atom_order, (uint64_t)topo.point_count * 4);
+        uint32_t* ord = (uint32_t*)point_order_dev(&fx, &topo, ALL_POINTS(&topo));
         int32_t ring = -1;
         for (uint32_t r = 0; r < topo.ring_count[3]; ++r) if (rs[r] == g) ring = (int32_t)r;
         ASSERT_GE(ring, 0);
@@ -12633,9 +12665,9 @@ UTEST(render, mol_derived_points) {
         free(pv);
     }
     /* regrouped: the small lipids' beads elsewhere among the points, the derived where they were */
-    uint32_t* ord0 = (uint32_t*)read_block(&fx, topo.atom_order, (size_t)np * 4);
+    uint32_t* ord0 = (uint32_t*)point_order_dev(&fx, &topo, ALL_POINTS(&topo));
     ASSERT_TRUE(md_render_mol_update(kernels, fx.gfx, &topo, dyn, &atoms, MD_RENDER_MOL_UPDATE_REGROUP, content));
-    uint32_t* ord1 = (uint32_t*)read_block(&fx, topo.atom_order, (size_t)np * 4);
+    uint32_t* ord1 = (uint32_t*)point_order_dev(&fx, &topo, ALL_POINTS(&topo));
     EXPECT_NE(0, memcmp(ord0, ord1, (size_t)np * 4));
     CHECK_DERIVED(NULL, 1e-4, "after a regroup");
     free(ord0); free(ord1);
@@ -12818,7 +12850,7 @@ UTEST(render, mol_chain_gaps) {
     EXPECT_EQ(nbrk, L->gap_count[0]);
     EXPECT_EQ(nbrk, L->gap_count[1]);
     const uint8_t*  img   = plan.data;
-    const uint32_t* order = (const uint32_t*)(img + L->atom_order);
+    const uint32_t* order = point_order(img, 0, L, ALL_POINTS(L));
     const uint32_t* gp    = (const uint32_t*)(img + L->gap_points);
     const uint32_t* gr    = (const uint32_t*)(img + L->gap_residue);
     int wrong = 0;
@@ -12869,7 +12901,7 @@ UTEST(render, mol_chain_gaps) {
         md_render_mol_plan_t np;
         ASSERT_TRUE(md_render_mol_plan(&np, &ns, NULL, t2));
         const md_render_mol_topo_t* NL = &np.layout;
-        const uint32_t* no = (const uint32_t*)((const uint8_t*)np.data + NL->atom_order);
+        const uint32_t* no = point_order(np.data, 0, NL, ALL_POINTS(NL));
         const uint32_t* ngp = (const uint32_t*)((const uint8_t*)np.data + NL->gap_points);
         const uint32_t* ngr = (const uint32_t*)((const uint8_t*)np.data + NL->gap_residue);
         int nucleic = 0;
@@ -13082,7 +13114,7 @@ UTEST(render, mol_bond_orders) {
     ASSERT_TRUE(md_render_mol_plan(&plan, &sys, NULL, temp));
     const md_render_mol_topo_t* L = &plan.layout;
     const uint8_t*  img   = plan.data;
-    const uint32_t* order = (const uint32_t*)(img + L->atom_order);
+    const uint32_t* order = point_order(img, 0, L, ALL_POINTS(L));
     const uint32_t* op    = (const uint32_t*)(img + L->orders.order_atoms);
     const uint32_t* ob    = (const uint32_t*)(img + L->orders.order_id);
     const uint32_t* orf   = (const uint32_t*)(img + L->orders.order_ref);
@@ -13468,7 +13500,7 @@ UTEST(render, mol_bond_orders) {
         ASSERT_EQ(1u, yp.layout.orders.order_count[1]);
         md_render_mol_topo_t yt;
         ASSERT_TRUE(md_render_mol_write(fx.gfx, &yt, &yp, md_gpu_malloc(fx.gfx, MD_GPU_MEM_DEVICE, yp.size).gpu, content));
-        const uint32_t* yo  = (const uint32_t*)((const uint8_t*)yp.data + yp.layout.atom_order);
+        const uint32_t* yo  = point_order(yp.data, 0, &yp.layout, ALL_POINTS(&yp.layout));
         const uint32_t* yop = (const uint32_t*)((const uint8_t*)yp.data + yp.layout.orders.order_atoms);
         const uint32_t* yob = (const uint32_t*)((const uint8_t*)yp.data + yp.layout.orders.order_id);
         const uint32_t  ta = yop[2], tb = yop[3], tbond = yob[1];
@@ -13665,7 +13697,7 @@ UTEST(render, mol_cartoon_coarse_grained) {
         EXPECT_LT(worst, 1e-5);
         /* a head's sphere, the first, face on: a LIPID hit, its point's atom */
         uint32_t* sph = (uint32_t*)read_block(&fx, topo.lipid_spheres, 4);
-        uint32_t* ord = (uint32_t*)read_block(&fx, topo.atom_order, ((size_t)topo.point_count + topo.derived_count) * 4);
+        uint32_t* ord = (uint32_t*)point_order_dev(&fx, &topo, ALL_POINTS(&topo));
         const float* c = pts + 4 * sph[0];
         const uint32_t W = 96, H = 96;
         cam_t cm = { .ortho = true, .half_h = 8.0f, .aspect = 1.0f, .n = 0.0f, .far_ = 1000.0f };

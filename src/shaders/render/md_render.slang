@@ -744,7 +744,8 @@ uint attr_of(Batch b, uint pi) {
         uint2 re = point_run_entry(b, pi, rec);
         ai = rec.x + b.p->pr_attrs[pr_gate(b, re.y)];
     } else {
-        ai = ((b.flags & F_ATTR_INDEX) != 0u) ? b.attr_index[gated(b, F_ATTR_INDEX, pi)] : pi;
+        uint k = (b.p->pr_count != 0u && pi >= b.p->pr_end) ? pi - (b.p->pr_end - b.p->pr_first) : pi;   // the runs' points not held
+        ai = ((b.flags & F_ATTR_INDEX) != 0u) ? b.attr_index[gated(b, F_ATTR_INDEX, k)] : pi;
     }
     if ((ATTR_OFFSETS & 1u) != 0u && (b.ao_ & 0x20u) != 0u) ai += b.p->attr_offset[b.ao_ >> 7];    // the instance's (with_inst)
     return ai;
