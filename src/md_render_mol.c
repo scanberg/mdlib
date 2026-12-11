@@ -798,7 +798,8 @@ static uint32_t lod_build(lod_level_t lv[MD_RENDER_MOL_LOD_LEVELS], uint32_t** a
     lod_cluster(L, pmol);
 
     /* Each next level: per cluster of the one before of more than one point, runs of up to LOD_CHILDREN, about
-       equal, cut where the next is not within two bonds of the run */
+       equal, cut where the next is not within two bonds of the run (a point of atoms of no bonds: joining its
+       neighbour in the molecule's order); a level of more than 3/4 of the points it runs over not made */
     uint32_t levels = 1;
     while (levels < MD_RENDER_MOL_LOD_LEVELS) {
         lod_level_t* P = &lv[levels - 1];
@@ -813,9 +814,9 @@ static uint32_t lod_build(lod_level_t lv[MD_RENDER_MOL_LOD_LEVELS], uint32_t** a
                 const uint32_t b0 = P->range[2 * s];
                 uint32_t e = s + 1;
                 for (; e < c1 && e - s < share; ++e) {
-                    bool joins = false;
-                    for (uint32_t j = P->range[2 * e]; j < P->range[2 * e + 1] && !joins; ++j) joins = lod_bonded(sys, pos, order[j], b0, P->range[2 * e], NULL);
-                    if (!joins) break;
+                    bool joins = false, has = false;
+                    for (uint32_t j = P->range[2 * e]; j < P->range[2 * e + 1] && !joins; ++j) joins = lod_bonded(sys, pos, order[j], b0, P->range[2 * e], &has);
+                    if (!joins && has) break;       /* bonded elsewhere; without bonds (a model of beads unbonded): its neighbour in the molecule's order */
                 }
                 L->range[2 * L->count] = b0; L->range[2 * L->count + 1] = P->range[2 * (e - 1) + 1];
                 L->atom[L->count] = P->atom[s];
@@ -825,6 +826,11 @@ static uint32_t lod_build(lod_level_t lv[MD_RENDER_MOL_LOD_LEVELS], uint32_t** a
                 L->count++;
                 s = e;
             }
+        }
+        if (4u * L->count > 3u * P->keyed) {       /* hardly coarser: none, the one before the last */
+            P->keyed = P->keyed_clusters = 0;
+            L->count = 0;
+            break;
         }
         lod_cluster(L, pmol);
         levels++;

@@ -25,6 +25,7 @@
 #include <core/md_os.h>
 #include <core/md_str.h>
 #include "bench_common.h"
+#include <md_render_mol.h>
 
 #include <stdio.h>
 #include <stdlib.h>
@@ -270,7 +271,7 @@ static bool load(md_system_t* sys, md_system_state_t* st, md_str_t path) {
 }
 
 int main(int argc, char** argv) {
-    bool infer = true, trim = false, heap = false, profile = false;
+    bool infer = true, trim = false, heap = false, profile = false, plan = false;
     int threads = 8;
     size_t max_atoms = 20000000;
     const char* files[2] = {0};
@@ -280,11 +281,12 @@ int main(int argc, char** argv) {
         else if (!strcmp(argv[i], "--trim")) trim = true;
         else if (!strcmp(argv[i], "--heap")) heap = true;
         else if (!strcmp(argv[i], "--profile")) profile = true;
+        else if (!strcmp(argv[i], "--plan")) plan = true;
         else if (!strcmp(argv[i], "--threads") && i + 1 < argc) threads = atoi(argv[++i]);
         else if (!strcmp(argv[i], "--max-atoms") && i + 1 < argc) max_atoms = strtoull(argv[++i], NULL, 10);
         else if (nf < 2) files[nf++] = argv[i];
     }
-    if (!nf) { fprintf(stderr, "usage: md_sys_census [--no-infer] [--trim] [--heap] [--profile] [--threads n] [--max-atoms n] file [supplement.psf|.top|.itp]\n"); return 1; }
+    if (!nf) { fprintf(stderr, "usage: md_sys_census [--no-infer] [--trim] [--heap] [--profile] [--plan] [--threads n] [--max-atoms n] file [supplement.psf|.top|.itp]\n"); return 1; }
 
     printf("footprint at start %.1f MB\n", footprint_mb());
     g_backing = heap ? md_get_heap_allocator() : md_get_page_allocator();
@@ -326,6 +328,20 @@ int main(int argc, char** argv) {
         printf("  malloc_zone_pressure_relief gave back %.1f MB\n", relieved / 1048576.0);
         mem_line("relieved");
         if (getenv("CENSUS_VMMAP")) { char cmd[128]; snprintf(cmd, sizeof(cmd), "vmmap -summary %d 1>&2", getpid()); system(cmd); }
+    }
+    if (plan) {      // md_render_mol's plan: its counts and the topology's size
+        md_temp_scope_t temp = md_temp_begin();
+        md_render_mol_plan_t pl;
+        t0 = md_tick_to_milliseconds(md_tick_now());
+        if (!md_render_mol_plan(&pl, &sys, NULL, temp)) { printf("plan failed\n"); return 1; }
+        const md_render_mol_topo_t* T = &pl.layout;
+        printf("plan in %.0f ms: topology %.1f MB; %u points (%u small), %u derived (%u runs, %u templates), %u lod points\n",
+               md_tick_to_milliseconds(md_tick_now()) - t0, pl.size / 1048576.0, T->point_count, T->small_atom_count, T->derived_count,
+               T->derived_run_count, T->derived_template_count, T->lod_point_count);
+        for (int j = 0; j < MD_RENDER_MOL_LOD_LEVELS; ++j)
+            printf("  lod level %d: first %u, %u points (%u keyed), %u clusters\n", j, T->lod_first[j], T->lod_count[j], T->lod_keyed[j], T->lod_cluster_count[j]);
+        md_temp_end(temp);
+        return 0;
     }
     census(&sys);
     molecules(&sys);

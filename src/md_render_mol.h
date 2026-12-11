@@ -473,7 +473,9 @@ typedef struct md_render_mol_topo_t {
        of a molecule, bonded, merge up to 10 (a glycine and its neighbour).
        Each next level runs over the points of the one before, a cluster's
        at a time: up to 8 consecutive, about equal, ending where the next is
-       not within two bonds of the run. A cluster of one point (a molecule down to
+       not within two bonds of the run (one of atoms of no bonds, a model of
+       beads unbonded, joining its neighbour in the molecule's order); a
+       level of more than 3/4 of the points it runs over is not made. A cluster of one point (a molecule down to
        one sphere) has none at the next: its point stays, at every distance
        past its level. Up to MD_RENDER_MOL_LOD_LEVELS levels, while there
        are clusters of more than one; none at all where the first would be
