@@ -183,7 +183,7 @@ struct Args {
     uint* pk_words;             // packed: per point, 10 bits an axis in its block's box (x low)
     uint* pk_w;                 // packed: per point, its w (the type, or a radius)
     uint* pk_box;               // packed: float4 per block (min corner, step); blocks of 64 of each region (pk_block)
-    uint* _pkpad;
+    uint* pk_vbox;              // packed, with velocities: float4 per block, the velocities' box (vel_out: a word per point)
 };
 MD_SHADER_ARGS(Args);
 
@@ -701,11 +701,9 @@ groupshared uint g_pk[6];
 // of a region together (valid: the lane has a point; the group's lanes all
 // call it, at least one valid). Packed: the box from the group's points, then
 // each its word; else the float4 as it is.
-void put_point(Args a, uint gi, bool valid, uint p, float3 x, uint w, uint blk) {
-    if (a.packed == 0u) {
-        if (valid) store_point(a.points, p, asuint(x), w);
-        return;
-    }
+// The box of the group's valid lanes' x (min corner, step of 10 bits over
+// its largest extent), by all 64 lanes of the group together
+float4 group_box(uint gi, bool valid, float3 x) {
     if (gi == 0u) { g_pk[0] = 0xFFFFFFFFu; g_pk[1] = 0xFFFFFFFFu; g_pk[2] = 0xFFFFFFFFu; g_pk[3] = 0u; g_pk[4] = 0u; g_pk[5] = 0u; }
     GroupMemoryBarrierWithGroupSync();
     uint3 lo = valid ? uint3(ordered(x.x), ordered(x.y), ordered(x.z)) : uint3(0xFFFFFFFFu);
@@ -722,14 +720,52 @@ void put_point(Args a, uint gi, bool valid, uint p, float3 x, uint w, uint blk) 
     float3 h = float3(unordered(g_pk[3]), unordered(g_pk[4]), unordered(g_pk[5]));
     float3 e = h - l;
     float  st = max(max(e.x, e.y), max(e.z, 1.0e-6)) / 1023.0;
-    if (gi == 0u) storeAligned<16>((float4*)a.pk_box + blk, float4(l, st));
+    GroupMemoryBarrierWithGroupSync();               // read: the next box may reuse g_pk
+    return float4(l, st);
+}
+
+uint box_word(float3 x, float4 bx) {
+    uint3 q = uint3(clamp(round((x - bx.xyz) / bx.w), float3(0.0), float3(1023.0)));
+    return q.x | (q.y << 10u) | (q.z << 20u);
+}
+
+float3 box_decode(uint w, float4 bx) {
+    return bx.xyz + float3(float(w & 1023u), float((w >> 10u) & 1023u), float((w >> 20u) & 1023u)) * bx.w;
+}
+
+void put_point(Args a, uint gi, bool valid, uint p, float3 x, uint w, uint blk) {
+    if (a.packed == 0u) {
+        if (valid) store_point(a.points, p, asuint(x), w);
+        return;
+    }
+    float4 bx = group_box(gi, valid, x);
+    if (gi == 0u) storeAligned<16>((float4*)a.pk_box + blk, bx);
     if (valid) {
-        uint3 q = uint3(clamp(round((x - l) / st), float3(0.0), float3(1023.0)));
-        a.pk_words[p] = q.x | (q.y << 10u) | (q.z << 20u);
+        a.pk_words[p] = box_word(x, bx);
         uint s1 = a.atom_count + a.der_count;
         if (p >= s1) a.pk_w[p - s1] = w;              // the level of detail's: the others' are the topology's
     }
-    GroupMemoryBarrierWithGroupSync();               // the next block's box may reuse g_pk
+}
+
+uint2 half3_of(float3 v) { return uint2(md_float_to_half(v.x) | (md_float_to_half(v.y) << 16u), md_float_to_half(v.z)); }
+float3 half3_to(uint2 h) { return float3(md_half_to_float(h.x & 0xFFFFu), md_half_to_float(h.x >> 16u), md_half_to_float(h.y & 0xFFFFu)); }
+
+// Point p's velocity v, as put_point (all the group's lanes; blk its block): packed 10 bits an axis in its block's
+// velocity box, else half3
+void put_vel(Args a, uint gi, bool valid, uint p, float3 v, uint blk) {
+    if (a.packed == 0u) {
+        if (valid) storeAligned<8>((uint2*)a.vel_out + p, half3_of(v));
+        return;
+    }
+    float4 bx = group_box(gi, valid, v);
+    if (gi == 0u) storeAligned<16>((float4*)a.pk_vbox + blk, bx);
+    if (valid) a.vel_out[p] = box_word(v, bx);
+}
+
+// Point p's velocity in the copy
+float3 vel(Args a, uint p) {
+    if (a.packed == 0u) return half3_to(loadAligned<8>((uint2*)a.vel_out + p));
+    return box_decode(a.vel_out[p], loadAligned<16>((float4*)a.pk_vbox + pk_block(a, p)));
 }
 
 // The copy that is drawn: point p is atom point_atom(p). Writes in order,
@@ -743,7 +779,7 @@ void sol_gather(uint3 tid : SV_DispatchThreadID, uint gi : SV_GroupIndex) {
     for (uint i0 = group_start(tid, gi); i0 < n; i0 += grid_threads(n)) {
         uint p = i0 + gi;
         bool valid = p < n;
-        float3 x = float3(0.0);
+        float3 x = float3(0.0), v = float3(0.0);
         uint   r = 0u;
         if (valid) {
             uint type;
@@ -754,10 +790,11 @@ void sol_gather(uint3 tid : SV_DispatchThreadID, uint gi : SV_GroupIndex) {
             r = point_w(a, atom, type);
             if (a.has_velocity != 0u) {
                 uint* w = a.velocity + at * (a.vel_stride >> 2u);
-                storeAligned<8>((uint2*)a.vel_out + p, uint2(w[0], w[1]));
+                v = half3_to(uint2(w[0], w[1]));
             }
         }
         put_point(a, gi, valid, p, x, r, i0 >> 6u);
+        if (a.has_velocity != 0u) put_vel(a, gi, valid, p, v, i0 >> 6u);
     }
 }
 
@@ -815,21 +852,23 @@ void sol_atom_point(uint3 tid : SV_DispatchThreadID) {
 // of this topology (its stamp, params[P_STAMP]): at rest.
 [shader("compute")]
 [numthreads(64, 1, 1)]
-void sol_velocity(uint3 tid : SV_DispatchThreadID) {
+void sol_velocity(uint3 tid : SV_DispatchThreadID, uint gi : SV_GroupIndex) {
     Args a = MD_ARGS;
     uint n = a.atom_count;
     bool last = a.params[P_STAMP] == a.vel_instance;
     CellP c = cell_p(a.fpar0);
-    for (uint p = tid.x; p < n; p += grid_threads(n)) {
+    for (uint i0 = group_start(tid, gi); i0 < n; i0 += grid_threads(n)) {
+        uint p = i0 + gi;
+        bool valid = p < n;
         float3 v = float3(0.0);
-        if (last) {
+        if (last && valid) {
             uint q    = (a.has_src != 0u && p >= a.static_atoms) ? a.src_point[p - a.static_atoms] : p;
             uint atom = point_atom(a, p);
             uint* x   = a.position + atom_at(a, atom) * (a.stride >> 2u);
             float3 old = pos(a, q);
             v = mi(c, float3(asfloat(x[0]), asfloat(x[1]), asfloat(x[2])) - old) * a.vel_inv_dt;
         }
-        storeAligned<8>((uint2*)a.vel_out + p, uint2(md_float_to_half(v.x) | (md_float_to_half(v.y) << 16u), md_float_to_half(v.z)));
+        put_vel(a, gi, valid, p, v, i0 >> 6u);
     }
 }
 
@@ -873,7 +912,7 @@ void fr_gather_body(uint3 tid, uint gi, const uint COUNT) {
         uint type;
         uint atom = point_atom_type(a, pq, type);
         put_point(a, gi, valid, p, xp, point_w(a, atom, type), i0 >> 6u);
-        if (vel_out && valid) storeAligned<8>((uint2*)a.vel_out + p, uint2(md_float_to_half(vel.x) | (md_float_to_half(vel.y) << 16u), md_float_to_half(vel.z)));
+        if (vel_out) put_vel(a, gi, valid, p, vel, i0 >> 6u);
     }
 }
 
@@ -1130,7 +1169,7 @@ void derive(uint3 tid : SV_DispatchThreadID, uint gi : SV_GroupIndex) {
     Args a = MD_ARGS;
     uint n = a.der_count;
     uint nb0 = (a.atom_count + 63u) >> 6u;          // the atoms' blocks before the derived points'
-    bool vel = a.has_velocity != 0u || a.has_fvel != 0u;
+    bool hv = a.has_velocity != 0u || a.has_fvel != 0u;
     CellP cell;
     cell.ax = cell.bx = cell.by = cell.cx = cell.cy = cell.cz = 0.0;
     cell.r  = float3(0.0);                          // no cell: mi leaves d as it is
@@ -1138,7 +1177,7 @@ void derive(uint3 tid : SV_DispatchThreadID, uint gi : SV_GroupIndex) {
     for (uint i0 = group_start(tid, gi); i0 < n; i0 += grid_threads(n)) {
       uint d = i0 + gi;
       bool valid = d < n;
-      float3 x = float3(0.0);
+      float3 x = float3(0.0), dv = float3(0.0);
       uint   rad = 0u;
       if (valid) {
         // its run and its entry in the run's template
@@ -1158,15 +1197,13 @@ void derive(uint3 tid : SV_DispatchThreadID, uint gi : SV_GroupIndex) {
             uint  p = loc ? base + a.der_member[o] : ref_point(a, a.der_member[o]);
             float w = asfloat(a.der_weight[o]);
             x += w * (ref + mi(cell, pos(a, p) - ref));
-            if (vel) {
-                uint2 h = loadAligned<8>((uint2*)a.vel_out + p);
-                v += w * float3(md_half_to_float(h.x & 0xFFFFu), md_half_to_float(h.x >> 16u), md_half_to_float(h.y & 0xFFFFu));
-            }
+            if (hv) v += w * vel(a, p);
         }
         rad = a.der_radius[e];
-        if (vel) storeAligned<8>((uint2*)a.vel_out + a.atom_count + d, uint2(md_float_to_half(v.x) | (md_float_to_half(v.y) << 16u), md_float_to_half(v.z)));
+        dv = v;
       }
       put_point(a, gi, valid, a.atom_count + d, x, rad, nb0 + (i0 >> 6u));
+      if (hv) put_vel(a, gi, valid, a.atom_count + d, dv, nb0 + (i0 >> 6u));
     }
 }
 
@@ -1192,7 +1229,7 @@ void lod_points(uint3 tid : SV_DispatchThreadID, uint gi : SV_GroupIndex) {
     Args a = MD_ARGS;
     uint n = a.lod_count;
     uint nb = ((a.atom_count + 63u) >> 6u) + ((a.der_count + 63u) >> 6u);    // the blocks before the level of detail's
-    bool vel = a.has_velocity != 0u || a.has_fvel != 0u;
+    bool hv = a.has_velocity != 0u || a.has_fvel != 0u;
     CellP cell;
     cell.ax = cell.bx = cell.by = cell.cx = cell.cy = cell.cz = 0.0;
     cell.r  = float3(0.0);
@@ -1200,7 +1237,7 @@ void lod_points(uint3 tid : SV_DispatchThreadID, uint gi : SV_GroupIndex) {
     for (uint i0 = group_start(tid, gi); i0 < n; i0 += grid_threads(n)) {
       uint k = i0 + gi;
       bool valid = k < n;
-      float3 xo = float3(0.0);
+      float3 xo = float3(0.0), vo = float3(0.0);
       uint   ro = 0u;
       if (valid) {
         uint   p0  = a.lod_range[2u * k], p1 = a.lod_range[2u * k + 1u];
@@ -1216,10 +1253,7 @@ void lod_points(uint3 tid : SV_DispatchThreadID, uint gi : SV_GroupIndex) {
             uint  t = w;
             float r = a.has_radius != 0u ? asfloat(w) : (t < a.type_count ? asfloat(a.type_radius[t]) : 0.0);
             r2 += r * r;
-            if (vel) {
-                uint2 h = loadAligned<8>((uint2*)a.vel_out + p);
-                v += float3(md_half_to_float(h.x & 0xFFFFu), md_half_to_float(h.x >> 16u), md_half_to_float(h.y & 0xFFFFu));
-            }
+            if (hv) v += vel(a, p);
         }
         float  inv = 1.0 / float(max(p1 - p0, 1u));
         float3 m   = s * inv;
@@ -1237,12 +1271,10 @@ void lod_points(uint3 tid : SV_DispatchThreadID, uint gi : SV_GroupIndex) {
         uint   q   = a.atom_count + a.der_count + k;
         xo = ref + m;
         ro = asuint(rad);
-        if (vel) {
-            v *= inv;
-            storeAligned<8>((uint2*)a.vel_out + q, uint2(md_float_to_half(v.x) | (md_float_to_half(v.y) << 16u), md_float_to_half(v.z)));
-        }
+        vo = v * inv;
       }
       put_point(a, gi, valid, a.atom_count + a.der_count + k, xo, ro, nb + (i0 >> 6u));
+      if (hv) put_vel(a, gi, valid, a.atom_count + a.der_count + k, vo, nb + (i0 >> 6u));
     }
 }
 

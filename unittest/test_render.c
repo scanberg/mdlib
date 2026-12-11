@@ -9722,6 +9722,17 @@ static uint8_t* read_block(fix_t* fx, md_gpu_addr_t base, uint64_t size);
 
 /* The copy's points [first, first + count) as float4 (md_render_mol_read_points: decoded where packed); err (optional):
    a new array of each one's bound of the packing's error */
+/* The copy's velocities [first, first + count) as float3 (md_render_mol_read_velocities: decoded where packed); err
+   (optional): a new array of each one's bound of the packing's error. dyn: a block with velocities */
+static float* read_vels(fix_t* fx, const md_render_mol_topo_t* topo, md_gpu_addr_t dyn, uint32_t first, uint32_t count, float** err) {
+    uint8_t* blk = read_block(fx, dyn, topo->dynamic_size_velocity);
+    float* out = malloc((size_t)count * 12 + 12);
+    if (err) *err = malloc((size_t)count * 4 + 4);
+    md_render_mol_read_velocities(topo, blk, first, count, out, err ? *err : NULL);
+    free(blk);
+    return out;
+}
+
 static float* read_points(fix_t* fx, const md_render_mol_topo_t* topo, md_gpu_addr_t dyn, uint32_t first, uint32_t count, float** err) {
     uint8_t* blk = read_block(fx, dyn, topo->dynamic_size);
     float* out = malloc((size_t)count * 16 + 16);
@@ -10838,10 +10849,16 @@ UTEST(render, mol_clusters_follow_the_solvent) {
         ASSERT_TRUE(bv.points.velocity != 0);
         uint8_t* blk  = read_block(&fx, dyn_v, topo.dynamic_size_velocity);
         uint8_t* topb = read_block(&fx, topo.base, topo.size);
-        const uint32_t* cv    = (const uint32_t*)(blk + (bv.points.velocity - dyn_v));
+        float* verr = NULL;
+        float* cv = read_vels(&fx, &topo, dyn_v, 0, n, &verr);      /* the halves given, within the packing's error */
         const uint32_t* order = point_order(topb, topo.base, &topo, ALL_POINTS(&topo));
         int wrong = 0;
-        for (uint32_t p = 0; p < n; ++p) wrong += cv[2 * p] != vel[2 * order[p]] || cv[2 * p + 1] != vel[2 * order[p] + 1];
+        for (uint32_t p = 0; p < n; ++p) {
+            const uint32_t w0 = vel[2 * order[p]], w1 = vel[2 * order[p] + 1];
+            const float want[3] = { half_to_float(w0 & 0xFFFFu), half_to_float(w0 >> 16), half_to_float(w1 & 0xFFFFu) };
+            for (int k = 0; k < 3; ++k) wrong += fabsf(cv[3 * p + k] - want[k]) > verr[p];
+        }
+        free(cv); free(verr);
         EXPECT_EQ(0, wrong);
         /* and without velocities, no velocity for md_render */
         ASSERT_EQ(1u, md_render_mol_emit(&topo, dyn_v, &atoms, &rv, &bv, 1));
@@ -11170,7 +11187,8 @@ static void frames_case(int* utest_result, bool partial) {
         EXPECT_EQ(topo.packed_points ? 4u : 16u, b.points.stride);
         EXPECT_EQ(topo.packed_points ? 2u : 16u, b.points.radius_stride);
         EXPECT_TRUE(rtab != NULL);                  /* the types' table: w is the type */
-        const uint32_t* vel = with_v ? (const uint32_t*)(blk + (b.points.velocity - dyn)) : NULL;
+        float* verr = NULL;
+        float* vel = with_v ? read_vels(&fx, &topo, dyn, 0, topo.point_count, &verr) : NULL;   /* decoded */
         const uint32_t* order = (const uint32_t*)ord;
         double pos_err = 0, vel_err = 0, vmax = 0;
         int rad_bad = 0;
@@ -11190,9 +11208,8 @@ static void frames_case(int* utest_result, bool partial) {
                 double e = fabs(pts[4 * p + d] - pr) - perr[p];      /* past the packing's error */
                 if (e > pos_err) pos_err = e;
                 if (with_v) {
-                    uint32_t h = d == 0 ? vel[2 * p] & 0xFFFFu : d == 1 ? vel[2 * p] >> 16 : vel[2 * p + 1] & 0xFFFFu;
-                    /* half precision, and the float sum of terms of 45 A: relative and absolute */
-                    double ev = fabs(half_to_float(h) - vr) / (2e-3 * fabs(vr) + 1e-4);
+                    /* half precision, and the float sum of terms of 45 A: relative and absolute; past the packing's error */
+                    double ev = MD_MAX(fabs(vel[3 * p + d] - vr) - verr[p], 0.0) / (2e-3 * fabs(vr) + 1e-4);
                     if (ev > vel_err) vel_err = ev;
                     if (fabs(vr) > vmax) vmax = fabs(vr);
                 }
@@ -11215,10 +11232,10 @@ static void frames_case(int* utest_result, bool partial) {
             md_render_mol_read_points(&topo, blk1, 0, nres, q1, NULL);
             EXPECT_EQ(0, memcmp(q0, q1, (size_t)nres * 16));
             free(q0); free(q1);
-            if (with_v) { const size_t vo = (size_t)(b.points.velocity - dyn); EXPECT_EQ(0, memcmp(blk + vo, blk1 + vo, (size_t)nres * 8)); }
+            if (with_v) { const size_t vo = (size_t)(b.points.velocity - dyn); EXPECT_EQ(0, memcmp(blk + vo, blk1 + vo, (size_t)nres * b.points.velocity_stride)); }
             free(blk1);
         }
-        free(blk); free(ord); free(rtab); free(brad); free(pts); free(perr);
+        free(blk); free(ord); free(rtab); free(brad); free(pts); free(perr); free(vel); free(verr);
     }
     /* the topology after the regroups: whole and consistent */
     uint8_t* img = read_block(&fx, topo.base, topo.size);
@@ -11300,11 +11317,11 @@ UTEST(render, mol_velocity_derived) {
     ASSERT_TRUE(b.points.velocity != 0);
     {
         uint8_t* blk = read_block(&fx, dyn, topo.dynamic_size_velocity);
-        const uint32_t* v = (const uint32_t*)(blk + (b.points.velocity - dyn));
+        float* v = read_vels(&fx, &topo, dyn, 0, n, NULL);          /* (packed: a box of zeros decodes to zeros) */
         int moving = 0;
-        for (uint32_t p = 0; p < n; ++p) moving += (v[2 * p] & 0x7FFF7FFFu) != 0 || (v[2 * p + 1] & 0x7FFFu) != 0;
+        for (uint32_t p = 0; p < n; ++p) moving += v[3 * p] != 0.0f || v[3 * p + 1] != 0.0f || v[3 * p + 2] != 0.0f;
         EXPECT_EQ(0, moving);
-        free(blk);
+        free(blk); free(v);
     }
 
     /* every atom moved by its own small displacement, every fifth small
@@ -11342,7 +11359,8 @@ UTEST(render, mol_velocity_derived) {
     {
         uint8_t* blk  = read_block(&fx, dyn, topo.dynamic_size_velocity);
         uint8_t* topb = read_block(&fx, topo.base, topo.size);
-        const uint32_t* v     = (const uint32_t*)(blk + (b.points.velocity - dyn));
+        float* verr = NULL;
+        float* v    = read_vels(&fx, &topo, dyn, 0, topo.point_count, &verr);
         float* perr = NULL;
         float* pts  = read_points(&fx, &topo, dyn, 0, topo.point_count, &perr);
         const uint32_t* order = point_order(topb, topo.base, &topo, ALL_POINTS(&topo));
@@ -11350,29 +11368,29 @@ UTEST(render, mol_velocity_derived) {
         double worst = 0.0;
         for (uint32_t p = 0; p < topo.point_count; ++p) {
             const uint32_t a = order[p];
-            const float got[3] = { half_bits_to_float(v[2 * p] & 0xFFFFu), half_bits_to_float(v[2 * p] >> 16), half_bits_to_float(v[2 * p + 1] & 0xFFFFu) };
+            const float* got = v + 3 * (size_t)p;
             for (int k = 0; k < 3; ++k) {
                 const double want = d[3 * a + k] / 0.5, err = fabs(got[k] - want);
                 worst = err > worst ? err : worst;
-                wrong += err > 2e-3 + 1e-3 * fabs(want) + vtol;
+                wrong += err > 2e-3 + 1e-3 * fabs(want) + vtol + verr[p];
                 misplaced += fabs(pts[4 * p + k] - x1[3 * a + k]) > perr[p];
             }
         }
         printf("    velocities derived: %u molecules jumped, worst error %.2g\n", jumped, worst);
         EXPECT_EQ(0, wrong);
         EXPECT_EQ(0, misplaced);
-        free(blk); free(topb); free(pts); free(perr);
+        free(blk); free(topb); free(pts); free(perr); free(v); free(verr);
     }
 
     /* a jump: at rest */
     ASSERT_TRUE(md_render_mol_update(kernels, fx.gfx, &topo, dyn, &atoms, MD_RENDER_MOL_UPDATE_RESET_VELOCITY, content));
     {
         uint8_t* blk = read_block(&fx, dyn, topo.dynamic_size_velocity);
-        const uint32_t* v = (const uint32_t*)(blk + (b.points.velocity - dyn));
+        float* v = read_vels(&fx, &topo, dyn, 0, n, NULL);          /* (packed: a box of zeros decodes to zeros) */
         int moving = 0;
-        for (uint32_t p = 0; p < n; ++p) moving += (v[2 * p] & 0x7FFF7FFFu) != 0 || (v[2 * p + 1] & 0x7FFFu) != 0;
+        for (uint32_t p = 0; p < n; ++p) moving += v[3 * p] != 0.0f || v[3 * p + 1] != 0.0f || v[3 * p + 2] != 0.0f;
         EXPECT_EQ(0, moving);
-        free(blk);
+        free(blk); free(v);
     }
 
     /* one source of velocities at a time */
@@ -12861,18 +12879,20 @@ UTEST(render, mol_derived_points) {
     ASSERT_TRUE(md_render_mol_update(kernels, fx.gfx, &topo, dyn, &atoms, 0, content));
     CHECK_DERIVED(NULL, 1e-4, "as given");
     {
-        uint16_t* pv = (uint16_t*)read_block(&fx, dyn + (topo.dynamic_size), ((size_t)np + nd) * 8);
-        double worst = 0;
+        float* verr = NULL;
+        float* pv = read_vels(&fx, &topo, dyn, np, nd, &verr);
+        double worst = 0, vtol = 0;
+        for (uint32_t d = 0; d < nd; ++d) vtol = fmax(vtol, verr[d]);
         for (uint32_t d = 0; d < nd; ++d) {
             for (int k = 0; k < 3; ++k) {
                 double e = 0;
                 for (uint32_t o = D.offset[d]; o < D.offset[d + 1]; ++o) e += D.weight[o] * velf[3 * D.member[o] + k];
-                worst = fmax(worst, fabs(half_to_float(pv[4 * (np + d) + k]) - e));
+                worst = fmax(worst, fabs(pv[3 * (size_t)d + k] - e));
             }
         }
-        printf("    velocities: the derived points within %.2e of their sums\n", worst);
-        EXPECT_LT(worst, 1e-2);
-        free(pv);
+        printf("    velocities: the derived points within %.2e of their sums (packing %.1e)\n", worst, vtol);
+        EXPECT_LT(worst, 1e-2 + 2.0 * vtol);           /* the members' packing and the derived points' own */
+        free(pv); free(verr);
     }
     /* regrouped: the small lipids' beads elsewhere among the points, the derived where they were */
     uint32_t* ord0 = (uint32_t*)point_order_dev(&fx, &topo, ALL_POINTS(&topo));

@@ -241,8 +241,9 @@ typedef struct gpu_batch_t {
     } pr[2];
     md_gpu_addr_t pk_words, pk_box;   /* packed positions (md_render_points_t.packed) */
     uint32_t      pk_base, pk_on, pk_split0, pk_split1;
+    md_gpu_addr_t pk_vbox, _pkpad;    /* packed velocities (pk_on bit 1): their blocks' boxes */
 } gpu_batch_t;
-_Static_assert(sizeof(gpu_batch_t) == 832, "Batch mirror");
+_Static_assert(sizeof(gpu_batch_t) == 848, "Batch mirror");
 
 typedef struct gpu_args_t {
     md_gpu_addr_t        view;
@@ -1675,7 +1676,7 @@ static void no_null(gpu_batch_t* g, md_gpu_addr_t zero) {
                              &g->run_record, &g->run_start, &g->run_hint, &g->run_templates, &g->run_pairs, &g->run_ids,
                              &g->pr[0].record, &g->pr[0].start, &g->pr[0].hint, &g->pr[0].templates, &g->pr[0].attrs, &g->pr[0].types,
                              &g->pr[1].record, &g->pr[1].start, &g->pr[1].hint, &g->pr[1].templates, &g->pr[1].attrs, &g->pr[1].types,
-                             &g->pk_words, &g->pk_box };
+                             &g->pk_words, &g->pk_box, &g->pk_vbox };
     for (size_t i = 0; i < sizeof(opt) / sizeof(opt[0]); ++i) if (!*opt[i]) *opt[i] = zero;
 }
 
@@ -1710,7 +1711,8 @@ static void fill_batch(gpu_batch_t* g, const md_render_batch_t* b, uint32_t n_in
         g->pk_base   = p->packed.base;
         g->pk_split0 = p->packed.split[0];
         g->pk_split1 = p->packed.split[1];
-        g->pk_on     = 1u;
+        g->pk_vbox   = p->velocity ? p->packed.vel_box : 0;
+        g->pk_on     = g->pk_vbox ? 3u : 1u;      /* bit 1: the velocities packed too */
     }
     for (int k = 0; k < 2; ++k) {
         const md_render_point_runs_t* r = &p->runs[k];

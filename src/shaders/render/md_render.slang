@@ -292,9 +292,11 @@ struct BatchData {
     uint*   pk_words;           // packed positions (md_render_points_t.packed)
     uint*   pk_box;
     uint    pk_base;
-    uint    pk_on;
+    uint    pk_on;              // bit 0 positions packed, bit 1 velocities
     uint    pk_split0;
     uint    pk_split1;
+    uint*   pk_vbox;            // packed velocities: their blocks' boxes (packed.vel_box), 0: half3
+    uint*   _pkpad;
 };
 static const uint COPY_NONE = 0u, COPY_COPIES = 1u, COPY_TRANSFORMS = 2u;
 static const uint SM_POSITION = 1u, SM_VELOCITY = 2u, SM_RADIUS = 4u, SM_SPL_AXIS = 8u, SM_CAP_SIDE = 16u, SM_TRI_NORMAL = 32u;
@@ -716,13 +718,17 @@ MD_SHADER_ARGS(Args);
 // speculates loads out of branches would too.)
 uint gated(Batch b, uint flag, uint i) { return (b.flags & flag) != 0u ? i : 0u; }
 
+// Point i's block of the packed copy (md_render_points_t.packed)
+uint pk_block_of(BatchData* d, uint i) {
+    uint g = i + d->pk_base, s0 = d->pk_split0, s1 = d->pk_split1;
+    return g < s0 ? g >> 6u : (g < s1 ? ((s0 + 63u) >> 6u) + ((g - s0) >> 6u) : ((s0 + 63u) >> 6u) + ((s1 - s0 + 63u) >> 6u) + ((g - s1) >> 6u));
+}
+
 float3 load_pos(Batch b, uint i) {
     if (b.p->pk_on != 0u) {                         // 10 bits an axis in its block's box (md_render_points_t.packed)
         BatchData* d = b.p;
         uint w = d->pk_words[i];
-        uint g = i + d->pk_base, s0 = d->pk_split0, s1 = d->pk_split1;
-        uint blk = g < s0 ? g >> 6u : (g < s1 ? ((s0 + 63u) >> 6u) + ((g - s0) >> 6u) : ((s0 + 63u) >> 6u) + ((s1 - s0 + 63u) >> 6u) + ((g - s1) >> 6u));
-        float4 bx = loadAligned<16>((float4*)d->pk_box + blk);
+        float4 bx = loadAligned<16>((float4*)d->pk_box + pk_block_of(d, i));
         return bx.xyz + float3(float(w & 1023u), float((w >> 10u) & 1023u), float((w >> 20u) & 1023u)) * bx.w;
     }
     uint* p = b.position + i * (b.stride >> 2);
@@ -732,6 +738,11 @@ float3 load_pos(Batch b, uint i) {
 float3 load_vel(Batch b, uint i) {
     if ((b.flags & F_VELOCITY) == 0u) return float3(0.0);
     uint* p = b.velocity + gated(b, F_VELOCITY, i) * (b.vel_stride >> 2);
+    if ((b.p->pk_on & 2u) != 0u) {                  // packed (md_render_points_t.packed.vel_box)
+        uint w = p[0];
+        float4 bx = loadAligned<16>((float4*)b.p->pk_vbox + pk_block_of(b.p, i));
+        return bx.xyz + float3(float(w & 1023u), float((w >> 10u) & 1023u), float((w >> 20u) & 1023u)) * bx.w;
+    }
     uint w0 = p[0];
     uint w1 = p[1];
     return float3(md_half_to_float(w0 & 0xFFFFu), md_half_to_float(w0 >> 16), md_half_to_float(w1 & 0xFFFFu));

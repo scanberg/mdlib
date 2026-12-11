@@ -474,6 +474,7 @@ static uint32_t kind_hash(const uint32_t* atoms, uint32_t na, const md_particle_
 typedef struct dyn_layout_t {
     uint64_t points, atom_point, velocity, src_point, params, cell, mol_slot, cnt, sums, run_sums, bb_axis, bb_flip, na_axis, ord_side, prt_side, lip_axis, size, size_velocity;
     uint64_t pk_words, pk_w, pk_box, pk_blocks;    /* packed points (md_render_mol_topo_t.packed_points); 0 without */
+    uint64_t pk_vbox;                              /* packed, with velocities: the velocities' boxes per block */
     uint32_t scan_n, scan_blocks, run_blocks;
 } dyn_layout_t;
 
@@ -502,7 +503,11 @@ typedef struct dyn_layout_t {
    points' types (atom_type, uint16), the small molecules' and the derived
    points' from their runs' templates (types; radii), the caller's radii per
    atom (md_render_points_t.radius_by_attr). Mitochondrion: 4126 MB
-   unpacked, 2421 packed with w, 1599 without. */
+   unpacked, 2421 packed with w, 1599 without. Velocities likewise: a word
+   per point in its block's velocity box (pk_vbox), not half3, each writer
+   packing its block (put_vel); mitochondrion with velocities 3674 -> 2850
+   MB, the updates as fast (M4, 1M atoms, frames cubic + velocity 0.41 ->
+   0.37 ms). */
 /* Points packed (md_render_mol_topo_t.packed_points) unless MDR_FLOAT_POINTS=1, for comparisons */
 static bool mdr_packed_points(void) {
     extern char* getenv(const char*);
@@ -539,7 +544,8 @@ static dyn_layout_t dyn_layout(uint32_t n_sys, uint32_t n_atoms, uint32_t n_smal
     L.prt_side = o; o = align256(o + (uint64_t)n_prt * 16u);
     L.lip_axis = o; o = align256(o + (uint64_t)n_slab * 16u);
     L.size = o;
-    L.velocity  = o; o = align256(o + ((uint64_t)n_atoms + n_der + n_lod) * 8u);
+    L.velocity  = o; o = align256(o + ((uint64_t)n_atoms + n_der + n_lod) * (packed ? 4u : 8u));   /* packed: 10 bits an axis */
+    L.pk_vbox   = o; o = align256(o + L.pk_blocks * 16u);
     L.src_point = o; o = align256(o + (uint64_t)n_small * 4u);  /* velocities derived: a regroup's old points */
     L.size_velocity = o;
     return L;
@@ -2801,7 +2807,7 @@ typedef struct gpu_mol_args_t {
     uint32_t page_base, has_pages;
     md_gpu_addr_t pt_start, pt_hint, mix0, mix1;
     md_gpu_addr_t der_run_start, der_run_info, der_run_hint, der_template;
-    md_gpu_addr_t pk_words, pk_w, pk_box, _pkpad;    /* packed points (topo->packed_points) */
+    md_gpu_addr_t pk_words, pk_w, pk_box, pk_vbox;   /* packed points (topo->packed_points); pk_vbox: the velocities' */
 } gpu_mol_args_t;
 _Static_assert(sizeof(gpu_mol_args_t) == 79 * 8 + 56 * 4, "gpu_mol_args_t mirrors Args");
 
@@ -2908,6 +2914,7 @@ static void base_args(gpu_mol_args_t* a, const md_render_mol_topo_t* topo, md_gp
         a->pk_w           = topo->packed_points ? dynamic + D.pk_w : 0;
         a->pk_box         = topo->packed_points ? dynamic + D.pk_box : 0;
         a->vel_out        = dynamic + D.velocity;
+        a->pk_vbox        = topo->packed_points ? dynamic + D.pk_vbox : 0;   /* (in a block with velocities alone) */
         a->params         = dynamic + D.params;
         a->mol_slot       = dynamic + D.mol_slot;
         a->cnt            = dynamic + D.cnt;
@@ -3748,6 +3755,42 @@ void md_render_mol_read_points(const md_render_mol_topo_t* topo, const void* blo
     }
 }
 
+static float half_to_float(uint32_t h) {
+    const uint32_t s = (h >> 15) & 1u, e = (h >> 10) & 31u, m = h & 1023u;
+    float v = e == 0 ? ldexpf((float)m, -24) : e == 31 ? (m ? NAN : INFINITY) : ldexpf((float)(m | 1024u), (int)e - 25);
+    return s ? -v : v;
+}
+
+void md_render_mol_read_velocities(const md_render_mol_topo_t* topo, const void* block, uint32_t first, uint32_t count, float* out, float* err) {
+    const dyn_layout_t D = dyn_of(topo);
+    const uint8_t* b = (const uint8_t*)block;
+    if (!topo->packed_points) {
+        const uint32_t* h = (const uint32_t*)(b + D.velocity);
+        for (uint32_t i = 0; i < count; ++i) {
+            const uint32_t w0 = h[2 * (size_t)(first + i)], w1 = h[2 * (size_t)(first + i) + 1];
+            out[3 * (size_t)i + 0] = half_to_float(w0 & 0xFFFFu);
+            out[3 * (size_t)i + 1] = half_to_float(w0 >> 16);
+            out[3 * (size_t)i + 2] = half_to_float(w1 & 0xFFFFu);
+            if (err) err[i] = 0.0f;
+        }
+        return;
+    }
+    const uint32_t* words = (const uint32_t*)(b + D.velocity);
+    const float*    box   = (const float*)(b + D.pk_vbox);
+    const uint32_t  s0 = topo->point_count, s1 = topo->point_count + topo->derived_count;
+    const uint32_t  nb0 = (s0 + 63u) / 64u, nb1 = (s1 - s0 + 63u) / 64u;
+    for (uint32_t i = 0; i < count; ++i) {
+        const uint32_t p = first + i;
+        const uint32_t blk = p < s0 ? p / 64u : (p < s1 ? nb0 + (p - s0) / 64u : nb0 + nb1 + (p - s1) / 64u);
+        const float* bx = box + 4 * (size_t)blk;
+        const uint32_t q = words[p];
+        out[3 * (size_t)i + 0] = bx[0] + (float)(q & 1023u) * bx[3];
+        out[3 * (size_t)i + 1] = bx[1] + (float)((q >> 10) & 1023u) * bx[3];
+        out[3 * (size_t)i + 2] = bx[2] + (float)((q >> 20) & 1023u) * bx[3];
+        if (err) err[i] = 0.8661f * bx[3] + 1.0e-6f * (fabsf(bx[0]) + fabsf(bx[1]) + fabsf(bx[2]) + 1024.0f * bx[3]);
+    }
+}
+
 /* ---- Emit ------------------------------------------------------------------------ */
 
 /* The copy in the per-frame block: points in cluster order, each its atom's
@@ -3777,7 +3820,8 @@ static md_render_points_t atom_points(const md_render_mol_topo_t* topo, md_gpu_a
         p.radius_table_count = topo->type_count;
     }
     p.velocity        = has_velocity(atoms) ? dynamic + D.velocity : 0;
-    p.velocity_stride = 8;
+    p.velocity_stride = topo->packed_points ? 4 : 8;
+    if (topo->packed_points && p.velocity) p.packed.vel_box = dynamic + D.pk_vbox;
     p.attr_count      = topo->atom_count;
     p.attr_index      = topo->atom_order;
     p.color           = rep->atom_color;

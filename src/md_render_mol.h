@@ -266,8 +266,9 @@ typedef struct md_render_mol_topo_t {
                                       of 64 (md_render_points_t.packed), 4.25 bytes;
                                       radii from the topology (the static points'
                                       types, the runs' templates), the level of
-                                      detail's alone 4 bytes more. 0: float4 per
-                                      point (MDR_FLOAT_POINTS=1 at the plan)         */
+                                      detail's alone 4 bytes more; velocities 4
+                                      bytes, in boxes alike. 0: float4 and half3
+                                      per point (MDR_FLOAT_POINTS=1 at the plan)     */
     uint32_t      point_count;     /* the resident atoms: what has a point, what
                                       frames hold (atom_count when all are)          */
     md_gpu_addr_t resident;        /* internal: the resident atoms as bits and ranks;
@@ -1135,6 +1136,12 @@ bool md_render_mol_decode_pick(const md_render_pick_t* pick, md_render_mol_hit_t
    (optional, count floats): each point's bound of the packing's error, the
    distance to where it was written (0 unpacked) */
 void md_render_mol_read_points(const md_render_mol_topo_t* topo, const void* block, uint32_t first, uint32_t count, float* out, float* err);
+
+/* Their velocities likewise, from a host copy of a block with them (its first
+   dynamic_size_velocity bytes), float3 each into out: half3, or packed 10
+   bits an axis in their block's velocity box; err (optional): each one's
+   bound of the packing's error (0 unpacked: the halves exact) */
+void md_render_mol_read_velocities(const md_render_mol_topo_t* topo, const void* block, uint32_t first, uint32_t count, float* out, float* err);
 
 #ifdef __cplusplus
 }

@@ -278,9 +278,12 @@ typedef struct md_render_points_t {
                                       split[1]) and [split[1], ...), each of
                                       blocks of 64 from its start: block j of a
                                       region is box[the blocks of the regions
-                                      before + j]                                  */
+                                      before + j]. vel_box: velocities packed
+                                      alike, `velocity` uint32 per point (stride
+                                      4) in the boxes of vel_box, same blocks    */
         md_gpu_addr_t words, box;
         uint32_t      base, split[2];
+        md_gpu_addr_t vel_box;
     } packed;
 } md_render_points_t;
 
