@@ -1276,6 +1276,80 @@ UTEST(vlx, pe_induced_dipoles_land_on_their_sites) {
 	qm_test_free(&t);
 }
 
+// ---------------------------------------------------------------------------
+// An environment of SAMPLES (pe_frame_total.py): the sites of several snapshots merged into one
+// potential, pe_frame_total/frame_site_count saying how many consecutive rows each contributes. Each
+// site's sample is published over the system's atoms as atom/embedding_sample - by its FILE row, as
+// the atoms follow the fragment numbers.
+// ---------------------------------------------------------------------------
+
+// vlx_test_write_induced_dipoles_h5 with pe_frame_total/frame_site_count [num] beside
+static bool vlx_test_write_samples_h5(md_str_t dst, const char* potfile, const int64_t* count, size_t num) {
+	if (!vlx_test_write_induced_dipoles_h5(dst, potfile, &vlx_test_induced_mu[0][0], 4, 3)) return false;
+
+	char path[1024];
+	md_str_copy_to_char_buf(path, sizeof(path), dst);
+	hid_t file = H5Fopen(path, H5F_ACC_RDWR, H5P_DEFAULT);
+	if (file < 0) return false;
+	hid_t group = H5Gcreate2(file, "pe_frame_total", H5P_DEFAULT, H5P_DEFAULT, H5P_DEFAULT);
+	const hsize_t dims[1] = { num };
+	hid_t space = H5Screate_simple(1, dims, NULL);
+	hid_t dset  = group >= 0 ? H5Dcreate2(group, "frame_site_count", H5T_STD_I64LE, space, H5P_DEFAULT, H5P_DEFAULT, H5P_DEFAULT) : -1;
+	const bool ok = dset >= 0 && H5Dwrite(dset, H5T_NATIVE_INT64, H5S_ALL, H5S_ALL, H5P_DEFAULT, count) >= 0;
+	if (dset >= 0) H5Dclose(dset);
+	H5Sclose(space);
+	if (group >= 0) H5Gclose(group);
+	H5Fclose(file);
+	return ok;
+}
+
+// The rows of vlx_test_induced_pot are waters 3 and 2 (sample 0), then water 1 (sample 1); as atoms
+// they are waters 1, 2, 3
+UTEST(vlx, pe_samples_land_on_their_sites) {
+	const md_str_t h5  = MD_STR_LIT(VLX_PE_DIR "unittest_pe_samples.h5");
+	const md_str_t pot = MD_STR_LIT(VLX_PE_DIR "unittest_pe_samples.pot");
+	const int64_t count[2] = { 6, 3 };
+	ASSERT_TRUE(vlx_test_write_file(pot, vlx_test_induced_pot, sizeof(vlx_test_induced_pot) - 1));
+	ASSERT_TRUE(vlx_test_write_samples_h5(h5, "unittest_pe_samples.pot", count, 2));
+	vlx_test_t t = {0};
+	const bool loaded = vlx_test_load(&t, h5, MD_MEGABYTES(64));
+	remove(h5.ptr);
+	remove(pot.ptr);
+	ASSERT_TRUE(loaded);
+
+	const size_t num_qm = 3, num_atoms = num_qm + 9;
+	ASSERT_EQ(num_atoms, t.sys.atom.count);
+	double sample[12];
+	ASSERT_EQ(num_atoms, qm_test_series(sample, MD_COUNTOF(sample), &t, MD_STR_LIT("atom/embedding_sample")));
+	for (size_t i = 0; i < num_qm; ++i) {
+		EXPECT_TRUE(vlx_test_absent(sample[i]));	// The QM atoms are of no sample
+	}
+	const double expected[9] = { 1, 1, 1,  0, 0, 0,  0, 0, 0 };
+	for (size_t k = 0; k < 9; ++k) {
+		EXPECT_EQ(expected[k], sample[num_qm + k]);
+	}
+	qm_test_free(&t);
+}
+
+// Counts that do not add up to the sites are no samples: nothing published, the environment as it is
+UTEST(vlx, pe_samples_not_adding_up_are_left_out) {
+	const md_str_t h5  = MD_STR_LIT(VLX_PE_DIR "unittest_pe_samples_bad.h5");
+	const md_str_t pot = MD_STR_LIT(VLX_PE_DIR "unittest_pe_samples_bad.pot");
+	const int64_t count[2] = { 5, 3 };
+	ASSERT_TRUE(vlx_test_write_file(pot, vlx_test_induced_pot, sizeof(vlx_test_induced_pot) - 1));
+	ASSERT_TRUE(vlx_test_write_samples_h5(h5, "unittest_pe_samples_bad.pot", count, 2));
+	vlx_test_t t = {0};
+	const bool loaded = vlx_test_load(&t, h5, MD_MEGABYTES(64));
+	remove(h5.ptr);
+	remove(pot.ptr);
+	ASSERT_TRUE(loaded);
+
+	EXPECT_EQ(3u + 9u, t.sys.atom.count);
+	EXPECT_TRUE(qm_test_attr(&t, MD_STR_LIT("atom/induced_dipole")) != NULL);
+	EXPECT_TRUE(qm_test_attr(&t, MD_STR_LIT("atom/embedding_sample")) == NULL);
+	qm_test_free(&t);
+}
+
 // The run's induced dipoles count the polarizable sites of the potential it ran with. A potential
 // beside the .h5 with another number of them is not that one - one per SITE is not that either - and its environment is left out - while the dipoles,
 // which are the file's own, are still published over its sites. A dataset that is not a 3-vector per
