@@ -13,7 +13,8 @@
      --dims n                 the grid, n^3 (default: the cloud's own for --vial and --points, 400 for --synthetic)
      --voxel A                the grid's voxels, Angstrom: as many as span the box (in place of --dims)
      --voxel-sigma f          the same, f x sigma (a third, 0.33, is plenty for a Gaussian of sigma)
-     --sigma A                the smoothing, Angstrom (default: the cloud's, or 1). The deposit itself blurs by a voxel
+     --sigma A                the smoothing, Angstrom (default: the cloud's; of a cloud whose groups each have their own,
+                              the narrowest of them, all groups deposited together here; else 1). The deposit itself blurs by a voxel
                               (a variance of h^2 / 6 an axis): the Gaussian smoothed with is that much narrower
      --frames a:b             the frames deposited, [a, b) (default: all)
      --reps n                 timed repetitions (median and minimum reported; default 10)
@@ -53,7 +54,7 @@
 #include <stdlib.h>
 #include <string.h>
 
-#define MD_POINT_CLOUD_BENCH_REV "R3"
+#define MD_POINT_CLOUD_BENCH_REV "R4"
 
 #define DEFAULT_SCRIPT "s = sdf(polymer(), particle(resname='PFT'), 25.0, samples=8)"
 
@@ -78,6 +79,7 @@ typedef struct cloud_t {
     uint32_t*  codes;           /* owned (synthetic, loaded), else NULL */
     uint64_t*  offsets;
     double*    group_weights;
+    double*    group_sigmas;    /* NULL: none */
 } cloud_t;
 
 /* ------------------------------------------------------------------------------------------------------------------
@@ -193,12 +195,17 @@ static bool cloud_vial(cloud_t* c, const char* top, const char* traj, const char
         c->codes = (uint32_t*)malloc(n * sizeof(uint32_t));
         c->offsets = (uint64_t*)malloc((view.num_frames + 1) * sizeof(uint64_t));
         c->group_weights = (double*)malloc(view.num_groups * sizeof(double));
+        if (view.group_sigmas) {
+            c->group_sigmas = (double*)malloc(view.num_groups * sizeof(double));
+            memcpy(c->group_sigmas, view.group_sigmas, view.num_groups * sizeof(double));
+        }
         memcpy(c->codes, view.codes, n * sizeof(uint32_t));
         memcpy(c->offsets, view.offsets, (view.num_frames + 1) * sizeof(uint64_t));
         memcpy(c->group_weights, view.group_weights, view.num_groups * sizeof(double));
         c->pc.codes = c->codes;
         c->pc.offsets = c->offsets;
         c->pc.group_weights = c->group_weights;
+        c->pc.group_sigmas = c->group_sigmas;
         /* Not kept: what a deposit here does not read */
         c->pc.weights = NULL;
         c->pc.added = NULL;
@@ -214,7 +221,7 @@ static bool cloud_vial(cloud_t* c, const char* top, const char* traj, const char
 
 /* --save and --points: the box, the layout, the frames and the codes, as they are in memory */
 typedef struct file_header_t {
-    char     magic[8];          /* "MDPCLD1" */
+    char     magic[8];          /* "MDPCLD1"; "MDPCLD2" with each group's sigma after its weights */
     double   origin[3], axes[3][3], pad[3], sigma;
     uint32_t bits[4], dims[3], periodic, num_groups;
     uint64_t num_frames;
@@ -225,7 +232,7 @@ static bool cloud_save(const cloud_t* c, const char* path) {
     if (!f) return false;
     const md_point_cloud_t* pc = &c->pc;
     file_header_t h = {0};
-    memcpy(h.magic, "MDPCLD1", 8);
+    memcpy(h.magic, pc->group_sigmas ? "MDPCLD2" : "MDPCLD1", 8);
     memcpy(h.origin, pc->box.origin, sizeof(h.origin));
     memcpy(h.axes, pc->box.axes, sizeof(h.axes));
     memcpy(h.pad, pc->box.pad, sizeof(h.pad));
@@ -239,6 +246,7 @@ static bool cloud_save(const cloud_t* c, const char* path) {
     bool ok = fwrite(&h, sizeof(h), 1, f) == 1 &&
               (pc->group_weights ? fwrite(pc->group_weights, sizeof(double), pc->num_groups, f) == pc->num_groups
                                  : fwrite((double[]){1.0}, sizeof(double), 1, f) == 1 && pc->num_groups == 1) &&
+              (!pc->group_sigmas || fwrite(pc->group_sigmas, sizeof(double), pc->num_groups, f) == pc->num_groups) &&
               fwrite(pc->offsets, sizeof(uint64_t), h.num_frames + 1, f) == h.num_frames + 1 &&
               fwrite(pc->codes, sizeof(uint32_t), n, f) == n;
     fclose(f);
@@ -250,7 +258,8 @@ static bool cloud_load(cloud_t* c, const char* path) {
     FILE* f = fopen(path, "rb");
     if (!f) return false;
     file_header_t h;
-    bool ok = fread(&h, sizeof(h), 1, f) == 1 && memcmp(h.magic, "MDPCLD1", 8) == 0;
+    bool ok = fread(&h, sizeof(h), 1, f) == 1 && (memcmp(h.magic, "MDPCLD1", 8) == 0 || memcmp(h.magic, "MDPCLD2", 8) == 0);
+    const bool has_sigmas = ok && memcmp(h.magic, "MDPCLD2", 8) == 0;
     md_point_cloud_t* pc = &c->pc;
     if (ok) {
         memcpy(pc->box.origin, h.origin, sizeof(h.origin));
@@ -264,7 +273,9 @@ static bool cloud_load(cloud_t* c, const char* path) {
         pc->num_frames = (int64_t)h.num_frames;
         c->group_weights = (double*)malloc(h.num_groups * sizeof(double));
         c->offsets = (uint64_t*)malloc((h.num_frames + 1) * sizeof(uint64_t));
+        if (has_sigmas) c->group_sigmas = (double*)malloc(h.num_groups * sizeof(double));
         ok = fread(c->group_weights, sizeof(double), h.num_groups, f) == h.num_groups &&
+             (!has_sigmas || fread(c->group_sigmas, sizeof(double), h.num_groups, f) == h.num_groups) &&
              fread(c->offsets, sizeof(uint64_t), h.num_frames + 1, f) == h.num_frames + 1;
     }
     if (ok) {
@@ -274,6 +285,7 @@ static bool cloud_load(cloud_t* c, const char* path) {
         pc->codes = c->codes;
         pc->offsets = c->offsets;
         pc->group_weights = c->group_weights;
+        pc->group_sigmas = c->group_sigmas;
     }
     fclose(f);
     return ok;
@@ -384,9 +396,10 @@ static pc_args_t base_args(const cloud_t* c, const run_t* r) {
     return a;
 }
 
-/* The launch of n threads, a row at most 2^24 of them */
+/* The launch of n threads, a row at most 65535 groups of 256 of them: the least a device may allow (Vulkan's
+   maxComputeWorkGroupCount; Metal allows more) */
 static md_gpu_grid_t rows_for(md_gpu_kernel_t k, uint64_t n, uint32_t* width, uint32_t* rows) {
-    *width = (uint32_t)MD_MIN(n, (uint64_t)1 << 24);
+    *width = (uint32_t)MD_MIN(n, (uint64_t)65535 * 256);
     if (*width == 0) *width = 1;
     *rows = (uint32_t)((n + *width - 1) / *width);
     if (*rows == 0) *rows = 1;
@@ -669,7 +682,15 @@ int main(int argc, char** argv) {
     if (fb < 0 || fb > pc->num_frames) fb = pc->num_frames;
     fa = MD_MIN(MD_MAX(fa, 0), fb);
     const uint64_t beg = pc->offsets[fa], end = pc->offsets[fb];
-    const double sigma = sigma_arg >= 0.0 ? sigma_arg : (pc->sigma > 0.0 ? pc->sigma : 1.0);
+    /* The cloud's, or of groups each of their own the narrowest (one field here: the API deposits each sigma apart) */
+    double sigma = pc->sigma > 0.0 ? pc->sigma : 0.0;
+    if (isnan(pc->sigma) && pc->group_sigmas) {
+        for (uint32_t k = 0; k < pc->num_groups; ++k) {
+            if (pc->group_sigmas[k] > 0.0 && (sigma == 0.0 || pc->group_sigmas[k] < sigma)) sigma = pc->group_sigmas[k];
+        }
+    }
+    if (sigma_arg >= 0.0) sigma = sigma_arg;
+    else if (!(sigma > 0.0)) sigma = 1.0;
     uint32_t dims[3];
     const double voxel = voxel_arg > 0.0 ? voxel_arg : voxel_sigma * sigma;
     for (int a = 0; a < 3; ++a) {
@@ -680,6 +701,11 @@ int main(int argc, char** argv) {
     printf("cloud: %llu points over %lld frames, layout %u:%u:%u:%u, its grid %u x %u x %u, sigma %.2f A%s\n",
            (unsigned long long)total, (long long)pc->num_frames, pc->box.bits[0], pc->box.bits[1], pc->box.bits[2], pc->box.bits[3],
            pc->dims[0], pc->dims[1], pc->dims[2], pc->sigma, pc->box.periodic ? ", periodic" : "");
+    if (isnan(pc->sigma) && pc->group_sigmas) {
+        printf("its groups' own sigmas, A:");
+        for (uint32_t k = 0; k < pc->num_groups; ++k) printf(" %.3f", pc->group_sigmas[k]);
+        printf("\n");
+    }
 
     gpu_t g;
     memset(&g, 0, sizeof(g));
