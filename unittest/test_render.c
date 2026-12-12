@@ -10853,6 +10853,116 @@ UTEST(render, mol_spacefill_lod) {
         EXPECT_GT(picked, 0u);
     }
 
+    /* The level of detail's colours (md_render_mol_lod_colors): each point the mean of its atoms' (rgb in squares),
+       flat, in pages and past an atom base alike; drawn, the levels' spheres take them: atoms all grey, as grey uniform; a third of them
+       red, the rest blue, every sphere of more than one atom a mix, where its first atom's colour alone was pure */
+    {
+        uint32_t* ac = malloc((size_t)n * 4);
+        for (uint32_t i = 0; i < n; ++i) ac[i] = i % 3 == 0 ? 0xFF0000FFu : 0xFFFF0000u;
+        md_render_paged_t pc = { .data = f_buf(&fx, ac, (size_t)n * 4) };
+        const md_gpu_addr_t LC = md_gpu_malloc(fx.gfx, MD_GPU_MEM_DEVICE, (size_t)h.total * 4).gpu;
+        const md_gpu_addr_t LP = md_gpu_malloc(fx.gfx, MD_GPU_MEM_DEVICE, (size_t)h.total * 4).gpu;
+        ASSERT_TRUE(md_render_mol_lod_colors(kernels, fx.gfx, &topo, &pc, 0, LC));
+        const uint32_t np = (n + 31) / 32;
+        uint32_t* pg = malloc((size_t)np * 4);
+        for (uint32_t i = 0; i < np; ++i) pg[i] = i;
+        md_render_paged_t pp = pc;
+        pp.pages = f_buf(&fx, pg, (size_t)np * 4);
+        pp.page_shift = 5;
+        ASSERT_TRUE(md_render_mol_lod_colors(kernels, fx.gfx, &topo, &pp, 0, LP));
+        /* a molecule's past atom_base: the colours one on, the same means */
+        uint32_t* as = malloc(((size_t)n + 1) * 4);
+        as[0] = 0xFF00FF00u;
+        memcpy(as + 1, ac, (size_t)n * 4);
+        md_render_paged_t ps = { .data = f_buf(&fx, as, ((size_t)n + 1) * 4) };
+        const md_gpu_addr_t LS = md_gpu_malloc(fx.gfx, MD_GPU_MEM_DEVICE, (size_t)h.total * 4).gpu;
+        ASSERT_TRUE(md_render_mol_lod_colors(kernels, fx.gfx, &topo, &ps, 1, LS));
+        md_gpu_stream_sync(fx.gfx);
+        uint32_t* gots = malloc((size_t)h.total * 4);
+        ASSERT_TRUE(f_read_buf(&fx, LS, gots, (size_t)h.total * 4));
+        md_gpu_free(fx.gfx, LS);
+        free(as);
+        uint32_t* got = malloc((size_t)h.total * 4);
+        uint32_t* gotp = malloc((size_t)h.total * 4);
+        ASSERT_TRUE(f_read_buf(&fx, LC, got, (size_t)h.total * 4));
+        ASSERT_TRUE(f_read_buf(&fx, LP, gotp, (size_t)h.total * 4));
+        int bad = 0, same = 0;
+        for (uint32_t k = 0; k < h.total; ++k) {
+            const uint32_t p0 = h.range[2 * k], p1 = h.range[2 * k + 1];
+            double m[4] = {0};
+            for (uint32_t q = p0; q < p1; ++q) {
+                const uint32_t c = ac[h.order[q]];
+                for (int ch = 0; ch < 4; ++ch) { const double f = ((c >> (8 * ch)) & 255u) / 255.0; m[ch] += ch < 3 ? f * f : f; }
+            }
+            for (int ch = 0; ch < 4; ++ch) {
+                double e = m[ch] / (double)MD_MAX(p1 - p0, 1u);
+                if (ch < 3) e = sqrt(e);
+                if (fabs(e * 255.0 - (double)((got[k] >> (8 * ch)) & 255u)) > 1.01) bad++;
+            }
+            same += got[k] == gotp[k] && got[k] == gots[k];
+        }
+        EXPECT_EQ(0, bad);
+        EXPECT_EQ((int)h.total, same);
+
+        /* drawn: level 1's spheres from 250 A */
+        md_render_view_t pv = md_render_view_create(fx.r, "lod colours");
+        uint32_t* c0 = malloc(W * H * 4);
+        uint32_t* c1 = malloc(W * H * 4);
+        int gen = 0;
+        #define DRAW_LEVEL1(view, r, out) do {                                                                          \
+            md_render_batch_t lb[2 + 2 * MD_RENDER_MOL_LOD_LEVELS], lv[2];                                          \
+            const uint32_t nl = md_render_mol_emit(&topo, dyn, &atoms, &(r), lb, 2 + 2 * MD_RENDER_MOL_LOD_LEVELS);  \
+            uint32_t m = 0;                                                                                          \
+            for (uint32_t k = 2; k < nl; ++k)                                                                        \
+                if ((uint32_t)(lb[k].key & 0xFFu) - MD_RENDER_MOL_PART_LOD < 2u) { lv[m] = lb[k]; memset(&lv[m].fade, 0, sizeof(lv[m].fade)); m++; } \
+            md_render_frame_t fo = frame_of(W, H, cam, lv, m);                                                       \
+            memcpy(fo.content, content, sizeof(content));                                                            \
+            fo.content[MD_RENDER_CONTENT_GEOMETRY] += 100 + gen;                                                     \
+            fo.content[MD_RENDER_CONTENT_APPEARANCE] += 100 + gen++;                                                 \
+            ASSERT_TRUE(md_render_view_draw(fx.gfx, view, &fo, NULL));                                               \
+            md_gpu_stream_sync(fx.gfx);                                                                              \
+            ASSERT_TRUE(f_read(&fx, md_render_view_targets(view).color, out, W * H * 4));                           \
+        } while (0)
+        md_render_mol_rep_t rc = rep;
+        rc.color.mode = MD_RENDER_COLOR_POINTS;
+        rc.atom_color = pc;
+        rc.lod_color  = LC;
+        DRAW_LEVEL1(pv, rc, c1);
+        rc.lod_color  = 0;
+        DRAW_LEVEL1(pv, rc, c0);
+        int cov = 0, mixed1 = 0, mixed0 = 0;
+        for (uint32_t i = 0; i < W * H; ++i) {
+            if (!(c1[i] >> 24)) continue;
+            cov++;
+            const uint32_t r1 = c1[i] & 255u, b1 = (c1[i] >> 16) & 255u, r0 = c0[i] & 255u, b0 = (c0[i] >> 16) & 255u;
+            mixed1 += r1 > 40 && b1 > 40;
+            mixed0 += r0 > 40 && b0 > 40;
+        }
+        printf("    lod colours: of %d pixels, mixed %d with the means, %d with each sphere's first atom's\n", cov, mixed1, mixed0);
+        EXPECT_GT(cov, 200);
+        EXPECT_GT(mixed1, cov / 2);
+        EXPECT_LT(mixed0, cov / 10);
+
+        for (uint32_t i = 0; i < n; ++i) ac[i] = 0xFF808080u;
+        pc.data = f_buf(&fx, ac, (size_t)n * 4);
+        ASSERT_TRUE(md_render_mol_lod_colors(kernels, fx.gfx, &topo, &pc, 0, LC));
+        rc.atom_color = pc;
+        rc.lod_color  = LC;
+        DRAW_LEVEL1(pv, rc, c1);
+        md_render_mol_rep_t ru = rep;
+        ru.color.mode = MD_RENDER_COLOR_UNIFORM;
+        ru.color.uniform = 0xFF808080u;
+        DRAW_LEVEL1(pv, ru, c0);
+        #undef DRAW_LEVEL1
+        int differ = 0;
+        for (uint32_t i = 0; i < W * H; ++i)
+            for (int ch = 0; ch < 4; ++ch) differ += abs((int)((c1[i] >> (8 * ch)) & 255u) - (int)((c0[i] >> (8 * ch)) & 255u)) > 1;
+        EXPECT_EQ(0, differ);
+        md_render_view_destroy(fx.gfx, pv);
+        free(c0); free(c1); free(got); free(gotp); free(gots); free(pg); free(ac);
+        md_gpu_free(fx.gfx, LC); md_gpu_free(fx.gfx, LP);
+    }
+
     md_render_view_destroy(fx.gfx, ref);
     free(pts);
     lod_host_free(&h);

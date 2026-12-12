@@ -1327,6 +1327,34 @@ void lod_points(uint3 tid : SV_DispatchThreadID, uint gi : SV_GroupIndex) {
     }
 }
 
+// The level of detail's colours (md_render_mol_lod_colors): per point the mean of its static points' atoms'
+// colours (rgb as squares, about linear light; alpha as it is), an RGBA8 at qdst[k], atom a's colour that of a + n
+// (a template's molecule's attribute offset). The colours' array is qsrc,
+// in pages when qpar is given (page_shift mode's bits; md_render_paged_t). Over lod_count points
+[shader("compute")]
+[numthreads(64, 1, 1)]
+void lod_colors(uint3 tid : SV_DispatchThreadID, uint gi : SV_GroupIndex) {
+    Args a = MD_ARGS;
+    uint n = a.lod_count;
+    for (uint i0 = group_start(tid, gi); i0 < n; i0 += grid_threads(n)) {
+        uint k = i0 + gi;
+        if (k >= n) continue;
+        uint p0 = a.lod_range[2u * k], p1 = a.lod_range[2u * k + 1u];
+        float4 s = float4(0.0);
+        for (uint p = p0; p < p1; ++p) {
+            uint at = a.atom_order[p] + a.n;
+            uint ci = a.qpar != nullptr ? (a.qpar[at >> a.mode] << a.mode) | (at & ((1u << a.mode) - 1u)) : at;
+            uint c  = a.qsrc[ci];
+            float4 f = float4(float(c & 255u), float((c >> 8) & 255u), float((c >> 16) & 255u), float(c >> 24)) / 255.0;
+            s += float4(f.rgb * f.rgb, f.a);
+        }
+        s /= float(max(p1 - p0, 1u));
+        float4 m = float4(sqrt(s.rgb), s.a);
+        uint4  q = uint4(round(saturate(m) * 255.0));
+        a.qdst[k] = q.x | (q.y << 8) | (q.z << 16) | (q.w << 24);
+    }
+}
+
 // The sides of the double bonds (md_render's capsule side), md_gl's
 // bond_side but for the view, which md_render adds: each atom by an end
 // (two by each at most) gives a line about the axis, the plane of the bond

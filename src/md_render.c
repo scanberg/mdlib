@@ -1842,6 +1842,10 @@ static void fill_batch(gpu_batch_t* g, const md_render_batch_t* b, uint32_t n_in
     if (b->kind == MD_RENDER_SPHERES) {
         g->s0 = b->style.spheres.radius_scale;
         g->s1 = b->style.spheres.radius_add;
+        if (p->point_color && b->color.mode == MD_RENDER_COLOR_POINTS) {   /* in the capsules' side's place (F_PT_COLOR) */
+            g->cap_side = p->point_color;
+            f |= F_SIDE;
+        }
     } else if (b->kind == MD_RENDER_CAPSULES) {
         g->s0 = b->style.capsules.radius;
         g->radius_scale = b->style.capsules.radius_scale;

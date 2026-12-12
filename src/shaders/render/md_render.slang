@@ -121,6 +121,7 @@ static const uint F_SPL_THROUGH  = 1u << 21;  // SPLINES: through their control 
 static const uint F_DASHED       = 1u << 22;  // CAPSULES: dashed (dash_hit)
 static const uint F_DISPLACED    = 1u << 23;  // CAPSULES: moved off their points (capsule_side)
 static const uint F_SIDE         = 1u << 24;  // ... along cap_side
+static const uint F_PT_COLOR     = 1u << 24;  // SPHERES: a colour per point, cap_side's words (points.point_color)
 static const uint F_CIRCLE       = 1u << 25;  // POLYGONS: the circle inside each (poly_inset, poly_dashes)
 static const uint F_PERIODIC     = 1u << 25;  // CAPSULES: in a periodic cell (cap_cell), half cap_half drawn (the circle bit, of another kind)
 static const uint F_FADE_KEY     = 1u << 26;  // SPHERES, CAPSULES: each point's fade by the point fade_key gives
@@ -5696,7 +5697,7 @@ SphereV sphere_vs(uint vid : SV_VertexID, uint iid : SV_InstanceID,
     uint  pi = point_of(b, el.e, 0u, 1u);
     float3 lc = load_pos(b, pi);
     float3 dw = mulp(inst_transform(b, el.inst), lc) - mulp(inst_transform_prev(b, el.inst), lc - load_vel(b, pi) * v.dt);
-    o.color = pack_target_rgba8(finish_color(attr_color(b, attr_of(b, pi)).rgb, color_desat(b, el.e), b.tint, b.unlit != 0u));
+    o.color = pack_target_rgba8(finish_color(unpack_rgba8(sphere_color_packed(b, pi, attr_of(b, pi))).rgb, color_desat(b, el.e), b.tint, b.unlit != 0u));
     Mat cp = M(v, cv_prev);
     o.pcen = mul4(cp, float4(c, 1.0)) - prev_offset(v, dw);
     o.jit = to_pixels(v, mul4(M(v, proj), float4(c, 1.0))) - to_pixels(v, mul4(M(v, proj_cur), float4(c, 1.0)));
@@ -6697,6 +6698,11 @@ uint pack_target_rgba8(float4 c) {
 }
 
 float4 attr_color(Batch b, uint ai) { return unpack_rgba8(attr_color_packed(b, ai)); }
+// a sphere's: its point's own (F_PT_COLOR), else its attribute's
+uint sphere_color_packed(Batch b, uint pi, uint ai) {
+    if ((b.flags & F_PT_COLOR) != 0u) return ((uint*)b.cap_side)[pi];
+    return attr_color_packed(b, ai);
+}
 
 uint attr_color_packed(Batch b, uint ai) {
     uint c;
@@ -6804,7 +6810,7 @@ Hit eval_hit<let SPL : int>(ViewData v, BatchData* batches, uint2 idv, float2 pi
         h.p_world  = mulp(M(v, inv_view), h.p_view);
         h.p_world_prev = h.p_world - (cw - cwp);
         h.attr     = attr_of(b, pi);
-        h.color    = attr_color(b, h.attr);
+        h.color    = unpack_rgba8(sphere_color_packed(b, pi, h.attr));
         h.valid    = true;
     } else if (SPL == 0 && b.kind == KIND_CAPSULES) {
         uint2  pp  = capsule_pair(b, h.element);

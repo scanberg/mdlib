@@ -767,6 +767,13 @@ enum {
 bool md_render_mol_points_of(md_render_mol_ctx_t kernels, md_gpu_stream_t stream, const md_render_mol_topo_t* topo,
                              md_gpu_addr_t atoms, md_gpu_addr_t points, uint32_t count);
 
+/* The level of detail's colours: per point of it (topo->lod_point_count, uint32 RGBA8 at `out`, the caller's) the
+   mean of its atoms' colours in atom_color, atom a's at a + atom_base (a template's molecule's: its attr_offset), rgb
+   about in linear light, for md_render_mol_rep_t.lod_color. Again whenever the colours change (a point stands for up
+   to thousands of atoms: one of theirs alone is no one's) */
+bool md_render_mol_lod_colors(md_render_mol_ctx_t kernels, md_gpu_stream_t stream, const md_render_mol_topo_t* topo,
+                              const md_render_paged_t* atom_color, uint32_t atom_base, md_gpu_addr_t out);
+
 /* A frame's bonds' points (their lists of atoms' twins, what is drawn), as
    md_render_mol_points_of: the update writes those of the bonds it is given
    (md_render_mol_atoms_t.bonds); another frame's drawn with the same copy,
@@ -1030,6 +1037,9 @@ typedef struct md_render_mol_rep_t {
        per atom), COLOR_PALETTE reads `palette_index` (uint16 per atom). */
     md_render_color_t        color;
     md_render_paged_t        atom_color;          /* flat, or in pages (md_render_paged_t) */
+    md_gpu_addr_t            lod_color;           /* COLOR_POINTS: spacefill's level of detail's colours, uint32
+                                                     RGBA8 per lod point (md_render_mol_lod_colors, from atom_color
+                                                     whenever it changes); 0: each point its first atom's */
     md_render_paged_t        atom_palette_index;
 
     md_render_paged_t        visible;          /* the representation's filter, a set over atoms (flat or in pages) */

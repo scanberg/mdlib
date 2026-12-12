@@ -262,6 +262,9 @@ typedef struct md_render_points_t {
                                       set at its index less its points); 0: the
                                       point itself                                    */
     md_render_paged_t color;         /* uint32 RGBA8 per attribute, COLOR_POINTS      */
+    md_gpu_addr_t point_color;     /* SPHERES, COLOR_POINTS: uint32 RGBA8 per point,
+                                      read in place of `color` (a point standing for
+                                      many attributes: their mean); 0: by attribute */
     md_render_paged_t palette_index; /* uint16 per attribute, COLOR_PALETTE           */
     md_render_paged_t visible[2];  /* sets over the attributes, ANDed; none: all set */
     md_render_paged_t marks;       /* uint8 per attribute: bit 0 state 0, bit 1 state

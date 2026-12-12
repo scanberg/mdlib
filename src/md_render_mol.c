@@ -2828,6 +2828,7 @@ struct md_render_mol {
     md_gpu_kernel_t k_na_axis;                                       /* the nucleic band */
     md_gpu_kernel_t k_derive;                                        /* the derived points */
     md_gpu_kernel_t k_lod;                                           /* the level of detail's points */
+    md_gpu_kernel_t k_lod_colors;                                    /* ... their colours */
     md_gpu_kernel_t k_bond_sides;                                    /* the double bonds' sides */
     md_gpu_kernel_t k_bond_partners;                                 /* the partners' sides */
     md_gpu_kernel_t k_slab_axes;                                     /* the sterols' slabs' axes */
@@ -2906,12 +2907,13 @@ md_render_mol_ctx_t md_render_mol_create(md_gpu_device_t device, md_allocator_i*
     kd = md_shader_md_render_mol_na_axis_kernel();     r->k_na_axis    = md_gpu_kernel_create(device, &kd);
     kd = md_shader_md_render_mol_derive_kernel();      r->k_derive     = md_gpu_kernel_create(device, &kd);
     kd = md_shader_md_render_mol_lod_points_kernel();   r->k_lod        = md_gpu_kernel_create(device, &kd);
+    kd = md_shader_md_render_mol_lod_colors_kernel();   r->k_lod_colors = md_gpu_kernel_create(device, &kd);
     kd = md_shader_md_render_mol_bond_sides_kernel();  r->k_bond_sides = md_gpu_kernel_create(device, &kd);
     kd = md_shader_md_render_mol_bond_partners_kernel(); r->k_bond_partners = md_gpu_kernel_create(device, &kd);
     kd = md_shader_md_render_mol_slab_axes_kernel();   r->k_slab_axes  = md_gpu_kernel_create(device, &kd);
     if (!r->k_clear || !r->k_bounds || !r->k_dims || !r->k_count || !r->k_scan || !r->k_write || !r->k_offsets || !r->k_run_scan || !r->k_place ||
         !r->k_mixed || !r->k_gather || !r->k_velocity || !r->k_points_of || !r->k_fr_gather[0] || !r->k_fr_gather[1] || !r->k_fr_gather[2] ||
-        !r->k_fr_reorder || !r->k_fr_permute || !r->k_bb_support || !r->k_bb_orient || !r->k_bb_profile || !r->k_na_axis || !r->k_derive || !r->k_lod || !r->k_bond_sides || !r->k_bond_partners || !r->k_slab_axes) {
+        !r->k_fr_reorder || !r->k_fr_permute || !r->k_bb_support || !r->k_bb_orient || !r->k_bb_profile || !r->k_na_axis || !r->k_derive || !r->k_lod || !r->k_lod_colors || !r->k_bond_sides || !r->k_bond_partners || !r->k_slab_axes) {
         MD_LOG_ERROR("md_render_mol: kernel creation failed: %s", md_gpu_last_error());
         md_render_mol_destroy(r);
         return NULL;
@@ -2923,7 +2925,7 @@ void md_render_mol_destroy(md_render_mol_ctx_t r) {
     if (!r) return;
     md_gpu_kernel_t* k[] = { &r->k_clear, &r->k_bounds, &r->k_dims, &r->k_count, &r->k_scan, &r->k_write, &r->k_offsets, &r->k_run_scan, &r->k_place,
                              &r->k_mixed, &r->k_gather, &r->k_velocity, &r->k_points_of, &r->k_fr_gather[0], &r->k_fr_gather[1], &r->k_fr_gather[2],
-                             &r->k_fr_reorder, &r->k_fr_permute, &r->k_bb_support, &r->k_bb_orient, &r->k_bb_profile, &r->k_na_axis, &r->k_derive, &r->k_lod, &r->k_bond_sides, &r->k_bond_partners, &r->k_slab_axes };
+                             &r->k_fr_reorder, &r->k_fr_permute, &r->k_bb_support, &r->k_bb_orient, &r->k_bb_profile, &r->k_na_axis, &r->k_derive, &r->k_lod, &r->k_lod_colors, &r->k_bond_sides, &r->k_bond_partners, &r->k_slab_axes };
     for (size_t i = 0; i < sizeof(k) / sizeof(k[0]); ++i) if (*k[i]) md_gpu_kernel_destroy(*k[i]);
     md_free(r->alloc, r, sizeof(*r));
 }
@@ -3162,6 +3164,21 @@ bool md_render_mol_points_of(md_render_mol_ctx_t r, md_gpu_stream_t s, const md_
     gpu_mol_args_t a;
     base_args(&a, topo, 0);
     return points_of(r, s, &a, atoms, points, count, NULL, NULL);
+}
+
+bool md_render_mol_lod_colors(md_render_mol_ctx_t r, md_gpu_stream_t s, const md_render_mol_topo_t* topo,
+                              const md_render_paged_t* atom_color, uint32_t atom_base, md_gpu_addr_t out) {
+    if (!r || !s || !topo || !atom_color || !atom_color->data || !out) return false;
+    if (!topo->lod_point_count) return true;
+    gpu_mol_args_t a;
+    base_args(&a, topo, 0);
+    a.lod_count = topo->lod_point_count;
+    a.qsrc      = atom_color->data;
+    a.qpar      = atom_color->pages;
+    a.mode      = atom_color->pages ? atom_color->page_shift : 0u;
+    a.qdst      = out;
+    a.n         = atom_base;
+    return launch(s, r->k_lod_colors, groups_for(topo->lod_point_count, 64), &a, NULL, NULL, "lod colors");
 }
 
 static bool bonds_points(md_render_mol_ctx_t r, md_gpu_stream_t s, const gpu_mol_args_t* a, const md_render_mol_bonds_t* fb, pass_hook_t hook, void* user) {
@@ -3956,6 +3973,7 @@ static void move_points(md_render_points_t* p, uint32_t first) {
     if (!p->radius_by_attr) p->radius += (md_gpu_addr_t)first * p->radius_stride;
     if (p->velocity) p->velocity += (md_gpu_addr_t)first * p->velocity_stride;
     p->attr_index += (md_gpu_addr_t)first * 4u;
+    if (p->point_color) p->point_color += (md_gpu_addr_t)first * 4u;
     if (p->packed.words) { p->packed.words += (md_gpu_addr_t)first * 4u; p->packed.base += first; }
     for (int k = 0; k < 2; ++k) {
         md_render_point_runs_t* r = &p->runs[k];     /* whole, or none: a batch starts before them or past them */
@@ -4491,6 +4509,8 @@ static uint32_t emit_batches(const md_render_mol_topo_t* topo, md_gpu_addr_t dyn
                 bl.points.radius_by_attr = 0;
             }
             move_points(&bl.points, topo->point_count + topo->derived_count + topo->lod_first[j]);
+            if (rep->lod_color && rep->color.mode == MD_RENDER_COLOR_POINTS)   /* their atoms' mean (md_render_mol_lod_colors) */
+                bl.points.point_color = rep->lod_color + (md_gpu_addr_t)topo->lod_first[j] * 4u;
             bl.points.radius_table       = 0;      /* w: the sphere's radius */
             bl.points.radius_table_count = 0;
             bl.cluster_offset = topo->lod_cluster_offset[j];
