@@ -736,6 +736,16 @@ typedef struct md_render_batch_t {
     const float*       transform;
     uint32_t           transform_count;
 
+    /* Instances' transforms on the device instead of `transform` (NULL):
+       float[16] per instance (transform_count), column-major, rigid or
+       uniformly scaled, read where they are, not copied: what a frame of
+       millions of instances needs. The caller keeps them and bumps
+       MD_RENDER_CONTENT_GEOMETRY when it rewrites them in place.
+       transform_gpu_prev: the previous frame's, for the motion; 0: the same
+       (no motion of the instances). */
+    md_gpu_addr_t      transform_gpu;
+    md_gpu_addr_t      transform_gpu_prev;
+
     /* Copies: the batch drawn once in each copy of the whole (periodic images,
        assembly copies), the same array for every batch drawn in them.
        Column-major float[16] each, copied at the call; rigid or uniformly

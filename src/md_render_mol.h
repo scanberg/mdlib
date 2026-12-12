@@ -1036,6 +1036,8 @@ typedef struct md_render_mol_rep_t {
 
     const float*             transform;        /* as md_render_batch_t: copied by md_render_view_draw */
     uint32_t                 transform_count;
+    md_gpu_addr_t            transform_gpu;     /* as md_render_batch_t: on the device, instead of transform */
+    md_gpu_addr_t            transform_gpu_prev;
     const float*             copy;             /* as md_render_batch_t: the copies of the whole it is drawn in */
     uint32_t                 copy_count;
 

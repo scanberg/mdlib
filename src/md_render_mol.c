@@ -4157,6 +4157,8 @@ static uint32_t emit_batches(const md_render_mol_topo_t* topo, md_gpu_addr_t dyn
     base.color           = rep->color;
     base.transform       = rep->transform;
     base.transform_count = rep->transform_count;
+    base.transform_gpu      = rep->transform_gpu;
+    base.transform_gpu_prev = rep->transform_gpu_prev;
     base.copy            = rep->copy;
     base.copy_count      = rep->copy_count;
     base.fade            = rep->fade;

@@ -1335,7 +1335,12 @@ static bool validate(const md_render_frame_t* f) {
 
 /* Instances per copy (its transforms; 1 without) */
 static uint32_t mol_count(const md_render_batch_t* b) {
-    return (b->transform && b->transform_count) ? b->transform_count : 1u;
+    return ((b->transform || b->transform_gpu) && b->transform_count) ? b->transform_count : 1u;
+}
+
+/* The instances' transforms md_render keeps on the host: none of transforms on the device (transform_gpu) */
+static uint32_t kept_mols(const md_render_batch_t* b) {
+    return b->transform_gpu && !b->transform ? 0u : mol_count(b);
 }
 
 /* Copies (0: none) */
@@ -1346,7 +1351,7 @@ static uint32_t copy_n(const md_render_batch_t* b) {
 /* Copies that need the product with the instances' transforms: a batch without transforms of its own, attribute
    offsets or coordinate sets has its copies for transforms (the identity before them, write_xforms, skipped) */
 static bool copies_composed(const md_render_batch_t* b) {
-    return copy_n(b) && ((b->transform && b->transform_count) || b->attr_offset || (b->coord_set_base && b->coord_set_count > 1));
+    return copy_n(b) && (((b->transform || b->transform_gpu) && b->transform_count) || b->attr_offset || (b->coord_set_base && b->coord_set_count > 1));
 }
 
 /* Instances in all: per copy times copies */
@@ -1357,7 +1362,7 @@ static uint32_t instance_count(const md_render_batch_t* b) {
 
 /* The transforms a batch keeps: its instances', then its copies' (float[16] each) */
 static uint32_t xform_mats(const md_render_batch_t* b) {
-    return mol_count(b) + copy_n(b);
+    return kept_mols(b) + copy_n(b);
 }
 
 /* Work items of the cull: elements times instances, for the kinds that are culled */
@@ -1456,13 +1461,13 @@ static const float* batch_transforms(const md_render_batch_t* b) {
 
 /* A batch's transforms as kept (xform_mats): its instances', then its copies' */
 static void write_xforms(float* dst, const md_render_batch_t* b) {
-    const uint32_t m = mol_count(b), c = copy_n(b);
+    const uint32_t m = kept_mols(b), c = copy_n(b);
     memcpy(dst, batch_transforms(b), (size_t)m * 16 * sizeof(float));
     if (c) memcpy(dst + 16u * m, b->copy, (size_t)c * 16 * sizeof(float));
 }
 
 static bool xforms_equal(const float* kept, const md_render_batch_t* b) {
-    const uint32_t m = mol_count(b), c = copy_n(b);
+    const uint32_t m = kept_mols(b), c = copy_n(b);
     return memcmp(kept, batch_transforms(b), (size_t)m * 16 * sizeof(float)) == 0 &&
            (!c || memcmp(kept + 16u * m, b->copy, (size_t)c * 16 * sizeof(float)) == 0);
 }
@@ -1485,7 +1490,7 @@ static bool share_transforms(md_allocator_i* a, uint32_t* owner, const md_render
         const float* cp = copy_n(b) ? b->copy : NULL;
         const uint32_t c = mol_count(b), cc = copy_n(b);
         const float* p = prev ? prev[i] : NULL;
-        uint64_t h = ((uint64_t)(uintptr_t)t * 0x9E3779B97F4A7C15ull) ^ ((uint64_t)(uintptr_t)p * 0xC2B2AE3D27D4EB4Full) ^ c ^
+        uint64_t h = ((uint64_t)(uintptr_t)t * 0x9E3779B97F4A7C15ull) ^ ((uint64_t)(uintptr_t)p * 0xC2B2AE3D27D4EB4Full) ^ c ^ (b->transform_gpu * 0x27D4EB2F165667C5ull) ^
                      ((uint64_t)(uintptr_t)cp * 0x165667B19E3779F9ull) ^ ((uint64_t)cc << 32);
         h ^= h >> 29;
         uint32_t k = (uint32_t)h & (cap - 1);
@@ -1494,7 +1499,8 @@ static bool share_transforms(md_allocator_i* a, uint32_t* owner, const md_render
             const uint32_t j = slot[k];
             if (j == UINT32_MAX) { slot[k] = i; break; }
             const md_render_batch_t* bj = &f->batches[j];
-            if (batch_transforms(bj) == t && mol_count(bj) == c && copy_n(bj) == cc && (!cc || bj->copy == cp) && (!prev || prev[j] == p)) { owner[i] = j; break; }
+            if (batch_transforms(bj) == t && mol_count(bj) == c && kept_mols(bj) == kept_mols(b) && bj->transform_gpu == b->transform_gpu &&
+                copy_n(bj) == cc && (!cc || bj->copy == cp) && (!prev || prev[j] == p)) { owner[i] = j; break; }
             k = (k + 1) & (cap - 1);
         }
     }
@@ -1894,6 +1900,8 @@ static bool surfaces_moved(const md_render_view_t v, const md_render_frame_t* f)
         memcmp(f->camera.proj, v->raster_proj, sizeof(v->raster_proj)) != 0) return true;
     const bool dt = (float)(f->time - v->raster_time) != 0.0f;
     for (uint32_t i = 0; i < f->batch_count; ++i) if (dt && f->batches[i].points.velocity) return true;
+    for (uint32_t i = 0; i < f->batch_count; ++i)       /* instances' on the device: moved where a previous is given */
+        if (kept_mols(&f->batches[i]) == 0 && f->batches[i].transform_gpu_prev && f->batches[i].transform_gpu_prev != f->batches[i].transform_gpu) return true;
     /* each pair of transforms and previous ones once */
     md_allocator_i* a = v->r->alloc;
     const float** prv = md_alloc(a, (f->batch_count + 1) * sizeof(*prv));
@@ -2161,9 +2169,18 @@ static bool upload_tables(md_gpu_stream_t s, md_render_view_t v, const md_render
         /* table addresses */
         for (uint32_t i = 0; ok && i < f->batch_count; ++i) {
             /* copies not composed: the copies its transforms, past the identity (write_xforms) */
-            const md_gpu_addr_t skip = copy_n(&f->batches[i]) && !copies_composed(&f->batches[i]) ? 64u : 0u;
-            v->table[i].transforms      = v->xform_buf + (md_gpu_addr_t)off[i] * sizeof(float) + skip;   /* filled again below, kept for resolves */
-            v->table[i].transforms_prev = v->xform_buf + (md_gpu_addr_t)(floats + off[i]) * sizeof(float) + skip;
+            const md_render_batch_t* b = &f->batches[i];
+            const md_gpu_addr_t skip = copy_n(b) && !copies_composed(b) ? 64u : 0u;
+            const md_gpu_addr_t kx = v->xform_buf + (md_gpu_addr_t)off[i] * sizeof(float), kp = v->xform_buf + (md_gpu_addr_t)(floats + off[i]) * sizeof(float);
+            if (kept_mols(b) == 0) {     /* the instances' on the device, where they are; the copies' ours */
+                v->table[i].transforms      = b->transform_gpu;
+                v->table[i].transforms_prev = b->transform_gpu_prev ? b->transform_gpu_prev : b->transform_gpu;
+                v->table[i].copies          = kx;
+                v->table[i].copies_prev     = kp;
+            } else {
+                v->table[i].transforms      = kx + skip;   /* filled again below, kept for resolves */
+                v->table[i].transforms_prev = kp + skip;
+            }
         }
         if (host)  md_free(a, host, bytes);
         if (prv)   md_free(a, prv, (f->batch_count + 1) * sizeof(*prv));
@@ -2227,12 +2244,13 @@ static bool upload_tables(md_gpu_stream_t s, md_render_view_t v, const md_render
         const md_render_batch_t* b = &f->batches[i];
         md_gpu_addr_t xf = v->table[i].transforms, xp = v->table[i].transforms_prev;
         const md_gpu_addr_t cs = v->table[i].coord_set, sd = v->table[i].set_delta;      /* the raster's (upload_tables) */
+        const md_gpu_addr_t cx = v->table[i].copies, cp = v->table[i].copies_prev;      /* ... of transforms on the device */
         fill_batch(&v->table[i], b, instance_count(b), xf, xp);
-        if (copies_composed(b)) {      /* after its instances' transforms (write_xforms) */
+        if (copies_composed(b)) {      /* after its instances' transforms (write_xforms), or ours alone */
             v->table[i].kind       |= KIND_COPIES;
             v->table[i].mol_count   = mol_count(b);
-            v->table[i].copies      = xf + (md_gpu_addr_t)mol_count(b) * 64u;
-            v->table[i].copies_prev = xp + (md_gpu_addr_t)mol_count(b) * 64u;
+            v->table[i].copies      = kept_mols(b) ? xf + (md_gpu_addr_t)mol_count(b) * 64u : cx;
+            v->table[i].copies_prev = kept_mols(b) ? xp + (md_gpu_addr_t)mol_count(b) * 64u : cp;
         }
         set_fields(&v->table[i], b, cs, sd);
         fade_bands(&v->table[i], b, f);
