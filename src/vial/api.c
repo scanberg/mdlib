@@ -75,12 +75,23 @@ static bool distribution_of(const vial_ir_t* ir, vial_ssa_t v) {
     return op != VIAL_IR_NO_OP && ir->ops[op].kind == VIAL_IR_BUILTIN && !strcmp(vial_builtin_at(ir->ops[op].aux)->name, "histogram");
 }
 
-// The volume op v is made by, sdf or density; NULL for another value
+// The point cloud op v is made by, sdf or density; NULL for another value
 static const char* volume_of(const vial_ir_t* ir, vial_ssa_t v) {
     const uint32_t op = ir->values[v].op;
     if (op == VIAL_IR_NO_OP || ir->ops[op].kind != VIAL_IR_BUILTIN) return NULL;
     const char* name = vial_builtin_at(ir->ops[op].aux)->name;
     return vial_volume_builtin(name) ? name : NULL;
+}
+
+// Of a volume made of a point cloud, volume(cloud, ...): the cloud's op, sdf or density; NULL for another value
+static const char* made_of(const vial_ir_t* ir, vial_ssa_t v) {
+    const uint32_t op = ir->values[v].op;
+    if (op == VIAL_IR_NO_OP || ir->ops[op].kind != VIAL_IR_BUILTIN || strcmp(vial_builtin_at(ir->ops[op].aux)->name, "volume")) return NULL;
+    for (uint32_t i = 0; i < ir->ops[op].num_args; ++i) {
+        const char* c = volume_of(ir, ir->args[ir->ops[op].arg_beg + i]);
+        if (c) return c;
+    }
+    return NULL;
 }
 
 // What is added up over the frames (accum.h), a volume or an rdf, is at the top level: one inside a map, as a
@@ -127,12 +138,14 @@ static void collect_outputs(md_vial_program_t* prog) {
             const bool set = ty->dtype == VIAL_DT_SET;
             const vial_ssa_t rv = run_output(prog, name);
             const char* vol = rv ? volume_of(&prog->run_ir, rv) : NULL;
-            if (!(number && (ty->ndim <= 2 || (vol && ty->ndim == 3))) && !set) continue;
+            const char* made = rv && !vol ? made_of(&prog->run_ir, rv) : NULL;
+            if (!(number && (ty->ndim <= 2 || ((vol || made) && ty->ndim == 3))) && !set) continue;
             md_vial_output_t o = {.name = name, .span = sp, .stage = public_stage(ty), .pass = public_pass(ty), .selection = set};
             vial_type_print(o.type, sizeof(o.type), ty);
             if (o.stage == MD_VIAL_STAGE_FRAME || o.stage == MD_VIAL_STAGE_TRAJECTORY_PER_FRAME) o.flags |= MD_VIAL_OUTPUT_TEMPORAL;
             if (ty->period_end > ty->period_beg) o.flags |= MD_VIAL_OUTPUT_PERIODIC;
-            if (vol) o.flags |= MD_VIAL_OUTPUT_VOLUME | (!strcmp(vol, "sdf") ? MD_VIAL_OUTPUT_SDF : 0);
+            if (vol) o.flags |= MD_VIAL_OUTPUT_POINT_CLOUD | (!strcmp(vol, "sdf") ? MD_VIAL_OUTPUT_SDF : 0);
+            if (made) o.flags |= MD_VIAL_OUTPUT_VOLUME | (!strcmp(made, "sdf") ? MD_VIAL_OUTPUT_SDF : 0);
             if (rv && vial_value_is_matrix(&prog->run_ir, rv)) o.flags |= MD_VIAL_OUTPUT_MATRIX;
             if (rv) {
                 o.fingerprint = vial_ir_fingerprint(&prog->run_ir, rv, prog->check.sys, prog->check.run, memo);

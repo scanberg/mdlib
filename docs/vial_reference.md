@@ -1368,32 +1368,38 @@ bad  = rdf(residue, h, 10.0)                           # error E0313: residues o
 
 ### Volumes
 
-A volume is a density on a grid, added up over the frames: `sdf` in the frame of a structure, `density` in the run's frame. Each frame's points are kept, quantized in the volume's box, as a point cloud (`md_point_cloud.h`), and the volume is made from them: each point spread over the eight voxels around it, by distance (cloud in cell), the sum divided by what was added: the frames, times the structures for an sdf. The points are published beside the volume, so a volume over other frames, on another grid, smoothed or weighed otherwise, is made from them without reading the frames again. The points of a target that is a set are in groups, by element, or by element and mass with `weights='mass'`, so each group may be weighed and smoothed apart.
+`sdf` and `density` add up points over the frames: `sdf` in the frame of a structure, `density` in the run's frame. What they give is a `point_cloud`: each frame's points, quantized in the box the volume covers, kept in frame order (`md_point_cloud.h`). A volume is made of it on demand: each point spread over the eight voxels around it, by distance (cloud in cell), the sum divided by what was added: the frames, times the structures for an sdf. `volume(cloud)` makes it, on a grid and with a smoothing of its own; and wherever a float array is read, `max(s)` or `s * 2.0`, a cloud is the volume it makes by default. That is one way only: a volume is never a cloud again.
 
 | Function | Result | Stage |
 | --- | --- | --- |
-| `sdf(structures, target, extent, samples=4, ref=None, weights=None, sigma=0)` | `float[nx][ny][nz]` count/Å³: target's density about the structures, each fitted every frame onto the reference by mass, with periodic boundaries, in a box reaching `extent` from the reference's centre along its principal axes | trajectory |
-| `density(points, samples=4, box=None, weights=None, sigma=0)` | `float[nx][ny][nz]` count/Å³: the points' density in `box=((x0, y0, z0), (x1, y1, z1))`, each in the image nearest the box's centre; without box=, over the unit cell | trajectory |
+| `sdf(structures, target, extent, samples=4, ref=None, weights=None, sigma=0)` | `point_cloud[nx][ny][nz]` count/Å³: target's points about the structures, each fitted every frame onto the reference by mass, with periodic boundaries, in a box reaching `extent` from the reference's centre along its principal axes | trajectory |
+| `density(points, samples=4, box=None, weights=None, sigma=0)` | `point_cloud[nx][ny][nz]` count/Å³: the points in `box=((x0, y0, z0), (x1, y1, z1))`, each in the image nearest the box's centre; without box=, over the unit cell | trajectory |
+| `volume(cloud, samples=None, sigma=None)` | `float[nx][ny][nz]` count/Å³: the cloud's volume on a grid of `samples` per Å over its box, smoothed by `sigma`; by default the cloud's own `samples` and `sigma` | trajectory |
 
+- **The type** of a cloud is that of the volume it makes by default, `point_cloud[nx][ny][nz]` with its unit: a name bound to a cloud is one, and what is computed of it is a `float` volume.
 - **The grid** follows from what it covers: `samples` per Å along each axis, each axis rounded up to a multiple of 8, so a pocket and a whole box are sampled alike. A grid of more than 512³ voxels is sampled coarser to fit, with W0407 saying how. Extents, samples, box and sigma are known when compiling, so the type has the grid's extents. Over the unit cell, the grid is frame 0's cell, known when evaluating: its extents print as letters. A cell that changes keeps its voxels, in fractional coordinates.
-- **The value** is absolute: particles per Å³, or with `weights=` (`'mass'`, or one number per point, such as `charge(...)`) the weights' unit per Å³. Beside `script/<name>` go `/origin` and `/basis`, Å, the corner of voxel `[0][0][0]` and one step along each index, in the volume's frame; `/bulk`, the same particles' density over the unit cell, in the volume's unit, so ρ/ρ_bulk is one division; and `/samples`, what was added. `[i][j][k]` runs along x, y and z of the volume's frame, k fastest.
-- **sdf**: `structures` is static, and pairs particle by particle: a set or an array of sets alike, as many particles, of the same elements, or names where an element is not known, in the order of their particles (E0320); or `set[k][w]`, k structures whose column j plays one part in each, as `smiles_atoms` and `mcs` give them, columns alike. They are fitted onto `ref=`, static positions of one structure in that order, by default the first structure at frame 0. Everything else about an sdf is a keyword with a default: the call is `sdf(structures, target, extent)` until it needs more. The volume's frame is the reference's centre of mass and principal axes; a structure that spreads over too much of the cell to place in a frame is left out of it. A structure's own particles are never its target. Drawing an sdf draws each structure with the pose that places the volume on it.
+- **The value** is absolute: particles per Å³, or with `weights=` (`'mass'`, or one number per point, such as `charge(...)`) the weights' unit per Å³. `[i][j][k]` runs along x, y and z of the volume's frame, k fastest.
+- **Published**, a cloud is its points, under `script/<name>/points/`, and no volume: a volume over chosen frames, on another grid, smoothed or weighed otherwise, is made of them without reading the frames again (`md_point_cloud_from_attributes`, `md_point_cloud_volume`). A `volume(...)` is published as a grid, with `/origin` and `/basis`, Å, the corner of voxel `[0][0][0]` and one step along each index, in the volume's frame; `/bulk`, the same particles' density over the unit cell, in the volume's unit, so ρ/ρ_bulk is one division; and `/samples`, what was added. A volume computed of a cloud otherwise, `s * 2.0`, is not published.
+- **Groups**: the points of a target that is a set are in groups, by element, or by element and mass with `weights='mass'`, so each group may be weighed and smoothed apart when a volume is made; points weighed by numbers keep their own weights.
+- **sdf**: `structures` is static, and pairs particle by particle: a set or an array of sets alike, as many particles, of the same elements, or names where an element is not known, in the order of their particles (E0320); or `set[k][w]`, k structures whose column j plays one part in each, as `smiles_atoms` and `mcs` give them, columns alike. They are fitted onto `ref=`, static positions of one structure in that order, by default the first structure at frame 0. Everything else about an sdf is a keyword with a default: the call is `sdf(structures, target, extent)` until it needs more. The cloud's frame is the reference's centre of mass and principal axes; a structure that spreads over too much of the cell to place in a frame is left out of it. A structure's own particles are never its target. Drawing an sdf draws each structure with the pose that places the cloud on it.
 - **Structures of different kinds**, PHE and TYR, a ligand and its analogue, are joined by what they have in common: `sdf(mcs(phe, tyr), ...)` fits them all on the columns `mcs` gives. A structure's atoms beyond the common ones are not fitted, and count as target where the target set holds them.
-- `target` and `points` are one set or points, `float[n][3]` Å: `molecule(water).com` maps where the waters' centres are rather than every atom of them. `sigma=` smooths the volume at the end with a Gaussian of that width, Å.
-- A volume is added up at the top level of a script: one inside a comprehension or a def mapped over groups would be an array of volumes, which is not supported yet (E0406). Over a plot period it is made again from the period's frames, read again, since nothing is kept per frame.
+- `target` and `points` are one set or points, `float[n][3]` Å: `molecule(water).com` maps where the waters' centres are rather than every atom of them. `sigma=` is the smoothing a volume of the cloud gets by default: a Gaussian of that width, Å.
+- A cloud is added up at the top level of a script: one inside a comprehension or a def mapped over groups would be an array of them, which is not supported yet (E0406). Over a plot period its volume is made of the period's frames' points.
 
 ```python
 # on P
 ala  = residue[1:5]                                  # -> set[4]: alike, ten particles each
 o    = particle(name='O')
-s    = sdf(ala, o, 6.0)                                # -> float[48][48][48] count/Å³, trajectory
-sm   = sdf(ala, o, (6.0, 4.0, 3.0), samples=2, weights=mass(o))   # -> float[24][16][16] u/Å³, trajectory
-cv   = density(particle(name='CA'), samples=1)       # -> float[a][b][c] count/Å³, trajectory: over the cell
-box  = density(o, box=((0.0, 0.0, 0.0), (40.0, 40.0, 40.0)), sigma=0.5)   # -> float[160][160][160] count/Å³, trajectory
+s    = sdf(ala, o, 6.0)                                # -> point_cloud[48][48][48] count/Å³, trajectory
+sm   = sdf(ala, o, (6.0, 4.0, 3.0), samples=2, weights=mass(o))   # -> point_cloud[24][16][16] u/Å³, trajectory
+cv   = density(particle(name='CA'), samples=1)       # -> point_cloud[a][b][c] count/Å³, trajectory: over the cell
+box  = density(o, box=((0.0, 0.0, 0.0), (40.0, 40.0, 40.0)), sigma=0.5)   # -> point_cloud[160][160][160] count/Å³, trajectory
 odd  = sdf(residue[0:5], o, 6.0)                     # error E0320: the first residue is not like the others
 m    = mcs(residue[1], residue[14])                  # -> set[2][5]: the last residue has its OXT besides
-pair = sdf(m, o, 6.0)                                  # -> float[48][48][48] count/Å³, trajectory: two structures, column by column
-kin  = sdf(mcs(ala, residue[14:15]), o, 6.0)         # -> float[48][48][48] count/Å³, trajectory: five structures on the heavy atoms they share
+pair = sdf(m, o, 6.0)                                  # -> point_cloud[48][48][48] count/Å³, trajectory: two structures, column by column
+kin  = sdf(mcs(ala, residue[14:15]), o, 6.0)         # -> point_cloud[48][48][48] count/Å³, trajectory: five structures on the heavy atoms they share
+v    = volume(s, samples=2, sigma=0.5)                 # -> float[24][24][24] count/Å³, trajectory: on a coarser grid, smoothed
+peak = max(s)                                          # -> float count/Å³, trajectory: of the volume s makes by default
 ```
 
 ```python
@@ -1426,7 +1432,8 @@ Every top-level name bound to a number or a set is published under `script/<name
 | Static matrix, such as `eye(3)` | a matrix | labels for each dimension |
 | bool | as an int, 0 or 1, in any of the forms above | — |
 | Histogram, rdf or autocorrelation | a curve | bin edges, or lags |
-| Volume, from `sdf` or `density` | a grid, `float[nx][ny][nz]` | `/origin`, `/basis`, `/bulk`, `/samples`, and the points it was made from under `/points/` (`md_point_cloud_from_attributes`) |
+| Point cloud, from `sdf` or `density` | its points, under `/points/` (`md_point_cloud_from_attributes`): no volume | — |
+| Volume, from `volume(cloud)` | a grid, `float[nx][ny][nz]` | `/origin`, `/basis`, `/bulk`, `/samples` |
 | `set`, static or frame, and a frame-stage array of sets, `set[?]` | a selection under its name; a frame-stage one is a recipe, evaluated for the frame being shown |  |
 | Static array of sets | one selection under its name, holding the array: filters use the name for the union, or name\[i\] | labels |
 | Three dimensions or more, but a volume, `str`, `range`, tuples, drawings | not published; shown in hover |  |

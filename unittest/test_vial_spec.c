@@ -10,6 +10,7 @@
 #include <stdlib.h>
 
 #include "vial_spec.h"
+#include "../src/vial/volume.h"
 
 #include "vial_test_systems.h"
 
@@ -590,6 +591,19 @@ UTEST_F(vial_spec, evaluates) {
             const vial_val_t* v = vial_interp_at(&e.in, ir->outputs[k].value, 0);
             const vial_type_t* t = &ir->values[ir->outputs[k].value].type;
             if (!v || t->dtype == VIAL_DT_TUPLE) continue;
+            // A point cloud is its points: its volume, made only when something reads it, has the extents the check knows
+            if (t->flags & VIAL_TYPE_POINT_CLOUD) {
+                const md_point_cloud_t* pc = vial_volume_cloud(vial_interp_volume(&e.in, ir->outputs[k].value));
+                bool ok = pc != NULL;
+                for (uint8_t d = 0; ok && d < 3; ++d) ok = t->dims[d].kind != VIAL_EXT_STATIC || t->dims[d].n == pc->dims[d];
+                if (!ok) {
+                    printf("reference block at line %d: %.*s is a point cloud without its points, or of another grid\n", b->line,
+                        (int)ir->outputs[k].name.len, ir->outputs[k].name.ptr);
+                    num_mismatch += 1;
+                }
+                num_outputs += 1;
+                continue;
+            }
             // A series kept whole, as smooth gives, is one value per frame
             vial_val_t one = *v;
             if (v->flags & VIAL_VAL_FRAMES) { one.ndim -= 1; memmove(one.dims, one.dims + 1, one.ndim * sizeof(uint32_t)); }

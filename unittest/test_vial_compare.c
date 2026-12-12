@@ -231,7 +231,7 @@ UTEST(vial_compare, sdf_agrees_with_v1) {
     const md_attribute_t* a1 = md_attributes_find(md_script_eval_attributes(ev1), MD_STR_LIT("script/p"));
     ASSERT_TRUE(a1 && a1->data);
     // VIAL, at v1's 128 a side
-    const char* src = "p = sdf(residue[1:5], particle(name='O'), 6.0, samples=128 / 12)\n";
+    const char* src = "p = volume(sdf(residue[1:5], particle(name='O'), 6.0, samples=128 / 12))\n";
     md_vial_program_t* prog = md_vial_compile(md_str_from_cstr(src), &(md_vial_compile_desc_t){.sys = sys, .run = MD_STR_LIT("run")}, alloc);
     ASSERT_EQ(0u, (unsigned)md_vial_diagnostics(prog, NULL));
     md_vial_eval_t* ev2 = md_vial_eval_create(prog, &(md_vial_eval_desc_t){.sys = sys, .run = MD_STR_LIT("run"), .executor = test_executor_of_threads(4)}, alloc);

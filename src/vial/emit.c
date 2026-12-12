@@ -287,7 +287,7 @@ static const arg_unit_t arg_units[] = {
     {"sdf", "target", 1, UNIT_LENGTH, NULL},        {"sdf", "extent", 2, UNIT_LENGTH, NULL},
     {"sdf", "ref", 4, UNIT_LENGTH, NULL},           {"sdf", "sigma", 6, UNIT_LENGTH, NULL},
     {"density", "points", 0, UNIT_LENGTH, NULL},    {"density", "box", 2, UNIT_LENGTH, NULL},
-    {"density", "sigma", 4, UNIT_LENGTH, NULL},
+    {"density", "sigma", 4, UNIT_LENGTH, NULL},     {"volume", "sigma", 2, UNIT_LENGTH, NULL},
     {"rdf", "a", 0, UNIT_LENGTH, NULL},             {"rdf", "b", 1, UNIT_LENGTH, NULL},
     {"rdf", "cutoff", 2, UNIT_LENGTH, NULL},        {"contacts", "surface_distance", 2, UNIT_LENGTH, NULL},
     {"contacts", "cutoff", 3, UNIT_LENGTH, NULL},

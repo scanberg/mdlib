@@ -115,23 +115,20 @@ static bool has_cell(const double* c) {
     return c && fabs(det3((const double(*)[3])c)) > 0.0;
 }
 
-size_t md_point_cloud_volume(float* out, size_t cap, md_point_cloud_grid_t* grid, const md_point_cloud_t* pc, const md_point_cloud_volume_desc_t* desc) {
+// The grid of a volume of pc, what its frames added, and the voxel volume its shares are of
+static bool grid_of(md_point_cloud_grid_t* out, double* out_vref, const md_point_cloud_t* pc, const md_point_cloud_volume_desc_t* desc) {
     static const md_point_cloud_volume_desc_t none = {0};
     if (!desc) desc = &none;
     if (!pc || pc->num_frames < 0 || (pc->num_frames && (!pc->offsets || !pc->added || !pc->bulk)) || !pc->num_groups ||
         pc->num_groups > MD_POINT_CLOUD_MAX_GROUPS || (pc->box.periodic && pc->num_frames && !pc->cells)) {
-        return 0;
+        return false;
     }
     uint32_t dims[3];
     for (int a = 0; a < 3; ++a) dims[a] = desc->dims[a] ? desc->dims[a] : pc->dims[a];
-    if (!dims[0] || !dims[1] || !dims[2]) return 0;
+    if (!dims[0] || !dims[1] || !dims[2]) return false;
     const size_t nv = (size_t)dims[0] * dims[1] * dims[2];
-    if (!out || cap < nv) return nv;
     const int64_t nf = pc->num_frames;
     const uint8_t* chosen = desc->frames;
-    const double* gw = desc->group_weights ? desc->group_weights : pc->group_weights;
-
-    // The grid, and what the chosen frames added
     md_point_cloud_grid_t g = {.dims = {dims[0], dims[1], dims[2]}, .bulk = NAN};
     double bulk = 0.0, mean[3][3] = {{0}}, vref = 0.0;
     uint64_t bulk_n = 0, cells_n = 0;
@@ -157,6 +154,27 @@ size_t md_point_cloud_volume(float* out, size_t cap, md_point_cloud_grid_t* grid
         }
         vref = fabs(det3(g.basis));
     }
+    *out = g;
+    if (out_vref) *out_vref = vref;
+    return true;
+}
+
+bool md_point_cloud_grid(md_point_cloud_grid_t* out, const md_point_cloud_t* pc, const md_point_cloud_volume_desc_t* desc) {
+    return out && grid_of(out, NULL, pc, desc);
+}
+
+size_t md_point_cloud_volume(float* out, size_t cap, md_point_cloud_grid_t* grid, const md_point_cloud_t* pc, const md_point_cloud_volume_desc_t* desc) {
+    static const md_point_cloud_volume_desc_t none = {0};
+    if (!desc) desc = &none;
+    md_point_cloud_grid_t g;
+    double vref = 0.0;
+    if (!grid_of(&g, &vref, pc, desc)) return 0;
+    const uint32_t* dims = g.dims;
+    const size_t nv = (size_t)dims[0] * dims[1] * dims[2];
+    if (!out || cap < nv) return nv;
+    const int64_t nf = pc->num_frames;
+    const uint8_t* chosen = desc->frames;
+    const double* gw = desc->group_weights ? desc->group_weights : pc->group_weights;
     const double norm = g.added && vref > 0.0 ? 1.0 / (MD_POINT_CLOUD_ONE * vref * (double)g.added) : 0.0;
 
     // The groups by their smoothing: one pass for each distinct sigma
