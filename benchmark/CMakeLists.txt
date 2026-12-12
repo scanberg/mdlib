@@ -146,6 +146,24 @@ if (MD_ENABLE_GPU)
   )
 endif()
 
+# md_point_cloud_bench: a point cloud deposited onto a grid on the GPU in 32-bit fixed point, and smoothed: what the
+# density window's shared grid costs (see bench_point_cloud.c). Its own executable, which takes options.
+if (MD_ENABLE_GPU)
+  add_executable(md_point_cloud_bench bench_point_cloud.c bench_common.h)
+  target_compile_definitions(md_point_cloud_bench PRIVATE ${MD_DEFINES})
+  target_compile_options(md_point_cloud_bench PRIVATE ${MD_FLAGS} $<$<CONFIG:Debug>:${MD_FLAGS_DEB}> $<$<CONFIG:Release>:${MD_FLAGS_REL}>)
+  target_link_options(md_point_cloud_bench PRIVATE ${MD_LINK_FLAGS} $<$<CONFIG:Debug>:${MD_LINK_FLAGS_DEB}> $<$<CONFIG:Release>:${MD_LINK_FLAGS_REL}>)
+  target_link_libraries(md_point_cloud_bench PRIVATE mdlib)
+  add_dependencies(md_point_cloud_bench md_bench_rev)
+  target_include_directories(md_point_cloud_bench PRIVATE ${CMAKE_CURRENT_BINARY_DIR})
+  compile_gpu_shaders(bench_point_cloud_shaders.inl
+    TARGET    md_point_cloud_bench
+    NAMESPACE md_shader
+    SOURCE    ${CMAKE_CURRENT_SOURCE_DIR}/shaders/bench_point_cloud.slang
+    ENTRIES   pc_count pc_max pc_scale pc_deposit pc_convert pc_smooth
+  )
+endif()
+
 # md_render_snap: a structure through md_render_mol and md_render, written as PNG images (headless; see
 # render_snap.c): for looking at what the renderer draws on real data.
 add_executable(md_render_snap render_snap.c render_scene.h)
