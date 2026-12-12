@@ -20,6 +20,10 @@
 #include <stddef.h>
 #include <stdint.h>
 
+#ifdef __cplusplus
+extern "C" {
+#endif
+
 #define MD_POINT_CLOUD_MAX_GROUPS   256
 #define MD_POINT_CLOUD_ONE          16777216.0      // 2^24: a point's whole weight in the sums
 
@@ -129,3 +133,7 @@ void md_point_cloud_deposit(int64_t* sum, const uint32_t dims[3], const md_point
 // v convolved along each axis a with a Gaussian of sigma[a] voxels, normalized over its whole width, in place: zero past
 // the ends, or around them when periodic. An axis of sigma below 1/3 voxel is left as it is.
 void md_volume_smooth(float* v, const uint32_t dims[3], const double sigma[3], bool periodic);
+
+#ifdef __cplusplus
+}
+#endif
