@@ -380,8 +380,109 @@ static bool load(md_system_t* sys, md_system_state_t* st, md_str_t path) {
     return false;
 }
 
+// Replicas (--replica): each structure's reference molecule as a system of its own (a template), planned alone;
+// every molecule as (template, transform). What the templates hold against the full plan, the instance records, and
+// how far a rigid copy is from each molecule (the whole molecule fitted onto its reference: up to 2000 sampled a
+// structure).
+static int cmp_f64(const void* a, const void* b) { const double x = *(const double*)a, y = *(const double*)b; return x < y ? -1 : x > y; }
+static void replica_report(const md_system_t* sys, const md_system_state_t* st) {
+    const md_molecule_data_t* m = &sys->molecule;
+    if (!m->count || !m->structure_idx) { printf("replica: no structures\n"); return; }
+    double cell[3] = { 0, 0, 0 };
+    if (st->unitcell.flags & MD_UNITCELL_ORTHO) { cell[0] = st->unitcell.x; cell[1] = st->unitcell.y; cell[2] = st->unitcell.z; }
+    const size_t S = m->structure_count;
+    size_t* mols = calloc(S, sizeof(size_t));
+    for (size_t i = 0; i < m->count; ++i) if (m->structure_idx[i] >= 0) mols[m->structure_idx[i]]++;
+    uint64_t topo_sum = 0, dyn_sum = 0, tatoms = 0, units = 0;
+    printf("replica: per structure (template: its reference molecule planned alone; fit: rigid, whole molecule, A)\n");
+    printf("  %6s %9s %7s %10s %10s %8s %8s %8s %8s\n", "struct", "molecules", "atoms", "topo KB", "frame KB", "rms med", "rms p95", "rms max", "atom max");
+    for (size_t s = 0; s < S; ++s) {
+        const size_t ri = (size_t)m->structure_ref[s];
+        const uint32_t rbeg = m->offset[ri], n = m->offset[ri + 1] - rbeg;
+        int32_t* at = malloc((size_t)n * 4);
+        int32_t rlo = INT32_MAX;     /* the molecules contiguous, in their reference's order: by atom */
+        for (uint32_t k = 0; k < n; ++k) { const int32_t a = md_system_molecule_slot_atom(sys, rbeg + k); rlo = a < rlo ? a : rlo; }
+        for (uint32_t k = 0; k < n; ++k) at[k] = rlo + (int32_t)k;
+        md_allocator_i* ta = md_vm_arena_create(MD_GIGABYTES(1));
+        md_system_t ts = { .alloc = ta };
+        uint64_t tb = 0, db = 0;
+        const bool ex = md_system_extract(&ts, sys, at, n);
+        if (!ex) printf("  replica: structure %zu: its reference could not be extracted\n", s);
+        if (ex) {
+            md_system_state_t tst = { .alloc = ta };
+            md_system_state_init(&tst, n);
+            for (uint32_t k = 0; k < n; ++k) tst.xyz[k] = st->xyz[at[k]];
+            tst.unitcell = st->unitcell;
+            md_system_infer(&ts, &tst, NULL);
+            md_temp_scope_t temp = md_temp_begin();
+            md_render_mol_plan_t pl;
+            if (md_render_mol_plan(&pl, &ts, NULL, temp)) { tb = pl.size; db = pl.layout.dynamic_size; }
+            md_temp_end(temp);
+        }
+        md_vm_arena_destroy(ta);
+        topo_sum += tb; dyn_sum += db; tatoms += n; units += mols[s];
+        // the fit: molecules of this structure, every k-th
+        const size_t step = mols[s] > 2000 ? mols[s] / 2000 : 1;
+        double* rms = malloc((mols[s] / step + 2) * sizeof(double));
+        size_t nr = 0, seen = 0;
+        double atom_max = 0;
+        md_float3_t* ref = malloc((size_t)n * 12); md_float3_t* cur = malloc((size_t)n * 12);
+        for (uint32_t k = 0; k < n; ++k) ref[k] = st->xyz[at[k]];
+        for (uint32_t k = 1; k < n; ++k) for (int d = 0; d < 3; ++d) if (cell[d] > 0) {
+            float* r = &ref[k].x + d; const float r0 = (&ref[0].x)[d];
+            *r -= (float)(cell[d] * round((*r - r0) / cell[d]));
+        }
+        md_float3_t c0 = {0,0,0};
+        for (uint32_t k = 0; k < n; ++k) { c0.x += ref[k].x; c0.y += ref[k].y; c0.z += ref[k].z; }
+        c0.x /= n; c0.y /= n; c0.z /= n;
+        for (size_t i = 0; i < m->count && n > 1; ++i) {
+            if (m->structure_idx[i] != (int32_t)s || i == ri) continue;
+            if ((seen++ % step) != 0) continue;
+            const uint32_t beg = m->offset[i];
+            if (m->offset[i + 1] - beg != n) continue;
+            int32_t lo = INT32_MAX;
+            for (uint32_t k = 0; k < n; ++k) { const int32_t a = md_system_molecule_slot_atom(sys, beg + k); lo = a < lo ? a : lo; }
+            for (uint32_t k = 0; k < n; ++k) cur[k] = st->xyz[lo + (int32_t)k];
+            for (uint32_t k = 1; k < n; ++k) for (int d = 0; d < 3; ++d) if (cell[d] > 0) {
+                float* r = &cur[k].x + d; const float r0 = (&cur[0].x)[d];
+                *r -= (float)(cell[d] * round((*r - r0) / cell[d]));
+            }
+            md_float3_t c1 = {0,0,0};
+            for (uint32_t k = 0; k < n; ++k) { c1.x += cur[k].x; c1.y += cur[k].y; c1.z += cur[k].z; }
+            c1.x /= n; c1.y /= n; c1.z /= n;
+            const md_float3_t* xyz[2] = { ref, cur };
+            const md_float3_t com[2] = { c0, c1 };
+            md_float3x3_t R = md_float3x3_optimal_rotation(xyz, NULL, NULL, n, com);
+            double best = 1e30, bmax = 0;
+            for (int tr = 0; tr < 2; ++tr) {
+                const md_float3x3_t A = tr ? md_float3x3_transpose(R) : R;
+                double s2 = 0, mx = 0;
+                for (uint32_t k = 0; k < n; ++k) {
+                    const md_float3_t d = { ref[k].x - c0.x, ref[k].y - c0.y, ref[k].z - c0.z };
+                    const md_float3_t r = md_float3x3_mul_float3(A, d);
+                    const double dx = r.x + c1.x - cur[k].x, dy = r.y + c1.y - cur[k].y, dz = r.z + c1.z - cur[k].z;
+                    const double e2 = dx * dx + dy * dy + dz * dz;
+                    s2 += e2; mx = e2 > mx ? e2 : mx;
+                }
+                if (s2 < best) { best = s2; bmax = mx; }
+            }
+            rms[nr++] = sqrt(best / n);
+            atom_max = fmax(atom_max, sqrt(bmax));
+        }
+        qsort(rms, nr, sizeof(double), cmp_f64);
+        if (mols[s] * (uint64_t)n >= 500000 || s < 1)
+            printf("  %6zu %9zu %7u %10.1f %10.1f %8.2f %8.2f %8.2f %8.2f\n", s, mols[s], n, tb / 1024.0, db / 1024.0,
+                   nr ? rms[nr / 2] : 0.0, nr ? rms[(size_t)(nr * 0.95)] : 0.0, nr ? rms[nr - 1] : 0.0, atom_max);
+        free(rms); free(ref); free(cur); free(at);
+    }
+    printf("  (structures covering under 500k atoms not listed)\n");
+    printf("replica: %zu templates of %llu atoms: topologies %.1f MB, per-frame blocks %.1f MB; %llu units: instance records %.1f MB at 28 B (%.1f MB at 64 B)\n",
+           S, (unsigned long long)tatoms, topo_sum / 1048576.0, dyn_sum / 1048576.0, (unsigned long long)units, units * 28.0 / 1048576.0, units * 64.0 / 1048576.0);
+    free(mols);
+}
+
 int main(int argc, char** argv) {
-    bool infer = true, trim = false, heap = false, profile = false, plan = false, kinds = false, fit = false, topo = false;
+    bool infer = true, trim = false, heap = false, profile = false, plan = false, kinds = false, fit = false, topo = false, replica = false;
     int threads = 8;
     size_t max_atoms = 20000000;
     const char* files[2] = {0};
@@ -394,12 +495,13 @@ int main(int argc, char** argv) {
         else if (!strcmp(argv[i], "--plan")) plan = true;
         else if (!strcmp(argv[i], "--kinds")) kinds = true;
         else if (!strcmp(argv[i], "--fit")) fit = true;
+        else if (!strcmp(argv[i], "--replica")) replica = true;
         else if (!strcmp(argv[i], "--topo")) { topo = true; plan = true; }
         else if (!strcmp(argv[i], "--threads") && i + 1 < argc) threads = atoi(argv[++i]);
         else if (!strcmp(argv[i], "--max-atoms") && i + 1 < argc) max_atoms = strtoull(argv[++i], NULL, 10);
         else if (nf < 2) files[nf++] = argv[i];
     }
-    if (!nf) { fprintf(stderr, "usage: md_sys_census [--no-infer] [--trim] [--heap] [--profile] [--plan] [--topo] [--fit] [--threads n] [--max-atoms n] file [supplement.psf|.top|.itp]\n"); return 1; }
+    if (!nf) { fprintf(stderr, "usage: md_sys_census [--no-infer] [--trim] [--heap] [--profile] [--plan] [--topo] [--fit] [--replica] [--threads n] [--max-atoms n] file [supplement.psf|.top|.itp]\n"); return 1; }
 
     printf("footprint at start %.1f MB\n", footprint_mb());
     g_backing = heap ? md_get_heap_allocator() : md_get_page_allocator();
@@ -479,6 +581,7 @@ int main(int argc, char** argv) {
         free(key); free(cnt); free(res1);
     }
     if (fit) fit_report(&sys, &st);
+    if (replica) replica_report(&sys, &st);
     if (plan) {      // md_render_mol's plan: its counts and the topology's size
         md_temp_scope_t temp = md_temp_begin();
         md_render_mol_plan_t pl;
