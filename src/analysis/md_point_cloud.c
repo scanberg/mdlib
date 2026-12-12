@@ -71,6 +71,12 @@ void md_point_cloud_deposit(int64_t* sum, const uint32_t dims[3], const md_point
     }
 }
 
+double md_point_cloud_sigma_voxels(double sigma, double step) {
+    if (!(sigma > 0.0) || !(step > 0.0)) return 0.0;
+    const double s2 = sigma * sigma - step * step / 6.0;
+    return s2 > 0.0 ? sqrt(s2) / step : 0.0;
+}
+
 void md_volume_smooth(float* v, const uint32_t dims[3], const double sigma[3], bool periodic) {
     md_allocator_i* heap = md_get_heap_allocator();
     for (int a = 0; a < 3; ++a) {
@@ -220,7 +226,7 @@ size_t md_point_cloud_volume(float* out, size_t cap, md_point_cloud_grid_t* grid
             double s[3];
             for (int a = 0; a < 3; ++a) {
                 const double step = sqrt(g.basis[a][0] * g.basis[a][0] + g.basis[a][1] * g.basis[a][1] + g.basis[a][2] * g.basis[a][2]);
-                s[a] = step > 0.0 ? sig[k0] / step : 0.0;
+                s[a] = md_point_cloud_sigma_voxels(sig[k0], step);
             }
             md_volume_smooth(dst, dims, s, pc->box.periodic);
         }
