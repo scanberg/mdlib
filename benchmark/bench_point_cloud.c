@@ -21,7 +21,10 @@
                               the first frames (up to 2 M points) on a grid of at most 128^3
 
    Times are GPU milliseconds per pass, from md_gpu_stream_profile, and the wall time of the whole (submission to
-   completion) per repetition. The smoothing is tiled (pc_smooth_z, pc_smooth_xy: groupshared memory) up to a radius of
+   completion) per repetition. The deposit is timed with each frame's points as they come, sorted by their codes, and
+   sorted in Morton order: only the order of the frames matters, so VIAL could publish them sorted within each, which
+   makes the atomics hit memory far more coherently (and the sums, integers, are the same whatever the order: --check
+   compares the three bit for bit). The smoothing is tiled (pc_smooth_z, pc_smooth_xy: groupshared memory) up to a radius of
    32 voxels, and timed besides as R1 did it (pc_smooth: each input read 2 radius + 1 times), for comparison. The grid is the cloud's own here (identity placement); a shared grid's transform costs
    the same, a matrix per point. */
 
@@ -32,6 +35,7 @@
 #include <core/md_log.h>
 #include <core/md_os.h>
 #include <core/md_str.h>
+#include <core/md_sort.h>
 #include <md_point_cloud.h>
 #include <md_attributes.h>
 #include <md_gro.h>
@@ -49,7 +53,7 @@
 #include <stdlib.h>
 #include <string.h>
 
-#define MD_POINT_CLOUD_BENCH_REV "R2"
+#define MD_POINT_CLOUD_BENCH_REV "R3"
 
 #define DEFAULT_SCRIPT "s = sdf(polymer(), particle(resname='PFT'), 25.0, samples=8)"
 
@@ -276,6 +280,59 @@ static bool cloud_load(cloud_t* c, const char* path) {
 }
 
 /* ------------------------------------------------------------------------------------------------------------------
+   Orders within each frame */
+
+enum { ORDER_AS_IS, ORDER_CODE, ORDER_MORTON, NUM_ORDERS };
+static const char* order_names[NUM_ORDERS] = {"as they come", "by code", "Morton"};
+
+/* Every 3rd bit from v's low 21 */
+static inline uint64_t spread3(uint64_t v) {
+    v &= 0x1FFFFFull;
+    v = (v | (v << 32)) & 0x1F00000000FFFFull;
+    v = (v | (v << 16)) & 0x1F0000FF0000FFull;
+    v = (v | (v << 8))  & 0x100F00F00F00F00Full;
+    v = (v | (v << 4))  & 0x10C30C30C30C30C3ull;
+    v = (v | (v << 2))  & 0x1249249249249249ull;
+    return v;
+}
+
+/* The codes with each frame's sorted: by the code itself (its group, then z, y, x: rows), or by the Morton order of
+   its cell (and its group last) */
+static uint32_t* sorted_codes(const md_point_cloud_t* pc, int order) {
+    const uint64_t n = pc->offsets[pc->num_frames];
+    uint32_t* out = (uint32_t*)malloc(MD_MAX(n, 1) * sizeof(uint32_t));
+    memcpy(out, pc->codes, n * sizeof(uint32_t));
+    uint64_t* keys = NULL;
+    uint32_t* idx = NULL;
+    size_t cap = 0;
+    const uint32_t bx = pc->box.bits[0], by = pc->box.bits[1], bz = pc->box.bits[2];
+    for (int64_t f = 0; f < pc->num_frames; ++f) {
+        const uint64_t beg = pc->offsets[f], len = pc->offsets[f + 1] - beg;
+        if (len < 2) continue;
+        if (order == ORDER_CODE) {
+            md_sort_radix_u32(out + beg, len);
+            continue;
+        }
+        if (len > cap) {
+            cap = len;
+            keys = (uint64_t*)realloc(keys, cap * sizeof(uint64_t));
+            idx = (uint32_t*)realloc(idx, cap * sizeof(uint32_t));
+        }
+        for (uint64_t i = 0; i < len; ++i) {
+            const uint32_t c = pc->codes[beg + i];
+            const uint64_t qx = c & ((1u << bx) - 1), qy = (c >> bx) & ((1u << by) - 1), qz = (c >> (bx + by)) & ((1u << bz) - 1);
+            const uint64_t grp = (bx + by + bz) < 32 ? (uint64_t)(c >> (bx + by + bz)) : 0;
+            keys[i] = (spread3(qz) << 2 | spread3(qy) << 1 | spread3(qx)) << 8 | grp;
+        }
+        md_argsort_radix_u64(idx, keys, len);
+        for (uint64_t i = 0; i < len; ++i) out[beg + i] = pc->codes[beg + idx[i]];
+    }
+    free(keys);
+    free(idx);
+    return out;
+}
+
+/* ------------------------------------------------------------------------------------------------------------------
    The GPU passes */
 
 typedef struct gpu_t {
@@ -285,7 +342,9 @@ typedef struct gpu_t {
 } gpu_t;
 
 typedef struct run_t {
-    md_gpu_addr_t codes, group_weights, sum, tmp, kern, meta;
+    md_gpu_addr_t codes;        /* the order deposited: one of by_order */
+    md_gpu_addr_t by_order[NUM_ORDERS];
+    md_gpu_addr_t group_weights, sum, tmp, kern, meta;
     uint64_t beg, end;          /* the points deposited */
     uint32_t dims[3];
     float    sigma_vox[3];      /* the smoothing in voxels along each axis, less the deposit's own blur */
@@ -396,24 +455,30 @@ static int cmp_d(const void* x, const void* y) {
     return a < b ? -1 : a > b;
 }
 
-static bool run_setup(gpu_t* g, const cloud_t* c, run_t* r, uint64_t beg, uint64_t end, const uint32_t dims[3], double sigma) {
+static bool run_setup(gpu_t* g, const cloud_t* c, uint32_t* const order_codes[NUM_ORDERS], run_t* r, uint64_t beg, uint64_t end,
+                      const uint32_t dims[3], double sigma) {
     memset(r, 0, sizeof(*r));
     r->beg = beg;
     r->end = end;
     memcpy(r->dims, dims, sizeof(r->dims));
     const uint64_t nvox = (uint64_t)dims[0] * dims[1] * dims[2];
-    r->codes = md_gpu_malloc(g->s, MD_GPU_MEM_DEVICE, MD_MAX(end, 1) * sizeof(uint32_t)).gpu;
+    bool codes_ok = true;
+    for (int o = 0; o < NUM_ORDERS; ++o) {
+        r->by_order[o] = md_gpu_malloc(g->s, MD_GPU_MEM_DEVICE, MD_MAX(end, 1) * sizeof(uint32_t)).gpu;
+        codes_ok &= r->by_order[o] != 0;
+    }
+    r->codes = r->by_order[ORDER_AS_IS];
     r->group_weights = md_gpu_malloc(g->s, MD_GPU_MEM_DEVICE, MD_MAX(c->pc.num_groups, 1u) * sizeof(float)).gpu;
     r->sum = md_gpu_malloc(g->s, MD_GPU_MEM_DEVICE, nvox * 4).gpu;
     r->tmp = md_gpu_malloc(g->s, MD_GPU_MEM_DEVICE, nvox * 4).gpu;
     r->kern = md_gpu_malloc(g->s, MD_GPU_MEM_DEVICE, 3 * 1024 * sizeof(float)).gpu;
     r->meta = md_gpu_malloc(g->s, MD_GPU_MEM_DEVICE, 256).gpu;
-    if (!r->codes || !r->group_weights || !r->sum || !r->tmp || !r->kern || !r->meta) {
+    if (!codes_ok || !r->group_weights || !r->sum || !r->tmp || !r->kern || !r->meta) {
         fprintf(stderr, "GPU memory: %s\n", md_gpu_last_error());
         return false;
     }
     /* The codes up to end (the indices are absolute) */
-    md_gpu_upload(g->s, r->codes, c->pc.codes, end * sizeof(uint32_t));
+    for (int o = 0; o < NUM_ORDERS; ++o) md_gpu_upload(g->s, r->by_order[o], order_codes[o], end * sizeof(uint32_t));
     float gw[MD_POINT_CLOUD_MAX_GROUPS];
     for (uint32_t i = 0; i < MD_MAX(c->pc.num_groups, 1u); ++i) gw[i] = c->pc.group_weights ? (float)c->pc.group_weights[i] : 1.0f;
     md_gpu_upload(g->s, r->group_weights, gw, MD_MAX(c->pc.num_groups, 1u) * sizeof(float));
@@ -438,7 +503,7 @@ static bool run_setup(gpu_t* g, const cloud_t* c, run_t* r, uint64_t beg, uint64
 }
 
 static void run_free(gpu_t* g, run_t* r) {
-    md_gpu_free(g->s, r->codes);
+    for (int o = 0; o < NUM_ORDERS; ++o) md_gpu_free(g->s, r->by_order[o]);
     md_gpu_free(g->s, r->group_weights);
     md_gpu_free(g->s, r->sum);
     md_gpu_free(g->s, r->tmp);
@@ -468,7 +533,7 @@ static void read_meta(gpu_t* g, run_t* r) {
 /* ------------------------------------------------------------------------------------------------------------------
    The check against the CPU */
 
-static bool check(gpu_t* g, const cloud_t* c, const uint32_t grid[3], double sigma) {
+static bool check(gpu_t* g, const cloud_t* c, uint32_t* const order_codes[NUM_ORDERS], const uint32_t grid[3], double sigma) {
     const md_point_cloud_t* pc = &c->pc;
     /* The first frames, up to 2 M points */
     int64_t f1 = 0;
@@ -481,7 +546,20 @@ static bool check(gpu_t* g, const cloud_t* c, const uint32_t grid[3], double sig
     printf("check: %lld frames, %llu points, %u x %u x %u voxels, sigma %.2f A\n", (long long)f1, (unsigned long long)end, dims[0], dims[1], dims[2], sigma);
 
     run_t r;
-    if (!run_setup(g, c, &r, 0, end, dims, sigma)) return false;
+    if (!run_setup(g, c, order_codes, &r, 0, end, dims, sigma)) return false;
+    /* The sums of every order, bit for bit: integers, whatever order they are added in */
+    uint32_t* sums[NUM_ORDERS];
+    bool same = true;
+    for (int o = 0; o < NUM_ORDERS; ++o) {
+        r.codes = r.by_order[o];
+        record(g, c, &r, SMOOTH_NONE);
+        sums[o] = (uint32_t*)malloc(nvox * sizeof(uint32_t));
+        download(g, sums[o], r.sum, nvox * 4);
+        if (o > 0) same &= memcmp(sums[o], sums[0], nvox * 4) == 0;
+    }
+    for (int o = 0; o < NUM_ORDERS; ++o) free(sums[o]);
+    r.codes = r.by_order[ORDER_AS_IS];
+    printf("  the deposit in each order (as they come, by code, Morton): %s\n", same ? "bit for bit the same" : "DIFFERENT");
     float* gpu_dep = (float*)malloc(nvox * sizeof(float));
     float* gpu_smo = (float*)malloc(nvox * sizeof(float));
     record(g, c, &r, SMOOTH_NONE);
@@ -525,7 +603,7 @@ static bool check(gpu_t* g, const cloud_t* c, const uint32_t grid[3], double sig
     const double naive_rel = vmax > 0.0 ? nmax / vmax : 0.0;
     printf("  smoothed, R1's: max |gpu - cpu| %.3g (%.2g relative)\n", nmax, naive_rel);
     free(sum); free(cpu); free(gpu_dep); free(gpu_smo); free(gpu_naive);
-    const bool ok = dep_rel < 1e-3 && smo_rel < 1e-3 && naive_rel < 1e-3;
+    const bool ok = same && dep_rel < 1e-3 && smo_rel < 1e-3 && naive_rel < 1e-3;
     printf("  %s\n", ok ? "PASS" : "FAIL");
     return ok;
 }
@@ -553,7 +631,7 @@ int main(int argc, char** argv) {
         else if (!strcmp(argv[i], "--voxel") && i + 1 < argc)     voxel_arg = atof(argv[++i]);
         else if (!strcmp(argv[i], "--voxel-sigma") && i + 1 < argc) voxel_sigma = atof(argv[++i]);
         else if (!strcmp(argv[i], "--frames") && i + 1 < argc)    { long long a = 0, b = -1; sscanf(argv[++i], "%lld:%lld", &a, &b); fa = a; fb = b; }
-        else if (!strcmp(argv[i], "--reps") && i + 1 < argc)      reps = (uint32_t)MD_MAX(atoi(argv[++i]), 1);
+        else if (!strcmp(argv[i], "--reps") && i + 1 < argc)      { const int n = atoi(argv[++i]); reps = (uint32_t)MD_MAX(n, 1); }
         else if (!strcmp(argv[i], "--check"))                     do_check = true;
         else if (!strcmp(argv[i], "--groups") && i + 1 < argc)    groups = (uint32_t)atoi(argv[++i]);
         else if (!strcmp(argv[i], "--periodic"))                  periodic = true;
@@ -581,6 +659,13 @@ int main(int argc, char** argv) {
 
     const md_point_cloud_t* pc = &c.pc;
     const uint64_t total = pc->offsets[pc->num_frames];
+    uint32_t* order_codes[NUM_ORDERS];
+    order_codes[ORDER_AS_IS] = c.codes;
+    for (int o = 1; o < NUM_ORDERS; ++o) {
+        const double t0 = md_tick_to_milliseconds(md_tick_now());
+        order_codes[o] = sorted_codes(pc, o);
+        printf("sorted within each frame %s on the CPU in %.0f ms\n", order_names[o], md_tick_to_milliseconds(md_tick_now()) - t0);
+    }
     if (fb < 0 || fb > pc->num_frames) fb = pc->num_frames;
     fa = MD_MIN(MD_MAX(fa, 0), fb);
     const uint64_t beg = pc->offsets[fa], end = pc->offsets[fb];
@@ -621,17 +706,17 @@ int main(int argc, char** argv) {
     }
 
     int rc = 0;
-    if (do_check && !check(&g, &c, dims, sigma)) rc = 2;
+    if (do_check && !check(&g, &c, order_codes, dims, sigma)) rc = 2;
 
     run_t r;
-    if (!run_setup(&g, &c, &r, beg, end, dims, sigma)) return 1;
+    if (!run_setup(&g, &c, order_codes, &r, beg, end, dims, sigma)) return 1;
     const uint64_t nvox = (uint64_t)dims[0] * dims[1] * dims[2];
     printf("deposit: frames [%lld, %lld), %llu points, onto %u x %u x %u voxels of %.3f A (%.0f MiB a buffer)\n",
            (long long)fa, (long long)fb, (unsigned long long)(end - beg), dims[0], dims[1], dims[2], r.voxel[0], (double)nvox * 4 / (1 << 20));
     printf("smoothing: sigma %.2f A, %.2f voxels after the deposit's own blur (radius %d)%s\n", sigma, r.sigma_vox[0], r.radius[0],
            r.radius[0] > SMOOTH_RMAX ? ": too wide for the tiled kernels, R1's used" : "");
 
-    /* Warm, then timed: tiled smoothing, then R1's for comparison */
+    /* Warm, then timed: the deposit in each order, then the smoothing (the same whatever the order) */
     for (int w = 0; w < 2; ++w) record(&g, &c, &r, SMOOTH_TILED);
     md_gpu_stream_sync(g.s);
     md_gpu_stream_profile(g.s, true);
@@ -639,16 +724,19 @@ int main(int argc, char** argv) {
     while (md_gpu_stream_profile_take(g.s, t, 4096)) {}
     const char* names[] = {"pc_count", "pc_max", "pc_scale", "pc_deposit", "pc_convert", "pc_smooth_xy", "pc_smooth_z", "pc_smooth"};
     enum { NP = 8, NDEP = 5 };
-    double* ms[NP];
-    for (int p = 0; p < NP; ++p) ms[p] = (double*)calloc(reps, sizeof(double));
-    double* wall = (double*)calloc(reps, sizeof(double));
-    double* naive = (double*)calloc(reps, sizeof(double));
-    for (int pass = 0; pass < 2; ++pass) {
+    double* ms[NUM_ORDERS][NP];
+    double* wall[NUM_ORDERS];
+    for (int o = 0; o < NUM_ORDERS; ++o) {
+        for (int p = 0; p < NP; ++p) ms[o][p] = (double*)calloc(reps, sizeof(double));
+        wall[o] = (double*)calloc(reps, sizeof(double));
+    }
+    for (int o = 0; o < NUM_ORDERS; ++o) {
+        r.codes = r.by_order[o];
         for (uint32_t i = 0; i < reps; ++i) {
-            const double t0 = (md_tick_to_milliseconds(md_tick_now()) * 1e-3);
-            record(&g, &c, &r, pass == 0 ? SMOOTH_TILED : SMOOTH_NAIVE);
+            const double t0 = md_tick_to_milliseconds(md_tick_now());
+            record(&g, &c, &r, SMOOTH_TILED);
             md_gpu_stream_sync(g.s);
-            if (pass == 0) wall[i] = ((md_tick_to_milliseconds(md_tick_now()) * 1e-3) - t0) * 1e3;
+            wall[o][i] = md_tick_to_milliseconds(md_tick_now()) - t0;
             size_t m;
             while ((m = md_gpu_stream_profile_take(g.s, t, 4096)) > 0) {
                 for (size_t k = 0; k < m; ++k) {
@@ -656,32 +744,43 @@ int main(int argc, char** argv) {
                     /* The first name it holds: the longer before the shorter they begin */
                     for (int p = 0; p < NP; ++p) {
                         if (!strstr(t[k].name, names[p])) continue;
-                        if (pass == 0) ms[p][i] += t[k].seconds * 1e3;
-                        else if (p >= NDEP) naive[i] += t[k].seconds * 1e3;
+                        ms[o][p][i] += t[k].seconds * 1e3;
                         break;
                     }
                 }
             }
         }
     }
+    r.codes = r.by_order[ORDER_AS_IS];
     read_meta(&g, &r);
     printf("the most points of a cell %u, scale %.0f (a point's weight in %.0f parts)\n", r.max_cell, r.scale, r.scale);
-    printf("GPU ms per pass, median (min) of %u:\n", reps);
-    double dep_med = 0.0, smo_med = 0.0;
+    printf("GPU ms per pass, median (min) of %u, each frame's points:\n", reps);
+    printf("  %-13s", "");
+    for (int o = 0; o < NUM_ORDERS; ++o) printf("  %20s", order_names[o]);
+    printf("\n");
+    double dep_med[NUM_ORDERS] = {0}, smo_med[NUM_ORDERS] = {0};
     for (int p = 0; p < NP; ++p) {
-        qsort(ms[p], reps, sizeof(double), cmp_d);
-        const char* note = p == 5 ? "  x and y" : p == 6 ? "  z" : p == 7 ? "  axes too wide to tile" : "";
-        printf("  %-13s %9.3f  (%.3f)%s\n", names[p], ms[p][reps / 2], ms[p][0], note);
-        if (p < NDEP) dep_med += ms[p][reps / 2];
-        else smo_med += ms[p][reps / 2];
+        printf("  %-13s", names[p]);
+        for (int o = 0; o < NUM_ORDERS; ++o) {
+            qsort(ms[o][p], reps, sizeof(double), cmp_d);
+            printf("  %9.3f (%8.3f)", ms[o][p][reps / 2], ms[o][p][0]);
+            if (p < NDEP) dep_med[o] += ms[o][p][reps / 2];
+            else smo_med[o] += ms[o][p][reps / 2];
+        }
+        printf("%s\n", p == 5 ? "  x and y" : p == 6 ? "  z" : p == 7 ? "  axes too wide to tile" : "");
     }
-    qsort(naive, reps, sizeof(double), cmp_d);
-    qsort(wall, reps, sizeof(double), cmp_d);
+    printf("  %-13s", "deposit");
+    for (int o = 0; o < NUM_ORDERS; ++o) printf("  %9.3f %10s", dep_med[o], "");
+    printf("  count to convert\n  %-13s", "M points/ms");
+    for (int o = 0; o < NUM_ORDERS; ++o) printf("  %9.2f %10s", dep_med[o] > 0.0 ? (double)(end - beg) / dep_med[o] / 1e6 : 0.0, "");
     const double bytes = 3.0 * 2.0 * (double)nvox * 4.0;
-    printf("  deposit (count to convert) %.3f: %.1f M points per ms; smoothing %.3f (%.0f GB/s of a read and a write a pass), R1's %.3f\n",
-           dep_med, dep_med > 0.0 ? (double)(end - beg) / dep_med / 1e6 : 0.0, smo_med, smo_med > 0.0 ? bytes / (smo_med * 1e-3) / 1e9 : 0.0,
-           naive[reps / 2]);
-    printf("wall ms per repetition, memsets and submission included: median %.3f (min %.3f)\n", wall[reps / 2], wall[0]);
+    printf("\n  smoothing %.3f (%.0f GB/s of a read and a write a pass)\n", smo_med[0], smo_med[0] > 0.0 ? bytes / (smo_med[0] * 1e-3) / 1e9 : 0.0);
+    printf("wall ms per repetition, memsets and submission included, median (min):");
+    for (int o = 0; o < NUM_ORDERS; ++o) {
+        qsort(wall[o], reps, sizeof(double), cmp_d);
+        printf("  %s %.3f (%.3f)", order_names[o], wall[o][reps / 2], wall[o][0]);
+    }
+    printf("\n");
 
     run_free(&g, &r);
     md_gpu_stream_sync(g.s);
