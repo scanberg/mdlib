@@ -11,14 +11,18 @@
                               of --script (default: the amyloid benchmark's), on --threads threads
        --points file          points saved before with --save file (so an evaluation is made once)
      --dims n                 the grid, n^3 (default: the cloud's own for --vial and --points, 400 for --synthetic)
-     --sigma A                the smoothing, Angstrom (default: the cloud's, or 1)
+     --voxel A                the grid's voxels, Angstrom: as many as span the box (in place of --dims)
+     --voxel-sigma f          the same, f x sigma (a third, 0.33, is plenty for a Gaussian of sigma)
+     --sigma A                the smoothing, Angstrom (default: the cloud's, or 1). The deposit itself blurs by a voxel
+                              (a variance of h^2 / 6 an axis): the Gaussian smoothed with is that much narrower
      --frames a:b             the frames deposited, [a, b) (default: all)
      --reps n                 timed repetitions (median and minimum reported; default 10)
      --check                  the GPU's deposit and smoothing against md_point_cloud_deposit and md_volume_smooth, on
                               the first frames (up to 2 M points) on a grid of at most 128^3
 
    Times are GPU milliseconds per pass, from md_gpu_stream_profile, and the wall time of the whole (submission to
-   completion) per repetition. The grid is the cloud's own here (identity placement); a shared grid's transform costs
+   completion) per repetition. The smoothing is tiled (pc_smooth_z, pc_smooth_xy: groupshared memory) up to a radius of
+   32 voxels, and timed besides as R1 did it (pc_smooth: each input read 2 radius + 1 times), for comparison. The grid is the cloud's own here (identity placement); a shared grid's transform costs
    the same, a matrix per point. */
 
 #include <core/md_gpu.h>
@@ -45,7 +49,7 @@
 #include <stdlib.h>
 #include <string.h>
 
-#define MD_POINT_CLOUD_BENCH_REV "R1"
+#define MD_POINT_CLOUD_BENCH_REV "R2"
 
 #define DEFAULT_SCRIPT "s = sdf(polymer(), particle(resname='PFT'), 25.0, samples=8)"
 
@@ -277,14 +281,15 @@ static bool cloud_load(cloud_t* c, const char* path) {
 typedef struct gpu_t {
     md_gpu_device_t dev;
     md_gpu_stream_t s;
-    md_gpu_kernel_t k_count, k_max, k_scale, k_deposit, k_convert, k_smooth;
+    md_gpu_kernel_t k_count, k_max, k_scale, k_deposit, k_convert, k_smooth, k_smooth_z, k_smooth_xy;
 } gpu_t;
 
 typedef struct run_t {
     md_gpu_addr_t codes, group_weights, sum, tmp, kern, meta;
     uint64_t beg, end;          /* the points deposited */
     uint32_t dims[3];
-    float    sigma_vox[3];      /* the smoothing in voxels along each axis */
+    float    sigma_vox[3];      /* the smoothing in voxels along each axis, less the deposit's own blur */
+    float    voxel[3];          /* Angstrom */
     int      radius[3];
     double   scale;             /* read back after a run */
     uint32_t max_cell;
@@ -331,7 +336,10 @@ static md_gpu_grid_t rows_for(md_gpu_kernel_t k, uint64_t n, uint32_t* width, ui
 
 /* One deposit and smoothing, recorded on the stream; field in r->sum (or r->tmp after an odd number of smoothing passes:
    the result's address is returned) */
-static md_gpu_addr_t record(gpu_t* g, const cloud_t* c, run_t* r, bool smooth) {
+enum { SMOOTH_NONE, SMOOTH_TILED, SMOOTH_NAIVE };
+enum { SMOOTH_RMAX = 32 };      /* bench_point_cloud.slang's */
+
+static md_gpu_addr_t record(gpu_t* g, const cloud_t* c, run_t* r, int smooth) {
     const uint64_t nvox = (uint64_t)r->dims[0] * r->dims[1] * r->dims[2];
     const uint64_t npts = r->end - r->beg;
     pc_args_t a = base_args(c, r);
@@ -356,7 +364,7 @@ static md_gpu_addr_t record(gpu_t* g, const cloud_t* c, run_t* r, bool smooth) {
         md_gpu_launch(g->s, g->k_convert, gv, &v, sizeof(v));
     }
     md_gpu_addr_t cur = r->sum, other = r->tmp;
-    if (smooth) {
+    if (smooth != SMOOTH_NONE) {
         for (uint32_t ax = 0; ax < 3; ++ax) {
             if (r->radius[ax] < 1) continue;
             pc_args_t sm = a;
@@ -365,7 +373,18 @@ static md_gpu_addr_t record(gpu_t* g, const cloud_t* c, run_t* r, bool smooth) {
             sm.kern = r->kern + (md_gpu_addr_t)ax * 1024 * sizeof(float);
             sm.src = cur;
             sm.dst = other;
-            md_gpu_launch(g->s, g->k_smooth, md_gpu_grid_for(g->k_smooth, r->dims[2], r->dims[1], r->dims[0]), &sm, sizeof(sm));
+            if (smooth == SMOOTH_TILED && r->radius[ax] <= SMOOTH_RMAX) {
+                if (ax == 2) {
+                    md_gpu_launch(g->s, g->k_smooth_z, md_gpu_grid_for(g->k_smooth_z, r->dims[2], r->dims[1], r->dims[0]), &sm, sizeof(sm));
+                } else {
+                    /* Groups of 32 z lines x 64 outputs along the axis, 8 rows of threads; one group per line of the other axis */
+                    const uint32_t n = r->dims[ax], other = ax == 0 ? r->dims[1] : r->dims[0];
+                    const uint32_t gz = (r->dims[2] + 31) / 32, gs = (n + 63) / 64;
+                    md_gpu_launch(g->s, g->k_smooth_xy, md_gpu_grid_for(g->k_smooth_xy, gz * 32, gs * 8, other), &sm, sizeof(sm));
+                }
+            } else {
+                md_gpu_launch(g->s, g->k_smooth, md_gpu_grid_for(g->k_smooth, r->dims[2], r->dims[1], r->dims[0]), &sm, sizeof(sm));
+            }
             md_gpu_addr_t t = cur; cur = other; other = t;
         }
     }
@@ -404,7 +423,10 @@ static bool run_setup(gpu_t* g, const cloud_t* c, run_t* r, uint64_t beg, uint64
         double len = 0.0;
         for (int k = 0; k < 3; ++k) len += c->pc.box.axes[a][k] * c->pc.box.axes[a][k];
         const double voxel = sqrt(len) / dims[a];
-        const double s = voxel > 0.0 ? sigma / voxel : 0.0;
+        r->voxel[a] = (float)voxel;
+        /* The deposit spreads a point over a voxel (cloud in cell: a variance of h^2 / 6): so much less to smooth */
+        const double s2 = sigma * sigma - voxel * voxel / 6.0;
+        const double s = (voxel > 0.0 && s2 > 0.0) ? sqrt(s2) / voxel : 0.0;
         r->sigma_vox[a] = (float)s;
         const int rad = (int)ceil(3.0 * s);
         r->radius[a] = (s > 0.0 && rad >= 1) ? MD_MIN(rad, 511) : 0;
@@ -446,7 +468,7 @@ static void read_meta(gpu_t* g, run_t* r) {
 /* ------------------------------------------------------------------------------------------------------------------
    The check against the CPU */
 
-static bool check(gpu_t* g, const cloud_t* c, double sigma) {
+static bool check(gpu_t* g, const cloud_t* c, const uint32_t grid[3], double sigma) {
     const md_point_cloud_t* pc = &c->pc;
     /* The first frames, up to 2 M points */
     int64_t f1 = 0;
@@ -454,7 +476,7 @@ static bool check(gpu_t* g, const cloud_t* c, double sigma) {
     if (f1 == 0) f1 = 1;
     const uint64_t end = pc->offsets[f1];
     uint32_t dims[3];
-    for (int a = 0; a < 3; ++a) dims[a] = MD_MIN(pc->dims[a], 128u);
+    for (int a = 0; a < 3; ++a) dims[a] = MD_MIN(grid[a], 128u);
     const uint64_t nvox = (uint64_t)dims[0] * dims[1] * dims[2];
     printf("check: %lld frames, %llu points, %u x %u x %u voxels, sigma %.2f A\n", (long long)f1, (unsigned long long)end, dims[0], dims[1], dims[2], sigma);
 
@@ -462,10 +484,13 @@ static bool check(gpu_t* g, const cloud_t* c, double sigma) {
     if (!run_setup(g, c, &r, 0, end, dims, sigma)) return false;
     float* gpu_dep = (float*)malloc(nvox * sizeof(float));
     float* gpu_smo = (float*)malloc(nvox * sizeof(float));
-    record(g, c, &r, false);
+    record(g, c, &r, SMOOTH_NONE);
     download(g, gpu_dep, r.sum, nvox * 4);
-    const md_gpu_addr_t res = record(g, c, &r, true);
+    const md_gpu_addr_t res = record(g, c, &r, SMOOTH_TILED);
     download(g, gpu_smo, res, nvox * 4);
+    float* gpu_naive = (float*)malloc(nvox * sizeof(float));
+    const md_gpu_addr_t res_n = record(g, c, &r, SMOOTH_NAIVE);
+    download(g, gpu_naive, res_n, nvox * 4);
     read_meta(g, &r);
     run_free(g, &r);
 
@@ -493,9 +518,14 @@ static bool check(gpu_t* g, const cloud_t* c, double sigma) {
         vmax = MD_MAX(vmax, fabs((double)cpu[i]));
     }
     const double smo_rel = vmax > 0.0 ? emax / vmax : 0.0;
-    printf("  smoothed: max |gpu - cpu| %.3g of a max of %.6g (%.2g relative)\n", emax, vmax, smo_rel);
-    free(sum); free(cpu); free(gpu_dep); free(gpu_smo);
-    const bool ok = dep_rel < 1e-3 && smo_rel < 1e-3;
+    printf("  smoothed, tiled: max |gpu - cpu| %.3g of a max of %.6g (%.2g relative; sigma %.2f voxels, radius %d)\n", emax, vmax, smo_rel,
+           r.sigma_vox[0], r.radius[0]);
+    double nmax = 0.0;
+    for (uint64_t i = 0; i < nvox; ++i) nmax = MD_MAX(nmax, fabs((double)gpu_naive[i] - cpu[i]));
+    const double naive_rel = vmax > 0.0 ? nmax / vmax : 0.0;
+    printf("  smoothed, R1's: max |gpu - cpu| %.3g (%.2g relative)\n", nmax, naive_rel);
+    free(sum); free(cpu); free(gpu_dep); free(gpu_smo); free(gpu_naive);
+    const bool ok = dep_rel < 1e-3 && smo_rel < 1e-3 && naive_rel < 1e-3;
     printf("  %s\n", ok ? "PASS" : "FAIL");
     return ok;
 }
@@ -506,7 +536,7 @@ int main(int argc, char** argv) {
     enum { SRC_SYNTHETIC, SRC_VIAL, SRC_POINTS } src = SRC_SYNTHETIC;
     uint64_t syn_n = 93500000;
     uint32_t syn_f = 2345, dims_arg = 0, reps = 10, threads = 8;
-    double sigma_arg = -1.0;
+    double sigma_arg = -1.0, voxel_arg = 0.0, voxel_sigma = 0.0;
     int64_t fa = 0, fb = -1;
     const char *top = NULL, *traj = NULL, *points = NULL, *save = NULL, *script = DEFAULT_SCRIPT;
     bool do_check = false, periodic = false;
@@ -520,6 +550,8 @@ int main(int argc, char** argv) {
         else if (!strcmp(argv[i], "--save") && i + 1 < argc)      save = argv[++i];
         else if (!strcmp(argv[i], "--dims") && i + 1 < argc)      dims_arg = (uint32_t)atoi(argv[++i]);
         else if (!strcmp(argv[i], "--sigma") && i + 1 < argc)     sigma_arg = atof(argv[++i]);
+        else if (!strcmp(argv[i], "--voxel") && i + 1 < argc)     voxel_arg = atof(argv[++i]);
+        else if (!strcmp(argv[i], "--voxel-sigma") && i + 1 < argc) voxel_sigma = atof(argv[++i]);
         else if (!strcmp(argv[i], "--frames") && i + 1 < argc)    { long long a = 0, b = -1; sscanf(argv[++i], "%lld:%lld", &a, &b); fa = a; fb = b; }
         else if (!strcmp(argv[i], "--reps") && i + 1 < argc)      reps = (uint32_t)MD_MAX(atoi(argv[++i]), 1);
         else if (!strcmp(argv[i], "--check"))                     do_check = true;
@@ -552,9 +584,14 @@ int main(int argc, char** argv) {
     if (fb < 0 || fb > pc->num_frames) fb = pc->num_frames;
     fa = MD_MIN(MD_MAX(fa, 0), fb);
     const uint64_t beg = pc->offsets[fa], end = pc->offsets[fb];
-    uint32_t dims[3];
-    for (int a = 0; a < 3; ++a) dims[a] = dims_arg ? dims_arg : pc->dims[a];
     const double sigma = sigma_arg >= 0.0 ? sigma_arg : (pc->sigma > 0.0 ? pc->sigma : 1.0);
+    uint32_t dims[3];
+    const double voxel = voxel_arg > 0.0 ? voxel_arg : voxel_sigma * sigma;
+    for (int a = 0; a < 3; ++a) {
+        double len = 0.0;
+        for (int k = 0; k < 3; ++k) len += pc->box.axes[a][k] * pc->box.axes[a][k];
+        dims[a] = voxel > 0.0 ? (uint32_t)MD_MAX(ceil(sqrt(len) / voxel), 1.0) : dims_arg ? dims_arg : pc->dims[a];
+    }
     printf("cloud: %llu points over %lld frames, layout %u:%u:%u:%u, its grid %u x %u x %u, sigma %.2f A%s\n",
            (unsigned long long)total, (long long)pc->num_frames, pc->box.bits[0], pc->box.bits[1], pc->box.bits[2], pc->box.bits[3],
            pc->dims[0], pc->dims[1], pc->dims[2], pc->sigma, pc->box.periodic ? ", periodic" : "");
@@ -576,42 +613,54 @@ int main(int argc, char** argv) {
     kd = md_shader_bench_point_cloud_pc_deposit_kernel(); g.k_deposit = md_gpu_kernel_create(g.dev, &kd);
     kd = md_shader_bench_point_cloud_pc_convert_kernel(); g.k_convert = md_gpu_kernel_create(g.dev, &kd);
     kd = md_shader_bench_point_cloud_pc_smooth_kernel();  g.k_smooth  = md_gpu_kernel_create(g.dev, &kd);
-    if (!g.k_count || !g.k_max || !g.k_scale || !g.k_deposit || !g.k_convert || !g.k_smooth) {
+    kd = md_shader_bench_point_cloud_pc_smooth_z_kernel();  g.k_smooth_z  = md_gpu_kernel_create(g.dev, &kd);
+    kd = md_shader_bench_point_cloud_pc_smooth_xy_kernel(); g.k_smooth_xy = md_gpu_kernel_create(g.dev, &kd);
+    if (!g.k_count || !g.k_max || !g.k_scale || !g.k_deposit || !g.k_convert || !g.k_smooth || !g.k_smooth_z || !g.k_smooth_xy) {
         fprintf(stderr, "kernels: %s\n", md_gpu_last_error());
         return 1;
     }
 
     int rc = 0;
-    if (do_check && !check(&g, &c, sigma)) rc = 2;
+    if (do_check && !check(&g, &c, dims, sigma)) rc = 2;
 
     run_t r;
     if (!run_setup(&g, &c, &r, beg, end, dims, sigma)) return 1;
     const uint64_t nvox = (uint64_t)dims[0] * dims[1] * dims[2];
-    printf("deposit: frames [%lld, %lld), %llu points, onto %u x %u x %u voxels (%.0f MiB a buffer), smoothing %.2f A = %.2f voxels (radius %d)\n",
-           (long long)fa, (long long)fb, (unsigned long long)(end - beg), dims[0], dims[1], dims[2], (double)nvox * 4 / (1 << 20),
-           sigma, r.sigma_vox[0], r.radius[0]);
+    printf("deposit: frames [%lld, %lld), %llu points, onto %u x %u x %u voxels of %.3f A (%.0f MiB a buffer)\n",
+           (long long)fa, (long long)fb, (unsigned long long)(end - beg), dims[0], dims[1], dims[2], r.voxel[0], (double)nvox * 4 / (1 << 20));
+    printf("smoothing: sigma %.2f A, %.2f voxels after the deposit's own blur (radius %d)%s\n", sigma, r.sigma_vox[0], r.radius[0],
+           r.radius[0] > SMOOTH_RMAX ? ": too wide for the tiled kernels, R1's used" : "");
 
-    /* Warm, then timed */
-    for (int w = 0; w < 2; ++w) record(&g, &c, &r, true);
+    /* Warm, then timed: tiled smoothing, then R1's for comparison */
+    for (int w = 0; w < 2; ++w) record(&g, &c, &r, SMOOTH_TILED);
     md_gpu_stream_sync(g.s);
     md_gpu_stream_profile(g.s, true);
     md_gpu_timing_t* t = (md_gpu_timing_t*)malloc(sizeof(md_gpu_timing_t) * 4096);
     while (md_gpu_stream_profile_take(g.s, t, 4096)) {}
-    const char* names[] = {"pc_count", "pc_max", "pc_scale", "pc_deposit", "pc_convert", "pc_smooth"};
-    enum { NP = 6 };
+    const char* names[] = {"pc_count", "pc_max", "pc_scale", "pc_deposit", "pc_convert", "pc_smooth_xy", "pc_smooth_z", "pc_smooth"};
+    enum { NP = 8, NDEP = 5 };
     double* ms[NP];
     for (int p = 0; p < NP; ++p) ms[p] = (double*)calloc(reps, sizeof(double));
     double* wall = (double*)calloc(reps, sizeof(double));
-    for (uint32_t i = 0; i < reps; ++i) {
-        const double t0 = (md_tick_to_milliseconds(md_tick_now()) * 1e-3);
-        record(&g, &c, &r, true);
-        md_gpu_stream_sync(g.s);
-        wall[i] = ((md_tick_to_milliseconds(md_tick_now()) * 1e-3) - t0) * 1e3;
-        size_t m;
-        while ((m = md_gpu_stream_profile_take(g.s, t, 4096)) > 0) {
-            for (size_t k = 0; k < m; ++k) {
-                if (t[k].seconds < 0.0) continue;
-                for (int p = 0; p < NP; ++p) if (strstr(t[k].name, names[p])) ms[p][i] += t[k].seconds * 1e3;
+    double* naive = (double*)calloc(reps, sizeof(double));
+    for (int pass = 0; pass < 2; ++pass) {
+        for (uint32_t i = 0; i < reps; ++i) {
+            const double t0 = (md_tick_to_milliseconds(md_tick_now()) * 1e-3);
+            record(&g, &c, &r, pass == 0 ? SMOOTH_TILED : SMOOTH_NAIVE);
+            md_gpu_stream_sync(g.s);
+            if (pass == 0) wall[i] = ((md_tick_to_milliseconds(md_tick_now()) * 1e-3) - t0) * 1e3;
+            size_t m;
+            while ((m = md_gpu_stream_profile_take(g.s, t, 4096)) > 0) {
+                for (size_t k = 0; k < m; ++k) {
+                    if (t[k].seconds < 0.0) continue;
+                    /* The first name it holds: the longer before the shorter they begin */
+                    for (int p = 0; p < NP; ++p) {
+                        if (!strstr(t[k].name, names[p])) continue;
+                        if (pass == 0) ms[p][i] += t[k].seconds * 1e3;
+                        else if (p >= NDEP) naive[i] += t[k].seconds * 1e3;
+                        break;
+                    }
+                }
             }
         }
     }
@@ -621,13 +670,17 @@ int main(int argc, char** argv) {
     double dep_med = 0.0, smo_med = 0.0;
     for (int p = 0; p < NP; ++p) {
         qsort(ms[p], reps, sizeof(double), cmp_d);
-        printf("  %-11s %9.3f  (%.3f)%s\n", names[p], ms[p][reps / 2], ms[p][0], p == 5 ? "  three axes" : "");
-        if (p < 5) dep_med += ms[p][reps / 2];
-        else smo_med = ms[p][reps / 2];
+        const char* note = p == 5 ? "  x and y" : p == 6 ? "  z" : p == 7 ? "  axes too wide to tile" : "";
+        printf("  %-13s %9.3f  (%.3f)%s\n", names[p], ms[p][reps / 2], ms[p][0], note);
+        if (p < NDEP) dep_med += ms[p][reps / 2];
+        else smo_med += ms[p][reps / 2];
     }
+    qsort(naive, reps, sizeof(double), cmp_d);
     qsort(wall, reps, sizeof(double), cmp_d);
-    printf("  deposit (count to convert) %.3f, smoothing %.3f: %.1f M points per ms deposited\n", dep_med, smo_med,
-           dep_med > 0.0 ? (double)(end - beg) / dep_med / 1e6 : 0.0);
+    const double bytes = 3.0 * 2.0 * (double)nvox * 4.0;
+    printf("  deposit (count to convert) %.3f: %.1f M points per ms; smoothing %.3f (%.0f GB/s of a read and a write a pass), R1's %.3f\n",
+           dep_med, dep_med > 0.0 ? (double)(end - beg) / dep_med / 1e6 : 0.0, smo_med, smo_med > 0.0 ? bytes / (smo_med * 1e-3) / 1e9 : 0.0,
+           naive[reps / 2]);
     printf("wall ms per repetition, memsets and submission included: median %.3f (min %.3f)\n", wall[reps / 2], wall[0]);
 
     run_free(&g, &r);
