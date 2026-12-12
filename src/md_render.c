@@ -230,7 +230,8 @@ typedef struct gpu_batch_t {
     md_gpu_addr_t bbox;                                           /* 16 uint: its instances' bound in a copy's space (bound_copies) */
     uint32_t      copy_work_offset, copy_items;                   /* its first copy of cull_copies' work; its copies (1 without) */
     uint32_t      mols_per_copy, mol_work_offset;                 /* its instances per copy; its first of bound_copies' work */
-    uint32_t      copy_mode, _bpad;                               /* a copy's transform: 0 none, 1 copies, 2 its transforms (COPY_*) */
+    uint32_t      copy_mode, _bpad;                               /* a copy's transform: 0 none, 1 copies, 2 its transforms, 3 none
+                                                                     and its copies groups of its instances (COPY_*, INST_GROUP) */
     uint32_t      run_first, run_count;                           /* CAPSULES runs (md_render_runs_t): none for a count of 0 */
     md_gpu_addr_t run_record, run_start, run_hint, run_templates, run_pairs, run_ids;
     uint32_t      run_has_ids, _rpad;                             /* 1: run_ids given */
@@ -846,10 +847,11 @@ struct md_render_view {
     md_gpu_addr_t       fate_mem;          /* per instance: its root's word (fate, age); prefixes; records (cull_roots); the copies' */
     size_t              fate_cap;
     uint32_t            total_roots, total_inst_work, inst_words, root_rec_cap;
-    uint32_t            slot_cap, copy_off, copy_words, copy_rec_cap, total_copy_work, total_mol_work, bbox_off;
+    uint32_t            slot_cap, copy_off, copy_words, copy_rec_cap, total_copy_work, total_mol_work, bbox_off, bbox_slots;
     size_t              smap_cap;
     size_t              bounds_cap;
     bool                bounds_valid;      /* of the last raster's geometry   */
+    bool                bbox_valid;        /* bound_copies' bounds: of the geometry and instance transforms as they are */
     bool                state_lists_ok;    /* hold the current state bits     */
     /* The depth pyramid of phase 1's raster, which phase 2 tests against */
     md_gpu_texture_t    hiz;
@@ -1359,6 +1361,17 @@ static bool copies_composed(const md_render_batch_t* b) {
     return copy_n(b) && (((b->transform || b->transform_gpu) && b->transform_count) || b->attr_offset || (b->coord_set_base && b->coord_set_count > 1));
 }
 
+/* Instances in groups of INST_GROUP, each culled whole before its instances as a copy is (COPY_GROUPS): a batch of
+   many instances and no copies (a template's molecules), its instances in an order near in space (each group's
+   bound small) */
+#define INST_GROUP 64u
+static bool inst_grouped(const md_render_batch_t* b) {
+    return !copy_n(b) && mol_count(b) >= 2u * INST_GROUP;
+}
+static uint32_t inst_groups(const md_render_batch_t* b) {
+    return (mol_count(b) + INST_GROUP - 1u) / INST_GROUP;
+}
+
 /* Instances in all: per copy times copies */
 static uint32_t instance_count(const md_render_batch_t* b) {
     const uint32_t c = copy_n(b);
@@ -1544,6 +1557,19 @@ static bool remember(md_render_view_t v, const md_render_frame_t* f) {
     }
     v->last = *f;
     v->last.batches = NULL;
+    return true;
+}
+
+/* Whether every batch's instance transforms are the last raster's (its copies' aside): what bound_copies' bounds
+   depend on with the geometry */
+static bool instance_xforms_unchanged(const md_render_view_t v, const md_render_frame_t* f) {
+    if (!v->has_raster || f->batch_count != v->last.batch_count) return false;
+    for (uint32_t i = 0; i < f->batch_count; ++i) {
+        const md_render_batch_t* b = &f->batches[i];
+        if (xform_mats(b) != v->xform_n[i] || copy_n(b) != v->batches[i].copy_count) return false;
+        const uint32_t m = kept_mols(b);
+        if (m && memcmp(v->xforms + v->xform_offset[i], batch_transforms(b), (size_t)m * 16 * sizeof(float)) != 0) return false;
+    }
     return true;
 }
 
@@ -2195,7 +2221,7 @@ static bool upload_tables(md_gpu_stream_t s, md_render_view_t v, const md_render
     }
     if (raster && !upload_sets(s, v, f)) return false;
     /* Cluster bounds: 2 float4 per cluster, then 2 uint of state each, then 2 float4 per root (a batch's set) */
-    uint32_t clusters = 0, roots = 0, iwork = 0, copy_work = 0, mol_work = 0;
+    uint32_t clusters = 0, roots = 0, iwork = 0, copy_work = 0, mol_work = 0, bbox_slots = 0;
     uint64_t cwork_all = 0;
     for (uint32_t i = 0; i < f->batch_count; ++i) {
         const md_render_batch_t* b = &f->batches[i];
@@ -2204,8 +2230,10 @@ static bool upload_tables(md_gpu_stream_t s, md_render_view_t v, const md_render
             roots += batch_sets(b);
             iwork += instance_count(b);
             cwork_all += (uint64_t)batch_clusters(b) * instance_count(b);
-            copy_work += copy_n(b) ? copy_n(b) : 1u;
-            mol_work  += (instance_count(b) / (copy_n(b) ? copy_n(b) : 1u) + 63u) & ~63u;
+            const bool grp = inst_grouped(b);
+            copy_work  += grp ? inst_groups(b) : copy_n(b) ? copy_n(b) : 1u;
+            mol_work   += (instance_count(b) / (copy_n(b) ? copy_n(b) : 1u) + 63u) & ~63u;
+            bbox_slots += grp ? inst_groups(b) : 1u;
         }
     }
     /* Words (uint) of fate_mem, each part's start a multiple of 4:
@@ -2215,20 +2243,23 @@ static bool upload_tables(md_gpu_stream_t s, md_render_view_t v, const md_render
        - the records of phase 2's clusters, a uint4 each (at most one per 64 cluster work items and one per 64 slots)
        - each copy's word, its group's prefix (copy_words each), cull_copies' records (at most one per 64 instances of
          the copies seen and one per 64 copies)
-       - the batches' bounds in a copy's space, 16 each (bound_copies) */
+       - the batches' bounds in a copy's space, 16 each (bound_copies); a grouped batch's, each group's */
     v->inst_words   = (iwork + 4u) & ~3u;
     v->copy_words   = (copy_work + 4u) & ~3u;
     v->copy_rec_cap = (iwork + 63u) / 64u + (copy_work + 63u) / 64u + 2u;
     v->slot_cap     = 64u * v->copy_rec_cap;
     v->root_rec_cap = (uint32_t)((cwork_all + 63u) / 64u + v->copy_rec_cap + 2u);
     v->copy_off     = v->inst_words + 2u * v->slot_cap + 4u * v->root_rec_cap;
+    const uint32_t bbox_off_before = v->bbox_off;
     v->bbox_off     = v->copy_off + 2u * v->copy_words + 4u * v->copy_rec_cap;
     v->total_copy_work = copy_work;
     v->total_mol_work  = mol_work;
+    v->bbox_slots      = bbox_slots;
     {
         const md_gpu_addr_t old = v->fate_mem;
-        if (!gpu_realloc(s, &v->fate_mem, &v->fate_cap, ((size_t)v->bbox_off + 16u * (size_t)f->batch_count) * 4u)) return false;
+        if (!gpu_realloc(s, &v->fate_mem, &v->fate_cap, ((size_t)v->bbox_off + 16u * (size_t)bbox_slots + 16u) * 4u)) return false;
         if (v->fate_mem != old) v->vis_ok = false;          /* the roots' ages lost: the set anew */
+        if (v->fate_mem != old || v->bbox_off != bbox_off_before) v->bbox_valid = false;
     }
     {
         size_t need = (size_t)(clusters ? clusters : 1) * 40u + (size_t)roots * 48u + 512u;
@@ -2242,7 +2273,7 @@ static bool upload_tables(md_gpu_stream_t s, md_render_view_t v, const md_render
         v->zero = md_gpu_malloc(s, MD_GPU_MEM_DEVICE, 256).gpu;
         if (!v->zero || !md_gpu_memset(s, v->zero, 0, 256)) return false;
     }
-    uint32_t work = 0, cbase = 0, cwork = 0, swork = 0, rbase = 0, iw = 0, cw = 0, mw = 0;
+    uint32_t work = 0, cbase = 0, cwork = 0, swork = 0, rbase = 0, iw = 0, cw = 0, mw = 0, bslot = 0;
     uint32_t* bowner = v->xform_owner;          /* scratch: the batches' owners of their bounds */
     if (!bounds_owners(v->r->alloc, bowner, f)) return false;
     for (uint32_t i = 0; i < f->batch_count; ++i) {
@@ -2295,12 +2326,14 @@ static bool upload_tables(md_gpu_stream_t s, md_render_view_t v, const md_render
         g->copy_work_offset    = cw;
         g->mol_work_offset     = mw;
         if (g->fate) {
-            g->copy_items    = copy_n(b) ? copy_n(b) : 1u;
-            g->mols_per_copy = instance_count(b) / g->copy_items;
-            g->copy_mode     = !copy_n(b) ? 0u : copies_composed(b) ? 1u : 2u;
-            g->bbox          = v->fate_mem + ((md_gpu_addr_t)v->bbox_off + 16u * i) * 4u;
+            const bool grp = inst_grouped(b);
+            g->copy_items    = grp ? inst_groups(b) : copy_n(b) ? copy_n(b) : 1u;
+            g->mols_per_copy = grp ? INST_GROUP : instance_count(b) / g->copy_items;
+            g->copy_mode     = grp ? 3u : !copy_n(b) ? 0u : copies_composed(b) ? 1u : 2u;
+            g->bbox          = v->fate_mem + ((md_gpu_addr_t)v->bbox_off + 16u * bslot) * 4u;
+            bslot += grp ? g->copy_items : 1u;
             cw += g->copy_items;
-            mw += (g->mols_per_copy + 63u) & ~63u;
+            mw += ((grp ? instance_count(b) : g->mols_per_copy) + 63u) & ~63u;
         }
         if (g->cluster_count && !(g->flags & F_SHARED)) rbase += batch_sets(b);
         work  += (uint32_t)batch_work(b);
@@ -3094,6 +3127,7 @@ static bool view_draw(md_gpu_stream_t s, md_render_view_t v, const md_render_fra
     change_t c = resized ? CHANGE_RASTER : compare(v, f);
     if (lists_poll(v) && v->has_raster) c = CHANGE_RASTER;     /* a raster lost entries its lists may now hold */
     const bool geometry_same = geometry_unchanged(v, f);
+    if (!geometry_same || !instance_xforms_unchanged(v, f)) v->bbox_valid = false;     /* before remember() */
     bool sets_joints = false;
     const bool sets_only     = !geometry_same && geometry_sets_only(v, f, &sets_joints);     /* before the tables are this frame's */
     const bool state_changed = v->has_raster && f->content[MD_RENDER_CONTENT_STATE] != v->last.content[MD_RENDER_CONTENT_STATE];
@@ -3352,9 +3386,14 @@ static bool view_draw(md_gpu_stream_t s, md_render_view_t v, const md_render_fra
             if (gv.root_cull) {
                 /* the copies first: each batch's instances' bound in a copy's space, each copy against it (their
                    ages), then the instances of those seen, then the clusters of the instances seen */
-                if (!md_gpu_memset(s, v->fate_mem + (md_gpu_addr_t)v->bbox_off * 4u, 0, (size_t)f->batch_count * 64u) ||
-                    !pass(s, v, r->k_bound_copies, 2, v->total_mol_work, 0) ||
-                    !pass(s, v, r->k_cull_copies, 2, v->total_copy_work, 0) || !fin(s, v, 42)) return false;
+                /* (their bounds kept while the geometry and the instance transforms are: a template's millions of
+                   instances in groups bounded once) */
+                if (!v->bbox_valid) {
+                    if (!md_gpu_memset(s, v->fate_mem + (md_gpu_addr_t)v->bbox_off * 4u, 0, (size_t)v->bbox_slots * 64u) ||
+                        !pass(s, v, r->k_bound_copies, 2, v->total_mol_work, 0)) return false;
+                    v->bbox_valid = true;
+                }
+                if (!pass(s, v, r->k_cull_copies, 2, v->total_copy_work, 0) || !fin(s, v, 42)) return false;
                 PASS_DONE("copies2");
                 if (!pass(s, v, r->k_cull_roots, 2, 0, C_GRID_COPY) || !fin(s, v, 41)) return false;
                 PASS_DONE("roots2");

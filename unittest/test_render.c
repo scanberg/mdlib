@@ -8755,6 +8755,71 @@ UTEST(render, roots_cull_as_clusters) {
    go to the compute raster as blocks, all but a few never expanded into
    elements; phase 2 has blocks (clusters occluded before, or phase 1's
    blocks with an element occluded), and every element is counted once. */
+/* Many instances (a template's molecules: groups of 64 culled whole, COPY_GROUPS) in layers that hide each other:
+   the same depths and ids as drawn without culling, the camera moving, then the instances' transforms changed in
+   place: a group outside the view brought into it (the groups' bounds kept between rasters must be made again) */
+UTEST(render, instance_groups) {
+    fix_t fx;
+    if (!f_open(&fx)) UTEST_SKIP(f_skip_reason());
+    const uint32_t W = 320, H = 240;
+    enum { NX = 16, NY = 16, NZ = 4, NL = NX * NY * NZ, NI = NL + 64 };    /* the last group's off to the side */
+    cam_t c = { .tan_half = 0.6f, .aspect = (float)W / H, .n = 0.1f };
+    float pos[4][3] = { { 0, 0, 0 }, { 0.3f, 0, 0 }, { 0, 0.3f, 0 }, { 0.3f, 0.3f, 0 } };
+    uint32_t off[2] = { 0, 4 };
+    md_render_batch_t b = {0};
+    b.key = 1; b.kind = MD_RENDER_SPHERES; b.count = 4; b.points.count = 4;
+    b.points.position = f_buf(&fx, pos, sizeof(pos));
+    b.style.spheres.radius_add = 0.3f;
+    b.cluster_offset = f_buf(&fx, off, sizeof(off));
+    b.cluster_count  = 1;
+    b.color.mode = MD_RENDER_COLOR_UNIFORM;
+    b.color.uniform = 0xFF8080FFu;
+    float* xf = malloc(sizeof(float) * 16 * NI);
+    for (int z = 0, i = 0; z < NZ; ++z) for (int y = 0; y < NY; ++y) for (int x = 0; x < NX; ++x, ++i) {
+        float* m = xf + 16 * i;
+        memset(m, 0, 64);
+        m[0] = m[5] = m[10] = m[15] = 1.0f;
+        m[12] = (x - NX / 2) * 0.7f; m[13] = (y - NY / 2) * 0.7f; m[14] = -20.0f - z * 0.7f;
+    }
+    for (int i = NL; i < NI; ++i) {
+        float* m = xf + 16 * i;
+        memset(m, 0, 64);
+        m[0] = m[5] = m[10] = m[15] = 1.0f;
+        m[12] = 200.0f + (i - NL) % 8 * 0.7f; m[13] = (i - NL) / 8 * 0.7f; m[14] = -15.0f;
+    }
+    b.transform = xf;
+    b.transform_count = NI;
+    md_render_view_t v   = md_render_view_create(fx.r, "groups");
+    md_render_view_t ref = md_render_view_create(fx.r, "no culling");
+    md_render_debug_view(ref, MD_RENDER_DEBUG_NO_OCCLUSION | MD_RENDER_DEBUG_NO_COMPUTE_RASTER, 0.0f);
+    md_render_frame_t f = frame_of(W, H, make_camera(&c), &b, 1);
+    f.jitter = MD_RENDER_JITTER_GIVEN;
+    md_render_stats_t st;
+    uint64_t occluded = 0;
+    for (int k = 0; k < 12; ++k) {
+        f.camera = make_camera(&c);
+        f.camera.view[12] = 0.4f * (float)(k / 3);
+        if (k == 8 || k == 10) {    /* the group outside brought before the others, then out again */
+            const float dx = k == 8 ? -202.0f : 202.0f;
+            for (int i = NL; i < NI; ++i) xf[16 * i + 12] += dx;
+        }
+        jitter_k(&f, k);
+        f.time = k;
+        ASSERT_TRUE(raster_stats(&fx, v, &f, &st));
+        occluded += st.occluded;
+        md_render_frame_t fr = f;
+        ASSERT_TRUE(md_render_view_draw(fx.gfx, ref, &fr, NULL));
+        int covered = 0;
+        EXPECT_EQ(0, compare_views(&fx, v, ref, W, H, &covered));
+        EXPECT_GT(covered, (int)(W * H / 8));
+    }
+    EXPECT_GT(occluded, (uint64_t)NI);
+    md_render_view_destroy(fx.gfx, ref);
+    md_render_view_destroy(fx.gfx, v);
+    free(xf);
+    f_close(&fx);
+}
+
 /* Clusters of 4 spheres small on screen (Lists.crt: 8 blocks to a group): the same depths and ids as drawn without
    culling or the compute raster, moving (phase 2's retests, the visible set) and still */
 UTEST(render, small_clusters_tiny) {

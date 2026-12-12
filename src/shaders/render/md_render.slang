@@ -299,6 +299,9 @@ struct BatchData {
     uint*   _pkpad;
 };
 static const uint COPY_NONE = 0u, COPY_COPIES = 1u, COPY_TRANSFORMS = 2u;
+// COPY_GROUPS: no copies, its instances in groups of mols_per_copy (64) each culled whole as a copy, by a bound of its
+// own (bbox + 16 each): copy c its instances [64 c, 64 c + 64)
+static const uint COPY_GROUPS = 3u;
 static const uint SM_POSITION = 1u, SM_VELOCITY = 2u, SM_RADIUS = 4u, SM_SPL_AXIS = 8u, SM_CAP_SIDE = 16u, SM_TRI_NORMAL = 32u;
 
 // A batch as the kernels and stages take it: its record's address, each field
@@ -3978,9 +3981,10 @@ void bound_copies(uint3 tid : SV_DispatchThreadID, uint gi : SV_GroupIndex) {
         uint  slot = find_batch_mol_work(a.batches, v.batch_count, i0);
         Batch b    = batch_at(a.batches, slot);
         uint  m    = i0 + gi - b.p->mol_work_offset;
+        bool  grp  = b.p->copy_mode == COPY_GROUPS;     // the group's own bound (a group of the work its 64)
         float4 lo = float4(3.0e38, 3.0e38, 3.0e38, 0.0), hi = float4(-3.0e38, -3.0e38, -3.0e38, 0.0);
         uint2  nv = uint2(0u, 0u);
-        if (b.p->bbox != nullptr && m < b.p->mols_per_copy) {
+        if (b.p->bbox != nullptr && m < (grp ? b.p->instance_count : b.p->mols_per_copy)) {
             Batch bs = b.p->copy_mode == COPY_TRANSFORMS ? b : with_inst_set(b, m);
             float4 l = bs.p->roots[3u * bs.si_ + 0u], h = bs.p->roots[3u * bs.si_ + 1u];
             if (l.x <= h.x) {
@@ -4012,7 +4016,7 @@ void bound_copies(uint3 tid : SV_DispatchThreadID, uint gi : SV_GroupIndex) {
             GroupMemoryBarrierWithGroupSync();
         }
         if (gi == 0u && b.p->bbox != nullptr && rr_n[0].y > 0u) {
-            uint* bb = b.p->bbox;
+            uint* bb = b.p->bbox + (grp ? 16u * ((i0 - b.p->mol_work_offset) / 64u) : 0u);
             float4 l = rr_lo[0], h = rr_hi[0];
             InterlockedMax(bb[0], ord_f(-l.x)); InterlockedMax(bb[1], ord_f(-l.y)); InterlockedMax(bb[2], ord_f(-l.z));
             InterlockedMax(bb[3], ord_f(l.w));
@@ -4049,7 +4053,9 @@ void cull_copies(uint3 tid : SV_DispatchThreadID, uint gi : SV_GroupIndex) {
             uint  slot = find_batch_copy_work(a.batches, v.batch_count, i);
             Batch b    = batch_at(a.batches, slot);
             uint  c    = i - b.p->copy_work_offset;
-            uint* bb   = b.p->bbox;
+            bool  grp  = b.p->copy_mode == COPY_GROUPS;
+            uint* bb   = b.p->bbox + (grp ? 16u * c : 0u);
+            uint  nm   = grp ? min(b.p->mols_per_copy, b.p->instance_count - c * b.p->mols_per_copy) : b.p->mols_per_copy;   // its instances
             uint2 nv   = uint2(bb[8], bb[9]);
             uint fate  = FATE_OUTSIDE;
             if (nv.y > 0u) {
@@ -4064,9 +4070,9 @@ void cull_copies(uint3 tid : SV_DispatchThreadID, uint gi : SV_GroupIndex) {
             uint nage = fate == FATE_SHOWN ? 0u : fate == FATE_OCCLUDED ? min(age + 1u, 15u) : 15u;
             words[i] = fate | (nage << 4);
             if (fate == FATE_SHOWN) {
-                cc = b.p->mols_per_copy;
+                cc = nm;
             } else {
-                uint all = b.count * b.p->mols_per_copy;    // elements of a copy
+                uint all = b.count * nm;                    // elements of a copy
                 bool counted = age >= v.vis_keep;           // out of the set: none of its clusters phase 1's
                 n_hid = all - min(nv.x, all);
                 n_out = counted && fate == FATE_OUTSIDE ? nv.x : 0u;
