@@ -10,6 +10,7 @@
 #include <md_mcs.h>
 #include <core/md_unit.h>
 #include <core/md_format.h>
+#include <core/md_array.h>
 
 #include <math.h>
 #include <stdio.h>
@@ -214,7 +215,14 @@ static bool ref_ok(infer_t* x, vial_node_id at) {
     return true;
 }
 
-static T volume_type(const uint32_t dims[3], bool known, vial_node_id call, md_unit_t unit, const T* from) {
+// What the checker knows of a point cloud's box, by its type's ident - 1: a volume of it on another grid is typed from
+// it, as its own volume is
+typedef struct vx_cloud_t {
+    double  len[3];     // Å, the box's lengths; 0 over a cell, known only when evaluating
+} vx_cloud_t;
+
+// sdf() and density(): a point cloud, typed as the volume it makes by default: float[nx][ny][nz], a density per Å³
+static T volume_type(infer_t* x, const uint32_t dims[3], bool known, vial_node_id call, md_unit_t unit, const T* from, const double len[3]) {
     T t = vial_type_scalar(VIAL_DT_FLOAT);
     for (int a = 0; a < 3; ++a) {
         vial_type_push_dim(&t, known ? vial_extent_static(dims[a]) : (vial_extent_t){.kind = VIAL_EXT_UNKNOWN, .id = (uint32_t)call + (uint32_t)a});
@@ -223,6 +231,50 @@ static T volume_type(const uint32_t dims[3], bool known, vial_node_id call, md_u
     t.unit = md_unit_div(unit, md_unit_pow(angstrom(), 3));
     t.stage = VIAL_STAGE_TRAJECTORY;
     t.pass = vx_pass(from);
+    t.flags |= VIAL_TYPE_POINT_CLOUD;
+    vx_cloud_t c = {{known ? len[0] : 0.0, known ? len[1] : 0.0, known ? len[2] : 0.0}};
+    md_array_push(x->clouds, c, x->alloc);
+    t.ident = (uint32_t)md_array_size(x->clouds);
+    return t;
+}
+
+bool vx_makes_point_cloud(const infer_t* x, vial_node_id call) {
+    if (!call || vx_kind(x, call) != VIAL_N_CALL) return false;
+    const vial_node_id callee = vx_child(x, call, 0);
+    if (!callee || vx_kind(x, callee) != VIAL_N_NAME) return false;
+    const vial_symbol_t* sym = vial_names_symbol(x->n, callee);
+    return sym && sym->kind == VIAL_SYM_BUILTIN && sym->builtin && vial_volume_builtin(sym->builtin->name);
+}
+
+// volume(cloud, samples=None, sigma=None): a point cloud's volume on a grid of its own, smoothed as asked; by
+// default the cloud's own grid and sigma, the volume it is wherever a float array is read. Only of a point cloud: a
+// volume is never a cloud again.
+static T call_volume(infer_t* x, vial_node_id call, const char* fname) {
+    static const vx_param_t p[] = {{"cloud", VX_KIND_WHOLE, true}, {"samples", VX_KIND_WHOLE, false}, {"sigma", VX_KIND_WHOLE, false}};
+    vial_node_id a[3] = {0};
+    if (!vx_bind(x, call, fname, p, 3, a)) return err();
+    const T* ct = type_of(x, a[0]);
+    if (vial_type_is_error(ct)) return err();
+    if (!(ct->flags & VIAL_TYPE_POINT_CLOUD) || !ct->ident || ct->ident > md_array_size(x->clouds)) {
+        vx_diag_fix(x, "E0313", a[0], NULL, "`volume` is made of a point cloud, as sdf and density give it; this is %s", vx_tstr(ct));
+        return err();
+    }
+    bool ok = true;
+    double samples = 0.0;
+    if (a[1] && !is_none(x, a[1]) && !samples_of(x, a[1], &samples)) ok = false;
+    if (!sigma_ok(x, a[2])) ok = false;
+    if (!ok) return err();
+    T t = *ct;
+    t.flags &= ~VIAL_TYPE_POINT_CLOUD;
+    t.ident = 0;
+    if (samples > 0.0) {
+        const vx_cloud_t* c = &x->clouds[ct->ident - 1];
+        uint32_t dims[3];
+        if (c->len[0] > 0.0) grid(x, call, c->len, samples, dims);
+        for (int q = 0; q < 3; ++q) {
+            t.dims[q] = c->len[0] > 0.0 ? vial_extent_static(dims[q]) : (vial_extent_t){.kind = VIAL_EXT_UNKNOWN, .id = (uint32_t)call + (uint32_t)q};
+        }
+    }
     return t;
 }
 
@@ -252,7 +304,7 @@ static T call_sdf(infer_t* x, vial_node_id call, const char* fname) {
     uint32_t dims[3];
     const double len[3] = {2.0 * ext[0], 2.0 * ext[1], 2.0 * ext[2]};
     grid(x, call, len, samples, dims);
-    return volume_type(dims, true, call, unit, type_of(x, a[1]));
+    return volume_type(x, dims, true, call, unit, type_of(x, a[1]), len);
 }
 
 static T call_density(infer_t* x, vial_node_id call, const char* fname) {
@@ -283,12 +335,13 @@ static T call_density(infer_t* x, vial_node_id call, const char* fname) {
     if (!sigma_ok(x, a[4])) ok = false;
     if (!ok) return err();
     uint32_t dims[3] = {0};
+    double len[3] = {0.0, 0.0, 0.0};
     if (box) {
-        const double len[3] = {hi[0] - lo[0], hi[1] - lo[1], hi[2] - lo[2]};
+        for (int q = 0; q < 3; ++q) len[q] = hi[q] - lo[q];
         grid(x, call, len, samples, dims);
     }
     // Over the cell: the grid of frame 0's cell, known when evaluating
-    return volume_type(dims, box, call, unit, type_of(x, a[0]));
+    return volume_type(x, dims, box, call, unit, type_of(x, a[0]), len);
 }
 
 // mcs(a, b, by='element', least=0.5): known when compiling, from the topology; evaluation chooses among symmetric
@@ -445,5 +498,6 @@ bool vx_call_volume(infer_t* x, vial_node_id call, const vial_builtin_t* b, T* o
     if (!strcmp(b->name, "mcs")) { *out = call_mcs(x, call, b->name); return true; }
     if (!strcmp(b->name, "sdf")) { *out = call_sdf(x, call, b->name); return true; }
     if (!strcmp(b->name, "density")) { *out = call_density(x, call, b->name); return true; }
+    if (!strcmp(b->name, "volume")) { *out = call_volume(x, call, b->name); return true; }
     return false;
 }

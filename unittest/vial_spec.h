@@ -224,7 +224,7 @@ static inline bool vial_spec_read_result(vial_result_t* r, const vial_expect_t* 
         s = at == SIZE_MAX ? (md_str_t){0} : md_str_substr(s, at + 5, SIZE_MAX);
     }
     // Each must start with a dtype
-    static const char* dtypes[] = {"bool", "int", "float64", "float", "str", "set", "range", "drawing", "("};
+    static const char* dtypes[] = {"bool", "int", "float64", "float", "point_cloud", "str", "set", "range", "drawing", "("};
     for (int k = 0; k < r->num_types; ++k) {
         bool ok = false;
         for (size_t i = 0; i < MD_COUNTOF(dtypes) && !ok; ++i) ok = md_str_begins_with(r->types[k], md_str_from_cstr(dtypes[i]));

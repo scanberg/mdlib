@@ -1625,6 +1625,12 @@ static T infer(infer_t* x, vial_node_id id) {
     }
     T t = infer_uncached(x, id);
     if (t.ndim > VIAL_MAX_DIMS) t = err();
+    // A point cloud stays one by name, and as sdf() and density() make it; anything else made of it is the volume it
+    // makes by default, converted one way
+    if ((t.flags & VIAL_TYPE_POINT_CLOUD) && kind_of(x, id) != VIAL_N_NAME && !vx_makes_point_cloud(x, id)) {
+        t.flags &= ~VIAL_TYPE_POINT_CLOUD;
+        t.ident = 0;
+    }
     x->out->types[(id) - x->out->base] = t;
     x->out->typed[(id) - x->out->base] = 1;
     if (x->ir) vx_emit(x, id, &t);
