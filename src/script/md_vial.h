@@ -146,7 +146,12 @@ enum {
     // A volume over the frames, float[nx][ny][nz], k fastest: a density per Å³, published with <path>/origin [3] and
     // <path>/basis [3][3] (Å, the corner of voxel [0][0][0] and one step along each index, in the volume's frame),
     // <path>/bulk (the same density over the unit cell, NaN without one) and <path>/samples (what was added: frames,
-    // times structures for an sdf)
+    // times structures for an sdf). Beside it, the points it was made from (decided 12 December), a volume over other
+    // frames, on another grid, or smoothed or weighed otherwise made from them (md_point_cloud.h, which reads them with
+    // md_point_cloud_from_attributes): <path>/points/codes U32 [n], each frame's offsets U64 [F + 1], bits U32 [4],
+    // the box origin F64 [3], axes F64 [3][3], pad F64 [3] and periodic U8 [1], the grid's dims U32 [3] and sigma F64
+    // [1], each frame's added U32 [F] and bulk F64 [F], cells F64 [F][3][3] over a cell, each point's weights F32 [n]
+    // where they have their own, and the groups STR [G] (elements) and group_weights F64 [G]
     MD_VIAL_OUTPUT_VOLUME       = 1 << 3,
     MD_VIAL_OUTPUT_SDF          = 1 << 4,   // a volume in the frame of its structures, which drawing it places (md_vial_pose_t)
     // A matrix, to be shown as one: numbers of two dimensions that both run over selections (distances between each of
@@ -349,9 +354,10 @@ size_t md_vial_eval_output_frames(const md_vial_eval_t* eval, md_str_t name, uin
 
 // An output over the trajectory, such as a histogram over the frames, computed again over chosen frames: those where
 // frames[f] is nonzero, from the per-frame values the evaluation kept, so nothing is evaluated again. What a plot
-// period shows (decided 31 October). An rdf keeps its counts per frame and is summed from them. A volume keeps nothing
-// per frame, nor does an rdf too long to keep, so its frames are read again, one after the other, with a reader of its
-// own: that takes as long as evaluating them did on one thread, and md_vial_eval_interrupt stops it (0 is returned).
+// period shows (decided 31 October). An rdf keeps its counts per frame and is summed from them; a volume is made from
+// its points (md_point_cloud_volume, as the volume is made over every frame). An rdf too long to keep has its frames
+// read again, one after the other, with a reader of its own: that takes as long as evaluating them did on one thread,
+// and md_vial_eval_interrupt stops it (0 is returned).
 // Into out as floats, NaN where missing; returns how many values it has, and writes them only when cap holds them all.
 // 0 when the run has not finished, or the output is not computed over the frames from per-frame values. Safe from any
 // thread once md_vial_eval_run has returned.

@@ -10,6 +10,8 @@
 #include <md_run.h>
 #include <md_attributes.h>
 #include <md_edr.h>
+#include <md_element.h>
+#include <md_point_cloud.h>
 #include <core/md_allocator.h>
 #include <core/md_arena_allocator.h>
 #include <core/md_array.h>
@@ -498,6 +500,47 @@ static vial_summary_t* summary_attrs(md_vial_eval_t* e, md_str_t name, const via
 
 // What places a volume and reads it: <path>/origin and /basis, Å, in the volume's frame; /bulk, in the volume's unit;
 // /samples
+// One array of a volume's points, <path>/points/<leaf>, copied in; nothing for none
+static void publish_points_array(md_vial_eval_t* e, md_str_t name, const char* leaf, md_attribute_type_t type, uint32_t rank,
+                                 const uint32_t* shape, const void* data, size_t bytes, md_unit_t unit) {
+    for (uint32_t r = 0; r < rank; ++r) if (!shape[r]) return;
+    char path[192];
+    snprintf(path, sizeof(path), "script/%.*s/points/%s", (int)name.len, name.ptr, leaf);
+    md_attribute_desc_t d = {.path = md_str_from_cstr(path), .unit = unit, .data = data, .byte_size = bytes,
+                             .format = {.type = type, .components = 1, .rank = rank}};
+    for (uint32_t r = 0; r < rank; ++r) d.format.shape[r] = shape[r];
+    md_attributes_replace(&e->attributes, &d);
+}
+
+// The points a volume was made from, as md_point_cloud_from_attributes reads them (md_point_cloud.h)
+static void publish_points(md_vial_eval_t* e, md_str_t name, const vial_volume_t* vol, md_unit_t unit) {
+    const md_point_cloud_t* pc = vial_volume_cloud(vol);
+    if (!pc) return;
+    md_unit_t length, none = md_unit_none();
+    vial_unit_name(MD_STR_LIT("angstrom"), &length);
+    const uint32_t nf = (uint32_t)pc->num_frames;
+    const uint64_t np = pc->offsets[nf];
+    const uint32_t s1 = 1, s3 = 3, s4 = 4, s33[2] = {3, 3}, snf1 = nf + 1, snp = (uint32_t)np, snf33[3] = {nf, 3, 3}, sg = pc->num_groups;
+    const uint8_t periodic = pc->box.periodic;
+    publish_points_array(e, name, "codes", MD_ATTRIBUTE_TYPE_U32, 1, &snp, pc->codes, np * sizeof(uint32_t), none);
+    publish_points_array(e, name, "offsets", MD_ATTRIBUTE_TYPE_U64, 1, &snf1, pc->offsets, (nf + 1) * sizeof(uint64_t), none);
+    publish_points_array(e, name, "bits", MD_ATTRIBUTE_TYPE_U32, 1, &s4, pc->box.bits, sizeof(pc->box.bits), none);
+    publish_points_array(e, name, "origin", MD_ATTRIBUTE_TYPE_F64, 1, &s3, pc->box.origin, sizeof(pc->box.origin), length);
+    publish_points_array(e, name, "axes", MD_ATTRIBUTE_TYPE_F64, 2, s33, pc->box.axes, sizeof(pc->box.axes), length);
+    publish_points_array(e, name, "pad", MD_ATTRIBUTE_TYPE_F64, 1, &s3, pc->box.pad, sizeof(pc->box.pad), none);
+    publish_points_array(e, name, "periodic", MD_ATTRIBUTE_TYPE_U8, 1, &s1, &periodic, 1, none);
+    publish_points_array(e, name, "dims", MD_ATTRIBUTE_TYPE_U32, 1, &s3, pc->dims, sizeof(pc->dims), none);
+    publish_points_array(e, name, "sigma", MD_ATTRIBUTE_TYPE_F64, 1, &s1, &pc->sigma, sizeof(double), length);
+    publish_points_array(e, name, "added", MD_ATTRIBUTE_TYPE_U32, 1, &nf, pc->added, nf * sizeof(uint32_t), none);
+    publish_points_array(e, name, "bulk", MD_ATTRIBUTE_TYPE_F64, 1, &nf, pc->bulk, nf * sizeof(double), unit);
+    if (pc->cells) publish_points_array(e, name, "cells", MD_ATTRIBUTE_TYPE_F64, 3, snf33, pc->cells, (size_t)nf * 9 * sizeof(double), length);
+    if (pc->weights) publish_points_array(e, name, "weights", MD_ATTRIBUTE_TYPE_F32, 1, &snp, pc->weights, np * sizeof(float), none);
+    publish_points_array(e, name, "group_weights", MD_ATTRIBUTE_TYPE_F64, 1, &sg, pc->group_weights, sg * sizeof(double), none);
+    md_str_t groups[MD_POINT_CLOUD_MAX_GROUPS];
+    for (uint32_t g = 0; g < sg; ++g) groups[g] = vol->group_of ? md_atomic_number_symbol(vol->group_z[g]) : MD_STR_LIT("");
+    publish_points_array(e, name, "groups", MD_ATTRIBUTE_TYPE_STR, 1, &sg, groups, sg * sizeof(md_str_t), none);
+}
+
 static void publish_volume(md_vial_eval_t* e, md_str_t name, const vial_volume_t* vol, md_unit_t unit) {
     md_unit_t length;
     vial_unit_name(MD_STR_LIT("angstrom"), &length);
@@ -519,6 +562,7 @@ static void publish_volume(md_vial_eval_t* e, md_str_t name, const vial_volume_t
         case 3: dst[0] = (double)vol->added; break;
         }
     }
+    publish_points(e, name, vol, unit);
 }
 
 static void publish(md_vial_eval_t* e) {
@@ -883,6 +927,10 @@ size_t md_vial_eval_aggregate(const md_vial_eval_t* e, md_str_t name, const uint
         if (!out || cap < nv) return nv;
         // An rdf whose counts are kept per frame is summed from them, and nothing is read again
         if (vial_rdf_over(vial_accum_rdf(acc), frames, out)) return nv;
+        // A volume is made from its points
+        const vial_volume_t* vol = vial_accum_volume(acc);
+        const md_point_cloud_t* pc = vol ? vial_volume_cloud(vol) : NULL;
+        if (pc) return md_point_cloud_volume(out, cap, NULL, pc, &(md_point_cloud_volume_desc_t){.frames = frames}) == nv ? nv : 0;
         md_allocator_i* arena = md_arena_allocator_create(md_get_heap_allocator(), MD_MEGABYTES(1));
         hover_frames_t h = {.sys = e->sys, .run = e->run, .times = e->times, .num_frames = e->num_frames, .alloc = arena, .state = {.alloc = arena}};
         md_system_state_init(&h.state, e->sys->atom.count);

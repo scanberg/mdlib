@@ -48,6 +48,7 @@ set (SRC_FILES
     test_match.c
     test_smiles_write.c
     test_mcs.c
+    test_point_cloud.c
     test_ring.c
     test_lipid.c
     test_monomer.c
