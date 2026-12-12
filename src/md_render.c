@@ -3157,6 +3157,36 @@ static void record_stats(md_gpu_stream_t s, md_render_view_t v, const md_render_
     memcpy(v->stats[best].caps, v->list_cap, sizeof(v->list_cap));
 }
 
+void md_render_view_set_resident_budget(md_render_view_t v, uint64_t elements) {
+    if (v) v->res_budget = elements;
+}
+
+bool md_render_view_residents(md_render_view_t v, md_render_resident_t* out, uint32_t cap, uint32_t* out_count, uint32_t* out_raster) {
+    if (!v) return false;
+    int best = -1;
+    for (uint32_t i = 0; i < STAT_SLOTS; ++i) {
+        if (!v->stats[i].res || v->stats[i].raster <= v->res_returned) continue;     /* (returned as stats or not)*/
+        if (!md_gpu_sync_is_complete(v->stats[i].sync)) continue;
+        if (best < 0 || v->stats[i].raster > v->stats[best].raster) best = (int)i;
+    }
+    if (best < 0) return false;
+    const uint32_t* h = (const uint32_t*)v->stats[best].res_host.cpu;
+    const uint32_t  n = h[1] < MD_RENDER_RESIDENT_CAP ? h[1] : MD_RENDER_RESIDENT_CAP;
+    uint32_t m = 0;
+    for (uint32_t j = 0; j < n && m < cap && out; ++j) {
+        const uint32_t slot = h[4u + 2u * j], word = h[5u + 2u * j];
+        if (slot >= v->stats[best].res_nkeys) continue;
+        out[m].key      = v->stats[best].res_keys[slot];
+        out[m].instance = word;
+        out[m].px       = 0.0f;
+        ++m;
+    }
+    if (out_count) *out_count = m;
+    if (out_raster) *out_raster = v->stats[best].raster;
+    v->res_returned = v->stats[best].raster;
+    return true;
+}
+
 bool md_render_view_stats(md_render_view_t v, md_render_stats_t* out) {
     if (!v || !out) return false;
     int best = -1;
