@@ -55,7 +55,7 @@ typedef struct gpu_compose_args_t {
 } gpu_compose_args_t;
 _Static_assert(sizeof(gpu_compose_args_t) == 928, "Args mirror");
 
-enum { AO_LEVELS = 6, VOL_STRIDE = 37, SLICE_STRIDE = 14, BLOCK = 8 };   /* md_compose.slang's */
+enum { AO_LEVELS = 6, VOL_STRIDE = 39, SLICE_STRIDE = 14, BLOCK = 8 };   /* md_compose.slang's */
 
 struct md_compose {
     md_gpu_device_t  dev;
@@ -287,8 +287,9 @@ bool md_compose(md_gpu_stream_t s, md_compose_ctx_t c, md_render_view_t view, co
         const md_compose_volume_t* vol = &d->volumes[v];
         const md_gpu_texture_desc_t* fd = vol->field ? md_gpu_texture_desc(vol->field) : NULL;
         if (!fd || fd->type != MD_GPU_TEX_3D || !(fd->usage & MD_GPU_TEX_SAMPLED) ||
-            (fd->format != MD_GPU_FORMAT_R32_FLOAT && fd->format != MD_GPU_FORMAT_R16_FLOAT)) {
-            MD_LOG_ERROR("md_compose: volume %u's field is to be a SAMPLED 3D texture of R32_FLOAT or R16_FLOAT", v);
+            (fd->format != MD_GPU_FORMAT_R32_FLOAT && fd->format != MD_GPU_FORMAT_R16_FLOAT &&
+             fd->format != MD_GPU_FORMAT_RGBA32_FLOAT && fd->format != MD_GPU_FORMAT_RGBA16_FLOAT)) {
+            MD_LOG_ERROR("md_compose: volume %u's field is to be a SAMPLED 3D texture of R32_FLOAT, R16_FLOAT, RGBA32_FLOAT or RGBA16_FLOAT", v);
             return false;
         }
         if (!vol_tex_ok(vol->transfer, MD_GPU_TEX_2D, MD_GPU_FORMAT_RGBA8_UNORM, MD_GPU_FORMAT_RGBA8_UNORM) ||
@@ -346,6 +347,20 @@ bool md_compose(md_gpu_stream_t s, md_compose_ctx_t c, md_render_view_t view, co
             const md_gpu_texture_desc_t* gd = md_gpu_texture_desc(vol->color_field);
             r[35] = f4((float)gd->width, (float)gd->height, (float)gd->depth_or_layers, 0.0f);
         }
+        /* its channels mixed, r of a field of one; and the volume before it whose sample along the ray is its own too:
+           of the same field, place, clip box and planes, it meets the ray where this one does */
+        const bool mixed = vol->mix[0] != 0.0f || vol->mix[1] != 0.0f || vol->mix[2] != 0.0f || vol->mix[3] != 0.0f;
+        r[37] = mixed ? f4(vol->mix[0], vol->mix[1], vol->mix[2], vol->mix[3]) : f4(1.0f, 0.0f, 0.0f, 0.0f);
+        uint32_t share = v;
+        for (uint32_t u = 0; u < v && share == v; ++u) {
+            const md_compose_volume_t* o = &d->volumes[u];
+            if (o->field == vol->field && md_memcmp(o->model, vol->model, sizeof(vol->model)) == 0 &&
+                md_memcmp(o->clip_min, vol->clip_min, sizeof(vol->clip_min)) == 0 && md_memcmp(o->clip_max, vol->clip_max, sizeof(vol->clip_max)) == 0 &&
+                o->plane_count == vol->plane_count && md_memcmp(o->planes, vol->planes, vol->plane_count * sizeof(vol->planes[0])) == 0) {
+                share = u;
+            }
+        }
+        r[38] = f4((float)share, 0.0f, 0.0f, 0.0f);
         a.vf[v] = md_gpu_texture_sampled(vol->field);
         if (vol->transfer)     a.vt[v] = md_gpu_texture_sampled(vol->transfer);
         if (cvol)              a.vc[v] = md_gpu_texture_sampled(vol->color_volume);

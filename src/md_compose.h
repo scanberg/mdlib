@@ -170,7 +170,13 @@ typedef struct md_compose_shading_t {
 
 typedef struct md_compose_volume_t {
     md_gpu_texture_t field;        /* 3D, R32_FLOAT or R16_FLOAT, SAMPLED: values at
-                                      the voxels' centres, filtered trilinearly      */
+                                      the voxels' centres, filtered trilinearly; or
+                                      RGBA32_FLOAT or RGBA16_FLOAT, several channels,
+                                      mixed into the value by mix                    */
+    float    mix[4];               /* the value: mix . (r, g, b, a), a channel 1 in
+                                      its place, A less B 1 and -1; all 0: r. Volumes
+                                      of one field, model, clip box and planes are
+                                      sampled once a step along the ray, together   */
     float    model[16];            /* its texture space [0, 1]^3 to the world
                                       (column-major)                                 */
     float    clip_min[3];          /* the box drawn, in texture space: 0 and 1 all */

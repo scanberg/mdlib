@@ -47,7 +47,7 @@ struct Args {
     float4* vols;               // the volumes' records, VOL_STRIDE float4 each (md_compose.c's vol_record)
     uint   vol_count;
     uint   frame;               // seeds the emission's jitter
-    DescriptorHandle<Texture3D<float>>    vf0, vf1, vf2, vf3;   // the volumes' fields
+    DescriptorHandle<Texture3D<float4>>   vf0, vf1, vf2, vf3;   // the volumes' fields: one channel, or several mixed (record 37)
     DescriptorHandle<Texture2D<float4>>   vt0, vt1, vt2, vt3;   // and transfer functions
     DescriptorHandle<SamplerState>        trilinear;            // clamp to edge
     DescriptorHandle<Texture3D<float4>>   vc0, vc1, vc2, vc3;   // colour volumes
@@ -898,9 +898,12 @@ Lit shade(Args a, float3 color, float3 V, float3 N, float ao, float sh) {
 //   32..34 world to view (columns), for the normals
 //   35     the colour field's voxels per axis
 //   36     its blocks (vol_blocks) per axis, w: the first one's index in blocks
+//   37     its field's channels mixed into its value: (1, 0, 0, 0) of a field of one
+//   38     x: the volume whose field it samples along the ray (itself, or one before it of the same field, place, clip
+//          box and planes, which meets the ray where it does: its sample is this one's too)
 //   7.z    the transfer function's texels, w: the first one's index in tf
 
-static const uint  VOL_STRIDE       = 37u;
+static const uint  VOL_STRIDE       = 39u;
 static const uint  BLOCK            = 8u;      // voxels per block side (vol_blocks)
 static const uint  MAX_VOL          = 4u;
 static const uint  MAX_ISO          = 8u;
@@ -911,7 +914,8 @@ static const float T_FAR            = 1.0e30;
 
 float4 vrec(Args a, uint v, uint i) { return a.vols[v * VOL_STRIDE + i]; }
 
-float vol_field(Args a, uint v, float3 p) {
+// A volume's field's channels at p, as they are (a field of one channel: r, then 0, 0, 1)
+float4 vol_raw(Args a, uint v, float3 p) {
     switch (v) {
     case 0u: return a.vf0.SampleLevel(a.trilinear, p, 0.0);
     case 1u: return a.vf1.SampleLevel(a.trilinear, p, 0.0);
@@ -919,6 +923,11 @@ float vol_field(Args a, uint v, float3 p) {
     default: return a.vf3.SampleLevel(a.trilinear, p, 0.0);
     }
 }
+
+// Its value of them: its mix
+float vol_mix(Args a, uint v, float4 raw) { return dot(vrec(a, v, 37u), raw); }
+
+float vol_field(Args a, uint v, float3 p) { return vol_mix(a, v, vol_raw(a, v, p)); }
 
 float4 vol_color(Args a, uint v, float3 p) {
     switch (v) {
@@ -958,12 +967,14 @@ float4 vol_normals(Args a, uint v, float3 p) {
 }
 
 float vol_load(Args a, uint v, int3 q) {
+    float4 raw;
     switch (v) {
-    case 0u: return a.vf0.Load(int4(q, 0));
-    case 1u: return a.vf1.Load(int4(q, 0));
-    case 2u: return a.vf2.Load(int4(q, 0));
-    default: return a.vf3.Load(int4(q, 0));
+    case 0u: raw = a.vf0.Load(int4(q, 0)); break;
+    case 1u: raw = a.vf1.Load(int4(q, 0)); break;
+    case 2u: raw = a.vf2.Load(int4(q, 0)); break;
+    default: raw = a.vf3.Load(int4(q, 0)); break;
     }
+    return vol_mix(a, v, raw);
 }
 
 float transfer_alpha(Args a, uint v, int k) {
@@ -1487,6 +1498,10 @@ void compose_body<let RICH : bool>(uint3 tid) {
             float ht[MAX_HITS];
             uint  he[MAX_HITS];
             uint  nh = 0u;
+            // The field at the step's end of each volume that samples its own: the volumes after it of the same
+            // field and box mix theirs out of it (record 38), a fetch for them all
+            float4 raw_b[MAX_VOL];
+            uint   have_b = 0u;
             for (uint v = 0u; v < nv; ++v) {
                 if (vr[v].x >= vr[v].y || vr[v].y < ta || vr[v].x > tb || (state & (0x100u << v)) != 0u) continue;
                 float ua = max(ta, vr[v].x), ub = min(tb, vr[v].y);
@@ -1499,7 +1514,16 @@ void compose_body<let RICH : bool>(uint3 tid) {
                     fprev[v] = vol_field(a, v, vo[v] + vd[v] * ua);
                 }
                 stale &= ~(1u << v);
-                float fb = vol_field(a, v, vo[v] + vd[v] * ub);
+                uint  sv = min(uint(vrec(a, v, 38u).x), v);
+                float4 rb;
+                if (sv != v && (have_b & (1u << sv)) != 0u) {
+                    rb = raw_b[sv];
+                } else {
+                    rb = vol_raw(a, v, vo[v] + vd[v] * ub);
+                    raw_b[v] = rb;
+                    have_b |= 1u << v;
+                }
+                float fb = vol_mix(a, v, rb);
                 uint  ni = uint(vrec(a, v, 7u).x);
                 for (uint i = 0u; i < ni; ++i) {
                     float iv = iso_value(a, v, i);

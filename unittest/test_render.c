@@ -4221,6 +4221,114 @@ UTEST(render, compose_two_volumes) {
     f_close(&fx);
 }
 
+/* A field of several channels: two volumes of one RGBA32F texture, a channel each by their mixes, sampled once a step
+   along the ray together (one field, place and box), draw what the two of R32F textures of their own do; a channel
+   mixed by 2 that holds half the distance draws what the distance does */
+static md_gpu_texture_t f_tex3d_rgba(fix_t* fx, uint32_t n, const float* v) {
+    md_gpu_texture_desc_t td = {0};
+    td.type = MD_GPU_TEX_3D; td.usage = MD_GPU_TEX_SAMPLED; td.width = td.height = td.depth_or_layers = n;
+    td.format = MD_GPU_FORMAT_RGBA32_FLOAT; td.label = "volume rgba";
+    md_gpu_texture_t t = md_gpu_texture_create(fx->gfx, &td);
+    md_gpu_tex_region_t r = {0};
+    if (t && !md_gpu_upload_texture(fx->gfx, t, &r, v, (size_t)n * n * n * 16)) return 0;
+    return t;
+}
+
+UTEST(render, compose_channel_volumes) {
+    fix_t fx;
+    if (!f_open(&fx)) UTEST_SKIP(f_skip_reason());
+    const uint32_t W = 128, H = 96, P = W * H, N = 48;
+    md_compose_ctx_t cx = md_compose_create(fx.dev);
+    ASSERT_TRUE(cx != NULL);
+    md_gpu_texture_t out = f_tex(&fx, MD_GPU_FORMAT_RGBA16_FLOAT, MD_GPU_TEX_STORAGE, W, H, "compose");
+    uint16_t* px[3] = { malloc(P * 8), malloc(P * 8), malloc(P * 8) };
+    /* channel 0: the distance from (0.5, 0.5, 0.5) in texture space; 1: from a point off it; 2: half the first */
+    float* f0 = malloc(N * N * N * 4);
+    float* f1 = malloc(N * N * N * 4);
+    float* f4 = malloc(N * N * N * 16);
+    for (uint32_t z = 0; z < N; ++z) for (uint32_t y = 0; y < N; ++y) for (uint32_t x = 0; x < N; ++x) {
+        const double u[3] = { (x + 0.5) / N - 0.5, (y + 0.5) / N - 0.5, (z + 0.5) / N - 0.5 };
+        const double w[3] = { u[0] - 0.2, u[1] + 0.15, u[2] - 0.1 };
+        const size_t i = ((size_t)z * N + y) * N + x;
+        f0[i] = (float)(4.0 * sqrt(dot3(u, u)));
+        f1[i] = (float)(4.0 * sqrt(dot3(w, w)));
+        f4[4 * i + 0] = f0[i];
+        f4[4 * i + 1] = f1[i];
+        f4[4 * i + 2] = 0.5f * f0[i];
+        f4[4 * i + 3] = 0.0f;
+    }
+    md_gpu_texture_t t0 = f_tex3d(&fx, N, f0), t1 = f_tex3d(&fx, N, f1), t4 = f_tex3d_rgba(&fx, N, f4);
+    ASSERT_TRUE(t0 && t1 && t4);
+    const float col[2][3] = { { 0.9f, 0.5f, 0.2f }, { 0.2f, 0.4f, 0.9f } };
+    const float rads[2] = { 1.0f, 1.3f };
+    cam_t c = { .tan_half = 0.25f, .aspect = (float)W / H, .n = 0.1f };
+    md_render_camera_t cam = make_camera(&c);
+    md_render_frame_t f = frame_of(W, H, cam, NULL, 0);
+    ASSERT_TRUE(md_render_view_draw(fx.gfx, fx.view, &f, NULL));
+    /* 0: two textures; 1: one, two channels; 2: one volume, the third channel times 2, against the first texture alone */
+    for (int run = 0; run < 3; ++run) {
+        md_compose_volume_t v[2];
+        memset(v, 0, sizeof(v));
+        const int nvol = run == 2 ? 1 : 2;
+        for (int k = 0; k < nvol; ++k) {
+            vol_model(v[k].model);
+            v[k].clip_max[0] = v[k].clip_max[1] = v[k].clip_max[2] = 1.0f;
+            v[k].iso_count = 1; v[k].iso_values[0] = rads[k];
+            for (int i = 0; i < 3; ++i) v[k].iso_colors[0][i] = col[k][i];
+            v[k].iso_colors[0][3] = 1.0f;
+            if (run == 0) v[k].field = k == 0 ? t0 : t1;
+            else if (run == 1) { v[k].field = t4; v[k].mix[k] = 1.0f; }
+            else { v[k].field = t4; v[k].mix[2] = 2.0f; }
+        }
+        md_compose_desc_t d = {0};
+        d.camera = cam; d.target = out; d.volumes = v; d.volume_count = (uint32_t)nvol;
+        md_compose_shading_t* sh = &d.shading;
+        sh->mode = MD_COMPOSE_SHADING_PBR; sh->linear_colors = true;
+        sh->light_dir[0] = 0.4f; sh->light_dir[1] = 0.6f; sh->light_dir[2] = 0.7f; sh->light_strength = 1.0f;
+        for (int i = 0; i < 3; ++i) { sh->dir_radiance[i] = 2.7f; sh->sky_radiance[i] = 0.59f; sh->ground_radiance[i] = 0.49f; }
+        sh->roughness = 0.4f; sh->f0 = 0.04f;
+        ASSERT_TRUE(md_compose(fx.gfx, cx, fx.view, &d));
+        ASSERT_TRUE(f_read(&fx, out, px[run], P * 8));
+    }
+    /* run 2 against the first texture alone */
+    {
+        md_compose_volume_t v1;
+        memset(&v1, 0, sizeof(v1));
+        vol_model(v1.model);
+        v1.clip_max[0] = v1.clip_max[1] = v1.clip_max[2] = 1.0f;
+        v1.iso_count = 1; v1.iso_values[0] = rads[0];
+        for (int i = 0; i < 3; ++i) v1.iso_colors[0][i] = col[0][i];
+        v1.iso_colors[0][3] = 1.0f;
+        v1.field = t0;
+        md_compose_desc_t d = {0};
+        d.camera = cam; d.target = out; d.volumes = &v1; d.volume_count = 1;
+        md_compose_shading_t* sh = &d.shading;
+        sh->mode = MD_COMPOSE_SHADING_PBR; sh->linear_colors = true;
+        sh->light_dir[0] = 0.4f; sh->light_dir[1] = 0.6f; sh->light_dir[2] = 0.7f; sh->light_strength = 1.0f;
+        for (int i = 0; i < 3; ++i) { sh->dir_radiance[i] = 2.7f; sh->sky_radiance[i] = 0.59f; sh->ground_radiance[i] = 0.49f; }
+        sh->roughness = 0.4f; sh->f0 = 0.04f;
+        ASSERT_TRUE(md_compose(fx.gfx, cx, fx.view, &d));
+    }
+    uint16_t* alone = malloc(P * 8);
+    ASSERT_TRUE(f_read(&fx, out, alone, P * 8));
+    double worst01 = 0, worst2 = 0;
+    int covered = 0;
+    for (size_t i = 0; i < (size_t)P * 4; ++i) {
+        worst01 = fmax(worst01, fabs(half_bits_to_float(px[0][i]) - half_bits_to_float(px[1][i])));
+        worst2  = fmax(worst2,  fabs(half_bits_to_float(px[2][i]) - half_bits_to_float(alone[i])));
+        if (i % 4 == 3 && half_bits_to_float(px[1][i]) > 0.5) covered++;
+    }
+    printf("    two textures against two channels: %.5f off at most; a channel mixed by 2: %.5f; %d pixels covered\n", worst01, worst2, covered);
+    EXPECT_LT(worst01, 2e-3);
+    EXPECT_LT(worst2, 2e-3);
+    EXPECT_GT(covered, 1000);
+    md_gpu_texture_destroy(t0); md_gpu_texture_destroy(t1); md_gpu_texture_destroy(t4);
+    free(f0); free(f1); free(f4); free(alone);
+    for (int k = 0; k < 3; ++k) free(px[k]);
+    md_compose_destroy(cx);
+    f_close(&fx);
+}
+
 UTEST(render, compose_volume_coloring) {
     fix_t fx;
     if (!f_open(&fx)) UTEST_SKIP(f_skip_reason());
