@@ -20,6 +20,8 @@
 
 #include "vial_test_systems.h"
 #include <core/md_pair_frames.h>
+#include <core/md_hash.h>
+#include <md_point_cloud.h>
 
 // Phase 3: the array IR. Lowering, the passes and the interpreter are tested here; the reference's examples are in
 // test_vial_spec.c.
@@ -4297,6 +4299,61 @@ UTEST(vial_ir, volumes) {
         for (size_t i = 0; i < nv; ++i) osum += over[i];
         EXPECT_GT(osum, 0.0);
         EXPECT_NE(osum, stot);
+
+        // The points the volumes were made from (decided 12 December): published, and the volume made from them as
+        // published is the volume, bit for bit, whichever the number of threads
+        md_point_cloud_t pc;
+        ASSERT_TRUE(md_point_cloud_from_attributes(&pc, at, "script/s"));
+        EXPECT_EQ(nf, pc.num_frames);
+        EXPECT_EQ(48u, pc.dims[0]);
+        EXPECT_EQ(1u, pc.num_groups);                   // every O
+        EXPECT_EQ(0u, pc.box.bits[3]);                  // 11:11:10
+        EXPECT_TRUE(pc.weights == NULL);
+        EXPECT_GT(pc.offsets[nf], (uint64_t)nf);
+        for (int64_t f = 0; f < nf; ++f) EXPECT_EQ(4u, pc.added[f]);
+        float* made = md_alloc(alloc, nv * sizeof(float));
+        md_point_cloud_grid_t grid;
+        ASSERT_EQ(nv, md_point_cloud_volume(made, nv, &grid, &pc, NULL));
+        EXPECT_EQ(0, memcmp(made, asd->data, nv * sizeof(float)));
+        EXPECT_EQ(4.0 * nf, (double)grid.added);
+        // Over chosen frames, as md_vial_eval_aggregate makes it: from the points
+        ASSERT_EQ(nv, md_vial_eval_aggregate(e, MD_STR_LIT("s"), one, over, nv));
+        ASSERT_EQ(nv, md_point_cloud_volume(made, nv, NULL, &pc, &(md_point_cloud_volume_desc_t){.frames = one}));
+        EXPECT_EQ(0, memcmp(made, over, nv * sizeof(float)));
+        ASSERT_EQ(nv, md_vial_eval_aggregate(e, MD_STR_LIT("s"), all, over, nv));
+        EXPECT_EQ(0, memcmp(over, asd->data, nv * sizeof(float)));
+        static uint64_t codes_hash, volume_hash;
+        const uint64_t ch = md_hash64(pc.codes, (size_t)pc.offsets[nf] * sizeof(uint32_t), 0);
+        const uint64_t vh = md_hash64(asd->data, nv * sizeof(float), 0);
+        if (threads == 1) { codes_hash = ch; volume_hash = vh; }
+        else { EXPECT_EQ(codes_hash, ch); EXPECT_EQ(volume_hash, vh); }
+        // Weights of numbers: each point keeps its own
+        md_point_cloud_t pw;
+        ASSERT_TRUE(md_point_cloud_from_attributes(&pw, at, "script/sw"));
+        EXPECT_TRUE(pw.weights != NULL);
+        // weights='mass' over the CAs: one group, of carbon, weighing its mass; the points keep no weights
+        md_point_cloud_t pm;
+        ASSERT_TRUE(md_point_cloud_from_attributes(&pm, at, "script/dm"));
+        EXPECT_EQ(1u, pm.num_groups);
+        EXPECT_TRUE(pm.weights == NULL);
+        EXPECT_NEAR(12.011, pm.group_weights[0], 1e-2);
+        EXPECT_TRUE(pm.box.periodic);
+        EXPECT_TRUE(pm.cells != NULL);
+        // Every particle: in groups by element; a group weighed twice is twice the volume
+        md_point_cloud_t pd;
+        ASSERT_TRUE(md_point_cloud_from_attributes(&pd, at, "script/d"));
+        EXPECT_GT(pd.num_groups, 2u);
+        const size_t nd = 56 * 56 * 56;
+        float* d1 = md_alloc(alloc, nd * sizeof(float));
+        float* d2 = md_alloc(alloc, nd * sizeof(float));
+        double twice[MD_POINT_CLOUD_MAX_GROUPS];
+        for (uint32_t g = 0; g < pd.num_groups; ++g) twice[g] = 2.0 * pd.group_weights[g];
+        ASSERT_EQ(nd, md_point_cloud_volume(d1, nd, NULL, &pd, NULL));
+        EXPECT_EQ(0, memcmp(d1, ad->data, nd * sizeof(float)));
+        ASSERT_EQ(nd, md_point_cloud_volume(d2, nd, NULL, &pd, &(md_point_cloud_volume_desc_t){.group_weights = twice}));
+        double s1 = 0, s2 = 0;
+        for (size_t i = 0; i < nd; ++i) { s1 += d1[i]; s2 += d2[i]; }
+        EXPECT_NEAR(2.0 * s1, s2, 1e-6 * s2);
         md_vial_eval_free(e);
     }
 

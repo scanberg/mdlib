@@ -194,51 +194,6 @@ static bool box_of(const vial_val_t* v, double lo[3], double hi[3]) {
 // ### SUMS ###
 
 // An integer added from any thread: two's complement, so a negative share (a charge) adds as it should
-static inline void add_share(int64_t* p, int64_t v) {
-    md_atomic_fetch_add64((volatile uint64_t*)p, (uint64_t)v);
-}
-
-// w spread over the eight voxels around grid position g (voxel centres at whole numbers), by distance; corners outside
-// the grid are dropped, or wrapped when it is periodic
-static inline void deposit(int64_t* sum, const uint32_t dims[3], double gx, double gy, double gz, float w, bool periodic) {
-    const double g[3] = {gx, gy, gz};
-    int64_t i0[3];
-    double f[3];
-    for (int a = 0; a < 3; ++a) {
-        const double fl = floor(g[a]);
-        i0[a] = (int64_t)fl;
-        f[a] = g[a] - fl;
-    }
-    for (int dx = 0; dx < 2; ++dx) {
-        int64_t ix = i0[0] + dx;
-        if (periodic) ix = ((ix % dims[0]) + dims[0]) % dims[0];
-        else if (ix < 0 || ix >= dims[0]) continue;
-        const double wx = dx ? f[0] : 1.0 - f[0];
-        for (int dy = 0; dy < 2; ++dy) {
-            int64_t iy = i0[1] + dy;
-            if (periodic) iy = ((iy % dims[1]) + dims[1]) % dims[1];
-            else if (iy < 0 || iy >= dims[1]) continue;
-            const double wy = dy ? f[1] : 1.0 - f[1];
-            for (int dz = 0; dz < 2; ++dz) {
-                int64_t iz = i0[2] + dz;
-                if (periodic) iz = ((iz % dims[2]) + dims[2]) % dims[2];
-                else if (iz < 0 || iz >= dims[2]) continue;
-                const double wz = dz ? f[2] : 1.0 - f[2];
-                const int64_t c = (int64_t)llround((double)w * wx * wy * wz * VIAL_VOLUME_ONE);
-                if (c) add_share(&sum[((size_t)ix * dims[1] + (size_t)iy) * dims[2] + (size_t)iz], c);
-            }
-        }
-    }
-}
-
-static double voxel_volume(const vial_volume_t* vol) {
-    const double* a = vol->basis[0];
-    const double* b = vol->basis[1];
-    const double* c = vol->basis[2];
-    const double d = a[0] * (b[1] * c[2] - b[2] * c[1]) - a[1] * (b[0] * c[2] - b[2] * c[0]) + a[2] * (b[0] * c[1] - b[1] * c[0]);
-    return fabs(d);
-}
-
 static bool has_cell(const md_unitcell_t* cell) {
     return (md_unitcell_flags(cell) & (MD_UNITCELL_ORTHO | MD_UNITCELL_TRICLINIC)) != 0;
 }
@@ -336,6 +291,76 @@ static bool sdf_structures(vial_kctx_t* k, vial_volume_t* vol, const vial_val_t*
     return true;
 }
 
+// One frame's points, as it added them: written once, by the thread that added the frame
+typedef struct vial_volume_frame_t {
+    md_array(uint32_t)  codes;
+    md_array(float)     weights;        // with VIAL_WEIGH_POINTS
+    uint32_t            added;
+    double              bulk;           // the target's weight over the cell's volume, NaN without a cell
+    double              cell[9];        // over a cell: the frame's
+    bool                set;            // the frame was added
+} vial_volume_frame_t;
+
+// The groups of a volume's points, and how they weigh. A target that is a set is grouped by element, or by element and
+// mass with weights='mass' (each group weighing its mass), over the set's particles when the set is known before the
+// frames, else over the system's; at most 256 groups, else one. weights= of numbers, known only per frame, and
+// weights='mass' in one group, weigh each point.
+static bool volume_groups(vial_kctx_t* k, vial_volume_t* vol, const vial_args_t* a, bool sdf, md_allocator_i* alloc) {
+    const md_system_t* sys = k->in ? k->in->msys : NULL;
+    const int ti = vial_arg_index(a, sdf ? "target" : "points", sdf ? 1 : 0);
+    const int wi = vial_arg_index(a, "weights", sdf ? 5 : 3);
+    // By the arguments' types: their values are there only when known before the frames
+    const vial_ir_t* ir = k->in ? k->in->ir : NULL;
+    const vial_ssa_t ws = wi >= 0 && ir && k->op ? ir->args[k->op->arg_beg + (uint32_t)wi] : 0;
+    const uint8_t wdt = ws ? ir->values[ws].type.dtype : VIAL_DT_NONE;
+    const bool mass = wdt == VIAL_DT_STR;                       // weights='mass'
+    const bool numbers = wdt != VIAL_DT_NONE && !mass;          // a number per point, at each frame
+    vol->num_groups = 1;
+    vol->group_weights[0] = 1.0;
+    vol->group_of = NULL;
+    vol->weigh = (numbers || mass) ? VIAL_WEIGH_POINTS : VIAL_WEIGH_GROUPS;
+    const vial_ssa_t ts = ti >= 0 && ir && k->op ? ir->args[k->op->arg_beg + (uint32_t)ti] : 0;
+    if (!sys || !ts || ir->values[ts].type.dtype != VIAL_DT_SET || !sys->atom.count) return true;
+    // The particles the target may hold
+    const vial_val_t* tv = a->v[ti];
+    const uint32_t* items = NULL;
+    size_t count = sys->atom.count;
+    if (tv && tv->dtype == VIAL_DT_SET && tv->sets && tv->sets->count == 1) {
+        items = vial_sets_items(tv->sets, 0);
+        count = vial_sets_size(tv->sets, 0);
+    }
+    uint8_t* group_of = md_alloc(alloc, sys->atom.count);
+    if (!group_of) return vial_rt_fail(k, "R0105", "a volume's groups do not fit in memory");
+    md_memset(group_of, 0, sys->atom.count);
+    uint32_t ng = 0;
+    for (size_t i = 0; i < count; ++i) {
+        const uint32_t p = items ? items[i] : (uint32_t)i;
+        if (p >= sys->atom.count) continue;
+        const md_atomic_number_t z = md_atom_atomic_number(&sys->atom, p);
+        const double m = mass ? md_atom_mass(&sys->atom, p) : 1.0;
+        uint32_t g = 0;
+        while (g < ng && !(vol->group_z[g] == z && vol->group_weights[g] == m)) ++g;
+        if (g == ng) {
+            if (ng == MD_POINT_CLOUD_MAX_GROUPS) {     // too many: one group
+                md_free(alloc, group_of, sys->atom.count);
+                vol->group_z[0] = 0;
+                vol->group_weights[0] = 1.0;
+                return true;
+            }
+            vol->group_z[ng] = (uint8_t)z;
+            vol->group_weights[ng] = m;
+            ng += 1;
+        }
+        group_of[p] = (uint8_t)g;
+    }
+    if (!ng) { md_free(alloc, group_of, sys->atom.count); vol->group_weights[0] = 1.0; return true; }
+    vol->num_groups = ng;
+    vol->group_of = group_of;
+    vol->sys_atoms = sys->atom.count;
+    if (mass) vol->weigh = VIAL_WEIGH_GROUPS;
+    return true;
+}
+
 bool vial_volume_begin(vial_kctx_t* k, vial_volume_t* vol, const char* name, const vial_val_t* const* args, const md_str_t* names,
                        uint32_t n, const vial_frame_t* first, bool add, md_allocator_i* alloc) {
     memset(vol, 0, sizeof(*vol));
@@ -390,41 +415,86 @@ bool vial_volume_begin(vial_kctx_t* k, vial_volume_t* vol, const char* name, con
     } else {
         for (int q = 0; q < 3; ++q) vol->basis[q][q] = len[q] / vol->dims[q];
     }
-    vol->vref = voxel_volume(vol);
     if (!add) return true;
     const size_t nv = (size_t)vol->dims[0] * vol->dims[1] * vol->dims[2];
     if (!vial_k_room(k, nv)) return false;
-    vol->sum = md_alloc(md_get_heap_allocator(), nv * sizeof(int64_t));
-    if (!vol->sum) return vial_rt_fail(k, "R0105", "a volume of %zu voxels does not fit in memory", nv);
-    memset(vol->sum, 0, nv * sizeof(int64_t));
-    vol->have_lock = md_mutex_init(&vol->lock);
+    // The box the points are kept in: the grid's span, half a voxel more each side, so a point that far out still
+    // reaches the edge voxels; over a cell, fractional, wrapping, frame 0's cell its axes
+    md_point_cloud_box_t* box = &vol->box;
+    double span[3];
+    if (vol->kind == VIAL_VOLUME_CELL) {
+        box->periodic = true;
+        for (int q = 0; q < 3; ++q) for (int c = 0; c < 3; ++c) box->axes[q][c] = vol->basis[q][c] * vol->dims[q];
+        for (int q = 0; q < 3; ++q) span[q] = len[q];
+    } else {
+        for (int q = 0; q < 3; ++q) {
+            box->origin[q] = vol->origin[q];
+            box->axes[q][q] = len[q];
+            box->pad[q] = 0.5 / vol->dims[q];
+            span[q] = len[q];
+        }
+    }
+    if (!volume_groups(k, vol, &a, sdf, alloc)) return false;
+    md_point_cloud_layout(box->bits, vol->num_groups, span);
+    vol->num_frames = k->in ? k->in->num_frames : 0;
+    const size_t nfp = vol->num_frames > 0 ? (size_t)vol->num_frames : 1;
+    vol->frame_points = md_alloc(md_get_heap_allocator(), nfp * sizeof(vial_volume_frame_t));
+    if (!vol->frame_points) return vial_rt_fail(k, "R0105", "a volume's points over %lld frames do not fit in memory", (long long)vol->num_frames);
+    md_memset(vol->frame_points, 0, nfp * sizeof(vial_volume_frame_t));
     return true;
 }
 
 bool vial_volume_like(vial_volume_t* out, const vial_volume_t* vol, md_allocator_i* alloc) {
     *out = *vol;
     out->alloc = alloc;
-    const size_t nv = (size_t)vol->dims[0] * vol->dims[1] * vol->dims[2];
-    out->sum = md_alloc(md_get_heap_allocator(), nv * sizeof(int64_t));
-    if (!out->sum) return false;
-    memset(out->sum, 0, nv * sizeof(int64_t));
-    // Its kinds, their structures and references, are read only: shared with vol, which outlives it
-    out->added = out->frames = out->bulk_frames = 0;
+    // Its kinds, their structures and references, and its groups, are read only: shared with vol, which outlives it
+    out->offsets = NULL; out->codes = NULL; out->weights = NULL;
+    out->frame_added = NULL; out->frame_bulk = NULL; out->frame_cells = NULL;
+    out->value = NULL;
+    md_memset(&out->cloud, 0, sizeof(out->cloud));
+    out->added = 0;
     out->bulk = 0.0;
-    memset(out->cell_sum, 0, sizeof(out->cell_sum));
-    out->have_lock = md_mutex_init(&out->lock);
+    const size_t nfp = vol->num_frames > 0 ? (size_t)vol->num_frames : 1;
+    out->frame_points = md_alloc(md_get_heap_allocator(), nfp * sizeof(vial_volume_frame_t));
+    if (!out->frame_points) return false;
+    md_memset(out->frame_points, 0, nfp * sizeof(vial_volume_frame_t));
     return true;
+}
+
+static void free_frame_points(vial_volume_t* vol) {
+    md_allocator_i* heap = md_get_heap_allocator();
+    if (!vol->frame_points) return;
+    const size_t nfp = vol->num_frames > 0 ? (size_t)vol->num_frames : 1;
+    for (size_t f = 0; f < nfp; ++f) {
+        md_array_free(vol->frame_points[f].codes, heap);
+        md_array_free(vol->frame_points[f].weights, heap);
+    }
+    md_free(heap, vol->frame_points, nfp * sizeof(vial_volume_frame_t));
+    vol->frame_points = NULL;
 }
 
 void vial_volume_free(vial_volume_t* vol) {
     if (!vol) return;
-    if (vol->sum) md_free(md_get_heap_allocator(), vol->sum, (size_t)vol->dims[0] * vol->dims[1] * vol->dims[2] * sizeof(int64_t));
-    if (vol->have_lock) md_mutex_destroy(&vol->lock);
-    memset(vol, 0, sizeof(*vol));
+    md_allocator_i* heap = md_get_heap_allocator();
+    free_frame_points(vol);
+    const size_t nf = vol->num_frames > 0 ? (size_t)vol->num_frames : 0;
+    const size_t np = vol->offsets ? (size_t)vol->offsets[nf] : 0;
+    if (vol->offsets) md_free(heap, vol->offsets, (nf + 1) * sizeof(uint64_t));
+    if (vol->codes) md_free(heap, vol->codes, np * sizeof(uint32_t));
+    if (vol->weights) md_free(heap, vol->weights, np * sizeof(float));
+    if (vol->frame_added) md_free(heap, vol->frame_added, (nf ? nf : 1) * sizeof(uint32_t));
+    if (vol->frame_bulk) md_free(heap, vol->frame_bulk, (nf ? nf : 1) * sizeof(double));
+    if (vol->frame_cells) md_free(heap, vol->frame_cells, (nf ? nf : 1) * 9 * sizeof(double));
+    if (vol->value) md_free(heap, vol->value, (size_t)vol->dims[0] * vol->dims[1] * vol->dims[2] * sizeof(float));
+    md_memset(vol, 0, sizeof(*vol));
 }
 
 double vial_volume_bulk(const vial_volume_t* vol) {
-    return vol->bulk_frames ? vol->bulk / (double)vol->bulk_frames : NAN;
+    return vol->bulk;
+}
+
+const md_point_cloud_t* vial_volume_cloud(const vial_volume_t* vol) {
+    return vol && vol->value ? &vol->cloud : NULL;
 }
 
 // ### ADDING A FRAME ###
@@ -492,16 +562,31 @@ bool vial_volume_pose(const vial_volume_t* vol, uint32_t s, const float* xyz, si
     return true;
 }
 
+// The points of one frame as they are kept: its own, from the thread adding it
+typedef struct frame_buf_t {
+    md_array(uint32_t)  codes;
+    md_array(float)     weights;
+} frame_buf_t;
+
+// Point u of the box, of particle id (UINT32_MAX when not known), weighing w, kept when the box takes it
+static inline void keep(frame_buf_t* fb, const vial_volume_t* vol, const double u[3], uint32_t id, float w) {
+    if (!md_point_cloud_within(&vol->box, u)) return;
+    const uint32_t g = vol->group_of && id < vol->sys_atoms ? vol->group_of[id] : 0;
+    md_allocator_i* heap = md_get_heap_allocator();
+    md_array_push(fb->codes, md_point_cloud_encode(&vol->box, u, g), heap);
+    if (vol->weigh == VIAL_WEIGH_POINTS) md_array_push(fb->weights, w, heap);
+}
+
 typedef struct sdf_cb_t {
     const vial_volume_t*    vol;
-    md_float3x3_t                  Q;          // the run's frame to the volume's
-    md_float3_t                  centre;     // where the points come in around
+    frame_buf_t*            fb;
+    md_float3x3_t           Q;          // the run's frame to the volume's
+    md_float3_t             centre;     // where the points come in around
     const uint32_t*         own;        // the structure's particles, ascending, which are not its target
     uint32_t                num_own;
     const uint32_t*         ids;        // each point's particle, or NULL when not known
-    const float*            w;          // each point's weight divided by a voxel's volume
-    float                   w1;         // the weight of every point without w
-    double                  inv_step[3];
+    const float*            w;          // each point's weight
+    double                  inv_span[3];
 } sdf_cb_t;
 
 static bool owns(const uint32_t* own, uint32_t n, uint32_t p) {
@@ -520,22 +605,20 @@ static void sdf_cb(const uint32_t* idx, const float* x, const float* y, const fl
     for (size_t i = 0; i < num_points; ++i) {
         const uint32_t pi = idx[i];
         if (c->ids && owns(c->own, c->num_own, c->ids[pi])) continue;
-        const float w = c->w ? c->w[pi] : c->w1;
+        const float w = c->w[pi];
         if (w == 0.0f) continue;
         const md_float3_t d = {{x[i] - c->centre.x, y[i] - c->centre.y, z[i] - c->centre.z}};
         const md_float3_t l = md_float3x3_mul_float3(c->Q, d);
-        // Grid positions, voxel centres at whole numbers
-        const double gx = ((double)l.x - vol->origin[0]) * c->inv_step[0] - 0.5;
-        const double gy = ((double)l.y - vol->origin[1]) * c->inv_step[1] - 0.5;
-        const double gz = ((double)l.z - vol->origin[2]) * c->inv_step[2] - 0.5;
-        if (gx < -1.0 || gy < -1.0 || gz < -1.0 || gx >= vol->dims[0] || gy >= vol->dims[1] || gz >= vol->dims[2]) continue;
-        deposit(vol->sum, vol->dims, gx, gy, gz, w, false);
+        const double u[3] = {((double)l.x - vol->origin[0]) * c->inv_span[0], ((double)l.y - vol->origin[1]) * c->inv_span[1],
+                             ((double)l.z - vol->origin[2]) * c->inv_span[2]};
+        keep(c->fb, vol, u, c->ids ? c->ids[pi] : UINT32_MAX, w);
     }
 }
 
 bool vial_volume_add(vial_kctx_t* k, vial_volume_t* vol, const vial_val_t* const* args, const md_str_t* names, uint32_t n) {
     const vial_frame_t* fr = k->in->frame;
     if (!fr || !fr->xyz) return vial_rt_fail(k, "R0103", "a volume adds frames");
+    if (!vol->frame_points || fr->index < 0 || fr->index >= vol->num_frames) return vial_rt_fail(k, "R0103", "frame %lld is not of the run", (long long)fr->index);
     const vial_args_t a = {args, names, n};
     const bool sdf = vol->kind == VIAL_VOLUME_SDF;
     const vial_val_t* tv = sdf ? vial_arg(&a, "target", 1) : vial_arg(&a, "points", 0);
@@ -550,10 +633,7 @@ bool vial_volume_add(vial_kctx_t* k, vial_volume_t* vol, const vial_val_t* const
     const uint32_t* ids = NULL;
     if (tv->dtype == VIAL_DT_SET && tv->sets && tv->sets->count == 1 && vial_sets_size(tv->sets, 0) == np) ids = vial_sets_items(tv->sets, 0);
     else if (p.origin && p.origin->count == 1 && vial_sets_size(p.origin, 0) == np) ids = vial_sets_items(p.origin, 0);
-    // Weights, over a cell that changes scaled to frame 0's voxels; a missing point weighs nothing
-    const double vox = vol->kind == VIAL_VOLUME_CELL ? cell_volume(&fr->cell) / ((double)vol->dims[0] * vol->dims[1] * vol->dims[2]) : vol->vref;
-    if (vol->kind == VIAL_VOLUME_CELL && has_cell(&fr->cell) && !(vox > 0.0)) return vial_rt_fail(k, "R0103", "a volume over a cell of no volume");
-    const double scale = vox > 0.0 ? vol->vref / vox : 1.0;
+    // Each point's weight; a missing point weighs nothing. Points in groups that weigh them keep none of their own.
     float* w = md_alloc(k->alloc, (np ? np : 1) * sizeof(float));
     double total = 0.0;
     if (!vial_arg_none(wv) && wv->dtype == VIAL_DT_STR) {
@@ -562,18 +642,18 @@ bool vial_volume_add(vial_kctx_t* k, vial_volume_t* vol, const vial_val_t* const
         if (!ids || !sys) return vial_rt_fail(k, "R0103", "weights='mass' needs points whose particles are known");
         for (size_t i = 0; i < np; ++i) {
             const double x = ids[i] < sys->atom.count ? md_atom_mass(&sys->atom, ids[i]) : 0.0;
-            w[i] = (float)(x * scale);
+            w[i] = (float)x;
             total += x;
         }
     } else if (!vial_arg_none(wv)) {
         if (!vial_arg_is_num(wv) || vial_val_count(wv) != np) return vial_rt_fail(k, "R0103", "weights= has one number per point: %zu, not %zu", np, wv ? vial_val_count(wv) : 0);
         for (size_t i = 0; i < np; ++i) {
             const double x = vial_val_is_missing(wv, i) ? 0.0 : vial_arg_num(wv, i);
-            w[i] = (float)(x * scale);
+            w[i] = (float)x;
             total += x;
         }
     } else {
-        for (size_t i = 0; i < np; ++i) w[i] = (float)scale;
+        for (size_t i = 0; i < np; ++i) w[i] = 1.0f;
         total = (double)np;
     }
     for (size_t i = 0; i < np; ++i) {
@@ -581,7 +661,8 @@ bool vial_volume_add(vial_kctx_t* k, vial_volume_t* vol, const vial_val_t* const
         if (vial_val_is_missing(&p, 3 * i) || !isfinite(q[0]) || !isfinite(q[1]) || !isfinite(q[2])) w[i] = 0.0f;
     }
     const md_unitcell_t cell = fr->cell;
-    uint64_t added = 0;
+    frame_buf_t fb = {0};
+    uint32_t added = 0;
     if (sdf) {
         md_float4_t* scratch = md_alloc(k->alloc, vol->max_n * sizeof(md_float4_t));
         double reach = 0.0;
@@ -612,9 +693,9 @@ bool vial_volume_add(vial_kctx_t* k, vial_volume_t* vol, const vial_val_t* const
             const double cen[3] = {com.x - back.x, com.y - back.y, com.z - back.z};
             double qc[3];
             md_spatial_acc_aabb_query_center(qc, &acc, cen);
-            sdf_cb_t c = {.vol = vol, .Q = Q, .centre = {{(float)qc[0], (float)qc[1], (float)qc[2]}},
+            sdf_cb_t c = {.vol = vol, .fb = &fb, .Q = Q, .centre = {{(float)qc[0], (float)qc[1], (float)qc[2]}},
                           .own = kind->own + (size_t)j * kind->n, .num_own = kind->n, .ids = ids, .w = w};
-            for (int q = 0; q < 3; ++q) c.inv_step[q] = vol->dims[q] / (2.0 * vol->extent[q]);
+            for (int q = 0; q < 3; ++q) c.inv_span[q] = 1.0 / (2.0 * vol->extent[q]);
             // The box about it along each axis of the run's frame: what encloses the turned box, a voxel more for the
             // eight voxels a point spreads over
             double rad[3];
@@ -627,116 +708,101 @@ bool vial_volume_add(vial_kctx_t* k, vial_volume_t* vol, const vial_val_t* const
         if (np) md_spatial_acc_free(&acc);
     } else if (vol->kind == VIAL_VOLUME_BOX) {
         const bool periodic = has_cell(&cell);
-        double inv[3], c[3];
-        for (int q = 0; q < 3; ++q) { inv[q] = vol->dims[q] / vol->len[q]; c[q] = vol->lo[q] + 0.5 * vol->len[q]; }
+        double c[3];
+        for (int q = 0; q < 3; ++q) c[q] = vol->lo[q] + 0.5 * vol->len[q];
         for (size_t i = 0; i < np; ++i) {
             if (w[i] == 0.0f) continue;
             const float* q = (const float*)p.data + 3 * i;
             // The image nearest the box's centre
             md_float3_t d = {{(float)(q[0] - c[0]), (float)(q[1] - c[1]), (float)(q[2] - c[2])}};
             if (periodic) md_geom_min_image(d.elem, 0, 1, &cell);
-            const double gx = (c[0] + d.x - vol->lo[0]) * inv[0] - 0.5;
-            const double gy = (c[1] + d.y - vol->lo[1]) * inv[1] - 0.5;
-            const double gz = (c[2] + d.z - vol->lo[2]) * inv[2] - 0.5;
-            if (gx < -1.0 || gy < -1.0 || gz < -1.0 || gx >= vol->dims[0] || gy >= vol->dims[1] || gz >= vol->dims[2]) continue;
-            deposit(vol->sum, vol->dims, gx, gy, gz, w[i], false);
+            const double u[3] = {(c[0] + d.x - vol->lo[0]) / vol->len[0], (c[1] + d.y - vol->lo[1]) / vol->len[1], (c[2] + d.z - vol->lo[2]) / vol->len[2]};
+            keep(&fb, vol, u, ids ? ids[i] : UINT32_MAX, w[i]);
         }
         added = 1;
-    } else {
-        if (!has_cell(&cell)) {
-            vial_rt_note(k, "R0101", "frame %lld has no unit cell; a density over the cell leaves it out", (long long)fr->index);
-            return true;
-        }
+    } else if (has_cell(&cell)) {
         float I[3][3];
         md_unitcell_I_extract_float(I, &cell);
         for (size_t i = 0; i < np; ++i) {
             if (w[i] == 0.0f) continue;
             const float* q = (const float*)p.data + 3 * i;
-            double g[3];
+            double u[3];
             for (int r = 0; r < 3; ++r) {
-                // Fractional, I[col][row] as A is
-                double s = (double)I[0][r] * q[0] + (double)I[1][r] * q[1] + (double)I[2][r] * q[2];
-                s -= floor(s);
-                g[r] = s * vol->dims[r] - 0.5;
+                // Fractional, I[col][row] as A is; wrapped by the box
+                u[r] = (double)I[0][r] * q[0] + (double)I[1][r] * q[1] + (double)I[2][r] * q[2];
             }
-            deposit(vol->sum, vol->dims, g[0], g[1], g[2], w[i], true);
+            keep(&fb, vol, u, ids ? ids[i] : UINT32_MAX, w[i]);
         }
         added = 1;
+    } else {
+        vial_rt_note(k, "R0101", "frame %lld has no unit cell; a density over the cell leaves it out", (long long)fr->index);
     }
+    // This frame's own place: written once, by this thread
+    vial_volume_frame_t* fp = &vol->frame_points[fr->index];
+    md_allocator_i* heap = md_get_heap_allocator();
+    md_array_free(fp->codes, heap);
+    md_array_free(fp->weights, heap);
+    fp->codes = fb.codes;
+    fp->weights = fb.weights;
+    fp->added = added;
+    fp->set = true;
     const double cv = cell_volume(&cell);
-    if (vol->have_lock) md_mutex_lock(&vol->lock);
-    vol->added += added;
-    vol->frames += 1;
-    if (cv > 0.0) { vol->bulk += total / cv; vol->bulk_frames += 1; }
-    if (vol->kind == VIAL_VOLUME_CELL && cv > 0.0) {
-        // The mean cell, which the published grid is laid out in
+    fp->bulk = cv > 0.0 ? total / cv : NAN;
+    if (vol->kind == VIAL_VOLUME_CELL && has_cell(&cell)) {
         float A[3][3];
         md_unitcell_A_extract_float(A, &cell);
-        for (int q = 0; q < 3; ++q) for (int c = 0; c < 3; ++c) vol->cell_sum[q][c] += A[q][c];
+        for (int q = 0; q < 3; ++q) for (int c = 0; c < 3; ++c) fp->cell[3 * q + c] = A[q][c];
     }
-    if (vol->have_lock) md_mutex_unlock(&vol->lock);
     return true;
 }
 
 // ### THE END ###
 
-// Each line along axis a convolved with a Gaussian of sigma s voxels, normalized over its whole width, in place: zero
-// past the ends, or around them when periodic
-static void smooth_axis(float* v, const uint32_t dims[3], int a, double s, bool periodic) {
-    const int r = (int)ceil(3.0 * s);
-    if (r < 1) return;
-    float* kern = md_alloc(md_get_heap_allocator(), (2 * (size_t)r + 1) * sizeof(float));
-    double tot = 0.0;
-    for (int i = -r; i <= r; ++i) tot += exp(-0.5 * (double)i * i / (s * s));
-    for (int i = -r; i <= r; ++i) kern[i + r] = (float)(exp(-0.5 * (double)i * i / (s * s)) / tot);
-    const uint32_t n = dims[a];
-    float* line = md_alloc(md_get_heap_allocator(), (size_t)n * sizeof(float));
-    const size_t stride[3] = {(size_t)dims[1] * dims[2], dims[2], 1};
-    const int b = (a + 1) % 3, c = (a + 2) % 3;
-    for (uint32_t i = 0; i < dims[b]; ++i) {
-        for (uint32_t j = 0; j < dims[c]; ++j) {
-            float* base = v + i * stride[b] + j * stride[c];
-            for (uint32_t x = 0; x < n; ++x) line[x] = base[x * stride[a]];
-            for (uint32_t x = 0; x < n; ++x) {
-                double acc = 0.0;
-                for (int t = -r; t <= r; ++t) {
-                    int64_t y = (int64_t)x + t;
-                    if (periodic) y = ((y % n) + n) % n;
-                    else if (y < 0 || y >= n) continue;
-                    acc += (double)kern[t + r] * line[y];
-                }
-                base[x * stride[a]] = (float)acc;
-            }
-        }
-    }
-    md_free(md_get_heap_allocator(), line, (size_t)n * sizeof(float));
-    md_free(md_get_heap_allocator(), kern, (2 * (size_t)r + 1) * sizeof(float));
-}
-
 bool vial_volume_end(vial_kctx_t* k, vial_volume_t* vol, vial_val_t* out) {
-    (void)k;
-    vial_volume_t* v = vol;
-    const size_t nv = (size_t)v->dims[0] * v->dims[1] * v->dims[2];
-    // Per Å³ and per what was added, as floats in place of the integers: float i is written over the first half of
-    // integer i/2, which was read before
-    const double scale = v->added && v->vref > 0.0 ? 1.0 / (VIAL_VOLUME_ONE * v->vref * (double)v->added) : 0.0;
-    uint8_t* bytes = (uint8_t*)v->sum;
-    for (size_t i = 0; i < nv; ++i) {
-        int64_t s;
-        memcpy(&s, bytes + 8 * i, 8);
-        const float x = (float)((double)s * scale);
-        memcpy(bytes + 4 * i, &x, 4);
+    md_allocator_i* heap = md_get_heap_allocator();
+    const size_t nf = vol->num_frames > 0 ? (size_t)vol->num_frames : 0;
+    const size_t nfa = nf ? nf : 1;
+    const size_t nv = (size_t)vol->dims[0] * vol->dims[1] * vol->dims[2];
+    // The frames' points, frame-major
+    uint64_t total = 0;
+    for (size_t f = 0; f < nf; ++f) total += md_array_size(vol->frame_points[f].codes);
+    const bool weighs = vol->weigh == VIAL_WEIGH_POINTS;
+    vol->offsets = md_alloc(heap, (nf + 1) * sizeof(uint64_t));
+    vol->codes = md_alloc(heap, (total ? (size_t)total : 1) * sizeof(uint32_t));
+    vol->weights = weighs ? md_alloc(heap, (total ? (size_t)total : 1) * sizeof(float)) : NULL;
+    vol->frame_added = md_alloc(heap, nfa * sizeof(uint32_t));
+    vol->frame_bulk = md_alloc(heap, nfa * sizeof(double));
+    vol->frame_cells = vol->kind == VIAL_VOLUME_CELL ? md_alloc(heap, nfa * 9 * sizeof(double)) : NULL;
+    vol->value = md_alloc(heap, (nv ? nv : 1) * sizeof(float));
+    if (!vol->offsets || !vol->codes || (weighs && !vol->weights) || !vol->frame_added || !vol->frame_bulk ||
+        (vol->kind == VIAL_VOLUME_CELL && !vol->frame_cells) || !vol->value) {
+        return vial_rt_fail(k, "R0105", "a volume of %llu points does not fit in memory", (unsigned long long)total);
     }
-    float* f = (float*)v->sum;
-    if (v->kind == VIAL_VOLUME_CELL && v->bulk_frames) {
-        for (int q = 0; q < 3; ++q) for (int c = 0; c < 3; ++c) v->basis[q][c] = v->cell_sum[q][c] / (double)v->bulk_frames / v->dims[q];
+    uint64_t at = 0;
+    for (size_t f = 0; f < nf; ++f) {
+        const vial_volume_frame_t* fp = &vol->frame_points[f];
+        const size_t m = md_array_size(fp->codes);
+        vol->offsets[f] = at;
+        if (m) md_memcpy(vol->codes + at, fp->codes, m * sizeof(uint32_t));
+        if (weighs && m) md_memcpy(vol->weights + at, fp->weights, m * sizeof(float));
+        at += m;
+        // A frame not added: added 0, no bulk
+        vol->frame_added[f] = fp->added;
+        vol->frame_bulk[f] = fp->set ? fp->bulk : NAN;
+        if (vol->frame_cells) md_memcpy(vol->frame_cells + 9 * f, fp->cell, 9 * sizeof(double));
     }
-    if (v->sigma > 0.0) {
-        for (int a = 0; a < 3; ++a) {
-            const double step = sqrt(v->basis[a][0] * v->basis[a][0] + v->basis[a][1] * v->basis[a][1] + v->basis[a][2] * v->basis[a][2]);
-            if (step > 0.0) smooth_axis(f, v->dims, a, v->sigma / step, v->kind == VIAL_VOLUME_CELL);
-        }
-    }
-    *out = (vial_val_t){.dtype = VIAL_DT_FLOAT, .ndim = 3, .dims = {v->dims[0], v->dims[1], v->dims[2]}, .data = f};
+    vol->offsets[nf] = at;
+    free_frame_points(vol);
+    vol->cloud = (md_point_cloud_t){
+        .box = vol->box, .dims = {vol->dims[0], vol->dims[1], vol->dims[2]}, .sigma = vol->sigma, .num_frames = (int64_t)nf,
+        .offsets = vol->offsets, .codes = vol->codes, .weights = vol->weights, .added = vol->frame_added, .bulk = vol->frame_bulk,
+        .cells = vol->frame_cells, .num_groups = vol->num_groups, .group_weights = vol->group_weights,
+    };
+    md_point_cloud_grid_t g;
+    if (md_point_cloud_volume(vol->value, nv, &g, &vol->cloud, NULL) != nv) return vial_rt_fail(k, "R0105", "a volume of %zu voxels could not be made", nv);
+    vol->added = g.added;
+    vol->bulk = g.bulk;
+    if (vol->kind == VIAL_VOLUME_CELL && g.added) md_memcpy(vol->basis, g.basis, sizeof(vol->basis));
+    *out = (vial_val_t){.dtype = VIAL_DT_FLOAT, .ndim = 3, .dims = {vol->dims[0], vol->dims[1], vol->dims[2]}, .data = vol->value};
     return true;
 }

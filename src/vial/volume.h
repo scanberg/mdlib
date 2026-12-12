@@ -2,11 +2,19 @@
 
 // Volumes: sdf() and density(), a grid of a density accumulated over the frames (decided 1 November).
 //
-// A volume is never kept per frame. Each frame adds its particles to one running sum, spread over the eight voxels
-// around each (cloud in cell), weighted by distance; the volume is the sum divided by what was added: frames, times
-// structures for an sdf. The sum is of integers, each share rounded to 2^-24 of a particle: integers add up alike in
-// any order, so a volume is the same bits whichever thread added which frame, as every value of the interpreter is. Its value is a density, per Å³ (or the weights' unit per Å³), absolute: published beside it
-// is /bulk, the density of the same particles over the unit cell, so ρ/ρ_bulk is a division away.
+// A volume is made from points. Each frame quantizes the points it adds into the volume's box and keeps them, frame by
+// frame (md_point_cloud.h, decided 12 December); the volume is made from them at the end: each point spread over the
+// eight voxels around it (cloud in cell), weighted by distance, the sum divided by what was added: frames, times
+// structures for an sdf. The sum is of integers, each share rounded to 2^-24 of a particle, and the points are kept in
+// frame order, so a volume is the same bits whichever thread added which frame, as every value of the interpreter is.
+// The points are published (<path>/points/...), so a volume over other frames, on another grid or smoothed otherwise
+// is made from them, and nothing is read again. Its value is a density, per Å³ (or the weights' unit per Å³),
+// absolute: published beside it is /bulk, the density of the same particles over the unit cell, so ρ/ρ_bulk is a
+// division away.
+//
+// The points of a target that is a set are in groups, at most 256, so a group may be weighed afterwards: by element,
+// or by element and mass with weights='mass' (the group's weight its mass). Points of weights= of numbers, or of
+// weights='mass' over more groups, keep their weights.
 //
 // The grid follows from what it covers: samples per Å along each axis, each axis rounded up to a multiple of 8, and at
 // most 512³ voxels, past which it is sampled coarser (W0407). Its voxels are in its own frame, written down as an
@@ -26,12 +34,13 @@
 
 #include "interp.h"
 
+#include <md_point_cloud.h>
+
 #include <core/md_os.h>
 #include <core/md_vec.h>
 
 #define VIAL_VOLUME_MAX_VOXELS      ((uint64_t)512 * 512 * 512)
 #define VIAL_VOLUME_SAMPLES         4.0     // per Å, by default
-#define VIAL_VOLUME_ONE             16777216.0  // 2^24: a whole particle in the sum
 
 // The extents of a grid of lengths len[3] at samples per Å: ceil(len * samples) each, rounded up to a multiple of 8.
 // When that is more than VIAL_VOLUME_MAX_VOXELS, the samples per Å are lowered until it is not. Returns the samples per
@@ -53,6 +62,11 @@ typedef struct vial_sdf_kind_t {
     md_float3x3_t      R;              // the kind's reference about its centre to the first kind's about its centre
     md_float3_t      t;
 } vial_sdf_kind_t;
+
+typedef enum vial_volume_weigh_t {
+    VIAL_WEIGH_GROUPS = 0,      // by their groups' weights: 1, or the mass of each with weights='mass'
+    VIAL_WEIGH_POINTS,          // each point its own weight
+} vial_volume_weigh_t;
 
 typedef enum vial_volume_kind_t {
     VIAL_VOLUME_SDF = 1,
@@ -78,32 +92,43 @@ typedef struct vial_volume_t {
     double              extent[3];      // the box's half extents
     // A box: its corner and lengths in the run's frame
     double              lo[3], len[3];
-    // Over the cell: the cells added, summed, whose mean the published grid is laid out in
-    double              cell_sum[3][3];
-    // What is added, from any thread
-    int64_t*            sum;            // [dims[0]][dims[1]][dims[2]], in VIAL_VOLUME_ONE per particle (or unit of weight)
-    double              vref;           // Å³, a voxel's volume at frame 0: over a cell that changes, shares are scaled to it
-    md_mutex_t          lock;
-    bool                have_lock;
+    // The points added (md_point_cloud.h): the box they are quantized in, their groups and how they weigh
+    md_point_cloud_box_t box;
+    uint32_t            num_groups;
+    const uint8_t*      group_of;       // [sys_atoms]: each particle's group; NULL: one group
+    size_t              sys_atoms;
+    uint8_t             group_z[MD_POINT_CLOUD_MAX_GROUPS];         // each group's element, 0 for none
+    double              group_weights[MD_POINT_CLOUD_MAX_GROUPS];
+    uint8_t             weigh;          // vial_volume_weigh_t
+    // Frame by frame, as frames are added from any thread: each frame's own, written once
+    struct vial_volume_frame_t* frame_points;   // [num_frames]
+    int64_t             num_frames;
+    // At the end: the points frame-major, the cloud over them, and the volume made from it
+    uint64_t*           offsets;
+    uint32_t*           codes;
+    float*              weights;
+    uint32_t*           frame_added;
+    double*             frame_bulk;
+    double*             frame_cells;
+    md_point_cloud_t    cloud;
+    float*              value;          // [dims[0]][dims[1]][dims[2]]
     uint64_t            added;          // frames, or frames times structures for an sdf
-    uint64_t            frames;
-    double              bulk;           // the target's density over the cell, summed over the frames with a cell
-    uint64_t            bulk_frames;
+    double              bulk;           // the target's density over the cell, the mean over the frames with a cell
     md_allocator_i*     alloc;
 } vial_volume_t;
 
 // Sets a volume up from its op's static arguments: its grid, and an sdf's reference, which is ref= or the first
 // structure at frame `first` (the run's frame 0, which the caller reads; also the cell a density over the cell takes
-// its grid from). With add, the sum frames are added to, zeroed, from the heap; without, only what places the volume, as
-// drawing needs. False with an R diagnostic through k.
+// its grid from). With add, also the box its points are kept in, their groups, and a place for each frame's; without,
+// only what places the volume, as drawing needs. False with an R diagnostic through k.
 bool vial_volume_begin(vial_kctx_t* k, vial_volume_t* vol, const char* name, const vial_val_t* const* args, const md_str_t* names,
                        uint32_t n, const vial_frame_t* first, bool add, md_allocator_i* alloc);
 
 // Adds the frame k->in->frame holds, from the op's arguments at that frame. Any thread, any order.
 bool vial_volume_add(vial_kctx_t* k, vial_volume_t* vol, const vial_val_t* const* args, const md_str_t* names, uint32_t n);
 
-// The volume over what was added: float[nx][ny][nz], smoothed by sigma, made in place of the sum, which out points at:
-// it lives as long as vol. Once.
+// The volume over what was added: the frames' points gathered frame-major, and the volume made from them,
+// float[nx][ny][nz] smoothed by sigma, which out points at: it lives as long as vol. Once.
 bool vial_volume_end(vial_kctx_t* k, vial_volume_t* vol, vial_val_t* out);
 
 // A copy of vol set up alike, nothing added: for the same volume over other frames
@@ -119,6 +144,10 @@ bool vial_volume_pose(const vial_volume_t* vol, uint32_t s, const float* xyz, si
 
 // The bulk density over the frames that had a cell, NaN when none had one
 double vial_volume_bulk(const vial_volume_t* vol);
+
+// The points the volume was made from, once it has ended: what a volume over other frames, on another grid, or smoothed
+// otherwise is made from (md_point_cloud_volume). It lives as long as vol.
+const md_point_cloud_t* vial_volume_cloud(const vial_volume_t* vol);
 
 void vial_volume_free(vial_volume_t* vol);
 
