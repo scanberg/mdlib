@@ -135,6 +135,11 @@ void md_point_cloud_deposit(int64_t* sum, const uint32_t dims[3], const md_point
 // the ends, or around them when periodic. An axis of sigma below 1/3 voxel is left as it is.
 void md_volume_smooth(float* v, const uint32_t dims[3], const double sigma[3], bool periodic);
 
+// The Gaussian, in voxels of step Å, that a grid the points were deposited onto is smoothed by for points smoothed by
+// sigma Å: the deposit spreads each point over a voxel itself (cloud in cell: a variance of step^2 / 6 an axis), so
+// that much less; 0 when that is all of it
+double md_point_cloud_sigma_voxels(double sigma, double step);
+
 #ifdef __cplusplus
 }
 #endif
