@@ -147,6 +147,6 @@ if (MD_ENABLE_GPU)
     TARGET    md_point_cloud_bench
     NAMESPACE md_shader
     SOURCE    ${CMAKE_CURRENT_SOURCE_DIR}/shaders/bench_point_cloud.slang
-    ENTRIES   pc_count pc_max pc_scale pc_deposit pc_convert pc_smooth
+    ENTRIES   pc_count pc_max pc_scale pc_deposit pc_convert pc_smooth pc_smooth_z pc_smooth_xy
   )
 endif()

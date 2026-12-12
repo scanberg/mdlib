@@ -12,7 +12,9 @@
 //   pc_scale     the scale, from meta[0] and wmax, into meta[1] (as float bits)
 //   pc_deposit   each point's weight x scale, as an integer, split exactly over its 8 voxels
 //   pc_convert   the sums back to weights, as floats, in place
-//   pc_smooth    a Gaussian along one axis, src to dst
+//   pc_smooth    a Gaussian along one axis, src to dst: a thread a voxel, reading its 2 radius + 1 inputs from memory
+//   pc_smooth_z  the same along z (the fastest index), a stretch of a line at a time in groupshared memory
+//   pc_smooth_xy the same along x or y, a stretch along the axis of 32 neighbouring z lines at a time
 
 #include "../../src/shaders/md_gpu.slang"
 
@@ -184,4 +186,67 @@ void pc_smooth(uint3 tid : SV_DispatchThreadID) {
         acc += a.kern[t + a.radius] * a.src[base + uint(y) * stride];
     }
     a.dst[voxel(a, p)] = acc;
+}
+
+// ## Tiled: each input read from memory about once a pass, not 2 radius + 1 times. For radii up to SMOOTH_RMAX; above
+// it pc_smooth.
+
+static const int SMOOTH_RMAX = 32;
+
+// The input at index y of a line along the axis, 0 off a grid that is not periodic
+float line_at(Args a, uint base, uint stride, int n, int y) {
+    if (a.dims.w != 0u) y = ((y % n) + n) % n;
+    else if (y < 0 || y >= n) return 0.0;
+    return a.src[base + uint(y) * stride];
+}
+
+static const int ZSEG = 256;
+groupshared float gs_z[ZSEG + 2 * SMOOTH_RMAX];
+
+// A group: 256 outputs of a z line, (group x) the stretch, (group y, z) the line's y and x
+[shader("compute")] [numthreads(256, 1, 1)]
+void pc_smooth_z(uint3 gid : SV_GroupID, uint3 lid : SV_GroupThreadID) {
+    Args a = MD_ARGS;
+    int  n = int(a.dims.z), r = a.radius;
+    int  z0 = int(gid.x) * ZSEG;
+    uint base = (gid.z * a.dims.y + gid.y) * a.dims.z;
+    for (int j = int(lid.x); j < ZSEG + 2 * r; j += ZSEG) gs_z[j] = line_at(a, base, 1u, n, z0 - r + j);
+    GroupMemoryBarrierWithGroupSync();
+    int z = z0 + int(lid.x);
+    if (z >= n) return;
+    float acc = 0.0;
+    for (int t = -r; t <= r; ++t) acc += a.kern[t + r] * gs_z[int(lid.x) + r + t];
+    a.dst[base + uint(z)] = acc;
+}
+
+static const int XYW = 32;      // neighbouring z lines: a lane each, so that every load is of neighbouring memory
+static const int XYSEG = 64;    // outputs along the axis
+groupshared float gs_xy[(XYSEG + 2 * SMOOTH_RMAX) * XYW];
+
+// A group: 64 outputs along the axis (x for axis 0, y for 1) of 32 neighbouring z lines; (group x) the z block,
+// (group y) the stretch, (group z) the other of x and y
+[shader("compute")] [numthreads(32, 8, 1)]
+void pc_smooth_xy(uint3 gid : SV_GroupID, uint3 lid : SV_GroupThreadID) {
+    Args a = MD_ARGS;
+    int  r = a.radius;
+    int  n = int(a.axis == 0u ? a.dims.x : a.dims.y);
+    uint stride = a.axis == 0u ? a.dims.y * a.dims.z : a.dims.z;
+    int  z = int(gid.x) * XYW + int(lid.x);
+    int  p0 = int(gid.y) * XYSEG;
+    // The line's start: the other coordinate, the z
+    uint other = a.axis == 0u ? gid.z * a.dims.z : gid.z * a.dims.y * a.dims.z;
+    bool lane_on = z < int(a.dims.z);
+    uint base = other + uint(min(z, int(a.dims.z) - 1));
+    for (int j = int(lid.y); j < XYSEG + 2 * r; j += 8) {
+        gs_xy[j * XYW + int(lid.x)] = lane_on ? line_at(a, base, stride, n, p0 - r + j) : 0.0;
+    }
+    GroupMemoryBarrierWithGroupSync();
+    if (!lane_on) return;
+    for (int i = int(lid.y); i < XYSEG; i += 8) {
+        int p = p0 + i;
+        if (p >= n) break;
+        float acc = 0.0;
+        for (int t = -r; t <= r; ++t) acc += a.kern[t + r] * gs_xy[(i + r + t) * XYW + int(lid.x)];
+        a.dst[base + uint(p) * stride] = acc;
+    }
 }
