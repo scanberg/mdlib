@@ -247,9 +247,12 @@ typedef struct gpu_batch_t {
     } pr[2];
     md_gpu_addr_t pk_words, pk_box;   /* packed positions (md_render_points_t.packed) */
     uint32_t      pk_base, pk_on, pk_split0, pk_split1;
-    md_gpu_addr_t pk_vbox, _pkpad;    /* packed velocities (pk_on bit 1): their blocks' boxes */
+    md_gpu_addr_t pk_vbox;            /* packed velocities (pk_on bit 1): their blocks' boxes */
+    md_gpu_addr_t agg_data;           /* COPY_GROUPS with aggregate_px: its groups' aggregates (agg_stats), 0 none */
+    float         agg_px;
+    uint32_t      agg_lead;           /* a follower's (the same instances as an earlier aggregating batch): its slot + 1 */
 } gpu_batch_t;
-_Static_assert(sizeof(gpu_batch_t) == 848, "Batch mirror");
+_Static_assert(sizeof(gpu_batch_t) == 864, "Batch mirror");
 
 typedef struct gpu_args_t {
     md_gpu_addr_t        view;
@@ -409,7 +412,7 @@ void md_render_debug_pass_hook(void (*hook)(void* user, const char* pass), void*
     /* the heavy twins (md_render.slang, kind_taken): run only for frames with splines or polygons */ \
     md_gpu_kernel_t   k_refit_heavy, k_cull_heavy, k_resolve_heavy, k_resolve_poly, k_spline_order; \
     md_gpu_kernel_t   k_spline_records, k_spline_sections; \
-    md_gpu_kernel_t   k_refit_roots, k_cull_roots, k_bound_copies, k_cull_copies, k_inst_grid;
+    md_gpu_kernel_t   k_refit_roots, k_cull_roots, k_bound_copies, k_cull_copies, k_inst_grid, k_agg_stats;
 
 typedef struct programs_t { MD_RENDER_PROGRAMS } programs_t;
 
@@ -566,6 +569,7 @@ static bool create_programs(md_render_ctx_t r, uint32_t attr_offsets) {
     kd = md_shader_md_render_bound_copies_kernel();  r->k_bound_copies  = kernel(device, &kd, &spec);
     kd = md_shader_md_render_cull_copies_kernel();   r->k_cull_copies   = kernel(device, &kd, &spec);
     kd = md_shader_md_render_inst_grid_kernel();     r->k_inst_grid     = kernel(device, &kd, &spec);
+    kd = md_shader_md_render_agg_stats_kernel();     r->k_agg_stats     = kernel(device, &kd, &spec);
     kd = md_shader_md_render_resolve_layers_kernel(); r->k_resolve_layers = kernel(device, &kd, &spec);
     if (r->atomic_int64) {
         kd = md_shader_md_render_raster_small_kernel(); r->k_raster_small = kernel(device, &kd, &spec);
@@ -581,7 +585,7 @@ static bool create_programs(md_render_ctx_t r, uint32_t attr_offsets) {
         !r->k_resolve_layers ||
         !r->k_resolve || !r->k_mask_visible || !r->k_export || !r->k_pick || !r->k_cull || !r->k_finalize || !r->k_joints || !r->k_resolve_small || !r->k_hiz || !r->k_refit || !r->k_cull_clusters ||
         !r->k_refit_heavy || !r->k_cull_heavy || !r->k_resolve_heavy || !r->k_resolve_poly || !r->k_spline_order || !r->k_spline_records || !r->k_spline_sections ||
-        !r->k_refit_roots || !r->k_cull_roots || !r->k_bound_copies || !r->k_cull_copies || !r->k_inst_grid) {
+        !r->k_refit_roots || !r->k_cull_roots || !r->k_bound_copies || !r->k_cull_copies || !r->k_inst_grid || !r->k_agg_stats) {
         MD_LOG_ERROR("md_render: pipeline or kernel creation failed: %s", md_gpu_last_error());
         return false;
     }
@@ -658,6 +662,7 @@ static void programs_destroy(programs_t* p) {
     if (p->k_bound_copies)  md_gpu_kernel_destroy(p->k_bound_copies);
     if (p->k_cull_copies)   md_gpu_kernel_destroy(p->k_cull_copies);
     if (p->k_inst_grid)     md_gpu_kernel_destroy(p->k_inst_grid);
+    if (p->k_agg_stats)     md_gpu_kernel_destroy(p->k_agg_stats);
     if (p->k_resolve)      md_gpu_kernel_destroy(p->k_resolve);
     if (p->k_mask_visible) md_gpu_kernel_destroy(p->k_mask_visible);
     if (p->k_export)       md_gpu_kernel_destroy(p->k_export);
@@ -855,6 +860,19 @@ struct md_render_view {
     size_t              fate_cap;
     uint32_t            total_roots, total_inst_work, inst_words, root_rec_cap;
     uint32_t            slot_cap, copy_off, copy_words, copy_rec_cap, total_copy_work, total_mol_work, bbox_off, bbox_slots;
+    /* Aggregates (md_render_batch_t.aggregate_px): the frame as drawn, the caller's batches then one of ours per
+       aggregating batch (agg_frame); per one its batch, its groups, its words in agg_mem (md_render.slang's agg_*) */
+    md_render_batch_t*  ext;
+    uint32_t            ext_cap, agg_first, agg_n;
+    uint32_t*           agg_src;
+    uint32_t*           agg_groups;
+    uint32_t*           agg_lead;          /* per batch of the caller's: UINT32_MAX none, its own index (aggregates of its
+                                              own: agg_src's), or the earlier one's whose groups and decisions it takes */
+    size_t*             agg_off;
+    md_gpu_addr_t       agg_mem;
+    size_t              agg_cap;
+    uint64_t            agg_layout;        /* of the sources and their groups: the memory zeroed when it changes */
+    bool                agg_valid;         /* agg_stats' of the groups and the colours as they are */
     md_gpu_addr_t       igrid_mem;         /* the instances' grid (inst_grid)  */
     size_t              igrid_cap;
     uint32_t            igrid_cells, igrid_blocks;
@@ -948,6 +966,12 @@ void md_render_view_destroy(md_gpu_stream_t s, md_render_view_t v) {
     if (v->smap_mem) md_gpu_free(s, v->smap_mem);
     if (v->fate_mem) md_gpu_free(s, v->fate_mem);
     if (v->igrid_mem) md_gpu_free(s, v->igrid_mem);
+    if (v->agg_mem)   md_gpu_free(s, v->agg_mem);
+    if (v->ext)        md_free(a, v->ext, v->ext_cap * sizeof(md_render_batch_t));
+    if (v->agg_src)    md_free(a, v->agg_src, v->ext_cap * sizeof(uint32_t));
+    if (v->agg_groups) md_free(a, v->agg_groups, v->ext_cap * sizeof(uint32_t));
+    if (v->agg_lead)   md_free(a, v->agg_lead, v->ext_cap * sizeof(uint32_t));
+    if (v->agg_off)    md_free(a, v->agg_off, v->ext_cap * sizeof(size_t));
     if (v->list_mem)  md_gpu_free(s, v->list_mem);
     if (v->sect_mem)  md_gpu_free(s, v->sect_mem);
     if (v->counters)  md_gpu_free(s, v->counters);
@@ -1382,6 +1406,11 @@ static bool inst_grouped(const md_render_batch_t* b) {
 static uint32_t inst_groups(const md_render_batch_t* b) {
     return (mol_count(b) + INST_GROUP - 1u) / INST_GROUP;
 }
+/* An aggregating batch's words (md_render.slang's agg_*, G groups): where its clusters' bounds, states, root and bits are */
+static size_t agg_cbounds_w(uint32_t G) { return (9u * (size_t)G + 3u) & ~(size_t)3u; }
+static size_t agg_cstate_w(uint32_t G)  { return agg_cbounds_w(G) + 8u * (((size_t)G + 63u) / 64u); }
+static size_t agg_root_w(uint32_t G)    { return (agg_cbounds_w(G) + 10u * (((size_t)G + 63u) / 64u) + 3u) & ~(size_t)3u; }
+static size_t agg_bits_w(uint32_t G)    { return agg_root_w(G) + 12u; }
 /* Its groups are 64 consecutive instances in the order of the cells of a grid over them (inst_grid): 8^bits cells,
    at most its instances (about one each at their mean density over the bounds; a membrane's sheet fills a few) */
 static uint32_t inst_grid_bits(const md_render_batch_t* b) {
@@ -2351,6 +2380,21 @@ static bool upload_tables(md_gpu_stream_t s, md_render_view_t v, const md_render
             g->roots  = v->table[j].roots;
             g->flags |= F_SHARED;
         }
+        for (uint32_t k = 0; k < v->agg_n; ++k) {
+            const uint32_t G = v->agg_groups[k];
+            const md_gpu_addr_t d = v->agg_mem + v->agg_off[k];
+            if (v->agg_src[k] == i || (i < v->agg_first && v->agg_lead[i] == v->agg_src[k] && v->agg_lead[i] != i)) {
+                g->agg_data = d;                        /* an aggregating batch: its groups' aggregates; a follower */
+                g->agg_px   = b->aggregate_px;          /* its lead's, whose groups and decisions it takes */
+                g->agg_lead = v->agg_src[k] == i ? 0u : v->agg_src[k] + 1u;
+            } else if (v->agg_first + k == i) {         /* its aggregates' batch: bounded by agg_stats */
+                g->bounds   = d + 4u * (md_gpu_addr_t)agg_cbounds_w(G);
+                g->cstate   = d + 4u * (md_gpu_addr_t)agg_cstate_w(G);
+                g->roots    = d + 4u * (md_gpu_addr_t)agg_root_w(G);
+                g->spl_axis = d + 16u * (md_gpu_addr_t)G;
+                g->flags   |= F_SHARED | F_SPL_AXIS;     /* (md_render.slang's F_ELLIPSOID, of SPHERES) */
+            }
+        }
         /* its instances (one without transforms): culled whole first (cull_roots), their fates read by its clusters */
         g->inst_work_offset    = iw;
         g->fate                = g_root_cull && g->cluster_count ? v->fate_mem + (md_gpu_addr_t)iw * 4u : 0;
@@ -3116,7 +3160,117 @@ static bool programs_use(md_render_ctx_t r, const md_render_frame_t* f) {
 static bool view_draw(md_gpu_stream_t s, md_render_view_t v, const md_render_frame_t* f, md_render_status_t* out);
 
 /* The frame's coordinate sets hashed once (sets_hash: its comparisons hash each batch's several times), then drawn */
-bool md_render_view_draw(md_gpu_stream_t s, md_render_view_t v, const md_render_frame_t* f, md_render_status_t* out) {
+/* ---- Aggregates (md_render_batch_t.aggregate_px; md_render.slang's agg_*): per aggregating batch, its groups' words
+   in agg_mem, and a batch of ours appended to the frame: SPHERES over them, flat ellipsoids (F_ELLIPSOID), its bounds
+   agg_stats' (F_SHARED: no refit), its groups drawn so its id_visible0 */
+static size_t agg_words(uint32_t G) {
+    const size_t wb = (9u * (size_t)G + 3u) & ~(size_t)3u, C = ((size_t)G + 63u) / 64u;
+    const size_t root = (wb + 10u * C + 3u) & ~(size_t)3u;
+    return (root + 12u + ((size_t)G + 31u) / 32u + 3u) & ~(size_t)3u;
+}
+
+static bool aggregates(const md_render_batch_t* b) {
+    return b->aggregate_px > 0.0f && inst_grouped(b) && !transparent(b) && b->kind != MD_RENDER_TRIANGLES;
+}
+
+/* The frame as drawn: f, or f's batches and ours in tmp (v->ext). False: out of memory */
+static bool agg_frame(md_gpu_stream_t s, md_render_view_t v, const md_render_frame_t* f, md_render_frame_t* tmp, const md_render_frame_t** out) {
+    *out = f;
+    v->agg_first = f->batch_count;
+    v->agg_n = 0;
+    const bool on = g_root_cull && v->r->atomic_int64 && !f->depth_only &&
+                    !(v->dbg_options & (MD_RENDER_DEBUG_NO_COMPUTE_RASTER | MD_RENDER_DEBUG_NO_OCCLUSION));
+    uint32_t n = 0;
+    for (uint32_t i = 0; on && i < f->batch_count; ++i) n += aggregates(&f->batches[i]) ? 1u : 0u;
+    if (!n) return true;
+    /* (n: at most so many of ours; the arrays sized for it, then n the leads': of the batches over the same instances,
+       the same transforms and sets, the first) */
+    if (f->batch_count + n > MAX_BATCHES) return true;          /* (validate's limit: none drawn so) */
+    md_allocator_i* a = v->r->alloc;
+    const uint32_t need = f->batch_count + n;
+    if (need > v->ext_cap) {
+        const uint32_t cap = need + need / 2u;
+        md_render_batch_t* e = md_realloc(a, v->ext, v->ext_cap * sizeof(*e), cap * sizeof(*e));
+        uint32_t* src = e ? md_realloc(a, v->agg_src, v->ext_cap * sizeof(uint32_t), cap * sizeof(uint32_t)) : NULL;
+        if (e) v->ext = e;
+        if (src) v->agg_src = src;
+        uint32_t* grp = src ? md_realloc(a, v->agg_groups, v->ext_cap * sizeof(uint32_t), cap * sizeof(uint32_t)) : NULL;
+        if (grp) v->agg_groups = grp;
+        size_t* off = grp ? md_realloc(a, v->agg_off, v->ext_cap * sizeof(size_t), cap * sizeof(size_t)) : NULL;
+        if (off) v->agg_off = off;
+        uint32_t* lead = off ? md_realloc(a, v->agg_lead, v->ext_cap * sizeof(uint32_t), cap * sizeof(uint32_t)) : NULL;
+        if (!lead) return false;     /* (out of memory: what was reallocated is kept; the cap is the old one's, which
+                                         the arrays all hold at least) */
+        v->agg_lead = lead;
+        v->ext_cap = cap;
+    }
+    n = 0;
+    for (uint32_t i = 0; i < f->batch_count; ++i) {
+        const md_render_batch_t* b = &f->batches[i];
+        v->agg_lead[i] = UINT32_MAX;
+        if (!aggregates(b)) continue;
+        v->agg_lead[i] = i;
+        for (uint32_t j = 0; j < i; ++j) {
+            const md_render_batch_t* o = &f->batches[j];
+            if (v->agg_lead[j] == j && o->transform == b->transform && o->transform_gpu == b->transform_gpu &&
+                o->transform_count == b->transform_count && o->coord_set == b->coord_set && o->coord_set_count == b->coord_set_count) {
+                v->agg_lead[i] = j;
+                break;
+            }
+        }
+        n += v->agg_lead[i] == i ? 1u : 0u;
+    }
+    size_t words = 0;
+    uint64_t layout = 1469598103934665603ull;
+    uint32_t k = 0;
+    for (uint32_t i = 0; i < f->batch_count; ++i) {
+        if (v->agg_lead[i] != i) continue;
+        const uint32_t G = inst_groups(&f->batches[i]);
+        v->agg_src[k] = i; v->agg_groups[k] = G; v->agg_off[k] = words * 4u;
+        words += agg_words(G);
+        layout = (layout ^ ((uint64_t)i << 32 | G)) * 0x100000001B3ull;
+        k++;
+    }
+    const md_gpu_addr_t old = v->agg_mem;
+    if (!gpu_realloc(s, &v->agg_mem, &v->agg_cap, words * 4u)) return false;
+    if (v->agg_mem != old || layout != v->agg_layout) {          /* none drawn so yet: the bits clear */
+        if (!md_gpu_memset(s, v->agg_mem, 0, words * 4u)) return false;
+        v->agg_layout = layout;
+        v->agg_valid  = false;
+    }
+    memcpy(v->ext, f->batches, f->batch_count * sizeof(md_render_batch_t));
+    for (k = 0; k < n; ++k) {
+        const md_render_batch_t* src = &f->batches[v->agg_src[k]];
+        const uint32_t G = v->agg_groups[k];
+        const md_gpu_addr_t d = v->agg_mem + v->agg_off[k];
+        md_render_batch_t* b = &v->ext[f->batch_count + k];
+        memset(b, 0, sizeof(*b));
+        b->key   = src->key | (1ull << 63);
+        b->kind  = MD_RENDER_SPHERES;
+        b->count = G;
+        b->points.count         = G;
+        b->points.position      = d;
+        b->points.stride        = 16;
+        b->points.radius        = d + 12u;
+        b->points.radius_stride = 16;
+        b->points.point_color   = d + 32u * (md_gpu_addr_t)G;
+        b->style.spheres.radius_scale = 1.0f;
+        b->color      = src->color;
+        b->color.mode = MD_RENDER_COLOR_POINTS;
+        b->id_visible[0].data = d + 4u * (md_gpu_addr_t)agg_bits_w(G);
+    }
+    v->agg_n = n;
+    *tmp = *f;
+    tmp->batches     = v->ext;
+    tmp->batch_count = f->batch_count + n;
+    *out = tmp;
+    return true;
+}
+
+bool md_render_view_draw(md_gpu_stream_t s, md_render_view_t v, const md_render_frame_t* f_in, md_render_status_t* out) {
+    md_render_frame_t f_ext;
+    const md_render_frame_t* f = f_in;
+    if (v && f_in && s && !agg_frame(s, v, f_in, &f_ext, &f)) return false;
     if (v && f && f->batch_count && f->batches) {
         if (f->batch_count > v->set_hash_cap) {
             uint64_t* h = md_realloc(v->r->alloc, v->set_hash, v->set_hash_cap * sizeof(uint64_t), f->batch_count * sizeof(uint64_t));
@@ -3134,6 +3288,19 @@ bool md_render_view_draw(md_gpu_stream_t s, md_render_view_t v, const md_render_
     g_sets_hashed.n = 0;
     g_sets_hashed.h = NULL;
     return ok;
+}
+
+/* The groups' aggregates (agg_stats): a group each, then each 64's bounds, then each batch's root */
+static bool agg_run(md_gpu_stream_t s, md_render_view_t v) {
+    gpu_args_t a = base_args(v);
+    a.mode = 1;
+    const uint32_t g = v->total_copy_work < 65535u ? (v->total_copy_work ? v->total_copy_work : 1u) : 65535u;
+    if (!md_gpu_launch(s, v->r->k_agg_stats, md_gpu_grid(g, 1, 1), &a, sizeof(a)) ||
+        !pass(s, v, v->r->k_agg_stats, 2, v->total_copy_work, 0) ||
+        !pass(s, v, v->r->k_agg_stats, 3, v->total_copy_work, 0)) return false;
+    PASS_DONE("aggregates");
+    v->agg_valid = true;
+    return true;
 }
 
 static bool view_draw(md_gpu_stream_t s, md_render_view_t v, const md_render_frame_t* f, md_render_status_t* out) {
@@ -3165,6 +3332,8 @@ static bool view_draw(md_gpu_stream_t s, md_render_view_t v, const md_render_fra
     if (lists_poll(v) && v->has_raster) c = CHANGE_RASTER;     /* a raster lost entries its lists may now hold */
     const bool geometry_same = geometry_unchanged(v, f);
     if (!geometry_same || !instance_xforms_unchanged(v, f)) v->bbox_valid = false;     /* before remember() */
+    if (!v->bbox_valid || !v->has_raster || f->content[MD_RENDER_CONTENT_APPEARANCE] != v->last.content[MD_RENDER_CONTENT_APPEARANCE])
+        v->agg_valid = false;      /* the aggregates' colours too */
     bool sets_joints = false;
     const bool sets_only     = !geometry_same && geometry_sets_only(v, f, &sets_joints);     /* before the tables are this frame's */
     const bool state_changed = v->has_raster && f->content[MD_RENDER_CONTENT_STATE] != v->last.content[MD_RENDER_CONTENT_STATE];
@@ -3385,6 +3554,35 @@ static bool view_draw(md_gpu_stream_t s, md_render_view_t v, const md_render_fra
             PASS_DONE("refit roots");
         }
         v->bounds_valid = true;
+        /* The copies' bounds (bound_copies), the grouped batches' instances in their grids' order first, for phase
+           2's copies' cull, and the aggregates of the groups (agg_stats), which phase 1 draws already. Kept while
+           the geometry and the instance transforms are: a template's millions of instances in groups bounded once */
+        if (occlusion && gv.root_cull && !v->bbox_valid) {
+            /* the grouped batches' instances in their grids' order first (inst_grid), their groups' words
+               anew (each the youngest age of its instances') */
+            if (v->igrid_cells) {
+                const uint32_t blocks = v->igrid_blocks;
+                const md_gpu_addr_t ig = v->igrid_mem;
+                const md_gpu_addr_t bounds = ig + ((md_gpu_addr_t)((v->igrid_cells + 4u) & ~3u) + ((blocks + 4u) & ~3u) +
+                                                   3u * (md_gpu_addr_t)v->total_mol_work + v->inst_words) * 4u;
+                if (!md_gpu_memset(s, ig, 0, (size_t)v->igrid_cells * 4u) ||
+                    !md_gpu_memset(s, bounds, 0, (size_t)f->batch_count * 32u) ||
+                    !pass(s, v, r->k_inst_grid, 1, v->total_mol_work, 0) ||
+                    !pass(s, v, r->k_inst_grid, 2, v->total_mol_work, 0) ||
+                    !pass(s, v, r->k_inst_grid, 3, 64u * blocks, 0) ||
+                    !pass(s, v, r->k_inst_grid, 4, 64u, 0) ||
+                    !pass(s, v, r->k_inst_grid, 5, 64u * blocks, 0) ||
+                    !pass(s, v, r->k_inst_grid, 6, v->total_mol_work, 0)) return false;
+                PASS_DONE("instance grid");
+            }
+            /* the aggregates of the groups (in the grid's order) before the copies' bounds: their batch's root is
+               agg_stats', which bound_copies reads */
+            if (v->agg_n && !agg_run(s, v)) return false;
+            if (!md_gpu_memset(s, v->fate_mem + (md_gpu_addr_t)v->bbox_off * 4u, 0, (size_t)v->bbox_slots * 64u) ||
+                !pass(s, v, r->k_bound_copies, 2, v->total_mol_work, 0)) return false;
+            v->bbox_valid = true;
+        }
+        if (occlusion && gv.root_cull && v->agg_n && !v->agg_valid && !agg_run(s, v)) return false;
 
         /* Phase 1: the visible set's entries (cull_clusters), then the
            elements of those in the frustum in their masks; without
@@ -3426,30 +3624,8 @@ static bool view_draw(md_gpu_stream_t s, md_render_view_t v, const md_render_fra
             if (gv.root_cull) {
                 /* the copies first: each batch's instances' bound in a copy's space, each copy against it (their
                    ages), then the instances of those seen, then the clusters of the instances seen */
-                /* (their bounds kept while the geometry and the instance transforms are: a template's millions of
-                   instances in groups bounded once) */
-                if (!v->bbox_valid) {
-                    /* the grouped batches' instances in their grids' order first (inst_grid), their groups' words
-                       anew (each the youngest age of its instances') */
-                    if (v->igrid_cells) {
-                        const uint32_t blocks = v->igrid_blocks;
-                        const md_gpu_addr_t ig = v->igrid_mem;
-                        const md_gpu_addr_t bounds = ig + ((md_gpu_addr_t)((v->igrid_cells + 4u) & ~3u) + ((blocks + 4u) & ~3u) +
-                                                           3u * (md_gpu_addr_t)v->total_mol_work + v->inst_words) * 4u;
-                        if (!md_gpu_memset(s, ig, 0, (size_t)v->igrid_cells * 4u) ||
-                            !md_gpu_memset(s, bounds, 0, (size_t)f->batch_count * 32u) ||
-                            !pass(s, v, r->k_inst_grid, 1, v->total_mol_work, 0) ||
-                            !pass(s, v, r->k_inst_grid, 2, v->total_mol_work, 0) ||
-                            !pass(s, v, r->k_inst_grid, 3, 64u * blocks, 0) ||
-                            !pass(s, v, r->k_inst_grid, 4, 64u, 0) ||
-                            !pass(s, v, r->k_inst_grid, 5, 64u * blocks, 0) ||
-                            !pass(s, v, r->k_inst_grid, 6, v->total_mol_work, 0)) return false;
-                        PASS_DONE("instance grid");
-                    }
-                    if (!md_gpu_memset(s, v->fate_mem + (md_gpu_addr_t)v->bbox_off * 4u, 0, (size_t)v->bbox_slots * 64u) ||
-                        !pass(s, v, r->k_bound_copies, 2, v->total_mol_work, 0)) return false;
-                    v->bbox_valid = true;
-                }
+                /* (their bounds made before phase 1, kept while the geometry and the instance transforms are: a
+                   template's millions of instances in groups bounded once) */
                 if (!pass(s, v, r->k_cull_copies, 2, v->total_copy_work, 0) || !fin(s, v, 42)) return false;
                 PASS_DONE("copies2");
                 if (!pass(s, v, r->k_cull_roots, 2, 0, C_GRID_COPY) || !fin(s, v, 41)) return false;
@@ -3528,6 +3704,7 @@ static bool view_draw(md_gpu_stream_t s, md_render_view_t v, const md_render_fra
         PASS_DONE("state lists");
     }
 
+    if (resolve && !raster && v->agg_n && !v->agg_valid && v->bbox_valid && !agg_run(s, v)) return false;   /* their colours */
     if (resolve) {
         const char* last = run_resolve(s, v, f, raster, compute);
         if (!last) return false;
@@ -3927,7 +4104,7 @@ bool md_render_debug_kernel_info(md_render_ctx_t r, uint32_t i, const char** nam
         { "mask_visible", r->k_mask_visible }, { "export_targets", r->k_export }, { "pick", r->k_pick },
         { "refit_heavy", r->k_refit_heavy }, { "cull_heavy", r->k_cull_heavy }, { "resolve_heavy", r->k_resolve_heavy }, { "resolve_poly", r->k_resolve_poly }, { "spline_order", r->k_spline_order }, { "spline_records", r->k_spline_records }, { "spline_sections", r->k_spline_sections },
         { "refit_roots", r->k_refit_roots }, { "cull_roots", r->k_cull_roots },
-        { "bound_copies", r->k_bound_copies }, { "cull_copies", r->k_cull_copies }, { "inst_grid", r->k_inst_grid },
+        { "bound_copies", r->k_bound_copies }, { "cull_copies", r->k_cull_copies }, { "inst_grid", r->k_inst_grid }, { "agg_stats", r->k_agg_stats },
     };
     if (i >= sizeof(ks) / sizeof(ks[0])) return false;
     if (name) *name = ks[i].n;

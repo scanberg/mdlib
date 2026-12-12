@@ -115,6 +115,8 @@ static const uint F_FADE_THIN    = 1u << 18;  // ... its elements dropped one by
 static const uint F_FADE         = F_FADE_OUT | F_FADE_IN;
 static const uint F_SPL_AXIS     = 1u << 19;  // SPLINES: spl_axis
 static const uint F_TRI_NORMAL   = 1u << 19;  // TRIANGLES: tri_normal (the spline bit, of another kind)
+static const uint F_ELLIPSOID    = 1u << 19;  // SPHERES: flat ellipsoids within their spheres, spl_axis' float4 per point
+                                              // their shapes (ell_*; the aggregates', agg_stats)
 static const uint F_SPL_PROFILE  = 1u << 20;  // SPLINES: spl_profile
 static const uint F_INDEX16      = 1u << 20;  // CAPSULES: a compact index (index_base; the spline bit, of another kind)
 static const uint F_SPL_THROUGH  = 1u << 21;  // SPLINES: through their control points (spline_controls)
@@ -301,7 +303,10 @@ struct BatchData {
     uint    pk_split0;
     uint    pk_split1;
     uint*   pk_vbox;            // packed velocities: their blocks' boxes (packed.vel_box), 0: half3
-    uint*   _pkpad;
+    uint*   agg_data;           // COPY_GROUPS with agg_px: its groups' aggregates (agg_*; agg_stats), null: none
+    float   agg_px;             // a group under so many pixels across drawn as its aggregate (cull_copies)
+    uint    agg_lead;           // a follower (the same instances as an earlier aggregating batch): that batch's slot + 1,
+                                // whose instances' order (inst_grid), groups' decisions (agg_data's bits) it takes
 };
 static const uint COPY_NONE = 0u, COPY_COPIES = 1u, COPY_TRANSFORMS = 2u;
 // COPY_GROUPS: no copies, its instances in groups of mols_per_copy (64) each culled whole as a copy, by a bound of its
@@ -1148,6 +1153,58 @@ float sphere_hit(Ray r, float3 c, float rad, bool h_clamped) {
         h = 0.0;
     }
     return tc - b - sqrt(h);
+}
+
+// ---- Ellipsoids (F_ELLIPSOID): a sphere's point (centre) and radius (its bound: the longest semi-axis) and a shape,
+// float4 per point: its axes' rotation, a unit quaternion's x, y, z (w >= 0, from them), and in w, -(1 + k) for the
+// semi-axes as 6 bits each of the radius (k = fx | fy << 6 | fz << 12, f / 63; at least 1) and its surface's roughness
+// in 6 more (fs << 18, ell_rough: 0 smooth). Negative w tells it
+// from a sphere's staging (small_prepare: gb.w, the kind). The raster and the resolve read the same float4, so
+// their hits agree. Its axes are in the batch's space (no instance transform: the aggregates' batch has none).
+void ell_axes(ViewData v, float4 sh, float r, out float3 u0, out float3 u1, out float3 u2, out float3 sa) {
+    float3 q = sh.xyz;
+    float  w = sqrt(max(1.0 - dot(q, q), 0.0));
+    float3 c0 = float3(1.0 - 2.0 * (q.y * q.y + q.z * q.z), 2.0 * (q.x * q.y + w * q.z), 2.0 * (q.x * q.z - w * q.y));
+    float3 c1 = float3(2.0 * (q.x * q.y - w * q.z), 1.0 - 2.0 * (q.x * q.x + q.z * q.z), 2.0 * (q.y * q.z + w * q.x));
+    float3 c2 = float3(2.0 * (q.x * q.z + w * q.y), 2.0 * (q.y * q.z - w * q.x), 1.0 - 2.0 * (q.x * q.x + q.y * q.y));
+    u0 = mulv(M(v, view), c0);
+    u1 = mulv(M(v, view), c1);
+    u2 = mulv(M(v, view), c2);
+    uint k = uint(-sh.w - 1.0);
+    sa = r * max(float3(float(k & 63u), float((k >> 6) & 63u), float((k >> 12) & 63u)), float3(1.0)) / 63.0;
+}
+
+// An ellipsoid's roughness s (0..1): of the aggregates, 1 - cos of the half-angle of the caps its instances' spheres
+// show (agg_stats: their spacing to their radius). Its shading's normal: the visible normals' mean, the ellipsoid's
+// pulled toward the eye: the caps face it where the ellipsoid is seen edge-on (spheres touching, s 1, seen at a
+// grazing angle: the mean of the quarter of each facing the eye and up, 32 degrees from the eye, normal weight
+// 0.39 to the eye's 0.61). Its darkening is in its colour (agg_stats).
+float ell_rough(float4 sh) { return float((uint(-sh.w - 1.0) >> 18) & 63u) / 63.0; }
+float3 ell_shading_normal(float3 n, float3 to_eye, float rough) {
+    return normalize(n * (1.0 - 0.61 * rough) + to_eye * (0.61 * rough));
+}
+
+// The nearer root's t of ray r (view space) against the ellipsoid at c, or -1 (h_clamped: the closest approach, as
+// sphere_hit); n_local its point in the unit sphere's frame (the normal: sum of u_k n_k / sa_k)
+float ell_hit(ViewData v, Ray r, float3 c, float rad, float4 sh, bool h_clamped, out float3 n_view) {
+    float3 u0, u1, u2, sa;
+    ell_axes(v, sh, rad, u0, u1, u2, sa);
+    float  tc;
+    Ray    l  = ray_near(r, c, tc);
+    float3 oc = l.o - c;
+    float3 o  = float3(dot(oc, u0), dot(oc, u1), dot(oc, u2)) / sa;
+    float3 d  = float3(dot(l.d, u0), dot(l.d, u1), dot(l.d, u2)) / sa;
+    float  A  = dot(d, d), B = dot(o, d), C = dot(o, o) - 1.0;
+    float  h  = B * B - A * C;
+    n_view = float3(0.0, 0.0, 1.0);
+    if (h < 0.0) {
+        if (!h_clamped) return -1.0;
+        h = 0.0;
+    }
+    float t = (-B - sqrt(h)) / max(A, 1e-30);
+    float3 pl = (o + d * t) / sa;
+    n_view = normalize(u0 * pl.x + u1 * pl.y + u2 * pl.z);
+    return tc + t;
 }
 
 // Ray against the capsule pa-pb of radius rad (Quilez). t, or -1.
@@ -3885,6 +3942,7 @@ Bounds box_bounds(ViewData v, ClusterSphere cs) {
 bool cluster_small(ViewData v, Batch b, ClusterSphere cs, Bounds bd) {
     if (v.compute_raster == 0u || bd.near_clip || bd.outside) return false;
     if (b.kind != KIND_SPHERES && b.kind != KIND_CAPSULES) return false;
+    if (b.kind == KIND_SPHERES && (b.flags & F_ELLIPSOID) != 0u) return true;      // ellipsoids: the compute raster's alone
     if (b.opacity < 1.0 || (b.flags & (F_DASHED | F_SHAPED)) != 0u) return false;
     float gw = length(float3(v.proj0.w, v.proj1.w, v.proj2.w));
     float w  = w_clip(v, cs.c) - cs.r * gw;
@@ -4064,19 +4122,39 @@ void cull_copies(uint3 tid : SV_DispatchThreadID, uint gi : SV_GroupIndex) {
             uint  nm   = grp ? min(b.p->mols_per_copy, b.p->instance_count - c * b.p->mols_per_copy) : b.p->mols_per_copy;   // its instances
             uint2 nv   = uint2(bb[8], bb[9]);
             uint fate  = FATE_OUTSIDE;
+            bool agg   = false;             // drawn as its aggregate (agg_stats), under agg_px pixels across
             if (nv.y > 0u) {
                 float4 lo = float4(-of_ord(bb[0]), -of_ord(bb[1]), -of_ord(bb[2]), of_ord(bb[3]));
                 float4 hi = float4(of_ord(bb[4]), of_ord(bb[5]), of_ord(bb[6]), of_ord(bb[7]));
                 ClusterSphere cs = box_sphere_t(v, b, copy_xf(b, c), lo, hi, 1u);
                 Bounds bd = box_bounds(v, cs);
                 fate = bd.outside ? FATE_OUTSIDE : (!bd.near_clip && hiz_occluded(v, MD_ARGS.hiz, bd)) ? FATE_OCCLUDED : FATE_SHOWN;
+                if (grp && b.p->agg_data != nullptr) {
+                    // across, where it is nearest; a group drawn so last raster stays so up to a quarter more
+                    // (no flicker at the threshold)
+                    uint*  bits = agg_bits(b.p->agg_data, b.p->copy_items);
+                    bool   was  = (bits[c >> 5] & (1u << (c & 31u))) != 0u;
+                    float  gw   = length(float3(v.proj0.w, v.proj1.w, v.proj2.w));
+                    float  wn   = w_clip(v, cs.c) - cs.r * gw;
+                    float  px   = wn > 0.0 ? 2.0 * cs.r / pixel_size(v, wn) : 3.0e38;
+                    bool   now  = fate == FATE_OUTSIDE || b.p->agg_lead != 0u ? was : !bd.near_clip && px <= b.p->agg_px * (was ? 1.25 : 1.0);
+                    if (now != was) {        // (a follower's: its lead's decision, as it was, lead's or not this raster)
+                        if (now) InterlockedOr(bits[c >> 5], 1u << (c & 31u));
+                        else     InterlockedAnd(bits[c >> 5], ~(1u << (c & 31u)));
+                    }
+                    agg = now && fate != FATE_OUTSIDE;
+                }
             }
             uint w    = words[i];
             uint age  = (w >> 4) & 15u;
-            uint nage = fate == FATE_SHOWN ? 0u : fate == FATE_OCCLUDED ? min(age + 1u, 15u) : 15u;
-            words[i] = fate | (nage << 4);
-            if (fate == FATE_SHOWN) {
+            uint nage = fate == FATE_SHOWN && !agg ? 0u : fate == FATE_OCCLUDED ? min(age + 1u, 15u) : 15u;
+            words[i] = (agg ? FATE_OUTSIDE : fate) | (nage << 4);    // an aggregate's instances: out of the set
+            if (fate == FATE_SHOWN && !agg) {
                 cc = nm;
+            } else if (agg) {
+                uint all = b.count * nm;                    // its elements stand behind its aggregate: hidden
+                bool counted = age >= v.vis_keep;           // (those phase 1 drew from the set not counted again)
+                n_hid = all - min(nv.x, all) + (counted ? min(nv.x, all) : 0u);
             } else {
                 uint all = b.count * nm;                    // elements of a copy
                 bool counted = age >= v.vis_keep;           // out of the set: none of its clusters phase 1's
@@ -4107,6 +4185,234 @@ void cull_copies(uint3 tid : SV_DispatchThreadID, uint gi : SV_GroupIndex) {
         uint base = rr_base;
         for (uint q = gi; q < nrec; q += 64u) if (base + q < v.copy_rec_cap) rec[base + q] = uint4(i0, q * 64u, total, 0u);
         GroupMemoryBarrierWithGroupSync();
+    }
+}
+
+// ---- Aggregates: a grouped batch (COPY_GROUPS) with agg_px draws each group under agg_px pixels across as one flat
+// ellipsoid of its instances' statistics in place of them (cull_copies decides; hysteresis by its bit), through a
+// batch of md_render's own: SPHERES with F_ELLIPSOID, an element a group, its clusters 64 groups, its bounds, states
+// and root these (F_SHARED: no refit), the groups drawn so its id_visible0. agg_data, in words, G groups, C = G / 64
+// rounded up: per group its centre and bound (float4) [G], its shape (float4, ell_*) [G], its colour (RGBA8) [G];
+// per cluster its bounds (float4 x 2) [C], its states (uint x 2) [C]; its root (float4 x 3); the groups drawn as
+// aggregates, bits [G / 32]. Made with the groups' bounds (agg_stats, after bound_copies), and anew when the colours
+// change. The aggregate's colour is the mean of four of each instance's points' (rgb as squares); its shape the
+// ellipsoid of uniform density of the instances' covariance: their centres' and each one's own box's.
+uint   agg_wb(uint G)                    { return (9u * G + 3u) & ~3u; }
+float4* agg_pos(uint* d, uint G)         { return (float4*)d; }
+float4* agg_shape(uint* d, uint G)       { return (float4*)(d + 4u * G); }
+uint*  agg_color(uint* d, uint G)        { return d + 8u * G; }
+float4* agg_cbounds(uint* d, uint G)     { return (float4*)(d + agg_wb(G)); }
+uint*  agg_cstate(uint* d, uint G)       { return d + agg_wb(G) + 8u * ((G + 63u) / 64u); }
+float4* agg_root(uint* d, uint G)        { return (float4*)(d + ((agg_wb(G) + 10u * ((G + 63u) / 64u) + 3u) & ~3u)); }
+uint*  agg_bits(uint* d, uint G)         { return (uint*)agg_root(d, G) + 12u; }
+
+// Of a symmetric 3x3 (xx, yy, zz; xy, xz, yz): its eigenvalues and eigenvectors (columns), cyclic Jacobi
+void sym3_eigen(float3 dg, float3 od, out float3 l, out float3 e0, out float3 e1, out float3 e2) {
+    float a[3][3];
+    a[0][0] = dg.x; a[1][1] = dg.y; a[2][2] = dg.z;
+    a[0][1] = a[1][0] = od.x; a[0][2] = a[2][0] = od.y; a[1][2] = a[2][1] = od.z;
+    float q[3][3];
+    [ForceUnroll] for (int i = 0; i < 3; ++i) [ForceUnroll] for (int j = 0; j < 3; ++j) q[i][j] = i == j ? 1.0 : 0.0;
+    for (int sweep = 0; sweep < 10; ++sweep) {
+        [ForceUnroll] for (int pq = 0; pq < 3; ++pq) {
+            int p = pq == 2 ? 1 : 0, r = pq == 0 ? 1 : 2;
+            float apq = a[p][r];
+            if (abs(apq) < 1e-30) continue;
+            float th = 0.5 * (a[r][r] - a[p][p]) / apq;
+            float t  = sign(th) / (abs(th) + sqrt(th * th + 1.0));
+            if (th == 0.0) t = 1.0;
+            float c = 1.0 / sqrt(t * t + 1.0), sn = t * c;
+            [ForceUnroll] for (int k = 0; k < 3; ++k) {        // a = J^T a J
+                float akp = a[k][p], akr = a[k][r];
+                a[k][p] = c * akp - sn * akr;
+                a[k][r] = sn * akp + c * akr;
+            }
+            [ForceUnroll] for (int k = 0; k < 3; ++k) {
+                float apk = a[p][k], ark = a[r][k];
+                a[p][k] = c * apk - sn * ark;
+                a[r][k] = sn * apk + c * ark;
+            }
+            [ForceUnroll] for (int k = 0; k < 3; ++k) {        // q = q J
+                float qkp = q[k][p], qkr = q[k][r];
+                q[k][p] = c * qkp - sn * qkr;
+                q[k][r] = sn * qkp + c * qkr;
+            }
+        }
+    }
+    l  = float3(a[0][0], a[1][1], a[2][2]);
+    e0 = float3(q[0][0], q[1][0], q[2][0]);
+    e1 = float3(q[0][1], q[1][1], q[2][1]);
+    e2 = float3(q[0][2], q[1][2], q[2][2]);
+}
+
+// A rotation's columns (right-handed) as a unit quaternion's x, y, z (w >= 0)
+float3 quat_xyz(float3 c0, float3 c1, float3 c2) {
+    float tr = c0.x + c1.y + c2.z;
+    float4 q;
+    if (tr > 0.0) {
+        float s = sqrt(tr + 1.0) * 2.0;
+        q = float4((c1.z - c2.y) / s, (c2.x - c0.z) / s, (c0.y - c1.x) / s, 0.25 * s);
+    } else if (c0.x > c1.y && c0.x > c2.z) {
+        float s = sqrt(1.0 + c0.x - c1.y - c2.z) * 2.0;
+        q = float4(0.25 * s, (c1.x + c0.y) / s, (c2.x + c0.z) / s, (c1.z - c2.y) / s);
+    } else if (c1.y > c2.z) {
+        float s = sqrt(1.0 + c1.y - c0.x - c2.z) * 2.0;
+        q = float4((c1.x + c0.y) / s, 0.25 * s, (c2.y + c1.z) / s, (c2.x - c0.z) / s);
+    } else {
+        float s = sqrt(1.0 + c2.z - c0.x - c1.y) * 2.0;
+        q = float4((c2.x + c0.z) / s, (c2.y + c1.z) / s, 0.25 * s, (c0.y - c1.x) / s);
+    }
+    q = normalize(q);
+    return q.w < 0.0 ? -q.xyz : q.xyz;
+}
+
+// Element e's point whose attribute colours it (agg_stats' samples)
+uint agg_point(Batch b, uint e) {
+    return b.kind == KIND_CAPSULES ? capsule_pair(b, e).x : point_of(b, e, 0u, 1u);
+}
+
+groupshared float4 ag_a[64];        // sums: centre less the reference, count
+groupshared float4 ag_b[64];        // xx, yy, zz
+groupshared float4 ag_c[64];        // xy, xz, yz
+groupshared float4 ag_d[64];        // colour: rgb squared, alpha; its samples
+groupshared float3 ag_ref;
+
+// mode 1: a group each (gid): its aggregate (centre, bound, shape, colour); mode 2: a thread each of the groups,
+// those first of 64 their cluster's bounds and states; mode 3: the thread of each batch's first group its root
+[shader("compute")]
+[numthreads(64, 1, 1)]
+void agg_stats(uint3 tid : SV_DispatchThreadID, uint3 gid : SV_GroupID, uint gi : SV_GroupIndex) {
+    Args     a = MD_ARGS;
+    ViewData v = a.vd;
+    uint n = v.total_copy_work;
+    if (a.mode == 1u) {
+        for (uint i = gid.x; i < n; i += min(n, 65535u)) {          // uniform over the group
+            uint  slot = find_batch_copy_work(a.batches, v.batch_count, i);
+            Batch b    = batch_at(a.batches, slot);
+            if (b.p->copy_mode != COPY_GROUPS || b.p->agg_data == nullptr || b.p->agg_lead != 0u) continue;
+            uint  c = i - b.p->copy_work_offset, G = b.p->copy_items;
+            uint  p = c * 64u + gi;
+            bool  ok = p < b.p->instance_count;
+            uint  m = ok ? ig_order(v)[b.p->mol_work_offset + p] : 0u;
+            float3 ci = float3(0.0), hl = float3(0.0);
+            float  cc = 0.0;                    // the cosine of its spheres' caps' half-angle (ell_rough)
+            Mat    T;
+            if (ok) {
+                Batch  bs = with_inst_set(b, m);
+                float4 l = bs.p->roots[3u * bs.si_ + 0u], h = bs.p->roots[3u * bs.si_ + 1u];
+                ok = l.x <= h.x;
+                float pad = b.kind == KIND_SPHERES ? h.w * b.s0 + b.s1 : b.kind == KIND_SPLINES ? h.w : h.w * capsule_reach(b);
+                T  = load_transform(b.p->transforms, m);
+                ci = mulp(T, 0.5 * (l.xyz + h.xyz));
+                hl = 0.5 * (h.xyz - l.xyz) + pad;
+                // its spheres' spacing (the box of their centres, a diameter at least each way, over their count:
+                // one sphere's 2r) to their diameter: a sphere's cap the neighbours leave, half-angle asin(d / 2r), in
+                // the instance's scale (none: either the same)
+                float3 bx = max(h.xyz - l.xyz, float3(max(2.0 * pad, 1e-6)));
+                float  d  = pow(bx.x * bx.y * bx.z / float(max(b.count, 1u)), 1.0 / 3.0);
+                float  x  = min(d / max(2.0 * pad, 1e-6), 1.0);
+                cc = sqrt(1.0 - x * x);
+            }
+            if (gi == 0u) ag_ref = ci;
+            GroupMemoryBarrierWithGroupSync();
+            float3 d  = ci - ag_ref;
+            float3 a0 = ok ? T.c0.xyz * hl.x : float3(0.0), a1 = ok ? T.c1.xyz * hl.y : float3(0.0), a2 = ok ? T.c2.xyz * hl.z : float3(0.0);
+            // its own box as a uniform density's covariance (half extents^2 / 3), and its centre's spread
+            float3 dg = (a0 * a0 + a1 * a1 + a2 * a2) / 3.0 + d * d;
+            float3 od = float3(a0.x * a0.y + a1.x * a1.y + a2.x * a2.y, a0.x * a0.z + a1.x * a1.z + a2.x * a2.z,
+                               a0.y * a0.z + a1.y * a1.z + a2.y * a2.z) / 3.0 + d.xxy * d.yzz;
+            float4 col = float4(0.0);
+            if (ok) {
+                Batch  bi = batch_inst(a.batches, slot, m);
+                uint   cnt = max(b.count, 1u), step = cnt / 4u + 1u, h0 = (m * 2654435761u) % cnt;
+                for (uint k = 0u; k < 4u; ++k) {
+                    uint pi = agg_point(bi, (h0 + k * step) % cnt);
+                    uint ai = attr_of(bi, pi);
+                    float4 f = unpack_rgba8(b.kind == KIND_SPHERES ? sphere_color_packed(bi, pi, ai) : attr_color_packed(bi, ai));
+                    col += float4(f.rgb * f.rgb, f.a);
+                }
+            }
+            ag_a[gi] = ok ? float4(d, 1.0) : float4(0.0);
+            ag_b[gi] = ok ? float4(dg, cc) : float4(0.0);
+            ag_c[gi] = ok ? float4(od, 0.0) : float4(0.0);
+            ag_d[gi] = col;
+            GroupMemoryBarrierWithGroupSync();
+            for (uint off = 32u; off > 0u; off >>= 1u) {
+                if (gi < off) { ag_a[gi] += ag_a[gi + off]; ag_b[gi] += ag_b[gi + off]; ag_c[gi] += ag_c[gi + off]; ag_d[gi] += ag_d[gi + off]; }
+                GroupMemoryBarrierWithGroupSync();
+            }
+            if (gi == 0u) {
+                uint*  dd  = b.p->agg_data;
+                float  cn  = ag_a[0].w;
+                if (cn > 0.0) {
+                    float3 md = ag_a[0].xyz / cn;
+                    float3 cd = ag_b[0].xyz / cn - md * md;
+                    float3 co = ag_c[0].xyz / cn - md.xxy * md.yzz;
+                    float3 l, e0, e1, e2;
+                    sym3_eigen(cd, co, l, e0, e1, e2);
+                    if (dot(cross(e0, e1), e2) < 0.0) e2 = -e2;
+                    float3 sa = sqrt(5.0 * max(l, float3(0.0)));     // a uniform ellipsoid's variance: a^2 / 5
+                    float  r  = max(max(sa.x, sa.y), max(sa.z, 1e-3));
+                    uint3  f  = uint3(clamp(round(sa / r * 63.0), float3(1.0), float3(63.0)));
+                    // the caps' surface: its mean visible normal (projected area, cap of half-angle acos cc) of length
+                    // 2 (1 + cc + cc^2) / (3 (1 + cc)): 2/3 for spheres apart, 1 smooth. The shading about linear in
+                    // the normal, the colour (linear: as squares) by that length, the normal its direction
+                    float  mc = ag_b[0].w / cn;
+                    float  kd = 2.0 * (1.0 + mc + mc * mc) / (3.0 * (1.0 + mc));
+                    uint   fs = uint(round(saturate(1.0 - mc) * 63.0));
+                    agg_pos(dd, G)[c]   = float4(ag_ref + md, r);
+                    agg_shape(dd, G)[c] = float4(quat_xyz(e0, e1, e2), -(1.0 + float(f.x | (f.y << 6) | (f.z << 12) | (fs << 18))));
+                    float4 m4 = ag_d[0] / (4.0 * cn);
+                    m4.rgb *= kd;
+                    uint4  q  = uint4(round(saturate(float4(sqrt(m4.rgb), m4.a)) * 255.0));
+                    agg_color(dd, G)[c] = q.x | (q.y << 8) | (q.z << 16) | (q.w << 24);
+                } else {
+                    agg_pos(dd, G)[c]   = float4(0.0);                    // none: radius 0, not drawn
+                    agg_shape(dd, G)[c] = float4(0.0, 0.0, 0.0, -2.0);
+                    agg_color(dd, G)[c] = 0u;
+                }
+            }
+            GroupMemoryBarrierWithGroupSync();
+        }
+        return;
+    }
+    uint i = tid.x;
+    if (i >= n) return;
+    uint  slot = find_batch_copy_work(a.batches, v.batch_count, i);
+    Batch b    = batch_at(a.batches, slot);
+    if (b.p->copy_mode != COPY_GROUPS || b.p->agg_data == nullptr || b.p->agg_lead != 0u) return;
+    uint  c = i - b.p->copy_work_offset, G = b.p->copy_items, C = (G + 63u) / 64u;
+    uint* dd = b.p->agg_data;
+    if (a.mode == 2u && (c & 63u) == 0u) {
+        float4 lo = float4(3.0e38, 3.0e38, 3.0e38, 0.0), hi = float4(-3.0e38, -3.0e38, -3.0e38, 0.0);
+        uint nv = 0u;
+        for (uint g = c; g < min(c + 64u, G); ++g) {
+            float4 pc = agg_pos(dd, G)[g];
+            if (pc.w <= 0.0) continue;
+            lo = float4(min(lo.xyz, pc.xyz), max(lo.w, pc.w));
+            hi = float4(max(hi.xyz, pc.xyz), 0.0);
+            nv++;
+        }
+        uint k = c / 64u;
+        agg_cbounds(dd, G)[2u * k + 0u] = lo;
+        agg_cbounds(dd, G)[2u * k + 1u] = hi;
+        agg_cstate(dd, G)[2u * k + 0u]  = 0u;
+        agg_cstate(dd, G)[2u * k + 1u]  = nv;
+    } else if (a.mode == 3u && c == 0u) {
+        float4 lo = float4(3.0e38, 3.0e38, 3.0e38, 0.0), hi = float4(-3.0e38, -3.0e38, -3.0e38, 0.0);
+        uint vis = 0u, ne = 0u;
+        for (uint k = 0u; k < C; ++k) {
+            uint cv = agg_cstate(dd, G)[2u * k + 1u];
+            if (cv == 0u) continue;
+            vis += cv;
+            ne  += 1u;
+            float4 l = agg_cbounds(dd, G)[2u * k], h = agg_cbounds(dd, G)[2u * k + 1u];
+            lo = float4(min(lo.xyz, l.xyz), max(lo.w, l.w));
+            hi = float4(max(hi.xyz, h.xyz), 0.0);
+        }
+        agg_root(dd, G)[0] = lo;
+        agg_root(dd, G)[1] = hi;
+        agg_root(dd, G)[2] = float4(asfloat(vis), asfloat(ne), 0.0, 0.0);
     }
 }
 
@@ -4199,7 +4505,9 @@ void inst_grid(uint3 tid : SV_DispatchThreadID, uint gi : SV_GroupIndex) {
         uint* gb = ig_bounds(v) + 8u * slot;
         if (mode == 6u) {
             if (valid) {
-                uint pos = cnt[ig_key(v)[p]] + ig_rank(v)[p] - cnt[b.p->ig_cell_base];
+                uint lp = p, lb = b.p->ig_cell_base;             // a follower: by its lead's cells, its order
+                if (b.p->agg_lead != 0u) { BatchData* ld = a.batches + (b.p->agg_lead - 1u); lp = ld->mol_work_offset + m; lb = ld->ig_cell_base; }
+                uint pos = cnt[ig_key(v)[lp]] + ig_rank(v)[lp] - cnt[lb];
                 ig_order(v)[b.p->mol_work_offset + pos] = m;
                 ig_group(v)[b.p->inst_work_offset + m] = pos / 64u;
                 // its group's age the youngest of its instances' (their roots' ages outlive the regroup): out of the
@@ -4219,6 +4527,7 @@ void inst_grid(uint3 tid : SV_DispatchThreadID, uint gi : SV_GroupIndex) {
         }
         if (mode == 1u) {
             if (valid && (m & 63u) == 0u) copy_word(v)[b.p->copy_work_offset + m / 64u] = ~0u;   // its group's word, for mode 6
+            if (b.p->agg_lead != 0u) continue;                  // a follower: its lead's cells (uniform over the group)
             float3 lo = float3(WaveActiveMin(has ? c.x : 3.0e38), WaveActiveMin(has ? c.y : 3.0e38), WaveActiveMin(has ? c.z : 3.0e38));
             float3 hi = float3(WaveActiveMax(has ? c.x : -3.0e38), WaveActiveMax(has ? c.y : -3.0e38), WaveActiveMax(has ? c.z : -3.0e38));
             if (WaveIsFirstLane() && lo.x <= hi.x) {
@@ -4227,7 +4536,7 @@ void inst_grid(uint3 tid : SV_DispatchThreadID, uint gi : SV_GroupIndex) {
             }
             continue;
         }
-        if (!valid) continue;
+        if (!valid || b.p->agg_lead != 0u) continue;
         float3 lo  = float3(-of_ord(gb[0]), -of_ord(gb[1]), -of_ord(gb[2]));
         float3 hi  = float3(of_ord(gb[4]), of_ord(gb[5]), of_ord(gb[6]));
         float  dim = float(1u << b.p->ig_bits);
@@ -4692,6 +5001,7 @@ void element_pass<let SPL : int>(BatchData* batches, ViewData v, Lists L, uint p
     g.ok = false; g.faded = false; g.kind = 0u; g.st = 0u; g.a = float3(0.0); g.b = float3(0.0); g.r = 0.0; g.rr = float2(0.0);
     uint ent = 0u;                      // the list entry: global work index
     bool hw_only = false;               // triangles, dashed or shaped capsules: no compute raster
+    bool ell = false;                   // an ellipsoid (F_ELLIPSOID): the compute raster's alone, whatever its size
     bool tr = false;                    // transparent: the K-buffer's lists
     bool joined = false;                // a joint whose stick's round end is drawn (joints)
     if (valid) {
@@ -4699,6 +5009,7 @@ void element_pass<let SPL : int>(BatchData* batches, ViewData v, Lists L, uint p
         ent = b.work_offset + inst * b.count + e;
         tr  = b.opacity < 1.0;
         hw_only = tr || b.kind == KIND_TRIANGLES || (b.flags & (F_DASHED | F_SHAPED)) != 0u;
+        ell     = b.kind == KIND_SPHERES && (b.flags & F_ELLIPSOID) != 0u;
         // the fade: not for the state lists, which do not depend on the
         // camera (the mask's raster applies it), nor in a cluster it does
         // not touch (plain)
@@ -4724,7 +5035,8 @@ void element_pass<let SPL : int>(BatchData* batches, ViewData v, Lists L, uint p
         } else if (SPL == 0 && !state_only && phase == 2u && v.occlusion != 0u && ext > v.occl_min_px && hiz_occluded(v, MD_ARGS.hiz, bd)) {
             out = OUT_OCCLUDED;
         } else {
-            out = (SPL == 0 && v.compute_raster != 0u && !bd.near_clip && ext <= v.small_px && !hw_only) ? OUT_SMALL : OUT_HW;
+            out = (SPL == 0 && v.compute_raster != 0u && !bd.near_clip && (ext <= v.small_px || ell) && !hw_only) ? OUT_SMALL : OUT_HW;
+            if (ell && out == OUT_HW) out = OUT_HIDDEN;   // (through the near plane: not drawn; far away, never so)
         }
         // a joint drawn by its sticks' round ends is not drawn (the state lists keep it): its sticks' pixels there,
         // in either raster, take its id (capsule_fs, raster_small)
@@ -5202,6 +5514,7 @@ uint small_prepare(ViewData v, Batch b, Geo g, Bounds bd, uint e, uint name, int
     }
     ga = float4(g.a, g.r);
     gb = float4(g.b, float(g.kind + 2u * jf));     // w: the kind (0 sphere, 1 capsule), twice the ends
+    if (g.kind == 0u && (b.flags & F_ELLIPSOID) != 0u) gb = b.spl_axis[point_of(b, e, 0u, 1u)];   // its shape, w < 0
     return w * h;
 }
 
@@ -5296,10 +5609,13 @@ void small_pixels<let K : int>(ViewData v, uint gi, uint cnt, int W, uint64_t* v
         float4 ea   = gs_a[e];
         float4 eb   = gs_b[e];
         Ray   r = pixel_ray(v, float2(float(x), float(y)) + 0.5);
-        uint  ek = K == K_SPHERES ? 0u : K == K_CAPSULES ? 1u : uint(eb.w) & 1u, jf = uint(eb.w) >> 1;
+        bool  ell = K != K_CAPSULES && eb.w < 0.0;         // an ellipsoid's shape (small_prepare)
+        uint  ek = K == K_SPHERES || ell ? 0u : K == K_CAPSULES ? 1u : uint(eb.w) & 1u, jf = ell ? 0u : uint(eb.w) >> 1;
         float t;
-        if (ek == 0u) t = sphere_hit(r, ea.xyz, ea.w, false);
-        else          t = capsule_hit(r, ea.xyz, eb.xyz, ea.w);
+        float3 nv;
+        if (ell)            t = ell_hit(v, r, ea.xyz, ea.w, eb, false, nv);
+        else if (ek == 0u)  t = sphere_hit(r, ea.xyz, ea.w, false);
+        else                t = capsule_hit(r, ea.xyz, eb.xyz, ea.w);
         if (t < 0.0) continue;
         float d = clip_depth(v, r.o + r.d * t);
         uint  tag = 0u;                 // a joint's: its end + 1, in the entry's top bits (merge_fs)
@@ -6804,9 +7120,11 @@ Hit eval_hit<let SPL : int>(ViewData v, BatchData* batches, uint2 idv, float2 pi
         float3 c   = mulp(M(v, view), cw);
         float  rad = sphere_radius(b, pi) * s;
         if ((b.flags & F_FADE) != 0u && (b.flags & F_FADE_SHRINK) != 0u) rad *= fade_size(fade_ts_keyed(v, b, T, pi, fade_point(b, pi)));   // as element_geo
-        float  t   = sphere_hit(r, c, rad, true);
+        bool   ell = (b.flags & F_ELLIPSOID) != 0u;
+        float3 nv;
+        float  t   = ell ? ell_hit(v, r, c, rad, b.spl_axis[pi], true, nv) : sphere_hit(r, c, rad, true);
         h.p_view   = r.o + r.d * t;
-        h.n_view   = normalize(h.p_view - c);
+        h.n_view   = ell ? ell_shading_normal(nv, -r.d, ell_rough(b.spl_axis[pi])) : normalize(h.p_view - c);
         h.p_world  = mulp(M(v, inv_view), h.p_view);
         h.p_world_prev = h.p_world - (cw - cwp);
         h.attr     = attr_of(b, pi);

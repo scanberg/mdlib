@@ -787,6 +787,21 @@ typedef struct md_render_batch_t {
     uint64_t             coord_set_bytes;
 
     md_render_fade_t   fade;
+
+    /* Aggregates: with instances in groups (transform_count of at least
+       128, no copies: culled 64 at a time, the groups along a grid of their
+       centres), a group whose bound is under aggregate_px pixels across
+       where it is nearest is drawn as one flat ellipsoid of its instances'
+       statistics in place of them: their covariance's (their centres' and
+       each one's own extent), in the mean of their colours (four points of
+       each), shaded as the caps of their spheres would be: the colour times
+       the length of the caps' mean normal (2/3 for spheres apart, toward 1
+       as they crowd), the normal pulled toward the eye as much (the caps
+       face it where the ellipsoid is seen edge-on). A group stays so up to 1.25 times that (no flicker at the
+       threshold). Opaque batches only, with the compute raster and the
+       occlusion test on (else none). A pick of one reports this batch's
+       key with bit 63 set, the group as its element (instance 0). 0: none. */
+    float              aggregate_px;
 } md_render_batch_t;
 
 /* =========================================================================

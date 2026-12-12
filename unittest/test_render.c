@@ -14527,3 +14527,157 @@ UTEST(render, one_submission_draws_what_synced_passes_draw) {
 }
 
 #endif
+
+/* Aggregates (aggregate_px): a sheet of instances (a template of four spheres, two red, two blue; given shuffled), its
+   groups of 64 drawn as flat ellipsoids of their statistics from far: each group one element, its instances' hidden,
+   every element counted once; about the sheet's coverage; a pick on one reports its batch's key with bit 63, its
+   group, a point near the sheet's plane (flat: a sphere's would stand 3.6 off it); its colour a mix of red and blue.
+   Off again, the same depths and ids as drawn without culling; on again, the same as before */
+UTEST(render, instance_aggregates) {
+    fix_t fx;
+    if (!f_open(&fx)) UTEST_SKIP(f_skip_reason());
+    md_gpu_device_info_t info;
+    md_gpu_device_info(fx.dev, &info);
+    if (!info.atomic_int64_min_max) UTEST_SKIP("no 64-bit atomics: no compute raster, no aggregates");
+    const uint32_t W = 320, H = 240;
+    enum { NX = 32, NY = 32, NI = NX * NY, G = NI / 64 };
+    cam_t c = { .tan_half = 0.6f, .aspect = (float)W / H, .n = 0.1f };
+    float pos[4][3] = { { 0, 0, 0 }, { 0.3f, 0, 0 }, { 0, 0.3f, 0 }, { 0.3f, 0.3f, 0 } };
+    uint32_t col[4] = { 0xFF0000FFu, 0xFFFF0000u, 0xFFFF0000u, 0xFF0000FFu };
+    md_render_batch_t b = {0};
+    b.key = 1; b.kind = MD_RENDER_SPHERES; b.count = 4; b.points.count = 4;
+    b.points.position = f_buf(&fx, pos, sizeof(pos));
+    b.points.color.data = f_buf(&fx, col, sizeof(col));
+    b.style.spheres.radius_add = 0.3f;
+    b.color.mode = MD_RENDER_COLOR_POINTS;
+    float* xf = malloc(sizeof(float) * 16 * NI);
+    uint32_t seed = 4711;
+    uint32_t* at = malloc(sizeof(uint32_t) * NI);
+    for (uint32_t i = 0; i < NI; ++i) at[i] = i;
+    for (uint32_t i = NI - 1; i > 0; --i) {
+        seed = seed * 1664525u + 1013904223u;
+        const uint32_t j = (seed >> 8) % (i + 1), t = at[i]; at[i] = at[j]; at[j] = t;
+    }
+    for (int y = 0, i = 0; y < NY; ++y) for (int x = 0; x < NX; ++x, ++i) {
+        float* m = xf + 16 * at[i];
+        memset(m, 0, 64);
+        m[0] = m[5] = m[10] = m[15] = 1.0f;
+        m[12] = (x - NX / 2) * 0.7f; m[13] = (y - NY / 2) * 0.7f; m[14] = -20.0f;
+    }
+    b.transform = xf;
+    b.transform_count = NI;
+    md_render_view_t ref = md_render_view_create(fx.r, "no culling");
+    md_render_debug_view(ref, MD_RENDER_DEBUG_NO_OCCLUSION | MD_RENDER_DEBUG_NO_COMPUTE_RASTER, 0.0f);
+    md_render_frame_t f = frame_of(W, H, make_camera(&c), &b, 1);
+    f.jitter = MD_RENDER_JITTER_GIVEN;
+    md_render_stats_t st;
+    int cov_agg = 0, cov_ref = 0;
+    for (int k = 0; k < 6; ++k) {
+        const bool agg = k < 2 || k >= 4;
+        b.aggregate_px = agg ? 1.0e6f : 0.0f;
+        jitter_k(&f, k);
+        f.time = k;
+        md_render_status_t rs;
+        ASSERT_TRUE(md_render_view_draw(fx.gfx, fx.view, &f, &rs));
+        md_gpu_stream_sync(fx.gfx);
+        ASSERT_TRUE(md_render_view_stats(fx.view, &st));
+        EXPECT_EQ(st.elements, (uint64_t)st.hidden + st.outside + st.occluded + st.hardware[0] + st.hardware[1] + st.compute[0] + st.compute[1]);
+        const uint64_t drawn = (uint64_t)st.hardware[0] + st.hardware[1] + st.compute[0] + st.compute[1];
+        if (!agg) {
+            md_render_frame_t fr = f;
+            ASSERT_TRUE(md_render_view_draw(fx.gfx, ref, &fr, NULL));
+            int covered = 0;
+            EXPECT_EQ(0, compare_views(&fx, fx.view, ref, W, H, &covered));
+            cov_ref = count_covered(&fx, ref, W, H);
+            continue;
+        }
+        if (k == 0) continue;       /* (the first: the bits the cull sets, the aggregates drawn from the next on) */
+        EXPECT_LE(drawn, (uint64_t)G);
+        EXPECT_GE(st.hidden, (uint64_t)NI * 4u);
+        cov_agg = count_covered(&fx, fx.view, W, H);
+        /* picks over the sheet: of the aggregates, near its plane */
+        uint32_t picked = 0, flat = 0, mixed = 0;
+        double   red = 0.0, blue = 0.0;
+        uint32_t* cl = malloc(W * H * 4);
+        ASSERT_TRUE(f_read(&fx, md_render_view_targets(fx.view).color, cl, W * H * 4));
+        for (uint32_t py = H / 4; py < 3 * H / 4; py += 17) {
+            for (uint32_t px = W / 4; px < 3 * W / 4; px += 23) {
+                md_render_pick_t pk;
+                ASSERT_TRUE(f_pick(&fx, px, py, &pk));
+                if (!pk.key) continue;
+                picked++;
+                EXPECT_EQ(1ull | (1ull << 63), pk.key);
+                EXPECT_LT(pk.element, (uint32_t)G);
+                flat += fabsf(pk.position[2] + 20.0f) < 0.8f;
+                const uint32_t p = cl[py * W + px];
+                mixed += (p & 255u) > 40u && ((p >> 16) & 255u) > 40u;
+                red  += (double)(p & 255u);
+                blue += (double)((p >> 16) & 255u);
+            }
+        }
+        free(cl);
+        printf("    aggregates: %llu drawn, %u picked, %u near the plane, %u mixed, red %.1f blue %.1f\n", (unsigned long long)drawn, picked, flat, mixed, red / picked, blue / picked);
+        /* half red, half blue: each sqrt(1/2) of full (as squares), darkened by the caps' mean normal's length: the
+           spheres 0.3 apart, r 0.3, the box 0.6 each way: d = (0.216 / 4)^(1/3), cos asin(d / 0.6) = 0.78: 0.894 */
+        const double expect = 255.0 * sqrt(0.5 * 0.894);
+        EXPECT_NEAR(expect, red / picked, 8.0);
+        EXPECT_NEAR(expect, blue / picked, 8.0);
+        EXPECT_GT(picked, 20u);
+        EXPECT_EQ(picked, flat);
+        EXPECT_EQ(picked, mixed);
+    }
+    printf("    aggregates cover %d pixels, the instances %d\n", cov_agg, cov_ref);
+    EXPECT_GT(cov_agg, 0.9 * cov_ref);
+    EXPECT_LT(cov_agg, 1.25 * cov_ref);
+    /* a second batch over the same instances (another representation of the template): it follows the first, its
+       groups the same, drawn as the first's aggregates (one batch of ours), its instances hidden with them */
+    md_render_batch_t two[2] = { b, b };
+    two[1].key = 2;
+    two[1].style.spheres.radius_add = 0.2f;
+    md_render_frame_t f2 = frame_of(W, H, make_camera(&c), two, 2);
+    f2.jitter = MD_RENDER_JITTER_GIVEN;
+    for (int k = 0; k < 3; ++k) {
+        jitter_k(&f2, k);
+        f2.time = 10 + k;
+        ASSERT_TRUE(raster_stats(&fx, fx.view, &f2, &st));
+        EXPECT_EQ(st.elements, (uint64_t)st.hidden + st.outside + st.occluded + st.hardware[0] + st.hardware[1] + st.compute[0] + st.compute[1]);
+        if (k == 0) continue;
+        EXPECT_LE((uint64_t)st.hardware[0] + st.hardware[1] + st.compute[0] + st.compute[1], (uint64_t)G);
+        EXPECT_GE(st.hidden, (uint64_t)NI * 8u);
+        uint32_t picked = 0, ours = 0;
+        for (uint32_t py = H / 4; py < 3 * H / 4; py += 17) for (uint32_t px = W / 4; px < 3 * W / 4; px += 23) {
+            md_render_pick_t pk;
+            ASSERT_TRUE(f_pick(&fx, px, py, &pk));
+            picked += pk.key != 0;
+            ours   += pk.key == (1ull | (1ull << 63));
+        }
+        printf("    two batches: %u picked, %u of the aggregates\n", picked, ours);
+        EXPECT_GT(picked, 20u);
+        EXPECT_EQ(picked, ours);
+    }
+    /* the template's spheres apart (2 apart, r 0.3: no neighbour leaves less than a hemisphere): darkened to 2/3,
+       about sqrt(2/3) in the colour (squares) */
+    {
+        float apart[4][3] = { { 0, 0, 0 }, { 2, 0, 0 }, { 0, 2, 0 }, { 2, 2, 0 } };
+        b.points.position = f_buf(&fx, apart, sizeof(apart));
+        b.aggregate_px = 1.0e6f;
+        md_render_frame_t f3 = frame_of(W, H, make_camera(&c), &b, 1);
+        f3.jitter = MD_RENDER_JITTER_GIVEN;
+        for (int k = 0; k < 2; ++k) {
+            jitter_k(&f3, k);
+            f3.time = 20 + k;
+            ASSERT_TRUE(raster_stats(&fx, fx.view, &f3, &st));
+        }
+        uint32_t* cl = malloc(W * H * 4);
+        ASSERT_TRUE(f_read(&fx, md_render_view_targets(fx.view).color, cl, W * H * 4));
+        double red = 0.0; uint32_t nr = 0;
+        for (uint32_t i = 0; i < W * H; ++i) if ((cl[i] >> 24) == 255u) { red += (double)(cl[i] & 255u); nr++; }
+        free(cl);
+        printf("    spheres apart: red %.1f over %u pixels\n", red / (nr ? nr : 1), nr);
+        EXPECT_GT(nr, 1000u);
+        EXPECT_NEAR(255.0 * sqrt(0.5 * 2.0 / 3.0), red / (nr ? nr : 1), 8.0);
+    }
+    md_render_view_destroy(fx.gfx, ref);
+    free(xf); free(at);
+    f_close(&fx);
+}
