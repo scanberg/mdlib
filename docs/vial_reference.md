@@ -1368,7 +1368,7 @@ bad  = rdf(residue, h, 10.0)                           # error E0313: residues o
 
 ### Volumes
 
-A volume is a density on a grid, added up over the frames: `sdf` in the frame of a structure, `density` in the run's frame. Nothing of it is kept per frame. Each frame spreads its points over the eight voxels around each, by distance (cloud in cell), and the volume is the sum divided by what was added: the frames, times the structures for an sdf.
+A volume is a density on a grid, added up over the frames: `sdf` in the frame of a structure, `density` in the run's frame. Each frame's points are kept, quantized in the volume's box, as a point cloud (`md_point_cloud.h`), and the volume is made from them: each point spread over the eight voxels around it, by distance (cloud in cell), the sum divided by what was added: the frames, times the structures for an sdf. The points are published beside the volume, so a volume over other frames, on another grid, smoothed or weighed otherwise, is made from them without reading the frames again. The points of a target that is a set are in groups, by element, or by element and mass with `weights='mass'`, so each group may be weighed and smoothed apart.
 
 | Function | Result | Stage |
 | --- | --- | --- |
@@ -1426,7 +1426,7 @@ Every top-level name bound to a number or a set is published under `script/<name
 | Static matrix, such as `eye(3)` | a matrix | labels for each dimension |
 | bool | as an int, 0 or 1, in any of the forms above | — |
 | Histogram, rdf or autocorrelation | a curve | bin edges, or lags |
-| Volume, from `sdf` or `density` | a grid, `float[nx][ny][nz]` | `/origin`, `/basis`, `/bulk`, `/samples` |
+| Volume, from `sdf` or `density` | a grid, `float[nx][ny][nz]` | `/origin`, `/basis`, `/bulk`, `/samples`, and the points it was made from under `/points/` (`md_point_cloud_from_attributes`) |
 | `set`, static or frame, and a frame-stage array of sets, `set[?]` | a selection under its name; a frame-stage one is a recipe, evaluated for the frame being shown |  |
 | Static array of sets | one selection under its name, holding the array: filters use the name for the union, or name\[i\] | labels |
 | Three dimensions or more, but a volume, `str`, `range`, tuples, drawings | not published; shown in hover |  |
