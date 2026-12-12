@@ -2865,8 +2865,10 @@ typedef struct gpu_mol_args_t {
     md_gpu_addr_t pk_words, pk_w, pk_box, pk_vbox;   /* packed points (topo->packed_points); pk_vbox: the velocities' */
     md_gpu_addr_t mol_first, slot_of_mol, pts_src, pts_dst;   /* atom -> point (atom_point_of); points_of's lists */
     uint32_t mol_count, pts_count, mol_back, mol_ahead;
+    float    loc[12];                                               /* md_render_mol_atoms_t.to_local (has_local) */
+    uint32_t has_local, _lpad;
 } gpu_mol_args_t;
-_Static_assert(sizeof(gpu_mol_args_t) == 83 * 8 + 60 * 4, "gpu_mol_args_t mirrors Args");
+_Static_assert(sizeof(gpu_mol_args_t) == 83 * 8 + 74 * 4, "gpu_mol_args_t mirrors Args");
 
 /* The bench's probes of the regroup's write (not in the header): what it
    leaves out (see Args.dbg in the shader: the atoms' order, the bonds; never
@@ -3258,6 +3260,10 @@ static bool update_impl(md_render_mol_ctx_t r, md_gpu_stream_t s, const md_rende
         a.page_shift = atoms->page_shift;
         a.page_base  = atoms->page_base;
         a.has_pages  = 1u;
+    }
+    for (int k = 0; k < 12; ++k) if (atoms->to_local[k] != 0.0f) a.has_local = 1u;
+    if (a.has_local) {
+        for (int k = 0; k < 12; ++k) a.loc[k] = atoms->to_local[k];
     }
 
     bool ok = true;

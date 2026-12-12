@@ -115,8 +115,6 @@ static const uint F_FADE_THIN    = 1u << 18;  // ... its elements dropped one by
 static const uint F_FADE         = F_FADE_OUT | F_FADE_IN;
 static const uint F_SPL_AXIS     = 1u << 19;  // SPLINES: spl_axis
 static const uint F_TRI_NORMAL   = 1u << 19;  // TRIANGLES: tri_normal (the spline bit, of another kind)
-static const uint F_ELLIPSOID    = 1u << 19;  // SPHERES: flat ellipsoids within their spheres, spl_axis' float4 per point
-                                              // their shapes (ell_*; the aggregates', agg_stats)
 static const uint F_SPL_PROFILE  = 1u << 20;  // SPLINES: spl_profile
 static const uint F_INDEX16      = 1u << 20;  // CAPSULES: a compact index (index_base; the spline bit, of another kind)
 static const uint F_SPL_THROUGH  = 1u << 21;  // SPLINES: through their control points (spline_controls)
@@ -293,7 +291,7 @@ struct BatchData {
     uint*   run_pairs;          // per entry: its points less the base, k0 | k1 << 16
     uint*   run_ids;            // per entry: its id less the run's first (run_has_ids)
     uint    run_has_ids;        // 1: run_ids given; 0: an entry's id is its place
-    uint    _rpad;
+    uint    attr_first;         // with attr_offset: instance i's attributes from attr_first + attr_offset[i] (attr_span of them)
     PointRuns pr0;              // point runs (md_render_point_runs_t), two sets, the second's after the first's
     PointRuns pr1;
     uint*   pk_words;           // packed positions (md_render_points_t.packed)
@@ -307,6 +305,8 @@ struct BatchData {
     float   agg_px;             // a group under so many pixels across drawn as its aggregate (cull_copies)
     uint    agg_lead;           // a follower (the same instances as an earlier aggregating batch): that batch's slot + 1,
                                 // whose instances' order (inst_grid), groups' decisions (agg_data's bits) it takes
+    float   res_px;             // its instances so many pixels across residency candidates (cull_roots), 0 none
+    uint    attr_span;          // with attr_offset: an instance's attributes past its offset, at most (0: not known)
 };
 static const uint COPY_NONE = 0u, COPY_COPIES = 1u, COPY_TRANSFORMS = 2u;
 // COPY_GROUPS: no copies, its instances in groups of mols_per_copy (64) each culled whole as a copy, by a bound of its
@@ -533,6 +533,17 @@ struct ListsData {
                                 // coarse levels): 8 to a group (raster_clusters_tiny)
     uint*     caps;             // entries each list holds (L_*): an append past it goes to its spare entry at caps[i]
                                 // (every list has one) and is lost, its count kept (md_render.c sizes the next from it)
+    uint*     splat;            // the aggregates' splats (splat_*): header, records, counts and their blocks' sums, entries
+    uint*     splat_img;        // their layer a pixel: colour, normal, depth planes (null: none this raster)
+    uint      splat_cap;        // records splat holds (the leads' groups)
+    uint      splat_ecap;       // entries (a splat in a tile)
+    uint      splat_tx;         // tiles (SPLAT_TILE) across
+    uint      splat_ty;         // and down
+    uint      splat_span;       // a splat's tiles each way at most
+    uint      layer_n;          // the layer planes (md_render_targets_t.layers): kbuf_k, and the splats' one
+    uint      res_cap;          // the residency's candidates held (res_*)
+    uint      res_budget;       // its budget: elements (an instance its batch's count)
+    uint*     res;              // its header, histogram, candidates, chosen (null: none)
 };
 
 // The lists as the kernels take them: their record's address, each field read
@@ -586,6 +597,17 @@ struct Lists {
     property uint2* smap { get { return p->smap; } }
     property uint* hw2x { get { return p->hw2x; } }
     property uint4* crt { get { return p->crt; } }
+    property uint*  splat { get { return p->splat; } }
+    property uint*  splat_img { get { return p->splat_img; } }
+    property uint   splat_cap { get { return p->splat_cap; } }
+    property uint   splat_ecap { get { return p->splat_ecap; } }
+    property uint   splat_tx { get { return p->splat_tx; } }
+    property uint   splat_ty { get { return p->splat_ty; } }
+    property uint   splat_span { get { return p->splat_span; } }
+    property uint   layer_n { get { return p->layer_n; } }
+    property uint   res_cap { get { return p->res_cap; } }
+    property uint   res_budget { get { return p->res_budget; } }
+    property uint*  res { get { return p->res; } }
     uint cap(uint i) { return p->caps[i]; }
     // the index an append writes at: its own, or past the list's end its spare entry
     uint at(uint i, uint k) { return min(k, p->caps[i]); }
@@ -867,6 +889,19 @@ uint attr_state(Batch b, uint a) {
     uint i = gated(b, F_MARKS, attr_paged(b.p->page_marks, pg, 10u, a));
     uint m = (b.marks[i >> 2u] >> ((i & 3u) * 8u)) & 0x1Fu;
     return (m & 3u) != 0u ? m : 0u;
+}
+
+// Whether instance inst of a batch read without its instance (attr_unknown: a template's) may have a marked attribute:
+// any of its span's pages not the page of none (slot 0 of zeros); true unknown
+bool inst_maybe_marked(Batch b, uint inst) {
+    if ((b.flags & F_MARKS) == 0u) return false;
+    if (!b.attr_unknown || b.p->attr_span == 0u) return true;
+    uint sh = (batch_pages(b) >> 10u) & 31u;
+    if (sh == 0u || (b.p->attr_pages2 & (1u << 14u)) == 0u) return true;
+    uint a0 = b.p->attr_first + b.p->attr_offset[inst_mol(b, inst)];
+    uint q1 = (a0 + b.p->attr_span - 1u) >> sh;
+    for (uint q = a0 >> sh; q <= q1; ++q) if (b.p->page_marks[q] != 0u) return true;
+    return false;
 }
 
 // Of a primitive of several points: the states all have, the largest tag
@@ -1155,23 +1190,26 @@ float sphere_hit(Ray r, float3 c, float rad, bool h_clamped) {
     return tc - b - sqrt(h);
 }
 
-// ---- Ellipsoids (F_ELLIPSOID): a sphere's point (centre) and radius (its bound: the longest semi-axis) and a shape,
-// float4 per point: its axes' rotation, a unit quaternion's x, y, z (w >= 0, from them), and in w, -(1 + k) for the
-// semi-axes as 6 bits each of the radius (k = fx | fy << 6 | fz << 12, f / 63; at least 1) and its surface's roughness
-// in 6 more (fs << 18, ell_rough: 0 smooth). Negative w tells it
-// from a sphere's staging (small_prepare: gb.w, the kind). The raster and the resolve read the same float4, so
-// their hits agree. Its axes are in the batch's space (no instance transform: the aggregates' batch has none).
-void ell_axes(ViewData v, float4 sh, float r, out float3 u0, out float3 u1, out float3 u2, out float3 sa) {
+// ---- An aggregate's shape (agg_stats; the splats'): its centre and bound (the longest semi-axis), and a float4: its
+// axes' rotation, a unit quaternion's x, y, z (w >= 0, from them), and in w, -(1 + k) for the semi-axes of the
+// ellipsoid of uniform density of its covariance (a = sqrt(5 variance)) as 6 bits each of the bound (k = fx | fy << 6 |
+// fz << 12, f / 63; at least 1) and its surface's roughness in 6 more (fs << 18, ell_rough: 0 smooth). In the
+// batch's space (the instances' transforms applied).
+void ell_axes_b(float4 sh, float r, out float3 c0, out float3 c1, out float3 c2, out float3 sa) {     // (the batch's space)
     float3 q = sh.xyz;
     float  w = sqrt(max(1.0 - dot(q, q), 0.0));
-    float3 c0 = float3(1.0 - 2.0 * (q.y * q.y + q.z * q.z), 2.0 * (q.x * q.y + w * q.z), 2.0 * (q.x * q.z - w * q.y));
-    float3 c1 = float3(2.0 * (q.x * q.y - w * q.z), 1.0 - 2.0 * (q.x * q.x + q.z * q.z), 2.0 * (q.y * q.z + w * q.x));
-    float3 c2 = float3(2.0 * (q.x * q.z + w * q.y), 2.0 * (q.y * q.z - w * q.x), 1.0 - 2.0 * (q.x * q.x + q.y * q.y));
+    c0 = float3(1.0 - 2.0 * (q.y * q.y + q.z * q.z), 2.0 * (q.x * q.y + w * q.z), 2.0 * (q.x * q.z - w * q.y));
+    c1 = float3(2.0 * (q.x * q.y - w * q.z), 1.0 - 2.0 * (q.x * q.x + q.z * q.z), 2.0 * (q.y * q.z + w * q.x));
+    c2 = float3(2.0 * (q.x * q.z + w * q.y), 2.0 * (q.y * q.z - w * q.x), 1.0 - 2.0 * (q.x * q.x + q.y * q.y));
+    uint k = uint(-sh.w - 1.0);
+    sa = r * max(float3(float(k & 63u), float((k >> 6) & 63u), float((k >> 12) & 63u)), float3(1.0)) / 63.0;
+}
+void ell_axes(ViewData v, float4 sh, float r, out float3 u0, out float3 u1, out float3 u2, out float3 sa) {
+    float3 c0, c1, c2;
+    ell_axes_b(sh, r, c0, c1, c2, sa);
     u0 = mulv(M(v, view), c0);
     u1 = mulv(M(v, view), c1);
     u2 = mulv(M(v, view), c2);
-    uint k = uint(-sh.w - 1.0);
-    sa = r * max(float3(float(k & 63u), float((k >> 6) & 63u), float((k >> 12) & 63u)), float3(1.0)) / 63.0;
 }
 
 // An ellipsoid's roughness s (0..1): of the aggregates, 1 - cos of the half-angle of the caps its instances' spheres
@@ -1182,29 +1220,6 @@ void ell_axes(ViewData v, float4 sh, float r, out float3 u0, out float3 u1, out 
 float ell_rough(float4 sh) { return float((uint(-sh.w - 1.0) >> 18) & 63u) / 63.0; }
 float3 ell_shading_normal(float3 n, float3 to_eye, float rough) {
     return normalize(n * (1.0 - 0.61 * rough) + to_eye * (0.61 * rough));
-}
-
-// The nearer root's t of ray r (view space) against the ellipsoid at c, or -1 (h_clamped: the closest approach, as
-// sphere_hit); n_local its point in the unit sphere's frame (the normal: sum of u_k n_k / sa_k)
-float ell_hit(ViewData v, Ray r, float3 c, float rad, float4 sh, bool h_clamped, out float3 n_view) {
-    float3 u0, u1, u2, sa;
-    ell_axes(v, sh, rad, u0, u1, u2, sa);
-    float  tc;
-    Ray    l  = ray_near(r, c, tc);
-    float3 oc = l.o - c;
-    float3 o  = float3(dot(oc, u0), dot(oc, u1), dot(oc, u2)) / sa;
-    float3 d  = float3(dot(l.d, u0), dot(l.d, u1), dot(l.d, u2)) / sa;
-    float  A  = dot(d, d), B = dot(o, d), C = dot(o, o) - 1.0;
-    float  h  = B * B - A * C;
-    n_view = float3(0.0, 0.0, 1.0);
-    if (h < 0.0) {
-        if (!h_clamped) return -1.0;
-        h = 0.0;
-    }
-    float t = (-B - sqrt(h)) / max(A, 1e-30);
-    float3 pl = (o + d * t) / sa;
-    n_view = normalize(u0 * pl.x + u1 * pl.y + u2 * pl.z);
-    return tc + t;
 }
 
 // Ray against the capsule pa-pb of radius rad (Quilez). t, or -1.
@@ -3942,7 +3957,6 @@ Bounds box_bounds(ViewData v, ClusterSphere cs) {
 bool cluster_small(ViewData v, Batch b, ClusterSphere cs, Bounds bd) {
     if (v.compute_raster == 0u || bd.near_clip || bd.outside) return false;
     if (b.kind != KIND_SPHERES && b.kind != KIND_CAPSULES) return false;
-    if (b.kind == KIND_SPHERES && (b.flags & F_ELLIPSOID) != 0u) return true;      // ellipsoids: the compute raster's alone
     if (b.opacity < 1.0 || (b.flags & (F_DASHED | F_SHAPED)) != 0u) return false;
     float gw = length(float3(v.proj0.w, v.proj1.w, v.proj2.w));
     float w  = w_clip(v, cs.c) - cs.r * gw;
@@ -4142,7 +4156,10 @@ void cull_copies(uint3 tid : SV_DispatchThreadID, uint gi : SV_GroupIndex) {
                         if (now) InterlockedOr(bits[c >> 5], 1u << (c & 31u));
                         else     InterlockedAnd(bits[c >> 5], ~(1u << (c & 31u)));
                     }
-                    agg = now && fate != FATE_OUTSIDE;
+                    // hidden only once it was before too: its splat is made before this cull (from the bits as
+                    // they were, for the pyramid), so a group turning into one draws its instances a raster more
+                    // and one turning back its splat: they overlap a raster, never a hole
+                    agg = now && was && fate != FATE_OUTSIDE;
                 }
             }
             uint w    = words[i];
@@ -4188,23 +4205,64 @@ void cull_copies(uint3 tid : SV_DispatchThreadID, uint gi : SV_GroupIndex) {
     }
 }
 
-// ---- Aggregates: a grouped batch (COPY_GROUPS) with agg_px draws each group under agg_px pixels across as one flat
-// ellipsoid of its instances' statistics in place of them (cull_copies decides; hysteresis by its bit), through a
-// batch of md_render's own: SPHERES with F_ELLIPSOID, an element a group, its clusters 64 groups, its bounds, states
-// and root these (F_SHARED: no refit), the groups drawn so its id_visible0. agg_data, in words, G groups, C = G / 64
-// rounded up: per group its centre and bound (float4) [G], its shape (float4, ell_*) [G], its colour (RGBA8) [G];
-// per cluster its bounds (float4 x 2) [C], its states (uint x 2) [C]; its root (float4 x 3); the groups drawn as
-// aggregates, bits [G / 32]. Made with the groups' bounds (agg_stats, after bound_copies), and anew when the colours
-// change. The aggregate's colour is the mean of four of each instance's points' (rgb as squares); its shape the
-// ellipsoid of uniform density of the instances' covariance: their centres' and each one's own box's.
+// ---- Aggregates: a grouped batch (COPY_GROUPS) with agg_px draws each group under agg_px pixels across as one
+// Gaussian of its instances' statistics in place of them (cull_copies decides; hysteresis by its bit), splatted into a
+// layer of its own (splat). agg_data, in words, G groups: per group its centre and bound (float4) [G], its shape
+// (float4, ell_*) [G], its colour (RGBA8; a: its opacity) [G]; then the groups drawn as aggregates, bits [G / 32].
+// Made with the groups' bounds (agg_stats, with bound_copies), and anew when the colours change. The colour is the
+// mean of four of each instance's points' (rgb as squares), darkened as its spheres' caps shade; the shape the
+// instances' covariance (their centres' and each one's box's); the opacity the share of its footprint they cover.
 uint   agg_wb(uint G)                    { return (9u * G + 3u) & ~3u; }
 float4* agg_pos(uint* d, uint G)         { return (float4*)d; }
 float4* agg_shape(uint* d, uint G)       { return (float4*)(d + 4u * G); }
 uint*  agg_color(uint* d, uint G)        { return d + 8u * G; }
-float4* agg_cbounds(uint* d, uint G)     { return (float4*)(d + agg_wb(G)); }
-uint*  agg_cstate(uint* d, uint G)       { return d + agg_wb(G) + 8u * ((G + 63u) / 64u); }
-float4* agg_root(uint* d, uint G)        { return (float4*)(d + ((agg_wb(G) + 10u * ((G + 63u) / 64u) + 3u) & ~3u)); }
-uint*  agg_bits(uint* d, uint G)         { return (uint*)agg_root(d, G) + 12u; }
+uint*  agg_bits(uint* d, uint G)         { return d + agg_wb(G); }
+// The groups' hierarchy, for the far's splats (splat, mode 1): nodes of 8, 64, 512 consecutive groups (the instances'
+// grid's Morton order: near in space), levels 1..AGG_LEVELS, each node 6 float4 (agg_stats, modes 2..4: of its 8
+// children, the groups' or the level below's): its centre (the batch's space) and optical mass (tau0 sigma_a sigma_b:
+// the optical depth's integral over 2 pi, which adds; its moments' weight); its second moment's xx, yy, zz and bound
+// (from the centre: its children's farthest reach); xy, xz, yz and roughness; colour (linear); its normals' tensor
+// (the mean of n n^T: no sign to agree, its principal axis the mean normal, the rest of its trace their spread) xx,
+// yy, zz, xy; xz, yz. Mass 0: none.
+static const uint AGG_LEVELS = 3u;
+uint   agg_level_n(uint G, uint l)       { return (G + (1u << (3u * l)) - 1u) >> (3u * l); }
+float4* agg_node(uint* d, uint G, uint l, uint k) {
+    uint o = (agg_wb(G) + (G + 31u) / 32u + 3u) & ~3u;
+    for (uint j = 1u; j < l; ++j) o += 24u * agg_level_n(G, j);
+    return (float4*)(d + o) + 6u * k;
+}
+// A group's own: its mass, centre, second moment (batch space), colour (linear), roughness
+struct AggMoments { float m; float3 c; float3 dg; float3 od; float3 lin; float rough; float r; float3 ndg; float3 nod; };
+AggMoments agg_group_moments(uint* d, uint G, uint c) {
+    AggMoments o;
+    float4 pm = agg_pos(d, G)[c];
+    float4 sm = agg_shape(d, G)[c];
+    uint   cm = agg_color(d, G)[c];
+    o.c = pm.xyz; o.r = pm.w;
+    o.m = 0.0; o.dg = float3(0.0); o.od = float3(0.0); o.lin = float3(0.0); o.rough = 0.0; o.ndg = float3(0.0); o.nod = float3(0.0);
+    if (!(pm.w > 0.0)) return o;
+    float3 c0, c1, c2, sa;
+    ell_axes_b(sm, pm.w, c0, c1, c2, sa);
+    float3 v2 = sa * sa * 0.2;                          // sigma^2: a^2 / 5
+    float  s1 = sa.x <= sa.y && sa.x <= sa.z ? sa.y * sa.z : sa.y <= sa.z ? sa.x * sa.z : sa.x * sa.y;
+    o.m  = 16.0 * float(cm >> 24) / 255.0 * s1 * 0.2;   // tau0 sigma_a sigma_b
+    o.dg = v2.x * c0 * c0 + v2.y * c1 * c1 + v2.z * c2 * c2;
+    o.od = v2.x * c0.xxy * c0.yzz + v2.y * c1.xxy * c1.yzz + v2.z * c2.xxy * c2.yzz;
+    o.lin = srgb_to_linear(float3(float(cm & 0xFFu), float((cm >> 8) & 0xFFu), float((cm >> 16) & 0xFFu)) / 255.0);
+    o.rough = ell_rough(sm);
+    float3 nn = sa.x <= sa.y && sa.x <= sa.z ? c0 : sa.y <= sa.z ? c1 : c2;     // the thin axis
+    o.ndg = nn * nn;
+    o.nod = nn.xxy * nn.yzz;
+    return o;
+}
+AggMoments agg_node_moments(uint* d, uint G, uint l, uint k) {
+    AggMoments o;
+    float4* r = agg_node(d, G, l, k);
+    float4 r0 = r[0], r1 = r[1], r2 = r[2], r3 = r[3], r4 = r[4], r5 = r[5];
+    o.c = r0.xyz; o.m = r0.w; o.dg = r1.xyz; o.r = r1.w; o.od = r2.xyz; o.rough = r2.w; o.lin = r3.xyz;
+    o.ndg = r4.xyz; o.nod = float3(r4.w, r5.xy);
+    return o;
+}
 
 // Of a symmetric 3x3 (xx, yy, zz; xy, xz, yz): its eigenvalues and eigenvectors (columns), cyclic Jacobi
 void sym3_eigen(float3 dg, float3 od, out float3 l, out float3 e0, out float3 e1, out float3 e2) {
@@ -4276,15 +4334,63 @@ groupshared float4 ag_b[64];        // xx, yy, zz
 groupshared float4 ag_c[64];        // xy, xz, yz
 groupshared float4 ag_d[64];        // colour: rgb squared, alpha; its samples
 groupshared float3 ag_ref;
+groupshared float4 ag_n;           // the thin axis (xyz), the Gaussian's footprint 2 pi sigma_a sigma_b (w)
 
-// mode 1: a group each (gid): its aggregate (centre, bound, shape, colour); mode 2: a thread each of the groups,
-// those first of 64 their cluster's bounds and states; mode 3: the thread of each batch's first group its root
+// mode 1: a group each (gid): its aggregate (centre, bound, shape, colour, opacity)
+// mode 2..4: the hierarchy's level mode - 1 (agg_node), a thread a node (at its first group's work): its children's
+//            moments merged (the mass the weight; their centres' spread in the second moment), its bound their reach
 [shader("compute")]
 [numthreads(64, 1, 1)]
 void agg_stats(uint3 tid : SV_DispatchThreadID, uint3 gid : SV_GroupID, uint gi : SV_GroupIndex) {
     Args     a = MD_ARGS;
     ViewData v = a.vd;
     uint n = v.total_copy_work;
+    if (a.mode >= 2u) {
+        uint l = a.mode - 1u, span = 1u << (3u * l), cs = span >> 3u;
+        for (uint i = tid.x; i < n; i += 65535u * 64u) {
+            uint  slot = find_batch_copy_work(a.batches, v.batch_count, i);
+            Batch b    = batch_at(a.batches, slot);
+            if (b.p->copy_mode != COPY_GROUPS || b.p->agg_data == nullptr || b.p->agg_lead != 0u) continue;
+            uint  c = i - b.p->copy_work_offset, G = b.p->copy_items;
+            if ((c & (span - 1u)) != 0u) continue;
+            uint* dd = b.p->agg_data;
+            uint  k  = c >> (3u * l);
+            AggMoments ch[8];
+            float  m = 0.0;
+            float3 mc = float3(0.0);
+            [ForceUnroll] for (uint j = 0u; j < 8u; ++j) {
+                uint q = k * 8u + j;
+                bool in = q * cs < G;
+                ch[j] = in ? (l == 1u ? agg_group_moments(dd, G, q) : agg_node_moments(dd, G, l - 1u, q)) : agg_group_moments(dd, G, 0u);
+                if (!in) ch[j].m = 0.0;
+                m  += ch[j].m;
+                mc += ch[j].m * ch[j].c;
+            }
+            float4* r = agg_node(dd, G, l, k);
+            if (!(m > 0.0)) { [ForceUnroll] for (uint j = 0u; j < 6u; ++j) r[j] = float4(0.0); continue; }
+            float3 cc = mc / m, dg = float3(0.0), od = float3(0.0), lin = float3(0.0), ndg = float3(0.0), nod = float3(0.0);
+            float  rough = 0.0, br = 0.0;
+            [ForceUnroll] for (uint j = 0u; j < 8u; ++j) {
+                if (!(ch[j].m > 0.0)) continue;
+                float  w = ch[j].m / m;
+                float3 dd3 = ch[j].c - cc;
+                dg    += w * (ch[j].dg + dd3 * dd3);
+                od    += w * (ch[j].od + dd3.xxy * dd3.yzz);
+                lin   += w * ch[j].lin;
+                rough += w * ch[j].rough;
+                ndg   += w * ch[j].ndg;
+                nod   += w * ch[j].nod;
+                br     = max(br, length(dd3) + ch[j].r);
+            }
+            r[0] = float4(cc, m);
+            r[1] = float4(dg, br);
+            r[2] = float4(od, rough);
+            r[3] = float4(lin, 0.0);
+            r[4] = float4(ndg, nod.x);
+            r[5] = float4(nod.yz, 0.0, 0.0);
+        }
+        return;
+    }
     if (a.mode == 1u) {
         for (uint i = gid.x; i < n; i += min(n, 65535u)) {          // uniform over the group
             uint  slot = find_batch_copy_work(a.batches, v.batch_count, i);
@@ -4296,12 +4402,13 @@ void agg_stats(uint3 tid : SV_DispatchThreadID, uint3 gid : SV_GroupID, uint gi 
             uint  m = ok ? ig_order(v)[b.p->mol_work_offset + p] : 0u;
             float3 ci = float3(0.0), hl = float3(0.0);
             float  cc = 0.0;                    // the cosine of its spheres' caps' half-angle (ell_rough)
+            float  sph = 0.0;                   // its spheres' discs' area (their count, the largest's radius)
             Mat    T;
             if (ok) {
                 Batch  bs = with_inst_set(b, m);
                 float4 l = bs.p->roots[3u * bs.si_ + 0u], h = bs.p->roots[3u * bs.si_ + 1u];
                 ok = l.x <= h.x;
-                float pad = b.kind == KIND_SPHERES ? h.w * b.s0 + b.s1 : b.kind == KIND_SPLINES ? h.w : h.w * capsule_reach(b);
+                float pad = b.kind == KIND_SPHERES ? l.w * b.s0 + b.s1 : b.kind == KIND_SPLINES ? l.w : l.w * capsule_reach(b);   // (the largest radius: lo.w, as box_bounds)
                 T  = load_transform(b.p->transforms, m);
                 ci = mulp(T, 0.5 * (l.xyz + h.xyz));
                 hl = 0.5 * (h.xyz - l.xyz) + pad;
@@ -4312,6 +4419,8 @@ void agg_stats(uint3 tid : SV_DispatchThreadID, uint3 gid : SV_GroupID, uint gi 
                 float  d  = pow(bx.x * bx.y * bx.z / float(max(b.count, 1u)), 1.0 / 3.0);
                 float  x  = min(d / max(2.0 * pad, 1e-6), 1.0);
                 cc = sqrt(1.0 - x * x);
+                float  sc = length(T.c0.xyz);
+                sph = float(max(b.count, 1u)) * 3.14159265 * pad * pad * sc * sc;
             }
             if (gi == 0u) ag_ref = ci;
             GroupMemoryBarrierWithGroupSync();
@@ -4341,17 +4450,44 @@ void agg_stats(uint3 tid : SV_DispatchThreadID, uint3 gid : SV_GroupID, uint gi 
                 if (gi < off) { ag_a[gi] += ag_a[gi + off]; ag_b[gi] += ag_b[gi + off]; ag_c[gi] += ag_c[gi + off]; ag_d[gi] += ag_d[gi + off]; }
                 GroupMemoryBarrierWithGroupSync();
             }
+            // the thin axis and the footprint (lane 0), then each instance's cover of it: the smaller of its box's
+            // shadow along the axis and its spheres' discs. The group a Gaussian density of absorbers, its optical
+            // depth integrating to the footprint F's (the ellipse, 5 pi sigma_a sigma_b) times -ln(1 - min(A / F,
+            // 0.99)): molecules exclude each other, so they tile F as they crowd (A / F of it covered) and overlap at
+            // random only as they thin out (the same, A / F, for few). Its peak tau0 = 2.5 that, in the alpha (of 16)
+            float  cn0 = ag_a[0].w;
+            float3 sa0 = float3(0.0), e00 = float3(0.0), e10 = float3(0.0), e20 = float3(0.0), md0 = float3(0.0);
+            if (gi == 0u && cn0 > 0.0) {
+                md0 = ag_a[0].xyz / cn0;
+                float3 md = md0;
+                float3 l0;
+                sym3_eigen(ag_b[0].xyz / cn0 - md * md, ag_c[0].xyz / cn0 - md.xxy * md.yzz, l0, e00, e10, e20);
+                if (dot(cross(e00, e10), e20) < 0.0) e20 = -e20;
+                sa0 = sqrt(5.0 * max(l0, float3(0.0)));
+                float3 nn = sa0.x <= sa0.y && sa0.x <= sa0.z ? e00 : sa0.y <= sa0.z ? e10 : e20;
+                float  s1 = sa0.x <= sa0.y && sa0.x <= sa0.z ? sa0.y * sa0.z : sa0.y <= sa0.z ? sa0.x * sa0.z : sa0.x * sa0.y;
+                ag_n = float4(nn, 2.0 * 3.14159265 * max(s1, 1e-12) / 5.0);
+            }
+            GroupMemoryBarrierWithGroupSync();
+            float cover = 0.0;
+            if (ok) {
+                float3 nn = ag_n.xyz;
+                float  box = 4.0 * (abs(dot(nn, cross(a1, a2))) + abs(dot(nn, cross(a0, a2))) + abs(dot(nn, cross(a0, a1))));
+                cover = min(box, sph);
+            }
+            GroupMemoryBarrierWithGroupSync();
+            ag_a[gi].x = cover;              // (the sums read above: lane 0's, before this barrier)
+            GroupMemoryBarrierWithGroupSync();
+            for (uint off = 32u; off > 0u; off >>= 1u) {
+                if (gi < off) ag_a[gi].x += ag_a[gi + off].x;
+                GroupMemoryBarrierWithGroupSync();
+            }
             if (gi == 0u) {
                 uint*  dd  = b.p->agg_data;
-                float  cn  = ag_a[0].w;
+                float  cn  = cn0;
                 if (cn > 0.0) {
-                    float3 md = ag_a[0].xyz / cn;
-                    float3 cd = ag_b[0].xyz / cn - md * md;
-                    float3 co = ag_c[0].xyz / cn - md.xxy * md.yzz;
-                    float3 l, e0, e1, e2;
-                    sym3_eigen(cd, co, l, e0, e1, e2);
-                    if (dot(cross(e0, e1), e2) < 0.0) e2 = -e2;
-                    float3 sa = sqrt(5.0 * max(l, float3(0.0)));     // a uniform ellipsoid's variance: a^2 / 5
+                    float3 md = md0, e0 = e00, e1 = e10, e2 = e20;
+                    float3 sa = sa0;                                  // a uniform ellipsoid's variance: a^2 / 5
                     float  r  = max(max(sa.x, sa.y), max(sa.z, 1e-3));
                     uint3  f  = uint3(clamp(round(sa / r * 63.0), float3(1.0), float3(63.0)));
                     // the caps' surface: its mean visible normal (projected area, cap of half-angle acos cc) of length
@@ -4359,12 +4495,18 @@ void agg_stats(uint3 tid : SV_DispatchThreadID, uint3 gid : SV_GroupID, uint gi 
                     // the normal, the colour (linear: as squares) by that length, the normal its direction
                     float  mc = ag_b[0].w / cn;
                     float  kd = 2.0 * (1.0 + mc + mc * mc) / (3.0 * (1.0 + mc));
+                    // and the sky its caps see: a normal tilted theta from the surface they make sees (1 + cos) / 2 of
+                    // it above that surface (cosine-weighted), on average 1/2 + kd / 2 (5/6 apart, toward 1 crowded):
+                    // the occlusion the screen's (the caller's, of the opaque surface) cannot give a layer
+                    float  ao = 0.5 + 0.5 * kd;
                     uint   fs = uint(round(saturate(1.0 - mc) * 63.0));
                     agg_pos(dd, G)[c]   = float4(ag_ref + md, r);
                     agg_shape(dd, G)[c] = float4(quat_xyz(e0, e1, e2), -(1.0 + float(f.x | (f.y << 6) | (f.z << 12) | (fs << 18))));
                     float4 m4 = ag_d[0] / (4.0 * cn);
-                    m4.rgb *= kd;
-                    uint4  q  = uint4(round(saturate(float4(sqrt(m4.rgb), m4.a)) * 255.0));
+                    m4.rgb *= kd * ao;
+                    float  fc = ag_a[0].x / (2.5 * ag_n.w);                     // A / F (ag_n.w: 2 pi sigma_a sigma_b)
+                    float  op = min(-2.5 * log(1.0 - min(fc, 0.99)), 16.0) / 16.0;   // tau0
+                    uint4  q  = uint4(round(saturate(float4(sqrt(m4.rgb), op)) * 255.0));
                     agg_color(dd, G)[c] = q.x | (q.y << 8) | (q.z << 16) | (q.w << 24);
                 } else {
                     agg_pos(dd, G)[c]   = float4(0.0);                    // none: radius 0, not drawn
@@ -4376,43 +4518,365 @@ void agg_stats(uint3 tid : SV_DispatchThreadID, uint3 gid : SV_GroupID, uint gi 
         }
         return;
     }
-    uint i = tid.x;
-    if (i >= n) return;
-    uint  slot = find_batch_copy_work(a.batches, v.batch_count, i);
-    Batch b    = batch_at(a.batches, slot);
-    if (b.p->copy_mode != COPY_GROUPS || b.p->agg_data == nullptr || b.p->agg_lead != 0u) return;
-    uint  c = i - b.p->copy_work_offset, G = b.p->copy_items, C = (G + 63u) / 64u;
-    uint* dd = b.p->agg_data;
-    if (a.mode == 2u && (c & 63u) == 0u) {
-        float4 lo = float4(3.0e38, 3.0e38, 3.0e38, 0.0), hi = float4(-3.0e38, -3.0e38, -3.0e38, 0.0);
-        uint nv = 0u;
-        for (uint g = c; g < min(c + 64u, G); ++g) {
-            float4 pc = agg_pos(dd, G)[g];
-            if (pc.w <= 0.0) continue;
-            lo = float4(min(lo.xyz, pc.xyz), max(lo.w, pc.w));
-            hi = float4(max(hi.xyz, pc.xyz), 0.0);
-            nv++;
+}
+
+// ---- Splats: the aggregated groups (agg_*: cull_copies' bits) as Gaussians, as in 3D Gaussian splatting (Kerbl et al.
+// 2023): each projected to the screen (EWA: the covariance through the projection's Jacobian, a third of a pixel's
+// low-pass), binned by SPLAT_TILE tile and depth (a counting sort: counted, scanned, scattered; SPLAT_BINS depth bins
+// a tile over the splats' range of log distance, each chunk of 256 a tile loads sorted by depth again), blended front
+// to back a tile a group, each pixel against the opaque depth, the tile done when its pixels are. Their layer: the
+// blend's base colour, opacity and normal, and the depth where it passes half (md_render_targets_t.layers, merged
+// in order by resolve_layers; the caller shades it as the others). A splat's opacity is its group's (agg_stats, of
+// optical depth: a Gaussian density whose integral is its molecules' cross-section A (agg_stats), so neighbours' add
+// up and a pixel's opacity is 1 - exp(-tau): its peak on the screen A over the projected Gaussian's 2 pi sqrt(det)
+// (the slant's Beer-Lambert lengthening through it), its normal the thin axis pulled toward the eye by its roughness
+// (ell_shading_normal).
+//   mode 1  a thread a group: those drawn as aggregates and in view, their records; the range of log distance
+//   mode 2  a thread a splat: its tiles' bins counted
+//   mode 3  a group a block of 1024 counts: their sum; mode 4 the sums' exclusive scan (one group); mode 5 the counts'
+//   mode 6  a thread a splat: its index in each of its tiles' bins (the counts' atomics: after, each bin's end)
+//   mode 7  a group a tile: the blend into splat_img (after phase 2, against the opaque depth)
+//   mode 8  as 7 after phase 1, against its depth: where the layer is half opaque (where it takes its depth: the
+//           splats stand for a surface whole, their gaps the Gaussians' and not its), the depth it gets so, in
+//           splat_img's fourth plane (else 0), for the pyramid's level 0 (hiz_reduce): what lies behind culled. (Any
+//           pixel short of it leaves its texels of every level unoccluded: the pyramid keeps the farthest.)
+// Header (words): 0 splats, 1 -, 2 the least log distance (as ~(its bits)), 3 the largest, 4 entries lost
+static const uint SPLAT_TILE = 16u;
+static const uint SPLAT_BINS = 32u;
+static const float SPLAT_NODE_PX = 2.0;     // a node's splat (agg_node) up to this many times agg_px across (splat, mode 1)
+static const float SPLAT_FLAT_PX = 1.0;     // ... and its spread out of its plane (2 sigma, its thinnest axis) up to this many pixels
+
+// The least eigenvalue of a symmetric 3x3 (xx, yy, zz; xy, xz, yz), in closed form (trigonometric)
+float sym3_min_eigen(float3 dg, float3 od) {
+    float p1 = dot(od, od);
+    float q  = (dg.x + dg.y + dg.z) / 3.0;
+    float3 d = dg - q;
+    float p2 = dot(d, d) + 2.0 * p1;
+    if (!(p2 > 1e-30)) return q;
+    float p  = sqrt(p2 / 6.0);
+    float3 bd = d / p, bo = od / p;
+    float det = bd.x * (bd.y * bd.z - bo.z * bo.z) - bo.x * (bo.x * bd.z - bo.z * bo.y) + bo.y * (bo.x * bo.z - bd.y * bo.y);
+    float phi = acos(clamp(0.5 * det, -1.0, 1.0)) / 3.0;
+    return q + 2.0 * p * cos(phi + 2.0943951024);
+}
+float4* splat_rec(Lists L)    { return (float4*)(L.splat + 16u); }     // 3 a splat
+uint*   splat_cnt(Lists L)    { return L.splat + 16u + 12u * L.splat_cap; }
+uint    splat_nc(Lists L)     { return L.splat_tx * L.splat_ty * SPLAT_BINS; }
+uint*   splat_blk(Lists L)    { return splat_cnt(L) + splat_nc(L); }
+uint*   splat_ent(Lists L)    { uint nc = splat_nc(L); return splat_cnt(L) + ((nc + (nc + 1023u) / 1024u + 3u) & ~3u); }
+
+// The pixels the direction d (view space) at the point of clip makes (the projection's Jacobian times d)
+float2 splat_dir(ViewData v, float4 clip, float3 d) {
+    float4 dc = mul4(M(v, proj), float4(d, 0.0));
+    float2 dn = (dc.xy * clip.w - clip.xy * dc.w) / (clip.w * clip.w);
+    return float2(0.5 * v.viewport.x * dn.x, -0.5 * v.viewport.y * dn.y);
+}
+
+uint splat_bin(uint* hdr, float lz) {
+    float lo = asfloat(~hdr[2]) - 128.0, hi = asfloat(hdr[3]) - 128.0;
+    return min(uint(max((lz - lo) / max(hi - lo, 1e-6), 0.0) * float(SPLAT_BINS)), SPLAT_BINS - 1u);
+}
+
+groupshared uint   sp_s[256];
+groupshared float  sp_key[256];
+groupshared uint   sp_idx[256];
+groupshared float4 sp_a[256];       // centre (pixels), depth, colour (bits)
+groupshared float4 sp_b[256];       // conic, opacity
+groupshared float4 sp_c[256];       // colour (linear)
+groupshared float4 sp_v[256];       // normal (view space)
+groupshared uint   sp_done;
+
+[shader("compute")]
+[numthreads(256, 1, 1)]
+void splat(uint3 tid : SV_DispatchThreadID, uint3 gid : SV_GroupID, uint gi : SV_GroupIndex) {
+    Args     a = MD_ARGS;
+    ViewData v = a.vd;
+    Lists    L = lists_at(a.lists);
+    uint     mode = a.mode;
+    uint*    hdr  = L.splat;
+    uint*    cnt  = splat_cnt(L);
+    uint     nc   = splat_nc(L);
+    uint     nb   = (nc + 1023u) / 1024u;
+    if (mode == 1u) {
+        uint n = v.total_copy_work;
+        for (uint i = tid.x; i < n; i += 65535u * 256u) {
+            uint  slot = find_batch_copy_work(a.batches, v.batch_count, i);
+            Batch b    = batch_at(a.batches, slot);
+            if (b.p->copy_mode != COPY_GROUPS || b.p->agg_data == nullptr || b.p->agg_lead != 0u) continue;
+            uint  c = i - b.p->copy_work_offset, G = b.p->copy_items;
+            uint* dd = b.p->agg_data;
+            if (((agg_bits(dd, G)[c >> 5] >> (c & 31u)) & 1u) == 0u) continue;
+            if (!(agg_pos(dd, G)[c].w > 0.0)) continue;
+            // the far's splats a few, not a group's each and as many as the groups whatever the distance (a tile's
+            // hundreds deep): the highest node of the hierarchy (agg_node) over it under agg_px across, as the groups
+            // are at theirs, all of whose groups are splats (their bits, consecutive), drawn for all of them by its first
+            // group. Each of its groups decides alike: all or none
+            float  vs = length(mulv(M(v, view), float3(1.0, 0.0, 0.0)));        // the view's scale
+            float  gw = length(float3(v.proj0.w, v.proj1.w, v.proj2.w));
+            // (and its reach, to 1/255, in the tiles a splat may span: ensure_lists' bound, 1.5 its bound's of 1.25
+            // agg_px; past it clipped)
+            float  lim = min(SPLAT_NODE_PX * b.p->agg_px, float(SPLAT_TILE * (L.splat_span - 1u)) / 1.875);
+            uint*  bits = agg_bits(dd, G);
+            uint   lv = 0u;
+            for (uint l = AGG_LEVELS; l >= 1u && lv == 0u; --l) {
+                uint span = 1u << (3u * l), c0 = c & ~(span - 1u), cnt = min(span, G - c0);
+                if (cnt < 2u) continue;
+                float4 n0 = agg_node(dd, G, l, c >> (3u * l))[0], n1 = agg_node(dd, G, l, c >> (3u * l))[1];
+                if (!(n0.w > 0.0)) continue;
+                float3 bv = mulp(M(v, view), n0.xyz);
+                float  wn = w_clip(v, bv) - n1.w * vs * gw;
+                float  px = vs / pixel_size(v, wn);                              // pixels a unit across, nearest
+                if (!(wn > 0.0) || 2.0 * n1.w * px > lim) continue;
+                // (flat on the screen: a patch that curves, as the membrane at the profile, its sag as wide as its
+                // thickness, as its parts rather than one blob standing out of it)
+                float2 n2 = agg_node(dd, G, l, c >> (3u * l))[2].xy;
+                float  n2z = agg_node(dd, G, l, c >> (3u * l))[2].z;
+                if (2.0 * sqrt(max(sym3_min_eigen(n1.xyz, float3(n2, n2z)), 0.0)) * px > SPLAT_FLAT_PX) continue;
+                bool all = true;
+                for (uint w0 = c0; w0 < c0 + cnt && all; w0 += 32u) {          // (c0 a multiple of 8: within words)
+                    uint nb   = min(32u - (w0 & 31u), c0 + cnt - w0);
+                    uint want = nb >= 32u ? 0xFFFFFFFFu : ((1u << nb) - 1u) << (w0 & 31u);
+                    all = (bits[w0 >> 5] & want) == want;
+                    w0 -= w0 & 31u;
+                }
+                if (all) lv = l;
+            }
+            if (lv > 0u && (c & ((1u << (3u * lv)) - 1u)) != 0u) continue;
+            AggMoments am = lv > 0u ? agg_node_moments(dd, G, lv, c >> (3u * lv)) : agg_group_moments(dd, G, c);
+            if (!(am.m > 0.0)) continue;
+            float3 cv   = mulp(M(v, view), am.c);
+            float4 clip = mul4(M(v, proj), float4(cv, 1.0));
+            if (clip.w <= 1e-6) continue;
+            float3 to_eye = normalize(-cv);
+            // its second moment on the screen (EWA, at its centre): the batch's axes' images, by the moment's terms
+            float2 ax = splat_dir(v, clip, mulv(M(v, view), float3(1.0, 0.0, 0.0)));
+            float2 ay = splat_dir(v, clip, mulv(M(v, view), float3(0.0, 1.0, 0.0)));
+            float2 az = splat_dir(v, clip, mulv(M(v, view), float3(0.0, 0.0, 1.0)));
+            float3 dg = am.dg, od = am.od;
+            float3 cov;
+            cov.x = dg.x * ax.x * ax.x + dg.y * ay.x * ay.x + dg.z * az.x * az.x + 2.0 * (od.x * ax.x * ay.x + od.y * ax.x * az.x + od.z * ay.x * az.x);
+            cov.z = dg.x * ax.y * ax.y + dg.y * ay.y * ay.y + dg.z * az.y * az.y + 2.0 * (od.x * ax.y * ay.y + od.y * ax.y * az.y + od.z * ay.y * az.y);
+            cov.y = dg.x * ax.x * ax.y + dg.y * ay.x * ay.y + dg.z * az.x * az.y
+                  + od.x * (ax.x * ay.y + ay.x * ax.y) + od.y * (ax.x * az.y + az.x * ax.y) + od.z * (ay.x * az.y + az.x * ay.y);
+            // its normal: its normals' tensor's principal axis (a group's: its thin axis), toward the eye; their spread
+            // (the trace's rest: 0 alike, 2/3 every way) rough as its caps are
+            float3 l3, e0, e1, e2;
+            sym3_eigen(am.ndg, am.nod, l3, e0, e1, e2);
+            float  lmx = max(l3.x, max(l3.y, l3.z));
+            float3 nt = normalize(mulv(M(v, view), l3.x >= l3.y && l3.x >= l3.z ? e0 : l3.y >= l3.z ? e1 : e2));
+            if (dot(nt, to_eye) < 0.0) nt = -nt;
+            float  rough = max(am.rough, saturate(1.5 * (1.0 - lmx / max(l3.x + l3.y + l3.z, 1e-12))));
+            float3 nsum = ell_shading_normal(nt, to_eye, rough);
+            uint   col;
+            if (lv == 0u) col = agg_color(dd, G)[c];
+            else {
+                uint3 q = uint3(round(saturate(linear_to_srgb(saturate(am.lin))) * 255.0));
+                col = q.x | (q.y << 8) | (q.z << 16);
+            }
+            float  ms = am.m;
+            cov.x += 0.3;
+            cov.z += 0.3;
+            float  det = cov.x * cov.z - cov.y * cov.y;
+            if (!(det > 0.0)) continue;
+            // the peak optical depth on the screen: the mass in pixels (the focal length over the distance, squared)
+            // over the projected Gaussian's sqrt(det), the low-pass's included
+            float  fpx = length(splat_dir(v, clip, float3(0.0, 1.0, 0.0)));      // pixels a unit across, there
+            // (a flat-topped profile, e^-(q/4)^2: a patch's uniform slab, of variance R^2/4 an axis, ends at its edge,
+            // q = 4, rather than in a Gaussian's long tail; its peak 1/sqrt(pi) of the Gaussian's, the mass the same)
+            float  tau = 0.5641896 * ms * fpx * fpx / sqrt(det);
+            if (tau < 1.0 / 255.0) continue;
+            float  mid = 0.5 * (cov.x + cov.z);
+            float  rad = 2.0 * sqrt(sqrt(log(max(255.0 * tau, 1.0)))) * sqrt(mid + sqrt(max(mid * mid - det, 0.0)));   // to 1/255
+            float2 pxc = to_pixels(v, clip);
+            int tx = int(L.splat_tx), ty = int(L.splat_ty), sp = int(L.splat_span);
+            int x0 = max(int(floor((pxc.x - rad) / float(SPLAT_TILE))), 0), x1 = min(int(floor((pxc.x + rad) / float(SPLAT_TILE))), tx - 1);
+            int y0 = max(int(floor((pxc.y - rad) / float(SPLAT_TILE))), 0), y1 = min(int(floor((pxc.y + rad) / float(SPLAT_TILE))), ty - 1);
+            if (x0 > x1 || y0 > y1) continue;
+            if (x1 - x0 >= sp) { int ct = clamp(int(floor(pxc.x / float(SPLAT_TILE))), x0, x1); x0 = max(x0, ct - sp / 2); x1 = min(x1, x0 + sp - 1); }
+            if (y1 - y0 >= sp) { int ct = clamp(int(floor(pxc.y / float(SPLAT_TILE))), y0, y1); y0 = max(y0, ct - sp / 2); y1 = min(y1, y0 + sp - 1); }
+            float  o  = tau;
+            float2 on = oct_encode(nsum);
+            float  lz = log2(clip.w);
+            uint   j  = ((Atomic<uint>*)hdr)->add(1u);
+            if (j >= L.splat_cap) continue;
+            float4* r = splat_rec(L) + 3u * j;
+            r[0] = float4(pxc, clip.z / clip.w, lz);
+            r[1] = float4(float3(cov.z, -cov.y, cov.x) / det, o);
+            r[2] = float4(asfloat(col), asfloat(float_to_half(on.x) | (float_to_half(on.y) << 16)),
+                          asfloat(uint(x0) | (uint(x1) << 16)), asfloat(uint(y0) | (uint(y1) << 16)));
+            uint lb = asuint(lz + 128.0);
+            ((Atomic<uint>*)(hdr + 2u))->max(~lb);
+            ((Atomic<uint>*)(hdr + 3u))->max(lb);
         }
-        uint k = c / 64u;
-        agg_cbounds(dd, G)[2u * k + 0u] = lo;
-        agg_cbounds(dd, G)[2u * k + 1u] = hi;
-        agg_cstate(dd, G)[2u * k + 0u]  = 0u;
-        agg_cstate(dd, G)[2u * k + 1u]  = nv;
-    } else if (a.mode == 3u && c == 0u) {
-        float4 lo = float4(3.0e38, 3.0e38, 3.0e38, 0.0), hi = float4(-3.0e38, -3.0e38, -3.0e38, 0.0);
-        uint vis = 0u, ne = 0u;
-        for (uint k = 0u; k < C; ++k) {
-            uint cv = agg_cstate(dd, G)[2u * k + 1u];
-            if (cv == 0u) continue;
-            vis += cv;
-            ne  += 1u;
-            float4 l = agg_cbounds(dd, G)[2u * k], h = agg_cbounds(dd, G)[2u * k + 1u];
-            lo = float4(min(lo.xyz, l.xyz), max(lo.w, l.w));
-            hi = float4(max(hi.xyz, h.xyz), 0.0);
+        return;
+    }
+    if (mode == 2u || mode == 6u) {
+        uint n = min(hdr[0], L.splat_cap);
+        uint* ent = splat_ent(L);
+        for (uint j = tid.x; j < n; j += 65535u * 256u) {
+            float4* r = splat_rec(L) + 3u * j;
+            uint bin = splat_bin(hdr, r[0].w);
+            uint xr = asuint(r[2].z), yr = asuint(r[2].w);
+            for (uint y = yr & 0xFFFFu; y <= (yr >> 16); ++y) {
+                for (uint x = xr & 0xFFFFu; x <= (xr >> 16); ++x) {
+                    uint k = (y * L.splat_tx + x) * SPLAT_BINS + bin;
+                    uint at = ((Atomic<uint>*)(cnt + k))->add(1u);
+                    if (mode == 6u) {
+                        if (at < L.splat_ecap) ent[at] = j;
+                        else ((Atomic<uint>*)(hdr + 4u))->add(1u);
+                    }
+                }
+            }
         }
-        agg_root(dd, G)[0] = lo;
-        agg_root(dd, G)[1] = hi;
-        agg_root(dd, G)[2] = float4(asfloat(vis), asfloat(ne), 0.0, 0.0);
+        return;
+    }
+    if (mode == 3u || mode == 5u) {         // a group a block of 1024 counts, 4 a thread
+        for (uint blk = gid.x; blk < nb; blk += 65535u) {
+            uint e0 = blk * 1024u + gi * 4u, t = 0u;
+            uint c[4];
+            [ForceUnroll] for (uint j = 0u; j < 4u; ++j) { c[j] = e0 + j < nc ? cnt[e0 + j] : 0u; t += c[j]; }
+            sp_s[gi] = t;
+            GroupMemoryBarrierWithGroupSync();
+            for (uint off = 1u; off < 256u; off <<= 1u) {
+                uint add = gi >= off ? sp_s[gi - off] : 0u;
+                GroupMemoryBarrierWithGroupSync();
+                sp_s[gi] += add;
+                GroupMemoryBarrierWithGroupSync();
+            }
+            if (mode == 3u) {
+                if (gi == 255u) splat_blk(L)[blk] = sp_s[255];
+            } else {
+                uint o = splat_blk(L)[blk] + sp_s[gi] - t;
+                [ForceUnroll] for (uint j = 0u; j < 4u; ++j) { if (e0 + j < nc) cnt[e0 + j] = o; o += c[j]; }
+            }
+            GroupMemoryBarrierWithGroupSync();
+        }
+        return;
+    }
+    if (mode == 4u) {                       // the block sums' exclusive scan, one group
+        uint carry = 0u;
+        for (uint f = 0u; f < nb; f += 256u) {
+            uint x = f + gi < nb ? splat_blk(L)[f + gi] : 0u;
+            sp_s[gi] = x;
+            GroupMemoryBarrierWithGroupSync();
+            for (uint off = 1u; off < 256u; off <<= 1u) {
+                uint add = gi >= off ? sp_s[gi - off] : 0u;
+                GroupMemoryBarrierWithGroupSync();
+                sp_s[gi] += add;
+                GroupMemoryBarrierWithGroupSync();
+            }
+            if (f + gi < nb) splat_blk(L)[f + gi] = carry + sp_s[gi] - x;
+            carry += sp_s[255];
+            GroupMemoryBarrierWithGroupSync();
+        }
+        return;
+    }
+    // mode 7, 8: a group a tile, a thread a pixel
+    bool  occ = mode == 8u;
+    uint* ent = splat_ent(L);
+    uint  P   = a.width * a.height;
+    for (uint t = gid.x; t < L.splat_tx * L.splat_ty; t += 65535u) {       // uniform over the group
+        uint2 tc = uint2(t % L.splat_tx, t / L.splat_tx);
+        uint2 px = tc * SPLAT_TILE + uint2(gi & 15u, gi >> 4);
+        bool  in = px.x < a.width && px.y < a.height;
+        float dop = in ? a.src.Load(int3(int2(px), 0)) : 1.0;       // the opaque depth (reverse Z; 0 none)
+        float2 pp = float2(px) + 0.5;
+        uint  k0 = t * SPLAT_BINS;
+        uint  beg = min(k0 == 0u ? 0u : cnt[k0 - 1u], L.splat_ecap), end = min(cnt[k0 + SPLAT_BINS - 1u], L.splat_ecap);
+        float  T = 1.0, dmid = 0.0, dfirst = 0.0;
+        float3 C = float3(0.0), N = float3(0.0);
+        bool   done = !in;
+        if (gi == 0u) sp_done = 0u;
+        GroupMemoryBarrierWithGroupSync();
+        if (!in) InterlockedAdd(sp_done, 1u);                   // (pixels off the image: done)
+        for (uint base = beg; base < end; base += 256u) {
+            uint cn = min(256u, end - base);
+            GroupMemoryBarrierWithGroupSync();
+            if (gi < cn) {
+                float4* r = splat_rec(L) + 3u * ent[base + gi];
+                float4 r0 = r[0], r2 = r[2];
+                float4 r1 = r[1];
+                // u = q/4 past which its alpha is under 1/255 (1 - e^-x < x; the profile e^-u^2): sqrt(ln(255 tau)),
+                // the pixels there left before the exponentials (most of a tile's, its splats a few pixels wide); the
+                // optical depth in base 2
+                sp_a[gi] = float4(r0.xy, r0.z, sqrt(log(max(255.0 * r1.w, 1.0))));
+                sp_b[gi] = float4(r1.xyz * 0.25, r1.w * 1.4426950409);
+                if (!occ) {                         // once a splat, not a pixel
+                    uint cb = asuint(r2.x), nb2 = asuint(r2.y);
+                    sp_c[gi] = float4(srgb_to_linear(float3(float(cb & 0xFFu), float((cb >> 8) & 0xFFu), float((cb >> 16) & 0xFFu)) / 255.0), 0.0);
+                    sp_v[gi] = float4(oct_decode(float2(half_to_float(nb2 & 0xFFFFu), half_to_float(nb2 >> 16))), 0.0);
+                }
+                sp_key[gi] = r0.z;
+            } else {
+                sp_key[gi] = -1.0;
+            }
+            sp_idx[gi] = gi;
+            GroupMemoryBarrierWithGroupSync();
+            // nearest first: the larger reverse-Z depth (bitonic, descending), over the chunk's next power of two (the
+            // rest's keys -1: last; a tile's few in few steps)
+            uint np2 = 2u;
+            while (np2 < cn) np2 <<= 1u;
+            for (uint kk = 2u; kk <= np2; kk <<= 1u) {
+                for (uint jj = kk >> 1u; jj > 0u; jj >>= 1u) {
+                    uint ix = gi ^ jj;
+                    if (ix > gi && ix < np2) {
+                        bool  desc = (gi & kk) == 0u;
+                        float ka = sp_key[gi], kb = sp_key[ix];
+                        if (desc ? ka < kb : ka > kb) {
+                            sp_key[gi] = kb; sp_key[ix] = ka;
+                            uint ti = sp_idx[gi]; sp_idx[gi] = sp_idx[ix]; sp_idx[ix] = ti;
+                        }
+                    }
+                    GroupMemoryBarrierWithGroupSync();
+                }
+            }
+            if (!done) {
+                for (uint q = 0u; q < cn; ++q) {
+                    uint   e  = sp_idx[q];
+                    float4 sa = sp_a[e];
+                    if (!(sa.z > dop)) continue;                // behind the opaque surface
+                    float4 sb = sp_b[e];
+                    float2 d  = pp - sa.xy;
+                    float  u  = sb.x * d.x * d.x + 2.0 * sb.y * d.x * d.y + sb.z * d.y * d.y;      // q/4
+                    if (u > sa.w) continue;
+                    float  al = min(0.999, 1.0 - exp2(-sb.w * exp2(-1.4426950409 * u * u)));
+                    if (al < 1.0 / 255.0) continue;
+                    if (occ) {
+                        T *= 1.0 - al;
+                        if (T <= 0.5) { dmid = sa.z; done = true; break; }
+                        continue;
+                    }
+                    float3 lin = sp_c[e].xyz, nn = sp_v[e].xyz;
+                    float  w  = T * al;
+                    C += w * lin;
+                    N += w * nn;
+                    if (dfirst == 0.0) dfirst = sa.z;
+                    if (1.0 - T < 0.5 && 1.0 - T * (1.0 - al) >= 0.5) dmid = sa.z;
+                    T *= 1.0 - al;
+                    if (occ && T <= 0.5) { dmid = sa.z; done = true; break; }
+                    if (T < 1e-3) { done = true; break; }
+                }
+                if (done) InterlockedAdd(sp_done, 1u);
+            }
+            GroupMemoryBarrierWithGroupSync();
+            if (sp_done >= 256u) break;                         // (uniform: read after the barrier)
+        }
+        if (in && occ) {
+            L.splat_img[3u * P + px.y * a.width + px.x] = T <= 0.5 ? asuint(dmid) : 0u;
+        } else if (in) {
+            uint  p  = px.y * a.width + px.x;
+            float al = 1.0 - T;
+            if (al < 1.0 / 255.0) {
+                L.splat_img[2u * P + p] = 0u;
+            } else {
+                uint4  c8 = uint4(round(saturate(float4(linear_to_srgb(saturate(C / al)), al)) * 255.0));
+                float2 on = oct_encode(length(N) > 0.0 ? normalize(N) : float3(0.0, 0.0, 1.0));
+                L.splat_img[p]          = c8.x | (c8.y << 8) | (c8.z << 16) | (c8.w << 24);
+                L.splat_img[P + p]      = float_to_half(on.x) | (float_to_half(on.y) << 16);
+                L.splat_img[2u * P + p] = asuint(dmid != 0.0 ? dmid : dfirst);
+            }
+        }
+        GroupMemoryBarrierWithGroupSync();
     }
 }
 
@@ -4588,6 +5052,15 @@ void refit_roots(uint3 gid : SV_GroupID, uint gi : SV_GroupIndex) {
     }
 }
 
+// The residency (md_render_view_residents): words 0 candidates kept, 1 chosen, 2 the cut (a bin), 3 the last raster's
+// cut (kept across rasters); 4..67 a histogram of the candidates' elements by their size on screen (res_bin: log2 px,
+// a sixth of an octave a bin, from 2 px), 68..131 of their count; the candidates kept (uint4: slot, instance, px):
+// those of the bin under the last cut or larger (every one counted: not the first found of more than res_cap, the
+// largest), the chosen (uint2: slot, instance). Mode 3 (one group): the cut, the least bin whose and the larger's
+// elements fit the budget and count res_cap, and the candidates of it or larger chosen
+static const uint RES_HEAD = 132u;
+uint res_bin(float px) { return uint(clamp((log2(max(px, 1.0)) - 1.0) * 6.0, 0.0, 63.0)); }
+
 // The roots' cull, a thread an instance. Mode 1 (phase 1 without occlusion): every instance, its fate against the
 // frustum, read by the cluster cull over all clusters. Mode 2 (phase 2): the instances of the copies seen alone
 // (cull_copies' records), against the frustum and phase 1's pyramid, and the instances' visible set: a root's age (0
@@ -4604,6 +5077,33 @@ void cull_roots(uint3 tid : SV_DispatchThreadID, uint gi : SV_GroupIndex) {
     ViewData v = a.vd;
     bool from_copies = a.mode == 2u;
     Lists L = lists_at(a.lists);
+    if (a.mode == 3u) {             // the residency's choice: one group
+        uint* rs = L.res;
+        if (rs == nullptr) return;
+        if (gi == 0u) {
+            uint sum = 0u, num = 0u, cut = 64u;
+            for (int k = 63; k >= 0; --k) {
+                uint e = rs[4u + uint(k)], c = rs[68u + uint(k)];
+                if (sum + e > L.res_budget || sum + e < sum || num + c > L.res_cap) break;
+                sum += e;
+                num += c;
+                cut = uint(k);
+            }
+            rs[2] = cut;
+            rs[3] = cut;
+        }
+        GroupMemoryBarrierWithGroupSync();
+        uint cut = rs[2], nc = min(rs[0], L.res_cap);
+        uint4* cand = (uint4*)(rs + RES_HEAD);
+        uint2* chos = (uint2*)(rs + RES_HEAD + 4u * L.res_cap);
+        for (uint j = gi; j < nc; j += 64u) {
+            uint4 c = cand[j];
+            if (res_bin(asfloat(c.z)) < cut) continue;
+            uint at = ((Atomic<uint>*)(rs + 1u))->add(1u);
+            chos[at] = c.xy;
+        }
+        return;
+    }
     uint n = from_copies ? 64u * min(L.counters[C_COPYREC], v.copy_rec_cap) : v.total_inst_work;
     uint* words = v.root_mem;
     uint* pre   = root_pre(v);
@@ -4642,6 +5142,32 @@ void cull_roots(uint3 tid : SV_DispatchThreadID, uint gi : SV_GroupIndex) {
                 ClusterSphere cs = box_sphere(v, b, inst, lo, hi, 1u);
                 Bounds bd = box_bounds(v, cs);
                 fate = bd.outside ? FATE_OUTSIDE : (a.mode == 2u && !bd.near_clip && hiz_occluded(v, MD_ARGS.hiz, bd)) ? FATE_OCCLUDED : FATE_SHOWN;
+                // a residency candidate: seen, at least res_px across where nearest (a resident, of its own set,
+                // favoured by 1.25: no flicker between the two), its elements into its size's bin
+                if (a.mode == 2u && fate == FATE_SHOWN && b.p->res_px > 0.0 && L.res != nullptr) {
+                    float gw = length(float3(v.proj0.w, v.proj1.w, v.proj2.w));
+                    float wn = w_clip(v, cs.c) - cs.r * gw;
+                    float px = wn > 0.0 ? 2.0 * cs.r / pixel_size(v, wn) : 1.0e6;
+                    if (b.si_ != 0u) px *= 1.25;
+                    if (px >= b.p->res_px) {
+                        uint bin = res_bin(px);
+                        ((Atomic<uint>*)(L.res + 4u + bin))->add(b.count);
+                        ((Atomic<uint>*)(L.res + 68u + bin))->add(1u);
+                        if (bin + 1u >= L.res[3]) {
+                            uint j = ((Atomic<uint>*)L.res)->add(1u);
+                            if (j < L.res_cap) ((uint4*)(L.res + RES_HEAD))[j] = uint4(slot, inst, asuint(px), 0u);
+                        }
+                    }
+                }
+            }
+            // (a resident whose set is not bounded yet, new: a candidate still, chosen as it was, not dropped for the
+            // raster its bounds are made in)
+            if (a.mode == 2u && !(lo.x <= hi.x) && b.si_ != 0u && b.p->res_px > 0.0 && L.res != nullptr) {
+                uint bin = 63u;
+                ((Atomic<uint>*)(L.res + 4u + bin))->add(b.count);
+                ((Atomic<uint>*)(L.res + 68u + bin))->add(1u);
+                uint j = ((Atomic<uint>*)L.res)->add(1u);
+                if (j < L.res_cap) ((uint4*)(L.res + RES_HEAD))[j] = uint4(slot, inst, asuint(1.0e6), 0u);
             }
             uint w = words[i];
             if (a.mode == 2u) {
@@ -4756,6 +5282,10 @@ void cull_clusters(uint3 tid : SV_DispatchThreadID, uint gi : SV_GroupIndex) {
         uint inst  = local / max(b.cluster_count, 1u);
         uint c     = local - inst * b.cluster_count;
         b = with_inst_set(b, inst);         // its set's bounds and states
+        // mode 3: a cluster with no state bit, nothing more (its bounds not even read: most of all of them); of a
+        // template's, whose states its instances share (every one possibly marked), none if its instance's marks
+        // are on pages of none alone (its attributes' span, the table: a page or two)
+        if (mode == 3u) valid = valid && b.cstate[2u * c] != 0u && inst_maybe_marked(b, inst);
         uint ey    = (slot + 1u) << 20;
         // mode 2: in the set before, so drawn by phase 1 (the same tests, the same outcome) and retested by mode 5
         uint age = mode == 2u && valid ? vis_age(L.vbits, i) : 15u;
@@ -4764,7 +5294,7 @@ void cull_clusters(uint3 tid : SV_DispatchThreadID, uint gi : SV_GroupIndex) {
         // its instance's root's fate, over all clusters (cull_roots before): outside or occluded, no tests of its own
         uint fate = valid && !from_rec && (mode == 2u || (mode == 1u && !from_set)) && b.p->fate != nullptr ? (b.p->fate[inst] & 3u) : FATE_SHOWN;
         ClusterSphere cs;
-        if (fate == FATE_SHOWN) cs = cluster_sphere(v, b, inst, c);
+        if (fate == FATE_SHOWN && (mode != 3u || valid)) cs = cluster_sphere(v, b, inst, c);
         else { cs = (ClusterSphere)0; cs.count = b.cstate[2u * c + 1u]; }
         if (!valid) cs.count = 0u;
         // a spline cluster's stride this raster (spl_kept), the same in both phases: of the view and its sphere alone
@@ -5001,7 +5531,6 @@ void element_pass<let SPL : int>(BatchData* batches, ViewData v, Lists L, uint p
     g.ok = false; g.faded = false; g.kind = 0u; g.st = 0u; g.a = float3(0.0); g.b = float3(0.0); g.r = 0.0; g.rr = float2(0.0);
     uint ent = 0u;                      // the list entry: global work index
     bool hw_only = false;               // triangles, dashed or shaped capsules: no compute raster
-    bool ell = false;                   // an ellipsoid (F_ELLIPSOID): the compute raster's alone, whatever its size
     bool tr = false;                    // transparent: the K-buffer's lists
     bool joined = false;                // a joint whose stick's round end is drawn (joints)
     if (valid) {
@@ -5009,7 +5538,6 @@ void element_pass<let SPL : int>(BatchData* batches, ViewData v, Lists L, uint p
         ent = b.work_offset + inst * b.count + e;
         tr  = b.opacity < 1.0;
         hw_only = tr || b.kind == KIND_TRIANGLES || (b.flags & (F_DASHED | F_SHAPED)) != 0u;
-        ell     = b.kind == KIND_SPHERES && (b.flags & F_ELLIPSOID) != 0u;
         // the fade: not for the state lists, which do not depend on the
         // camera (the mask's raster applies it), nor in a cluster it does
         // not touch (plain)
@@ -5035,8 +5563,7 @@ void element_pass<let SPL : int>(BatchData* batches, ViewData v, Lists L, uint p
         } else if (SPL == 0 && !state_only && phase == 2u && v.occlusion != 0u && ext > v.occl_min_px && hiz_occluded(v, MD_ARGS.hiz, bd)) {
             out = OUT_OCCLUDED;
         } else {
-            out = (SPL == 0 && v.compute_raster != 0u && !bd.near_clip && (ext <= v.small_px || ell) && !hw_only) ? OUT_SMALL : OUT_HW;
-            if (ell && out == OUT_HW) out = OUT_HIDDEN;   // (through the near plane: not drawn; far away, never so)
+            out = (SPL == 0 && v.compute_raster != 0u && !bd.near_clip && ext <= v.small_px && !hw_only) ? OUT_SMALL : OUT_HW;
         }
         // a joint drawn by its sticks' round ends is not drawn (the state lists keep it): its sticks' pixels there,
         // in either raster, take its id (capsule_fs, raster_small)
@@ -5514,7 +6041,6 @@ uint small_prepare(ViewData v, Batch b, Geo g, Bounds bd, uint e, uint name, int
     }
     ga = float4(g.a, g.r);
     gb = float4(g.b, float(g.kind + 2u * jf));     // w: the kind (0 sphere, 1 capsule), twice the ends
-    if (g.kind == 0u && (b.flags & F_ELLIPSOID) != 0u) gb = b.spl_axis[point_of(b, e, 0u, 1u)];   // its shape, w < 0
     return w * h;
 }
 
@@ -5609,13 +6135,10 @@ void small_pixels<let K : int>(ViewData v, uint gi, uint cnt, int W, uint64_t* v
         float4 ea   = gs_a[e];
         float4 eb   = gs_b[e];
         Ray   r = pixel_ray(v, float2(float(x), float(y)) + 0.5);
-        bool  ell = K != K_CAPSULES && eb.w < 0.0;         // an ellipsoid's shape (small_prepare)
-        uint  ek = K == K_SPHERES || ell ? 0u : K == K_CAPSULES ? 1u : uint(eb.w) & 1u, jf = ell ? 0u : uint(eb.w) >> 1;
+        uint  ek = K == K_SPHERES ? 0u : K == K_CAPSULES ? 1u : uint(eb.w) & 1u, jf = uint(eb.w) >> 1;
         float t;
-        float3 nv;
-        if (ell)            t = ell_hit(v, r, ea.xyz, ea.w, eb, false, nv);
-        else if (ek == 0u)  t = sphere_hit(r, ea.xyz, ea.w, false);
-        else                t = capsule_hit(r, ea.xyz, eb.xyz, ea.w);
+        if (ek == 0u) t = sphere_hit(r, ea.xyz, ea.w, false);
+        else          t = capsule_hit(r, ea.xyz, eb.xyz, ea.w);
         if (t < 0.0) continue;
         float d = clip_depth(v, r.o + r.d * t);
         uint  tag = 0u;                 // a joint's: its end + 1, in the entry's top bits (merge_fs)
@@ -5910,10 +6433,15 @@ void hiz_reduce(uint3 tid : SV_DispatchThreadID) {
     if (tid.x >= a.dst_w || tid.y >= a.dst_h) return;
     int2 s  = int2(tid.xy) * 2;
     int2 mx = int2(int(a.src_w) - 1, int(a.src_h) - 1);
-    float m = a.src.Load(int3(min(s, mx), int(a.src_mip)));
-    m = min(m, a.src.Load(int3(min(s + int2(1, 0), mx), int(a.src_mip))));
-    m = min(m, a.src.Load(int3(min(s + int2(0, 1), mx), int(a.src_mip))));
-    m = min(m, a.src.Load(int3(min(s + int2(1, 1), mx), int(a.src_mip))));
+    float m = 1.0;
+    [ForceUnroll] for (int k = 0; k < 4; ++k) {
+        int2  q = min(s + int2(k & 1, k >> 1), mx);
+        float d = a.src.Load(int3(q, int(a.src_mip)));
+        // level 0 with splats (mode 1): the nearer of the opaque depth and where their layer is all but opaque
+        // (splat, mode 8: the splat_img's fourth plane)
+        if (a.mode == 1u) d = max(d, asfloat(lists_at(a.lists).splat_img[3u * a.src_w * a.src_h + uint(q.y) * a.src_w + uint(q.x)]));
+        m = min(m, d);
+    }
     a.dst[tid.xy] = m;
 }
 
@@ -7076,6 +7604,20 @@ uint float_to_half(float f) {
     return s | min(h, 0x7BFFu);
 }
 
+// (md_compose.slang's: the splats' normals, kept as the layers')
+float half_to_float(uint h) {
+    float f = asfloat((h & 0x7FFFu) << 13) * 5.192296858534828e33;   // 2^112
+    return (h & 0x8000u) != 0u ? -f : f;
+}
+float3 oct_decode(float2 e) {
+    float3 n = float3(e, 1.0 - abs(e.x) - abs(e.y));
+    if (n.z < 0.0) {
+        float2 s = select(n.xy >= 0.0, float2(1.0), float2(-1.0));
+        n.xy = (1.0 - abs(n.yx)) * s;
+    }
+    return normalize(n);
+}
+
 float2 oct_encode(float3 n) {
     n /= (abs(n.x) + abs(n.y) + abs(n.z));
     float2 p = n.xy;
@@ -7120,11 +7662,9 @@ Hit eval_hit<let SPL : int>(ViewData v, BatchData* batches, uint2 idv, float2 pi
         float3 c   = mulp(M(v, view), cw);
         float  rad = sphere_radius(b, pi) * s;
         if ((b.flags & F_FADE) != 0u && (b.flags & F_FADE_SHRINK) != 0u) rad *= fade_size(fade_ts_keyed(v, b, T, pi, fade_point(b, pi)));   // as element_geo
-        bool   ell = (b.flags & F_ELLIPSOID) != 0u;
-        float3 nv;
-        float  t   = ell ? ell_hit(v, r, c, rad, b.spl_axis[pi], true, nv) : sphere_hit(r, c, rad, true);
+        float  t   = sphere_hit(r, c, rad, true);
         h.p_view   = r.o + r.d * t;
-        h.n_view   = ell ? ell_shading_normal(nv, -r.d, ell_rough(b.spl_axis[pi])) : normalize(h.p_view - c);
+        h.n_view   = normalize(h.p_view - c);
         h.p_world  = mulp(M(v, inv_view), h.p_view);
         h.p_world_prev = h.p_world - (cw - cwp);
         h.attr     = attr_of(b, pi);
@@ -7483,21 +8023,36 @@ void resolve_small(uint3 gid : SV_GroupID, uint3 gtid : SV_GroupThreadID) {
 // group has none). The layers after the last get depth 0. Last of the
 // resolves: the motion becomes the layer's where one makes more of the pixel
 // than the opaque surface behind them (md_render_targets_t.motion).
+// The motion of a still point at the pixel and depth d (the splats': the camera's alone)
+float2 splat_motion(ViewData v, uint2 px, float d) {
+    float3 pv   = unproject(M(v, inv_proj), pixel_ndc(v, float2(px) + 0.5), d);
+    float3 pw   = mulp(M(v, inv_view), pv);
+    float4 cur  = mul4(M(v, proj_cur),  mul4(M(v, view),      float4(pw, 1.0)));
+    float4 prev = mul4(M(v, proj_prev), mul4(M(v, view_prev), float4(pw, 1.0)));
+    return to_pixels(v, cur) - to_pixels(v, prev);
+}
+
 [shader("compute")]
 [numthreads(8, 8, 1)]
 void resolve_layers(uint3 tid : SV_DispatchThreadID) {
     Args a = MD_ARGS;
     if (tid.x >= a.width || tid.y >= a.height) return;
     Lists L = lists_at(a.lists);
-    uint  K = L.kbuf_k;
-    if (K == 0u) return;
+    uint  K  = L.kbuf_k;
+    uint  KL = L.layer_n;                   // K, and the splats' layer (splat): merged in order
+    if (KL == 0u) return;
     ViewData  v  = a.vd;
     uint      P  = a.width * a.height;
     uint      p  = tid.y * a.width + tid.x;
     uint*     lc = L.layers;
-    uint*     ln = L.layers + K * P;
-    uint*     ld = L.layers + 2u * K * P;
-    uint groups[8];
+    uint*     ln = L.layers + KL * P;
+    uint*     ld = L.layers + 2u * KL * P;
+    bool  sp  = L.splat_img != nullptr;
+    uint  sc8 = 0u, sn = 0u;
+    float sd  = 0.0;
+    if (sp) { sd = asfloat(L.splat_img[2u * P + p]); sp = sd > 0.0; }
+    if (sp) { sc8 = L.splat_img[p]; sn = L.splat_img[P + p]; }
+    uint groups[9];                 // (K at most 8, and the splats' layer)
     uint n = 0u;
     float  T  = 1.0;        // the share of the pixel behind the layers so far
     float  wm = 0.0;        // the largest layer's share, and its motion
@@ -7513,6 +8068,15 @@ void resolve_layers(uint3 tid : SV_DispatchThreadID) {
         if (seen) continue;
         Hit h = eval_hit<0>(v, a.batches, elem_id(a.batches, el), float2(tid.xy) + 0.5, 0.0);
         if (!h.valid) continue;
+        if (sp && sd > asfloat(uint(en >> 32))) {           // the splats' layer before this one
+            float sa = float(sc8 >> 24) / 255.0;
+            if (T * sa > wm) { wm = T * sa; mm = splat_motion(v, tid.xy, sd); }
+            T *= 1.0 - sa;
+            groups[n] = 0xFFFFFFFEu;
+            lc[n * P + p] = sc8; ln[n * P + p] = sn; ld[n * P + p] = asuint(sd);
+            n += 1u;
+            sp = false;
+        }
         float w = T * b.opacity;
         if (w > wm) {
             float4 cur  = mul4(M(v, proj_cur),  mul4(M(v, view),      float4(h.p_world, 1.0)));
@@ -7533,7 +8097,14 @@ void resolve_layers(uint3 tid : SV_DispatchThreadID) {
         ld[n * P + p] = uint(en >> 32);
         n += 1u;
     }
-    for (uint k = n; k < K; ++k) ld[k * P + p] = 0u;
+    if (sp && n < KL) {                                     // the splats' layer behind them all
+        float sa = float(sc8 >> 24) / 255.0;
+        if (T * sa > wm) { wm = T * sa; mm = splat_motion(v, tid.xy, sd); }
+        T *= 1.0 - sa;
+        lc[n * P + p] = sc8; ln[n * P + p] = sn; ld[n * P + p] = asuint(sd);
+        n += 1u;
+    }
+    for (uint k = n; k < KL; ++k) ld[k * P + p] = 0u;
     // The pixel's motion, for its reprojection: of the surface that makes the
     // most of it, a layer or what is behind them (the opaque surface's, or the
     // background's: 0)
@@ -7626,30 +8197,36 @@ void export_targets(uint3 tid : SV_DispatchThreadID) {
     if ((a.mode & 4u) != 0u) a.out_surface[px] = float4(a.normal[px], a.motion[px]);
 }
 
-// One pixel, decoded: id.x, id.y, element id, attr, position xyz, depth.
+// One pixel, decoded: id.x, id.y, element id, attr, position xyz, depth; then its stamp (mode: the request's), last.
+// Into memory the CPU reads when it likes, no copy or sync between (md_render_view_pick_result checks the stamp)
 [shader("compute")]
 [numthreads(1, 1, 1)]
 void pick(uint3 tid : SV_DispatchThreadID) {
     Args  a = MD_ARGS;
     uint* o = a.pick_out;
-    for (uint i = 0u; i < 12u; ++i) o[i] = 0u;
+    uint  r[8] = { 0u, 0u, 0u, 0u, 0u, 0u, 0u, 0u };
     uint px = a.px, py = a.py;
-    if (px >= a.width || py >= a.height) return;
-    uint2 idv = a.id.Load(int3(int(px), int(py), 0));
-    o[0] = idv.x;
-    o[1] = idv.y;
-    if ((idv.y >> 20) == 0u) return;
-    ViewData v   = a.vd;
-    float2   pix = float2(float(px), float(py)) + 0.5;
-    Hit h;
-    if (heavy_kind(a.batches[(idv.y >> 20) - 1u].kind & ~KIND_FLAGS)) h = eval_hit<1>(v, a.batches, idv, pix, 0.0);
-    else                                                h = eval_hit<0>(v, a.batches, idv, pix, 0.0);
-    o[2] = h.id;
-    o[3] = h.attr;
-    if (h.valid) {
-        o[4] = asuint(h.p_world.x);
-        o[5] = asuint(h.p_world.y);
-        o[6] = asuint(h.p_world.z);
-        o[7] = asuint(clip_depth(v, h.p_view));
+    if (px < a.width && py < a.height) {
+        uint2 idv = a.id.Load(int3(int(px), int(py), 0));
+        r[0] = idv.x;
+        r[1] = idv.y;
+        if ((idv.y >> 20) != 0u) {
+            ViewData v   = a.vd;
+            float2   pix = float2(float(px), float(py)) + 0.5;
+            Hit h;
+            if (heavy_kind(a.batches[(idv.y >> 20) - 1u].kind & ~KIND_FLAGS)) h = eval_hit<1>(v, a.batches, idv, pix, 0.0);
+            else                                                h = eval_hit<0>(v, a.batches, idv, pix, 0.0);
+            r[2] = h.id;
+            r[3] = h.attr;
+            if (h.valid) {
+                r[4] = asuint(h.p_world.x);
+                r[5] = asuint(h.p_world.y);
+                r[6] = asuint(h.p_world.z);
+                r[7] = asuint(clip_depth(v, h.p_view));
+            }
+        }
     }
+    o[9] = a.mode;                                      // (the stamp around the words: a read between two is told)
+    for (uint i = 0u; i < 8u; ++i) o[i] = r[i];
+    o[8] = a.mode;
 }

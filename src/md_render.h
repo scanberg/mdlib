@@ -315,6 +315,11 @@ void md_render_pager_destroy(md_render_pager_t* p, md_gpu_stream_t s);
    the constants: byte values whose pages share a slot. The array in *out. */
 bool md_render_pager_write(md_render_pager_t* p, md_gpu_stream_t s, const void* data, uint64_t bytes, uint32_t elem_bits,
                            uint32_t page_shift, const uint8_t* consts, uint32_t const_count, md_render_paged_t* out);
+/* Pages of an array written whole before (md_render_pager_write, its shape and
+   constants), anew: pages[k]'s contents at data + k page_bytes (the last page
+   of the array its rest alone), the others kept. A pool that grows moves (out) */
+bool md_render_pager_write_pages(md_render_pager_t* p, md_gpu_stream_t s, const uint32_t* pages, uint32_t count,
+                                 const void* data, md_render_paged_t* out);
 /* A set over [0, count): its words, constants none set and all set */
 bool md_render_pager_write_set(md_render_pager_t* p, md_gpu_stream_t s, md_bitset_t set, uint32_t count, uint32_t page_shift,
                                md_render_paged_t* out);
@@ -791,17 +796,36 @@ typedef struct md_render_batch_t {
     /* Aggregates: with instances in groups (transform_count of at least
        128, no copies: culled 64 at a time, the groups along a grid of their
        centres), a group whose bound is under aggregate_px pixels across
-       where it is nearest is drawn as one flat ellipsoid of its instances'
-       statistics in place of them: their covariance's (their centres' and
-       each one's own extent), in the mean of their colours (four points of
-       each), shaded as the caps of their spheres would be: the colour times
-       the length of the caps' mean normal (2/3 for spheres apart, toward 1
-       as they crowd), the normal pulled toward the eye as much (the caps
-       face it where the ellipsoid is seen edge-on). A group stays so up to 1.25 times that (no flicker at the
-       threshold). Opaque batches only, with the compute raster and the
-       occlusion test on (else none). A pick of one reports this batch's
-       key with bit 63 set, the group as its element (instance 0). 0: none. */
+       where it is nearest is drawn as one splat of its instances' statistics
+       in place of them: a soft, flat-topped blob of their covariance (their
+       centres' and each one's own extent) projected to the screen, its
+       optical depth their mass, in the mean of their colours (four points of
+       each), shaded by the principal axis of their surface normals and
+       darkened where those disagree (a rough, crowded group). Neighbouring
+       groups (8, 64 and 512 of the grid's order) under twice that together,
+       and flat on the screen (their spread out of their plane within a
+       pixel: not where the surface curves away at a profile), are one splat. The splats are blended front to back, a transparent
+       layer over the opaque surfaces, and where they are half opaque they
+       occlude (the depth pyramid's: what they hide is culled). A group stays
+       so up to 1.25 times that (no flicker at the threshold). Opaque batches
+       only, with the compute raster and the occlusion test on (else none).
+       No ids: a pick reports what is drawn behind a splat, if anything. 0:
+       none. */
     float              aggregate_px;
+    /* Residency (md_render_view_residents): an instance of this batch seen at
+       least resident_px pixels across (the culled instances of grouped
+       batches: those not drawn as aggregates) is a candidate to be drawn as
+       itself, the view choosing among them up to its budget
+       (md_render_view_set_resident_budget), the largest on screen first, an
+       instance drawn from a coordinate set of its own (its batch's set_of not
+       0: a resident) favoured by 1.25. 0: none. */
+    float              resident_px;
+    /* With attr_offset: the attributes instance i reads, at most: attr_first
+       + attr_offset[i] and attr_span after (a template's atoms, attr_first its
+       first), so that the view tells the instances with marks from those
+       without by the marks' pages alone (md_render_paged_t; the state lists).
+       attr_span 0: not known (every instance possibly marked). */
+    uint32_t           attr_first, attr_span;
 } md_render_batch_t;
 
 /* =========================================================================
@@ -983,8 +1007,10 @@ bool md_render_view_export(md_gpu_stream_t stream, md_render_view_t view, const 
 void md_render_encode_id(uint32_t batch_index, uint64_t linear, uint32_t out_id[2]);
 
 /* ---- Picking ----------------------------------------------------------------
-   Reads what the targets show after the last draw. Asynchronous: the result
-   arrives once the GPU has got that far. */
+   Reads what the targets show after the last draw. Asynchronous, and with no
+   synchronisation at all: one small dispatch on the stream writes the answer
+   into memory the CPU reads whenever it asks (no copy, no point recorded, the
+   stream's work not split), stamped with its request. */
 
 typedef struct md_render_pick_t {
     uint64_t         key;          /* of the batch hit; 0: nothing there              */
@@ -1000,11 +1026,11 @@ typedef struct md_render_pick_t {
     uint32_t         x, y;         /* the pixel asked about                           */
 } md_render_pick_t;
 
-/* At most 4 requests in flight; a new one beyond that replaces the oldest. */
+/* The batches of the last 4 requests are kept: an answer to an older one is dropped. */
 bool md_render_view_pick(md_gpu_stream_t stream, md_render_view_t view, uint32_t x, uint32_t y);
 
-/* The most recent completed request not returned before. Does not block;
-   completion is noticed through md_gpu_sync_is_complete. */
+/* The answer there now, if newer than the one returned before (and whole: its
+   stamps agree). Does not block, and waits on nothing. */
 bool md_render_view_pick_result(md_render_view_t view, md_render_pick_t* out_pick);
 
 /* ---- Statistics -------------------------------------------------------------
@@ -1038,6 +1064,21 @@ typedef struct md_render_stats_t {
 } md_render_stats_t;
 
 bool md_render_view_stats(md_render_view_t view, md_render_stats_t* out_stats);
+
+/* The resident set the view chose (the consumer's: it sees what is on screen), for the caller to supply (the
+   instances' own coordinate sets): of the candidates of a raster (md_render_batch_t.resident_px), the largest on
+   screen whose elements (count a batch's instance) fit the budget. Asynchronous as md_render_view_stats: the latest
+   raster complete since the last call, a frame or two late; false if none. At most cap entries written; *out_count
+   those chosen (past cap: the list's own cap, MD_RENDER_RESIDENT_CAP, in the order found). */
+#define MD_RENDER_RESIDENT_CAP 16384u
+typedef struct md_render_resident_t {
+    uint64_t key;          /* the batch's */
+    uint32_t instance;
+    float    px;           /* across on screen, as chosen (a resident's times 1.25) */
+} md_render_resident_t;
+void md_render_view_set_resident_budget(md_render_view_t view, uint64_t elements);
+bool md_render_view_residents(md_render_view_t view, md_render_resident_t* out, uint32_t cap, uint32_t* out_count,
+                              uint32_t* out_raster);
 
 /* ---- Helpers ----------------------------------------------------------------- */
 

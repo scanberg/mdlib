@@ -102,7 +102,9 @@
 #define MD_IS_POW2(x) (((x) & ((x) - 1)) == 0)
 
 // This is essentially the same as MD_ROUND_UP, but only works when alignment is a power of two
-#define MD_ALIGN_TO(x, alignment) (((x) + ((alignment)-1)) & (~(alignment)+1))
+// The mask is of the wider of the two types (0 * (x)): of an unsigned 32-bit alignment alone (64u) it zero-extends and
+// clears every bit of a 64-bit x past the 32nd
+#define MD_ALIGN_TO(x, alignment) (((x) + ((alignment)-1)) & ~((alignment) - 1 + 0 * (x)))
 #define MD_IS_ALIGNED(ptr, alignment) (((uintptr_t)(ptr) % (alignment)) == 0)
 #define MD_NEXT_ALIGNED_ADDRESS(ptr, alignment) ((void*)(MD_ALIGN_TO((uintptr_t)(ptr), (alignment))))
 

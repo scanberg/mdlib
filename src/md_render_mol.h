@@ -682,6 +682,11 @@ typedef struct md_render_mol_atoms_t {
        page_shift] of the pools, at (slot << page_shift | g & mask) there; the
        topology's atom i is the table's page_base + i. A page holding an atom
        the topology reads must be present (UINT32_MAX: not present). */
+    /* The positions (and velocities) as read, in another frame: x' = M x + t, a
+       velocity M v; row-major 3 x 4 (M's rows, t their fourth). For a
+       resident copy of a template's batch: its block in the template's frame,
+       its instance's transform kept. All 0: none */
+    float         to_local[12];
     md_gpu_addr_t page_table;      /* uint per page; 0: none (position is flat)      */
     uint32_t      page_shift;      /* at most 24                                     */
     uint32_t      page_base;

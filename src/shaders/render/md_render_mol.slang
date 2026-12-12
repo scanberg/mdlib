@@ -192,8 +192,22 @@ struct Args {
     uint  pts_count;
     uint  mol_back;             // an atom's molecule: within mol_back before, mol_ahead after the last whose first is at most it
     uint  mol_ahead;
+    float loc0, loc1, loc2, loc3, loc4, loc5, loc6, loc7, loc8, loc9, loc10, loc11;   // to_local: rows of M | t (has_local)
+    uint  has_local;
+    uint  _lpad;
 };
 MD_SHADER_ARGS(Args);
+
+// The caller's position and velocity in the frame they are read in (md_render_mol_atoms_t.to_local): M x + t, M v
+float3 to_local_p(Args a, float3 x) {
+    if (a.has_local == 0u) return x;
+    return float3(a.loc0 * x.x + a.loc1 * x.y + a.loc2 * x.z + a.loc3, a.loc4 * x.x + a.loc5 * x.y + a.loc6 * x.z + a.loc7,
+                  a.loc8 * x.x + a.loc9 * x.y + a.loc10 * x.z + a.loc11);
+}
+float3 to_local_v(Args a, float3 v) {
+    if (a.has_local == 0u) return v;
+    return float3(a.loc0 * v.x + a.loc1 * v.y + a.loc2 * v.z, a.loc4 * v.x + a.loc5 * v.y + a.loc6 * v.z, a.loc8 * v.x + a.loc9 * v.y + a.loc10 * v.z);
+}
 
 // params
 static const uint P_MIN   = 0u;    // 3 ordered words
@@ -265,7 +279,7 @@ uint atom_at(Args a, uint i) {
 float3 atom_pos(Args a, uint i) {
     if (a.quantized != 0u) return dequant(a.qsrc, a.qpar, upload_index(a, i));
     uint* p = a.position + atom_at(a, i) * (a.stride >> 2);
-    return float3(asfloat(p[0]), asfloat(p[1]), asfloat(p[2]));
+    return to_local_p(a, float3(asfloat(p[0]), asfloat(p[1]), asfloat(p[2])));
 }
 
 // The small molecules' records: those of the last grouping (by the parity of
@@ -798,11 +812,11 @@ void sol_gather(uint3 tid : SV_DispatchThreadID, uint gi : SV_GroupIndex) {
             uint atom = point_atom_type(a, p, type);
             uint at = atom_at(a, atom);
             uint* q = a.position + at * (a.stride >> 2u);
-            x = asfloat(uint3(q[0], q[1], q[2]));
+            x = to_local_p(a, asfloat(uint3(q[0], q[1], q[2])));
             r = point_w(a, atom, type);
             if (a.has_velocity != 0u) {
                 uint* w = a.velocity + at * (a.vel_stride >> 2u);
-                v = half3_to(uint2(w[0], w[1]));
+                v = to_local_v(a, half3_to(uint2(w[0], w[1])));
             }
         }
         put_point(a, gi, valid, p, x, r, i0 >> 6u);
@@ -915,7 +929,7 @@ void sol_velocity(uint3 tid : SV_DispatchThreadID, uint gi : SV_GroupIndex) {
             uint atom = point_atom(a, p);
             uint* x   = a.position + atom_at(a, atom) * (a.stride >> 2u);
             float3 old = pos(a, q);
-            v = mi(c, float3(asfloat(x[0]), asfloat(x[1]), asfloat(x[2])) - old) * a.vel_inv_dt;
+            v = mi(c, to_local_p(a, float3(asfloat(x[0]), asfloat(x[1]), asfloat(x[2]))) - old) * a.vel_inv_dt;
         }
         put_vel(a, gi, valid, p, v, i0 >> 6u);
     }
