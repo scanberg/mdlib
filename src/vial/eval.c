@@ -536,6 +536,7 @@ static void publish_points(md_vial_eval_t* e, md_str_t name, const vial_volume_t
     if (pc->cells) publish_points_array(e, name, "cells", MD_ATTRIBUTE_TYPE_F64, 3, snf33, pc->cells, (size_t)nf * 9 * sizeof(double), length);
     if (pc->weights) publish_points_array(e, name, "weights", MD_ATTRIBUTE_TYPE_F32, 1, &snp, pc->weights, np * sizeof(float), none);
     publish_points_array(e, name, "group_weights", MD_ATTRIBUTE_TYPE_F64, 1, &sg, pc->group_weights, sg * sizeof(double), none);
+    publish_points_array(e, name, "group_sigmas", MD_ATTRIBUTE_TYPE_F64, 1, &sg, pc->group_sigmas, sg * sizeof(double), length);
     md_str_t groups[MD_POINT_CLOUD_MAX_GROUPS];
     for (uint32_t g = 0; g < sg; ++g) groups[g] = vol->group_of ? md_atomic_number_symbol(vol->group_z[g]) : MD_STR_LIT("");
     publish_points_array(e, name, "groups", MD_ATTRIBUTE_TYPE_STR, 1, &sg, groups, sg * sizeof(md_str_t), none);

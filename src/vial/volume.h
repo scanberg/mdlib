@@ -74,13 +74,19 @@ typedef enum vial_volume_kind_t {
     VIAL_VOLUME_CELL,
 } vial_volume_kind_t;
 
+// A Gaussian of sigma holds 90% of its weight within 2.5003 sigma (the 0.9 quantile of a chi distribution of 3 degrees
+// of freedom): a group's smoothing by default is its atoms' van der Waals radius over this, so that the bulk of each
+// point's weight lands within the radius of the atom it is
+#define VIAL_VOLUME_RADIUS_SIGMAS 2.5003
+
 typedef struct vial_volume_t {
     uint8_t             kind;           // vial_volume_kind_t
     uint32_t            dims[3];
     double              origin[3];      // Å, in the volume's frame
     double              basis[3][3];    // Å: basis[a] is one step along index a
     double              samples;        // per Å, as used
-    double              sigma;          // Å: a Gaussian the volume is smoothed with at the end; 0 for none
+    double              sigma;          // Å: a Gaussian the volume is smoothed with at the end, 0 for none; NaN when sigma=
+                                        // is not given: each group by its own, group_sigmas
     md_unit_t           unit;           // of the value
     // An sdf: its kinds of structure, and the first kind's principal axes, the volume's frame
     struct vial_sdf_kind_t* kinds;
@@ -99,6 +105,10 @@ typedef struct vial_volume_t {
     size_t              sys_atoms;
     uint8_t             group_z[MD_POINT_CLOUD_MAX_GROUPS];         // each group's element, 0 for none
     double              group_weights[MD_POINT_CLOUD_MAX_GROUPS];
+    // Each group's smoothing when sigma= is not given (VIAL_VOLUME_RADIUS_SIGMAS): a group of an element by its van der
+    // Waals radius; one of none by the mean radius of the particles its points are of, when they are known; else 0
+    double              group_sigmas[MD_POINT_CLOUD_MAX_GROUPS];
+    const struct md_system_t* radii_sys;    // the system the particles' elements are read from, for a group of none
     uint8_t             weigh;          // vial_volume_weigh_t
     // Frame by frame, as frames are added from any thread: each frame's own, written once
     struct vial_volume_frame_t* frame_points;   // [num_frames]
