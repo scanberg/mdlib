@@ -98,7 +98,7 @@ static void print_type(out_t* o, const vial_type_t* t) {
         puts_(o, ")");
         return;
     }
-    puts_(o, dtype_name((vial_dtype_t)t->dtype));
+    puts_(o, (t->flags & VIAL_TYPE_POINT_CLOUD) ? "point_cloud" : dtype_name((vial_dtype_t)t->dtype));
     for (uint8_t i = 0; i < t->ndim; ++i) print_extent(o, &t->dims[i]);
     const bool has_unit = t->dtype == VIAL_DT_FLOAT || t->dtype == VIAL_DT_FLOAT64 || t->dtype == VIAL_DT_INT;
     if (has_unit) {

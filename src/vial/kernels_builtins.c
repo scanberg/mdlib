@@ -24,6 +24,7 @@
 #include <md_pucker.h>
 #include <md_attributes.h>
 #include <md_element.h>
+#include <md_point_cloud.h>
 #include <core/md_geom.h>
 #include <core/md_simd.h>
 #include <core/md_spatial_acc.h>
@@ -3742,6 +3743,28 @@ static bool k_contacts(vial_kctx_t* k, const bargs_t* ba, vial_val_t* out) {
     return true;
 }
 
+// ### POINT CLOUDS ###
+
+// volume(cloud, samples=None, sigma=None): the cloud's volume (md_point_cloud.h) on a grid of samples per Å over its
+// box, as sdf() and density() work theirs out, smoothed by sigma; by default the cloud's own. Of what the run added:
+// the cloud is its accumulator's, which this interpreter holds once its sweep has ended.
+static bool k_volume(vial_kctx_t* k, vial_val_t* out) {
+    const md_point_cloud_t* pc = NULL;
+    md_point_cloud_volume_desc_t desc;
+    if (!vial_volume_op(k->in, (uint32_t)(k->op - k->in->ir->ops), &pc, &desc)) {
+        return vial_rt_fail(k, "R0103", "`volume` is made of the points a volume added over the frames, which this evaluation does not hold");
+    }
+    const size_t nv = md_point_cloud_volume(NULL, 0, NULL, pc, &desc);
+    if (!nv) return vial_rt_fail(k, "R0103", "a point cloud that makes no volume");
+    if (!vial_k_room(k, nv)) return false;
+    const uint32_t dims[3] = {desc.dims[0] ? desc.dims[0] : pc->dims[0], desc.dims[1] ? desc.dims[1] : pc->dims[1], desc.dims[2] ? desc.dims[2] : pc->dims[2]};
+    vial_val_t o;
+    if (!vial_k_make_zero(k, VIAL_DT_FLOAT, 3, dims, &o)) return false;
+    if (md_point_cloud_volume((float*)o.data, nv, NULL, pc, &desc) != nv) return vial_rt_fail(k, "R0105", "a volume of %zu voxels could not be made", nv);
+    *out = o;
+    return true;
+}
+
 // ### DISPATCH ###
 
 bool vial_k_builtin(vial_kctx_t* k, const char* name, const vial_val_t* const* args, const md_str_t* names, uint32_t n, vial_val_t* out) {
@@ -3784,6 +3807,7 @@ bool vial_k_builtin(vial_kctx_t* k, const char* name, const vial_val_t* const* a
         return k_covariance(k, x, axis, out);
     }
     if (IS("mcs")) return vial_k_mcs(k, args, names, n, NULL, out);
+    if (IS("volume")) return k_volume(k, out);
     if (vial_accum_builtin(name)) return vial_rt_fail(k, "R0103", "`%s` is added up over the frames, at the top level of a script", name);
     if (IS("histogram")) return k_histogram(k, arg(&ba, "x", 0), arg(&ba, "bins", 2), arg(&ba, "range", 3), arg(&ba, "density", 4), out);
     if (IS("smooth")) return k_smooth(k, arg(&ba, "x", 0), arg(&ba, "n", 1), out);

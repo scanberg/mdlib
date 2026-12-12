@@ -47,7 +47,7 @@ static const vial_builtin_t builtins[] = {
     // Sets, patterns, bonds, attributes
     {"smiles", F}, {"smiles_atoms", F}, {"bond", F}, {"formed", F}, {"broken", F}, {"attr", F},
     // Frames
-    {"histogram", F, MD_VIAL_PLOT_BINS}, {"rdf", F, MD_VIAL_PLOT_BINS}, {"sdf", F}, {"density", F}, {"mcs", F}, {"smooth", F}, {"derivative", F}, {"autocorrelation", F}, {"fold", F}, {"at", F},
+    {"histogram", F, MD_VIAL_PLOT_BINS}, {"rdf", F, MD_VIAL_PLOT_BINS}, {"sdf", F}, {"density", F}, {"volume", F}, {"mcs", F}, {"smooth", F}, {"derivative", F}, {"autocorrelation", F}, {"fold", F}, {"at", F},
     {"time", F}, {"frame", F},
     // Drawing
     {"shown", F}, {"marker", F}, {"line", F}, {"arrow", F}, {"sphere", F}, {"arc", F}, {"disk", F}, {"text", F},

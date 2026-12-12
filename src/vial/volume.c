@@ -451,6 +451,7 @@ bool vial_volume_like(vial_volume_t* out, const vial_volume_t* vol, md_allocator
     out->offsets = NULL; out->codes = NULL; out->weights = NULL;
     out->frame_added = NULL; out->frame_bulk = NULL; out->frame_cells = NULL;
     out->value = NULL;
+    out->make_value = true;
     md_memset(&out->cloud, 0, sizeof(out->cloud));
     out->added = 0;
     out->bulk = 0.0;
@@ -480,8 +481,8 @@ void vial_volume_free(vial_volume_t* vol) {
     const size_t nf = vol->num_frames > 0 ? (size_t)vol->num_frames : 0;
     const size_t np = vol->offsets ? (size_t)vol->offsets[nf] : 0;
     if (vol->offsets) md_free(heap, vol->offsets, (nf + 1) * sizeof(uint64_t));
-    if (vol->codes) md_free(heap, vol->codes, np * sizeof(uint32_t));
-    if (vol->weights) md_free(heap, vol->weights, np * sizeof(float));
+    if (vol->codes) md_free(heap, vol->codes, (np ? np : 1) * sizeof(uint32_t));
+    if (vol->weights) md_free(heap, vol->weights, (np ? np : 1) * sizeof(float));
     if (vol->frame_added) md_free(heap, vol->frame_added, (nf ? nf : 1) * sizeof(uint32_t));
     if (vol->frame_bulk) md_free(heap, vol->frame_bulk, (nf ? nf : 1) * sizeof(double));
     if (vol->frame_cells) md_free(heap, vol->frame_cells, (nf ? nf : 1) * 9 * sizeof(double));
@@ -494,7 +495,19 @@ double vial_volume_bulk(const vial_volume_t* vol) {
 }
 
 const md_point_cloud_t* vial_volume_cloud(const vial_volume_t* vol) {
-    return vol && vol->value ? &vol->cloud : NULL;
+    return vol && vol->cloud.offsets && (vol->cloud.codes || !vol->offsets[vol->num_frames > 0 ? vol->num_frames : 0]) ? &vol->cloud : NULL;
+}
+
+void vial_volume_drop_points(vial_volume_t* vol) {
+    if (!vol || !vol->offsets) return;
+    md_allocator_i* heap = md_get_heap_allocator();
+    const size_t np = (size_t)vol->offsets[vol->num_frames > 0 ? vol->num_frames : 0];
+    if (vol->codes) md_free(heap, vol->codes, (np ? np : 1) * sizeof(uint32_t));
+    if (vol->weights) md_free(heap, vol->weights, (np ? np : 1) * sizeof(float));
+    vol->codes = NULL;
+    vol->weights = NULL;
+    vol->cloud.codes = NULL;
+    vol->cloud.weights = NULL;
 }
 
 // ### ADDING A FRAME ###
@@ -758,6 +771,59 @@ bool vial_volume_add(vial_kctx_t* k, vial_volume_t* vol, const vial_val_t* const
 
 // ### THE END ###
 
+// Whether the value of the op k ends is read by another op, but as the cloud of volume()
+static bool value_read(const vial_kctx_t* k) {
+    const vial_interp_t* in = k->in;
+    if (!in || !in->ir || !k->op) return true;
+    const vial_ir_t* ir = in->ir;
+    const uint32_t opi = (uint32_t)(k->op - ir->ops);
+    for (size_t i = 0; i < md_array_size(ir->ops); ++i) {
+        const vial_ir_op_t* op = &ir->ops[i];
+        const bool conv = op->kind == VIAL_IR_BUILTIN && !strcmp(vial_builtin_at(op->aux)->name, "volume");
+        for (uint32_t j = 0; j < op->num_args; ++j) {
+            const vial_ssa_t a = ir->args[op->arg_beg + j];
+            if (!a || a >= md_array_size(ir->values) || ir->values[a].op != opi) continue;
+            if (!conv || j != 0) return true;
+        }
+    }
+    return false;
+}
+
+bool vial_volume_op(const vial_interp_t* in, uint32_t opi, const md_point_cloud_t** pc, md_point_cloud_volume_desc_t* desc) {
+    md_memset(desc, 0, sizeof(*desc));
+    *pc = NULL;
+    if (!in || !in->ir || opi >= md_array_size(in->ir->ops)) return false;
+    const vial_ir_t* ir = in->ir;
+    const vial_ir_op_t* op = &ir->ops[opi];
+    if (op->kind != VIAL_IR_BUILTIN || strcmp(vial_builtin_at(op->aux)->name, "volume") || op->num_args > 16) return false;
+    const vial_val_t* av[16] = {0};
+    for (uint32_t i = 0; i < op->num_args; ++i) {
+        const vial_ssa_t a = ir->args[op->arg_beg + i];
+        av[i] = a && in->state[a] ? &in->vals[a] : NULL;
+    }
+    const vial_args_t a = {av, op->num_args ? ir->names + op->arg_beg : NULL, op->num_args};
+    const int ci = vial_arg_index(&a, "cloud", 0);
+    if (ci < 0) return false;
+    *pc = vial_volume_cloud(vial_interp_volume(in, ir->args[op->arg_beg + (uint32_t)ci]));
+    if (!*pc) return false;
+    const vial_val_t* sv = vial_arg(&a, "samples", 1);
+    const vial_val_t* gv = vial_arg(&a, "sigma", 2);
+    if (vial_arg_is_num(sv)) {
+        const double samples = vial_arg_num(sv, 0);
+        if (!(samples > 0.0)) return false;
+        double len[3];
+        for (int q = 0; q < 3; ++q) len[q] = sqrt((*pc)->box.axes[q][0] * (*pc)->box.axes[q][0] + (*pc)->box.axes[q][1] * (*pc)->box.axes[q][1] + (*pc)->box.axes[q][2] * (*pc)->box.axes[q][2]);
+        vial_volume_grid(len, samples, desc->dims, NULL);
+    }
+    if (vial_arg_is_num(gv)) {
+        desc->sigma_given = true;
+        desc->sigma = vial_arg_num(gv, 0);
+        if (!(desc->sigma >= 0.0)) return false;
+    }
+    return true;
+}
+
+
 bool vial_volume_end(vial_kctx_t* k, vial_volume_t* vol, vial_val_t* out) {
     md_allocator_i* heap = md_get_heap_allocator();
     const size_t nf = vol->num_frames > 0 ? (size_t)vol->num_frames : 0;
@@ -773,9 +839,8 @@ bool vial_volume_end(vial_kctx_t* k, vial_volume_t* vol, vial_val_t* out) {
     vol->frame_added = md_alloc(heap, nfa * sizeof(uint32_t));
     vol->frame_bulk = md_alloc(heap, nfa * sizeof(double));
     vol->frame_cells = vol->kind == VIAL_VOLUME_CELL ? md_alloc(heap, nfa * 9 * sizeof(double)) : NULL;
-    vol->value = md_alloc(heap, (nv ? nv : 1) * sizeof(float));
     if (!vol->offsets || !vol->codes || (weighs && !vol->weights) || !vol->frame_added || !vol->frame_bulk ||
-        (vol->kind == VIAL_VOLUME_CELL && !vol->frame_cells) || !vol->value) {
+        (vol->kind == VIAL_VOLUME_CELL && !vol->frame_cells)) {
         return vial_rt_fail(k, "R0105", "a volume of %llu points does not fit in memory", (unsigned long long)total);
     }
     uint64_t at = 0;
@@ -790,6 +855,9 @@ bool vial_volume_end(vial_kctx_t* k, vial_volume_t* vol, vial_val_t* out) {
         vol->frame_added[f] = fp->added;
         vol->frame_bulk[f] = fp->set ? fp->bulk : NAN;
         if (vol->frame_cells) md_memcpy(vol->frame_cells + 9 * f, fp->cell, 9 * sizeof(double));
+        // Let the frame's own go as it is gathered: the points are never held three times
+        md_array_free(vol->frame_points[f].codes, heap);
+        md_array_free(vol->frame_points[f].weights, heap);
     }
     vol->offsets[nf] = at;
     free_frame_points(vol);
@@ -799,10 +867,18 @@ bool vial_volume_end(vial_kctx_t* k, vial_volume_t* vol, vial_val_t* out) {
         .cells = vol->frame_cells, .num_groups = vol->num_groups, .group_weights = vol->group_weights,
     };
     md_point_cloud_grid_t g;
-    if (md_point_cloud_volume(vol->value, nv, &g, &vol->cloud, NULL) != nv) return vial_rt_fail(k, "R0105", "a volume of %zu voxels could not be made", nv);
+    if (!md_point_cloud_grid(&g, &vol->cloud, NULL)) return vial_rt_fail(k, "R0105", "a volume of %zu voxels could not be made", nv);
     vol->added = g.added;
     vol->bulk = g.bulk;
     if (vol->kind == VIAL_VOLUME_CELL && g.added) md_memcpy(vol->basis, g.basis, sizeof(vol->basis));
-    *out = (vial_val_t){.dtype = VIAL_DT_FLOAT, .ndim = 3, .dims = {vol->dims[0], vol->dims[1], vol->dims[2]}, .data = vol->value};
+    // The volume itself only when something reads it but volume(), which makes its own
+    if (vol->make_value || value_read(k)) {
+        vol->value = md_alloc(heap, (nv ? nv : 1) * sizeof(float));
+        if (!vol->value) return vial_rt_fail(k, "R0105", "a volume of %zu voxels does not fit in memory", nv);
+        if (md_point_cloud_volume(vol->value, nv, NULL, &vol->cloud, NULL) != nv) return vial_rt_fail(k, "R0105", "a volume of %zu voxels could not be made", nv);
+    }
+    // Not made, nothing reads it: an empty volume stands for it, and the cloud is what is published
+    if (vol->value) *out = (vial_val_t){.dtype = VIAL_DT_FLOAT, .ndim = 3, .dims = {vol->dims[0], vol->dims[1], vol->dims[2]}, .data = vol->value};
+    else *out = (vial_val_t){.dtype = VIAL_DT_FLOAT, .ndim = 3};
     return true;
 }

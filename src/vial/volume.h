@@ -111,7 +111,8 @@ typedef struct vial_volume_t {
     double*             frame_bulk;
     double*             frame_cells;
     md_point_cloud_t    cloud;
-    float*              value;          // [dims[0]][dims[1]][dims[2]]
+    float*              value;          // [dims[0]][dims[1]][dims[2]]: made only when something reads it but volume()
+    bool                make_value;     // made whatever reads it: a copy for other frames, which is read
     uint64_t            added;          // frames, or frames times structures for an sdf
     double              bulk;           // the target's density over the cell, the mean over the frames with a cell
     md_allocator_i*     alloc;
@@ -148,6 +149,13 @@ double vial_volume_bulk(const vial_volume_t* vol);
 // The points the volume was made from, once it has ended: what a volume over other frames, on another grid, or smoothed
 // otherwise is made from (md_point_cloud_volume). It lives as long as vol.
 const md_point_cloud_t* vial_volume_cloud(const vial_volume_t* vol);
+
+// Its points let go once they are published, which then hold the only copy: vial_volume_cloud gives NULL after
+void vial_volume_drop_points(vial_volume_t* vol);
+
+// volume(cloud, samples=, sigma=), op opi: its cloud, whose accumulator in holds once its sweep has ended, and what its
+// volume is made with (dims and sigma, the cloud's own when not given). False when in holds no such cloud.
+bool vial_volume_op(const vial_interp_t* in, uint32_t opi, const md_point_cloud_t** pc, md_point_cloud_volume_desc_t* desc);
 
 void vial_volume_free(vial_volume_t* vol);
 

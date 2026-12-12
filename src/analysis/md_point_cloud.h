@@ -116,6 +116,10 @@ typedef struct md_point_cloud_grid_t {
 // holds them; 0 when the cloud or desc will not do. Any thread.
 size_t md_point_cloud_volume(float* out, size_t cap, md_point_cloud_grid_t* grid, const md_point_cloud_t* pc, const md_point_cloud_volume_desc_t* desc);
 
+// The grid a volume of pc made with desc is on, without making it: what md_point_cloud_volume gives in grid. False
+// when the cloud or desc will not do.
+bool md_point_cloud_grid(md_point_cloud_grid_t* out, const md_point_cloud_t* pc, const md_point_cloud_volume_desc_t* desc);
+
 // The points codes[n] added to sum (dims voxels over the box's span) in 2^-24 parts, each weighing
 // (float)(weight * group_weight * scale): weight weights[i], or 1 without weights. Points of a group of weight 0, or
 // outside group_mask (NULL: every group), add nothing. Corners off the grid are dropped, or wrapped when periodic.

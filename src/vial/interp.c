@@ -1790,6 +1790,10 @@ const vial_volume_t* vial_interp_volume(const vial_interp_t* in, vial_ssa_t v) {
     return vial_accum_volume(vial_interp_accum(in, v));
 }
 
+vial_volume_t* vial_interp_volume_rw(vial_interp_t* in, vial_ssa_t v) {
+    return (vial_volume_t*)vial_accum_volume(vial_interp_accum(in, v));
+}
+
 bool vial_interp_accum_over(const vial_interp_t* in, vial_ssa_t v, const uint8_t* mask, bool (*load)(void* user, int64_t index, vial_frame_t* out),
                             void* load_user, vial_val_t* out, md_allocator_i* alloc) {
     const vial_accum_t* run_acc = vial_interp_accum(in, v);

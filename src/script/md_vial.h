@@ -143,21 +143,24 @@ enum {
     MD_VIAL_OUTPUT_TEMPORAL     = 1 << 0,   // a value per frame: frame stage, or over the trajectory keeping the frame
     MD_VIAL_OUTPUT_DISTRIBUTION = 1 << 1,   // a histogram over the frames, or an rdf; <path>/range holds its bins' range
     MD_VIAL_OUTPUT_PERIODIC     = 1 << 2,   // values that wrap, such as angles about an axis
-    // A volume over the frames, float[nx][ny][nz], k fastest: a density per Å³, published with <path>/origin [3] and
-    // <path>/basis [3][3] (Å, the corner of voxel [0][0][0] and one step along each index, in the volume's frame),
-    // <path>/bulk (the same density over the unit cell, NaN without one) and <path>/samples (what was added: frames,
-    // times structures for an sdf). Beside it, the points it was made from (decided 12 December), a volume over other
-    // frames, on another grid, or smoothed or weighed otherwise made from them (md_point_cloud.h, which reads them with
-    // md_point_cloud_from_attributes): <path>/points/codes U32 [n], each frame's offsets U64 [F + 1], bits U32 [4],
-    // the box origin F64 [3], axes F64 [3][3], pad F64 [3] and periodic U8 [1], the grid's dims U32 [3] and sigma F64
-    // [1], each frame's added U32 [F] and bulk F64 [F], cells F64 [F][3][3] over a cell, each point's weights F32 [n]
-    // where they have their own, and the groups STR [G] (elements) and group_weights F64 [G]
+    // A volume made of a point cloud, volume(cloud, ...): float[nx][ny][nz], k fastest, a density per Å³, published
+    // with <path>/origin [3] and <path>/basis [3][3] (Å, the corner of voxel [0][0][0] and one step along each index, in
+    // the volume's frame), <path>/bulk (the same density over the unit cell, NaN without one) and <path>/samples (what
+    // was added: frames, times structures for an sdf)
     MD_VIAL_OUTPUT_VOLUME       = 1 << 3,
-    MD_VIAL_OUTPUT_SDF          = 1 << 4,   // a volume in the frame of its structures, which drawing it places (md_vial_pose_t)
+    MD_VIAL_OUTPUT_SDF          = 1 << 4,   // of an sdf: in the frame of its structures, which drawing it places (md_vial_pose_t)
     // A matrix, to be shown as one: numbers of two dimensions that both run over selections (distances between each of
     // two sets of residues), or from a builtin that plots as a heatmap (contacts); not positions or components,
     // float[n][3]. Its rows' labels <path>/labels and its columns' <path>/column_labels where they are known. Truths per frame are kept as the frames each entry is true in (md_vial_eval_pairs), and have no <path>.
     MD_VIAL_OUTPUT_MATRIX       = 1 << 5,
+    // A point cloud, as sdf() and density() give (decided 12 December): the points added over the frames, quantized in
+    // the volume's box, which a volume is made from on demand (md_point_cloud.h; md_point_cloud_from_attributes reads
+    // them): <path>/points/codes U32 [n], each frame's offsets U64 [F + 1], bits U32 [4], the box origin F64 [3], axes
+    // F64 [3][3], pad F64 [3] and periodic U8 [1], the grid it makes by default, dims U32 [3] and sigma F64 [1], each
+    // frame's added U32 [F] and bulk F64 [F], cells F64 [F][3][3] over a cell, each point's weights F32 [n] where they
+    // have their own, and the groups STR [G] (elements) and group_weights F64 [G]. Its type is printed point_cloud[nx][ny]
+    // [nz] with the unit of that volume. No volume is published for it.
+    MD_VIAL_OUTPUT_POINT_CLOUD  = 1 << 6,
 };
 
 typedef struct md_vial_output_t {

@@ -69,6 +69,11 @@ enum {
     VIAL_TYPE_PERIODIC     = 1 << 5,    // period_beg, period_end and seam hold its period
     VIAL_TYPE_DRAWN        = 1 << 6,    // shown() attached a drawing
     VIAL_TYPE_BONDS        = 1 << 7,    // bonds as pairs of one-particle sets, [n][2], as bond(), formed() and broken() give
+    // A point cloud, as sdf() and density() give (decided 12 December): the points added over the frames, which a volume
+    // is made from. Its shape and unit are those of the volume it makes by default, float[nx][ny][nz], which is what
+    // it is wherever a float array is read (implicitly converted, one way); volume() makes it on another grid. ident
+    // holds what the checker knows of its box (infer_vol.c).
+    VIAL_TYPE_POINT_CLOUD  = 1 << 8,
 };
 
 typedef struct vial_type_t {
