@@ -177,10 +177,14 @@ size_t md_point_cloud_volume(float* out, size_t cap, md_point_cloud_grid_t* grid
     const double* gw = desc->group_weights ? desc->group_weights : pc->group_weights;
     const double norm = g.added && vref > 0.0 ? 1.0 / (MD_POINT_CLOUD_ONE * vref * (double)g.added) : 0.0;
 
-    // The groups by their smoothing: one pass for each distinct sigma
+    // The groups by their smoothing: one pass for each distinct sigma. The desc's, else the cloud's for every group, else
+    // (the cloud's NaN: none was given) each group's own
     const double sigma0 = desc->sigma_given ? desc->sigma : pc->sigma;
     double sig[MD_POINT_CLOUD_MAX_GROUPS];
-    for (uint32_t k = 0; k < pc->num_groups; ++k) sig[k] = desc->group_sigmas ? desc->group_sigmas[k] : sigma0;
+    for (uint32_t k = 0; k < pc->num_groups; ++k) {
+        sig[k] = desc->group_sigmas ? desc->group_sigmas[k] : !isnan(sigma0) ? sigma0 : pc->group_sigmas ? pc->group_sigmas[k] : 0.0;
+        if (!(sig[k] > 0.0)) sig[k] = 0.0;
+    }
     uint8_t done[MD_POINT_CLOUD_MAX_GROUPS] = {0}, mask[MD_POINT_CLOUD_MAX_GROUPS];
     md_allocator_i* heap = md_get_heap_allocator();
     int64_t* sum = md_alloc(heap, nv * sizeof(int64_t));
@@ -254,7 +258,9 @@ bool md_point_cloud_from_attributes(md_point_cloud_t* out, const md_attributes_t
     size_t no = 0, ng = 0;
     const uint64_t* offsets = points_attr(at, prefix, "offsets", MD_ATTRIBUTE_TYPE_U64, 0, &no);
     const double* gw = points_attr(at, prefix, "group_weights", MD_ATTRIBUTE_TYPE_F64, 0, &ng);
-    if (!bits || !origin || !axes || !pad || !periodic || !dims || !sigma || !offsets || no < 1 || !gw || !ng || ng > MD_POINT_CLOUD_MAX_GROUPS) return false;
+    // Each group's own smoothing, of the same groups
+    const double* gs = ng ? points_attr(at, prefix, "group_sigmas", MD_ATTRIBUTE_TYPE_F64, ng, NULL) : NULL;
+    if (!bits || !origin || !axes || !pad || !periodic || !dims || !sigma || !offsets || no < 1 || !gw || !gs || !ng || ng > MD_POINT_CLOUD_MAX_GROUPS) return false;
     if (bits[0] + bits[1] + bits[2] + bits[3] > 32 || (bits[3] < 8 && ng > (1u << bits[3]))) return false;
     const size_t nf = no - 1;
     const uint64_t np = offsets[nf];
@@ -290,5 +296,6 @@ bool md_point_cloud_from_attributes(md_point_cloud_t* out, const md_attributes_t
     out->cells = cells;
     out->num_groups = (uint32_t)ng;
     out->group_weights = gw;
+    out->group_sigmas = gs;
     return true;
 }

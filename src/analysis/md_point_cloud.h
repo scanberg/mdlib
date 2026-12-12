@@ -38,7 +38,7 @@ typedef struct md_point_cloud_box_t {
 typedef struct md_point_cloud_t {
     md_point_cloud_box_t box;
     uint32_t        dims[3];        // the grid the cloud was made for, and its smoothing: what a volume of it is by default
-    double          sigma;          // Å
+    double          sigma;          // Å, every group's; NaN when none was given: each group's own, group_sigmas
     int64_t         num_frames;     // of the run
     const uint64_t* offsets;        // [num_frames + 1]: frame f's points are codes[offsets[f], offsets[f + 1])
     const uint32_t* codes;
@@ -48,6 +48,7 @@ typedef struct md_point_cloud_t {
     const double*   cells;          // [num_frames][3][3]: each frame's cell, row q its q-th vector, Å; periodic only, else NULL
     uint32_t        num_groups;
     const double*   group_weights;  // [num_groups]
+    const double*   group_sigmas;   // [num_groups], Å: each group's smoothing when sigma is NaN; NULL: none (0)
 } md_point_cloud_t;
 
 // A view of a cloud as published, in attributes under prefix ("script/s": <prefix>/points/codes and the rest, as

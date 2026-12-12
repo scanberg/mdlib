@@ -22,6 +22,7 @@
 #include <core/md_pair_frames.h>
 #include <core/md_hash.h>
 #include <md_point_cloud.h>
+#include <md_element.h>
 
 // Phase 3: the array IR. Lowering, the passes and the interpreter are tested here; the reference's examples are in
 // test_vial_spec.c.
@@ -4215,7 +4216,9 @@ UTEST(vial_ir, volumes) {
         "s2 = s\n"
         "vs = volume(s, samples=2, sigma=0.05 nm)\n"
         "v0 = volume(s)\n"
-        "t  = s * 2.0\n";
+        "t  = s * 2.0\n"
+        "s0 = sdf(residue[1:5], particle(name='O'), 6.0, sigma=0)\n"
+        "dx = density(particle(name='O').xyz, samples=1)\n";
     md_vial_program_t* prog = md_vial_compile(md_str_from_cstr(src), &(md_vial_compile_desc_t){.sys = sys, .run = MD_STR_LIT("run")}, alloc);
     ASSERT_TRUE(prog != NULL);
     const md_vial_diagnostic_t* dg;
@@ -4294,6 +4297,12 @@ UTEST(vial_ir, volumes) {
         EXPECT_EQ(48u, pc.dims[0]);
         EXPECT_EQ(1u, pc.num_groups);                   // every O
         EXPECT_EQ(0u, pc.box.bits[3]);                  // 11:11:10
+        // No sigma= given: NaN, and the group smoothed by oxygen's van der Waals radius, 90% of a point within it
+        EXPECT_TRUE(isnan(pc.sigma));
+        ASSERT_TRUE(pc.group_sigmas != NULL);
+        const double sigma_o = (double)md_atomic_number_vdw_radius(8) / 2.5003;
+        EXPECT_NEAR(1.52 / 2.5003, sigma_o, 1e-6);
+        EXPECT_EQ(sigma_o, pc.group_sigmas[0]);
         EXPECT_TRUE(pc.weights == NULL);
         EXPECT_GT(pc.offsets[nf], (uint64_t)nf);
         for (int64_t f = 0; f < nf; ++f) EXPECT_EQ(4u, pc.added[f]);
@@ -4325,6 +4334,23 @@ UTEST(vial_ir, volumes) {
         ASSERT_EQ((size_t)24 * 24 * 24, md_point_cloud_volume(v2, 24 * 24 * 24, NULL, &pc,
                   &(md_point_cloud_volume_desc_t){.dims = {24, 24, 24}, .sigma_given = true, .sigma = 0.5}));
         EXPECT_EQ(0, memcmp(v2, avs->data, 24 * 24 * 24 * sizeof(float)));
+        // volume(s) by default is smoothed by the group's own: the same as smoothed by oxygen's, given
+        float* vo = md_alloc(alloc, nv * sizeof(float));
+        ASSERT_EQ(nv, md_point_cloud_volume(vo, nv, NULL, &pc, &(md_point_cloud_volume_desc_t){.sigma_given = true, .sigma = sigma_o}));
+        EXPECT_EQ(0, memcmp(vo, a0->data, nv * sizeof(float)));
+        // sigma=0: none, for every group
+        md_point_cloud_t p0;
+        ASSERT_TRUE(md_point_cloud_from_attributes(&p0, at, "script/s0"));
+        EXPECT_EQ(0.0, p0.sigma);
+        // Given: that, whatever the groups'
+        md_point_cloud_t pds;
+        ASSERT_TRUE(md_point_cloud_from_attributes(&pds, at, "script/ds"));
+        EXPECT_EQ(6.0, pds.sigma);
+        // Positions of known particles, one group of none: smoothed by the mean radius of those its points are of, O's
+        md_point_cloud_t px;
+        ASSERT_TRUE(md_point_cloud_from_attributes(&px, at, "script/dx"));
+        EXPECT_EQ(1u, px.num_groups);
+        EXPECT_NEAR(sigma_o, px.group_sigmas[0], 1e-6);
         // Weighted by numbers: each point keeps its own
         md_point_cloud_t pw;
         ASSERT_TRUE(md_point_cloud_from_attributes(&pw, at, "script/sw"));
@@ -4341,6 +4367,15 @@ UTEST(vial_ir, volumes) {
         md_point_cloud_t pd;
         ASSERT_TRUE(md_point_cloud_from_attributes(&pd, at, "script/d"));
         EXPECT_GT(pd.num_groups, 2u);
+        // Each element's group by its own radius: as many distinct as there are elements, hydrogen's the narrowest
+        const md_attribute_t* agn = md_attributes_find(at, MD_STR_LIT("script/d/points/groups"));
+        ASSERT_TRUE(agn != NULL);
+        for (uint32_t k = 0; k < pd.num_groups; ++k) {
+            const md_str_t sym = md_attribute_str(at, agn, k);
+            const md_atomic_number_t z = md_atomic_number_from_symbol(sym, false);
+            ASSERT_GT((int)z, 0);
+            EXPECT_EQ((double)md_atomic_number_vdw_radius(z) / 2.5003, pd.group_sigmas[k]);
+        }
         const size_t nd = 56 * 56 * 56;
         float* d2 = md_alloc(alloc, nd * sizeof(float));
         double twice[MD_POINT_CLOUD_MAX_GROUPS];

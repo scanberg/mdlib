@@ -4,6 +4,7 @@
 #include "builtins.h"
 
 #include <md_system.h>
+#include <md_element.h>
 #include <core/md_geom.h>
 #include <md_mcs.h>
 #include <core/md_unitcell.h>
@@ -299,6 +300,8 @@ typedef struct vial_volume_frame_t {
     double              bulk;           // the target's weight over the cell's volume, NaN without a cell
     double              cell[9];        // over a cell: the frame's
     bool                set;            // the frame was added
+    double              radii;          // one group of none: the van der Waals radii of the particles of its points known
+    uint64_t            radii_n;        // ... and how many they are
 } vial_volume_frame_t;
 
 // The groups of a volume's points, and how they weigh. A target that is a set is grouped by element, or by element and
@@ -318,6 +321,7 @@ static bool volume_groups(vial_kctx_t* k, vial_volume_t* vol, const vial_args_t*
     vol->num_groups = 1;
     vol->group_weights[0] = 1.0;
     vol->group_of = NULL;
+    vol->radii_sys = sys;
     vol->weigh = (numbers || mass) ? VIAL_WEIGH_POINTS : VIAL_WEIGH_GROUPS;
     const vial_ssa_t ts = ti >= 0 && ir && k->op ? ir->args[k->op->arg_beg + (uint32_t)ti] : 0;
     if (!sys || !ts || ir->values[ts].type.dtype != VIAL_DT_SET || !sys->atom.count) return true;
@@ -371,8 +375,10 @@ bool vial_volume_begin(vial_kctx_t* k, vial_volume_t* vol, const char* name, con
     const vial_val_t* sigma = sdf ? vial_arg(&a, "sigma", 6) : vial_arg(&a, "sigma", 4);
     const double want = vial_arg_is_num(samples) ? vial_arg_num(samples, 0) : VIAL_VOLUME_SAMPLES;
     if (!(want > 0.0)) return vial_rt_fail(k, "R0103", "samples= is a number of samples per Å, more than 0");
-    vol->sigma = vial_arg_is_num(sigma) ? vial_arg_num(sigma, 0) : 0.0;
-    if (!(vol->sigma >= 0.0)) return vial_rt_fail(k, "R0103", "sigma= is a length, 0 or more");
+    // Not given: NaN, each group smoothed by its own (group_sigmas, at the end)
+    const bool sigma_given = vial_arg_is_num(sigma);
+    vol->sigma = sigma_given ? vial_arg_num(sigma, 0) : NAN;
+    if (sigma_given && !(vol->sigma >= 0.0)) return vial_rt_fail(k, "R0103", "sigma= is a length, 0 or more");
     double len[3];
     if (sdf) {
         vol->kind = VIAL_VOLUME_SDF;
@@ -579,6 +585,8 @@ bool vial_volume_pose(const vial_volume_t* vol, uint32_t s, const float* xyz, si
 typedef struct frame_buf_t {
     md_array(uint32_t)  codes;
     md_array(float)     weights;
+    double              radii;          // vial_volume_frame_t's
+    uint64_t            radii_n;
 } frame_buf_t;
 
 // Point u of the box, of particle id (UINT32_MAX when not known), weighing w, kept when the box takes it
@@ -587,6 +595,16 @@ static inline void keep(frame_buf_t* fb, const vial_volume_t* vol, const double 
     const uint32_t g = vol->group_of && id < vol->sys_atoms ? vol->group_of[id] : 0;
     md_allocator_i* heap = md_get_heap_allocator();
     md_array_push(fb->codes, md_point_cloud_encode(&vol->box, u, g), heap);
+    // One group of none: its smoothing by the radii of the particles its points are of
+    if (!vol->group_of && vol->radii_sys && id < vol->radii_sys->atom.count) {
+        // Of a particle of no known element: no radius
+        const md_atomic_number_t z = md_atom_atomic_number(&vol->radii_sys->atom, id);
+        const float r = z ? md_atomic_number_vdw_radius(z) : 0.0f;
+        if (r > 0.0f) {
+            fb->radii += r;
+            fb->radii_n += 1;
+        }
+    }
     if (vol->weigh == VIAL_WEIGH_POINTS) md_array_push(fb->weights, w, heap);
 }
 
@@ -759,6 +777,8 @@ bool vial_volume_add(vial_kctx_t* k, vial_volume_t* vol, const vial_val_t* const
     fp->weights = fb.weights;
     fp->added = added;
     fp->set = true;
+    fp->radii = fb.radii;
+    fp->radii_n = fb.radii_n;
     const double cv = cell_volume(&cell);
     fp->bulk = cv > 0.0 ? total / cv : NAN;
     if (vol->kind == VIAL_VOLUME_CELL && has_cell(&cell)) {
@@ -844,9 +864,13 @@ bool vial_volume_end(vial_kctx_t* k, vial_volume_t* vol, vial_val_t* out) {
         return vial_rt_fail(k, "R0105", "a volume of %llu points does not fit in memory", (unsigned long long)total);
     }
     uint64_t at = 0;
+    double radii = 0.0;
+    uint64_t radii_n = 0;
     for (size_t f = 0; f < nf; ++f) {
         const vial_volume_frame_t* fp = &vol->frame_points[f];
         const size_t m = md_array_size(fp->codes);
+        radii += fp->radii;
+        radii_n += fp->radii_n;
         vol->offsets[f] = at;
         if (m) md_memcpy(vol->codes + at, fp->codes, m * sizeof(uint32_t));
         if (weighs && m) md_memcpy(vol->weights + at, fp->weights, m * sizeof(float));
@@ -861,10 +885,18 @@ bool vial_volume_end(vial_kctx_t* k, vial_volume_t* vol, vial_val_t* out) {
     }
     vol->offsets[nf] = at;
     free_frame_points(vol);
+    // Each group's smoothing when sigma= is not given: the van der Waals radius of its element, or of one group of none
+    // the mean radius of its points' particles, over VIAL_VOLUME_RADIUS_SIGMAS; 0 (none) when no radius is known
+    for (uint32_t g = 0; g < vol->num_groups; ++g) {
+        double r = 0.0;
+        if (vol->group_of) r = vol->group_z[g] ? md_atomic_number_vdw_radius(vol->group_z[g]) : 0.0;
+        else if (radii_n) r = radii / (double)radii_n;
+        vol->group_sigmas[g] = r > 0.0 ? r / VIAL_VOLUME_RADIUS_SIGMAS : 0.0;
+    }
     vol->cloud = (md_point_cloud_t){
         .box = vol->box, .dims = {vol->dims[0], vol->dims[1], vol->dims[2]}, .sigma = vol->sigma, .num_frames = (int64_t)nf,
         .offsets = vol->offsets, .codes = vol->codes, .weights = vol->weights, .added = vol->frame_added, .bulk = vol->frame_bulk,
-        .cells = vol->frame_cells, .num_groups = vol->num_groups, .group_weights = vol->group_weights,
+        .cells = vol->frame_cells, .num_groups = vol->num_groups, .group_weights = vol->group_weights, .group_sigmas = vol->group_sigmas,
     };
     md_point_cloud_grid_t g;
     if (!md_point_cloud_grid(&g, &vol->cloud, NULL)) return vial_rt_fail(k, "R0105", "a volume of %zu voxels could not be made", nv);
