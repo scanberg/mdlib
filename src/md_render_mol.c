@@ -1434,7 +1434,9 @@ bool md_render_mol_plan(md_render_mol_plan_t* out, const md_system_t* sys, const
             int32_t a = md_molecule_atom(&mm, k - b);
             if (a >= 0 && (uint32_t)a < n) { mol_of[a] = (int32_t)m; r += RES(a); }
         }
-        if (e > b && e - b <= MD_RENDER_MOL_SMALL) {
+        /* a system of one molecule (a template of replicas) has none: nothing for it to move against, and its
+           atoms static points, clustered and with their level of detail */
+        if (e > b && e - b <= MD_RENDER_MOL_SMALL && n_mol > 1) {
             small[m] = r ? 2 : 1;
             if (r) { small_mols++; small_atoms += r; }
         }

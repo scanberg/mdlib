@@ -8407,7 +8407,8 @@ typedef struct slab_t { md_render_batch_t b; uint32_t n, nc; } slab_t;
 
 /* a slab of NX x NY x NZ overlapping spheres about 3 px across, in clusters of
    4 x 4 x 2 */
-static void slab_scene(fix_t* fx, slab_t* sl) {
+/* clusters of CX x CY x CZ spheres (dividing 64, 48, 32) */
+static void slab_scene_clusters(fix_t* fx, slab_t* sl, int CX, int CY, int CZ) {
     enum { NX = 64, NY = 48, NZ = 32 };
     const uint32_t n = NX * NY * NZ;
     float* pos = malloc(n * 12);
@@ -8424,9 +8425,9 @@ static void slab_scene(fix_t* fx, slab_t* sl) {
     uint32_t* perm = malloc(n * 4);
     uint32_t* off  = malloc((n + 1) * 4);
     uint32_t ne = 0, nc = 0;
-    for (int tz = 0; tz < NZ; tz += 2) for (int ty = 0; ty < NY; ty += 4) for (int tx = 0; tx < NX; tx += 4) {
+    for (int tz = 0; tz < NZ; tz += CZ) for (int ty = 0; ty < NY; ty += CY) for (int tx = 0; tx < NX; tx += CX) {
         off[nc++] = ne;
-        for (int z = tz; z < tz + 2; ++z) for (int y = ty; y < ty + 4; ++y) for (int x = tx; x < tx + 4; ++x) perm[ne++] = (z * NY + y) * NX + x;
+        for (int z = tz; z < tz + CZ; ++z) for (int y = ty; y < ty + CY; ++y) for (int x = tx; x < tx + CX; ++x) perm[ne++] = (z * NY + y) * NX + x;
     }
     off[nc] = ne;
     memset(&sl->b, 0, sizeof(sl->b));
@@ -8441,6 +8442,8 @@ static void slab_scene(fix_t* fx, slab_t* sl) {
     sl->nc = nc;
     free(pos); free(rad); free(perm); free(off);
 }
+
+static void slab_scene(fix_t* fx, slab_t* sl) { slab_scene_clusters(fx, sl, 4, 4, 2); }
 
 static void jitter_k(md_render_frame_t* f, int k) {     /* a sequence of 4 offsets */
     f->jitter_offset[0] = (k & 1) ? 0.37f : -0.41f;
@@ -8752,12 +8755,55 @@ UTEST(render, roots_cull_as_clusters) {
    go to the compute raster as blocks, all but a few never expanded into
    elements; phase 2 has blocks (clusters occluded before, or phase 1's
    blocks with an element occluded), and every element is counted once. */
+/* Clusters of 4 spheres small on screen (Lists.crt: 8 blocks to a group): the same depths and ids as drawn without
+   culling or the compute raster, moving (phase 2's retests, the visible set) and still */
+UTEST(render, small_clusters_tiny) {
+    fix_t fx;
+    if (!f_open(&fx)) UTEST_SKIP(f_skip_reason());
+    md_gpu_device_info_t info;
+    md_gpu_device_info(fx.dev, &info);
+    if (!info.atomic_int64_min_max) UTEST_SKIP("no 64-bit atomics: no compute raster");
+    const uint32_t W = 320, H = 240;
+    cam_t c = { .tan_half = 0.6f, .aspect = (float)W / H, .n = 0.1f };
+    slab_t sl;
+    slab_scene_clusters(&fx, &sl, 2, 2, 1);
+    md_render_view_t v   = md_render_view_create(fx.r, "tiny blocks");
+    md_render_view_t ref = md_render_view_create(fx.r, "no culling");
+    md_render_debug_view(ref, MD_RENDER_DEBUG_NO_OCCLUSION | MD_RENDER_DEBUG_NO_COMPUTE_RASTER, 0.0f);
+    md_render_frame_t f = frame_of(W, H, make_camera(&c), &sl.b, 1);
+    f.jitter = MD_RENDER_JITTER_GIVEN;
+    uint64_t blocks = 0, drawn = 0;
+    md_render_stats_t st;
+    for (int k = 0; k < 10; ++k) {
+        f.camera = make_camera(&c);
+        f.camera.view[14] -= 7.0f + (k < 8 ? 0.0f : 6.0f);
+        f.camera.view[12] = 0.35f * (float)((k < 8 ? k : 7) / 3);
+        jitter_k(&f, k);
+        f.time = k;
+        ASSERT_TRUE(raster_stats(&fx, v, &f, &st));
+        EXPECT_EQ(st.elements, (uint64_t)st.hidden + st.outside + st.occluded + st.faded + st.hardware[0] + st.hardware[1] + st.compute[0] + st.compute[1]);
+        blocks += st.blocks[0] + st.blocks[1];
+        drawn  += st.compute[0] + st.compute[1];
+        md_render_frame_t fr = f;
+        ASSERT_TRUE(md_render_view_draw(fx.gfx, ref, &fr, NULL));
+        int covered = 0;
+        EXPECT_EQ(0, compare_views(&fx, v, ref, W, H, &covered));
+        EXPECT_GT(covered, (int)(W * H / 16));      /* the farther two: the slab smaller */
+    }
+    printf("    over 10 rasters: blocks %llu (clusters %u a raster), drawn in compute %llu\n", (unsigned long long)blocks, sl.nc, (unsigned long long)drawn);
+    EXPECT_GT(blocks, (uint64_t)sl.nc);
+    EXPECT_GT(drawn, (uint64_t)sl.n);
+    md_render_view_destroy(fx.gfx, ref);
+    md_render_view_destroy(fx.gfx, v);
+    f_close(&fx);
+}
+
 UTEST(render, small_clusters_whole) {
     fix_t fx;
     if (!f_open(&fx)) UTEST_SKIP(f_skip_reason());
     md_gpu_device_info_t info;
     md_gpu_device_info(fx.dev, &info);
-    if (!info.atomic_int64) UTEST_SKIP("no 64-bit atomics: no compute raster");
+    if (!info.atomic_int64_min_max) UTEST_SKIP("no 64-bit atomics: no compute raster");
     const uint32_t W = 320, H = 240;
     cam_t c = { .tan_half = 0.6f, .aspect = (float)W / H, .n = 0.1f };
     slab_t sl;

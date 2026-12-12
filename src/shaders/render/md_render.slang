@@ -516,6 +516,8 @@ struct ListsData {
     uint*     sbits;            // a spline cluster work item's stride this raster (spl_kept; cull_clusters writes it)
     uint2*    smap;             // a spline part's record + 1 this raster and its kept neighbours (spline_records; the resolve)
     uint*     hw2x;             // the spline parts past hw2's (and so its records') entries: drawn without records (list 16)
+    uint4*    crt;              // cr's blocks of clusters of at most 8 spheres (a template's small molecule, a level of detail's
+                                // coarse levels): 8 to a group (raster_clusters_tiny)
     uint*     caps;             // entries each list holds (L_*): an append past it goes to its spare entry at caps[i]
                                 // (every list has one) and is lost, its count kept (md_render.c sizes the next from it)
 };
@@ -570,6 +572,7 @@ struct Lists {
     property uint* sbits { get { return p->sbits; } }
     property uint2* smap { get { return p->smap; } }
     property uint* hw2x { get { return p->hw2x; } }
+    property uint4* crt { get { return p->crt; } }
     uint cap(uint i) { return p->caps[i]; }
     // the index an append writes at: its own, or past the list's end its spare entry
     uint at(uint i, uint k) { return min(k, p->caps[i]); }
@@ -579,7 +582,7 @@ Lists lists_at(ListsData* t) { Lists l; l.p = t; l.counters_ = t->counters; retu
 // The lists' capacities (ListsData.caps), md_render.c's order
 static const uint L_CVIS = 0u, L_CST = 1u, L_HW0 = 2u, L_HW1 = 3u, L_ST0 = 4u, L_ST1 = 5u, L_SMALL = 6u;
 static const uint L_HW2 = 7u, L_ST2 = 8u, L_HW3 = 9u, L_ST3 = 10u, L_HW2B = 11u, L_HW2G = 12u, L_TILES = 13u, L_HW4 = 14u, L_ST4 = 15u;
-static const uint L_TR0 = 16u, L_TR1 = 17u, L_TR4 = 18u, L_HW2F = 19u, L_CR = 20u, L_CRC = 21u, L_HW2X = 22u;
+static const uint L_TR0 = 16u, L_TR1 = 17u, L_TR4 = 18u, L_HW2F = 19u, L_CR = 20u, L_CRC = 21u, L_HW2X = 22u, L_CRT = 23u;
 
 // What of a list's two phases' counts it holds: phase 1's [0, min(c1, cap)),
 // phase 2's after them up to the cap. x: the count, y: the first.
@@ -659,6 +662,9 @@ static const uint C_VNEW       = 884;  // this raster's visible set (Lists.vout)
 static const uint C_VSET       = 885;  // the last raster's, phase 1 drew from
 static const uint C_CRC1       = 886;  // blocks of clusters of capsules small on screen (Lists.crc), phase 1
 static const uint C_CRC2       = 887;  // and phase 2
+static const uint C_CRT1       = 896;  // blocks of clusters of at most 8 spheres (Lists.crt), phase 1
+static const uint C_CRT2       = 897;  // and phase 2
+static const uint C_GRID_CRT   = 900;  // raster_clusters_tiny's grid [phase - 1], 4 words apart: 900, 904
 static const uint C_GRID_CRC   = 888;  // raster_clusters_capsules' grid [phase - 1], 4 words apart: 888, 892
 static const uint C_COUNT      = 896;
 
@@ -4435,14 +4441,18 @@ void cull_clusters(uint3 tid : SV_DispatchThreadID, uint gi : SV_GroupIndex) {
         uint iv    = wave_reserve(L.counters + (ph2 ? C_CVIS2 : C_CVIS1), hw ? nb : 0u);
         // the compute raster's: spheres' and capsules' apart, each kernel of its own kind alone (raster_clusters_k)
         bool sph   = b.kind == KIND_SPHERES;
+        bool tiny  = sph && !hw && rng.y - rng.x <= 8u;          // a block of 8 or fewer: 8 to a group (Lists.crt)
         uint cbase = ph2 ? L.counters[C_CR1] : 0u;
-        uint ib    = wave_reserve(L.counters + (ph2 ? C_CR2 : C_CR1), hw || !sph ? 0u : nb);
+        uint ib    = wave_reserve(L.counters + (ph2 ? C_CR2 : C_CR1), hw || !sph || tiny ? 0u : nb);
+        uint tbase = ph2 ? L.counters[C_CRT1] : 0u;
+        uint it    = wave_reserve(L.counters + (ph2 ? C_CRT2 : C_CRT1), tiny ? nb : 0u);
         uint kbase = ph2 ? L.counters[C_CRC1] : 0u;
         uint ik    = wave_reserve(L.counters + (ph2 ? C_CRC2 : C_CRC1), hw || sph ? 0u : nb);
         for (uint j = 0u; j < nb; ++j) {
             uint4 en = uint4(local, ey | ((from_set ? blk : j) << 2), zb == ~0u ? ~0u : zb + j, w);
-            if (hw)       L.cvis[L.at(L_CVIS, vbase + iv + j)] = en;
-            else if (sph) L.cr[L.at(L_CR, cbase + ib + j)] = en;
+            if (hw)        L.cvis[L.at(L_CVIS, vbase + iv + j)] = en;
+            else if (tiny) L.crt[L.at(L_CRT, tbase + it + j)] = en;
+            else if (sph)  L.cr[L.at(L_CR, cbase + ib + j)] = en;
             else          L.crc[L.at(L_CRC, kbase + ik + j)] = en;
         }
         if (mode == 5u) {
@@ -4453,14 +4463,16 @@ void cull_clusters(uint3 tid : SV_DispatchThreadID, uint gi : SV_GroupIndex) {
             uint xb = wave_reserve(L.counters + C_VNEW, keep ? nx : 0u);
             bool held_x = keep && xb + nx <= L.vis_cap;
             uint xv = wave_reserve(L.counters + C_CVIS2, hw ? nx : 0u);
-            uint xc = wave_reserve(L.counters + C_CR2, hw || !sph ? 0u : nx);
+            uint xc = wave_reserve(L.counters + C_CR2, hw || !sph || tiny ? 0u : nx);
+            uint xt = wave_reserve(L.counters + C_CRT2, tiny ? nx : 0u);
             uint xk = wave_reserve(L.counters + C_CRC2, hw || sph ? 0u : nx);
             for (uint j = 0u; j < nx; ++j) {
                 uint bj = sblocks + j;
                 if (held_x) { L.vout[3u * (xb + j)] = uint4(i, bj, cluster_blocks(rng), 0u); L.vout[3u * (xb + j) + 1u] = uint4(~0u); L.vout[3u * (xb + j) + 2u] = uint4(~0u); }
                 uint4 en = uint4(local, (ey & ~E_RETEST) | (bj << 2), held_x ? xb + j : ~0u, ~0u);
-                if (hw)       L.cvis[L.at(L_CVIS, vbase + xv + j)] = en;
-                else if (sph) L.cr[L.at(L_CR, cbase + xc + j)] = en;
+                if (hw)        L.cvis[L.at(L_CVIS, vbase + xv + j)] = en;
+                else if (tiny) L.crt[L.at(L_CRT, tbase + xt + j)] = en;
+                else if (sph)  L.cr[L.at(L_CR, cbase + xc + j)] = en;
                 else          L.crc[L.at(L_CRC, kbase + xk + j)] = en;
             }
         }
@@ -4962,12 +4974,16 @@ void finalize(uint3 tid : SV_DispatchThreadID) {
     uint nb = held(c[C_CR1], c[C_CR2], L.cap(L_CR), phase).x;
     uint* gb = c + C_GRID_CR + (phase - 1u) * 4u;
     gb[0] = min(nb, 65535u); gb[1] = 1u; gb[2] = 1u;
+    // the tiny ones: 8 blocks a group
+    uint nt = held(c[C_CRT1], c[C_CRT2], L.cap(L_CRT), phase).x;
+    uint* gt = c + C_GRID_CRT + (phase - 1u) * 4u;
+    gt[0] = min((nt + 7u) / 8u, 65535u); gt[1] = 1u; gt[2] = 1u;
     uint nk = held(c[C_CRC1], c[C_CRC2], L.cap(L_CRC), phase).x;
     uint* gk = c + C_GRID_CRC + (phase - 1u) * 4u;
     gk[0] = min(nk, 65535u); gk[1] = 1u; gk[2] = 1u;
     // The compute raster's merge, drawn when this phase has small elements
     uint* mc = c + C_CMDM + (phase - 1u) * 4u;
-    mc[0] = 3u; mc[1] = ns + nb + nk > 0u ? 1u : 0u; mc[2] = 0u; mc[3] = 0u;
+    mc[0] = 3u; mc[1] = ns + nb + nk + nt > 0u ? 1u : 0u; mc[2] = 0u; mc[3] = 0u;
 }
 
 // ---------------------------------------------------------------------------
@@ -5232,33 +5248,44 @@ void raster_small(uint3 tid : SV_DispatchThreadID, uint gi : SV_GroupIndex) {
 // general one's left out, the registers this kernel takes are those of its
 // kind alone (an M4 gave the one kernel of every kind 192, and spilled 320
 // bytes). A block of capsules is named past the spheres' list and its spare.
-void raster_clusters_k<let K : int>(uint3 gid, uint gi) {
+// T: the tiny blocks (Lists.crt: clusters of at most 8 spheres), 8 to a group, in a launch of their own
+// (raster_clusters_tiny): taken by the spheres' launch after its own blocks, even each group's code compiled
+// for its case, a tiny group cost 4x (the 20M-bead lipids' 1.8 ms -> 7.0 ms), the registers both's.
+void raster_clusters_k<let K : int, let T : bool>(uint3 gid, uint gi) {
     Args     a = MD_ARGS;
     ViewData v = a.vd;
     Lists    L = lists_at(a.lists);
     uint  phase = a.mode;
-    uint2 hc    = K == K_SPHERES ? held(L.counters[C_CR1], L.counters[C_CR2], L.cap(L_CR), phase)
+    uint2 hc    = T ? held(L.counters[C_CRT1], L.counters[C_CRT2], L.cap(L_CRT), phase)
+                : K == K_SPHERES ? held(L.counters[C_CR1], L.counters[C_CR2], L.cap(L_CR), phase)
                                  : held(L.counters[C_CRC1], L.counters[C_CRC2], L.cap(L_CRC), phase);
-    uint  nbase = K == K_SPHERES ? 0u : L.cap(L_CR) + 1u;
+    // names (small_name_block): the capsules' blocks past the spheres' and its spare, the tiny ones' past both,
+    // 8 entries to a block number (a lane: its entry's place in the 8 << 3 | its element)
+    uint  nbase = T ? L.cap(L_CR) + L.cap(L_CRC) + 2u : K == K_SPHERES ? 0u : L.cap(L_CR) + 1u;
+    uint  ng    = T ? (hc.x + 7u) / 8u : hc.x;
+    uint  sub   = T ? (gi & 7u) : gi;           // the lane's element in its block
     int   W = int(v.viewport.x), H = int(v.viewport.y);
     // the lists where they are used, from the arguments (constant): held through the
     // block they were registers of their own (H1N1: the loop runs once a group)
     if (phase == 2u && (v.dbg_probe & 8u) != 0u) return;    // probe: no phase 2 here
-    for (uint bi = gid.x; bi < hc.x; bi += 65535u) {   // uniform over the group
-        uint  ci     = hc.y + bi;
-        uint4 ent    = (K == K_SPHERES ? lists_at(MD_ARGS.lists).cr : lists_at(MD_ARGS.lists).crc)[ci];
+    for (uint bi = gid.x; bi < ng; bi += 65535u) {   // uniform over the group
+        uint  k      = T ? bi * 8u + (gi >> 3) : bi;     // tiny: 8 entries, a lane's its own
+        bool  have   = k < hc.x;
+        uint  ci     = hc.y + min(k, hc.x - 1u);
+        uint4 ent    = (T ? lists_at(MD_ARGS.lists).crt : K == K_SPHERES ? lists_at(MD_ARGS.lists).cr : lists_at(MD_ARGS.lists).crc)[ci];
         uint  slot   = (ent.y >> 20) - 1u;
         Batch b      = batch_at(a.batches, slot);
         uint  inst   = ent.x / max(b.cluster_count, 1u);
         uint2 rng    = cluster_range(b, ent.x - inst * b.cluster_count);
         b = with_inst(b, inst);
-        uint  e      = rng.x + entry_block(ent) * 64u + gi;
+        uint  e      = rng.x + entry_block(ent) * 64u + sub;
+        bool  mine   = have && e < rng.y;
         uint  out    = OUT_NONE;
         uint  cnt    = 0u;
         float4 ga = float4(0.0), gb = float4(0.0);
         uint4  box = uint4(0u, 0u, 1u, 0u);
         float  dn  = 1.0;
-        uint  role   = e < rng.y ? elem_role(v, L, ent, gi, phase) : ROLE_SKIP;
+        uint  role   = mine ? elem_role(v, L, ent, sub, phase) : ROLE_SKIP;
         bool  seen   = false;           // seen now, for its age in the set (element_pass)
         bool  occl   = false;           // found behind the pyramid
         if (role != ROLE_SKIP) {
@@ -5280,7 +5307,8 @@ void raster_clusters_k<let K : int>(uint3 gid, uint gi) {
                 seen = !bd.outside && !occl;
                 if (role == ROLE_TEST) out = OUT_NONE;      // phase 1 drew it
                 if (out == OUT_SMALL) {
-                    cnt = small_prepare(v, b, g, bd, e, small_name_block(nbase + ci, gi), W, H, ga, gb, box);
+                    uint nm = T ? small_name_block(nbase + (ci >> 3), ((ci & 7u) << 3) | sub) : small_name_block(nbase + ci, gi);
+                    cnt = small_prepare(v, b, g, bd, e, nm, W, H, ga, gb, box);
                     dn  = bd.near_clip ? 1.0 : bd.dnear;
                 }
             }
@@ -5289,7 +5317,7 @@ void raster_clusters_k<let K : int>(uint3 gid, uint gi) {
         // A wave of a surface (4 of its 32 seen or more) keeps its occluded elements in the set
         // too, a wave of hidden ones only those seen (see above).
         if (WaveActiveCountBits(seen) >= 4u && occl) seen = true;
-        if (phase == 2u && e < rng.y) elem_age_write(v, L, ent, gi, seen);
+        if (phase == 2u && mine) elem_age_write(v, L, ent, sub, seen);
         {
             uint* counters = lists_at(MD_ARGS.lists).counters;
             wave_count(counters + C_OUTSIDE,  out == OUT_OUTSIDE);
@@ -5308,11 +5336,15 @@ void raster_clusters_k<let K : int>(uint3 gid, uint gi) {
 
 [shader("compute")]
 [numthreads(64, 1, 1)]
-void raster_clusters_spheres(uint3 gid : SV_GroupID, uint gi : SV_GroupIndex) { raster_clusters_k<K_SPHERES>(gid, gi); }
+void raster_clusters_spheres(uint3 gid : SV_GroupID, uint gi : SV_GroupIndex) { raster_clusters_k<K_SPHERES, false>(gid, gi); }
 
 [shader("compute")]
 [numthreads(64, 1, 1)]
-void raster_clusters_capsules(uint3 gid : SV_GroupID, uint gi : SV_GroupIndex) { raster_clusters_k<K_CAPSULES>(gid, gi); }
+void raster_clusters_tiny(uint3 gid : SV_GroupID, uint gi : SV_GroupIndex) { raster_clusters_k<K_SPHERES, true>(gid, gi); }
+
+[shader("compute")]
+[numthreads(64, 1, 1)]
+void raster_clusters_capsules(uint3 gid : SV_GroupID, uint gi : SV_GroupIndex) { raster_clusters_k<K_CAPSULES, false>(gid, gi); }
 
 // Whether a fragment's pixel is in the target. A quad at its right or bottom
 // edge can run invocations past it (helpers, or a CPU rasteriser's whole
@@ -5366,12 +5398,14 @@ MergeOut merge_fs(FullV i) {
     if ((lo & SMALL_BLOCK) != 0u) {
         uint  bk   = (lo >> 6) & 0x7FFFFFu;         // a capsules' block past the spheres' list and its spare (small_name_block)
         uint  capS = a.lists->caps[L_CR];
-        uint4 ent  = bk <= capS ? a.lists->cr[bk] : a.lists->crc[bk - capS - 1u];
+        uint  tb   = capS + a.lists->caps[L_CRC] + 2u;       // the tiny blocks' names past both (raster_clusters_k)
+        bool  tiny = bk >= tb;
+        uint4 ent  = tiny ? a.lists->crt[(bk - tb) * 8u + ((lo >> 3) & 7u)] : bk <= capS ? a.lists->cr[bk] : a.lists->crc[bk - capS - 1u];
         el.slot   = (ent.y >> 20) - 1u;
         uint  cc  = max(a.batches[el.slot].cluster_count, 1u);
         el.inst   = ent.x / cc;
         Batch cb  = batch_inst(a.batches, el.slot, el.inst);
-        el.e      = cluster_range(cb, ent.x - el.inst * cc).x + ((ent.y >> 2) & 0x3FFFFu) * 64u + (lo & 63u);
+        el.e      = cluster_range(cb, ent.x - el.inst * cc).x + ((ent.y >> 2) & 0x3FFFFu) * 64u + (tiny ? (lo & 7u) : (lo & 63u));
     } else {
         el = decode_work(a.batches, a.vd.batch_count, a.lists->small[lo & 0x1FFFFFFFu]);
     }
