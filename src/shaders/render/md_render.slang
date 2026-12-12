@@ -72,6 +72,10 @@ struct ViewData {
     uint   copy_rec_cap;        // cull_copies' records' room
     uint   total_copy_work;     // the batches' copies (one without), each tested whole first (cull_copies)
     uint   total_mol_work;      // the batches' instances of a copy, 64 a group of a batch's (bound_copies)
+    uint*  igrid;               // the instances' grid (inst_grid): counts then offsets, scan sums, keys, ranks, the order,
+                                // each instance's group, the batches' bounds (ig_*)
+    uint   igrid_cells;         // the grouped batches' cells, all
+    uint   igrid_blocks;        // ... in scan blocks of 1024
 };
 
 Mat mat_of(float4 a, float4 b, float4 c, float4 d) { Mat m; m.c0 = a; m.c1 = b; m.c2 = c; m.c3 = d; return m; }
@@ -267,7 +271,7 @@ struct BatchData {
     uint    root_base;          // its first root (refit_roots' work)
     uint    inst_work_offset;   // its first instance in the roots' cull's work
     uint    mol_count;          // with copies: the instances per copy
-    uint    _cpad;
+    uint    ig_cell_base;       // COPY_GROUPS: its first cell of the instances' grid (inst_grid)
     float4* copies;             // 4 columns per copy, after the instances' transforms; null without
     float4* copies_prev;
     uint*   bbox;               // 16: its instances' bound in a copy's space (bound_copies; ordered floats, counts)
@@ -276,7 +280,7 @@ struct BatchData {
     uint    mols_per_copy;      // its instances in each
     uint    mol_work_offset;    // its first in bound_copies' work (a multiple of 64)
     uint    copy_mode;          // a copy's transform: COPY_NONE, COPY_COPIES, COPY_TRANSFORMS (its transforms are its copies)
-    uint    _bpad;
+    uint    ig_bits;            // COPY_GROUPS: its grid's cells per axis, log2 (8^bits cells, at most its instances)
     uint    run_first;          // CAPSULES runs (md_render_runs_t): elements from this one on are copies of templates,
     uint    run_count;          // ... of this many runs; 0: none
     uint*   run_record;         // uint4 per run: y its first id, z its template (bits 0..30), w its base point
@@ -3985,6 +3989,7 @@ void bound_copies(uint3 tid : SV_DispatchThreadID, uint gi : SV_GroupIndex) {
         float4 lo = float4(3.0e38, 3.0e38, 3.0e38, 0.0), hi = float4(-3.0e38, -3.0e38, -3.0e38, 0.0);
         uint2  nv = uint2(0u, 0u);
         if (b.p->bbox != nullptr && m < (grp ? b.p->instance_count : b.p->mols_per_copy)) {
+            if (grp) m = ig_order(v)[i0 + gi];          // the group's place m: its instance in the grid's order
             Batch bs = b.p->copy_mode == COPY_TRANSFORMS ? b : with_inst_set(b, m);
             float4 l = bs.p->roots[3u * bs.si_ + 0u], h = bs.p->roots[3u * bs.si_ + 1u];
             if (l.x <= h.x) {
@@ -4104,6 +4109,134 @@ void cull_copies(uint3 tid : SV_DispatchThreadID, uint gi : SV_GroupIndex) {
     }
 }
 
+// ---- The instances' grid: a grouped batch's instances (COPY_GROUPS) in the order of the cells of a grid over
+// their centres along a Morton curve, its groups 64 consecutive ones of that order, so that each group is near in
+// space however the instances came and moved (md_render_mol's small molecules' regroup, for instances). Made again
+// with bound_copies' bounds (when the geometry or an instance transform changed); a counting sort, O(n):
+//   mode 1  the batches' bounds of their instances' centres (one atomic per wave and axis); their groups' words all ones
+//   mode 2  each instance's cell (ig_cell_base + its Morton code), its place in it (the count's atomic)
+//   mode 3  the counts' sum per block of 1024; mode 4 their exclusive scan (one group); mode 5 the counts' in place
+//   mode 6  each instance at its cell's offset plus its place, less its batch's first: ig_order (by bound_copies'
+//           work: a group's places), ig_group (by instance: its group, for the cluster set's copy word); each
+//           group's word anew, the youngest age of its instances' (mode 1 set them all ones)
+uint*  ig_cnt(ViewData v)    { return v.igrid; }
+uint*  ig_sums(ViewData v)   { return v.igrid + ((v.igrid_cells + 4u) & ~3u); }
+uint*  ig_key(ViewData v)    { return ig_sums(v) + ((v.igrid_blocks + 4u) & ~3u); }
+uint*  ig_rank(ViewData v)   { return ig_key(v) + v.total_mol_work; }
+uint*  ig_order(ViewData v)  { return ig_rank(v) + v.total_mol_work; }
+uint*  ig_group(ViewData v)  { return ig_order(v) + v.total_mol_work; }
+uint*  ig_bounds(ViewData v) { return ig_group(v) + v.inst_words; }       // 8 per batch: max of ord(-lo.xyz), -, ord(hi.xyz), -
+
+uint ig_spread(uint x) {        // 10 bits to every third
+    x &= 0x3FFu;
+    x = (x | (x << 16u)) & 0x030000FFu;
+    x = (x | (x << 8u))  & 0x0300F00Fu;
+    x = (x | (x << 4u))  & 0x030C30C3u;
+    x = (x | (x << 2u))  & 0x09249249u;
+    return x;
+}
+
+groupshared uint ig_s[64];
+
+[shader("compute")]
+[numthreads(64, 1, 1)]
+void inst_grid(uint3 tid : SV_DispatchThreadID, uint gi : SV_GroupIndex) {
+    Args     a = MD_ARGS;
+    ViewData v = a.vd;
+    uint mode = a.mode;
+    uint* cnt = ig_cnt(v);
+    if (mode == 3u || mode == 5u) {         // a group a block of 1024 counts, 16 a thread
+        uint n = 64u * v.igrid_blocks;
+        for (uint i0 = group_start(tid, gi); i0 < n; i0 += grid_threads(n)) {     // uniform over the group
+            uint blk = i0 / 64u, e0 = blk * 1024u + gi * 16u, t = 0u;
+            uint c[16];
+            [ForceUnroll] for (uint j = 0u; j < 16u; ++j) { c[j] = e0 + j < v.igrid_cells ? cnt[e0 + j] : 0u; t += c[j]; }
+            ig_s[gi] = t;
+            GroupMemoryBarrierWithGroupSync();
+            for (uint off = 1u; off < 64u; off <<= 1u) {
+                uint add = gi >= off ? ig_s[gi - off] : 0u;
+                GroupMemoryBarrierWithGroupSync();
+                ig_s[gi] += add;
+                GroupMemoryBarrierWithGroupSync();
+            }
+            if (mode == 3u) {
+                if (gi == 63u) ig_sums(v)[blk] = ig_s[63];
+            } else {
+                uint o = ig_sums(v)[blk] + ig_s[gi] - t;
+                [ForceUnroll] for (uint j = 0u; j < 16u; ++j) { if (e0 + j < v.igrid_cells) cnt[e0 + j] = o; o += c[j]; }
+            }
+            GroupMemoryBarrierWithGroupSync();
+        }
+        return;
+    }
+    if (mode == 4u) {                       // the block sums' exclusive scan, one group
+        if (tid.x >= 64u) return;
+        uint carry = 0u;
+        for (uint f = 0u; f < v.igrid_blocks; f += 64u) {
+            uint x = f + gi < v.igrid_blocks ? ig_sums(v)[f + gi] : 0u;
+            ig_s[gi] = x;
+            GroupMemoryBarrierWithGroupSync();
+            for (uint off = 1u; off < 64u; off <<= 1u) {
+                uint add = gi >= off ? ig_s[gi - off] : 0u;
+                GroupMemoryBarrierWithGroupSync();
+                ig_s[gi] += add;
+                GroupMemoryBarrierWithGroupSync();
+            }
+            if (f + gi < v.igrid_blocks) ig_sums(v)[f + gi] = carry + ig_s[gi] - x;
+            carry += ig_s[63];
+            GroupMemoryBarrierWithGroupSync();
+        }
+        return;
+    }
+    uint n = v.total_mol_work;
+    for (uint i0 = group_start(tid, gi); i0 < n; i0 += grid_threads(n)) {      // uniform over the group
+        uint  slot = find_batch_mol_work(a.batches, v.batch_count, i0);
+        Batch b    = batch_at(a.batches, slot);
+        if (b.p->copy_mode != COPY_GROUPS || b.p->bbox == nullptr) continue;
+        uint p = i0 + gi, m = p - b.p->mol_work_offset;
+        bool valid = m < b.p->instance_count;
+        uint* gb = ig_bounds(v) + 8u * slot;
+        if (mode == 6u) {
+            if (valid) {
+                uint pos = cnt[ig_key(v)[p]] + ig_rank(v)[p] - cnt[b.p->ig_cell_base];
+                ig_order(v)[b.p->mol_work_offset + pos] = m;
+                ig_group(v)[b.p->inst_work_offset + m] = pos / 64u;
+                // its group's age the youngest of its instances' (their roots' ages outlive the regroup): out of the
+                // set only if none of them is in it (cull_copies counts a culled group's elements then alone)
+                uint age = (v.root_mem[b.p->inst_work_offset + m] >> 4) & 15u;
+                InterlockedMin(copy_word(v)[b.p->copy_work_offset + pos / 64u], (age << 4) | FATE_SHOWN);
+            }
+            continue;
+        }
+        float3 c = float3(0.0);
+        bool has = false;
+        if (valid) {
+            Batch bs = with_inst_set(b, m);
+            float4 l = bs.p->roots[3u * bs.si_ + 0u], h = bs.p->roots[3u * bs.si_ + 1u];
+            has = l.x <= h.x;
+            if (has) c = mulp(load_transform(b.p->transforms, m), 0.5 * (l.xyz + h.xyz));
+        }
+        if (mode == 1u) {
+            if (valid && (m & 63u) == 0u) copy_word(v)[b.p->copy_work_offset + m / 64u] = ~0u;   // its group's word, for mode 6
+            float3 lo = float3(WaveActiveMin(has ? c.x : 3.0e38), WaveActiveMin(has ? c.y : 3.0e38), WaveActiveMin(has ? c.z : 3.0e38));
+            float3 hi = float3(WaveActiveMax(has ? c.x : -3.0e38), WaveActiveMax(has ? c.y : -3.0e38), WaveActiveMax(has ? c.z : -3.0e38));
+            if (WaveIsFirstLane() && lo.x <= hi.x) {
+                InterlockedMax(gb[0], ord_f(-lo.x)); InterlockedMax(gb[1], ord_f(-lo.y)); InterlockedMax(gb[2], ord_f(-lo.z));
+                InterlockedMax(gb[4], ord_f(hi.x));  InterlockedMax(gb[5], ord_f(hi.y));  InterlockedMax(gb[6], ord_f(hi.z));
+            }
+            continue;
+        }
+        if (!valid) continue;
+        float3 lo  = float3(-of_ord(gb[0]), -of_ord(gb[1]), -of_ord(gb[2]));
+        float3 hi  = float3(of_ord(gb[4]), of_ord(gb[5]), of_ord(gb[6]));
+        float  dim = float(1u << b.p->ig_bits);
+        uint3  q   = has && lo.x <= hi.x ? uint3(clamp((c - lo) / max(hi - lo, float3(1.0e-6)) * dim, float3(0.0), float3(dim - 1.0))) : uint3(0u);
+        uint key = b.p->ig_cell_base + (ig_spread(q.x) | (ig_spread(q.y) << 1u) | (ig_spread(q.z) << 2u));
+        ig_key(v)[p]  = key;
+        ig_rank(v)[p] = ((Atomic<uint>*)(cnt + key))->add(1u);
+    }
+}
+
 [shader("compute")]
 [numthreads(64, 1, 1)]
 void refit_roots(uint3 gid : SV_GroupID, uint gi : SV_GroupIndex) {
@@ -4183,7 +4316,8 @@ void cull_roots(uint3 tid : SV_DispatchThreadID, uint gi : SV_GroupIndex) {
             GroupMemoryBarrierWithGroupSync();
             uint cw = min(j0 + lo, v.total_copy_work - 1u);
             BatchData* bp = a.batches + find_batch_copy_work(a.batches, v.batch_count, cw);
-            i = bp->inst_work_offset + (cw - bp->copy_work_offset) * bp->mols_per_copy + (valid ? item - before : 0u);
+            uint pl = (cw - bp->copy_work_offset) * bp->mols_per_copy + (valid ? item - before : 0u);
+            i = bp->inst_work_offset + (bp->copy_mode == COPY_GROUPS ? ig_order(v)[bp->mol_work_offset + pl] : pl);   // a group's: the grid's order
         }
         uint fate = FATE_OUTSIDE, cc = 0u;
         uint n_hid = 0u, n_out = 0u, n_occ = 0u, n_clo = 0u;   // counted after, by every lane together
@@ -4424,7 +4558,8 @@ void cull_clusters(uint3 tid : SV_DispatchThreadID, uint gi : SV_GroupIndex) {
             // ... and its copy (cull_copies: tested every raster; an instance of a copy not seen not visited)
             bool rc_on = v.root_cull != 0u && b.p->fate != nullptr;
             uint rw = rc_on ? b.p->fate[inst] : 0u;
-            uint cwd = rc_on ? copy_word(v)[b.p->copy_work_offset + inst / max(b.p->mols_per_copy, 1u)] : 0u;
+            uint cg  = b.p->copy_mode == COPY_GROUPS ? ig_group(v)[b.p->inst_work_offset + inst] : inst / max(b.p->mols_per_copy, 1u);
+            uint cwd = rc_on ? copy_word(v)[b.p->copy_work_offset + cg] : 0u;
             bool root_in = ((rw >> 4) & 15u) < v.vis_keep && ((cwd >> 4) & 15u) < v.vis_keep;
             bool keep = vis && vis_age(L.vbits, i) < v.vis_keep && root_in;
             if (valid && !keep && rc_on && ((rw & 3u) != FATE_SHOWN || (cwd & 3u) != FATE_SHOWN) && blk == 0u)

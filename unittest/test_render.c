@@ -8755,7 +8755,8 @@ UTEST(render, roots_cull_as_clusters) {
    go to the compute raster as blocks, all but a few never expanded into
    elements; phase 2 has blocks (clusters occluded before, or phase 1's
    blocks with an element occluded), and every element is counted once. */
-/* Many instances (a template's molecules: groups of 64 culled whole, COPY_GROUPS) in layers that hide each other:
+/* Many instances (a template's molecules: groups of 64 culled whole, COPY_GROUPS), given shuffled, in layers that
+   hide each other:
    the same depths and ids as drawn without culling, the camera moving, then the instances' transforms changed in
    place: a group outside the view brought into it (the groups' bounds kept between rasters must be made again) */
 UTEST(render, instance_groups) {
@@ -8787,7 +8788,17 @@ UTEST(render, instance_groups) {
         m[0] = m[5] = m[10] = m[15] = 1.0f;
         m[12] = 200.0f + (i - NL) % 8 * 0.7f; m[13] = (i - NL) / 8 * 0.7f; m[14] = -15.0f;
     }
-    b.transform = xf;
+    /* given shuffled: the groups near in space only in the grid's order (inst_grid); the moved ones by their place */
+    uint32_t* at = malloc(sizeof(uint32_t) * NI);
+    for (uint32_t i = 0; i < NI; ++i) at[i] = i;
+    uint32_t seed = 4711;
+    for (uint32_t i = NI - 1; i > 0; --i) {
+        seed = seed * 1664525u + 1013904223u;
+        const uint32_t j = (seed >> 8) % (i + 1), t = at[i]; at[i] = at[j]; at[j] = t;
+    }
+    float* sh = malloc(sizeof(float) * 16 * NI);
+    for (uint32_t i = 0; i < NI; ++i) memcpy(sh + 16 * at[i], xf + 16 * i, 64);
+    b.transform = sh;
     b.transform_count = NI;
     md_render_view_t v   = md_render_view_create(fx.r, "groups");
     md_render_view_t ref = md_render_view_create(fx.r, "no culling");
@@ -8801,7 +8812,7 @@ UTEST(render, instance_groups) {
         f.camera.view[12] = 0.4f * (float)(k / 3);
         if (k == 8 || k == 10) {    /* the group outside brought before the others, then out again */
             const float dx = k == 8 ? -202.0f : 202.0f;
-            for (int i = NL; i < NI; ++i) xf[16 * i + 12] += dx;
+            for (int i = NL; i < NI; ++i) sh[16 * at[i] + 12] += dx;
         }
         jitter_k(&f, k);
         f.time = k;
@@ -8816,7 +8827,7 @@ UTEST(render, instance_groups) {
     EXPECT_GT(occluded, (uint64_t)NI);
     md_render_view_destroy(fx.gfx, ref);
     md_render_view_destroy(fx.gfx, v);
-    free(xf);
+    free(xf); free(sh); free(at);
     f_close(&fx);
 }
 
