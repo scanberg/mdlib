@@ -159,3 +159,126 @@ UTEST(point_cloud_gpu, field_is_the_volume) {
     md_free(heap, c, sizeof(*c));
     md_gpu_device_destroy(dev);
 }
+
+// An sdf of the catalyst evaluated by VIAL, deposited as the Density Volume window lays its field (VIAMD): cubic voxels
+// of a third of the smoothing in steps of an eighth of an octave, the box laid on 16 voxels about the cloud's grid, the
+// cloud placed by a base transform (here moved by (3, -2, 1) Å), on the stream a view draws with. What it holds is the
+// CPU's volume moved with it.
+#include <md_gro.h>
+#include <md_xtc.h>
+#include <md_system.h>
+#include <md_infer.h>
+#include <md_vial.h>
+#include <core/md_arena_allocator.h>
+
+UTEST(point_cloud_gpu, vial_sdf_field_as_viamd_lays_it) {
+    md_gpu_device_t dev = md_gpu_device_create(&(md_gpu_device_desc_t){0});
+    if (!dev) UTEST_SKIP("no GPU");
+    md_gpu_stream_t s = md_gpu_stream_default(dev, MD_GPU_STREAM_GRAPHICS);
+    md_allocator_i* arena = md_arena_allocator_create(md_get_heap_allocator(), MD_MEGABYTES(64));
+    md_system_t sys = {.alloc = arena};
+    md_system_state_t st = {.alloc = arena};
+    if (!md_gro_system_init_from_file(&sys, &st, MD_STR_LIT(MD_UNITTEST_DATA_DIR "/catalyst.gro"), NULL)) {
+        md_arena_allocator_destroy(arena);
+        md_gpu_device_destroy(dev);
+        UTEST_SKIP("no catalyst.gro");
+    }
+    ASSERT_TRUE(md_system_infer(&sys, &st, NULL));
+    ASSERT_TRUE(md_xtc_system_publish_run(&sys, MD_STR_LIT(MD_UNITTEST_DATA_DIR "/catalyst.xtc"), MD_STR_LIT("run/md"), 0));
+    md_vial_program_t* prog = md_vial_compile(MD_STR_LIT("s = sdf(residue(name='R2M'), particle(resname='CNT'), 10.0)"),
+                                              &(md_vial_compile_desc_t){.sys = &sys, .run = MD_STR_LIT("run/md")}, md_get_heap_allocator());
+    ASSERT_TRUE(prog != NULL);
+    md_vial_eval_t* ev = md_vial_eval_create(prog, &(md_vial_eval_desc_t){.sys = &sys, .run = MD_STR_LIT("run/md")}, md_get_heap_allocator());
+    ASSERT_TRUE(ev && md_vial_eval_run(ev));
+    md_point_cloud_t pc;
+    ASSERT_TRUE(md_point_cloud_from_attributes(&pc, md_vial_eval_attributes(ev), "script/s"));
+    ASSERT_GT(pc.offsets[pc.num_frames], 1000u);
+
+    // The CPU's volume, as the window reads the cloud's grid (resolve_cloud)
+    md_point_cloud_grid_t g;
+    ASSERT_TRUE(md_point_cloud_grid(&g, &pc, NULL));
+    const size_t ncpu = (size_t)g.dims[0] * g.dims[1] * g.dims[2];
+    float* cpu = (float*)malloc(ncpu * sizeof(float));
+    ASSERT_EQ(ncpu, md_point_cloud_volume(cpu, ncpu, NULL, &pc, NULL));
+
+    // The base and the box it puts the grid at (world_bounds): texture u along the innermost axis (basis[2])
+    md_float4x4_t base = {0};
+    for (int k = 0; k < 4; ++k) base.elem[k][k] = 1.0f;
+    base.elem[3][0] = 3.0f; base.elem[3][1] = -2.0f; base.elem[3][2] = 1.0f;
+    float lo[3], hi[3];
+    for (int c = 0; c < 8; ++c) {
+        double p[3];
+        for (int a = 0; a < 3; ++a) {
+            p[a] = g.origin[a] + base.elem[3][a];
+            if (c & 1) p[a] += g.basis[2][a] * g.dims[2];
+            if (c & 2) p[a] += g.basis[1][a] * g.dims[1];
+            if (c & 4) p[a] += g.basis[0][a] * g.dims[0];
+            lo[a] = c ? fminf(lo[a], (float)p[a]) : (float)p[a];
+            hi[a] = c ? fmaxf(hi[a], (float)p[a]) : (float)p[a];
+        }
+    }
+    // The field (update_field)
+    double sg = !isnan(pc.sigma) ? pc.sigma : 0.0;
+    for (uint32_t k = 0; isnan(pc.sigma) && pc.group_sigmas && k < pc.num_groups; ++k) {
+        if (pc.group_sigmas[k] > 0.0 && (sg == 0.0 || pc.group_sigmas[k] < sg)) sg = pc.group_sigmas[k];
+    }
+    ASSERT_GT(sg, 0.0);
+    double voxel = exp2(ceil(log2(sg / 3.0) * 8.0) / 8.0);
+    const float vx = (float)voxel, step = 16.0f * vx;
+    md_point_cloud_field_desc_t fd = {.voxel = vx};
+    for (int k = 0; k < 3; ++k) {
+        fd.origin.elem[k] = floorf(lo[k] / step) * step;
+        const float top = ceilf(hi[k] / step) * step;
+        fd.dims[k] = (uint32_t)MD_MAX(lroundf((top - fd.origin.elem[k]) / vx), 16l);
+    }
+    printf("    %llu points, sigma %.3f A; the cloud's grid %u x %u x %u, the field %u x %u x %u of %.3f A\n",
+           (unsigned long long)pc.offsets[pc.num_frames], sg, g.dims[2], g.dims[1], g.dims[0], fd.dims[0], fd.dims[1], fd.dims[2], vx);
+    md_point_cloud_gpu_t* pg = md_point_cloud_gpu_create(s, &pc);
+    ASSERT_TRUE(pg != NULL);
+    md_point_cloud_field_t* f = md_point_cloud_field_create(s, &fd);
+    ASSERT_TRUE(f != NULL);
+    ASSERT_TRUE(md_point_cloud_field_deposit(f, s, &(md_point_cloud_deposit_desc_t){.points = pg, .channel = 0,
+                                                                                    .frame_beg = 0, .frame_end = pc.num_frames, .transform = &base}));
+    md_gpu_texture_t tex = md_point_cloud_field_texture(f);
+    const size_t nf = (size_t)fd.dims[0] * fd.dims[1] * fd.dims[2];
+    md_gpu_mem_t rb = md_gpu_malloc(s, MD_GPU_MEM_HOST_READ, nf * 16);
+    ASSERT_TRUE(md_gpu_copy_from_texture(s, rb.gpu, tex, NULL));
+    md_gpu_stream_sync(s);
+    const float* rgba = (const float*)rb.cpu;
+
+    // The mass of each, and the field at the centres of the CPU's voxels (trilinear)
+    const double vcpu = fabs(g.basis[0][0] * (g.basis[1][1] * g.basis[2][2] - g.basis[1][2] * g.basis[2][1]) -
+                             g.basis[0][1] * (g.basis[1][0] * g.basis[2][2] - g.basis[1][2] * g.basis[2][0]) +
+                             g.basis[0][2] * (g.basis[1][0] * g.basis[2][1] - g.basis[1][1] * g.basis[2][0]));
+    double mcpu = 0.0, mgpu = 0.0, cmax = 0.0, worst = 0.0;
+    for (size_t i = 0; i < ncpu; ++i) { mcpu += cpu[i] * vcpu; cmax = fmax(cmax, cpu[i]); }
+    for (size_t i = 0; i < nf; ++i) mgpu += rgba[4 * i] * (double)vx * vx * vx;
+    for (uint32_t i = 0; i < g.dims[0]; ++i) for (uint32_t j = 0; j < g.dims[1]; ++j) for (uint32_t k = 0; k < g.dims[2]; ++k) {
+        double p[3];
+        for (int a = 0; a < 3; ++a) p[a] = g.origin[a] + base.elem[3][a] + (i + 0.5) * g.basis[0][a] + (j + 0.5) * g.basis[1][a] + (k + 0.5) * g.basis[2][a];
+        double t[3]; int i0[3];
+        for (int a = 0; a < 3; ++a) { t[a] = (p[a] - fd.origin.elem[a]) / vx - 0.5; i0[a] = (int)floor(t[a]); t[a] -= i0[a]; }
+        double v = 0.0;
+        for (int c = 0; c < 8; ++c) {
+            int x[3]; double w = 1.0;
+            for (int a = 0; a < 3; ++a) { const int b = (c >> a) & 1; x[a] = MD_CLAMP(i0[a] + b, 0, (int)fd.dims[a] - 1); w *= b ? t[a] : 1.0 - t[a]; }
+            v += w * rgba[4 * (((size_t)x[2] * fd.dims[1] + x[1]) * fd.dims[0] + x[0])];
+        }
+        worst = fmax(worst, fabs(v - cpu[((size_t)i * g.dims[1] + j) * g.dims[2] + k]));
+    }
+    printf("    mass: CPU %.4f, field %.4f; the most of the CPU's %.4g, the field off it by %.4g at most\n", mcpu, mgpu, cmax, worst);
+    // The field's box is wider than the cloud's grid, which cuts the smoothing's tails off at its faces: it holds more
+    EXPECT_GT(mcpu, 0.0);
+    EXPECT_GE(mgpu, 0.99 * mcpu);
+    EXPECT_LT(mgpu, 1.15 * mcpu);
+    EXPECT_LT(worst, 0.1 * cmax);
+
+    md_gpu_free(s, rb.gpu);
+    md_point_cloud_field_destroy(f);
+    md_point_cloud_gpu_destroy(pg);
+    free(cpu);
+    md_vial_eval_free(ev);
+    md_vial_program_free(prog);
+    md_arena_allocator_destroy(arena);
+    md_gpu_device_destroy(dev);
+}
