@@ -584,10 +584,10 @@ UTEST(itp, molecule_types_defined_by_their_first_copies) {
     ASSERT_EQ(md_array_size(data.moleculetypes), 0u);
 
     ASSERT_TRUE(md_itp_system_supplement(&sys, &data));
-    // One residue per protein and per ion now: 3 lipids, 3 proteins (from 1), the 2 of the one copy, the dimers' 8, 4 ions
-    // (from 1) and 2 more (from 1)
-    EXPECT_EQ(res_before, 3u + 1u + 2u + 8u + 1u + 1u);
-    EXPECT_EQ(sys.residue.count, 3u + 3u + 2u + 8u + 4u + 2u);
+    // The proteins' residue split at their backbones as loaded (BB SC1, BB SC2: 6 of 1); one residue per ion now: 3
+    // lipids, the proteins' 6, the 2 of the one copy, the dimers' 8, 4 ions (from 1) and 2 more (from 1)
+    EXPECT_EQ(res_before, 3u + 6u + 2u + 8u + 1u + 1u);
+    EXPECT_EQ(sys.residue.count, 3u + 6u + 2u + 8u + 4u + 2u);
     ASSERT_EQ(sys.instance.mol_type.count, 5u);
     EXPECT_TRUE(md_str_eq(sys.instance.mol_type.name[0], MD_STR_LIT("POPC")));
     EXPECT_TRUE(md_str_eq(sys.instance.mol_type.name[2], MD_STR_LIT("SOLO")));

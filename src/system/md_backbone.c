@@ -1117,8 +1117,10 @@ static md_residue_kind_t classify_residue(const md_system_t* sys, size_t res_idx
         uint8_t map[256];
         for (size_t i = 0; i < len; ++i) labels[i] = md_atom_name(&sys->atom, res_range.beg + i);
         const martini_db_residue_t* mol = mdi_martini_db_match_molecule(MARTINI_ANY, res_name, labels, len, map);
-        // Renamed (CHL for CHOL): by its beads, unless it is named as a residue of a chain
-        if (!mol && !(name_kinds & (NAME_AMINO_ACID | NAME_NUCLEOTIDE))) {
+        // Renamed (CHL for CHOL): by its beads, unless it is named as a residue of a chain, or typed as one (an amino
+        // acid or a nucleotide named as none, md_atom.c: millions of them, each a search of the whole database)
+        const md_residue_kind_t typed = sys->residue.typed_kind ? (md_residue_kind_t)sys->residue.typed_kind[res_idx] : MD_RESIDUE_KIND_OTHER;
+        if (!mol && !(name_kinds & (NAME_AMINO_ACID | NAME_NUCLEOTIDE)) && typed != MD_RESIDUE_KIND_AMINO_ACID && typed != MD_RESIDUE_KIND_NUCLEOTIDE) {
             mol = mdi_martini_db_match_beads(MARTINI_ANY, labels, NULL, len, map);
         }
         if (mol) return mol->kind;

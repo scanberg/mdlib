@@ -1277,6 +1277,8 @@ UTEST(lipid, martini_residue_of_copies_is_a_molecule_per_copy) {
     // a molecule per copy, of one structure, rather than one molecule of all of them
     enum { COPIES = 300, PER = 4 };
     const char* names[PER] = { "BB", "SC1", "SC2", "BB" };
+    // As a chain of two residues: the backbone beads 3.5 A apart, the side chain off the first
+    const float off[PER][3] = { {0.0f, 0.0f, 0.0f}, {0.0f, 0.0f, 0.3f}, {0.0f, 0.0f, 0.6f}, {0.35f, 0.0f, 0.0f} };
     const char* popc = "NC3 PO4 GL1 GL2 C1A D2A C3A C4A C1B C2B C3B C4B";
     const size_t cap = 128 * (COPIES * PER + 32);
     char* gro = malloc(cap);
@@ -1291,7 +1293,7 @@ UTEST(lipid, martini_residue_of_copies_is_a_molecule_per_copy) {
     for (int c = 0; c < COPIES; ++c) {
         for (int k = 0; k < PER; ++k) {
             len += snprintf(gro + len, cap - len, "%5d%-5s%5s%5d%8.3f%8.3f%8.3f\n", 2, "pm01", names[k], (n + 1) % 100000,
-                            5.0 + 0.4 * k, 5.0 + 1.5 * (c % 20), 5.0 + 1.5 * (c / 20));
+                            5.0 + off[k][0], 5.0 + 1.5 * (c % 20) + off[k][1], 5.0 + 1.5 * (c / 20) + off[k][2]);
             n += 1;
         }
     }
@@ -1302,7 +1304,8 @@ UTEST(lipid, martini_residue_of_copies_is_a_molecule_per_copy) {
     md_system_state_t st = { .alloc = alloc };
     ASSERT_TRUE(md_gro_system_init_from_str(&sys, &st, (md_str_t){gro, (size_t)len}, NULL));
     ASSERT_TRUE(md_system_infer(&sys, &st, NULL));
-    ASSERT_EQ(2u, sys.residue.count);
+    // The copies' residues split at their backbones (BB SC1 SC2, BB: two each), numbered anew in each copy
+    ASSERT_EQ((size_t)(1 + 2 * COPIES), sys.residue.count);
     EXPECT_EQ((size_t)(1 + COPIES), md_system_molecule_count(&sys));
     // One structure and one molecule type for the copies: the part of the residue counts for each (UNITS)
     const int32_t s0 = sys.molecule.structure_idx[1];
@@ -1313,6 +1316,61 @@ UTEST(lipid, martini_residue_of_copies_is_a_molecule_per_copy) {
         EXPECT_EQ(t0, md_system_molecule_type_idx(&sys, m));
     }
     EXPECT_NE(md_system_molecule_type_idx(&sys, 0), t0);
+    // Amino acids, numbered anew in each copy (chains of two: too short for a backbone, MIN_BACKBONE_LENGTH)
+    for (size_t r = 1; r < sys.residue.count; ++r) {
+        EXPECT_EQ(MD_RESIDUE_KIND_AMINO_ACID, md_system_residue_kind(&sys, r));
+        EXPECT_EQ((md_sequence_id_t)(1 + (r - 1) % 2), md_system_residue_seq_id(&sys, r));
+    }
+    md_arena_allocator_destroy(alloc);
+    free(gro);
+}
+
+UTEST(lipid, martini_rna_named_as_none_split_at_its_backbone) {
+    // A Bentopy model's RNA: all copies one residue (rm), nucleotides of BB1 BB2 BB3 and the base, the 5' end without
+    // BB1. Split at each BB1 and at the BB2 of a 5' end: nucleotides, numbered anew in each copy, each copy a chain.
+    enum { COPIES = 3, NUC = 4 };
+    const size_t cap = 128 * (COPIES * NUC * 8 + 8);
+    char* gro = malloc(cap);
+    int n = 0, len = 0;
+    char body[16384];
+    int blen = 0;
+    // A lipid first, which tells a Martini system (the RNA's beads do not)
+    const char* popc[12] = { "NC3", "PO4", "GL1", "GL2", "C1A", "D2A", "C3A", "C4A", "C1B", "C2B", "C3B", "C4B" };
+    for (int b = 0; b < 12; ++b) {
+        blen += snprintf(body + blen, sizeof(body) - blen, "%5d%-5s%5s%5d%8.3f%8.3f%8.3f\n", 1, "POPC", popc[b], n + 1, 1.0 + 0.4 * b, 1.0, 1.0);
+        n += 1;
+    }
+    for (int c = 0; c < COPIES; ++c) {
+        for (int k = 0; k < NUC; ++k) {
+            const char* beads[8] = { "BB1", "BB2", "BB3", "SC1", "SC2", "SC3", "SC4", NULL };
+            // the phosphate 3.6 A after the last nucleotide's BB3; the sugar and base off it
+            const float x = 5.0f + 0.6f * (float)k, y = 5.0f + 3.0f * (float)c;
+            const float off[7][3] = { {0, 0, 0}, {0.25f, 0, 0}, {0.36f, 0.15f, 0}, {0.36f, 0.45f, 0}, {0.36f, 0.75f, 0}, {0.6f, 0.75f, 0}, {0.6f, 0.45f, 0} };
+            for (int b = (k == 0 ? 1 : 0); beads[b]; ++b) {
+                blen += snprintf(body + blen, sizeof(body) - blen, "%5d%-5s%5s%5d%8.3f%8.3f%8.3f\n", 0, "rm", beads[b], (n + 1) % 100000,
+                                 x + off[b][0], y + off[b][1], 5.0f + off[b][2]);
+                n += 1;
+            }
+        }
+    }
+    len = snprintf(gro, cap, "rna\n%5d\n%s%10.5f%10.5f%10.5f\n", n, body, 30.0, 30.0, 30.0);
+
+    md_allocator_i* alloc = md_arena_allocator_create(md_get_heap_allocator(), MD_MEGABYTES(4));
+    md_system_t sys = { .alloc = alloc };
+    md_system_state_t st = { .alloc = alloc };
+    ASSERT_TRUE(md_gro_system_init_from_str(&sys, &st, (md_str_t){gro, (size_t)len}, NULL));
+    ASSERT_TRUE(md_system_infer(&sys, &st, NULL));
+    ASSERT_EQ((size_t)(1 + COPIES * NUC), sys.residue.count);
+    for (size_t r = 1; r < sys.residue.count; ++r) {
+        EXPECT_EQ(MD_RESIDUE_KIND_NUCLEOTIDE, md_system_residue_kind(&sys, r));
+        EXPECT_EQ((md_sequence_id_t)(1 + (r - 1) % NUC), md_system_residue_seq_id(&sys, r));
+        EXPECT_TRUE(md_str_eq_cstr(md_system_residue_name(&sys, r), "rm"));
+    }
+    // The 5' end's nucleotide begins at its BB2
+    EXPECT_TRUE(md_str_eq_cstr(md_atom_name(&sys.atom, md_system_residue_atom_range(&sys, 1).beg), "BB2"));
+    EXPECT_TRUE(md_str_eq_cstr(md_atom_name(&sys.atom, md_system_residue_atom_range(&sys, 2).beg), "BB1"));
+    EXPECT_EQ((size_t)(1 + COPIES), md_system_molecule_count(&sys));
+    EXPECT_EQ((size_t)(COPIES * NUC), sys.nucleic_backbone.segment.count);
     md_arena_allocator_destroy(alloc);
     free(gro);
 }

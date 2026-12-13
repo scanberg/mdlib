@@ -232,7 +232,9 @@ static bool martini_biopolymer_bead_name(md_str_t name) {
     return name.ptr[2] >= '1' && name.ptr[2] <= '9';
 }
 
-static particle_type_t* find_predefined_particle_type(md_str_t res_name, md_str_t atom_name) {
+// known: what the typing told the residue is (md_residue_data_t::typed_kind), which stands for its name: a residue of a
+// Martini protein or RNA named as none (split_martini_biopolymers)
+static particle_type_t* find_predefined_particle_type(md_str_t res_name, md_str_t atom_name, md_residue_kind_t known) {
     // The patterns are matched against C strings, and the names need not end in a zero (a label of 8 characters, a
     // name read from a file)
     char res_buf[32], atom_buf[32];
@@ -241,7 +243,8 @@ static particle_type_t* find_predefined_particle_type(md_str_t res_name, md_str_
     for (size_t i = 0; i < MD_COUNTOF(predefined_particle_types); ++i) {
         particle_type_t type = predefined_particle_types[i];
         if (!pattern_match_any(type.atom, atom_buf)) continue;
-        const bool res_match = type.res ? pattern_match_any(type.res, res_buf) : resname_of_kind(res_name, type.res_kind);
+        const bool res_match = type.res ? pattern_match_any(type.res, res_buf) :
+                               ((known == MD_RESIDUE_KIND_AMINO_ACID || known == MD_RESIDUE_KIND_NUCLEOTIDE) ? known == type.res_kind : resname_of_kind(res_name, type.res_kind));
         if (res_match) {
             return (particle_type_t*)&predefined_particle_types[i];
         }
@@ -273,6 +276,138 @@ static void typed_end(md_system_t* sys) {
     if (!any) md_array_free(sys->residue.typed_kind, sys->alloc);
 }
 
+
+// ### MARTINI PROTEINS AND RNA NAMED AS NONE ###
+//
+// A Bentopy model writes all copies of a placed protein or RNA as one residue of its own name (pm01, pi04, rm), of up to
+// millions of beads: backbone and side chain beads (BB SC1 .. SC4; BB1 BB2 BB3 SC1 .. SC4), of residues no name tells.
+// Each residue begins at its backbone: a protein's at each BB, an RNA's at each BB1 (its phosphate) and at a BB2 after
+// no BB1 (the 5' end, without a phosphate). The residues keep the name, and are typed as amino acids or nucleotides
+// (typed_kind), which their beads and their bonds are found by (find_predefined_particle_type, the geometry of
+// mdi_infer_coarse_grained_bonds). Numbered from 1 in each copy (the shortest period of the bead names), so that a copy
+// is a chain of its own: the numbering starts over. Before inference only: the residues of the core change, and the
+// instances' ranges with them.
+
+typedef enum { SPLIT_NONE = 0, SPLIT_PROTEIN, SPLIT_NUCLEIC } split_kind_t;
+
+static inline bool label_is(md_str_t s, const char* c) { return md_str_eq_cstr(s, c); }
+
+static split_kind_t split_kind_of(md_str_t (*label)(const void*, size_t), const void* data, md_urange_t r) {
+    bool bb = false, bbn = false;
+    for (uint32_t i = r.beg; i < r.end; ++i) {
+        const md_str_t name = label(data, i);
+        if (!martini_biopolymer_bead_name(name)) return SPLIT_NONE;
+        if (name.len == 2 && name.ptr[1] == 'B') bb = true;
+        else if (name.ptr[1] == 'B') bbn = true;
+    }
+    return bb && !bbn ? SPLIT_PROTEIN : (bbn && !bb ? SPLIT_NUCLEIC : SPLIT_NONE);
+}
+
+static inline bool split_starts(md_str_t (*label)(const void*, size_t), const void* data, split_kind_t kind, uint32_t beg, uint32_t i) {
+    const md_str_t name = label(data, i);
+    if (kind == SPLIT_PROTEIN) return label_is(name, "BB");
+    return label_is(name, "BB1") || (label_is(name, "BB2") && (i == beg || !label_is(label(data, i - 1), "BB1")));
+}
+
+static void split_martini_biopolymers(md_system_t* sys, md_str_t (*label)(const void*, size_t), const void* data, md_allocator_i* alloc, md_allocator_i* temp_alloc) {
+    const size_t num_res = sys->residue.count;
+    if (num_res == 0 || sys->residue.flags || !sys->residue.atom_offset) return;
+
+    // What each residue is split as, and into how many
+    uint8_t* kind = md_alloc(temp_alloc, num_res);
+    size_t num_new = 0, num_split = 0;
+    for (size_t r = 0; r < num_res; ++r) {
+        const md_urange_t range = md_system_residue_atom_range(sys, r);
+        const md_str_t name = md_system_residue_name(sys, r);
+        kind[r] = SPLIT_NONE;
+        size_t pieces = 1;
+        if (range.end - range.beg > 1 && !md_resname_amino_acid(name) && !md_resname_nucleotide(name)) {
+            const split_kind_t k = split_kind_of(label, data, range);
+            if (k != SPLIT_NONE) {
+                pieces = split_starts(label, data, k, range.beg, range.beg) ? 0 : 1;
+                for (uint32_t i = range.beg; i < range.end; ++i) pieces += split_starts(label, data, k, range.beg, i);
+                if (pieces > 1) { kind[r] = (uint8_t)k; num_split += 1; } else pieces = 1;
+            }
+        }
+        num_new += pieces;
+    }
+    if (num_split == 0) return;
+
+    md_label_t*       name   = 0;
+    md_sequence_id_t* seq    = 0;
+    uint32_t*         offset = 0;
+    uint8_t*          typed  = 0;
+    md_array_resize(name,   num_new,     alloc);
+    md_array_resize(seq,    num_new,     alloc);
+    md_array_resize(offset, num_new + 1, alloc);
+    md_array_resize(typed,  num_new,     alloc);
+    uint32_t* first = md_alloc(temp_alloc, (num_res + 1) * sizeof(uint32_t));     // The first new residue of each old one
+
+    md_array(uint64_t) h = 0;
+    md_array(uint32_t) pi = 0;
+    size_t o = 0;
+    for (size_t r = 0; r < num_res; ++r) {
+        const md_urange_t range = md_system_residue_atom_range(sys, r);
+        first[r] = (uint32_t)o;
+        const md_residue_kind_t old_typed = sys->residue.typed_kind ? (md_residue_kind_t)sys->residue.typed_kind[r] : MD_RESIDUE_KIND_OTHER;
+        if (kind[r] == SPLIT_NONE) {
+            name[o] = sys->residue.name ? sys->residue.name[r] : (md_label_t){0};
+            seq[o] = sys->residue.seq_id ? sys->residue.seq_id[r] : 0;
+            offset[o] = range.beg;
+            typed[o] = (uint8_t)old_typed;
+            ++o;
+            continue;
+        }
+        // The copies: the shortest period of the bead names (the prefix function of their hashes)
+        const uint32_t n = range.end - range.beg;
+        md_array_resize(h, n, temp_alloc);
+        md_array_resize(pi, n, temp_alloc);
+        for (uint32_t i = 0; i < n; ++i) h[i] = md_hash64_str(label(data, range.beg + i), 0);
+        pi[0] = 0;
+        for (uint32_t i = 1; i < n; ++i) {
+            uint32_t k = pi[i - 1];
+            while (k > 0 && h[i] != h[k]) k = pi[k - 1];
+            if (h[i] == h[k]) k += 1;
+            pi[i] = k;
+        }
+        uint32_t period = n - pi[n - 1];
+        if (period >= n || n % period != 0) period = n;
+
+        const split_kind_t k = (split_kind_t)kind[r];
+        const md_residue_kind_t rk = k == SPLIT_PROTEIN ? MD_RESIDUE_KIND_AMINO_ACID : MD_RESIDUE_KIND_NUCLEOTIDE;
+        md_sequence_id_t s = 0;
+        for (uint32_t i = range.beg; i < range.end; ++i) {
+            if (i != range.beg && !split_starts(label, data, k, range.beg, i)) continue;
+            if ((i - range.beg) % period == 0) s = 0;
+            name[o] = sys->residue.name ? sys->residue.name[r] : (md_label_t){0};
+            seq[o] = ++s;
+            offset[o] = i;
+            typed[o] = (uint8_t)rk;
+            ++o;
+        }
+    }
+    MD_ASSERT(o == num_new);
+    first[num_res] = (uint32_t)num_new;
+    offset[num_new] = sys->residue.atom_offset[num_res];
+
+    // The instances' ranges, of the new residues
+    if (sys->instance.res_offset) {
+        for (size_t i = 0; i <= sys->instance.count; ++i) {
+            const uint32_t r = sys->instance.res_offset[i];
+            sys->instance.res_offset[i] = r <= num_res ? first[r] : (uint32_t)num_new;
+        }
+    }
+    md_array_free(sys->residue.name, alloc);
+    md_array_free(sys->residue.seq_id, alloc);
+    md_array_free(sys->residue.atom_offset, alloc);
+    md_array_free(sys->residue.typed_kind, alloc);
+    sys->residue.name = name;
+    sys->residue.seq_id = seq;
+    sys->residue.atom_offset = offset;
+    sys->residue.typed_kind = typed;
+    sys->residue.count = num_new;
+    MD_LOG_DEBUG("%zu residues of Martini proteins and RNA named as none split at their backbones into %zu", num_split, num_new - (num_res - num_split));
+}
 
 typedef struct residue_template_t {
     size_t            res_idx;          // The first residue of the key: its atoms' types are the template's
@@ -383,6 +518,10 @@ static void infer_particle_types(md_system_t* sys, md_str_t (*label)(const void*
     if (sys->residue.count > 0) {
         // The masses and sizes of Martini beads depend on the version of Martini
         const martini_system_t martini = mdi_martini_system_ex(sys, label, label_data, ex);
+        if (martini.martini) {
+            split_martini_biopolymers(sys, label, label_data, alloc, temp_alloc);
+            typed_begin(sys);
+        }
         // The molecules of the force field of beads of none of its topologies, by name and size: the first and how many
         typedef struct { md_str_t name; size_t size; size_t first; size_t count; } unknown_variant_t;
         md_array(unknown_variant_t) unknown_variants = 0;
@@ -435,6 +574,9 @@ static void infer_particle_types(md_system_t* sys, md_str_t (*label)(const void*
             md_str_t res_name         = md_system_residue_name(sys, res_idx);
             md_urange_t res_range = md_system_residue_atom_range(sys, res_idx);
             size_t res_size        = res_range.end - res_range.beg;
+            // An amino acid or a nucleotide named as none (split_martini_biopolymers): typed as one, and no molecule
+            const md_residue_kind_t known = (md_residue_kind_t)sys->residue.typed_kind[res_idx];
+            const bool biopolymer_known = known == MD_RESIDUE_KIND_AMINO_ACID || known == MD_RESIDUE_KIND_NUCLEOTIDE;
 
             // The labels of the residue, by its atoms from 0
             md_array_resize(res_labels, res_size, temp_alloc);
@@ -448,11 +590,11 @@ static void infer_particle_types(md_system_t* sys, md_str_t (*label)(const void*
             // every bead its mass, size and particle kind. A residue of a single bead is one only in a Martini system:
             // an ion of Martini 3 (ION NA) is named like an atomistic one.
             uint8_t map[256];
-            const martini_db_residue_t* mol = mdi_martini_db_match_molecule(martini.version, res_name, labels, res_size, map);
+            const martini_db_residue_t* mol = biopolymer_known ? NULL : mdi_martini_db_match_molecule(martini.version, res_name, labels, res_size, map);
             if (mol && res_size == 1 && !martini.martini && mol->kind != MD_RESIDUE_KIND_WATER) mol = NULL;
             // A molecule renamed (CHL for CHOL, the three letters of a PDB file) is told by its beads, in a Martini system
             // only: atomistic residues are named as their atoms, which may be the names of beads
-            if (!mol && martini.martini && !md_resname_amino_acid(res_name) && !md_resname_nucleotide(res_name)) {
+            if (!mol && martini.martini && !biopolymer_known && !md_resname_amino_acid(res_name) && !md_resname_nucleotide(res_name)) {
                 mol = mdi_martini_db_match_beads(martini.version, labels, NULL, res_size, map);
             }
             if (mol) {
@@ -473,7 +615,7 @@ static void infer_particle_types(md_system_t* sys, md_str_t (*label)(const void*
             // edited), in a Martini system: beads still, rather than the elements their names would read as (the dummy V1
             // of a sterol vanadium, its C1 carbon). Regular beads, as nothing tells their masses and sizes, of the kind of
             // the molecule, and without a topology of it no bonds. Not of a polymer, whose residues are bonded by name.
-            if (martini.martini && !md_resname_amino_acid(res_name) && !md_resname_nucleotide(res_name) && !mdi_martini_db_linked(res_name)) {
+            if (martini.martini && !biopolymer_known && !md_resname_amino_acid(res_name) && !md_resname_nucleotide(res_name) && !mdi_martini_db_linked(res_name)) {
                 const martini_db_residue_t* like = mdi_martini_db_unknown_variant(res_name, labels, res_size);
                 if (like) {
                     const md_particle_type_flags_t flags = md_particle_type_flags_set_particle_kind(MD_PARTICLE_TYPE_FLAG_NONE, MD_PARTICLE_BEAD);
@@ -506,7 +648,7 @@ static void infer_particle_types(md_system_t* sys, md_str_t (*label)(const void*
             // an element by its own symbol (FE, ZN1): a united atom molecule of the atomistic (CHOL of C1 .. C27 O3).
             // Regular beads, as nothing tells their masses and sizes; without a topology, no bonds. A particle alone
             // (an ion) keeps its element; amino acids and nucleotides are told by their names below.
-            if (martini.martini && res_size > 1 && !md_resname_amino_acid(res_name) && !md_resname_nucleotide(res_name) && !mdi_martini_db_linked(res_name)) {
+            if (martini.martini && !biopolymer_known && res_size > 1 && !md_resname_amino_acid(res_name) && !md_resname_nucleotide(res_name) && !mdi_martini_db_linked(res_name)) {
                 // not when a particle is of a type it is known by, or a backbone or side chain bead (BB, SC1: a protein
                 // or an RNA renamed, as Bentopy does: below, by the names of the beads)
                 bool other = false, odd = false;
@@ -514,7 +656,7 @@ static void infer_particle_types(md_system_t* sys, md_str_t (*label)(const void*
                     if (sys->atom.type_idx[res_range.beg + k] != 0) continue;
                     const md_str_t name = labels[k];
                     const md_atomic_number_t z = md_atomic_number_infer_from_label(name, res_name, res_size);
-                    other = find_predefined_particle_type(res_name, name) || martini_biopolymer_bead_name(name) || z == 1;
+                    other = find_predefined_particle_type(res_name, name, MD_RESIDUE_KIND_OTHER) || martini_biopolymer_bead_name(name) || z == 1;
                     if (other || odd) continue;
                     switch (z) {
                     case 6: case 7: case 8: case 9: case 15: case 16: case 17: case 35: case 53: break;    // C N O F P S Cl Br I
@@ -566,7 +708,7 @@ static void infer_particle_types(md_system_t* sys, md_str_t (*label)(const void*
                     md_particle_type_flags_t flags = MD_PARTICLE_TYPE_FLAG_NONE;
 
                     // Try to find in predefined set
-                    predef = find_predefined_particle_type(res_name, atom_name);
+                    predef = find_predefined_particle_type(res_name, atom_name, known);
                     if (predef) {
                         z       = (md_atomic_number_t)predef->atomic_nr;
                         mass    = predef->mass;
@@ -698,12 +840,16 @@ static void predefined_walk(md_system_t* sys, md_atom_flags_t* roles) {
     md_str_t run_name = {0};
     uint64_t run_key = 0;
 
+    md_residue_kind_t run_known = MD_RESIDUE_KIND_OTHER;
     for (size_t res_idx = 0; res_idx < sys->residue.count; ++res_idx) {
         const md_str_t res_name = md_system_residue_name(sys, res_idx);
-        if (run == 0 || !md_str_eq(res_name, run_name)) {
+        // What the typing told the residue is stands for its name (find_predefined_particle_type): of the run too
+        const md_residue_kind_t res_known = sys->residue.typed_kind ? (md_residue_kind_t)sys->residue.typed_kind[res_idx] : MD_RESIDUE_KIND_OTHER;
+        if (run == 0 || !md_str_eq(res_name, run_name) || res_known != run_known) {
             run += 1;
             run_name = res_name;
-            run_key = md_hash64_str(res_name, 0);
+            run_known = res_known;
+            run_key = md_hash64_str(res_name, (uint64_t)res_known);
         }
         const md_urange_t range = md_system_residue_atom_range(sys, res_idx);
         md_residue_kind_t res_kind = MD_RESIDUE_KIND_OTHER;
@@ -719,7 +865,7 @@ static void predefined_walk(md_system_t* sys, md_atom_flags_t* roles) {
                 if (known) {
                     e = *known;
                 } else {
-                    const particle_type_t* match = find_predefined_particle_type(res_name, md_particle_type_name(&sys->atom.type, t));
+                    const particle_type_t* match = find_predefined_particle_type(res_name, md_particle_type_name(&sys->atom.type, t), res_known);
                     e = match ? (uint32_t)(match - predefined_particle_types) + 1 : 0;
                     md_hashmap_add(&found, key, e);
                 }

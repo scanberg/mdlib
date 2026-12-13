@@ -9,6 +9,7 @@
 #include "md_martini_db.inl"
 #include <core/md_executor.h>
 #include <core/md_geom.h>
+#include <core/md_hash.h>
 
 const martini_db_bead_t* mdi_martini_db_bead(const martini_db_residue_t* res, size_t k) {
     return &martini_db_beads[martini_db_residue_beads[res->bead_offset + k]];
@@ -390,10 +391,68 @@ void mdi_infer_coarse_grained_bonds(md_array(bond_pair_t)* candidates, const md_
     uint8_t map[256];
     const uint32_t version = mdi_martini_system(sys, label_of_atom, &sys->atom).version;
 
+    // COPIES of a chain of amino acids or nucleotides named as none (a Bentopy model: md_atom.c,
+    // split_martini_biopolymers), numbered from 1 in each: their bonds those of the first copy of their beads, which are
+    // found by the geometry. Of the geometry each, the copies (rigid, rotated, the coordinates rounded) differ where a
+    // distance is about a cap: a side chain's ring, a link over a gap. A copy runs from a residue numbered 1 to the next
+    // so numbered, of the residues of its name and kind; its beads' names and the copy's name are its key.
+    typedef struct { uint32_t off, count; } copy_pattern_t;
+    md_hashmap32_t copy_seen = { .allocator = alloc };
+    md_array(copy_pattern_t) copy_patterns = 0;
+    md_array(uint32_t) copy_pairs = 0;          // [2 per bond] of the atoms from the copy's first
+    size_t rec_end = 0, rec_from = 0;            // The copy recorded: up to its residue rec_end, its bonds from rec_from
+    uint32_t rec_beg_atom = 0, rec_end_atom = 0;
+    uint64_t rec_key = 0;
+
     for (size_t ci = 0; ci < sys->residue.count; ++ci) {
         const md_residue_kind_t kind = md_system_residue_kind(sys, ci);
         const bool biopolymer = kind == MD_RESIDUE_KIND_AMINO_ACID || kind == MD_RESIDUE_KIND_NUCLEOTIDE;
         const md_urange_t range = md_system_residue_atom_range(sys, ci);
+
+        // The copy recorded is done: its bonds within it are the pattern of its key
+        if (rec_end && ci == rec_end) {
+            copy_pattern_t pat = { (uint32_t)md_array_size(copy_pairs), 0 };
+            for (size_t k = rec_from; k < md_array_size(*candidates); ++k) {
+                const bond_pair_t* bp = &(*candidates)[k];
+                if ((uint32_t)bp->atom_i < rec_beg_atom || (uint32_t)bp->atom_i >= rec_end_atom ||
+                    (uint32_t)bp->atom_j < rec_beg_atom || (uint32_t)bp->atom_j >= rec_end_atom) continue;
+                md_array_push(copy_pairs, (uint32_t)bp->atom_i - rec_beg_atom, alloc);
+                md_array_push(copy_pairs, (uint32_t)bp->atom_j - rec_beg_atom, alloc);
+                pat.count += 1;
+            }
+            md_hashmap_add(&copy_seen, rec_key, (uint32_t)md_array_size(copy_patterns));
+            md_array_push(copy_patterns, pat, alloc);
+            rec_end = 0;
+        }
+        // A copy begins: of a key seen, its bonds are the pattern's; else it is recorded as it is found
+        if (!rec_end && biopolymer && md_system_residue_seq_id(sys, ci) == 1) {
+            const md_str_t name = md_system_residue_name(sys, ci);
+            if (!md_resname_amino_acid(name) && !md_resname_nucleotide(name)) {
+                size_t ce = ci + 1;
+                while (ce < sys->residue.count && md_system_residue_kind(sys, ce) == kind && md_system_residue_seq_id(sys, ce) != 1 &&
+                       md_str_eq(md_system_residue_name(sys, ce), name)) ++ce;
+                const uint32_t a0 = range.beg, a1 = md_system_residue_atom_range(sys, ce - 1).end;
+                uint64_t key = md_hash64_str(name, (uint64_t)(a1 - a0) * 31 + (uint64_t)(ce - ci));
+                for (uint32_t i = a0; i < a1; ++i) key = md_hash64_str(md_atom_name(&sys->atom, i), key);
+                const uint32_t* seen = md_hashmap_get(&copy_seen, key);
+                if (seen) {
+                    const copy_pattern_t pat = copy_patterns[*seen];
+                    for (uint32_t k = 0; k < pat.count; ++k) {
+                        const int x = (int)(a0 + copy_pairs[pat.off + 2 * k]), y = (int)(a0 + copy_pairs[pat.off + 2 * k + 1]);
+                        cg_push_bond(candidates, x, y, cg_bead_distance(state, x, y), alloc);
+                    }
+                    // Linked to nothing before it, nor the residue after it to it (numbered 1 again, or another name)
+                    prev_last_bb = prev_also_bb = -1;
+                    ci = ce - 1;
+                    continue;
+                }
+                rec_end = ce;
+                rec_from = md_array_size(*candidates);
+                rec_beg_atom = a0;
+                rec_end_atom = a1;
+                rec_key = key;
+            }
+        }
 
         if (ci > 0) cg_polymer_links(candidates, sys, state, ci, alloc);
 
@@ -571,6 +630,9 @@ void mdi_infer_coarse_grained_bonds(md_array(bond_pair_t)* candidates, const md_
             }
         }
     }
+
+    // The last copy, recorded to the end: its pattern is of no use further
+    md_hashmap_free(&copy_seen);
 
     // Disulfide bridges
     const size_t num_cys = md_array_size(cys_sc1);
