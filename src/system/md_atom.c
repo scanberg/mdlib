@@ -285,10 +285,13 @@ static void typed_end(md_system_t* sys) {
 // no BB1 (the 5' end, without a phosphate). The residues keep the name, and are typed as amino acids or nucleotides
 // (typed_kind), which their beads and their bonds are found by (find_predefined_particle_type, the geometry of
 // mdi_infer_coarse_grained_bonds). Numbered from 1 in each copy (the shortest period of the bead names), so that a copy
-// is a chain of its own: the numbering starts over. Before inference only: the residues of the core change, and the
-// instances' ranges with them.
+// is a chain of its own: the numbering starts over. Bentopy's cell also numbers RNA 0 throughout, so that consecutive
+// nucleotides of a name read as one residue (0RU 0RU): a residue named as an amino acid or a nucleotide holding several
+// backbones of its kind is split the same way, each piece keeping its number. Before inference only: the residues of the
+// core change, and the instances' ranges with them.
 
 typedef enum { SPLIT_NONE = 0, SPLIT_PROTEIN, SPLIT_NUCLEIC } split_kind_t;
+#define SPLIT_ONE 0x80u     // | the kind: of one piece, only typed
 
 static inline bool label_is(md_str_t s, const char* c) { return md_str_eq_cstr(s, c); }
 
@@ -321,12 +324,20 @@ static void split_martini_biopolymers(md_system_t* sys, md_str_t (*label)(const 
         const md_str_t name = md_system_residue_name(sys, r);
         kind[r] = SPLIT_NONE;
         size_t pieces = 1;
-        if (range.end - range.beg > 1 && !md_resname_amino_acid(name) && !md_resname_nucleotide(name)) {
+        // Named as an amino acid or a nucleotide, of several (merged): split as its name tells only
+        const split_kind_t named = md_resname_amino_acid(name) ? SPLIT_PROTEIN : md_resname_nucleotide(name) ? SPLIT_NUCLEIC : SPLIT_NONE;
+        if (range.end - range.beg > 1) {
             const split_kind_t k = split_kind_of(label, data, range);
-            if (k != SPLIT_NONE) {
+            if (k != SPLIT_NONE && (named == SPLIT_NONE || named == k)) {
                 pieces = split_starts(label, data, k, range.beg, range.beg) ? 0 : 1;
                 for (uint32_t i = range.beg; i < range.end; ++i) pieces += split_starts(label, data, k, range.beg, i);
-                if (pieces > 1) { kind[r] = (uint8_t)k; num_split += 1; } else pieces = 1;
+                if (pieces > 1) { kind[r] = (uint8_t)k; num_split += 1; }
+                else {
+                    // one amino acid or nucleotide named as none (Bentopy's cell numbers its membrane's residues but
+                    // names them all MEM, lipids and proteins): typed as one, its number kept
+                    if (named == SPLIT_NONE) { kind[r] = (uint8_t)k | SPLIT_ONE; num_split += 1; }
+                    pieces = 1;
+                }
             }
         }
         num_new += pieces;
@@ -373,14 +384,21 @@ static void split_martini_biopolymers(md_system_t* sys, md_str_t (*label)(const 
         uint32_t period = n - pi[n - 1];
         if (period >= n || n % period != 0) period = n;
 
-        const split_kind_t k = (split_kind_t)kind[r];
+        const split_kind_t k = (split_kind_t)(kind[r] & ~SPLIT_ONE);
         const md_residue_kind_t rk = k == SPLIT_PROTEIN ? MD_RESIDUE_KIND_AMINO_ACID : MD_RESIDUE_KIND_NUCLEOTIDE;
+        // One named as an amino acid or a nucleotide: consecutive residues of its name and number merged, each keeping
+        // the number, as its neighbours of the file do (numbered on, the number after it would step back: a break);
+        // one of one piece keeps its number
+        const md_str_t old_name = md_system_residue_name(sys, r);
+        const bool named = md_resname_amino_acid(old_name) || md_resname_nucleotide(old_name) || (kind[r] & SPLIT_ONE);
+        if (named) period = UINT32_MAX;
+        const md_sequence_id_t old_seq = sys->residue.seq_id ? sys->residue.seq_id[r] : 0;
         md_sequence_id_t s = 0;
         for (uint32_t i = range.beg; i < range.end; ++i) {
             if (i != range.beg && !split_starts(label, data, k, range.beg, i)) continue;
-            if ((i - range.beg) % period == 0) s = 0;
+            if (!named && (i - range.beg) % period == 0) s = 0;
             name[o] = sys->residue.name ? sys->residue.name[r] : (md_label_t){0};
-            seq[o] = ++s;
+            seq[o] = named ? old_seq : ++s;
             offset[o] = i;
             typed[o] = (uint8_t)rk;
             ++o;
@@ -406,7 +424,7 @@ static void split_martini_biopolymers(md_system_t* sys, md_str_t (*label)(const 
     sys->residue.atom_offset = offset;
     sys->residue.typed_kind = typed;
     sys->residue.count = num_new;
-    MD_LOG_DEBUG("%zu residues of Martini proteins and RNA named as none split at their backbones into %zu", num_split, num_new - (num_res - num_split));
+    MD_LOG_DEBUG("%zu residues of Martini proteins and RNA (named as none, or merged) split at their backbones into %zu", num_split, num_new - (num_res - num_split));
 }
 
 typedef struct residue_template_t {

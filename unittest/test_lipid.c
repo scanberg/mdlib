@@ -1375,6 +1375,79 @@ UTEST(lipid, martini_rna_named_as_none_split_at_its_backbone) {
     free(gro);
 }
 
+UTEST(lipid, martini_amber_rna_numbered_zero_split_into_nucleotides) {
+    // Bentopy's cell: Martini RNA of Amber's names (RU5 for the 5' end, RU, RA, ...), every residue numbered 0, so that
+    // consecutive nucleotides of a name read as one residue (0RU 0RU). Each nucleotide its own, typed as one, and the
+    // chain a nucleic backbone; the system told as Martini by the RNA (its names read as the database's A, U, ...)
+    const char* names[] = { "RU5", "RU", "RU", "RA", "RC", "RG", "RG", "RA3" };
+    enum { NUC = 8 };
+    char body[8192];
+    int blen = 0, n = 0;
+    for (int k = 0; k < NUC; ++k) {
+        // a purine's base of four beads, a pyrimidine's of three
+        const bool purine = names[k][1] == 'A' || names[k][1] == 'G';
+        const char* beads[8] = { "BB1", "BB2", "BB3", "SC1", "SC2", "SC3", purine ? "SC4" : NULL, NULL };
+        const float x = 5.0f + 0.6f * (float)k;
+        const float off[7][3] = { {0, 0, 0}, {0.25f, 0, 0}, {0.36f, 0.15f, 0}, {0.36f, 0.45f, 0}, {0.36f, 0.75f, 0}, {0.6f, 0.75f, 0}, {0.6f, 0.45f, 0} };
+        for (int b = (k == 0 ? 1 : 0); beads[b]; ++b) {
+            blen += snprintf(body + blen, sizeof(body) - blen, "%5d%-5s%5s%5d%8.3f%8.3f%8.3f\n", 0, names[k], beads[b], n + 1, x + off[b][0], 5.0f + off[b][1], 5.0f);
+            n += 1;
+        }
+    }
+    char gro[9000];
+    const int len = snprintf(gro, sizeof(gro), "rna\n%5d\n%s%10.5f%10.5f%10.5f\n", n, body, 30.0, 30.0, 30.0);
+
+    md_allocator_i* alloc = md_arena_allocator_create(md_get_heap_allocator(), MD_MEGABYTES(4));
+    md_system_t sys = { .alloc = alloc };
+    md_system_state_t st = { .alloc = alloc };
+    ASSERT_TRUE(md_gro_system_init_from_str(&sys, &st, (md_str_t){gro, (size_t)len}, NULL));
+    ASSERT_TRUE(md_system_infer(&sys, &st, NULL));
+    ASSERT_EQ((size_t)NUC, sys.residue.count);
+    for (size_t r = 0; r < sys.residue.count; ++r) {
+        EXPECT_EQ(MD_RESIDUE_KIND_NUCLEOTIDE, md_system_residue_kind(&sys, r));
+        EXPECT_TRUE(md_str_eq_cstr(md_system_residue_name(&sys, r), names[r]));
+    }
+    // The merged RU RU: the second begins at its phosphate
+    EXPECT_TRUE(md_str_eq_cstr(md_atom_name(&sys.atom, md_system_residue_atom_range(&sys, 2).beg), "BB1"));
+    EXPECT_EQ((size_t)NUC, sys.nucleic_backbone.segment.count);
+    md_arena_allocator_destroy(alloc);
+}
+
+UTEST(lipid, martini_amino_acids_named_as_their_membrane_are_typed) {
+    // Bentopy's cell names its membrane's residues MEM, lipids and the proteins in it alike, each numbered: an amino acid
+    // of BB and side chain beads alone, named as none, is typed as one and its number kept
+    enum { AA = 6 };
+    char body[8192];
+    int blen = 0, n = 0;
+    const char* popc[12] = { "NC3", "PO4", "GL1", "GL2", "C1A", "D2A", "C3A", "C4A", "C1B", "C2B", "C3B", "C4B" };
+    for (int b = 0; b < 12; ++b) {
+        blen += snprintf(body + blen, sizeof(body) - blen, "%5d%-5s%5s%5d%8.3f%8.3f%8.3f\n", 1, "POPC", popc[b], n + 1, 1.0 + 0.4 * b, 1.0, 1.0);
+        n += 1;
+    }
+    for (int k = 0; k < AA; ++k) {
+        const float x = 5.0f + 0.38f * (float)k;
+        blen += snprintf(body + blen, sizeof(body) - blen, "%5d%-5s%5s%5d%8.3f%8.3f%8.3f\n", k + 1, "MEM", "BB", n + 1, x, 5.0f, 5.0f);
+        n += 1;
+        blen += snprintf(body + blen, sizeof(body) - blen, "%5d%-5s%5s%5d%8.3f%8.3f%8.3f\n", k + 1, "MEM", "SC1", n + 1, x, 5.3f, 5.0f);
+        n += 1;
+    }
+    char gro[9000];
+    const int len = snprintf(gro, sizeof(gro), "mem\n%5d\n%s%10.5f%10.5f%10.5f\n", n, body, 30.0, 30.0, 30.0);
+
+    md_allocator_i* alloc = md_arena_allocator_create(md_get_heap_allocator(), MD_MEGABYTES(4));
+    md_system_t sys = { .alloc = alloc };
+    md_system_state_t st = { .alloc = alloc };
+    ASSERT_TRUE(md_gro_system_init_from_str(&sys, &st, (md_str_t){gro, (size_t)len}, NULL));
+    ASSERT_TRUE(md_system_infer(&sys, &st, NULL));
+    ASSERT_EQ((size_t)(1 + AA), sys.residue.count);
+    for (size_t r = 1; r < sys.residue.count; ++r) {
+        EXPECT_EQ(MD_RESIDUE_KIND_AMINO_ACID, md_system_residue_kind(&sys, r));
+        EXPECT_EQ((md_sequence_id_t)r, md_system_residue_seq_id(&sys, r));
+    }
+    EXPECT_EQ((size_t)AA, sys.protein_backbone.segment.count);
+    md_arena_allocator_destroy(alloc);
+}
+
 UTEST(lipid, atomistic_residue_of_copies_is_a_molecule_per_copy) {
     // Waters a builder files as one residue: each water its molecule, not one molecule of all of them
     enum { COPIES = 20 };

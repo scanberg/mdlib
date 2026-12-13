@@ -23,7 +23,7 @@ static inline bool martini_db_biopolymer(const martini_db_residue_t* res) {
 MD_STATIC_ASSERT(MD_COUNTOF(martini_db_residues) <= UINT16_MAX, "martini_votes keeps the ranges of names as 16 bits");
 
 // The residues of the name, [*beg, *end)
-static void martini_db_find(md_str_t name, size_t* beg, size_t* end) {
+static void martini_db_range(md_str_t name, size_t* beg, size_t* end) {
     size_t lo = 0, hi = MD_COUNTOF(martini_db_residues);
     while (lo < hi) {
         const size_t mid = (lo + hi) / 2;
@@ -33,6 +33,17 @@ static void martini_db_find(md_str_t name, size_t* beg, size_t* end) {
     while (e < MD_COUNTOF(martini_db_residues) && md_str_eq_cstr(name, martini_db_residues[e].name)) ++e;
     *beg = lo;
     *end = e;
+}
+
+// The residues of the database of a name; a nucleotide by another name (Amber's RA, RU5 and DA3, CHARMM's ADE: three
+// letters at most, md_monomer_from_residue_name) by its standard id's (A, U, DA), as Bentopy's cell names its RNA
+static void martini_db_find(md_str_t name, size_t* beg, size_t* end) {
+    martini_db_range(name, beg, end);
+    name = md_str_trim(name);
+    if (*beg == *end && name.len >= 2 && name.len <= 3) {
+        const md_monomer_t m = md_monomer_from_residue_name(name, MD_RESIDUE_KIND_NUCLEOTIDE);
+        if (m != MD_MONOMER_N && m != MD_MONOMER_NONE) martini_db_range(md_monomer_id(m), beg, end);
+    }
 }
 
 // Whether the labels are the beads of the residue, each once (in any order). map[i] is then the bead of label i.

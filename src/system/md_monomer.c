@@ -266,7 +266,8 @@ static const char* nucleic_acids[] = {
 #endif
 
 /*static const char* peptides[] = {"APN", "CPN", "TPN", "GPN"};*/
-static const char* rna[] = {"A", "C", "T", "G", "I", "U", "N"};
+// and Amber RNA (RA .. RU, with its termini RA5, RU3: nucleotide_resname), as the monomers' aliases
+static const char* rna[] = {"A", "C", "T", "G", "I", "U", "N", "RA", "RC", "RG", "RU"};
 static const char* dna[] = {"DA", "DC", "DT", "DG", "DI", "DU", "DN"};
 
 static const char* acidic[] = { "ASP", "GLU" };
