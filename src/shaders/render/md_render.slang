@@ -4169,10 +4169,12 @@ void cull_copies(uint3 tid : SV_DispatchThreadID, uint gi : SV_GroupIndex) {
                             // in it once its farthest point is in the band (where it weighs nothing yet), its molecules
                             // hidden whole once its nearest is past it (where the band has dropped them): every change
                             // where it is not seen
+                            // (by its class's h_c: its own distance, field_band's)
+                            float hc = asfloat(F[28u + field_class(a.batches, b)]);
                             float vs = length(mulv(M(v, view), float3(1.0, 0.0, 0.0)));
                             float wc = w_clip(v, cs.c), rw = cs.r * gw;
-                            float vf = wc + rw > 0.0 ? asfloat(F[3]) * vs / pixel_size(v, wc + rw) : 3.0e38;
-                            float vn = wc - rw > 0.0 ? asfloat(F[3]) * vs / pixel_size(v, wc - rw) : 3.0e38;
+                            float vf = wc + rw > 0.0 ? hc * vs / pixel_size(v, wc + rw) : 3.0e38;
+                            float vn = wc - rw > 0.0 ? hc * vs / pixel_size(v, wc - rw) : 3.0e38;
                             float bf = max(asfloat(F[15]), 1.0001);
                             if (b.p->agg_lead == 0u) now = !bd.near_clip && vf <= bf * asfloat(F[14]) * (was ? 1.25 : 1.0);
                             field_far = vn <= asfloat(F[14]);       // (a follower's by its own bounds: they are thinned by theirs)
@@ -4404,6 +4406,22 @@ void agg_stats(uint3 tid : SV_DispatchThreadID, uint3 gid : SV_GroupID, uint gi 
         F[0] = asuint(lo.x); F[1] = asuint(lo.y); F[2] = asuint(lo.z); F[3] = asuint(h);
         F[4] = 8u * bn.x; F[5] = 8u * bn.y; F[6] = 8u * bn.z; F[7] = 1u;
         F[8] = bn.x; F[9] = bn.y; F[10] = bn.z;
+        // each class's h_c: the voxel's (MDR_FIELD_MOL_PX, F[20], 0: off), else where its largest molecule is so many
+        // pixels across, or a voxel MDR_FIELD_VMAX (F[21]) pixels at most, the later; 0: no lead of it
+        float dm[4] = { 0.0, 0.0, 0.0, 0.0 };
+        bool  any[4] = { false, false, false, false };
+        for (uint slot = 0u; slot < v.batch_count; ++slot) {
+            Batch b = batch_at(a.batches, slot);
+            if (b.p->copy_mode != COPY_GROUPS || b.p->agg_data == nullptr || b.p->agg_lead != 0u) continue;
+            float d = field_inst_size(b);
+            uint  c = field_class_of(d);
+            dm[c] = max(dm[c], d); any[c] = true;
+        }
+        float mpx = asfloat(F[20]), fpx = asfloat(F[14]), vmx = asfloat(F[21]);
+        [ForceUnroll] for (uint c = 0u; c < 4u; ++c) {
+            float hc = mpx > 0.0 && fpx > 0.0 ? max(h * fpx / max(vmx, fpx), dm[c] * fpx / mpx) : h;
+            F[28u + c] = any[c] ? asuint(hc) : 0u;
+        }
         return;
     }
     if (a.mode == 8u) {             // PROTOTYPE (field): the bricks any lead's instance reaches marked, a thread an instance
@@ -4446,10 +4464,10 @@ void agg_stats(uint3 tid : SV_DispatchThreadID, uint3 gid : SV_GroupID, uint gi 
     }
     if (a.mode == 12u) {            // PROTOTYPE (field): its band into the batches it is for (FIELD_FADE_MARK), each raster
         uint* F = lists_at(a.lists).field;
-        float2 ab = F != nullptr && F[7] != 0u ? field_band(F, v) : float2(0.0);
         for (uint i = gid.x * 64u + gi; i < v.batch_count; i += 64u) {
             BatchData* p = a.batches + i;
             if (p->fade_out_a != FIELD_FADE_MARK) continue;
+            float2 ab = F != nullptr && F[7] != 0u ? field_band(F, v, field_class(a.batches, batch_at(a.batches, i))) : float2(0.0);
             p->fade_out_a = ab.x;
             p->fade_out_b = ab.y;
         }
@@ -4716,8 +4734,13 @@ uint splat_bin(uint* hdr, float lz) {
 // grain, four words a cell where a voxel's would be four). field: header (32 words: lo xyz, h; n xyz, valid; bricks xyz,
 // pool bricks; flags, changes held, FIELD_PX, (debug); table words, bricks allocated, bricks lost), the table, the pool,
 // the changes
+// PROTOTYPE (size classes): a voxel's density is four, a class each (16 bits, two words: classes 0 and 1 in the
+// first, 2 and 3 in the second), of the leads' molecules by their size (field_class: under 12, 36, 108 A, larger),
+// in FIELD_FQ per unit of optical depth across a voxel (area / h^2): each class handed over at its own distance
+// (field_band's, by F[28 + class]: its h_c), the small ones nearer. Exact both ways: a class's sum under 64 a voxel
 static const float FIELD_FX = 16.0;
-static const uint  FIELD_BW = 512u + 32u;
+static const float FIELD_FQ = 1024.0;
+static const uint  FIELD_BW = 1024u + 32u;
 float3 field_lo(uint* F)   { return float3(asfloat(F[0]), asfloat(F[1]), asfloat(F[2])); }
 uint*  field_tab(uint* F)  { return F + 32u; }
 uint*  field_cnt(uint* F)  { return F + 32u + ((F[16] + 3u) & ~3u); }        // a brick's instances in it now (none: skipped)
@@ -4729,14 +4752,27 @@ uint*  field_pool(uint* F) { return F + 32u + 3u * ((F[16] + 3u) & ~3u); }
 // a depth of its own, the same at every raster (fade_bands' expression, md_render.c)
 static const float FIELD_ALBEDO = 0.3;           // the field's colour against its instances' (field_inst_deposit)
 static const float FIELD_FADE_MARK = -1.0e30;     // (fade_out_a of a batch the field's band is for: md_render.c)
-float2 field_band(uint* F, ViewData v) {
-    float h = asfloat(F[3]), fpx = asfloat(F[14]), bf = max(asfloat(F[15]), 1.0001);
+// (of a class: by its h_c, F[28 + c], in place of the voxel's; 0: no class of it, no band)
+float2 field_band(uint* F, ViewData v, uint c) {
+    float h = asfloat(F[28u + c]), fpx = asfloat(F[14]), bf = max(asfloat(F[15]), 1.0001);
     float vs = length(mulv(M(v, view), float3(1.0, 0.0, 0.0)));
     if (!(h > 0.0) || !(fpx > 0.0)) return float2(0.0, 0.0);
     float px = 1.0 / pixel_size(v, 1.0);                 // pixels a view-space unit at depth 1
     float d0 = h * vs / (bf * fpx), d1 = h * vs / fpx;   // depths over px (fade_band's)
     float a  = 1.0 / (px * (d1 - d0));
     return float2(a, -px * d0 * a);
+}
+// A lead's molecule's size: its first instance's box's diagonal and its elements' reach; its class (FIELD_FQ's)
+float field_inst_size(Batch b) {
+    Batch  bs = with_inst_set(b, 0u);
+    float4 l = bs.p->roots[3u * bs.si_ + 0u], h = bs.p->roots[3u * bs.si_ + 1u];
+    if (!(l.x <= h.x)) return 0.0;
+    float pad = b.kind == KIND_SPHERES ? l.w * b.s0 + b.s1 : b.kind == KIND_SPLINES ? l.w : l.w * capsule_reach(b);
+    return length(h.xyz - l.xyz) + 2.0 * pad;
+}
+uint field_class_of(float d) { return d < 12.0 ? 0u : d < 36.0 ? 1u : d < 108.0 ? 2u : 3u; }
+uint field_class(BatchData* batches, Batch b) {
+    return field_class_of(field_inst_size(b.p->agg_lead != 0u ? batch_at(batches, b.p->agg_lead - 1u) : b));
 }
 uint   field_ci3(uint* F, uint3 cb) { uint3 nc = (uint3(F[8], F[9], F[10]) + 7u) >> 3; return cb.x + nc.x * (cb.y + nc.y * cb.z); }
 uint   field_bi(uint* F, uint3 bc) { return bc.x + F[8] * (bc.y + F[9] * bc.z); }
@@ -4746,7 +4782,7 @@ uint field_vi(uint* F, int3 c) {
     uint t = field_tab(F)[field_bi(F, uint3(c) >> 3u)];
     if (t == 0u) return 0u;
     uint3 lc = uint3(c) & 7u;
-    return (t - 1u) * FIELD_BW + lc.x + 8u * (lc.y + 8u * lc.z) + 1u;
+    return (t - 1u) * FIELD_BW + 2u * (lc.x + 8u * (lc.y + 8u * lc.z)) + 1u;
 }
 // a colour cell's (4^3 voxels) first word in the pool + 1 (0: none)
 uint field_ci(uint* F, int3 cc) {
@@ -4754,7 +4790,7 @@ uint field_ci(uint* F, int3 cc) {
     uint t = field_tab(F)[field_bi(F, uint3(cc) >> 1u)];
     if (t == 0u) return 0u;
     uint3 lc = uint3(cc) & 1u;
-    return (t - 1u) * FIELD_BW + 512u + 4u * (lc.x + 2u * (lc.y + 2u * lc.z)) + 1u;
+    return (t - 1u) * FIELD_BW + 1024u + 4u * (lc.x + 2u * (lc.y + 2u * lc.z)) + 1u;
 }
 // its colour at g (voxels), trilinear over the cells' (their sums: the area's mean)
 float3 field_color(uint* F, float3 g) {
@@ -4816,10 +4852,10 @@ void field_inst_deposit(Args a, Batch b, uint slot, uint m, bool sub) {
     // (the field's surface a smooth one: the geometry it stands for darker by its own gaps and occlusion: 0.77 of
     // the field's brightness on screen at the handover in the mitochondrion, spacefill and cartoon alike: matched
     // by FIELD_ALBEDO's 0.3)
-    field_deposit(F, ci, A, col / float(nvis) * kd * (0.5 + 0.5 * kd) * FIELD_ALBEDO, sub);
+    field_deposit(F, ci, A, col / float(nvis) * kd * (0.5 + 0.5 * kd) * FIELD_ALBEDO, sub, field_class(a.batches, b));
 }
 uint*  field_chg(uint* F)  { return field_pool(F) + F[11] * FIELD_BW; }     // the groups changed: count, (slot, group | out)
-void field_deposit(uint* F, float3 p, float A, float3 col, bool sub) {
+void field_deposit(uint* F, float3 p, float A, float3 col, bool sub, uint cls) {
     float  h = asfloat(F[3]);
     uint3  n = uint3(F[4], F[5], F[6]);
     float3 g = (p - field_lo(F)) / h - 0.5;
@@ -4830,9 +4866,10 @@ void field_deposit(uint* F, float3 p, float A, float3 col, bool sub) {
         uint vi = field_vi(F, c);
         if (vi == 0u) continue;
         float3 w3 = float3((k & 1u) != 0u ? f.x : 1.0 - f.x, (k & 2u) != 0u ? f.y : 1.0 - f.y, (k & 4u) != 0u ? f.z : 1.0 - f.z);
-        uint   q  = uint(round(w3.x * w3.y * w3.z * A * FIELD_FX));   // (the same both ways: taken out exactly as put in)
+        uint   q  = uint(round(w3.x * w3.y * w3.z * A / (h * h) * FIELD_FQ));   // (the same both ways: taken out exactly as put in)
         if (q == 0u) continue;
-        InterlockedAdd(field_pool(F)[vi - 1u], sub ? 0u - q : q);
+        // its class's half (a carry or borrow between the halves undone as exactly: each sum of the present >= 0)
+        InterlockedAdd(field_pool(F)[vi - 1u + (cls >> 1)], (sub ? 0u - q : q) << (16u * (cls & 1u)));
     }
     // the bricks counted (each once) where a sample reads its voxels: a sample at g reads floor(g - 0.5) and the voxel
     // after, its brick that of floor(g) (field_march's), so those of the voxels a voxel past its own either side
@@ -4856,29 +4893,32 @@ void field_deposit(uint* F, float3 p, float A, float3 col, bool sub) {
 }
 // its area, trilinear, at g (voxels: a voxel's centre at its index + 0.5)
 // (cb, ct: a brick the caller has looked up, its table entry: not looked up again)
-float field_area_in(uint* F, uint3 n, float3 g, uint3 cb, uint ct) {
+float4 field_unpack(uint w0, uint w1) { return float4(float(w0 & 0xFFFFu), float(w0 >> 16), float(w1 & 0xFFFFu), float(w1 >> 16)); }
+float4 field_area_in(uint* F, uint3 n, float3 g, uint3 cb, uint ct) {
     float3 gg = g - 0.5;
     int3   i0 = int3(floor(gg));
     float3 f  = gg - float3(i0);
-    float  c[8];
+    float4 c[8];
     uint3  l0 = uint3(i0) & 7u;
     if (all(i0 >= int3(0)) && all(l0 < uint3(7u)) && all(i0 + 1 < int3(n))) {
         // its eight in one brick (two thirds of the samples): one look in the table, then the brick's own
         uint3 b = uint3(i0) >> 3u;
         uint  t = all(b == cb) ? ct : field_tab(F)[field_bi(F, b)];
-        if (t == 0u) return 0.0;
-        uint* pb = field_pool(F) + (t - 1u) * FIELD_BW + l0.x + 8u * (l0.y + 8u * l0.z);
-        [ForceUnroll] for (uint k = 0u; k < 8u; ++k)
-            c[k] = max(float(asint(pb[(k & 1u) + 8u * ((k >> 1) & 1u) + 64u * (k >> 2)])), 0.0);   // (signed: none below 0)
+        if (t == 0u) return float4(0.0);
+        uint* pb = field_pool(F) + (t - 1u) * FIELD_BW + 2u * (l0.x + 8u * (l0.y + 8u * l0.z));
+        [ForceUnroll] for (uint k = 0u; k < 8u; ++k) {
+            uint o = 2u * ((k & 1u) + 8u * ((k >> 1) & 1u) + 64u * (k >> 2));
+            c[k] = field_unpack(pb[o], pb[o + 1u]);
+        }
     } else {
         [ForceUnroll] for (uint k = 0u; k < 8u; ++k) {
             uint vi = field_vi(F, i0 + int3(int(k & 1u), int((k >> 1) & 1u), int(k >> 2)));
-            c[k] = vi == 0u ? 0.0 : max(float(asint(field_pool(F)[vi - 1u])), 0.0);     // (signed: none below 0)
+            c[k] = vi == 0u ? float4(0.0) : field_unpack(field_pool(F)[vi - 1u], field_pool(F)[vi]);
         }
     }
     return lerp(lerp(lerp(c[0], c[1], f.x), lerp(c[2], c[3], f.x), f.y), lerp(lerp(c[4], c[5], f.x), lerp(c[6], c[7], f.x), f.y), f.z);
 }
-float field_area(uint* F, uint3 n, float3 g) { return field_area_in(F, n, g, uint3(0xFFFFFFFFu), 0u); }
+float4 field_area(uint* F, uint3 n, float3 g) { return field_area_in(F, n, g, uint3(0xFFFFFFFFu), 0u); }
 void field_march(Args a, ViewData v, Lists L, bool occ, uint gi, uint g0) {
     uint*  F  = L.field;
     uint   P  = a.width * a.height;
@@ -4886,8 +4926,9 @@ void field_march(Args a, ViewData v, Lists L, bool occ, uint gi, uint g0) {
     float  h  = asfloat(F[3]);
     uint3  n  = uint3(F[4], F[5], F[6]), nb = uint3(F[8], F[9], F[10]);
     float3 hi = lo + float3(n) * h;
-    float  kmu = 1.0 / (FIELD_FX * h * h * h);              // a voxel's area sum to its extinction coefficient
-    float2 fb  = field_band(F, v);
+    float  kmu = 1.0 / (FIELD_FQ * h);                      // a voxel's sum to its extinction coefficient
+    float2 fb[4];
+    [ForceUnroll] for (uint c = 0u; c < 4u; ++c) fb[c] = field_band(F, v, c);
     for (uint tl = g0; tl < L.splat_tx * L.splat_ty; tl += 65535u) {
         uint2 tc = uint2(tl % L.splat_tx, tl / L.splat_tx);
         uint2 px = tc * SPLAT_TILE + uint2(gi & 15u, gi >> 4);
@@ -4911,9 +4952,17 @@ void field_march(Args a, ViewData v, Lists L, bool occ, uint gi, uint g0) {
         // across the band the field covers a pixel from where the band's weight reaches the pixel's threshold on, whole:
         // a fixed pattern (interleaved gradient noise, the same every frame), opaque where it is, as beyond the band
         // (not translucent all over: the march stops at the membrane, its depth an occluder)
-        if (fb.x > 0.0 && zdd > 0.0) {
+        // (a class's own band: where each begins, the march from the nearest; a class of none (F[28 + c] 0) none)
+        float4 ts = float4(-3.0e38);
+        {
             float r = frac(52.9829189 * frac(dot(float2(px), float2(0.06711056, 0.00583715))));
-            t = max(t, ((r - fb.y) / fb.x - zd0) / zdd);
+            float tm = 3.0e38;
+            [ForceUnroll] for (uint c = 0u; c < 4u; ++c) {
+                if (F[28u + c] == 0u) { ts[c] = 3.0e38; continue; }
+                if (fb[c].x > 0.0 && zdd > 0.0) ts[c] = ((r - fb[c].y) / fb[c].x - zd0) / zdd;
+                tm = min(tm, ts[c]);
+            }
+            if (tm < 3.0e38) t = max(t, tm);
         }
         float  T = 1.0, dmid = 0.0, dfirst = 0.0, docc = 0.0;
         float3 C = float3(0.0), N = float3(0.0), gn = float3(0.0);
@@ -4951,7 +5000,8 @@ void field_march(Args a, ViewData v, Lists L, bool occ, uint gi, uint g0) {
             }
             cb = bc; ct = tb;
             }
-            float  mu  = field_area_in(F, n, g, cb, ct) * kmu;
+            float4 on  = float4(t >= ts.x ? 1.0 : 0.0, t >= ts.y ? 1.0 : 0.0, t >= ts.z ? 1.0 : 0.0, t >= ts.w ? 1.0 : 0.0);
+            float  mu  = dot(field_area_in(F, n, g, cb, ct), on) * kmu;
             if (mu > 0.0) {
                 float al = 1.0 - exp(-mu * st);
                 if (al >= 1.0 / 1024.0) {
@@ -4990,9 +5040,12 @@ void field_march(Args a, ViewData v, Lists L, bool occ, uint gi, uint g0) {
                 // its normal once, where it is half opaque (else where it began): the area's gradient, against it, by
                 // central differences a voxel apart of the trilinear (continuous across the voxels' faces, where the
                 // trilinear's own derivative steps: blocks)
-                float3 gr = float3(field_area(F, n, gn + float3(1, 0, 0)) - field_area(F, n, gn - float3(1, 0, 0)),
-                                   field_area(F, n, gn + float3(0, 1, 0)) - field_area(F, n, gn - float3(0, 1, 0)),
-                                   field_area(F, n, gn + float3(0, 0, 1)) - field_area(F, n, gn - float3(0, 0, 1)));
+                // (the classes shown there: those begun by gn's t)
+                float  tg = dot(gn * h + lo - ow, dw);
+                float4 on = float4(tg >= ts.x ? 1.0 : 0.0, tg >= ts.y ? 1.0 : 0.0, tg >= ts.z ? 1.0 : 0.0, tg >= ts.w ? 1.0 : 0.0);
+                float3 gr = float3(dot(field_area(F, n, gn + float3(1, 0, 0)) - field_area(F, n, gn - float3(1, 0, 0)), on),
+                                   dot(field_area(F, n, gn + float3(0, 1, 0)) - field_area(F, n, gn - float3(0, 1, 0)), on),
+                                   dot(field_area(F, n, gn + float3(0, 0, 1)) - field_area(F, n, gn - float3(0, 0, 1)), on));
                 N = dot(gr, gr) > 0.0 ? normalize(mulv(M(v, view), -gr)) : -rr.d;
                 C = field_color(F, gn) * al;                            // (its colour there, its cells')
             }

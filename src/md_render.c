@@ -1449,7 +1449,7 @@ static bool copies_composed(const md_render_batch_t* b) {
    many instances and no copies (a template's molecules), its instances in an order near in space (each group's
    bound small) */
 #define INST_GROUP 64u
-#define FIELD_BW (512u + 32u)     /* PROTOTYPE: a field brick's words (md_render.slang's FIELD_BW) */
+#define FIELD_BW (1024u + 32u)     /* PROTOTYPE: a field brick's words (md_render.slang's FIELD_BW) */
 static bool inst_grouped(const md_render_batch_t* b) {
     return !copy_n(b) && mol_count(b) >= 2u * INST_GROUP;
 }
@@ -3507,10 +3507,19 @@ static bool agg_run(md_gpu_stream_t s, md_render_view_t v) {
         const float fpx = fp ? (float)atof(fp) : 0.0f;
         const char* fbe = getenv("MDR_FIELD_BAND");
         const float fband = fbe ? (float)atof(fbe) : 1.25f;     /* the handover band: from a voxel fband x MDR_FIELD_PX across */
-        uint32_t hw[6] = { v->field_vox, 0u, v->field_groups, 0u, 0u, v->field_tab };     /* (header words 11..16) */
+        /* the size classes' (md_render.slang's FIELD_FQ): a molecule handed over where it is MDR_FIELD_MOL_PX pixels
+           across (0: off, the voxel's), a voxel then MDR_FIELD_VMAX pixels at most (MDR_FIELD_PX: none earlier than
+           the voxel's; more hands the small ones over sooner, a translucent haze the march steps through: 38 to 49 ms
+           of the mitochondrion whole at 6 pixels and twice MDR_FIELD_PX) */
+        const char* fmp = getenv("MDR_FIELD_MOL_PX");
+        const char* fvm = getenv("MDR_FIELD_VMAX");
+        const float molpx = fmp ? (float)atof(fmp) : 0.0f, vmax = fvm ? (float)atof(fvm) : fpx;
+        uint32_t hw[11] = { v->field_vox, 0u, v->field_groups, 0u, 0u, v->field_tab, 0u, 0u, 0u, 0u, 0u };     /* (header words 11..21) */
         memcpy(&hw[3], &fpx, 4u);
         memcpy(&hw[4], &fband, 4u);
-        if (!md_gpu_memset(s, v->field_mem, 0, v->field_cap) || !md_gpu_upload(s, v->field_mem + 44u, hw, 24u)) return false;
+        memcpy(&hw[9], &molpx, 4u);
+        memcpy(&hw[10], &vmax, 4u);
+        if (!md_gpu_memset(s, v->field_mem, 0, v->field_cap) || !md_gpu_upload(s, v->field_mem + 44u, hw, 44u)) return false;
         a.mode = 5;
         if (!md_gpu_launch(s, v->r->k_agg_stats, md_gpu_grid(1, 1, 1), &a, sizeof(a))) return false;
         const uint32_t gm = (v->total_mol_work + 63u) / 64u, gt = (v->field_tab + 63u) / 64u;
