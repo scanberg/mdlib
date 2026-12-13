@@ -976,9 +976,14 @@ typedef struct md_render_mol_rep_t {
            cartoon (the update's axes), of half width and half thickness (the
            edges rounded: a stadium); 0: md_gl's, 1 and 0.1 */
         struct { float half_width; float half_thickness; } ribbons;
-        /* profile: md_render_mol_cartoon_profile's output; 0: a coil tube
-           throughout. A nucleic acid's band is 2 (1.6 + band_radius) wide
-           and 2 band_radius thick; ring_radius rounds the rings and is
+        /* profile: md_render_mol_cartoon_profile's output; 0: the round
+           tube throughout (no secondary structure to show: Molecular
+           Nodes' tube, a sphere of tube_radius swept along the backbone;
+           0: 1.5 A). tube: {start, end} in pixels per Angstrom, nearer
+           than lod, across which a profiled backbone hands over to that
+           tube, by THIN (its structure no longer readable); {0, 0}: none.
+           A nucleic acid's band is 2 (1.6 + band_radius) wide and 2
+           band_radius thick; ring_radius rounds the rings and is
            that of the sticks (half their thickness). 0: md_gl's, 0.25 and
            0.2. ring_plate: the rings' plate within their rims, a fraction
            of ring_radius (md_render_polygon_style_t plate; 1: flat); 0:
@@ -1005,6 +1010,8 @@ typedef struct md_render_mol_rep_t {
             bool  split_heads;
             float lod[2];
             float lod_coarse[2];
+            float tube[2];
+            float tube_radius;
         } cartoon;
     } params;
 
@@ -1110,6 +1117,7 @@ enum {
                                            cartoon's lod band */
     MD_RENDER_MOL_PART_BACKBONE_FAR = MD_RENDER_MOL_PART_LIPID_FAR + 2,
                                         /* the protein backbone's spheres past the cartoon's lod band */
+    MD_RENDER_MOL_PART_BACKBONE_TUBE,   /* its round tube past the cartoon's tube band */
     /* | a capsule part: its second halves across the periodic boundary (in a
        periodic cell every capsule part but the gaps is between the points'
        nearest images, drawn whole or in halves by two batches: the part
