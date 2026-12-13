@@ -4511,7 +4511,9 @@ static uint32_t emit_batches(const md_render_mol_topo_t* topo, md_gpu_addr_t dyn
         /* Farther (lod_coarse): all of it to the topology's level of detail, as spacefill's, by THIN: what has a far
            band of its own (the lipid tubes, to their spheres) keeps it, nearer */
         const float* lc = rep->params.cartoon.lod_coarse;
-        if (lc[0] > lc[1] && lc[1] > 0.0f && topo->lod_levels && !(rep->fade.mode && rep->fade.out[0] > 0.0f)) {
+        /* (none where the cartoon draws nothing nearer: a molecule of no backbone, lipid nor nucleic acid, as an ion's
+           template is, is not shown far either) */
+        if (n > 0 && lc[0] > lc[1] && lc[1] > 0.0f && topo->lod_levels && !(rep->fade.mode && rep->fade.out[0] > 0.0f)) {
             const float* lf = rep->params.cartoon.lod;
             float band[2] = { lc[0], lc[1] };
             if (lf[0] > lf[1] && lf[1] > 0.0f && band[0] > lf[1]) band[0] = lf[1];    /* (beyond the tubes' band) */
