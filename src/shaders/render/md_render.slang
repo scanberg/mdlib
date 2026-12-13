@@ -4727,6 +4727,7 @@ uint*  field_pool(uint* F) { return F + 32u + 3u * ((F[16] + 3u) & ~3u); }
 // 0 where a voxel is MDR_FIELD_BAND (F[15]) times MDR_FIELD_PX (F[14]) pixels across, 1 where it is MDR_FIELD_PX. Across
 // it the field fades in by t and the grouped batches' atoms drop out where their hash is under t (THIN): each atom at
 // a depth of its own, the same at every raster (fade_bands' expression, md_render.c)
+static const float FIELD_ALBEDO = 0.3;           // the field's colour against its instances' (field_inst_deposit)
 static const float FIELD_FADE_MARK = -1.0e30;     // (fade_out_a of a batch the field's band is for: md_render.c)
 float2 field_band(uint* F, ViewData v) {
     float h = asfloat(F[3]), fpx = asfloat(F[14]), bf = max(asfloat(F[15]), 1.0001);
@@ -4812,7 +4813,9 @@ void field_inst_deposit(Args a, Batch b, uint slot, uint m, bool sub) {
     float3 a0 = T.c0.xyz * hl.x, a1 = T.c1.xyz * hl.y, a2 = T.c2.xyz * hl.z;
     float  A  = min(2.0 * (length(cross(a0, a1)) + length(cross(a1, a2)) + length(cross(a0, a2))), sph) * float(nvis) * 0.25;
     float kd = 2.0 * (1.0 + cc + cc * cc) / (3.0 * (1.0 + cc));
-    field_deposit(F, ci, A, col / float(nvis) * kd * (0.5 + 0.5 * kd), sub);
+    // (the field's surface a smooth one: the geometry it stands for darker by its own gaps and occlusion, 0.77 on
+    // screen at the handover in the mitochondrion, spacefill and cartoon alike: about 0.6 in linear light)
+    field_deposit(F, ci, A, col / float(nvis) * kd * (0.5 + 0.5 * kd) * FIELD_ALBEDO, sub);
 }
 uint*  field_chg(uint* F)  { return field_pool(F) + F[11] * FIELD_BW; }     // the groups changed: count, (slot, group | out)
 void field_deposit(uint* F, float3 p, float A, float3 col, bool sub) {
