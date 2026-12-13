@@ -14,7 +14,7 @@ typedef struct pc_args_t {
     md_gpu_uint4  dims;
     md_gpu_uint4  bits;
     md_gpu_float4 pad;
-    md_gpu_addr_t codes, weights, group_weights, sum, field, src, dst, kern, meta;
+    md_gpu_addr_t codes, weights, group_weights, sum, field, src, dst, kern, meta, chan;
     md_gpu_storage_tex_t tex;
     uint32_t beg, end, width, rows;
     float    wmax;
@@ -45,6 +45,7 @@ struct md_point_cloud_field_t {
     md_gpu_addr_t     sum;              // the counts, the fixed point sums, then the floats of a pass
     md_gpu_addr_t     tmp;              // the smoothing's other
     md_gpu_addr_t     acc;              // the passes of a deposit, each sigma's, added
+    md_gpu_addr_t     chan;             // the channels, RGBA32F a voxel: what the texture is written from
     md_gpu_addr_t     kern, meta, gw;
     md_gpu_kernel_t   k_count, k_max, k_scale, k_deposit, k_convert, k_smooth, k_smooth_z, k_smooth_xy, k_accumulate, k_store;
 };
@@ -141,6 +142,7 @@ static pc_args_t field_args(const md_point_cloud_field_t* f) {
     a.meta = f->meta;
     a.group_weights = f->gw;
     a.tex = md_gpu_texture_storage(f->tex, 0);
+    a.chan = f->chan;
     return a;
 }
 
@@ -161,6 +163,12 @@ md_point_cloud_field_t* md_point_cloud_field_create(md_gpu_stream_t stream, cons
     md_memset(f, 0, sizeof(*f));
     f->stream = stream;
     f->desc = *desc;
+    if (f->desc.format == MD_GPU_FORMAT_INVALID) f->desc.format = MD_GPU_FORMAT_RGBA32_FLOAT;
+    if (f->desc.format != MD_GPU_FORMAT_RGBA32_FLOAT && f->desc.format != MD_GPU_FORMAT_RGBA16_FLOAT) {
+        MD_LOG_ERROR("md_point_cloud_field_create: a field's texture is RGBA32F or RGBA16F");
+        md_free(md_get_heap_allocator(), f, sizeof(*f));
+        return NULL;
+    }
     md_gpu_device_t dev = md_gpu_stream_device(stream);
     md_gpu_kernel_desc_t kd;
     kd = md_shader_md_point_cloud_pc_count_kernel();      f->k_count      = md_gpu_kernel_create(dev, &kd);
@@ -177,12 +185,13 @@ md_point_cloud_field_t* md_point_cloud_field_create(md_gpu_stream_t stream, cons
     f->sum  = md_gpu_malloc(stream, MD_GPU_MEM_DEVICE, nv * sizeof(float)).gpu;
     f->tmp  = md_gpu_malloc(stream, MD_GPU_MEM_DEVICE, nv * sizeof(float)).gpu;
     f->acc  = md_gpu_malloc(stream, MD_GPU_MEM_DEVICE, nv * sizeof(float)).gpu;
+    f->chan = md_gpu_malloc(stream, MD_GPU_MEM_DEVICE, nv * 4 * sizeof(float)).gpu;
     f->kern = md_gpu_malloc(stream, MD_GPU_MEM_DEVICE, KERN_CAP * sizeof(float)).gpu;
     f->meta = md_gpu_malloc(stream, MD_GPU_MEM_DEVICE, 16).gpu;
     f->gw   = md_gpu_malloc(stream, MD_GPU_MEM_DEVICE, MD_POINT_CLOUD_MAX_GROUPS * sizeof(float)).gpu;
     md_gpu_texture_desc_t td = {0};
     td.type = MD_GPU_TEX_3D;
-    td.format = MD_GPU_FORMAT_RGBA32_FLOAT;
+    td.format = f->desc.format;
     td.usage = MD_GPU_TEX_STORAGE | MD_GPU_TEX_SAMPLED;
     td.width = desc->dims[0];
     td.height = desc->dims[1];
@@ -190,7 +199,7 @@ md_point_cloud_field_t* md_point_cloud_field_create(md_gpu_stream_t stream, cons
     td.label = "md_point_cloud field";
     f->tex = md_gpu_texture_create(stream, &td);
     if (!f->k_count || !f->k_max || !f->k_scale || !f->k_deposit || !f->k_convert || !f->k_smooth || !f->k_smooth_z ||
-        !f->k_smooth_xy || !f->k_accumulate || !f->k_store || !f->sum || !f->tmp || !f->acc || !f->kern || !f->meta || !f->gw || !f->tex) {
+        !f->k_smooth_xy || !f->k_accumulate || !f->k_store || !f->sum || !f->tmp || !f->acc || !f->chan || !f->kern || !f->meta || !f->gw || !f->tex) {
         MD_LOG_ERROR("md_point_cloud_field_create: a field of %u x %u x %u voxels could not be made: %s", desc->dims[0], desc->dims[1],
                      desc->dims[2], md_gpu_last_error());
         md_point_cloud_field_destroy(f);
@@ -204,10 +213,24 @@ void md_point_cloud_field_destroy(md_point_cloud_field_t* f) {
     if (!f) return;
     md_gpu_kernel_t ks[] = {f->k_count, f->k_max, f->k_scale, f->k_deposit, f->k_convert, f->k_smooth, f->k_smooth_z, f->k_smooth_xy, f->k_accumulate, f->k_store};
     for (size_t i = 0; i < MD_COUNTOF(ks); ++i) if (ks[i]) md_gpu_kernel_destroy(ks[i]);
-    md_gpu_addr_t bs[] = {f->sum, f->tmp, f->acc, f->kern, f->meta, f->gw};
+    md_gpu_addr_t bs[] = {f->sum, f->tmp, f->acc, f->chan, f->kern, f->meta, f->gw};
     for (size_t i = 0; i < MD_COUNTOF(bs); ++i) if (bs[i]) md_gpu_free(f->stream, bs[i]);
     if (f->tex) md_gpu_texture_destroy(f->tex);
     md_free(md_get_heap_allocator(), f, sizeof(*f));
+}
+
+bool md_point_cloud_field_read(md_point_cloud_field_t* f, md_gpu_stream_t s, float* rgba) {
+    if (!f || !s || !rgba) return false;
+    const size_t size = field_voxels(f) * 4 * sizeof(float);
+    md_gpu_mem_t rb = md_gpu_malloc(s, MD_GPU_MEM_HOST_READ, size);
+    if (!rb.cpu) return false;
+    const bool ok = md_gpu_copy(s, rb.gpu, f->chan, size);
+    if (ok) {
+        md_gpu_stream_sync(s);
+        md_memcpy(rgba, rb.cpu, size);
+    }
+    md_gpu_free(s, rb.gpu);
+    return ok;
 }
 
 md_gpu_texture_t md_point_cloud_field_texture(const md_point_cloud_field_t* f) {

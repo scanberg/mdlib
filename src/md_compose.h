@@ -189,6 +189,12 @@ typedef struct md_compose_volume_t {
                                       the opacity of a slab 1/150 of the box thick  */
     float    transfer_range[2];    /* the field's values at its first and last texel */
 
+    /* The steps along a ray through it: per voxel of its field (the most of the
+       volumes it passes through is taken); 0: two where it emits, one where it
+       has isosurfaces alone. Each pixel's steps are jittered, the jitter another
+       each frame: fewer steps are noise an average of frames removes, not bands */
+    float    steps_per_voxel;
+
     /* Isosurfaces */
     uint32_t iso_count;
     float    iso_values[MD_COMPOSE_MAX_ISO];

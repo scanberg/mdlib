@@ -1450,16 +1450,17 @@ void compose_body<let RICH : bool>(uint3 tid) {
         if (vr[v].x < vr[v].y) {
             t_beg = min(t_beg, vr[v].x);
             t_end = max(t_end, vr[v].y);
-            rate  = max(rate, length(vd[v] * vrec(a, v, 6u).xyz));     // voxels per unit of t
+            rate  = max(rate, length(vd[v] * vrec(a, v, 6u).xyz) * vrec(a, v, 38u).y);   // steps per unit of t
             emits = emits || vrec(a, v, 6u).w >= 0.5;
         }
     }
     if (t_beg < t_end && rate > 0.0) {
-        // A step a voxel of the finest volume, two where one emits (as viamd's fast isosurfaces and its DVR). The
-        // steps' samples are jittered by a pixel's hash, each one both where the crossings since the one before end
-        // and the emission's: a fetch a step. Step s: (tb - dt, tb], its sample at tb = t_beg + dt (s + jit); the
-        // emission's samples are the n before t_end.
-        uint   n   = min(uint(ceil((t_end - t_beg) * rate * (emits ? 2.0 : 1.0))), MAX_STEPS);
+        // Steps of the volume asking the most per unit of t (its steps per voxel; by default two a voxel where it
+        // emits, one where it has isosurfaces alone, as viamd's DVR and its fast isosurfaces). The steps' samples are
+        // jittered by a pixel's hash, each one both where the crossings since the one before end and the emission's:
+        // a fetch a step. Step s: (tb - dt, tb], its sample at tb = t_beg + dt (s + jit); the emission's samples are
+        // the n before t_end.
+        uint   n   = min(uint(ceil((t_end - t_beg) * rate)), MAX_STEPS);
         n = max(n, 1u);
         float  dt  = (t_end - t_beg) / float(n);
         float  jit = float(hash_u(p * 0x9E3779B9u ^ hash_u(a.frame)) >> 8) / 16777216.0;

@@ -360,7 +360,8 @@ bool md_compose(md_gpu_stream_t s, md_compose_ctx_t c, md_render_view_t view, co
                 share = u;
             }
         }
-        r[38] = f4((float)share, 0.0f, 0.0f, 0.0f);
+        const float spv = vol->steps_per_voxel > 0.0f ? vol->steps_per_voxel : (vol->transfer ? 2.0f : 1.0f);
+        r[38] = f4((float)share, spv, 0.0f, 0.0f);
         a.vf[v] = md_gpu_texture_sampled(vol->field);
         if (vol->transfer)     a.vt[v] = md_gpu_texture_sampled(vol->transfer);
         if (cvol)              a.vc[v] = md_gpu_texture_sampled(vol->color_volume);

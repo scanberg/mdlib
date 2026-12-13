@@ -18,7 +18,7 @@
 //   pc_smooth_z    the same along d2, a stretch of a line at a time in groupshared memory (radius up to SMOOTH_RMAX)
 //   pc_smooth_xy   the same along d0 or d1, a stretch along it of 32 neighbouring d2 lines at a time
 //   pc_accumulate  dst += src
-//   pc_store       src (or 0 without one) into a channel of the texture
+//   pc_store       src (or 0 without one) into a channel of the channels, the texture written from them
 
 #include "../md_gpu.slang"
 
@@ -37,6 +37,7 @@ struct Args {
     float*  dst;
     float*  kern;           // the smoothing's weights, 2 radius + 1
     uint*   meta;           // [0] the most points of a cell, [1] the scale (float bits)
+    float4* chan;           // [dims] the channels, RGBA a voxel: what the texture is written from
     DescriptorHandle<RWTexture3D<float4>> tex;
     uint    beg, end;       // the points codes[beg, end)
     uint    width;          // threads along x of a launch: thread (x, y) is item y width + x
@@ -249,7 +250,10 @@ void pc_store(uint3 tid : SV_DispatchThreadID) {
     if (v >= num_voxels(a)) return;
     // Index (d0, d1, d2) is texel (d2, d1, d0)
     uint3 t = uint3(v % a.dims.z, (v / a.dims.z) % a.dims.y, v / (a.dims.z * a.dims.y));
-    float4 texel = a.tex[t];
-    texel[a.channel] = a.src != nullptr ? a.src[v] : 0.0;
-    a.tex[t] = texel;
+    // The channel into its buffer, the voxel's texel written whole from it (the texture never read: it may be
+    // RGBA16F, which a read of a storage texture without its format need not support)
+    float4 c = a.chan[v];
+    c[a.channel] = a.src != nullptr ? a.src[v] : 0.0;
+    a.chan[v] = c;
+    a.tex[t] = c;
 }
