@@ -46,7 +46,7 @@ struct Args {
     DescriptorHandle<Texture2D<float2>>   normal;   // view space, octahedral
     float4* vols;               // the volumes' records, VOL_STRIDE float4 each (md_compose.c's vol_record)
     uint   vol_count;
-    uint   frame;               // seeds the emission's jitter
+    uint   frame;               // the steps' jitter's: another each frame (a running count)
     DescriptorHandle<Texture3D<float4>>   vf0, vf1, vf2, vf3;   // the volumes' fields: one channel, or several mixed (record 37)
     DescriptorHandle<Texture2D<float4>>   vt0, vt1, vt2, vt3;   // and transfer functions
     DescriptorHandle<SamplerState>        trilinear;            // clamp to edge
@@ -1463,7 +1463,11 @@ void compose_body<let RICH : bool>(uint3 tid) {
         uint   n   = min(uint(ceil((t_end - t_beg) * rate)), MAX_STEPS);
         n = max(n, 1u);
         float  dt  = (t_end - t_beg) / float(n);
-        float  jit = float(hash_u(p * 0x9E3779B9u ^ hash_u(a.frame)) >> 8) / 16777216.0;
+        // The steps' phase: interleaved gradient noise across the pixels (neighbours' phases spread apart, finer than a
+        // hash's), moved on by the golden ratio's fraction each frame (any run of frames stratified: n of them cover
+        // the phase about as evenly as n strata, where n independent draws converge as their square root)
+        float  ign = frac(52.9829189 * frac(dot(float2(q) + 0.5, float2(0.06711056, 0.00583715))));
+        float  jit = frac(ign + 0.61803398875 * float(a.frame & 0xFFFFu));
         float  fprev[MAX_VOL];
         uint   inside[MAX_VOL];
         uint   state = 0u;          // bit v: volume v entered; bit 8 + v: left

@@ -281,7 +281,9 @@ typedef struct md_compose_desc_t {
     uint32_t             volume_count;     /* at most MD_COMPOSE_MAX_VOLUMES        */
     const md_compose_slice_t*  slices;     /* read at the call                      */
     uint32_t             slice_count;      /* at most MD_COMPOSE_MAX_SLICES         */
-    uint32_t             frame;            /* seeds the emission's jitter           */
+    uint32_t             frame;            /* the volumes' steps' jitter: a running
+                                              count, another each frame, so that
+                                              consecutive frames are stratified     */
     float                jitter[2];        /* the raster's subpixel offset, pixels,
                                               x right and y down (md_render_status_t.
                                               jitter): each pixel's ray is through
