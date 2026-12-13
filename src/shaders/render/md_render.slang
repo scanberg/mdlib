@@ -4813,8 +4813,9 @@ void field_inst_deposit(Args a, Batch b, uint slot, uint m, bool sub) {
     float3 a0 = T.c0.xyz * hl.x, a1 = T.c1.xyz * hl.y, a2 = T.c2.xyz * hl.z;
     float  A  = min(2.0 * (length(cross(a0, a1)) + length(cross(a1, a2)) + length(cross(a0, a2))), sph) * float(nvis) * 0.25;
     float kd = 2.0 * (1.0 + cc + cc * cc) / (3.0 * (1.0 + cc));
-    // (the field's surface a smooth one: the geometry it stands for darker by its own gaps and occlusion, 0.77 on
-    // screen at the handover in the mitochondrion, spacefill and cartoon alike: about 0.6 in linear light)
+    // (the field's surface a smooth one: the geometry it stands for darker by its own gaps and occlusion: 0.77 of
+    // the field's brightness on screen at the handover in the mitochondrion, spacefill and cartoon alike: matched
+    // by FIELD_ALBEDO's 0.3)
     field_deposit(F, ci, A, col / float(nvis) * kd * (0.5 + 0.5 * kd) * FIELD_ALBEDO, sub);
 }
 uint*  field_chg(uint* F)  { return field_pool(F) + F[11] * FIELD_BW; }     // the groups changed: count, (slot, group | out)
