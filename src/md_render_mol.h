@@ -984,12 +984,26 @@ typedef struct md_render_mol_rep_t {
            of ring_radius (md_render_polygon_style_t plate; 1: flat); 0:
            viamd's, 0.6, a dish. lipid_scale: the lipids' spheres and
            tubes thicker by it (0: 1); split_heads: a head that splits at its
-           phosphate as a sphere for each part, not one */
+           phosphate as a sphere for each part, not one. lod: {start, end}
+           in pixels per Angstrom (as the fade's bands), across which the
+           lipids' round tubes hand over to a sphere at each of their control
+           points (twice the tube's radius, the gaps between them under a
+           pixel there), each part whole, by THIN: tubes are the costliest
+           thing at a few pixels, spheres the cheapest. {0, 0}: tubes
+           throughout. The representation's own `in` stays on the tubes, its
+           `out` goes to the spheres. lod_coarse: {start, end}, farther,
+           across which all of the cartoon hands over to the topology's
+           level of detail (spacefill's spheres, each level's band the one
+           before's halved; their colours rep's lod_color), by THIN: the
+           cartoon's far fallback. {0, 0}: none; not with a fade `out` of the
+           representation's own */
         struct {
             md_gpu_addr_t profile;
             float band_radius, ring_radius, ring_plate;
             float lipid_scale;
             bool  split_heads;
+            float lod[2];
+            float lod_coarse[2];
         } cartoon;
     } params;
 
@@ -1090,6 +1104,9 @@ enum {
                                         /* without bond_orders, its doubles and triples as one stick */
     MD_RENDER_MOL_PART_LOD,             /* + 2 level + 1 for those standing in for no coarser: spacefill's
                                            level of detail (MD_RENDER_MOL_LOD_LEVELS) */
+    MD_RENDER_MOL_PART_LIPID_FAR = MD_RENDER_MOL_PART_LOD + 2 * MD_RENDER_MOL_LOD_LEVELS,
+                                        /* + 0 chains, 1 ring systems: the lipid tubes' spheres past the
+                                           cartoon's lod band */
     /* | a capsule part: its second halves across the periodic boundary (in a
        periodic cell every capsule part but the gaps is between the points'
        nearest images, drawn whole or in halves by two batches: the part

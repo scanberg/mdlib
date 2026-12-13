@@ -115,6 +115,7 @@ static const uint F_FADE_THIN    = 1u << 18;  // ... its elements dropped one by
 static const uint F_FADE         = F_FADE_OUT | F_FADE_IN;
 static const uint F_SPL_AXIS     = 1u << 19;  // SPLINES: spl_axis
 static const uint F_TRI_NORMAL   = 1u << 19;  // TRIANGLES: tri_normal (the spline bit, of another kind)
+static const uint F_SPL_INDEX    = 1u << 19;  // SPHERES: index a SPLINES batch's, its flags masked (the spline bit, of another kind)
 static const uint F_SPL_PROFILE  = 1u << 20;  // SPLINES: spl_profile
 static const uint F_INDEX16      = 1u << 20;  // CAPSULES: a compact index (index_base; the spline bit, of another kind)
 static const uint F_SPL_THROUGH  = 1u << 21;  // SPLINES: through their control points (spline_controls)
@@ -307,6 +308,8 @@ struct BatchData {
                                 // whose instances' order (inst_grid), groups' decisions (agg_data's bits) it takes
     float   res_px;             // its instances so many pixels across residency candidates (cull_roots), 0 none
     uint    attr_span;          // with attr_offset: an instance's attributes past its offset, at most (0: not known)
+    uint    agg_color;          // a lead: the batch whose colours its field deposit takes, slot + 1 (what is drawn where
+                                // the field takes over: a level of detail's coarsest); 0 its own
 };
 static const uint COPY_NONE = 0u, COPY_COPIES = 1u, COPY_TRANSFORMS = 2u;
 // COPY_GROUPS: no copies, its instances in groups of mols_per_copy (64) each culled whole as a copy, by a bound of its
@@ -1010,6 +1013,7 @@ uint point_of(Batch b, uint e, uint k, uint per) {
     uint v = ((b.flags & F_INDEX) == 0u) ? i
            : (b.kind == KIND_CAPSULES && (b.flags & F_INDEX16) != 0u) ? compact_point(b, e, k)
            : b.index[gated(b, F_INDEX, i)];
+    if (b.kind == KIND_SPHERES && (b.flags & F_SPL_INDEX) != 0u) v &= 0x3FFFFFFFu;    // (SPLINE_POINT)
     return ((b.flags & F_INDEX_MAP) != 0u) ? b.index_map[gated(b, F_INDEX_MAP, v)] : v;
 }
 
@@ -1719,7 +1723,7 @@ uint spl_pack_nb(uint e, uint em, uint emm, uint em3, uint ep, uint epp, uint ep
 bool spl_strided(ViewData v, Batch b) { return v.spl_stride_px > 0.0 && b.kind == KIND_SPLINES; }
 // The cluster of element e (cluster_range's inverse)
 uint cluster_of(Batch b, uint e) {
-    if ((b.flags & F_CLUSTERS) == 0u) return e / 64u;
+    if ((b.flags & F_CLUSTERS) == 0u) return e / implicit_cluster(b);
     uint o = b.cluster_offset[0];
     uint lo = 0u, hi = max(b.cluster_count, 1u) - 1u;      // the last c with cluster_offset[c] - o <= e
     while (lo < hi) { uint mid = (lo + hi + 1u) >> 1; if (b.cluster_offset[mid] - o <= e) lo = mid; else hi = mid - 1u; }
@@ -3622,14 +3626,17 @@ uint find_batch_cluster(BatchData* batches, uint count, uint i) {
     return lo;
 }
 
+// Without clusters of its own: runs of 64 consecutive elements; a tube's stand-in spheres (F_SPL_INDEX) runs of 8
+// (a template's few a tiny block each: md_render.c's batch_clusters)
+uint implicit_cluster(Batch b) { return b.kind == KIND_SPHERES && (b.flags & F_SPL_INDEX) != 0u ? 8u : 64u; }
 uint2 cluster_range(Batch b, uint c) {
     uint cg = gated(b, F_CLUSTERS, c);
     if ((b.flags & F_CLUSTERS) != 0u) {         // less the first: a tail of another batch's offsets
         uint o = b.cluster_offset[0];
         return uint2(b.cluster_offset[cg] - o, b.cluster_offset[cg + 1u] - o);
     }
-    uint beg = c * 64u;
-    return uint2(beg, min(beg + 64u, b.count));
+    uint ic = implicit_cluster(b), beg = c * ic;
+    return uint2(beg, min(beg + ic, b.count));
 }
 
 // An element in the batch's own space: the visibility test, the state bits and
@@ -4442,7 +4449,7 @@ void agg_stats(uint3 tid : SV_DispatchThreadID, uint3 gid : SV_GroupID, uint gi 
         float2 ab = F != nullptr && F[7] != 0u ? field_band(F, v) : float2(0.0);
         for (uint i = gid.x * 64u + gi; i < v.batch_count; i += 64u) {
             BatchData* p = a.batches + i;
-            if (p->fade_in_a != FIELD_FADE_MARK) continue;
+            if (p->fade_out_a != FIELD_FADE_MARK) continue;
             p->fade_out_a = ab.x;
             p->fade_out_b = ab.y;
         }
@@ -4720,7 +4727,7 @@ uint*  field_pool(uint* F) { return F + 32u + 3u * ((F[16] + 3u) & ~3u); }
 // 0 where a voxel is MDR_FIELD_BAND (F[15]) times MDR_FIELD_PX (F[14]) pixels across, 1 where it is MDR_FIELD_PX. Across
 // it the field fades in by t and the grouped batches' atoms drop out where their hash is under t (THIN): each atom at
 // a depth of its own, the same at every raster (fade_bands' expression, md_render.c)
-static const float FIELD_FADE_MARK = -1.0e30;     // (fade_in_a of a batch the field's band is for: md_render.c)
+static const float FIELD_FADE_MARK = -1.0e30;     // (fade_out_a of a batch the field's band is for: md_render.c)
 float2 field_band(uint* F, ViewData v) {
     float h = asfloat(F[3]), fpx = asfloat(F[14]), bf = max(asfloat(F[15]), 1.0001);
     float vs = length(mulv(M(v, view), float3(1.0, 0.0, 0.0)));
@@ -4773,14 +4780,16 @@ void field_inst_deposit(Args a, Batch b, uint slot, uint m, bool sub) {
     // template's), of four of its points, the same four each time (taken out as put in)
     float3 col = float3(0.0);
     uint   nvis = 0u;
-    Batch  bi = batch_inst(a.batches, slot, m);
-    uint   cnt = max(b.count, 1u), step = cnt / 4u + 1u, h0 = (m * 2654435761u) % cnt;
+    uint   cs = b.p->agg_color != 0u ? b.p->agg_color - 1u : slot;     // (the colours' batch: the same instances)
+    Batch  bc = cs != slot ? batch_at(a.batches, cs) : b;
+    Batch  bi = batch_inst(a.batches, cs, m);
+    uint   cnt = max(bc.count, 1u), step = cnt / 4u + 1u, h0 = (m * 2654435761u) % cnt;
     if (l.x <= h.x) {
         for (uint k = 0u; k < 4u; ++k) {
             uint pi = agg_point(bi, (h0 + k * step) % cnt);
             uint ai = attr_of(bi, pi);
             if (!attr_visible(bi, ai)) continue;
-            float4 f = unpack_rgba8(b.kind == KIND_SPHERES ? sphere_color_packed(bi, pi, ai) : attr_color_packed(bi, ai));
+            float4 f = unpack_rgba8(bc.kind == KIND_SPHERES ? sphere_color_packed(bi, pi, ai) : attr_color_packed(bi, ai));
             col += f.rgb * f.rgb;
             nvis += 1u;
         }

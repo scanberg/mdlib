@@ -22,7 +22,7 @@
 
 /* The bonds' groups are the kinds' three bits (MD_RENDER_MOL_BOND_KIND) */
 _Static_assert(MD_BOND_FLAG_KIND_MASK == (MD_RENDER_MOL_BOND_KIND_COUNT - 1) << 5, "md_bond_kind_t is no longer bits 5-7");
-_Static_assert(MD_RENDER_MOL_PART_LOD + 2 * MD_RENDER_MOL_LOD_LEVELS <= MD_RENDER_MOL_PART_HALF, "the parts run into PART_HALF");
+_Static_assert(MD_RENDER_MOL_PART_LIPID_FAR + 2 <= MD_RENDER_MOL_PART_HALF, "the parts run into PART_HALF");
 #define COVALENT MD_RENDER_MOL_BOND_KIND(MD_BOND_KIND_COVALENT)
 
 /* md_gl's BOND DASHES, and the ionic and halogen bonds between them */
@@ -4001,6 +4001,60 @@ static void put(md_render_batch_t* out, uint32_t cap, uint32_t* n, const md_rend
     (*n)++;
 }
 
+/* The topology's level of detail (its spheres, coarser level by level), each level thinning in across its band, the
+   first `lod`, each next the one before's halved: spacefill's, and the cartoon's far away. `fade` the representation's
+   (its `out` on the spheres that stand in for no coarser ones) */
+static void put_lod_levels(md_render_batch_t* out, uint32_t cap, uint32_t* n, const md_render_batch_t* base, const md_render_mol_topo_t* topo,
+                           const md_render_mol_rep_t* rep, md_gpu_addr_t dynamic, const float lod[2], float sphere_scale, const md_render_fade_t* fade) {
+    float band[2] = { lod[0], lod[1] };
+    for (uint32_t j = 0; j < topo->lod_levels; ++j) {
+        /* level j: its band the one before's halved; first its points that the next level's stand in for,
+           keyed by them, thinning out across the next band (each by its own across this one), then the rest,
+           the representation's `out` on them */
+        const uint32_t keyed = topo->lod_keyed[j], kc = topo->lod_keyed_clusters[j];
+        md_render_batch_t bl = *base;
+        bl.kind  = MD_RENDER_SPHERES;
+        bl.id    = topo->lod_residue + (md_gpu_addr_t)topo->lod_first[j] * 4u;
+        if (topo->packed_points) {             /* its radii apart, after the others' places */
+            bl.points.radius         = dynamic + dyn_of(topo).pk_w - (md_gpu_addr_t)(topo->point_count + topo->derived_count) * 4u;
+            bl.points.radius_stride  = 4;
+            bl.points.radius_by_attr = 0;
+        }
+        move_points(&bl.points, topo->point_count + topo->derived_count + topo->lod_first[j]);
+        if (rep->lod_color && rep->color.mode == MD_RENDER_COLOR_POINTS)   /* their atoms' mean (md_render_mol_lod_colors) */
+            bl.points.point_color = rep->lod_color + (md_gpu_addr_t)topo->lod_first[j] * 4u;
+        bl.points.radius_table       = 0;      /* w: the sphere's radius */
+        bl.points.radius_table_count = 0;
+        bl.cluster_offset = topo->lod_cluster_offset[j];
+        bl.style.spheres.radius_scale = sphere_scale;
+        bl.fade = *fade;
+        bl.fade.mode = MD_RENDER_FADE_THIN;
+        memcpy(bl.fade.in, band, sizeof(bl.fade.in));
+        if (keyed) {
+            md_render_batch_t bk = bl;
+            bk.key   = (rep->key << 8) | (MD_RENDER_MOL_PART_LOD + 2u * j);
+            bk.count = keyed;
+            bk.cluster_count = kc;
+            bk.fade.out[0] = 0.5f * band[0];
+            bk.fade.out[1] = 0.5f * band[1];
+            bk.fade.key = topo->lod_key[j + 1];
+            put(out, cap, n, &bk);
+        }
+        if (topo->lod_count[j] > keyed) {
+            md_render_batch_t br = bl;
+            br.key   = (rep->key << 8) | (MD_RENDER_MOL_PART_LOD + 2u * j + 1u);
+            br.count = topo->lod_count[j] - keyed;
+            br.id   += (md_gpu_addr_t)keyed * 4u;
+            move_points(&br.points, keyed);
+            br.cluster_offset += (md_gpu_addr_t)kc * 4u;
+            br.cluster_count   = topo->lod_cluster_count[j] - kc;
+            put(out, cap, n, &br);
+        }
+        band[0] *= 0.5f;
+        band[1] *= 0.5f;
+    }
+}
+
 /* md_gl's chain gaps: the radius relative to the coil (the cartoon's) or to
    the sticks (the links'), dashes and gaps relative to the radius */
 #define CHAIN_GAP_RADIUS_TRACE 0.7f
@@ -4357,11 +4411,36 @@ static uint32_t emit_batches(const md_render_mol_topo_t* topo, md_gpu_addr_t dyn
                 put(out, cap, &n, &b);
             }
             const float radius[3] = { LIPID_TAIL_RADIUS, SKELETON_RADIUS, 0.0f };
+            const float* lod = rep->params.cartoon.lod;
+            const bool   far = lod[0] > lod[1] && lod[1] > 0.0f;
             uint32_t first_t = 0;
             for (uint32_t k = 0; k < LIPID_TUBES; ++k) {
                 const uint32_t cnt = topo->lipid_tube_count[k];
+                if (cnt && far && k != LIPID_TUBE_SLAB) {
+                    /* far: a sphere per control point, twice the tube's radius (a control point every bead or two
+                       atoms: they overlap), handed over to across `lod` by THIN over the same attributes */
+                    md_render_batch_t b = base;
+                    b.key   = (rep->key << 8) | (uint64_t)(MD_RENDER_MOL_PART_LIPID_FAR + k);
+                    b.kind  = MD_RENDER_SPHERES;
+                    b.count = cnt;
+                    b.index = topo->lipid_tubes + (md_gpu_addr_t)first_t * 4u;
+                    b.points.radius_table       = 0;
+                    b.points.radius_table_count = 0;
+                    b.style.spheres.radius_scale = 0.0f;
+                    b.style.spheres.radius_add   = 2.0f * radius[k] * ls;
+                    b.style.spheres.spline_index = true;
+                    b.fade.mode  |= MD_RENDER_FADE_THIN;
+                    b.fade.in[0]  = lod[0];
+                    b.fade.in[1]  = lod[1];
+                    put(out, cap, &n, &b);
+                }
                 if (cnt) {
                     md_render_batch_t b = base;
+                    if (far && k != LIPID_TUBE_SLAB) {
+                        b.fade.mode  |= MD_RENDER_FADE_THIN;
+                        b.fade.out[0] = lod[0];
+                        b.fade.out[1] = lod[1];
+                    }
                     b.key   = (rep->key << 8) | (uint64_t)(MD_RENDER_MOL_PART_LIPID_TUBES + k);
                     b.kind  = MD_RENDER_SPLINES;
                     b.count = cnt;
@@ -4380,6 +4459,25 @@ static uint32_t emit_batches(const md_render_mol_topo_t* topo, md_gpu_addr_t dyn
         }
         const md_render_sphere_style_t none = { 0.0f, 0.0f };     /* the cartoon ends at the points */
         put_gaps(out, cap, &n, &base, topo, rep, 0, CHAIN_GAP_RADIUS_TRACE * 0.2f, none);
+        /* Farther (lod_coarse): all of it to the topology's level of detail, as spacefill's, by THIN: what has a far
+           band of its own (the lipid tubes, to their spheres) keeps it, nearer */
+        const float* lc = rep->params.cartoon.lod_coarse;
+        if (lc[0] > lc[1] && lc[1] > 0.0f && topo->lod_levels && !(rep->fade.mode && rep->fade.out[0] > 0.0f)) {
+            const float* lf = rep->params.cartoon.lod;
+            float band[2] = { lc[0], lc[1] };
+            if (lf[0] > lf[1] && lf[1] > 0.0f && band[0] > lf[1]) band[0] = lf[1];    /* (beyond the tubes' band) */
+            if (band[0] > band[1]) {
+                for (uint32_t k = 0; k < n && k < cap; ++k) {
+                    if (out[k].fade.mode && out[k].fade.out[0] > 0.0f) continue;
+                    out[k].fade.mode  |= MD_RENDER_FADE_THIN;
+                    out[k].fade.out[0] = band[0];
+                    out[k].fade.out[1] = band[1];
+                }
+                md_render_fade_t f = base.fade;
+                if (!f.mode) memset(&f, 0, sizeof(f));
+                put_lod_levels(out, cap, &n, &base, topo, rep, dynamic, band, 1.0f, &f);
+            }
+        }
         return n;
     }
     default:
@@ -4500,53 +4598,7 @@ static uint32_t emit_batches(const md_render_mol_topo_t* topo, md_gpu_addr_t dyn
             bm.cluster_count  = topo->grid_cells;
             put(out, cap, &n, &bm);
         }
-        float band[2] = { rep->params.spacefill.lod[0], rep->params.spacefill.lod[1] };
-        for (uint32_t j = 0; j < topo->lod_levels; ++j) {
-            /* level j: its band the one before's halved; first its points that the next level's stand in for,
-               keyed by them, thinning out across the next band (each by its own across this one), then the rest,
-               the representation's `out` on them */
-            const uint32_t keyed = topo->lod_keyed[j], kc = topo->lod_keyed_clusters[j];
-            md_render_batch_t bl = base;
-            bl.kind  = MD_RENDER_SPHERES;
-            bl.id    = topo->lod_residue + (md_gpu_addr_t)topo->lod_first[j] * 4u;
-            if (topo->packed_points) {             /* its radii apart, after the others' places */
-                bl.points.radius         = dynamic + dyn_of(topo).pk_w - (md_gpu_addr_t)(topo->point_count + topo->derived_count) * 4u;
-                bl.points.radius_stride  = 4;
-                bl.points.radius_by_attr = 0;
-            }
-            move_points(&bl.points, topo->point_count + topo->derived_count + topo->lod_first[j]);
-            if (rep->lod_color && rep->color.mode == MD_RENDER_COLOR_POINTS)   /* their atoms' mean (md_render_mol_lod_colors) */
-                bl.points.point_color = rep->lod_color + (md_gpu_addr_t)topo->lod_first[j] * 4u;
-            bl.points.radius_table       = 0;      /* w: the sphere's radius */
-            bl.points.radius_table_count = 0;
-            bl.cluster_offset = topo->lod_cluster_offset[j];
-            bl.style.spheres.radius_scale = sphere_scale;
-            bl.fade = b.fade;
-            bl.fade.mode = MD_RENDER_FADE_THIN;
-            memcpy(bl.fade.in, band, sizeof(bl.fade.in));
-            if (keyed) {
-                md_render_batch_t bk = bl;
-                bk.key   = (rep->key << 8) | (MD_RENDER_MOL_PART_LOD + 2u * j);
-                bk.count = keyed;
-                bk.cluster_count = kc;
-                bk.fade.out[0] = 0.5f * band[0];
-                bk.fade.out[1] = 0.5f * band[1];
-                bk.fade.key = topo->lod_key[j + 1];
-                put(out, cap, &n, &bk);
-            }
-            if (topo->lod_count[j] > keyed) {
-                md_render_batch_t br = bl;
-                br.key   = (rep->key << 8) | (MD_RENDER_MOL_PART_LOD + 2u * j + 1u);
-                br.count = topo->lod_count[j] - keyed;
-                br.id   += (md_gpu_addr_t)keyed * 4u;
-                move_points(&br.points, keyed);
-                br.cluster_offset += (md_gpu_addr_t)kc * 4u;
-                br.cluster_count   = topo->lod_cluster_count[j] - kc;
-                put(out, cap, &n, &br);
-            }
-            band[0] *= 0.5f;
-            band[1] *= 0.5f;
-        }
+        put_lod_levels(out, cap, &n, &base, topo, rep, dynamic, rep->params.spacefill.lod, sphere_scale, &b.fade);
     }
     return n;
 }
@@ -4698,6 +4750,11 @@ bool md_render_mol_decode_pick(const md_render_pick_t* pick, md_render_mol_hit_t
         return true;
     }
     if ((part == MD_RENDER_MOL_PART_LIPID_SPHERES || part == MD_RENDER_MOL_PART_LIPID_SPHERES + 1u) && pick->kind == MD_RENDER_SPHERES) {
+        hit->kind = MD_RENDER_MOL_HIT_LIPID;
+        hit->atom = pick->attr;
+        return true;
+    }
+    if (part >= MD_RENDER_MOL_PART_LIPID_FAR && part < MD_RENDER_MOL_PART_LIPID_FAR + 2u && pick->kind == MD_RENDER_SPHERES) {
         hit->kind = MD_RENDER_MOL_HIT_LIPID;
         hit->atom = pick->attr;
         return true;

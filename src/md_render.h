@@ -347,6 +347,10 @@ typedef struct md_render_sphere_style_t {
     /* radius = point radius * radius_scale + radius_add; <= 0 is not drawn */
     float radius_scale;
     float radius_add;
+    /* index is a SPLINES batch's (its control points' flags masked): a
+       sphere at each control point, the tube's stand-in far away (its
+       attributes the parts', so a THIN handover between the two is exact) */
+    bool  spline_index;
 } md_render_sphere_style_t;
 
 typedef struct md_render_capsule_style_t {

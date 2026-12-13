@@ -151,6 +151,7 @@ enum {
     F_FADE_THIN    = 1u << 18,
     F_SPL_AXIS     = 1u << 19,
     F_TRI_NORMAL   = 1u << 19,    /* TRIANGLES: the spline bit, of another kind */
+    F_SPL_INDEX    = 1u << 19,    /* SPHERES: index a SPLINES batch's (the spline bit, of another kind) */
     F_SPL_PROFILE  = 1u << 20,
     F_INDEX16      = 1u << 20,      /* CAPSULES: a compact index (index_base; the spline bit, of another kind) */
     F_SPL_THROUGH  = 1u << 21,
@@ -254,8 +255,9 @@ typedef struct gpu_batch_t {
     uint32_t      agg_lead;           /* a follower's (the same instances as an earlier aggregating batch): its slot + 1 */
     float         res_px;             /* md_render_batch_t.resident_px: its instances so many pixels across candidates */
     uint32_t      attr_span;      /* md_render_batch_t.attr_span */
+    uint32_t      agg_color;      /* a lead: the batch whose colours its field deposit takes, slot + 1; 0 its own (agg_color_of) */
 } gpu_batch_t;
-_Static_assert(sizeof(gpu_batch_t) == 864, "Batch mirror");
+_Static_assert(sizeof(gpu_batch_t) == 880, "Batch mirror");
 
 typedef struct gpu_args_t {
     md_gpu_addr_t        view;
@@ -1161,6 +1163,7 @@ static void canonical_geometry(md_render_batch_t* out, const md_render_batch_t* 
     if (b->kind == MD_RENDER_SPHERES) {
         out->style.spheres.radius_scale = b->style.spheres.radius_scale;
         out->style.spheres.radius_add   = b->style.spheres.radius_add;
+        out->style.spheres.spline_index = b->style.spheres.spline_index;
     } else if (b->kind == MD_RENDER_CAPSULES) {
         const md_render_capsule_style_t* c = &b->style.capsules;
         out->style.capsules.radius       = c->radius;
@@ -1507,7 +1510,10 @@ static bool frame_has_heavy(const md_render_frame_t* f) {
 static uint32_t batch_clusters(const md_render_batch_t* b) {
     if (!culled_kind(b->kind)) return 0;
     if (b->cluster_offset && b->cluster_count) return b->cluster_count;
-    return (b->count + IMPLICIT_CLUSTER - 1) / IMPLICIT_CLUSTER;
+    /* a tube's stand-in spheres (spline_index) in runs of 8 along their splines: a template's few a tiny block each
+       (raster_clusters_tiny), not one of 64 lanes; md_render.slang's implicit_cluster */
+    const uint32_t ic = b->kind == MD_RENDER_SPHERES && b->style.spheres.spline_index && b->index ? 8u : IMPLICIT_CLUSTER;
+    return (b->count + ic - 1) / ic;
 }
 
 /* Two batches whose cluster bounds are the same refit: the same points,
@@ -1922,6 +1928,7 @@ static void fill_batch(gpu_batch_t* g, const md_render_batch_t* b, uint32_t n_in
     if (b->kind == MD_RENDER_SPHERES) {
         g->s0 = b->style.spheres.radius_scale;
         g->s1 = b->style.spheres.radius_add;
+        if (b->style.spheres.spline_index && b->index) f |= F_SPL_INDEX;
         if (p->point_color && b->color.mode == MD_RENDER_COLOR_POINTS) {   /* in the capsules' side's place (F_PT_COLOR) */
             g->cap_side = p->point_color;
             f |= F_SIDE;
@@ -2075,6 +2082,7 @@ static void fade_band(float out_ab[2], const float band[2], float px, bool ortho
 /* PROTOTYPE: the density field in place of the splats (MDR_FIELD) */
 static bool field_on(void) { static int on = -1; if (on < 0) on = getenv("MDR_FIELD") != NULL; return on != 0; }
 static bool aggregates(const md_render_batch_t* b);
+static uint32_t agg_color_of(const md_render_frame_t* f, const md_render_view_t v, uint32_t lead);
 
 static void fade_bands(gpu_batch_t* g, const md_render_batch_t* b, const md_render_frame_t* f) {
     g->fade_out_a = g->fade_out_b = g->fade_in_a = g->fade_in_b = 0.0f;
@@ -2408,12 +2416,13 @@ static bool upload_tables(md_gpu_stream_t s, md_render_view_t v, const md_render
         }
         set_fields(&v->table[i], b, cs, sd);
         fade_bands(&v->table[i], b, f);
-        if (field_on() && !b->fade.mode && !f->depth_only && aggregates(b)) {
+        if (field_on() && !(b->fade.mode && b->fade.out[0] > 0.0f) && !f->depth_only && aggregates(b)) {
             /* PROTOTYPE: the field's handover band, its atoms thinned across it as the field fades in (md_render.slang's
-               field_band: its numbers the device's, agg_stats mode 12; FIELD_FADE_MARK marks the batches) */
+               field_band: its numbers the device's, agg_stats mode 12; FIELD_FADE_MARK in fade_out_a marks the batches,
+               those without a far band of their own: a level handing over to a coarser one keeps its own) */
             v->table[i].flags     |= F_FADE_OUT | F_FADE_THIN;
-            v->table[i].fade_in_a  = -1.0e30f;
-            v->table[i].fade_out_a = v->table[i].fade_out_b = 0.0f;
+            v->table[i].fade_out_a = -1.0e30f;
+            v->table[i].fade_out_b = 0.0f;
         }
         gpu_batch_t* g = &v->table[i];
         g->work_offset         = work;
@@ -2448,6 +2457,7 @@ static bool upload_tables(md_gpu_stream_t s, md_render_view_t v, const md_render
                 g->agg_data = d;                        /* an aggregating batch: its groups' aggregates; a follower */
                 g->agg_px   = b->aggregate_px;          /* its lead's, whose groups and decisions it takes */
                 g->agg_lead = v->agg_src[k] == i ? 0u : v->agg_src[k] + 1u;
+                g->agg_color = v->agg_src[k] == i ? agg_color_of(f, v, i) : 0u;
             }
         }
         g->res_px = b->resident_px > 0.0f ? b->resident_px : 0.0f;
@@ -3338,6 +3348,22 @@ static bool aggregates(const md_render_batch_t* b) {
     return b->aggregate_px > 0.0f && inst_grouped(b) && !transparent(b) && b->kind != MD_RENDER_TRIANGLES;
 }
 
+/* A lead's colour batch (slot + 1; 0 its own): of the batches over its instances, what is drawn where its aggregate
+   (the field) takes over, one without a far band of its own (a level of detail's coarsest, not the atoms or the cartoon
+   it stands in for: the cartoon's lipids by their heads, as it shows them), of those the most elements. Its area stays
+   the lead's (the most elements: the densest) */
+static uint32_t agg_color_of(const md_render_frame_t* f, const md_render_view_t v, uint32_t lead) {
+    uint32_t best = lead;
+    for (uint32_t j = lead; j < f->batch_count; ++j) {
+        if (v->agg_lead[j] != lead) continue;
+        const md_render_batch_t* bj = &f->batches[j];
+        const md_render_batch_t* bb = &f->batches[best];
+        const bool fj = !(bj->fade.mode && bj->fade.out[0] > 0.0f), fb = !(bb->fade.mode && bb->fade.out[0] > 0.0f);
+        if (fj && (!fb || bj->count > bb->count)) best = j;
+    }
+    return best == lead ? 0u : best + 1u;
+}
+
 /* The frame's aggregating batches and their memory. False: out of memory */
 static bool agg_setup(md_gpu_stream_t s, md_render_view_t v, const md_render_frame_t* f) {
     v->agg_n = 0;
@@ -3376,6 +3402,16 @@ static bool agg_setup(md_gpu_stream_t s, md_render_view_t v, const md_render_fra
             }
         }
         n += v->agg_lead[i] == i ? 1u : 0u;
+    }
+    /* each set's lead the batch of the most elements: its field deposit's area the densest's (a cartoon's lipid by its
+       tubes' points, not its head's one sphere); its colours agg_color_of's */
+    for (uint32_t i = 0; i < f->batch_count; ++i) {
+        if (v->agg_lead[i] != i) continue;
+        uint32_t best = i;
+        for (uint32_t j = i + 1; j < f->batch_count; ++j)
+            if (v->agg_lead[j] == i && f->batches[j].count > f->batches[best].count) best = j;
+        if (best == i) continue;
+        for (uint32_t j = i; j < f->batch_count; ++j) if (v->agg_lead[j] == i) v->agg_lead[j] = best;
     }
     size_t words = 0;
     uint64_t layout = 1469598103934665603ull;
@@ -3525,11 +3561,14 @@ static bool view_draw(md_gpu_stream_t s, md_render_view_t v, const md_render_fra
     change_t c = resized ? CHANGE_RASTER : compare(v, f);
     if (lists_poll(v) && v->has_raster) c = CHANGE_RASTER;     /* a raster lost entries its lists may now hold */
     const bool geometry_same = geometry_unchanged(v, f);
-    if (!geometry_same || !instance_xforms_unchanged(v, f)) v->bbox_valid = false;     /* before remember() */
-    if (!v->bbox_valid || !v->has_raster || f->content[MD_RENDER_CONTENT_APPEARANCE] != v->last.content[MD_RENDER_CONTENT_APPEARANCE])
-        v->agg_valid = false;      /* the aggregates' colours too */
     bool sets_joints = false;
     const bool sets_only     = !geometry_same && geometry_sets_only(v, f, &sets_joints);     /* before the tables are this frame's */
+    /* before remember(); not for the coordinate sets alone (molecules made resident: their own coordinates within
+       about their template's fit, the copies' bounds and aggregates as they were; a resident set growing a few a
+       frame redid both every frame, 20 ms in the mitochondrion) */
+    if ((!geometry_same && !sets_only) || !instance_xforms_unchanged(v, f)) v->bbox_valid = false;
+    if (!v->bbox_valid || !v->has_raster || f->content[MD_RENDER_CONTENT_APPEARANCE] != v->last.content[MD_RENDER_CONTENT_APPEARANCE])
+        v->agg_valid = false;      /* the aggregates' colours too */
     const bool state_changed = v->has_raster && f->content[MD_RENDER_CONTENT_STATE] != v->last.content[MD_RENDER_CONTENT_STATE];
     uint32_t samples = f->samples ? f->samples : 1u;
 
