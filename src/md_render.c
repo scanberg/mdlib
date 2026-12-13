@@ -8,6 +8,7 @@
 
 #include <math.h>
 #include <stddef.h>
+#include <stdlib.h>     /* PROTOTYPE: getenv (MDR_FIELD) */
 #include <string.h>
 
 #include "md_render_shaders.inl"
@@ -313,6 +314,7 @@ typedef struct gpu_lists_t {
     uint32_t      splat_span, layer_n;     /* a splat's tiles each way at most; the layer planes' count (kbuf_k + 1 with splats) */
     uint32_t      res_cap, res_budget;     /* the residency's candidates held; its budget (elements, saturated) */
     md_gpu_addr_t res;                     /* its header, histogram, candidates, chosen (md_render.slang's res_*); 0 none */
+    md_gpu_addr_t field;                   /* PROTOTYPE: the aggregates' density field (md_render.slang's field_*); 0 none */
 } gpu_lists_t;
 
 /* The lists (gpu_lists_t.caps; md_render.slang's L_*), in ensure_lists' order */
@@ -416,6 +418,7 @@ void md_render_debug_pass_hook(void (*hook)(void* user, const char* pass), void*
    (programs_use) */
 #define MD_RENDER_PROGRAMS \
     md_gpu_pipeline_t sphere_vis, sphere_mask, capsule_vis, capsule_mask, spline_vis, spline_mask, polygon_vis, polygon_mask, triangle_vis, triangle_mask, merge; \
+    md_gpu_pipeline_t field;    /* PROTOTYPE: the field where opaque into the targets (field_fs) */ \
     md_gpu_pipeline_t sphere_kb, capsule_kb, triangle_kb;     /* transparent: into the K-buffer */ \
     md_gpu_pipeline_t sphere_kb2, capsule_kb2, triangle_kb2;  /* ... its two-pass fallback (32-bit atomics) */ \
     /* depth-only frames': no colour attachment (triangles: no fragment stage) */ \
@@ -427,7 +430,7 @@ void md_render_debug_pass_hook(void (*hook)(void* user, const char* pass), void*
     /* the heavy twins (md_render.slang, kind_taken): run only for frames with splines or polygons */ \
     md_gpu_kernel_t   k_refit_heavy, k_cull_heavy, k_resolve_heavy, k_resolve_poly, k_spline_order; \
     md_gpu_kernel_t   k_spline_records, k_spline_sections; \
-    md_gpu_kernel_t   k_refit_roots, k_cull_roots, k_bound_copies, k_cull_copies, k_inst_grid, k_agg_stats, k_splat;
+    md_gpu_kernel_t   k_refit_roots, k_cull_roots, k_bound_copies, k_cull_copies, k_inst_grid, k_agg_stats, k_splat, k_field_march;
 
 typedef struct programs_t { MD_RENDER_PROGRAMS } programs_t;
 
@@ -536,6 +539,7 @@ static bool create_programs(md_render_ctx_t r, uint32_t attr_offsets) {
     r->triangle_vis  = make_pipeline(device, &spec, md_shader_md_render_triangle_vs_shader(), md_shader_md_render_triangle_fs_shader(),      PIPE_VIS,  "md_render.triangle");
     r->triangle_mask = make_pipeline(device, &spec, md_shader_md_render_triangle_vs_shader(), md_shader_md_render_triangle_mask_fs_shader(), PIPE_MASK, "md_render.triangle_mask");
     r->merge        = make_pipeline(device, &spec, md_shader_md_render_merge_vs_shader(),   md_shader_md_render_merge_fs_shader(),        PIPE_SHADED, "md_render.merge");
+    r->field        = make_pipeline(device, &spec, md_shader_md_render_merge_vs_shader(),   md_shader_md_render_field_fs_shader(),        PIPE_SHADED, "md_render.field");
     const md_gpu_shader_t no_fs = {0};
     r->sphere_depth   = make_sphere_pipeline(device, &spec, md_shader_md_render_sphere_vs_shader(),   md_shader_md_render_sphere_depth_fs_shader(),  PIPE_DEPTH, "md_render.sphere_depth");
     r->capsule_depth  = make_pipeline(device, &spec, md_shader_md_render_capsule_vs_shader(),  md_shader_md_render_capsule_depth_fs_shader(), PIPE_DEPTH, "md_render.capsule_depth");
@@ -586,6 +590,7 @@ static bool create_programs(md_render_ctx_t r, uint32_t attr_offsets) {
     kd = md_shader_md_render_inst_grid_kernel();     r->k_inst_grid     = kernel(device, &kd, &spec);
     kd = md_shader_md_render_agg_stats_kernel();     r->k_agg_stats     = kernel(device, &kd, &spec);
     kd = md_shader_md_render_splat_kernel();         r->k_splat         = kernel(device, &kd, &spec);
+    kd = md_shader_md_render_field_march_k_kernel(); r->k_field_march   = kernel(device, &kd, &spec);
     kd = md_shader_md_render_resolve_layers_kernel(); r->k_resolve_layers = kernel(device, &kd, &spec);
     if (r->atomic_int64) {
         kd = md_shader_md_render_raster_small_kernel(); r->k_raster_small = kernel(device, &kd, &spec);
@@ -680,11 +685,13 @@ static void programs_destroy(programs_t* p) {
     if (p->k_inst_grid)     md_gpu_kernel_destroy(p->k_inst_grid);
     if (p->k_agg_stats)     md_gpu_kernel_destroy(p->k_agg_stats);
     if (p->k_splat)         md_gpu_kernel_destroy(p->k_splat);
+    if (p->k_field_march)   md_gpu_kernel_destroy(p->k_field_march);
     if (p->k_resolve)      md_gpu_kernel_destroy(p->k_resolve);
     if (p->k_mask_visible) md_gpu_kernel_destroy(p->k_mask_visible);
     if (p->k_export)       md_gpu_kernel_destroy(p->k_export);
     if (p->k_pick)         md_gpu_kernel_destroy(p->k_pick);
     if (p->merge)          md_gpu_pipeline_destroy(p->merge);
+    if (p->field)          md_gpu_pipeline_destroy(p->field);
     if (p->k_cull)         md_gpu_kernel_destroy(p->k_cull);
     if (p->k_finalize)     md_gpu_kernel_destroy(p->k_finalize);
     if (p->k_joints)       md_gpu_kernel_destroy(p->k_joints);
@@ -889,6 +896,11 @@ struct md_render_view {
     bool                agg_valid;         /* agg_stats' of the groups and the colours as they are */
     md_gpu_addr_t       splat_mem, splat_img;
     size_t              splat_mem_cap, splat_img_cap;
+    md_gpu_addr_t       field_mem;         /* PROTOTYPE: the aggregates' density field, in place of their splats */
+    size_t              field_cap;
+    uint32_t            field_vox;         /* its voxels at most (0: none) */
+    uint32_t            field_groups;      /* the changes it holds: the leads' groups */
+    uint32_t            field_tab;         /* its table's bricks */
     bool                splat_on;          /* the last raster drew splats (its lists' splat_img) */
     bool                splat_binned;      /* this raster's splats binned (after phase 1) */
     md_gpu_addr_t       res_mem;           /* the residency's (RES_BYTES) */
@@ -999,6 +1011,7 @@ void md_render_view_destroy(md_gpu_stream_t s, md_render_view_t v) {
     if (v->agg_off)    md_free(a, v->agg_off, v->agg_arr_cap * sizeof(size_t));
     if (v->splat_mem)  md_gpu_free(s, v->splat_mem);
     if (v->splat_img)  md_gpu_free(s, v->splat_img);
+    if (v->field_mem)  md_gpu_free(s, v->field_mem);
     if (v->list_mem)  md_gpu_free(s, v->list_mem);
     if (v->sect_mem)  md_gpu_free(s, v->sect_mem);
     if (v->counters)  md_gpu_free(s, v->counters);
@@ -1433,6 +1446,7 @@ static bool copies_composed(const md_render_batch_t* b) {
    many instances and no copies (a template's molecules), its instances in an order near in space (each group's
    bound small) */
 #define INST_GROUP 64u
+#define FIELD_BW (512u + 32u)     /* PROTOTYPE: a field brick's words (md_render.slang's FIELD_BW) */
 static bool inst_grouped(const md_render_batch_t* b) {
     return !copy_n(b) && mol_count(b) >= 2u * INST_GROUP;
 }
@@ -2652,7 +2666,11 @@ static bool ensure_lists(md_gpu_stream_t s, md_render_view_t v, const uint64_t w
         /* the compute raster names a pixel's element by its index in the small list (29 bits), or by its block's
            (23) and its lane (small_name_block): a block of Lists.crc past Lists.cr and its spare, then 8 of Lists.crt
            to a block number past both, the three in 23 bits */
-        const uint64_t hard = i == L_SMALL ? 0x1FFFFFFFu : i == L_CR ? 0x5FFFFFu : i == L_CRC ? 0xFFFFEu : i == L_CRT ? 0x7FFFF0u : 0xFFFFFFFEu;
+        /* (Lists.crt's room: 8 entries a name, in the names Lists.cr and Lists.crc as sized leave, rather than as they
+           might be at most: after them in this loop. 0x7FFFF0 at their most; a mitochondrion's tiny spheres after a fast
+           zoom asked for 10.8M with Lists.cr far from its most) */
+        const uint64_t names_left = i == L_CRT ? 0x800000u - 2u - sizes[L_CR] - sizes[L_CRC] - 1u : 0u;
+        const uint64_t hard = i == L_SMALL ? 0x1FFFFFFFu : i == L_CR ? 0x5FFFFFu : i == L_CRC ? 0xFFFFEu : i == L_CRT ? 8u * names_left : 0xFFFFFFFEu;
         sizes[i] = list_cap_for(worst[i], v->list_seen[i], esize[i], npx, hard, &mx[i]);
     }
     /* the tiles are the target's; the spline parts' records go with their list, sized for both */
@@ -2736,7 +2754,7 @@ static bool ensure_lists(md_gpu_stream_t s, md_render_view_t v, const uint64_t w
         const uint64_t ecap = (uint64_t)groups * span * span;
         const uint64_t words = 16u + 12u * (uint64_t)groups + ((nc + nb + 3u) & ~(uint64_t)3u) + ecap;
         if (ecap < UINT32_MAX && gpu_realloc(s, &v->splat_mem, &v->splat_mem_cap, (size_t)words * 4u) &&
-            gpu_realloc_exact(s, &v->splat_img, &v->splat_img_cap, px * 16u)) {
+            gpu_realloc_exact(s, &v->splat_img, &v->splat_img_cap, px * 20u)) {     /* (the field's: a fifth plane, field_fs') */
             l.splat      = v->splat_mem;
             l.splat_img  = v->splat_img;
             l.splat_cap  = groups;
@@ -2745,6 +2763,20 @@ static bool ensure_lists(md_gpu_stream_t s, md_render_view_t v, const uint64_t w
             l.splat_ty   = ty;
             l.splat_span = span;
             v->splat_on  = true;
+            /* PROTOTYPE: the field in place of the splats (MDR_FIELD: its voxels, millions) */
+            /* (MDR_FIELD: its pool, millions of voxels; MDR_FIELD_RES: its grid's, millions, the bricks' table) */
+            const char* fe = getenv("MDR_FIELD");
+            const char* fr = getenv("MDR_FIELD_RES");
+            const uint32_t fv = fe ? (uint32_t)(atof(fe) * 1e6 / 512.0) : 0u;          /* pool bricks */
+            const uint32_t ft = (uint32_t)((fr ? atof(fr) : 64.0) * 1e6 / 512.0);       /* table bricks */
+            if (fv >= 8u && ft >= 8u) {
+                v->field_tab = ft;
+                const size_t fbytes = 128u + (((size_t)ft + 3u) & ~(size_t)3u) * 12u + (size_t)fv * FIELD_BW * 4u + (2u + 2u * (size_t)groups) * 4u;   /* (header, table, pool, changes) */
+                if (v->field_vox != fv || v->field_cap < fbytes) {
+                    if (gpu_realloc_exact(s, &v->field_mem, &v->field_cap, fbytes)) { v->field_vox = fv; v->agg_valid = false; }
+                }
+                if (v->field_vox == fv) { l.field = v->field_mem; v->field_groups = groups; }
+            }
         }
     }
     /* the residency's: candidates (cull_roots, phase 2) and the chosen (mode 3) */
@@ -3225,7 +3257,9 @@ bool md_render_view_stats(md_render_view_t v, md_render_stats_t* out) {
         static const char* names[L_COUNT] = { "cluster entries", "state cluster entries", "hardware spheres", "hardware capsules",
             "state spheres", "state capsules", "small elements", "spline parts", "state spline parts", "polygons", "state polygons",
             "spline records", "spline boxes", "tiles", "triangles", "state triangles", "transparent spheres", "transparent capsules",
-            "transparent triangles", "spline parts without sections", "small sphere blocks", "small capsule blocks", "spline parts without records" };
+            "transparent triangles", "spline parts without sections", "small sphere blocks", "small capsule blocks", "spline parts without records",
+            "tiny element blocks" };
+        _Static_assert(sizeof(names) / sizeof(names[0]) == L_COUNT, "md_render: a list without a name");
         for (int k = 0; k < L_COUNT; ++k) {
             const uint32_t cap = v->stats[best].caps[k];
             if (k == L_HW2B || need[k] <= cap || cap < v->list_max[k] || (v->list_warned & (1u << k))) continue;
@@ -3389,6 +3423,18 @@ static bool run_splats(md_gpu_stream_t s, md_render_view_t v, bool blend) {
     a.src = md_gpu_texture_sampled(v->t.depth);
     const uint32_t g_all = (v->total_copy_work + 255u) / 256u, g_spl = (groups + 255u) / 256u, g_tiles = tx * ty;
     const uint32_t modes[7] = { 1, 2, 3, 4, 5, 6, 8 }, grids[7] = { g_all, g_spl, nb, 1, nb, g_spl, g_tiles };
+    if (v->field_vox && v->field_mem) {
+        /* PROTOTYPE: the field marched once, where the splats' occluders are (after phase 1's raster): its layer, its
+           occluders for the pyramid, its opaque depth for field_fs; the molecules drawn after it depth-tested against
+           it there and in the layers' resolve. Of the groups in it as the raster before decided (this raster's changes
+           come in cull_copies, after it): a group turning drawn as both a raster, as the splats were */
+        if (blend) return true;
+        a.mode = 10;
+        if (!md_gpu_memset(s, v->field_mem + 24u * 4u, 0, 8u)) return false;     /* field_fs' draw: none unless the march sets it */
+        if (!md_gpu_launch(s, v->r->k_field_march ? v->r->k_field_march : v->r->k_splat, md_gpu_grid(g_tiles < 65535u ? g_tiles : 65535u, 1, 1), &a, sizeof(a))) return false;
+        PASS_DONE("field march");
+        return true;
+    }
     if (blend) {
         a.mode = 7;
         if (!md_gpu_launch(s, v->r->k_splat, md_gpu_grid(g_tiles < 65535u ? g_tiles : 65535u, 1, 1), &a, sizeof(a))) return false;
@@ -3408,6 +3454,21 @@ static bool run_splats(md_gpu_stream_t s, md_render_view_t v, bool blend) {
 /* The groups' aggregates (agg_stats): a group each */
 static bool agg_run(md_gpu_stream_t s, md_render_view_t v) {
     gpu_args_t a = base_args(v);
+    const bool field = v->field_vox != 0u && v->field_mem;
+    if (field) {    /* PROTOTYPE: the field's grid (mode 5) before the deposits (mode 1), its bricks after (mode 6) */
+        const char* fp = getenv("MDR_FIELD_PX");
+        const float fpx = fp ? (float)atof(fp) : 0.0f;
+        uint32_t hw[6] = { v->field_vox, 0u, v->field_groups, 0u, 0u, v->field_tab };     /* (header words 11..16) */
+        memcpy(&hw[3], &fpx, 4u);
+        if (!md_gpu_memset(s, v->field_mem, 0, v->field_cap) || !md_gpu_upload(s, v->field_mem + 44u, hw, 24u)) return false;
+        a.mode = 5;
+        if (!md_gpu_launch(s, v->r->k_agg_stats, md_gpu_grid(1, 1, 1), &a, sizeof(a))) return false;
+        const uint32_t gm = (v->total_mol_work + 63u) / 64u, gt = (v->field_tab + 63u) / 64u;
+        a.mode = 8;
+        if (!md_gpu_launch(s, v->r->k_agg_stats, md_gpu_grid(gm < 65535u ? (gm ? gm : 1u) : 65535u, 1, 1), &a, sizeof(a))) return false;
+        a.mode = 9;
+        if (!md_gpu_launch(s, v->r->k_agg_stats, md_gpu_grid(gt < 65535u ? gt : 65535u, 1, 1), &a, sizeof(a))) return false;
+    }
     a.mode = 1;
     const uint32_t g = v->total_copy_work < 65535u ? (v->total_copy_work ? v->total_copy_work : 1u) : 65535u;
     if (!md_gpu_launch(s, v->r->k_agg_stats, md_gpu_grid(g, 1, 1), &a, sizeof(a))) return false;
@@ -3754,7 +3815,16 @@ static bool view_draw(md_gpu_stream_t s, md_render_view_t v, const md_render_fra
                    ages), then the instances of those seen, then the clusters of the instances seen */
                 /* (their bounds made before phase 1, kept while the geometry and the instance transforms are: a
                    template's millions of instances in groups bounded once) */
+                /* PROTOTYPE (field): the groups that turn into aggregates or back (cull_copies) into it or out (after the
+                   occluders' march; before the blend's) */
+                const size_t fch = 128u + (((size_t)v->field_tab + 3u) & ~(size_t)3u) * 12u + (size_t)v->field_vox * FIELD_BW * 4u;
+                if (v->field_vox && v->field_mem && !md_gpu_memset(s, v->field_mem + fch, 0, 4u)) return false;
                 if (!pass(s, v, r->k_cull_copies, 2, v->total_copy_work, 0) || !fin(s, v, 42)) return false;
+                if (v->field_vox && v->field_mem) {
+                    gpu_args_t a7 = base_args(v);
+                    a7.mode = 7;
+                    if (!md_gpu_launch(s, r->k_agg_stats, md_gpu_grid(4096, 1, 1), &a7, sizeof(a7))) return false;
+                }
                 PASS_DONE("copies2");
                 if (!pass(s, v, r->k_cull_roots, 2, 0, C_GRID_COPY) || !fin(s, v, 41)) return false;
                 /* the resident set chosen of its candidates (one group): the largest that fit the budget */
@@ -3836,6 +3906,29 @@ static bool view_draw(md_gpu_stream_t s, md_render_view_t v, const md_render_fra
 
     if (resolve && !raster && v->agg_n && !v->agg_valid && v->bbox_valid && !agg_run(s, v)) return false;   /* their colours */
     if (raster && v->splat_on && v->splat_binned && !run_splats(s, v, true)) return false;     /* (the raster's depth complete) */
+    if (raster && v->splat_on && v->splat_binned && v->field_vox && v->field_mem && v->r->field && !v->depth_only) {
+        /* PROTOTYPE: the field where opaque into the targets, as the compute raster's merge (field_fs) */
+        md_gpu_render_desc_t rd = {0};
+        rd.color_count      = 4;
+        rd.color[0].texture = v->t.id;
+        rd.color[1].texture = v->t.normal;
+        rd.color[2].texture = v->t.color;
+        rd.color[3].texture = v->t.motion;
+        for (int i = 0; i < 4; ++i) { rd.color[i].load = MD_GPU_LOAD; rd.color[i].store = MD_GPU_STORE; }
+        rd.depth.texture    = v->t.depth;
+        rd.depth.load       = MD_GPU_LOAD;
+        rd.depth.store      = MD_GPU_STORE;
+        rd.label            = "md_render.field";
+        if (!md_gpu_render_begin(s, &rd)) return false;
+        md_gpu_draw_state_t ds = {0};
+        ds.depth_compare = MD_GPU_COMPARE_GREATER_EQUAL;
+        ds.depth_write   = true;
+        md_gpu_set_draw_state(s, &ds);
+        gpu_args_t a = base_args(v);
+        md_gpu_draw_indirect(s, v->r->field, v->field_mem + 24u * 4u, 1, &a, sizeof(a));   /* (header words 24..27: the march's) */
+        if (!md_gpu_render_end(s)) return false;
+        PASS_DONE("field targets");
+    }
     if (resolve) {
         const char* last = run_resolve(s, v, f, raster, compute);
         if (!last) return false;
@@ -4266,7 +4359,7 @@ bool md_render_debug_kernel_info(md_render_ctx_t r, uint32_t i, const char** nam
         { "mask_visible", r->k_mask_visible }, { "export_targets", r->k_export }, { "pick", r->k_pick },
         { "refit_heavy", r->k_refit_heavy }, { "cull_heavy", r->k_cull_heavy }, { "resolve_heavy", r->k_resolve_heavy }, { "resolve_poly", r->k_resolve_poly }, { "spline_order", r->k_spline_order }, { "spline_records", r->k_spline_records }, { "spline_sections", r->k_spline_sections },
         { "refit_roots", r->k_refit_roots }, { "cull_roots", r->k_cull_roots },
-        { "bound_copies", r->k_bound_copies }, { "cull_copies", r->k_cull_copies }, { "inst_grid", r->k_inst_grid }, { "agg_stats", r->k_agg_stats }, { "splat", r->k_splat },
+        { "bound_copies", r->k_bound_copies }, { "cull_copies", r->k_cull_copies }, { "inst_grid", r->k_inst_grid }, { "agg_stats", r->k_agg_stats }, { "splat", r->k_splat }, { "field_march", r->k_field_march },
     };
     if (i >= sizeof(ks) / sizeof(ks[0])) return false;
     if (name) *name = ks[i].n;

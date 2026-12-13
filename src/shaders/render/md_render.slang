@@ -544,6 +544,7 @@ struct ListsData {
     uint      res_cap;          // the residency's candidates held (res_*)
     uint      res_budget;       // its budget: elements (an instance its batch's count)
     uint*     res;              // its header, histogram, candidates, chosen (null: none)
+    uint*     field;            // PROTOTYPE: the aggregates' density field (field_*), in place of their splats (null: none)
 };
 
 // The lists as the kernels take them: their record's address, each field read
@@ -607,6 +608,7 @@ struct Lists {
     property uint   layer_n { get { return p->layer_n; } }
     property uint   res_cap { get { return p->res_cap; } }
     property uint   res_budget { get { return p->res_budget; } }
+    property uint*  field { get { return p->field; } }
     property uint*  res { get { return p->res; } }
     uint cap(uint i) { return p->caps[i]; }
     // the index an append writes at: its own, or past the list's end its spare entry
@@ -4152,9 +4154,27 @@ void cull_copies(uint3 tid : SV_DispatchThreadID, uint gi : SV_GroupIndex) {
                     float  wn   = w_clip(v, cs.c) - cs.r * gw;
                     float  px   = wn > 0.0 ? 2.0 * cs.r / pixel_size(v, wn) : 3.0e38;
                     bool   now  = fate == FATE_OUTSIDE || b.p->agg_lead != 0u ? was : !bd.near_clip && px <= b.p->agg_px * (was ? 1.25 : 1.0);
+                    {   // PROTOTYPE (field): by its resolution instead, whatever the group's extent: a voxel there under
+                        // FIELD_PX pixels across (its header's word 14, a float; 0 the groups' threshold)
+                        uint* F = lists_at(a.lists).field;
+                        if (F != nullptr && F[7] != 0u && F[14] != 0u && fate != FATE_OUTSIDE && b.p->agg_lead == 0u) {
+                            float vs = length(mulv(M(v, view), float3(1.0, 0.0, 0.0)));
+                            float wc = w_clip(v, cs.c);         // (at its centre: a sparse group's reach no nearer)
+                            float vp = wc > 0.0 ? asfloat(F[3]) * vs / pixel_size(v, wc) : 3.0e38;
+                            now = !bd.near_clip && vp <= asfloat(F[14]) * (was ? 1.25 : 1.0);
+                        }
+                    }
                     if (now != was) {        // (a follower's: its lead's decision, as it was, lead's or not this raster)
                         if (now) InterlockedOr(bits[c >> 5], 1u << (c & 31u));
                         else     InterlockedAnd(bits[c >> 5], ~(1u << (c & 31u)));
+                        // PROTOTYPE (field): its instances into the field or out of it (agg_stats, mode 7)
+                        uint* F = lists_at(a.lists).field;
+                        if (F != nullptr && F[7] != 0u) {
+                            uint* ch = field_chg(F);
+                            uint  k;
+                            InterlockedAdd(ch[0], 1u, k);
+                            if (k < F[13]) { ch[2u + 2u * k] = slot; ch[3u + 2u * k] = c | (now ? 0u : 0x80000000u); }
+                        }
                     }
                     // hidden only once it was before too: its splat is made before this cull (from the bits as
                     // they were, for the pyramid), so a group turning into one draws its instances a raster more
@@ -4345,6 +4365,85 @@ void agg_stats(uint3 tid : SV_DispatchThreadID, uint3 gid : SV_GroupID, uint gi 
     Args     a = MD_ARGS;
     ViewData v = a.vd;
     uint n = v.total_copy_work;
+    if (a.mode == 5u) {             // PROTOTYPE (field): its grid over the leads' instances' centres, a thread
+        uint* F = lists_at(a.lists).field;
+        if (tid.x != 0u || F == nullptr) return;
+        float3 lo = float3(3.0e38), hi = float3(-3.0e38);
+        float  pad = 0.0;
+        for (uint slot = 0u; slot < v.batch_count; ++slot) {
+            Batch b = batch_at(a.batches, slot);
+            if (b.p->copy_mode != COPY_GROUPS || b.p->agg_data == nullptr || b.p->agg_lead != 0u) continue;
+            uint* gb = ig_bounds(v) + 8u * slot;
+            lo = min(lo, float3(-of_ord(gb[0]), -of_ord(gb[1]), -of_ord(gb[2])));
+            hi = max(hi, float3(of_ord(gb[4]), of_ord(gb[5]), of_ord(gb[6])));
+            pad = max(pad, of_ord(b.p->bbox[3]));          // (the largest radius, a margin)
+        }
+        if (!(lo.x <= hi.x)) { F[7] = 0u; return; }
+        float3 e = hi - lo;
+        pad = max(pad, 0.01 * max(max(e.x, e.y), e.z)) + 1e-3;
+        lo -= pad; e += 2.0 * pad;
+        float  cap = float(F[16]);                           // the table's bricks
+        float  h = pow(e.x * e.y * e.z / (512.0 * cap), 1.0 / 3.0);
+        uint3  bn = uint3(ceil(e / (8.0 * h)));
+        for (uint k = 0u; k < 64u && float(bn.x) * float(bn.y) * float(bn.z) > cap; ++k) { h *= 1.02; bn = uint3(ceil(e / (8.0 * h))); }
+        bn = max(bn, uint3(1u));
+        F[0] = asuint(lo.x); F[1] = asuint(lo.y); F[2] = asuint(lo.z); F[3] = asuint(h);
+        F[4] = 8u * bn.x; F[5] = 8u * bn.y; F[6] = 8u * bn.z; F[7] = 1u;
+        F[8] = bn.x; F[9] = bn.y; F[10] = bn.z;
+        return;
+    }
+    if (a.mode == 8u) {             // PROTOTYPE (field): the bricks any lead's instance reaches marked, a thread an instance
+        uint* F = lists_at(a.lists).field;
+        if (F == nullptr || F[7] == 0u) return;
+        float  h = asfloat(F[3]);
+        int3   nn = int3(int(F[4]), int(F[5]), int(F[6]));
+        uint   nm = v.total_mol_work;
+        for (uint i = tid.x; i < nm; i += 65535u * 64u) {
+            uint  slot = find_batch_mol_work(a.batches, v.batch_count, i);
+            Batch b    = batch_at(a.batches, slot);
+            if (b.p->copy_mode != COPY_GROUPS || b.p->agg_data == nullptr || b.p->agg_lead != 0u) continue;
+            uint m = i - b.p->mol_work_offset;
+            if (m >= b.p->instance_count) continue;
+            Batch  bs = with_inst_set(b, m);
+            float4 l = bs.p->roots[3u * bs.si_ + 0u], hh = bs.p->roots[3u * bs.si_ + 1u];
+            if (!(l.x <= hh.x)) continue;
+            float3 g  = (mulp(load_transform(b.p->transforms, m), 0.5 * (l.xyz + hh.xyz)) - field_lo(F)) / h - 0.5;
+            int3   i0 = int3(floor(g));
+            for (uint k = 0u; k < 8u; ++k) {
+                int3 c = i0 + int3(int(k & 1u), int((k >> 1) & 1u), int(k >> 2));
+                if (any(c < int3(0)) || any(c >= nn)) continue;
+                field_tab(F)[field_bi(F, uint3(c) >> 3u)] = 1u;
+            }
+        }
+        return;
+    }
+    if (a.mode == 9u) {             // PROTOTYPE (field): the marked bricks their place in the pool, a thread a brick
+        uint* F = lists_at(a.lists).field;
+        if (F == nullptr || F[7] == 0u) return;
+        uint nb = F[8] * F[9] * F[10];
+        for (uint i = tid.x; i < nb; i += 65535u * 64u) {
+            if (field_tab(F)[i] == 0u) continue;
+            uint k;
+            InterlockedAdd(F[17], 1u, k);
+            if (k < F[11]) field_tab(F)[i] = k + 1u;
+            else { field_tab(F)[i] = 0u; InterlockedAdd(F[18], 1u); }
+        }
+        return;
+    }
+    if (a.mode == 7u) {             // PROTOTYPE (field): the groups changed this raster (cull_copies), into it or out, a group each
+        uint* F = lists_at(a.lists).field;
+        if (F == nullptr || F[7] == 0u) return;
+        uint* ch = field_chg(F);
+        uint  nc = min(ch[0], F[13]);
+        for (uint e = gid.x; e < nc; e += 4096u) {
+            uint  slot = ch[2u + 2u * e], cw = ch[3u + 2u * e];
+            uint  c = cw & 0x7FFFFFFFu;
+            Batch b = batch_at(a.batches, slot);
+            uint  p = c * 64u + gi;
+            if (p < b.p->instance_count) field_inst_deposit(a, b, slot, ig_order(v)[b.p->mol_work_offset + p], (cw >> 31) != 0u);
+        }
+        return;
+    }
     if (a.mode >= 2u) {
         uint l = a.mode - 1u, span = 1u << (3u * l), cs = span >> 3u;
         for (uint i = tid.x; i < n; i += 65535u * 64u) {
@@ -4440,6 +4539,11 @@ void agg_stats(uint3 tid : SV_DispatchThreadID, uint3 gid : SV_GroupID, uint gi 
                     float4 f = unpack_rgba8(b.kind == KIND_SPHERES ? sphere_color_packed(bi, pi, ai) : attr_color_packed(bi, ai));
                     col += float4(f.rgb * f.rgb, f.a);
                 }
+            }
+            {   // PROTOTYPE (field): a group drawn as its aggregate, its instances in the field (the rest by mode 7)
+                uint* F = lists_at(a.lists).field;
+                if (ok && F != nullptr && F[7] != 0u && ((agg_bits(b.p->agg_data, G)[c >> 5] >> (c & 31u)) & 1u) != 0u)
+                    field_inst_deposit(a, b, slot, m, false);
             }
             ag_a[gi] = ok ? float4(d, 1.0) : float4(0.0);
             ag_b[gi] = ok ? float4(dg, cc) : float4(0.0);
@@ -4577,6 +4681,281 @@ uint splat_bin(uint* hdr, float lz) {
     return min(uint(max((lz - lo) / max(hi - lo, 1e-6), 0.0) * float(SPLAT_BINS)), SPLAT_BINS - 1u);
 }
 
+// ---- PROTOTYPE: the aggregates as a density field. A grid over the leads' instances (world: a grouped batch's
+// space), each instance's mean projected area (its box's, S/4, or its spheres' discs', the smaller) deposited at its
+// centre trilinearly with its colour: per voxel the extinction coefficient (area per volume: optical depth per
+// length) and its colour, a cell's statistics; marched along each pixel's ray to the opaque depth, the layer as the
+// splats' (splat_img). Sparse: bricks of 8^3 voxels, a table of the grid's bricks (0: none; else its place in the pool
+// + 1), allocated where any instance (any group's, in it or not) reaches; a pool brick FIELD_BW words: its voxels' area
+// (in FIELD_FX, signed), then its 2^3 cells of 4^3 voxels' colour (area, r g b, the area's: its colour at a coarser
+// grain, four words a cell where a voxel's would be four). field: header (32 words: lo xyz, h; n xyz, valid; bricks xyz,
+// pool bricks; flags, changes held, FIELD_PX, (debug); table words, bricks allocated, bricks lost), the table, the pool,
+// the changes
+static const float FIELD_FX = 16.0;
+static const uint  FIELD_BW = 512u + 32u;
+float3 field_lo(uint* F)   { return float3(asfloat(F[0]), asfloat(F[1]), asfloat(F[2])); }
+uint*  field_tab(uint* F)  { return F + 32u; }
+uint*  field_cnt(uint* F)  { return F + 32u + ((F[16] + 3u) & ~3u); }        // a brick's instances in it now (none: skipped)
+uint*  field_ccnt(uint* F) { return F + 32u + 2u * ((F[16] + 3u) & ~3u); }   // a coarse cell's (8^3 bricks) instances, summed over its bricks
+uint*  field_pool(uint* F) { return F + 32u + 3u * ((F[16] + 3u) & ~3u); }
+uint   field_ci3(uint* F, uint3 cb) { uint3 nc = (uint3(F[8], F[9], F[10]) + 7u) >> 3; return cb.x + nc.x * (cb.y + nc.y * cb.z); }
+uint   field_bi(uint* F, uint3 bc) { return bc.x + F[8] * (bc.y + F[9] * bc.z); }
+// a voxel's place in the pool + 1 (0: none, or outside)
+uint field_vi(uint* F, int3 c) {
+    if (any(c < int3(0)) || any(c >= int3(int(F[4]), int(F[5]), int(F[6])))) return 0u;
+    uint t = field_tab(F)[field_bi(F, uint3(c) >> 3u)];
+    if (t == 0u) return 0u;
+    uint3 lc = uint3(c) & 7u;
+    return (t - 1u) * FIELD_BW + lc.x + 8u * (lc.y + 8u * lc.z) + 1u;
+}
+// a colour cell's (4^3 voxels) first word in the pool + 1 (0: none)
+uint field_ci(uint* F, int3 cc) {
+    if (any(cc < int3(0)) || any(cc >= int3(int(2u * F[8]), int(2u * F[9]), int(2u * F[10])))) return 0u;
+    uint t = field_tab(F)[field_bi(F, uint3(cc) >> 1u)];
+    if (t == 0u) return 0u;
+    uint3 lc = uint3(cc) & 1u;
+    return (t - 1u) * FIELD_BW + 512u + 4u * (lc.x + 2u * (lc.y + 2u * lc.z)) + 1u;
+}
+// its colour at g (voxels), trilinear over the cells' (their sums: the area's mean)
+float3 field_color(uint* F, float3 g) {
+    float3 gc = g / 4.0 - 0.5;
+    int3   i0 = int3(floor(gc));
+    float3 f  = gc - float3(i0);
+    float4 sum = float4(0.0);
+    [ForceUnroll] for (uint k = 0u; k < 8u; ++k) {
+        uint ci = field_ci(F, i0 + int3(int(k & 1u), int((k >> 1) & 1u), int(k >> 2)));
+        if (ci == 0u) continue;
+        uint*  o = field_pool(F) + (ci - 1u);
+        float  w = ((k & 1u) != 0u ? f.x : 1.0 - f.x) * ((k & 2u) != 0u ? f.y : 1.0 - f.y) * ((k & 4u) != 0u ? f.z : 1.0 - f.z);
+        sum += w * max(float4(float(asint(o[0])), float(asint(o[1])), float(asint(o[2])), float(asint(o[3]))), float4(0.0));
+    }
+    return sum.x > 0.0 ? sum.yzw / sum.x : float3(0.5);
+}
+// An instance's mean projected area (its box's S/4, or its spheres' discs, the smaller) and colour (four of its points',
+// as squares, darkened as its spheres' caps shade and see the sky: as agg_stats' for the aggregates) at its centre
+void field_inst_deposit(Args a, Batch b, uint slot, uint m, bool sub) {
+    uint* F = lists_at(a.lists).field;
+    Batch  bs = with_inst_set(b, m);
+    float4 l = bs.p->roots[3u * bs.si_ + 0u], h = bs.p->roots[3u * bs.si_ + 1u];
+    // its colour and how much of it is shown (the representation's visibility, of its own atoms: a copy's are not its
+    // template's), of four of its points, the same four each time (taken out as put in)
+    float3 col = float3(0.0);
+    uint   nvis = 0u;
+    Batch  bi = batch_inst(a.batches, slot, m);
+    uint   cnt = max(b.count, 1u), step = cnt / 4u + 1u, h0 = (m * 2654435761u) % cnt;
+    if (l.x <= h.x) {
+        for (uint k = 0u; k < 4u; ++k) {
+            uint pi = agg_point(bi, (h0 + k * step) % cnt);
+            uint ai = attr_of(bi, pi);
+            if (!attr_visible(bi, ai)) continue;
+            float4 f = unpack_rgba8(b.kind == KIND_SPHERES ? sphere_color_packed(bi, pi, ai) : attr_color_packed(bi, ai));
+            col += f.rgb * f.rgb;
+            nvis += 1u;
+        }
+    }
+    {   // the instances in it (F[19]): none, the march has nothing to do (sub uniform over the wave: a group's)
+        uint c = WaveActiveCountBits(nvis != 0u);
+        if (WaveIsFirstLane()) InterlockedAdd(F[19], sub ? 0u - c : c);
+    }
+    if (nvis == 0u) return;     // (none of it shown: not in it)
+    float pad = b.kind == KIND_SPHERES ? l.w * b.s0 + b.s1 : b.kind == KIND_SPLINES ? l.w : l.w * capsule_reach(b);
+    Mat    T  = load_transform(b.p->transforms, m);
+    float3 ci = mulp(T, 0.5 * (l.xyz + h.xyz));
+    float3 hl = 0.5 * (h.xyz - l.xyz) + pad;
+    float3 bx = max(h.xyz - l.xyz, float3(max(2.0 * pad, 1e-6)));
+    float  d  = pow(bx.x * bx.y * bx.z / float(max(b.count, 1u)), 1.0 / 3.0);
+    float  x  = min(d / max(2.0 * pad, 1e-6), 1.0);
+    float  cc = sqrt(1.0 - x * x);
+    float  sc = length(T.c0.xyz);
+    float  sph = float(max(b.count, 1u)) * 3.14159265 * pad * pad * sc * sc;
+    float3 a0 = T.c0.xyz * hl.x, a1 = T.c1.xyz * hl.y, a2 = T.c2.xyz * hl.z;
+    float  A  = min(2.0 * (length(cross(a0, a1)) + length(cross(a1, a2)) + length(cross(a0, a2))), sph) * float(nvis) * 0.25;
+    float kd = 2.0 * (1.0 + cc + cc * cc) / (3.0 * (1.0 + cc));
+    field_deposit(F, ci, A, col / float(nvis) * kd * (0.5 + 0.5 * kd), sub);
+}
+uint*  field_chg(uint* F)  { return field_pool(F) + F[11] * FIELD_BW; }     // the groups changed: count, (slot, group | out)
+void field_deposit(uint* F, float3 p, float A, float3 col, bool sub) {
+    float  h = asfloat(F[3]);
+    uint3  n = uint3(F[4], F[5], F[6]);
+    float3 g = (p - field_lo(F)) / h - 0.5;
+    int3   i0 = int3(floor(g));
+    float3 f = g - float3(i0);
+    for (uint k = 0u; k < 8u; ++k) {
+        int3 c = i0 + int3(int(k & 1u), int((k >> 1) & 1u), int(k >> 2));
+        uint vi = field_vi(F, c);
+        if (vi == 0u) continue;
+        float3 w3 = float3((k & 1u) != 0u ? f.x : 1.0 - f.x, (k & 2u) != 0u ? f.y : 1.0 - f.y, (k & 4u) != 0u ? f.z : 1.0 - f.z);
+        uint   q  = uint(round(w3.x * w3.y * w3.z * A * FIELD_FX));   // (the same both ways: taken out exactly as put in)
+        if (q == 0u) continue;
+        InterlockedAdd(field_pool(F)[vi - 1u], sub ? 0u - q : q);
+    }
+    // the bricks counted (each once) where a sample reads its voxels: a sample at g reads floor(g - 0.5) and the voxel
+    // after, its brick that of floor(g) (field_march's), so those of the voxels a voxel past its own either side
+    {
+        int3 b0 = (i0 - 1) >> 3, b1 = (i0 + 2) >> 3;
+        int3 bn = int3(int(F[8]), int(F[9]), int(F[10]));
+        for (int bz = b0.z; bz <= b1.z; ++bz) for (int by = b0.y; by <= b1.y; ++by) for (int bx = b0.x; bx <= b1.x; ++bx) {
+            if (bx < 0 || by < 0 || bz < 0 || bx >= bn.x || by >= bn.y || bz >= bn.z) continue;
+            InterlockedAdd(field_cnt(F)[field_bi(F, uint3(bx, by, bz))], sub ? 0xFFFFFFFFu : 1u);
+            InterlockedAdd(field_ccnt(F)[field_ci3(F, uint3(bx, by, bz) >> 3)], sub ? 0xFFFFFFFFu : 1u);
+        }
+    }
+    // its colour into its cell (the nearest: a cell four voxels across)
+    uint ci = field_ci(F, int3(floor((p - field_lo(F)) / h)) >> 2);
+    if (ci != 0u) {
+        uint4 q = uint4(round(float4(1.0, col) * (A * FIELD_FX)));
+        if (sub) q = uint4(0u) - q;
+        uint* o = field_pool(F) + (ci - 1u);
+        InterlockedAdd(o[0], q.x); InterlockedAdd(o[1], q.y); InterlockedAdd(o[2], q.z); InterlockedAdd(o[3], q.w);
+    }
+}
+// its area, trilinear, at g (voxels: a voxel's centre at its index + 0.5)
+// (cb, ct: a brick the caller has looked up, its table entry: not looked up again)
+float field_area_in(uint* F, uint3 n, float3 g, uint3 cb, uint ct) {
+    float3 gg = g - 0.5;
+    int3   i0 = int3(floor(gg));
+    float3 f  = gg - float3(i0);
+    float  c[8];
+    uint3  l0 = uint3(i0) & 7u;
+    if (all(i0 >= int3(0)) && all(l0 < uint3(7u)) && all(i0 + 1 < int3(n))) {
+        // its eight in one brick (two thirds of the samples): one look in the table, then the brick's own
+        uint3 b = uint3(i0) >> 3u;
+        uint  t = all(b == cb) ? ct : field_tab(F)[field_bi(F, b)];
+        if (t == 0u) return 0.0;
+        uint* pb = field_pool(F) + (t - 1u) * FIELD_BW + l0.x + 8u * (l0.y + 8u * l0.z);
+        [ForceUnroll] for (uint k = 0u; k < 8u; ++k)
+            c[k] = max(float(asint(pb[(k & 1u) + 8u * ((k >> 1) & 1u) + 64u * (k >> 2)])), 0.0);   // (signed: none below 0)
+    } else {
+        [ForceUnroll] for (uint k = 0u; k < 8u; ++k) {
+            uint vi = field_vi(F, i0 + int3(int(k & 1u), int((k >> 1) & 1u), int(k >> 2)));
+            c[k] = vi == 0u ? 0.0 : max(float(asint(field_pool(F)[vi - 1u])), 0.0);     // (signed: none below 0)
+        }
+    }
+    return lerp(lerp(lerp(c[0], c[1], f.x), lerp(c[2], c[3], f.x), f.y), lerp(lerp(c[4], c[5], f.x), lerp(c[6], c[7], f.x), f.y), f.z);
+}
+float field_area(uint* F, uint3 n, float3 g) { return field_area_in(F, n, g, uint3(0xFFFFFFFFu), 0u); }
+void field_march(Args a, ViewData v, Lists L, bool occ, uint gi, uint g0) {
+    uint*  F  = L.field;
+    uint   P  = a.width * a.height;
+    float3 lo = field_lo(F);
+    float  h  = asfloat(F[3]);
+    uint3  n  = uint3(F[4], F[5], F[6]), nb = uint3(F[8], F[9], F[10]);
+    float3 hi = lo + float3(n) * h;
+    float  kmu = 1.0 / (FIELD_FX * h * h * h);              // a voxel's area sum to its extinction coefficient
+    for (uint tl = g0; tl < L.splat_tx * L.splat_ty; tl += 65535u) {
+        uint2 tc = uint2(tl % L.splat_tx, tl / L.splat_tx);
+        uint2 px = tc * SPLAT_TILE + uint2(gi & 15u, gi >> 4);
+        if (px.x >= a.width || px.y >= a.height) continue;
+        uint   p   = px.y * a.width + px.x;
+        if (F[19] == 0u) { L.splat_img[3u * P + p] = 0u; L.splat_img[4u * P + p] = 0u; L.splat_img[2u * P + p] = 0u; continue; }     // (nothing in it)
+        float  dop = a.src.Load(int3(int2(px), 0));
+        Ray    rr  = pixel_ray(v, float2(px) + 0.5);
+        float3 ow  = mulp(M(v, inv_view), rr.o);
+        float3 dw  = normalize(mulv(M(v, inv_view), rr.d));
+        float3 id  = float3(abs(dw.x) > 1e-12 ? 1.0 / dw.x : 1e30, abs(dw.y) > 1e-12 ? 1.0 / dw.y : 1e30, abs(dw.z) > 1e-12 ? 1.0 / dw.z : 1e30);
+        float3 ta  = (lo - ow) * id, tb = (hi - ow) * id;
+        float3 tn  = min(ta, tb), tf = max(ta, tb);
+        float  t   = max(max(max(tn.x, tn.y), tn.z), 0.0), t1 = min(min(tf.x, tf.y), tf.z);
+        if (dop > 0.0) {        // to the opaque surface at most (its blocks' holes, where groups are drawn as instances, not marched)
+            float3 pw = mulp(M(v, inv_view), unproject(M(v, inv_proj), pixel_ndc(v, float2(px) + 0.5), dop));
+            t1 = min(t1, dot(pw - ow, dw));
+        }
+        float  T = 1.0, dmid = 0.0, dfirst = 0.0, docc = 0.0;
+        float3 C = float3(0.0), N = float3(0.0), gn = float3(0.0);
+        // a voxel a step: the trilinear's samples a voxel apart, at any phase, sum to its integral (a membrane thinner
+        // than a voxel, spread over two by its deposit, kept); half as many as at half a voxel, the march half as long
+        float  st = h;
+        // its steps' phase a pixel's own (no rings where the surface crosses them)
+        uint   hs = (px.x * 73856093u) ^ (px.y * 19349663u);
+        hs = (hs ^ (hs >> 13u)) * 1274126177u;
+        t += (float((hs >> 8u) & 0xFFFFu) + 0.5) / 65536.0 * st;
+        uint3 cb = uint3(0xFFFFFFFFu);      // the brick the ray is in (looked up once as it enters), its table entry
+        uint  ct = 0u;
+        for (uint it = 0u; it < 8192u && t < t1; ++it) {
+            float3 q = ow + dw * t;
+            float3 g = (q - lo) / h;
+            uint3  bc = min(uint3(max(g, float3(0.0))) / 8u, nb - 1u);
+            if (any(bc != cb)) {
+            if (field_ccnt(F)[field_ci3(F, bc >> 3)] == 0u) {
+                // past the coarse cell (64 voxels across), as past a brick
+                float3 b0 = lo + float3((bc >> 3) * 64u) * h, b1 = b0 + 64.0 * h;
+                float3 te = max((b0 - ow) * id, (b1 - ow) * id);
+                float  tx = min(min(te.x, te.y), te.z);
+                t += max(ceil((tx - t) / st), 1.0) * st;
+                continue;
+            }
+            uint  bi = field_bi(F, bc);
+            uint  tb = field_tab(F)[bi];
+            if (field_cnt(F)[bi] == 0u) {      // (one not allocated next to one that is: its samples read that one's voxels)
+                // past the brick (its far side along the ray), on the march's own steps
+                float3 b0 = lo + float3(bc * 8u) * h, b1 = b0 + 8.0 * h;
+                float3 te = max((b0 - ow) * id, (b1 - ow) * id);
+                float  tx = min(min(te.x, te.y), te.z);
+                t += max(ceil((tx - t) / st), 1.0) * st;
+                continue;
+            }
+            cb = bc; ct = tb;
+            }
+            float  mu  = field_area_in(F, n, g, cb, ct) * kmu;
+            if (mu > 0.0) {
+                float al = 1.0 - exp(-mu * st);
+                if (al >= 1.0 / 1024.0) {
+                    // (in front of the opaque surface: the march ends at it, t1)
+                    if (occ) {
+                        // (a voxel behind: what lies on its surface, drawn as instances, before it, not culled)
+                        if (T * (1.0 - al) <= 0.5) { T = 0.0; dmid = clip_depth(v, mulp(M(v, view), q + dw * h)); break; }
+                        T *= 1.0 - al;
+                        t += st;
+                        continue;
+                    }
+                    if (dfirst == 0.0) { dfirst = clip_depth(v, mulp(M(v, view), q)); gn = g; }
+                    if (1.0 - T < 0.5 && 1.0 - T * (1.0 - al) >= 0.5) {
+                        // where in the step it reached half (the step's opacity even along it)
+                        float u = log(0.5 / T) / log(max(1.0 - al, 1e-6));          // its share of the step, 0..1
+                        dmid = clip_depth(v, mulp(M(v, view), q + dw * ((u - 0.5) * st)));
+                        docc = clip_depth(v, mulp(M(v, view), q + dw * ((u - 0.5) * st + h)));   // (a voxel behind: the pyramid's)
+                        gn = g + dw * ((u - 0.5) * st / h);
+                    }
+                    T *= 1.0 - al;
+                    if (T < 0.01) break;
+                }
+            }
+            t += st;
+        }
+        if (occ) {
+            L.splat_img[3u * P + p] = T <= 0.5 ? asuint(dmid) : 0u;
+        } else {
+            float al = 1.0 - T;
+            // (what lies behind its half opacity, a voxel on, culled: the pyramid's, hiz_reduce)
+            L.splat_img[3u * P + p] = T <= 0.5 ? asuint(docc) : 0u;
+            // opaque (half its light kept at most, in front of the opaque surface): a surface as the raster's, its depth in
+            // the fifth plane for field_fs (the targets: shaded under the occlusion and shadows, casting them), not a layer
+            bool solid = T <= 0.5 && dmid != 0.0;
+            if (al >= 1.0 / 255.0) {
+                // its normal once, where it is half opaque (else where it began): the area's gradient, against it, by
+                // central differences a voxel apart of the trilinear (continuous across the voxels' faces, where the
+                // trilinear's own derivative steps: blocks)
+                float3 gr = float3(field_area(F, n, gn + float3(1, 0, 0)) - field_area(F, n, gn - float3(1, 0, 0)),
+                                   field_area(F, n, gn + float3(0, 1, 0)) - field_area(F, n, gn - float3(0, 1, 0)),
+                                   field_area(F, n, gn + float3(0, 0, 1)) - field_area(F, n, gn - float3(0, 0, 1)));
+                N = dot(gr, gr) > 0.0 ? normalize(mulv(M(v, view), -gr)) : -rr.d;
+                C = field_color(F, gn) * al;                            // (its colour there, its cells')
+            }
+            L.splat_img[4u * P + p] = solid ? asuint(dmid) : 0u;
+            if (WaveActiveAnyTrue(solid) && WaveIsFirstLane()) { F[24] = 3u; F[25] = 1u; }   // field_fs drawn (its indirect draw)
+            if (al < 1.0 / 255.0) {
+                L.splat_img[2u * P + p] = 0u;
+            } else {
+                uint4  c8 = uint4(round(saturate(float4(linear_to_srgb(saturate(C / al)), al)) * 255.0));
+                float2 on = oct_encode(length(N) > 0.0 ? normalize(N) : float3(0.0, 0.0, 1.0));
+                L.splat_img[p]          = c8.x | (c8.y << 8) | (c8.z << 16) | (c8.w << 24);
+                L.splat_img[P + p]      = float_to_half(on.x) | (float_to_half(on.y) << 16);
+                L.splat_img[2u * P + p] = solid ? 0u : asuint(dmid != 0.0 ? dmid : dfirst);
+            }
+        }
+    }
+}
+
 groupshared uint   sp_s[256];
 groupshared float  sp_key[256];
 groupshared uint   sp_idx[256];
@@ -4585,6 +4964,15 @@ groupshared float4 sp_b[256];       // conic, opacity
 groupshared float4 sp_c[256];       // colour (linear)
 groupshared float4 sp_v[256];       // normal (view space)
 groupshared uint   sp_done;
+
+// PROTOTYPE (field): the march as its own kernel (mode 9: occluders, 10: blended), apart from splat's threadgroup
+// memory and registers: in it the dependent loads of a few steps a pixel had too few threads to hide behind (6 ms)
+[shader("compute")]
+[numthreads(256, 1, 1)]
+void field_march_k(uint3 gid : SV_GroupID, uint gi : SV_GroupIndex) {
+    Args a = MD_ARGS;
+    field_march(a, a.vd, lists_at(a.lists), a.mode == 9u, gi, gid.x);
+}
 
 [shader("compute")]
 [numthreads(256, 1, 1)]
@@ -4597,6 +4985,7 @@ void splat(uint3 tid : SV_DispatchThreadID, uint3 gid : SV_GroupID, uint gi : SV
     uint*    cnt  = splat_cnt(L);
     uint     nc   = splat_nc(L);
     uint     nb   = (nc + 1023u) / 1024u;
+    if (mode >= 9u) { field_march(a, v, L, mode == 9u, gi, gid.x); return; }      // PROTOTYPE: the field, 9 as 8, 10 as 7
     if (mode == 1u) {
         uint n = v.total_copy_work;
         for (uint i = tid.x; i < n; i += 65535u * 256u) {
@@ -6399,6 +6788,27 @@ MergeOut merge_fs(FullV i) {
     return o;
 }
 
+// PROTOTYPE (field): the field where it is opaque (field_march: splat_img's fifth plane, its colour and normal in the
+// first two) into the targets as a surface: its id FIELD_ID (no batch: picks nothing; the resolve keeps it)
+static const uint FIELD_ID = 0xFFFFFFF0u;
+[shader("fragment")]
+MergeOut field_fs(FullV i) {
+    Args a = MD_ARGS;
+    uint2 px = uint2(i.pos.xy);
+    if (!in_target(a, px)) discard;
+    uint  P = a.width * a.height, p = px.y * a.width + px.x;
+    float d = asfloat(a.lists->splat_img[4u * P + p]);
+    if (!(d > 0.0)) discard;
+    uint  c8 = a.lists->splat_img[p], nb = a.lists->splat_img[P + p];
+    MergeOut o;
+    o.id     = uint2(FIELD_ID, 0u);
+    o.n      = float2(half_to_float(nb & 0xFFFFu), half_to_float(nb >> 16));
+    o.color  = float4(float(c8 & 0xFFu), float((c8 >> 8) & 0xFFu), float((c8 >> 16) & 0xFFu), 255.0) / 255.0;
+    o.motion = splat_motion(a.vd, px, d);
+    o.depth  = d;
+    return o;
+}
+
 // A depth-only frame's: the compute raster's depth alone. In a struct: a bare `float f(...) : SV_Depth` lowers to
 // Metal as colour 0, which a pass without colour attachments drops (the sub-pixel elements were missing)
 struct MergeDepthOut {
@@ -7925,7 +8335,7 @@ uint resolve_body<let SPL : int>(uint3 tid) {
     int2  px  = int2(tid.xy);
     uint2 idv = a.id.Load(int3(px, 0));
     if ((idv.y >> 20) == 0u) {
-        if (SPL != 0 || a.mode == 0u) return 0u;        // a raster's frame: the raster cleared it
+        if (SPL != 0 || a.mode == 0u || idv.x == FIELD_ID) return 0u;     // a raster's frame: the raster cleared it (the field: field_fs')
         a.color[px]  = float4(0.0);
         a.normal[px] = float2(0.0);
         a.motion[px] = float2(0.0);
