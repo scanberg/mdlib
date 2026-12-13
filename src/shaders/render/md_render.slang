@@ -4913,7 +4913,7 @@ float4 field_area_in(uint* F, uint3 n, float3 g, uint3 cb, uint ct) {
     return lerp(lerp(lerp(c[0], c[1], f.x), lerp(c[2], c[3], f.x), f.y), lerp(lerp(c[4], c[5], f.x), lerp(c[6], c[7], f.x), f.y), f.z);
 }
 float4 field_area(uint* F, uint3 n, float3 g) { return field_area_in(F, n, g, uint3(0xFFFFFFFFu), 0u); }
-void field_march(Args a, ViewData v, Lists L, bool occ, uint gi, uint g0) {
+void field_march(Args a, ViewData v, Lists L, uint gi, uint g0) {
     uint*  F  = L.field;
     uint   P  = a.width * a.height;
     float3 lo = field_lo(F);
@@ -5000,13 +5000,6 @@ void field_march(Args a, ViewData v, Lists L, bool occ, uint gi, uint g0) {
                 float al = 1.0 - exp(-mu * st);
                 if (al >= 1.0 / 1024.0) {
                     // (in front of the opaque surface: the march ends at it, t1)
-                    if (occ) {
-                        // (a voxel behind: what lies on its surface, drawn as instances, before it, not culled)
-                        if (T * (1.0 - al) <= 0.5) { T = 0.0; dmid = clip_depth(v, mulp(M(v, view), q + dw * h)); break; }
-                        T *= 1.0 - al;
-                        t += st;
-                        continue;
-                    }
                     if (dfirst == 0.0) { dfirst = clip_depth(v, mulp(M(v, view), q)); gn = g; }
                     if (1.0 - T < 0.5 && 1.0 - T * (1.0 - al) >= 0.5) {
                         // where in the step it reached half (the step's opacity even along it)
@@ -5021,39 +5014,35 @@ void field_march(Args a, ViewData v, Lists L, bool occ, uint gi, uint g0) {
             }
             t += st;
         }
-        if (occ) {
-            L.splat_img[3u * P + p] = T <= 0.5 ? asuint(dmid) : 0u;
+        float al = 1.0 - T;
+        // (what lies behind its half opacity, a voxel on, culled: the pyramid's, hiz_reduce)
+        L.splat_img[3u * P + p] = T <= 0.5 ? asuint(docc) : 0u;
+        // opaque (half its light kept at most, in front of the opaque surface): a surface as the raster's, its depth in
+        // the fifth plane for field_fs (the targets: shaded under the occlusion and shadows, casting them), not a layer
+        bool solid = T <= 0.5 && dmid != 0.0;
+        if (al >= 1.0 / 255.0) {
+            // its normal once, where it is half opaque (else where it began): the area's gradient, against it, by
+            // central differences a voxel apart of the trilinear (continuous across the voxels' faces, where the
+            // trilinear's own derivative steps: blocks)
+            // (the classes shown there: those begun by gn's t)
+            float  tg = dot(gn * h + lo - ow, dw);
+            float4 on = float4(tg >= ts.x ? 1.0 : 0.0, tg >= ts.y ? 1.0 : 0.0, tg >= ts.z ? 1.0 : 0.0, tg >= ts.w ? 1.0 : 0.0);
+            float3 gr = float3(dot(field_area(F, n, gn + float3(1, 0, 0)) - field_area(F, n, gn - float3(1, 0, 0)), on),
+                               dot(field_area(F, n, gn + float3(0, 1, 0)) - field_area(F, n, gn - float3(0, 1, 0)), on),
+                               dot(field_area(F, n, gn + float3(0, 0, 1)) - field_area(F, n, gn - float3(0, 0, 1)), on));
+            N = dot(gr, gr) > 0.0 ? normalize(mulv(M(v, view), -gr)) : -rr.d;
+            C = field_color(F, gn) * al;                            // (its colour there, its cells')
+        }
+        L.splat_img[4u * P + p] = solid ? asuint(dmid) : 0u;
+        if (WaveActiveAnyTrue(solid) && WaveIsFirstLane()) { F[24] = 3u; F[25] = 1u; }   // field_fs drawn (its indirect draw)
+        if (al < 1.0 / 255.0) {
+            L.splat_img[2u * P + p] = 0u;
         } else {
-            float al = 1.0 - T;
-            // (what lies behind its half opacity, a voxel on, culled: the pyramid's, hiz_reduce)
-            L.splat_img[3u * P + p] = T <= 0.5 ? asuint(docc) : 0u;
-            // opaque (half its light kept at most, in front of the opaque surface): a surface as the raster's, its depth in
-            // the fifth plane for field_fs (the targets: shaded under the occlusion and shadows, casting them), not a layer
-            bool solid = T <= 0.5 && dmid != 0.0;
-            if (al >= 1.0 / 255.0) {
-                // its normal once, where it is half opaque (else where it began): the area's gradient, against it, by
-                // central differences a voxel apart of the trilinear (continuous across the voxels' faces, where the
-                // trilinear's own derivative steps: blocks)
-                // (the classes shown there: those begun by gn's t)
-                float  tg = dot(gn * h + lo - ow, dw);
-                float4 on = float4(tg >= ts.x ? 1.0 : 0.0, tg >= ts.y ? 1.0 : 0.0, tg >= ts.z ? 1.0 : 0.0, tg >= ts.w ? 1.0 : 0.0);
-                float3 gr = float3(dot(field_area(F, n, gn + float3(1, 0, 0)) - field_area(F, n, gn - float3(1, 0, 0)), on),
-                                   dot(field_area(F, n, gn + float3(0, 1, 0)) - field_area(F, n, gn - float3(0, 1, 0)), on),
-                                   dot(field_area(F, n, gn + float3(0, 0, 1)) - field_area(F, n, gn - float3(0, 0, 1)), on));
-                N = dot(gr, gr) > 0.0 ? normalize(mulv(M(v, view), -gr)) : -rr.d;
-                C = field_color(F, gn) * al;                            // (its colour there, its cells')
-            }
-            L.splat_img[4u * P + p] = solid ? asuint(dmid) : 0u;
-            if (WaveActiveAnyTrue(solid) && WaveIsFirstLane()) { F[24] = 3u; F[25] = 1u; }   // field_fs drawn (its indirect draw)
-            if (al < 1.0 / 255.0) {
-                L.splat_img[2u * P + p] = 0u;
-            } else {
-                uint4  c8 = uint4(round(saturate(float4(linear_to_srgb(saturate(C / al)), al)) * 255.0));
-                float2 on = oct_encode(length(N) > 0.0 ? normalize(N) : float3(0.0, 0.0, 1.0));
-                L.splat_img[p]          = c8.x | (c8.y << 8) | (c8.z << 16) | (c8.w << 24);
-                L.splat_img[P + p]      = float_to_half(on.x) | (float_to_half(on.y) << 16);
-                L.splat_img[2u * P + p] = solid ? 0u : asuint(dmid != 0.0 ? dmid : dfirst);
-            }
+            uint4  c8 = uint4(round(saturate(float4(linear_to_srgb(saturate(C / al)), al)) * 255.0));
+            float2 on = oct_encode(length(N) > 0.0 ? normalize(N) : float3(0.0, 0.0, 1.0));
+            L.splat_img[p]          = c8.x | (c8.y << 8) | (c8.z << 16) | (c8.w << 24);
+            L.splat_img[P + p]      = float_to_half(on.x) | (float_to_half(on.y) << 16);
+            L.splat_img[2u * P + p] = solid ? 0u : asuint(dmid != 0.0 ? dmid : dfirst);
         }
     }
 }
@@ -5067,13 +5056,13 @@ groupshared float4 sp_c[256];       // colour (linear)
 groupshared float4 sp_v[256];       // normal (view space)
 groupshared uint   sp_done;
 
-// PROTOTYPE (field): the march as its own kernel (mode 9: occluders, 10: blended), apart from splat's threadgroup
+// PROTOTYPE (field): the march as its own kernel, apart from splat's threadgroup
 // memory and registers: in it the dependent loads of a few steps a pixel had too few threads to hide behind (6 ms)
 [shader("compute")]
 [numthreads(256, 1, 1)]
 void field_march_k(uint3 gid : SV_GroupID, uint gi : SV_GroupIndex) {
     Args a = MD_ARGS;
-    field_march(a, a.vd, lists_at(a.lists), a.mode == 9u, gi, gid.x);
+    field_march(a, a.vd, lists_at(a.lists), gi, gid.x);
 }
 
 [shader("compute")]
@@ -5087,7 +5076,6 @@ void splat(uint3 tid : SV_DispatchThreadID, uint3 gid : SV_GroupID, uint gi : SV
     uint*    cnt  = splat_cnt(L);
     uint     nc   = splat_nc(L);
     uint     nb   = (nc + 1023u) / 1024u;
-    if (mode >= 9u) { field_march(a, v, L, mode == 9u, gi, gid.x); return; }      // PROTOTYPE: the field, 9 as 8, 10 as 7
     if (mode == 1u) {
         uint n = v.total_copy_work;
         for (uint i = tid.x; i < n; i += 65535u * 256u) {

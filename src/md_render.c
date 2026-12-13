@@ -3399,7 +3399,6 @@ static bool run_splats(md_gpu_stream_t s, md_render_view_t v, bool blend) {
            it there and in the layers' resolve. Of the groups in it as the raster before decided (this raster's changes
            come in cull_copies, after it): a group turning drawn as both a raster, as the splats were */
         if (blend) return true;
-        a.mode = 10;
         if (!md_gpu_memset(s, v->field_mem + 24u * 4u, 0, 8u)) return false;     /* field_fs' draw: none unless the march sets it */
         if (!md_gpu_launch(s, v->r->k_field_march, md_gpu_grid(g_tiles < 65535u ? g_tiles : 65535u, 1, 1), &a, sizeof(a))) return false;
         PASS_DONE("field march");
