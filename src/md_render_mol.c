@@ -22,7 +22,7 @@
 
 /* The bonds' groups are the kinds' three bits (MD_RENDER_MOL_BOND_KIND) */
 _Static_assert(MD_BOND_FLAG_KIND_MASK == (MD_RENDER_MOL_BOND_KIND_COUNT - 1) << 5, "md_bond_kind_t is no longer bits 5-7");
-_Static_assert(MD_RENDER_MOL_PART_LIPID_FAR + 2 <= MD_RENDER_MOL_PART_HALF, "the parts run into PART_HALF");
+_Static_assert(MD_RENDER_MOL_PART_BACKBONE_FAR + 1 <= MD_RENDER_MOL_PART_HALF, "the parts run into PART_HALF");
 #define COVALENT MD_RENDER_MOL_BOND_KIND(MD_BOND_KIND_COVALENT)
 
 /* md_gl's BOND DASHES, and the ionic and halogen bonds between them */
@@ -894,6 +894,7 @@ static uint32_t lod_build(lod_level_t lv[MD_RENDER_MOL_LOD_LEVELS], uint32_t** a
 #define STEROL_HALF_THICKNESS   1.0f    /* the ring system of a sterol: a slab as thick as a chain, */
 #define STEROL_HALF_WIDTH       2.0f    /* twice as wide, */
 #define STEROL_SECTION          3.2f    /* its sections a ring apart */
+#define BACKBONE_FAR_RADIUS     2.0f    /* the protein backbone's spheres far away (cartoon.lod) */
 #define SKELETON_RADIUS         1.5f    /* without its rings to lay it out: a round tube */
 
 enum { LIPID_TUBE_CHAIN = 0, LIPID_TUBE_SKELETON, LIPID_TUBE_SLAB, LIPID_TUBES };
@@ -1653,8 +1654,8 @@ bool md_render_mol_plan(md_render_mol_plan_t* out, const md_system_t* sys, const
     for (uint32_t k = 0; k < n; ++k) inv[k] = UINT32_MAX;          /* not resident: no point */
     for (uint32_t k = 0; k < n_res; ++k) inv[order[k]] = k;
 
-    /* The protein backbone's control points: a residue whose CA, C and O have
-       points that stay (not in a small molecule), in pieces of consecutive
+    /* The protein backbone's control points: a residue whose CA, C and O (a
+       trace's bead) have points that stay (not in a small molecule), in pieces of consecutive
        such residues within a range of sys->protein_backbone; a piece of one
        is left out (a spline needs two) */
     const md_protein_backbone_data_t* PB = &sys->protein_backbone;
@@ -1674,12 +1675,16 @@ bool md_render_mol_plan(md_render_mol_plan_t* out, const md_system_t* sys, const
                 bool ok = false;
                 if (g < e && g < n_seg) {
                     const md_amino_acid_atoms_t at = PB->segment.atoms[g];
-                    ok = BB_ATOM_OK(at.ca) && BB_ATOM_OK(at.c) && BB_ATOM_OK(at.o);
+                    /* a trace (coarse grained: the bead in ca) has no carbonyl: its
+                       C and O are its bead, so a straight stretch of it takes the
+                       perpendicular of the trace alone (bb_support) */
+                    const bool trace = at.c < 0 && at.o < 0;
+                    ok = BB_ATOM_OK(at.ca) && (trace || (BB_ATOM_OK(at.c) && BB_ATOM_OK(at.o)));
                     if (ok) {
                         cp_index[n_cp]       = inv[at.ca];
                         cp_seg[n_cp]         = g;
-                        cp_co[2 * n_cp + 0]  = inv[at.c];
-                        cp_co[2 * n_cp + 1]  = inv[at.o];
+                        cp_co[2 * n_cp + 0]  = inv[trace ? at.ca : at.c];
+                        cp_co[2 * n_cp + 1]  = inv[trace ? at.ca : at.o];
                         n_cp++;
                     }
                 }
@@ -4337,6 +4342,8 @@ static uint32_t emit_batches(const md_render_mol_topo_t* topo, md_gpu_addr_t dyn
            selection, visibility); the axes this block's (the update's); the
            pick's id the residue's segment */
         uint32_t n = 0;
+        const float* lod = rep->params.cartoon.lod;
+        const bool   far = lod[0] > lod[1] && lod[1] > 0.0f;
         if (topo->backbone_count) {
             const dyn_layout_t D = dyn_of(topo);
             md_render_batch_t b = base;
@@ -4348,7 +4355,31 @@ static uint32_t emit_batches(const md_render_mol_topo_t* topo, md_gpu_addr_t dyn
             b.style.splines.axis    = dynamic + D.bb_axis;
             b.style.splines.profile = rep->params.cartoon.profile;
             b.style.splines.radius  = 0.2f;     /* without a profile: the coil */
+            if (far) {
+                b.fade.mode  |= MD_RENDER_FADE_THIN;
+                b.fade.out[0] = lod[0];
+                b.fade.out[1] = lod[1];
+            }
             put(out, cap, &n, &b);
+            if (far) {
+                /* far: a sphere per control point (a residue's CA, 3.8 A apart: they overlap into a round tube about
+                   as thick as a helix), handed over to across `lod` by THIN over the parts' attributes */
+                md_render_batch_t f = base;
+                f.key   = (rep->key << 8) | MD_RENDER_MOL_PART_BACKBONE_FAR;
+                f.kind  = MD_RENDER_SPHERES;
+                f.count = topo->backbone_count;
+                f.index = topo->backbone_index;
+                f.id    = topo->backbone_segment;
+                f.points.radius_table       = 0;
+                f.points.radius_table_count = 0;
+                f.style.spheres.radius_scale = 0.0f;
+                f.style.spheres.radius_add   = BACKBONE_FAR_RADIUS;
+                f.style.spheres.spline_index = true;
+                f.fade.mode  |= MD_RENDER_FADE_THIN;
+                f.fade.in[0]  = lod[0];
+                f.fade.in[1]  = lod[1];
+                put(out, cap, &n, &f);
+            }
         }
         /* The nucleic acids: the band through the C4' (its atom the part's
            attribute), the rings (from the colour's corner), the sticks; each
@@ -4411,8 +4442,6 @@ static uint32_t emit_batches(const md_render_mol_topo_t* topo, md_gpu_addr_t dyn
                 put(out, cap, &n, &b);
             }
             const float radius[3] = { LIPID_TAIL_RADIUS, SKELETON_RADIUS, 0.0f };
-            const float* lod = rep->params.cartoon.lod;
-            const bool   far = lod[0] > lod[1] && lod[1] > 0.0f;
             uint32_t first_t = 0;
             for (uint32_t k = 0; k < LIPID_TUBES; ++k) {
                 const uint32_t cnt = topo->lipid_tube_count[k];
@@ -4729,7 +4758,8 @@ bool md_render_mol_decode_pick(const md_render_pick_t* pick, md_render_mol_hit_t
         hit->atom    = pick->attr;
         return true;
     }
-    if (part == MD_RENDER_MOL_PART_BACKBONE && pick->kind == MD_RENDER_SPLINES) {
+    if ((part == MD_RENDER_MOL_PART_BACKBONE && pick->kind == MD_RENDER_SPLINES) ||
+        (part == MD_RENDER_MOL_PART_BACKBONE_FAR && pick->kind == MD_RENDER_SPHERES)) {
         hit->kind    = MD_RENDER_MOL_HIT_BACKBONE;
         hit->segment = pick->id;
         hit->atom    = pick->attr;

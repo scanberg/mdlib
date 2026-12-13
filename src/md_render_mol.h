@@ -989,8 +989,9 @@ typedef struct md_render_mol_rep_t {
            lipids' round tubes hand over to a sphere at each of their control
            points (twice the tube's radius, the gaps between them under a
            pixel there), each part whole, by THIN: tubes are the costliest
-           thing at a few pixels, spheres the cheapest. {0, 0}: tubes
-           throughout. The representation's own `in` stays on the tubes, its
+           thing at a few pixels, spheres the cheapest; so does the
+           protein backbone, to a sphere of 2 A at each residue. {0, 0}:
+           tubes throughout. The representation's own `in` stays on the tubes, its
            `out` goes to the spheres. lod_coarse: {start, end}, farther,
            across which all of the cartoon hands over to the topology's
            level of detail (spacefill's spheres, each level's band the one
@@ -1107,6 +1108,8 @@ enum {
     MD_RENDER_MOL_PART_LIPID_FAR = MD_RENDER_MOL_PART_LOD + 2 * MD_RENDER_MOL_LOD_LEVELS,
                                         /* + 0 chains, 1 ring systems: the lipid tubes' spheres past the
                                            cartoon's lod band */
+    MD_RENDER_MOL_PART_BACKBONE_FAR = MD_RENDER_MOL_PART_LIPID_FAR + 2,
+                                        /* the protein backbone's spheres past the cartoon's lod band */
     /* | a capsule part: its second halves across the periodic boundary (in a
        periodic cell every capsule part but the gaps is between the points'
        nearest images, drawn whole or in halves by two batches: the part
