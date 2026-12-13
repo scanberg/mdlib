@@ -2072,6 +2072,10 @@ static void fade_band(float out_ab[2], const float band[2], float px, bool ortho
     out_ab[1] = (float)(-px * d0 * a);
 }
 
+/* PROTOTYPE: the density field in place of the splats (MDR_FIELD) */
+static bool field_on(void) { static int on = -1; if (on < 0) on = getenv("MDR_FIELD") != NULL; return on != 0; }
+static bool aggregates(const md_render_batch_t* b);
+
 static void fade_bands(gpu_batch_t* g, const md_render_batch_t* b, const md_render_frame_t* f) {
     g->fade_out_a = g->fade_out_b = g->fade_in_a = g->fade_in_b = 0.0f;
     if (!(g->flags & (F_FADE_OUT | F_FADE_IN))) return;
@@ -2404,6 +2408,13 @@ static bool upload_tables(md_gpu_stream_t s, md_render_view_t v, const md_render
         }
         set_fields(&v->table[i], b, cs, sd);
         fade_bands(&v->table[i], b, f);
+        if (field_on() && !b->fade.mode && !f->depth_only && aggregates(b)) {
+            /* PROTOTYPE: the field's handover band, its atoms thinned across it as the field fades in (md_render.slang's
+               field_band: its numbers the device's, agg_stats mode 12; FIELD_FADE_MARK marks the batches) */
+            v->table[i].flags     |= F_FADE_OUT | F_FADE_THIN;
+            v->table[i].fade_in_a  = -1.0e30f;
+            v->table[i].fade_out_a = v->table[i].fade_out_b = 0.0f;
+        }
         gpu_batch_t* g = &v->table[i];
         g->work_offset         = work;
         g->spl_base            = swork;
@@ -3458,8 +3469,11 @@ static bool agg_run(md_gpu_stream_t s, md_render_view_t v) {
     if (field) {    /* PROTOTYPE: the field's grid (mode 5) before the deposits (mode 1), its bricks after (mode 6) */
         const char* fp = getenv("MDR_FIELD_PX");
         const float fpx = fp ? (float)atof(fp) : 0.0f;
+        const char* fbe = getenv("MDR_FIELD_BAND");
+        const float fband = fbe ? (float)atof(fbe) : 1.25f;     /* the handover band: from a voxel fband x MDR_FIELD_PX across */
         uint32_t hw[6] = { v->field_vox, 0u, v->field_groups, 0u, 0u, v->field_tab };     /* (header words 11..16) */
         memcpy(&hw[3], &fpx, 4u);
+        memcpy(&hw[4], &fband, 4u);
         if (!md_gpu_memset(s, v->field_mem, 0, v->field_cap) || !md_gpu_upload(s, v->field_mem + 44u, hw, 24u)) return false;
         a.mode = 5;
         if (!md_gpu_launch(s, v->r->k_agg_stats, md_gpu_grid(1, 1, 1), &a, sizeof(a))) return false;
@@ -3767,6 +3781,11 @@ static bool view_draw(md_gpu_stream_t s, md_render_view_t v, const md_render_fra
             v->bbox_valid = true;
         }
         if (occlusion && gv.root_cull && v->agg_n && !v->agg_valid && !agg_run(s, v)) return false;
+        if (v->field_vox && v->field_mem && v->agg_n) {    /* PROTOTYPE: the field's band into its batches (mode 12) */
+            gpu_args_t a12 = base_args(v);
+            a12.mode = 12;
+            if (!md_gpu_launch(s, r->k_agg_stats, md_gpu_grid(1, 1, 1), &a12, sizeof(a12))) return false;
+        }
 
         /* Phase 1: the visible set's entries (cull_clusters), then the
            elements of those in the frustum in their masks; without

@@ -4154,14 +4154,21 @@ void cull_copies(uint3 tid : SV_DispatchThreadID, uint gi : SV_GroupIndex) {
                     float  wn   = w_clip(v, cs.c) - cs.r * gw;
                     float  px   = wn > 0.0 ? 2.0 * cs.r / pixel_size(v, wn) : 3.0e38;
                     bool   now  = fate == FATE_OUTSIDE || b.p->agg_lead != 0u ? was : !bd.near_clip && px <= b.p->agg_px * (was ? 1.25 : 1.0);
+                    bool   field_far = true;        // (the field's: its molecules past its band)
                     {   // PROTOTYPE (field): by its resolution instead, whatever the group's extent: a voxel there under
                         // FIELD_PX pixels across (its header's word 14, a float; 0 the groups' threshold)
                         uint* F = lists_at(a.lists).field;
-                        if (F != nullptr && F[7] != 0u && F[14] != 0u && fate != FATE_OUTSIDE && b.p->agg_lead == 0u) {
+                        if (F != nullptr && F[7] != 0u && F[14] != 0u && fate != FATE_OUTSIDE) {
+                            // in it once its farthest point is in the band (where it weighs nothing yet), its molecules
+                            // hidden whole once its nearest is past it (where the band has dropped them): every change
+                            // where it is not seen
                             float vs = length(mulv(M(v, view), float3(1.0, 0.0, 0.0)));
-                            float wc = w_clip(v, cs.c);         // (at its centre: a sparse group's reach no nearer)
-                            float vp = wc > 0.0 ? asfloat(F[3]) * vs / pixel_size(v, wc) : 3.0e38;
-                            now = !bd.near_clip && vp <= asfloat(F[14]) * (was ? 1.25 : 1.0);
+                            float wc = w_clip(v, cs.c), rw = cs.r * gw;
+                            float vf = wc + rw > 0.0 ? asfloat(F[3]) * vs / pixel_size(v, wc + rw) : 3.0e38;
+                            float vn = wc - rw > 0.0 ? asfloat(F[3]) * vs / pixel_size(v, wc - rw) : 3.0e38;
+                            float bf = max(asfloat(F[15]), 1.0001);
+                            if (b.p->agg_lead == 0u) now = !bd.near_clip && vf <= bf * asfloat(F[14]) * (was ? 1.25 : 1.0);
+                            field_far = vn <= asfloat(F[14]);       // (a follower's by its own bounds: they are thinned by theirs)
                         }
                     }
                     if (now != was) {        // (a follower's: its lead's decision, as it was, lead's or not this raster)
@@ -4179,7 +4186,7 @@ void cull_copies(uint3 tid : SV_DispatchThreadID, uint gi : SV_GroupIndex) {
                     // hidden only once it was before too: its splat is made before this cull (from the bits as
                     // they were, for the pyramid), so a group turning into one draws its instances a raster more
                     // and one turning back its splat: they overlap a raster, never a hole
-                    agg = now && was && fate != FATE_OUTSIDE;
+                    agg = now && was && field_far && fate != FATE_OUTSIDE;
                 }
             }
             uint w    = words[i];
@@ -4427,6 +4434,17 @@ void agg_stats(uint3 tid : SV_DispatchThreadID, uint3 gid : SV_GroupID, uint gi 
             InterlockedAdd(F[17], 1u, k);
             if (k < F[11]) field_tab(F)[i] = k + 1u;
             else { field_tab(F)[i] = 0u; InterlockedAdd(F[18], 1u); }
+        }
+        return;
+    }
+    if (a.mode == 12u) {            // PROTOTYPE (field): its band into the batches it is for (FIELD_FADE_MARK), each raster
+        uint* F = lists_at(a.lists).field;
+        float2 ab = F != nullptr && F[7] != 0u ? field_band(F, v) : float2(0.0);
+        for (uint i = gid.x * 64u + gi; i < v.batch_count; i += 64u) {
+            BatchData* p = a.batches + i;
+            if (p->fade_in_a != FIELD_FADE_MARK) continue;
+            p->fade_out_a = ab.x;
+            p->fade_out_b = ab.y;
         }
         return;
     }
@@ -4698,6 +4716,20 @@ uint*  field_tab(uint* F)  { return F + 32u; }
 uint*  field_cnt(uint* F)  { return F + 32u + ((F[16] + 3u) & ~3u); }        // a brick's instances in it now (none: skipped)
 uint*  field_ccnt(uint* F) { return F + 32u + 2u * ((F[16] + 3u) & ~3u); }   // a coarse cell's (8^3 bricks) instances, summed over its bricks
 uint*  field_pool(uint* F) { return F + 32u + 3u * ((F[16] + 3u) & ~3u); }
+// The handover's band (the batches' far fade, fade_ts; the march's weight): t = saturate(a d + b) in view depth d,
+// 0 where a voxel is MDR_FIELD_BAND (F[15]) times MDR_FIELD_PX (F[14]) pixels across, 1 where it is MDR_FIELD_PX. Across
+// it the field fades in by t and the grouped batches' atoms drop out where their hash is under t (THIN): each atom at
+// a depth of its own, the same at every raster (fade_bands' expression, md_render.c)
+static const float FIELD_FADE_MARK = -1.0e30;     // (fade_in_a of a batch the field's band is for: md_render.c)
+float2 field_band(uint* F, ViewData v) {
+    float h = asfloat(F[3]), fpx = asfloat(F[14]), bf = max(asfloat(F[15]), 1.0001);
+    float vs = length(mulv(M(v, view), float3(1.0, 0.0, 0.0)));
+    if (!(h > 0.0) || !(fpx > 0.0)) return float2(0.0, 0.0);
+    float px = 1.0 / pixel_size(v, 1.0);                 // pixels a view-space unit at depth 1
+    float d0 = h * vs / (bf * fpx), d1 = h * vs / fpx;   // depths over px (fade_band's)
+    float a  = 1.0 / (px * (d1 - d0));
+    return float2(a, -px * d0 * a);
+}
 uint   field_ci3(uint* F, uint3 cb) { uint3 nc = (uint3(F[8], F[9], F[10]) + 7u) >> 3; return cb.x + nc.x * (cb.y + nc.y * cb.z); }
 uint   field_bi(uint* F, uint3 bc) { return bc.x + F[8] * (bc.y + F[9] * bc.z); }
 // a voxel's place in the pool + 1 (0: none, or outside)
@@ -4842,6 +4874,7 @@ void field_march(Args a, ViewData v, Lists L, bool occ, uint gi, uint g0) {
     uint3  n  = uint3(F[4], F[5], F[6]), nb = uint3(F[8], F[9], F[10]);
     float3 hi = lo + float3(n) * h;
     float  kmu = 1.0 / (FIELD_FX * h * h * h);              // a voxel's area sum to its extinction coefficient
+    float2 fb  = field_band(F, v);
     for (uint tl = g0; tl < L.splat_tx * L.splat_ty; tl += 65535u) {
         uint2 tc = uint2(tl % L.splat_tx, tl / L.splat_tx);
         uint2 px = tc * SPLAT_TILE + uint2(gi & 15u, gi >> 4);
@@ -4852,6 +4885,8 @@ void field_march(Args a, ViewData v, Lists L, bool occ, uint gi, uint g0) {
         Ray    rr  = pixel_ray(v, float2(px) + 0.5);
         float3 ow  = mulp(M(v, inv_view), rr.o);
         float3 dw  = normalize(mulv(M(v, inv_view), rr.d));
+        // the band's weight along the ray (field_band): view depth affine in t
+        float  zd0 = -mulp(M(v, view), ow).z, zdd = -mulv(M(v, view), dw).z;
         float3 id  = float3(abs(dw.x) > 1e-12 ? 1.0 / dw.x : 1e30, abs(dw.y) > 1e-12 ? 1.0 / dw.y : 1e30, abs(dw.z) > 1e-12 ? 1.0 / dw.z : 1e30);
         float3 ta  = (lo - ow) * id, tb = (hi - ow) * id;
         float3 tn  = min(ta, tb), tf = max(ta, tb);
@@ -4859,6 +4894,13 @@ void field_march(Args a, ViewData v, Lists L, bool occ, uint gi, uint g0) {
         if (dop > 0.0) {        // to the opaque surface at most (its blocks' holes, where groups are drawn as instances, not marched)
             float3 pw = mulp(M(v, inv_view), unproject(M(v, inv_proj), pixel_ndc(v, float2(px) + 0.5), dop));
             t1 = min(t1, dot(pw - ow, dw));
+        }
+        // across the band the field covers a pixel from where the band's weight reaches the pixel's threshold on, whole:
+        // a fixed pattern (interleaved gradient noise, the same every frame), opaque where it is, as beyond the band
+        // (not translucent all over: the march stops at the membrane, its depth an occluder)
+        if (fb.x > 0.0 && zdd > 0.0) {
+            float r = frac(52.9829189 * frac(dot(float2(px), float2(0.06711056, 0.00583715))));
+            t = max(t, ((r - fb.y) / fb.x - zd0) / zdd);
         }
         float  T = 1.0, dmid = 0.0, dfirst = 0.0, docc = 0.0;
         float3 C = float3(0.0), N = float3(0.0), gn = float3(0.0);
