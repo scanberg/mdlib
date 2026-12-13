@@ -78,6 +78,15 @@ bool md_system_infer_publish(struct md_system_t* sys, md_system_infer_work_t* wo
 // A work not published (cancelled, or false from md_system_infer_publish): what it inferred freed
 void md_system_infer_discard(md_system_infer_work_t* work);
 
+// A cache of what md_system_infer_run writes, in a file of its own (md_infer_cache.c). The key: of everything inference
+// reads (the core of the system, its reference coordinates and cell, the formal charges the data gives) and of the
+// code, as it was built; computed of a prepared work (a hash of the coordinates: about 0.1 s per 100M atoms). Read: the
+// work as md_system_infer_run would leave it, to publish as such; false when there is no cache of the key (the work
+// then as it was prepared). Written of a work which was run (to a temporary file renamed over path).
+uint64_t md_system_infer_cache_key(const md_system_infer_work_t* work);
+bool md_system_infer_cache_read(md_system_infer_work_t* work, uint64_t key, md_str_t path);
+bool md_system_infer_cache_write(const md_system_infer_work_t* work, uint64_t key, md_str_t path);
+
 #ifdef __cplusplus
 }
 #endif

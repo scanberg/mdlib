@@ -338,6 +338,82 @@ UTEST(system_invariants, infer_write_set) {
     check_infer_write_set(utest_result, load_lammps, MD_STR_LIT(MD_UNITTEST_DATA_DIR "/Water_Ethane_Cubic_Init.data"));
 }
 
+// ### THE CACHE OF WHAT IS INFERRED ###
+//
+// What is read of a cache (md_system_infer_cache_read) is what inference writes: published, the system is the one
+// inferred itself. Of other coordinates the key is another, and the cache is not read.
+
+static void check_infer_cache(int* utest_result, sys_load_fn load, md_str_t path) {
+    md_allocator_i* a_sys  = md_vm_arena_create(MD_GIGABYTES(4));
+    md_allocator_i* a_work = md_vm_arena_create(MD_GIGABYTES(4));
+    md_allocator_i* a_ref  = md_vm_arena_create(MD_GIGABYTES(4));
+    const md_str_t cache = MD_STR_LIT("/tmp/md_unittest_infer.cache");
+
+    md_system_t sys = { .alloc = a_sys };
+    md_system_state_t state = { .alloc = a_sys };
+    if (!load(&sys, &state, path)) {
+        printf("failed to load '" MD_STR_FMT "'\n", MD_STR_ARG(path));
+        *utest_result = UTEST_TEST_FAILURE;
+    } else {
+        const char* name = (const char*)path.ptr;
+        md_system_infer_type_colors(&sys);
+        remove("/tmp/md_unittest_infer.cache");
+
+        // None to read; inferred, and written
+        md_system_infer_work_t work;
+        EXPECT_TRUE(md_system_infer_prepare(&work, &sys, &state, a_work));
+        const uint64_t key = md_system_infer_cache_key(&work);
+        EXPECT_FALSE(md_system_infer_cache_read(&work, key, cache));
+        EXPECT_TRUE(md_system_infer_run(&work, NULL));
+        EXPECT_EQ(key, md_system_infer_cache_key(&work));
+        EXPECT_TRUE(md_system_infer_cache_write(&work, key, cache));
+        md_system_infer_discard(&work);
+
+        // Read, as prepared anew: published, the system inferred itself
+        EXPECT_TRUE(md_system_infer_prepare(&work, &sys, &state, a_work));
+        EXPECT_EQ(key, md_system_infer_cache_key(&work));
+        EXPECT_TRUE(md_system_infer_cache_read(&work, key, cache));
+        EXPECT_TRUE(md_system_infer_publish(&sys, &work));
+        expect_valid_system(utest_result, __FILE__, __LINE__, &sys);
+
+        md_system_t ref = { .alloc = a_ref };
+        md_system_state_t ref_state = { .alloc = a_ref };
+        ASSERT_TRUE(load(&ref, &ref_state, path));
+        md_system_infer_type_colors(&ref);
+        md_system_infer(&ref, &ref_state, NULL);
+        expect_same_core(utest_result, __FILE__, __LINE__, name, &sys, &ref);
+        expect_same_derived(utest_result, __FILE__, __LINE__, name, &sys, &ref);
+        EXPECT_EQ(sys.molecule.topology_version != 0, ref.molecule.topology_version != 0);
+
+        // Of an atom moved, another key: the cache not read, the work as prepared, inferred as it would be
+        if (state.num_atoms && state.xyz) {
+            state.xyz[state.num_atoms / 2].x += 0.5f;
+            EXPECT_TRUE(md_system_infer_prepare(&work, &sys, &state, a_work));
+            const uint64_t moved = md_system_infer_cache_key(&work);
+            EXPECT_NE(key, moved);
+            EXPECT_FALSE(md_system_infer_cache_read(&work, moved, cache));
+            EXPECT_EQ(NULL, (void*)work.sys.atom.flags);
+            EXPECT_TRUE(md_system_infer_run(&work, NULL));
+            md_system_infer_discard(&work);
+        }
+        remove("/tmp/md_unittest_infer.cache");
+    }
+
+    md_vm_arena_destroy(a_sys);
+    md_vm_arena_destroy(a_work);
+    md_vm_arena_destroy(a_ref);
+}
+
+UTEST(system_invariants, infer_cache) {
+    check_infer_cache(utest_result, load_pdb, MD_STR_LIT(MD_UNITTEST_DATA_DIR "/1k4r.pdb"));
+    check_infer_cache(utest_result, load_pdb, MD_STR_LIT(MD_UNITTEST_DATA_DIR "/dppc64.pdb"));
+    check_infer_cache(utest_result, load_mmcif, MD_STR_LIT(MD_UNITTEST_DATA_DIR "/8g7u.cif"));
+    check_infer_cache(utest_result, load_gro, MD_STR_LIT(MD_UNITTEST_DATA_DIR "/nucl-dna.gro"));
+    check_infer_cache(utest_result, load_gro, MD_STR_LIT(MD_UNITTEST_DATA_DIR "/martini/martini2_membrane_protein.gro"));
+    check_infer_cache(utest_result, load_gro, MD_STR_LIT(MD_UNITTEST_DATA_DIR "/martini/martini3_membrane.gro"));
+    check_infer_cache(utest_result, load_lammps, MD_STR_LIT(MD_UNITTEST_DATA_DIR "/Water_Ethane_Cubic_Init.data"));
+}
+
 // ### THE ALLOCATOR OF THE DERIVED ###
 //
 // What inference writes (MD_SYSTEM_DERIVED_*, and the reference state) is in the system's derived arena, whose pages

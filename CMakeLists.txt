@@ -170,6 +170,7 @@ set(MD_SYSTEM_FILES
   src/system/md_hierarchy.h
   src/system/md_infer.c
   src/system/md_infer.h
+  src/system/md_infer_cache.c
   src/system/md_infer_internal.h
   src/system/md_infer_profile.h
   src/system/md_lipid.c
@@ -694,6 +695,19 @@ source_group("ext"      FILES ${EXT_FILES})
 source_group("gen"      FILES ${GEN_FILES})
 source_group("shaders"  FILES ${SHADER_FILES})
 source_group("proj"     FILES ${PROJ_FILES})
+
+# The sources what is inferred of a system depends on (md_infer_cache.c): system and core but the GPU
+set(INFER_HASH_FILES ${MD_SYSTEM_FILES} ${MD_CORE_FILES})
+list(FILTER INFER_HASH_FILES EXCLUDE REGEX "md_gpu")
+list(TRANSFORM INFER_HASH_FILES PREPEND "${CMAKE_CURRENT_SOURCE_DIR}/")
+string(REPLACE ";" "\n" _infer_hash_list "${INFER_HASH_FILES}")
+file(WRITE ${GEN_DIR}/infer_hash_files.txt "${_infer_hash_list}\n")
+add_custom_command(
+  OUTPUT ${GEN_DIR}/md_infer_source_hash.h
+  COMMAND ${CMAKE_COMMAND} -DLIST=${GEN_DIR}/infer_hash_files.txt -DOUT=${GEN_DIR}/md_infer_source_hash.h -DNAME=MD_INFER_SOURCE_HASH -P ${CMAKE_CURRENT_SOURCE_DIR}/cmake/HashSources.cmake
+  DEPENDS ${INFER_HASH_FILES} ${CMAKE_CURRENT_SOURCE_DIR}/cmake/HashSources.cmake
+  COMMENT "Hashing the sources of inference")
+list(APPEND GEN_FILES ${GEN_DIR}/md_infer_source_hash.h)
 
 set(SRC_FILES ${MD_CORE_FILES} ${MD_SYSTEM_FILES} ${MD_ANALYSIS_FILES} ${MD_QM_FILES} ${MD_IO_FILES} ${MD_SCRIPT_FILES})
 source_group(TREE ${CMAKE_CURRENT_SOURCE_DIR}/src PREFIX src FILES ${SRC_FILES})
