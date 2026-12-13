@@ -25,9 +25,8 @@ typedef struct gpu_view_t {
     float         dt;
     uint32_t      ortho;
     uint32_t      batch_count;
-    uint32_t      total_work;
     float         near_z;
-    uint32_t      hiz_valid, hiz_w, hiz_h;
+    uint32_t      hiz_w, hiz_h;
     uint32_t      hiz_levels;
     uint32_t      occlusion, compute_raster;
     float         small_px;
@@ -260,7 +259,6 @@ typedef struct gpu_batch_t {
 _Static_assert(sizeof(gpu_batch_t) == 880, "Batch mirror");
 
 typedef struct gpu_args_t {
-    md_gpu_addr_t        view;
     md_gpu_addr_t        batches;
     uint32_t             mode;      /* raster: 0 visibility, 1 mask. cull etc.: phase 1 or 2 */
     uint32_t             list;      /* raster: 0 hw0, 1 hw1, 2 st0, 3 st1, 4 hw2, 5 st2, 6 hw3, 7 st3, 8 hw4, 9 st4;
@@ -275,10 +273,9 @@ typedef struct gpu_args_t {
     uint32_t             src_mip, src_w, src_h, dst_w, dst_h, _pad0;
     md_gpu_storage_tex_t out_color, out_surface;
     md_gpu_sampled_tex_t shaded;    /* the resolve: the colour target as the raster left it */
-    uint32_t             _vpad0, _vpad1;
-    gpu_view_t           vd;        /* *view itself: the view the kernels read (with the arguments, a uniform buffer) */
+    gpu_view_t           vd;        /* the view the kernels read (with the arguments, a uniform buffer) */
 } gpu_args_t;
-_Static_assert(sizeof(gpu_args_t) == 864, "Args mirror");
+_Static_assert(sizeof(gpu_args_t) == 848, "Args mirror");
 
 typedef struct gpu_lists_t {
     md_gpu_addr_t cvis, cst, hw0, hw1, st0, st1, small, counters, vis64, hw2, st2, hw3, st3;
@@ -830,8 +827,7 @@ struct md_render_view {
     float               jitter[2];
 
     /* GPU */
-    md_gpu_addr_t       view_buf;          /* ViewData, then the masks' (unjittered) */
-    gpu_view_t          vd, vd_mask;       /* what view_buf holds, for the arguments' copy (gpu_args_t.vd) */
+    gpu_view_t          vd, vd_mask;       /* the view, and the masks' (unjittered): the arguments' copy (gpu_args_t.vd) */
     md_gpu_addr_t       batch_buf;
     uint32_t            batch_buf_cap;
     md_gpu_addr_t       xform_buf;         /* current then previous per batch  */
@@ -997,7 +993,6 @@ void md_render_view_destroy(md_gpu_stream_t s, md_render_view_t v) {
     if (!v) return;
     md_allocator_i* a = v->r->alloc;
     destroy_targets(v);
-    if (v->view_buf)  md_gpu_free(s, v->view_buf);
     if (v->batch_buf) md_gpu_free(s, v->batch_buf);
     if (v->xform_buf) md_gpu_free(s, v->xform_buf);
     if (v->sets_buf)  md_gpu_free(s, v->sets_buf);
@@ -2506,7 +2501,6 @@ static bool upload_tables(md_gpu_stream_t s, md_render_view_t v, const md_render
 static gpu_args_t base_args(const md_render_view_t v) {
     gpu_args_t a;
     memset(&a, 0, sizeof(a));
-    a.view    = v->view_buf;
     a.vd      = v->vd;
     a.batches = v->batch_buf;
     a.id      = md_gpu_texture_sampled(v->t.id);
@@ -3134,7 +3128,6 @@ static bool run_masks(md_gpu_stream_t s, md_render_view_t v, const md_render_fra
     gpu_args_t a = base_args(v);
     md_gpu_grid_t g = md_gpu_grid_for(v->r->k_mask_visible, v->width, v->height, 1);
     if (!md_gpu_launch(s, v->r->k_mask_visible, g, &a, sizeof(a))) return false;
-    a.view = v->view_buf + sizeof(gpu_view_t);
     a.vd   = v->vd_mask;
 
     bool has[HW_KINDS] = { false, false, false, false, false };
@@ -3656,11 +3649,6 @@ static bool view_draw(md_gpu_stream_t s, md_render_view_t v, const md_render_fra
         gv.dt          = v->has_raster ? (float)(f->time - v->raster_time) : 0.0f;
         gv.ortho       = (f->camera.proj[3] == 0.0f && f->camera.proj[7] == 0.0f && f->camera.proj[11] == 0.0f && f->camera.proj[15] == 1.0f) ? 1u : 0u;
         gv.batch_count = f->batch_count;
-        {
-            uint64_t tw = 0;
-            for (uint32_t i = 0; i < f->batch_count; ++i) tw += batch_work(&f->batches[i]);
-            gv.total_work = (uint32_t)tw;
-        }
         /* The near plane: where the projection's depth is 1 */
         {
             const float* P = f->camera.proj;
@@ -3668,7 +3656,6 @@ static bool view_draw(md_gpu_stream_t s, md_render_view_t v, const md_render_fra
             gv.near_z = den != 0.0f ? (P[15] - P[14]) / den : 0.0f;
         }
         if (occlusion && !ensure_hiz(s, v)) return false;
-        gv.hiz_valid       = occlusion ? 1u : 0u;  /* phase 2's tests: phase 1 of this raster built it */
         gv.hiz_w           = v->hiz_w;
         gv.hiz_h           = v->hiz_h;
         gv.hiz_levels      = v->hiz_levels;
@@ -3681,9 +3668,6 @@ static bool view_draw(md_gpu_stream_t s, md_render_view_t v, const md_render_fra
         gv.jitter_y        = jy;
         gv.occl_min_px     = g_occl_min_px;
         gv.vis_keep        = g_vis_keep;
-        if (!v->view_buf) v->view_buf = md_gpu_malloc(s, MD_GPU_MEM_DEVICE, 2 * sizeof(gpu_view_t)).gpu;
-        if (!v->view_buf) return false;
-        md_gpu_upload(s, v->view_buf, &gv, sizeof(gv));
         v->vd = gv;
 
         if (!upload_tables(s, v, f, true)) return false;
@@ -3712,7 +3696,6 @@ static bool view_draw(md_gpu_stream_t s, md_render_view_t v, const md_render_fra
         gv.dbg_probe  = g_raster_probe;
         gv.spl_group  = spline_group_for(v->r->vendor_id);
         gv.spl_order  = g_spline_order;
-        md_gpu_upload(s, v->view_buf, &gv, sizeof(gv));
         v->vd = gv;
         /* The masks' raster (run_masks): the same view unjittered, so the marks,
            and the outline drawn from them, hold still under the jitter */
@@ -3726,7 +3709,6 @@ static bool view_draw(md_gpu_stream_t s, md_render_view_t v, const md_render_fra
             put_mat(gm.m[M_PROJ],     f->camera.proj);
             put_mat(gm.m[M_INV_PROJ], inv_cur);
             gm.jitter_px = 0.0f;
-            md_gpu_upload(s, v->view_buf + sizeof(gpu_view_t), &gm, sizeof(gm));
             v->vd_mask = gm;
         }
 
@@ -3956,7 +3938,6 @@ static bool view_draw(md_gpu_stream_t s, md_render_view_t v, const md_render_fra
             cwork    += batch_clusters(&f->batches[i]) * instance_count(&f->batches[i]);
         }
         const uint32_t one = 1;
-        md_gpu_upload(s, v->view_buf + offsetof(gpu_view_t, refit_mode), &one, 4);
         v->vd.refit_mode = one;
         if (!pass_per_cluster(s, v, v->r->k_refit, 0, clusters)) return false;
         PASS_DONE("state refit");

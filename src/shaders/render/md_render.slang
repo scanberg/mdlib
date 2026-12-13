@@ -40,13 +40,11 @@ struct ViewData {
     float  dt;                  // time since the previous raster
     uint   ortho;
     uint   batch_count;
-    uint   total_work;          // elements times instances over all batches
     float  near_z;              // view-space z of the near plane (negative)
-    uint   hiz_valid;           // the pyramid holds this raster's phase 1 (phase 2's tests)
     uint   hiz_w;               // its level 0 (half the target, rounded up)
     uint   hiz_h;
     uint   hiz_levels;
-    uint   occlusion;           // cull against the pyramid
+    uint   occlusion;           // cull against the pyramid (phase 1 of this raster built it: phase 2's tests)
     uint   compute_raster;      // rasterise small primitives in compute
     float  small_px;            // up to this many pixels across counts as small
     uint   total_clusters;      // clusters over all batches (refit)
@@ -706,7 +704,6 @@ static const uint C_CRT1       = 896;  // blocks of clusters of at most 8 sphere
 static const uint C_CRT2       = 897;  // and phase 2
 static const uint C_GRID_CRT   = 900;  // raster_clusters_tiny's grid [phase - 1], 4 words apart: 900, 904
 static const uint C_GRID_CRC   = 888;  // raster_clusters_capsules' grid [phase - 1], 4 words apart: 888, 892
-static const uint C_COUNT      = 896;
 
 // One argument struct for every entry point (md_gpu shares one root between a
 // draw's two stages, and keeping kernels on it too means one C mirror).
@@ -718,7 +715,6 @@ static const uint C_COUNT      = 896;
 //   export_targets: the targets, src (depth), size, mode (bit 0 dst, 1 out_color,
 //                2 out_surface: which are written)
 struct Args {
-    ViewData* view;
     BatchData*    batches;
     uint      mode;
     uint      list;
@@ -745,10 +741,8 @@ struct Args {
     DescriptorHandle<RWTexture2D<float4>>  out_color;
     DescriptorHandle<RWTexture2D<float4>>  out_surface;
     DescriptorHandle<Texture2D<float4>>    shaded;      // the resolve: the colour target as the raster left it (alpha 0: to resolve)
-    uint     _vpad0;
-    uint     _vpad1;
-    // The view (*view) itself, read with the arguments (their uniform buffer, md_gpu.slang) rather than through the
-    // pointer: copied whole into registers, it took the cull a 1.5 KB stack on the GTX 1060
+    // The view, read with the arguments (their uniform buffer, md_gpu.slang) rather than through a pointer: copied
+    // whole into registers, it took the cull a 1.5 KB stack on the GTX 1060
     ViewData vd;
 };
 MD_SHADER_ARGS(Args);
@@ -3460,7 +3454,7 @@ Bounds geo_bounds(ViewData v, Geo g) {
 // pixels; level L texels are 2^(L+1) pixels across, and the level is the one
 // at which the rectangle spans at most 2 x 2 texels.
 bool hiz_occluded(ViewData v, DescriptorHandle<Texture2D<float>> hiz, Bounds bd) {
-    if (v.hiz_valid == 0u || bd.near_clip) return false;
+    if (v.occlusion == 0u || bd.near_clip) return false;
     float2 lo = max(bd.pmin, float2(0.0));
     float2 hi = min(bd.pmax, v.viewport.xy);
     float  w  = max(hi.x - lo.x, hi.y - lo.y);
