@@ -4020,6 +4020,48 @@ groupshared float4 rr_hi[64];
 groupshared uint2  rr_n[64];        // refit_roots: visible elements, clusters with any; cull_roots: the prefix
 groupshared uint   rr_base;
 
+// The hierarchical culls' (cull_copies, cull_roots) items culled whole, a copy or an instance, their elements
+// counted: hidden all but its visible ones (nv.x); when it was out of the set (counted) those outside or occluded, and
+// its clusters with any visible (nv.y) occluded
+struct Culled { uint hid, out, occ, clo; };
+Culled culled_none() { Culled c; c.hid = 0u; c.out = 0u; c.occ = 0u; c.clo = 0u; return c; }
+Culled culled_whole(uint all, uint2 nv, uint fate, bool counted) {
+    Culled c;
+    c.hid = all - min(nv.x, all);
+    c.out = counted && fate == FATE_OUTSIDE ? nv.x : 0u;
+    c.occ = counted && fate == FATE_OCCLUDED ? nv.x : 0u;
+    c.clo = counted && fate == FATE_OCCLUDED ? nv.y : 0u;
+    return c;
+}
+void culled_add(Lists L, Culled c) {
+    wave_add(L.counters + C_HIDDEN, c.hid);
+    wave_add(L.counters + C_OUTSIDE, c.out);
+    wave_add(L.counters + C_OCCLUDED, c.occ);
+    wave_add(L.counters + C_CL_OCC, c.clo);
+}
+
+// Their records of what the group's items hold to test next (cc each: instances, clusters): an inclusive prefix over
+// the group's 64 lanes (rr_n), returned, and a record (first item i0, first of 64 entries, the group's total) per 64
+// entries at counter's (records, at most cap). Every lane of the group, uniform.
+uint records_emit(uint gi, uint cc, uint i0, uint* counter, uint4* rec, uint cap) {
+    rr_n[gi].x = cc;
+    GroupMemoryBarrierWithGroupSync();
+    for (uint off = 1u; off < 64u; off <<= 1u) {
+        uint add = gi >= off ? rr_n[gi - off].x : 0u;
+        GroupMemoryBarrierWithGroupSync();
+        rr_n[gi].x += add;
+        GroupMemoryBarrierWithGroupSync();
+    }
+    uint pre = rr_n[gi].x, total = rr_n[63].x;
+    uint nrec = (total + 63u) / 64u;
+    if (gi == 0u) rr_base = nrec > 0u ? ((Atomic<uint>*)counter)->add(nrec) : 0u;
+    GroupMemoryBarrierWithGroupSync();
+    uint base = rr_base;
+    for (uint q = gi; q < nrec; q += 64u) if (base + q < cap) rec[base + q] = uint4(i0, q * 64u, total, 0u);
+    GroupMemoryBarrierWithGroupSync();
+    return pre;
+}
+
 
 // root_mem's parts (md_render.c, upload_tables)
 uint*  root_pre(ViewData v)   { return v.root_mem + v.inst_words; }                    // cull_roots' slots' prefixes
@@ -4124,7 +4166,7 @@ void cull_copies(uint3 tid : SV_DispatchThreadID, uint gi : SV_GroupIndex) {
         uint i = i0 + gi;
         bool valid = i < n;
         uint cc = 0u;
-        uint n_hid = 0u, n_out = 0u, n_occ = 0u, n_clo = 0u;
+        Culled cu = culled_none();
         if (valid) {
             uint  slot = find_batch_copy_work(a.batches, v.batch_count, i);
             Batch b    = batch_at(a.batches, slot);
@@ -4196,37 +4238,16 @@ void cull_copies(uint3 tid : SV_DispatchThreadID, uint gi : SV_GroupIndex) {
             } else if (agg) {
                 uint all = b.count * nm;                    // its elements stand behind its aggregate: hidden
                 bool counted = age >= v.vis_keep;           // (those phase 1 drew from the set not counted again)
-                n_hid = all - min(nv.x, all) + (counted ? min(nv.x, all) : 0u);
+                cu.hid = all - min(nv.x, all) + (counted ? min(nv.x, all) : 0u);
             } else {
-                uint all = b.count * nm;                    // elements of a copy
-                bool counted = age >= v.vis_keep;           // out of the set: none of its clusters phase 1's
-                n_hid = all - min(nv.x, all);
-                n_out = counted && fate == FATE_OUTSIDE ? nv.x : 0u;
-                n_occ = counted && fate == FATE_OCCLUDED ? nv.x : 0u;
-                n_clo = counted && fate == FATE_OCCLUDED ? nv.y : 0u;
+                // its elements; out of the set (counted): none of its clusters phase 1's
+                cu = culled_whole(b.count * nm, nv, fate, age >= v.vis_keep);
             }
         }
-        wave_add(L.counters + C_HIDDEN, n_hid);
-        wave_add(L.counters + C_OUTSIDE, n_out);
-        wave_add(L.counters + C_OCCLUDED, n_occ);
-        wave_add(L.counters + C_CL_OCC, n_clo);
-        // the group's instances to test: an inclusive prefix of the seen copies' instance counts, its records
-        rr_n[gi].x = cc;
-        GroupMemoryBarrierWithGroupSync();
-        for (uint off = 1u; off < 64u; off <<= 1u) {
-            uint add = gi >= off ? rr_n[gi - off].x : 0u;
-            GroupMemoryBarrierWithGroupSync();
-            rr_n[gi].x += add;
-            GroupMemoryBarrierWithGroupSync();
-        }
-        uint total = rr_n[63].x;
-        if (valid) pre[i] = rr_n[gi].x;
-        uint nrec = (total + 63u) / 64u;
-        if (gi == 0u) rr_base = nrec > 0u ? ((Atomic<uint>*)(L.counters + C_COPYREC))->add(nrec) : 0u;
-        GroupMemoryBarrierWithGroupSync();
-        uint base = rr_base;
-        for (uint q = gi; q < nrec; q += 64u) if (base + q < v.copy_rec_cap) rec[base + q] = uint4(i0, q * 64u, total, 0u);
-        GroupMemoryBarrierWithGroupSync();
+        culled_add(L, cu);
+        // the group's instances to test: the seen copies' instance counts, their prefix and records
+        uint pr = records_emit(gi, cc, i0, L.counters + C_COPYREC, rec, v.copy_rec_cap);
+        if (valid) pre[i] = pr;
     }
 }
 
@@ -5604,7 +5625,7 @@ void cull_roots(uint3 tid : SV_DispatchThreadID, uint gi : SV_GroupIndex) {
             i = bp->inst_work_offset + (bp->copy_mode == COPY_GROUPS ? ig_order(v)[bp->mol_work_offset + pl] : pl);   // a group's: the grid's order
         }
         uint fate = FATE_OUTSIDE, cc = 0u;
-        uint n_hid = 0u, n_out = 0u, n_occ = 0u, n_clo = 0u;   // counted after, by every lane together
+        Culled cu = culled_none();     // counted after, by every lane together
         if (valid) {
             uint  slot = find_batch_inst_work(a.batches, v.batch_count, i);
             Batch b    = batch_at(a.batches, slot);
@@ -5651,40 +5672,18 @@ void cull_roots(uint3 tid : SV_DispatchThreadID, uint gi : SV_GroupIndex) {
                 if (fate == FATE_SHOWN) {
                     cc = b.cluster_count;
                 } else {
-                    uint all = b.count;     // elements of an instance
-                    bool counted = age >= v.vis_keep;   // out of the set: none of its clusters phase 1's
-                    n_hid = all - min(nv.x, all);
-                    n_out = counted && fate == FATE_OUTSIDE ? nv.x : 0u;
-                    n_occ = counted && fate == FATE_OCCLUDED ? nv.x : 0u;
-                    n_clo = counted && fate == FATE_OCCLUDED ? nv.y : 0u;
+                    // its elements; out of the set (counted): none of its clusters phase 1's
+                    cu = culled_whole(b.count, nv, fate, age >= v.vis_keep);
                 }
             } else {
                 words[i] = (w & ~3u) | fate;
             }
         }
         if (a.mode != 2u) continue;
-        wave_add(L.counters + C_HIDDEN, n_hid);
-        wave_add(L.counters + C_OUTSIDE, n_out);
-        wave_add(L.counters + C_OCCLUDED, n_occ);
-        wave_add(L.counters + C_CL_OCC, n_clo);
-        // the group's clusters to test: an inclusive prefix of the seen instances' cluster counts, its records
-        rr_n[gi].x = cc;
-        GroupMemoryBarrierWithGroupSync();
-        for (uint off = 1u; off < 64u; off <<= 1u) {
-            uint add = gi >= off ? rr_n[gi - off].x : 0u;
-            GroupMemoryBarrierWithGroupSync();
-            rr_n[gi].x += add;
-            GroupMemoryBarrierWithGroupSync();
-        }
-        uint total = rr_n[63].x;
-        pre[i0 + gi]   = rr_n[gi].x;           // every slot of the group (its records read 64)
+        culled_add(L, cu);
+        // the group's clusters to test: the seen instances' cluster counts, their prefix and records
+        pre[i0 + gi]   = records_emit(gi, cc, i0, L.counters + C_ROOTREC, rec, v.root_rec_cap);   // every slot (its records read 64)
         sinst[i0 + gi] = i;
-        uint nrec = (total + 63u) / 64u;
-        if (gi == 0u) rr_base = nrec > 0u ? ((Atomic<uint>*)(L.counters + C_ROOTREC))->add(nrec) : 0u;
-        GroupMemoryBarrierWithGroupSync();
-        uint base = rr_base;
-        for (uint q = gi; q < nrec; q += 64u) if (base + q < v.root_rec_cap) rec[base + q] = uint4(i0, q * 64u, total, 0u);
-        GroupMemoryBarrierWithGroupSync();
     }
 }
 
