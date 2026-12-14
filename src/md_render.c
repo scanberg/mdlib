@@ -255,9 +255,19 @@ typedef struct gpu_batch_t {
     float         res_px;             /* md_render_batch_t.resident_px: its instances so many pixels across candidates */
     uint32_t      attr_span;      /* md_render_batch_t.attr_span */
     uint32_t      agg_color;      /* a lead: the batch whose colours its field deposit takes, slot + 1; 0 its own (agg_color_of) */
-    uint32_t      _pad[3];        /* to a multiple of 16: the shader's records are as far apart on every backend */
+    uint32_t      _vpad_a;        /* tri_value on 8 bytes (872) */
+    /* TRIANGLES coloured by values (COLOR_VALUES, md_render_values_t): tri_vmap_count 0 for none */
+    md_gpu_addr_t tri_value, tri_vmap;                            /* float per point, tri_vstride bytes apart; RGBA8 [tri_vmap_count] */
+    uint32_t      tri_vstride, tri_vmap_count;
+    float         tri_vbeg, tri_vinv_ext;                         /* map entry (v - beg) * inv_ext * (count - 1) */
+    uint32_t      tri_viso_count, tri_viso_hover;                 /* isolines; 1: the transient one, */
+    float         tri_viso_hover_value, tri_viso_width;           /* at this value; their width, pixels */
+    uint32_t      _vpad0, _vpad1;                                 /* tri_viso at 928: the shader's float4 on 16 bytes, as MSL places it */
+    float         tri_viso[MD_RENDER_MAX_ISOLINES];               /* the shader's two float4 */
 } gpu_batch_t;
-_Static_assert(sizeof(gpu_batch_t) == 880, "Batch mirror");
+/* a multiple of 16 bytes (the shader's records as far apart on every backend: SPIR-V rounds to 8 only) */
+_Static_assert(sizeof(gpu_batch_t) == 960, "Batch mirror");
+_Static_assert(offsetof(gpu_batch_t, tri_value) == 872 && offsetof(gpu_batch_t, tri_viso) == 928, "Batch mirror: tri_value, tri_viso0");
 
 typedef struct gpu_args_t {
     md_gpu_addr_t        batches;
@@ -1139,6 +1149,21 @@ static void canonical_color(md_render_color_t* out, const md_render_batch_t* b) 
     out->transparency  = b->color.transparency;
     out->group         = b->color.transparency > 0.0f ? b->color.group : 0;
     out->unlit         = b->color.unlit;
+    if (b->color.mode == MD_RENDER_COLOR_VALUES) {     /* field by field: compared as bytes, no padding of the caller's */
+        const md_render_values_t* vl = &b->color.values;
+        md_render_values_t*       vo = &out->values;
+        vo->value     = vl->value;
+        vo->stride    = vl->stride;
+        vo->map       = vl->map;
+        vo->map_count = vl->map_count;
+        vo->range[0]  = vl->range[0];
+        vo->range[1]  = vl->range[1];
+        vo->isoline_count = MD_MIN(vl->isoline_count, (uint32_t)MD_RENDER_MAX_ISOLINES);
+        for (uint32_t k = 0; k < vo->isoline_count; ++k) vo->isoline_values[k] = vl->isoline_values[k];
+        vo->isoline_hover = vl->isoline_hover;
+        vo->isoline_hover_value = vl->isoline_hover ? vl->isoline_hover_value : 0.0f;
+        vo->isoline_width = vl->isoline_width;
+    }
 }
 
 /* The kinds md_render culls and rasterises; and which hardware raster draws
@@ -1295,6 +1320,15 @@ static bool validate(const md_render_frame_t* f) {
             if (b->style.triangles.normal && (b->style.triangles.normal_stride & 3u)) {
                 MD_LOG_ERROR("md_render: batch %u: a normal stride is a multiple of 4 (got %u)", i, b->style.triangles.normal_stride);
                 return false;
+            }
+            if (b->color.mode == MD_RENDER_COLOR_VALUES) {
+                const md_render_values_t* vl = &b->color.values;
+                if (!vl->value || !vl->map || vl->map_count < 2 || (vl->stride & 3u) || vl->isoline_count > MD_RENDER_MAX_ISOLINES ||
+                    !isfinite(vl->range[0]) || !isfinite(vl->range[1]) || !(vl->isoline_width >= 0.0f) || !isfinite(vl->isoline_width)) {
+                    MD_LOG_ERROR("md_render: batch %u: values need their values (a stride a multiple of 4) and a map of 2 entries or more, a finite range, "
+                                 "at most %d isolines and a finite width not negative", i, MD_RENDER_MAX_ISOLINES);
+                    return false;
+                }
             }
             break;
         case MD_RENDER_EXTERNAL:
@@ -1759,6 +1793,7 @@ static void no_null(gpu_batch_t* g, md_gpu_addr_t zero) {
     md_gpu_addr_t* opt[] = { &g->position, &g->velocity, &g->radius, &g->attr_index, &g->color, &g->palette_index, &g->palette,
                              &g->visible0, &g->visible1, &g->marks, &g->index_map, &g->index, &g->id, &g->id_visible0, &g->id_visible1, &g->radius_scale,
                              &g->radius_table, &g->cluster_offset, &g->spl_axis, &g->spl_profile, &g->cap_side, &g->fade_key, &g->tri_normal,
+                             &g->tri_value, &g->tri_vmap,
                              &g->cap_cell, &g->index_base, &g->attr_offset, &g->coord_set, &g->set_delta,
                              &g->page_visible0, &g->page_visible1, &g->page_marks, &g->page_id_visible0, &g->page_id_visible1,
                              &g->page_color, &g->page_palette_index,
@@ -1937,6 +1972,21 @@ static void fill_batch(gpu_batch_t* g, const md_render_batch_t* b, uint32_t n_in
             f |= F_TRI_NORMAL;
             g->tri_normal  = b->style.triangles.normal;
             g->tri_nstride = b->style.triangles.normal_stride ? b->style.triangles.normal_stride : 12u;
+        }
+        if (b->color.mode == MD_RENDER_COLOR_VALUES) {
+            const md_render_values_t* vl = &b->color.values;
+            const float ext = vl->range[1] - vl->range[0];
+            g->tri_value      = vl->value;
+            g->tri_vstride    = vl->stride ? vl->stride : 4u;
+            g->tri_vmap       = vl->map;
+            g->tri_vmap_count = vl->map_count;
+            g->tri_vbeg       = vl->range[0];
+            g->tri_vinv_ext   = ext != 0.0f ? 1.0f / ext : 0.0f;
+            g->tri_viso_count = MD_MIN(vl->isoline_count, (uint32_t)MD_RENDER_MAX_ISOLINES);
+            for (uint32_t k = 0; k < g->tri_viso_count; ++k) g->tri_viso[k] = vl->isoline_values[k];
+            g->tri_viso_hover       = vl->isoline_hover ? 1u : 0u;
+            g->tri_viso_hover_value = vl->isoline_hover_value;
+            g->tri_viso_width       = vl->isoline_width > 0.0f ? vl->isoline_width : 1.5f;
         }
     }
     if (b->fade.mode) {

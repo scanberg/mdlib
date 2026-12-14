@@ -545,7 +545,9 @@ typedef struct md_render_polygon_style_t {
    sharpened by color.sharpness (each weight raised to 1 / (1 - sharpness)),
    at 1 the corner of the largest alone; picking reports that corner's
    attribute. No fade. Normals are appearance: a change of them in place is
-   MD_RENDER_CONTENT_APPEARANCE. */
+   MD_RENDER_CONTENT_APPEARANCE. Coloured by a value per point instead
+   (COLOR_VALUES: md_render_values_t), the value is interpolated by the plain
+   weights and mapped to a colour at each pixel. */
 typedef struct md_render_triangle_style_t {
     md_gpu_addr_t normal;          /* float3 per point, unit; 0: each triangle's own   */
     uint32_t      normal_stride;   /* multiple of 4; 0: 12 (16: float4 normals)       */
@@ -558,7 +560,43 @@ typedef enum md_render_color_mode_t {
     MD_RENDER_COLOR_UNIFORM,       /* `uniform`                                       */
     MD_RENDER_COLOR_PALETTE,       /* palette[points.palette_index]: one entry for a
                                       whole element or residue type                  */
+    MD_RENDER_COLOR_VALUES,        /* TRIANGLES: `values`, a value per point through
+                                      a colour map, with isolines                    */
 } md_render_color_mode_t;
+
+/* COLOR_VALUES (TRIANGLES): a value per point, interpolated across a triangle
+   by its barycentric weights (not sharpened) and coloured through a colour map
+   at each pixel, so a triangle shows the map's colours between its corners'
+   rather than a blend of three colours. With ISOLINES: lines where the value
+   takes given values, `isoline_width` pixels wide wherever they are on the
+   screen: a pixel's distance to a line is |f - u| over how much f changes from
+   one pixel to the next, read where the rays of the next pixels across and
+   down meet the triangle's plane (on which f is linear: exact, and no
+   gradient asked for). Lines of `isoline_values` dark with a light rim; the
+   transient one (isoline_hover, a value under a cursor) light with a dark rim,
+   so either reads on any colour of a map and the two are told apart; as
+   md_compose draws a colour field's on an isosurface (md_compose_volume_t).
+   A point's value that is not finite takes the map's first colour and no
+   line. Picking reports the attribute of the corner of the largest weight, as
+   for COLOR_POINTS. All of it is appearance: a change of the values in place,
+   of the map or the lines is MD_RENDER_CONTENT_APPEARANCE. */
+#define MD_RENDER_MAX_ISOLINES 8
+
+typedef struct md_render_values_t {
+    md_gpu_addr_t value;           /* float per point                                 */
+    uint32_t      stride;          /* multiple of 4; 0: 4                             */
+    md_gpu_addr_t map;             /* uint32 RGBA8 [map_count]: entry 0 at range[0],
+                                      the last at range[1], linear between (in the
+                                      colours' sRGB, as an RGBA8 texture filters);
+                                      clamped outside                                */
+    uint32_t      map_count;       /* 2 or more                                       */
+    float         range[2];        /* range[0] == range[1]: entry 0 everywhere        */
+    uint32_t      isoline_count;   /* up to MD_RENDER_MAX_ISOLINES                    */
+    float         isoline_values[MD_RENDER_MAX_ISOLINES];
+    bool          isoline_hover;   /* the transient line, at isoline_hover_value      */
+    float         isoline_hover_value;
+    float         isoline_width;   /* pixels; 0: 1.5                                  */
+} md_render_values_t;
 
 typedef struct md_render_color_t {
     md_render_color_mode_t mode;
@@ -568,6 +606,7 @@ typedef struct md_render_color_t {
     float         sharpness;       /* CAPSULES: 0 blends the end colours smoothly, 1
                                       keeps each end's colour up to the middle.
                                       TRIANGLES: their corners' (above)              */
+    md_render_values_t values;     /* COLOR_VALUES                                   */
     float         tint[4];         /* rgb (linear), a: how much, 0 none               */
     float         desaturate;      /* 0 unchanged, 1 grey                             */
     /* More of it on the elements without state 0 (the selection, in viamd: what

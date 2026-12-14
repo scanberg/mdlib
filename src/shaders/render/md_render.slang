@@ -142,6 +142,7 @@ static const uint KIND_TRIANGLES = 6u;
 static const uint COLOR_POINTS  = 0u;
 static const uint COLOR_UNIFORM = 1u;
 static const uint COLOR_PALETTE = 2u;
+static const uint COLOR_VALUES  = 3u;  // TRIANGLES: a value per point through a map (tri_value, tri_vmap)
 
 // A set of point runs (md_render_point_runs_t)
 struct PointRuns {
@@ -308,9 +309,22 @@ struct BatchData {
     uint    attr_span;          // with attr_offset: an instance's attributes past its offset, at most (0: not known)
     uint    agg_color;          // a lead: the batch whose colours its field deposit takes, slot + 1 (what is drawn where
                                 // the field takes over: a level of detail's coarsest); 0 its own
-    uint    _pad0;              // the record a multiple of 16 bytes, as C and Metal round it: SPIR-V rounds to 8, and
-    uint    _pad1;              // the table's records after the first would be read askew
-    uint    _pad2;
+    uint    _vpadA;             // tri_value on 8 bytes (872)
+    // TRIANGLES coloured by values (COLOR_VALUES, md_render_values_t): tri_vmap_count 0 for none
+    float*  tri_value;          // float per point, tri_vstride bytes apart
+    uint*   tri_vmap;           // RGBA8 [tri_vmap_count]: entry 0 at tri_vbeg, the last at the range's end
+    uint    tri_vstride;
+    uint    tri_vmap_count;
+    float   tri_vbeg;
+    float   tri_vinv_ext;       // 1 / the range's extent, 0 for none
+    uint    tri_viso_count;     // isolines at tri_viso[0 .. count)
+    uint    tri_viso_hover;     // 1: the transient one, at tri_viso_hover_value
+    float   tri_viso_hover_value;
+    float   tri_viso_width;     // pixels
+    uint    _vpad0;             // tri_viso0 on a 16-byte boundary (928) in SPIR-V as in MSL
+    uint    _vpad1;
+    float4  tri_viso0;          // the isolines' values, 0..3 and 4..7 (the C mirror's float[8]); the record ends at
+    float4  tri_viso1;          // 960, a multiple of 16 bytes, as C and Metal round it
 };
 static const uint COPY_NONE = 0u, COPY_COPIES = 1u, COPY_TRANSFORMS = 2u;
 // COPY_GROUPS: no copies, its instances in groups of mols_per_copy (64) each culled whole as a copy, by a bound of its
@@ -8082,6 +8096,69 @@ float2 oct_encode(float3 n) {
     return p;
 }
 
+// ---- Values (COLOR_VALUES, md_render_values_t) ---------------------------------------------
+// A triangle coloured by a value per point: the value interpolated at the pixel, mapped to a colour there, and its
+// isolines as md_compose draws a colour field's on an isosurface (apply_isolines): a line of value u is |f - u| / g
+// pixels away, g the value's change from this pixel to the next across and down, where their rays meet the triangle's
+// plane, on which the value is linear.
+
+// A point's value; its index gated to 0 without values (no_null: the block of zeros)
+float tri_value_of(Batch b, uint pi) {
+    return b.p->tri_value[b.p->tri_vmap_count != 0u ? pi * (b.p->tri_vstride >> 2) : 0u];
+}
+
+// The map's colour at value f, in the entries' sRGB, linear between them as an RGBA8 texture filters; clamped to the
+// range, and a value that is not finite the first entry's
+float4 values_color(Batch b, float f) {
+    uint  n  = max(b.p->tri_vmap_count, 2u);
+    float t  = (f - b.p->tri_vbeg) * b.p->tri_vinv_ext;
+    t = t >= 0.0 ? min(t, 1.0) : 0.0;
+    float x  = t * float(n - 1u);
+    uint  i0 = min(uint(x), n - 2u);
+    uint  g  = b.p->tri_vmap_count != 0u ? 1u : 0u;      // gated, as tri_value_of
+    return lerp(unpack_rgba8(b.p->tri_vmap[i0 * g]), unpack_rgba8(b.p->tri_vmap[(i0 + 1u) * g]), x - float(i0));
+}
+
+// The value at the point where the ray o + s d meets the plane of the triangle q0 + u e1 + v e2 (view space), of the
+// corners' values fv: the unclamped weights of that point (Moller-Trumbore). Edge on, fc: no change.
+float tri_plane_value(float3 o, float3 d, float3 q0, float3 e1, float3 e2, float3 fv, float fc) {
+    float3 pv  = cross(d, e2);
+    float  det = dot(e1, pv);
+    if (abs(det) < 1.0e-30) return fc;
+    float  id  = 1.0 / det;
+    float3 tv  = o - q0;
+    float  bu  = dot(tv, pv) * id, bv = dot(d, cross(tv, e1)) * id;
+    return fv.x * (1.0 - bu - bv) + fv.y * bu + fv.z * bv;
+}
+
+float values_line(float d, float w) { return saturate(0.5 * w + 0.5 - d); }
+
+// The isolines over colour c at value f, g its change per pixel: those of tri_viso dark with a light rim, the
+// transient one light with a dark rim (md_compose's apply_isolines). Painted into the colour before it is shaded, so
+// a transparent surface's lines are as opaque as it is. Nothing where f or g is not finite.
+float4 values_isolines(Batch b, float4 c, float f, float g) {
+    const float3 DARK  = float3(0.02);
+    const float3 LIGHT = float3(0.95);
+    const float  RIM   = 2.0;           // pixels, both sides together
+    if (!(abs(f) < 3.0e38) || !(g < 3.0e38)) return c;
+    float w  = b.p->tri_viso_width, ig = 1.0 / max(g, 1.0e-30);
+    float core = 0.0, rim = 0.0;
+    uint  n  = min(b.p->tri_viso_count, 8u);
+    for (uint i = 0u; i < n; ++i) {
+        float d = abs(f - (i < 4u ? b.p->tri_viso0[i] : b.p->tri_viso1[i - 4u])) * ig;
+        core = max(core, values_line(d, w));
+        rim  = max(rim,  values_line(d, w + RIM));
+    }
+    c.rgb = lerp(c.rgb, LIGHT, rim);
+    c.rgb = lerp(c.rgb, DARK, core);
+    if (b.p->tri_viso_hover != 0u) {
+        float d  = abs(f - b.p->tri_viso_hover_value) * ig;
+        c.rgb = lerp(c.rgb, DARK, values_line(d, w + RIM));
+        c.rgb = lerp(c.rgb, LIGHT, values_line(d, w));
+    }
+    return c;
+}
+
 // SPL 0: spheres and capsules; 1: splines and polygons; 2: splines; 3:
 // polygons (the others' pixels come back invalid). The resolve takes the
 // heavy kinds a kernel each (2, 3), with zd, the raster's depth at the
@@ -8243,6 +8320,21 @@ Hit eval_hit<let SPL : int>(ViewData v, BatchData* batches, uint2 idv, float2 pi
         float3 ws = sh >= 0.999 ? float3(km == 0u ? 1.0 : 0.0, km == 1u ? 1.0 : 0.0, km == 2u ? 1.0 : 0.0) : pow(w, float3(1.0 / (1.0 - sh)));
         ws /= max(ws.x + ws.y + ws.z, 1e-30);
         h.color  = attr_color(b, ai.x) * ws.x + attr_color(b, ai.y) * ws.y + attr_color(b, ai.z) * ws.z;
+        if (b.color_mode == COLOR_VALUES && b.p->tri_vmap_count != 0u) {
+            // by its value: the corners' by the plain weights, mapped here; and its isolines
+            float3 fv = float3(tri_value_of(b, p.x), tri_value_of(b, p.y), tri_value_of(b, p.z));
+            float  f  = dot(fv, w);
+            float4 c  = values_color(b, f);
+            if (b.p->tri_viso_count != 0u || b.p->tri_viso_hover != 0u) {
+                Ray    rx = pixel_ray(v, pix + float2(1.0, 0.0));
+                Ray    ry = pixel_ray(v, pix + float2(0.0, 1.0));
+                float  fc = tri_plane_value(r.o, r.d, q0, e1, e2, fv, f);        // unclamped: the plane's, as its neighbours'
+                float  gx = tri_plane_value(rx.o, rx.d, q0, e1, e2, fv, fc) - fc;
+                float  gy = tri_plane_value(ry.o, ry.d, q0, e1, e2, fv, fc) - fc;
+                c = values_isolines(b, c, f, length(float2(gx, gy)));
+            }
+            h.color = c;
+        }
         h.valid  = true;
     } else if ((SPL == 1 || SPL == 2) && b.kind == KIND_SPLINES) {
         // Subsampled (spl_kept): the record the raster drew the part from, and its kept neighbours, from the map

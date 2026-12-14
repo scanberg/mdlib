@@ -3064,6 +3064,136 @@ UTEST(render, triangles_match_their_mesh) {
     f_close(&fx);
 }
 
+/* Triangles coloured by a value per point (COLOR_VALUES): a quad facing the eye at an angle, its value x + 0.35 y (its
+   isolines slanted, so they pass the pixels at every distance), through a map of three colours. First without
+   isolines: every pixel the map's colour of the value at its hit, interpolated in the entries' bytes. Then the same
+   frame with two isolines and the transient one, nothing else changed (a change of appearance alone, which must
+   resolve again): every pixel the map's colour with the lines painted over it as md_compose paints them (a dark core
+   with a light rim, the transient line light with a dark rim; a line's coverage at d pixels saturate(w / 2 + 1 / 2 -
+   d), its rim's of a width 2 more), d = |f - u| / g, g the value's change from the pixel to the next across and down
+   where the reference's own rays meet the quad's plane. And refused: values without a map, a map of one entry, too
+   many isolines. */
+#define VAL_SLANT 0.35
+static double quad_value_on_plane(ray_t r, const double p0[3], const double n[3]) {
+    double a[3] = { p0[0] - r.o[0], p0[1] - r.o[1], p0[2] - r.o[2] };
+    const double t = dot3(a, n) / dot3(r.d, n);
+    return r.o[0] + r.d[0] * t + VAL_SLANT * (r.o[1] + r.d[1] * t);
+}
+
+static double line_cover(double d, double w) { const double c = 0.5 * w + 0.5 - d; return c < 0 ? 0 : c > 1 ? 1 : c; }
+
+UTEST(render, triangles_coloured_by_values) {
+    fix_t fx;
+    if (!f_open(&fx)) UTEST_SKIP(f_skip_reason());
+    const uint32_t W = 160, H = 120;
+    cam_t c = { .tan_half = 0.4f, .aspect = (float)W / H, .n = 0.1f };
+    md_render_camera_t cam = make_camera(&c);
+
+    /* the quad, turned 30 degrees about y (its depth changes across it, so the change per pixel does) */
+    const double ang = 30.0 * 3.14159265358979 / 180.0;
+    float pos[4][3], val[4];
+    const double qx[4] = { -3, 3, 3, -3 }, qy[4] = { -2, -2, 2, 2 };
+    for (int i = 0; i < 4; ++i) {
+        pos[i][0] = (float)(qx[i] * cos(ang));
+        pos[i][1] = (float)qy[i];
+        pos[i][2] = (float)(-10.0 - qx[i] * sin(ang));
+        val[i]    = (float)(pos[i][0] + VAL_SLANT * pos[i][1]);
+    }
+    const uint32_t idx[6] = { 0, 1, 2,  0, 2, 3 };
+    const uint32_t map[3] = { 0xFF2040E0u, 0xFFF0F0F0u, 0xFFE04020u };   /* RGBA8: entry 0 at range[0] */
+    const float lo = -2.6f, hi = 2.6f;
+    double p0[3] = { pos[0][0], pos[0][1], pos[0][2] }, e1[3], e2[3], n[3];
+    for (int a = 0; a < 3; ++a) { e1[a] = pos[1][a] - pos[0][a]; e2[a] = pos[3][a] - pos[0][a]; }
+    n[0] = e1[1] * e2[2] - e1[2] * e2[1]; n[1] = e1[2] * e2[0] - e1[0] * e2[2]; n[2] = e1[0] * e2[1] - e1[1] * e2[0];
+
+    md_render_batch_t b;
+    memset(&b, 0, sizeof(b));
+    b.key = 300; b.kind = MD_RENDER_TRIANGLES; b.count = 2;
+    b.points.count = 4; b.points.position = f_buf(&fx, pos, sizeof(pos));
+    b.index = f_buf(&fx, idx, sizeof(idx));
+    b.color.mode = MD_RENDER_COLOR_VALUES;
+    b.color.values.value = f_buf(&fx, val, sizeof(val));
+    b.color.values.map = f_buf(&fx, map, sizeof(map));
+    b.color.values.map_count = 3;
+    b.color.values.range[0] = lo; b.color.values.range[1] = hi;
+
+    const float lines[2] = { -1.0f, 0.5f }, hover = 1.7f, width = 1.5f;
+    uint32_t* cl = malloc(W * H * 4);
+    uint32_t* id = malloc(W * H * 8);
+    for (int run = 0; run < 2; ++run) {
+        if (run == 1) {
+            b.color.values.isoline_count = 2;
+            b.color.values.isoline_values[0] = lines[0]; b.color.values.isoline_values[1] = lines[1];
+            b.color.values.isoline_hover = true; b.color.values.isoline_hover_value = hover;
+            b.color.values.isoline_width = width;
+        }
+        md_render_frame_t f = frame_of(W, H, cam, &b, 1);
+        ASSERT_TRUE(md_render_view_draw(fx.gfx, fx.view, &f, NULL));
+        md_render_targets_t tg = md_render_view_targets(fx.view);
+        ASSERT_TRUE(f_read(&fx, tg.color, cl, W * H * 4) && f_read(&fx, tg.id, id, W * H * 8));
+        int judged = 0, bad = 0, dark = 0, light = 0;
+        double worst = 0;
+        for (uint32_t y = 2; y + 2 < H; ++y) {
+            for (uint32_t x = 2; x + 2 < W; ++x) {
+                const uint32_t i = y * W + x;
+                if (id[2 * i + 1] == 0) continue;
+                /* inside the quad, clear of its edges (two pixels either side of them the quad's too) */
+                bool inside = true;
+                for (int dy = -2; dy <= 2 && inside; dy += 4) for (int dx = -2; dx <= 2 && inside; dx += 4)
+                    inside = id[2 * ((y + dy) * W + x + dx) + 1] != 0;
+                if (!inside) continue;
+                const double f0 = quad_value_on_plane(pixel_ray(&c, W, H, x + 0.5, y + 0.5), p0, n);
+                const double gx = quad_value_on_plane(pixel_ray(&c, W, H, x + 1.5, y + 0.5), p0, n) - f0;
+                const double gy = quad_value_on_plane(pixel_ray(&c, W, H, x + 0.5, y + 1.5), p0, n) - f0;
+                const double g  = sqrt(gx * gx + gy * gy);
+                /* the map's colour, then the lines over it */
+                double t = (f0 - lo) / (hi - lo);
+                t = t < 0 ? 0 : t > 1 ? 1 : t;
+                const double xm = t * 2.0;
+                const int    i0 = xm >= 1.0 ? 1 : 0;
+                const double u  = xm - i0;
+                double e[3];
+                for (int ch = 0; ch < 3; ++ch) e[ch] = ((1 - u) * ((map[i0] >> (8 * ch)) & 0xFF) + u * ((map[i0 + 1] >> (8 * ch)) & 0xFF)) / 255.0;
+                if (run == 1) {
+                    double core = 0, rim = 0;
+                    for (int k = 0; k < 2; ++k) {
+                        const double d = fabs(f0 - lines[k]) / g;
+                        core = fmax(core, line_cover(d, width)); rim = fmax(rim, line_cover(d, width + 2.0));
+                    }
+                    const double dh = fabs(f0 - hover) / g, hc = line_cover(dh, width), hr = line_cover(dh, width + 2.0);
+                    for (int ch = 0; ch < 3; ++ch) {
+                        e[ch] += (0.95 - e[ch]) * rim;  e[ch] += (0.02 - e[ch]) * core;
+                        e[ch] += (0.02 - e[ch]) * hr;   e[ch] += (0.95 - e[ch]) * hc;
+                    }
+                    dark  += core > 0.99 && hr == 0;
+                    light += hc > 0.99;
+                }
+                double ce = 0;
+                for (int ch = 0; ch < 3; ++ch) ce = fmax(ce, fabs(e[ch] * 255.0 - ((cl[i] >> (8 * ch)) & 0xFF)));
+                worst = fmax(worst, ce);
+                judged++;
+                if (ce > 3.0) { bad++; if (bad < 8) printf("    run %d pixel (%u, %u): colour %08x, %.1f off (value %.4f, %.3f a pixel)\n", run, x, y, cl[i], ce, f0, g); }
+            }
+        }
+        printf("    run %d: %d pixels judged, at most %.2f off; %d on a line's core, %d on the transient one's\n", run, judged, worst, dark, light);
+        EXPECT_EQ(0, bad);
+        EXPECT_GT(judged, 3000);
+        if (run == 1) { EXPECT_GT(dark, 40); EXPECT_GT(light, 15); }   /* fully on a core: within 0.25 px of it */
+    }
+
+    /* Refused: no map, a map of one entry, more isolines than there are */
+    for (int k = 0; k < 3; ++k) {
+        md_render_batch_t x = b;
+        if (k == 0) x.color.values.map = 0;
+        if (k == 1) x.color.values.map_count = 1;
+        if (k == 2) x.color.values.isoline_count = MD_RENDER_MAX_ISOLINES + 1;
+        md_render_frame_t fr = frame_of(W, H, cam, &x, 1);
+        EXPECT_FALSE(md_render_view_draw(fx.gfx, fx.view, &fr, NULL));
+    }
+    free(cl); free(id);
+    f_close(&fx);
+}
+
 /* ---- Transparency ----------------------------------------------------------------- */
 
 static bool f_read_buf(fix_t* f, md_gpu_addr_t src, void* dst, size_t size) {
