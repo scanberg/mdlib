@@ -38,7 +38,12 @@ point it takes the shader as compiled for both targets and rejects an argument
 struct if
 
   1. it contains a 3-component vector, or
-  2. the SPIR-V and MSL layouts disagree at any member.
+  2. the SPIR-V and MSL layouts disagree at any member, or
+  3. it is indexed as an array (a table of records) and its stride in SPIR-V
+     is not its size in MSL. With a 4-vector in it, the struct is rounded up to
+     8 bytes in SPIR-V (its pointers' alignment) and to 16 in MSL and in C: its
+     members agree and every record after the first is still read askew. Pad
+     the struct's end, in the shader and in the mirror.
 
 Whatever passes can be mirrored by one C struct built from md_gpu.h's
 md_gpu_uint4 / md_gpu_float4x4 / ... -- which carry the required alignment and
@@ -145,6 +150,38 @@ def spirv_struct_offsets(blob):
         if not name:
             continue
         out[base_name(name)] = [(members.get(sid, {}).get(k, f'm{k}'), offs[k]) for k in sorted(offs)]
+    return out
+
+
+def spirv_indexed_strides(blob):
+    """{struct name: {ArrayStride, ...}} of the structs a pointer is indexed
+    over (OpPtrAccessChain: p[i], p + i), as the module steps from one to the
+    next. A struct only ever reached as *p has no stride that matters."""
+    words = struct.unpack('<%dI' % (len(blob) // 4), blob)
+    i, names, pointee, stride, typed, bases = 5, {}, {}, {}, {}, set()
+    while i < len(words):
+        op, count = words[i] & 0xFFFF, words[i] >> 16
+        if count == 0:
+            break
+        x = words[i:i + count]
+        if op == 5:                                  # OpName
+            names[x[1]] = b''.join(struct.pack('<I', v) for v in x[2:]).split(b'\0')[0].decode('utf8', 'replace')
+        elif op == 32:                               # OpTypePointer
+            pointee[x[1]] = x[3]
+        elif op == 71 and x[2] == 6:                 # OpDecorate ArrayStride
+            stride[x[1]] = x[3]
+        elif op not in (6, 39, 71, 72) and count >= 3 and x[1] in pointee:
+            typed[x[2]] = x[1]                       # a value of a pointer type: its result type first
+        if op in (67, 70):                           # OpPtrAccessChain, OpInBoundsPtrAccessChain
+            bases.add(x[3])
+        i += count
+
+    out = {}
+    for b in bases:
+        t = typed.get(b)
+        name = names.get(pointee.get(t))
+        if name and t in stride:
+            out.setdefault(base_name(name), set()).add(stride[t])
     return out
 
 
@@ -438,6 +475,19 @@ def check_entry(src_name, entry, raster, spv, msl):
                     f"both.{hint} (offsets in {base}: "
                     f"SPIR-V {[o for _, o in spv_model]}, MSL {[o for _, o in msl_model]})")
                 break
+
+    # Rule 3: a table's records must be as far apart on both targets. The
+    # stride is measured from the module, the MSL's size modelled; a struct
+    # whose members the model does not understand is left to rule 2's report.
+    sizes = {base_name(n): msl_t[n][0] for n in structs if n in msl_t}
+    for base, strides in sorted(spirv_indexed_strides(spv).items()):
+        for stride in sorted(strides):
+            if base in sizes and stride != sizes[base]:
+                problems.append(
+                    f"{src_name}:{entry}: {base} is indexed as an array with a stride of {stride} "
+                    f"bytes in SPIR-V but is {sizes[base]} in MSL and C, so every record after the "
+                    f"first is read from the wrong place. Pad its end with {(sizes[base] - stride) // 4} "
+                    f"uint, in the shader and in the C mirror.")
 
     if not raster and checked == 0 and not problems:
         problems.append(f"{src_name}:{entry}: no argument structs found to check")

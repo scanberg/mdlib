@@ -308,12 +308,22 @@ struct BatchData {
     uint    attr_span;          // with attr_offset: an instance's attributes past its offset, at most (0: not known)
     uint    agg_color;          // a lead: the batch whose colours its field deposit takes, slot + 1 (what is drawn where
                                 // the field takes over: a level of detail's coarsest); 0 its own
+    uint    _pad0;              // the record a multiple of 16 bytes, as C and Metal round it: SPIR-V rounds to 8, and
+    uint    _pad1;              // the table's records after the first would be read askew
+    uint    _pad2;
 };
 static const uint COPY_NONE = 0u, COPY_COPIES = 1u, COPY_TRANSFORMS = 2u;
 // COPY_GROUPS: no copies, its instances in groups of mols_per_copy (64) each culled whole as a copy, by a bound of its
 // own (bbox + 16 each): copy c its instances [64 c, 64 c + 64)
 static const uint COPY_GROUPS = 3u;
 static const uint SM_POSITION = 1u, SM_VELOCITY = 2u, SM_RADIUS = 4u, SM_SPL_AXIS = 8u, SM_CAP_SIDE = 16u, SM_TRI_NORMAL = 32u;
+
+// A field moved by a coordinate set's delta, in 16-byte units, negative where the set lies before set 0. On the address
+// as an integer, not as an index on the pointer (p + d * 4): NVIDIA's compiler (610.60, RTX 3080) takes a pointer's
+// index for an unsigned 32-bit offset, whatever its type, and read 4 GB past the set: the device lost
+uint*   set_moved(uint* p, int d)   { return (uint*)((uint64_t)p + uint64_t(int64_t(d) * 16)); }
+float*  set_moved(float* p, int d)  { return (float*)((uint64_t)p + uint64_t(int64_t(d) * 16)); }
+float4* set_moved(float4* p, int d) { return (float4*)((uint64_t)p + uint64_t(int64_t(d) * 16)); }
 
 // A batch as the kernels and stages take it: its record's address, each field
 // read where it is used. Taken by value (`Batch b = batch_at(batches, slot)`), the
@@ -342,9 +352,9 @@ struct Batch {
     property uint vel_stride { get { return p->vel_stride; } }
     property uint attr_count { get { return p->attr_count; } }
     property uint color_mode { get { return p->color_mode; } }
-    property uint* position { get { return (ATTR_OFFSETS & 1u) != 0u && (sm_ & SM_POSITION) != 0u ? p->position + sd_ * 4 : p->position; } }
-    property uint* velocity { get { return (ATTR_OFFSETS & 1u) != 0u && (sm_ & SM_VELOCITY) != 0u ? p->velocity + sd_ * 4 : p->velocity; } }
-    property float* radius { get { return (ATTR_OFFSETS & 1u) != 0u && (sm_ & SM_RADIUS) != 0u ? p->radius + sd_ * 4 : p->radius; } }
+    property uint* position { get { return (ATTR_OFFSETS & 1u) != 0u && (sm_ & SM_POSITION) != 0u ? set_moved(p->position, sd_) : p->position; } }
+    property uint* velocity { get { return (ATTR_OFFSETS & 1u) != 0u && (sm_ & SM_VELOCITY) != 0u ? set_moved(p->velocity, sd_) : p->velocity; } }
+    property float* radius { get { return (ATTR_OFFSETS & 1u) != 0u && (sm_ & SM_RADIUS) != 0u ? set_moved(p->radius, sd_) : p->radius; } }
     property uint* attr_index { get { return p->attr_index; } }
     property uint* color { get { return p->color; } }
     property uint* palette_index { get { return p->palette_index; } }
@@ -379,7 +389,7 @@ struct Batch {
     property float fade_out_b { get { return p->fade_out_b; } }
     property float fade_in_a { get { return p->fade_in_a; } }
     property float fade_in_b { get { return p->fade_in_b; } }
-    property float4* spl_axis { get { return (ATTR_OFFSETS & 1u) != 0u && (sm_ & SM_SPL_AXIS) != 0u ? p->spl_axis + sd_ : p->spl_axis; } }
+    property float4* spl_axis { get { return (ATTR_OFFSETS & 1u) != 0u && (sm_ & SM_SPL_AXIS) != 0u ? set_moved(p->spl_axis, sd_) : p->spl_axis; } }
     property float4* spl_profile { get { return p->spl_profile; } }
     property uint poly_n { get { return p->poly_n; } }
     property float dash { get { return p->dash; } }
@@ -387,7 +397,7 @@ struct Batch {
     property float end_scale { get { return p->end_scale; } }
     property float end_add { get { return p->end_add; } }
     property float cap_offset { get { return p->cap_offset; } }
-    property float4* cap_side { get { return (ATTR_OFFSETS & 1u) != 0u && (sm_ & SM_CAP_SIDE) != 0u ? p->cap_side + sd_ : p->cap_side; } }
+    property float4* cap_side { get { return (ATTR_OFFSETS & 1u) != 0u && (sm_ & SM_CAP_SIDE) != 0u ? set_moved(p->cap_side, sd_) : p->cap_side; } }
     property float poly_inset { get { return p->poly_inset; } }
     property uint poly_dashes { get { return p->poly_dashes; } }
     property float cap_trim { get { return p->cap_trim; } }
@@ -397,7 +407,7 @@ struct Batch {
     property uint* id_visible1 { get { return p->id_visible1; } }
     property float cap_end { get { return p->cap_end; } }
     property float cap_px { get { return p->cap_px; } }
-    property uint* tri_normal { get { return (ATTR_OFFSETS & 1u) != 0u && (sm_ & SM_TRI_NORMAL) != 0u ? p->tri_normal + sd_ * 4 : p->tri_normal; } }
+    property uint* tri_normal { get { return (ATTR_OFFSETS & 1u) != 0u && (sm_ & SM_TRI_NORMAL) != 0u ? set_moved(p->tri_normal, sd_) : p->tri_normal; } }
     property uint tri_nstride { get { return p->tri_nstride; } }
     property uint group { get { return p->group; } }
     property float opacity { get { return p->opacity; } }
