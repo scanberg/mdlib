@@ -1430,7 +1430,6 @@ static bool frame_has_heavy(const md_render_frame_t* f) {
     return false;
 }
 
-/* Store the frame as the one last drawn. */
 /* Clusters of a batch: given, or runs of 64 consecutive elements */
 static uint32_t batch_clusters(const md_render_batch_t* b) {
     if (!culled_kind(b->kind)) return 0;
@@ -2020,9 +2019,6 @@ static void fade_bands(gpu_batch_t* g, const md_render_batch_t* b, const md_rend
     if (g->flags & F_FADE_IN)  { fade_band(ab, b->fade.in,  px, ortho); g->fade_in_a  = ab[0]; g->fade_in_b  = ab[1]; }
 }
 
-/* Builds and uploads the batch table and transforms for `f`. At a raster the
-   previous transforms come from the frame last rasterised; otherwise the
-   transform buffer is left as it is (geometry is unchanged). */
 static gpu_args_t base_args(const md_render_view_t v);
 
 /* Joints (md_render_capsule_style_t.joint_key): each capsule batch whose key names a SPHERES batch over the same
@@ -2074,8 +2070,6 @@ static bool joints_resolve(md_gpu_stream_t s, md_render_view_t v, const md_rende
     return true;
 }
 
-/* The joints' spheres marked where a capsule of theirs ends: cleared, then each joint capsule batch's shown capsules
-   (the joints kernel). After the geometry or the joints changed. */
 /* A batch's coordinate sets other than the last raster's (v->batches: the frame before it is remembered) */
 static bool sets_changed(const md_render_view_t v, const md_render_frame_t* f, uint32_t i) {
     if (i >= v->last.batch_count) return true;
@@ -2085,7 +2079,9 @@ static bool sets_changed(const md_render_view_t v, const md_render_frame_t* f, u
     return x.coord_set_count != y.coord_set_count || x.coord_set_bytes != y.coord_set_bytes;
 }
 
-/* sets_only: the joints of the spheres batches whose capsule batches' sets changed (geometry_sets_only), the rest kept */
+/* The joints' spheres marked where a capsule of theirs ends: cleared, then each joint capsule batch's shown capsules
+   (the joints kernel). After the geometry or the joints changed.
+   sets_only: the joints of the spheres batches whose capsule batches' sets changed (geometry_sets_only), the rest kept */
 static bool joints_mark(md_gpu_stream_t s, md_render_view_t v, const md_render_frame_t* f, bool sets_only) {
     if (!v->joint_words) return true;
     uint32_t* redo = NULL;      /* sets_only: per batch, 1 a spheres batch whose bits are marked anew */
@@ -2204,6 +2200,9 @@ static bool upload_sets(md_gpu_stream_t s, md_render_view_t v, const md_render_f
     return ok;
 }
 
+/* Builds and uploads the batch table and transforms for `f`. At a raster the
+   previous transforms come from the frame last rasterised; otherwise the
+   transform buffer is left as it is (geometry is unchanged). */
 static bool upload_tables(md_gpu_stream_t s, md_render_view_t v, const md_render_frame_t* f, bool raster) {
     if (raster) {
         /* Previous transforms are read from what remember() kept of the last raster; batches with the same
@@ -3263,7 +3262,6 @@ static bool programs_use(md_render_ctx_t r, const md_render_frame_t* f) {
 
 static bool view_draw(md_gpu_stream_t s, md_render_view_t v, const md_render_frame_t* f, md_render_status_t* out);
 
-/* The frame's coordinate sets hashed once (sets_hash: its comparisons hash each batch's several times), then drawn */
 /* ---- Aggregates (md_render_batch_t.aggregate_px; md_render.slang's agg_* and splat_*): per aggregating batch (the
    first over its instances: a lead; the others follow it) its groups' words in agg_mem; the groups cull_copies
    decides are drawn as Gaussian splats (run_splats) into a layer of their own (targets.layers) */
@@ -3359,6 +3357,7 @@ static bool agg_setup(md_gpu_stream_t s, md_render_view_t v, const md_render_fra
     return true;
 }
 
+/* The frame's coordinate sets hashed once (sets_hash: its comparisons hash each batch's several times), then drawn */
 bool md_render_view_draw(md_gpu_stream_t s, md_render_view_t v, const md_render_frame_t* f, md_render_status_t* out) {
     if (v && f && s && !agg_setup(s, v, f)) return false;
     if (v && f && f->batch_count && f->batches) {
