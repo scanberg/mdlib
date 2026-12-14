@@ -1398,6 +1398,26 @@ static uint32_t inst_grid_bits(const md_render_batch_t* b) {
     return k;
 }
 
+/* How a batch's instances are culled whole before themselves (cull_copies): md_render.slang's COPY_* */
+enum { COPY_NONE = 0, COPY_COPIES = 1, COPY_TRANSFORMS = 2, COPY_GROUPS = 3 };
+typedef struct copy_layout_t {
+    uint32_t mode;
+    uint32_t items;        /* its copies, its groups, or 1 */
+    uint32_t per;          /* the instances (molecules) of an item */
+    uint32_t mol_work;     /* its instances' work, a multiple of 64 */
+    uint32_t ig_bits;      /* the groups' instance grid: 2^(3 bits) cells (inst_grid_bits), 0 without */
+} copy_layout_t;
+static copy_layout_t copy_layout(const md_render_batch_t* b) {
+    copy_layout_t L;
+    const bool grp = inst_grouped(b);
+    L.mode     = grp ? COPY_GROUPS : !copy_n(b) ? COPY_NONE : copies_composed(b) ? COPY_COPIES : COPY_TRANSFORMS;
+    L.items    = grp ? inst_groups(b) : copy_n(b) ? copy_n(b) : 1u;
+    L.per      = grp ? INST_GROUP : instance_count(b) / L.items;
+    L.mol_work = ((grp ? instance_count(b) : L.per) + 63u) & ~63u;
+    L.ig_bits  = grp ? inst_grid_bits(b) : 0u;
+    return L;
+}
+
 /* Instances in all: per copy times copies */
 static uint32_t instance_count(const md_render_batch_t* b) {
     const uint32_t c = copy_n(b);
@@ -2268,11 +2288,11 @@ static bool upload_tables(md_gpu_stream_t s, md_render_view_t v, const md_render
             roots += batch_sets(b);
             iwork += instance_count(b);
             cwork_all += (uint64_t)batch_clusters(b) * instance_count(b);
-            const bool grp = inst_grouped(b);
-            copy_work  += grp ? inst_groups(b) : copy_n(b) ? copy_n(b) : 1u;
-            mol_work   += (instance_count(b) / (copy_n(b) ? copy_n(b) : 1u) + 63u) & ~63u;
-            bbox_slots += grp ? inst_groups(b) : 1u;
-            if (grp && g_root_cull) ig_cells += 1u << (3u * inst_grid_bits(b));
+            const copy_layout_t L = copy_layout(b);
+            copy_work  += L.items;
+            mol_work   += L.mol_work;
+            bbox_slots += L.mode == COPY_GROUPS ? L.items : 1u;
+            if (L.ig_bits && g_root_cull) ig_cells += 1u << (3u * L.ig_bits);
         }
     }
     /* Words (uint) of fate_mem, each part's start a multiple of 4:
@@ -2396,17 +2416,17 @@ static bool upload_tables(md_gpu_stream_t s, md_render_view_t v, const md_render
         g->copy_work_offset    = cw;
         g->mol_work_offset     = mw;
         if (g->fate) {
-            const bool grp = inst_grouped(b);
-            g->copy_items    = grp ? inst_groups(b) : copy_n(b) ? copy_n(b) : 1u;
-            g->mols_per_copy = grp ? INST_GROUP : instance_count(b) / g->copy_items;
-            g->copy_mode     = grp ? 3u : !copy_n(b) ? 0u : copies_composed(b) ? 1u : 2u;
-            g->ig_bits       = grp ? inst_grid_bits(b) : 0u;
+            const copy_layout_t L = copy_layout(b);
+            g->copy_items    = L.items;
+            g->mols_per_copy = L.per;
+            g->copy_mode     = L.mode;
+            g->ig_bits       = L.ig_bits;
             g->ig_cell_base  = igc;
-            if (grp) igc += 1u << (3u * g->ig_bits);
+            if (L.ig_bits) igc += 1u << (3u * L.ig_bits);
             g->bbox          = v->fate_mem + ((md_gpu_addr_t)v->bbox_off + 16u * bslot) * 4u;
-            bslot += grp ? g->copy_items : 1u;
-            cw += g->copy_items;
-            mw += ((grp ? instance_count(b) : g->mols_per_copy) + 63u) & ~63u;
+            bslot += L.mode == COPY_GROUPS ? L.items : 1u;
+            cw += L.items;
+            mw += L.mol_work;
         }
         if (g->cluster_count && !(g->flags & F_SHARED)) rbase += batch_sets(b);
         work  += (uint32_t)batch_work(b);
