@@ -6306,6 +6306,12 @@ void spline_sections(uint3 tid : SV_DispatchThreadID) {
 [numthreads(64, 1, 1)]
 void cull_heavy(uint3 tid : SV_DispatchThreadID, uint3 gid : SV_GroupID, uint gi : SV_GroupIndex) { cull_body<1>(tid, gid, gi); }
 
+// finalize's indirect arguments: a draw (vertices, instances (n.x), first instance (n.y)), an indexed one (indices,
+// instances, first instance), a grid of n groups (at most 65535)
+void put_draw(uint* p, uint verts, uint2 n)  { p[0] = verts; p[1] = n.x; p[2] = 0u; p[3] = n.y; }
+void put_idraw(uint* p, uint idx, uint2 n)   { p[0] = idx; p[1] = n.x; p[2] = 0u; p[3] = 0u; p[4] = n.y; }
+void put_grid(uint* p, uint n)               { p[0] = min(n, 65535u); p[1] = 1u; p[2] = 1u; }
+
 // The indirect commands and grids made of the counts. One thread.
 //   11: after the phase 1 cluster cull: element grid, the set's size (C_VSET)
 //   12: after the phase 1 element cull: draws, small grid
@@ -6321,39 +6327,31 @@ void finalize(uint3 tid : SV_DispatchThreadID) {
     Lists L = lists_at(a.lists);
     uint mode = a.mode;
     if (mode == 41u) {      // after cull_roots, phase 2: a group a record of the clusters of the instances seen
-        uint n = min(c[C_ROOTREC], a.vd.root_rec_cap);
-        c[C_GRID_ROOT] = min(n, 65535u); c[C_GRID_ROOT + 1u] = 1u; c[C_GRID_ROOT + 2u] = 1u;
+        put_grid(c + C_GRID_ROOT, min(c[C_ROOTREC], a.vd.root_rec_cap));
         return;
     }
     if (mode == 42u) {      // after cull_copies, phase 2: a group a record of the instances of the copies seen
-        uint n = min(c[C_COPYREC], a.vd.copy_rec_cap);
-        c[C_GRID_COPY] = min(n, 65535u); c[C_GRID_COPY + 1u] = 1u; c[C_GRID_COPY + 2u] = 1u;
+        put_grid(c + C_GRID_COPY, min(c[C_COPYREC], a.vd.copy_rec_cap));
         return;
     }
     if (mode == 11u || mode == 21u || mode == 31u) {
         uint n = mode == 31u ? min(c[C_CST], L.cap(L_CST)) : held(c[C_CVIS1], c[C_CVIS2], L.cap(L_CVIS), mode == 21u ? 2u : 1u).x;
-        uint* g = c + (mode == 31u ? C_GRID_CST : C_GRID_CVIS + (mode == 21u ? 4u : 0u));
-        g[0] = cluster_groups(n); g[1] = 1u; g[2] = 1u;
+        put_grid(c + (mode == 31u ? C_GRID_CST : C_GRID_CVIS + (mode == 21u ? 4u : 0u)), cluster_groups(n));
         if (mode == 11u && a.vd.occlusion != 0u) c[C_VSET] = min(L.vin_n[0], L.vis_cap);
         if (mode == 21u) {
             // the set phase 2 made, and a thread an entry, for the next raster's phase 1
             uint nv = min(c[C_VNEW], L.vis_cap);
-            uint* vo = L.vout_n;
-            vo[0] = nv; vo[1] = min((nv + 63u) / 64u, 65535u); vo[2] = 1u; vo[3] = 1u;
+            L.vout_n[0] = nv;
+            put_grid(L.vout_n + 1u, (nv + 63u) / 64u);
         }
         return;
     }
-    if (mode == 32u) {
-        uint* sc = c + C_STCMD;
-        sc[0] = 4u; sc[1] = min(c[C_ST], L.cap(L_ST0)); sc[2] = 0u; sc[3] = 0u;
-        uint* si = c + C_STICMD;                // capsules: indexed, 36 indices over 8 corners
-        si[0] = 6u; si[1] = min(c[C_ST + 1u], L.cap(L_ST1)); si[2] = 0u; si[3] = 0u; si[4] = 0u;
-        uint* ss = c + C_STICMDS;               // spline parts: the same boxes
-        ss[0] = 36u; ss[1] = min(c[C_STS], L.cap(L_ST2)); ss[2] = 0u; ss[3] = 0u; ss[4] = 0u;
-        uint* sp = c + C_STICMDP;               // polygons: boxes too
-        sp[0] = 36u; sp[1] = min(c[C_STP], L.cap(L_ST3)); sp[2] = 0u; sp[3] = 0u; sp[4] = 0u;
-        uint* st = c + C_STCMDT;                // triangles: themselves
-        st[0] = 3u; st[1] = min(c[C_STT], L.cap(L_ST4)); st[2] = 0u; st[3] = 0u;
+    if (mode == 32u) {      // the state lists' draws
+        put_draw (c + C_STCMD,    4u,  uint2(min(c[C_ST], L.cap(L_ST0)), 0u));        // spheres: a strip of 4
+        put_idraw(c + C_STICMD,   6u,  uint2(min(c[C_ST + 1u], L.cap(L_ST1)), 0u));   // capsules: indexed, a quad
+        put_idraw(c + C_STICMDS,  36u, uint2(min(c[C_STS], L.cap(L_ST2)), 0u));       // spline parts: boxes
+        put_idraw(c + C_STICMDP,  36u, uint2(min(c[C_STP], L.cap(L_ST3)), 0u));       // polygons: boxes too
+        put_draw (c + C_STCMDT,   3u,  uint2(min(c[C_STT], L.cap(L_ST4)), 0u));       // triangles: themselves
         return;
     }
     uint phase = mode == 12u ? 1u : 2u;
@@ -6364,81 +6362,33 @@ void finalize(uint3 tid : SV_DispatchThreadID) {
         uint o = 0u, nb = min(a.vd.spl_order, SPLINE_BUCKETS);
         for (uint k = 0u; k < nb; ++k) { c[C_BKO + k] = o; o += c[C_BKT + k]; }
         c[C_HWSG1] = o;
-        c[C_GRID_ORD] = min((min(c[C_HWS1], L.cap(L_HW2)) + 63u) / 64u, 65535u); c[C_GRID_ORD + 1u] = 1u; c[C_GRID_ORD + 2u] = 1u;
+        put_grid(c + C_GRID_ORD, (min(c[C_HWS1], L.cap(L_HW2)) + 63u) / 64u);
     }
-    // each list's part of this phase, of what it holds (held): a draw's instances, its first
-    uint2 h0 = held(c[C_HW1],      c[C_HW2],      L.cap(L_HW0),  phase);
-    uint2 h1 = held(c[C_HW1 + 1u], c[C_HW2 + 1u], L.cap(L_HW1),  phase);
-    uint2 hg = held(c[C_HWSG1],    c[C_HWSG2],    L.cap(L_HW2G), phase);
-    uint2 hf = held(c[C_HWSF1],    c[C_HWSF2],    L.cap(L_HW2F), phase);
-    uint2 hx = held(c[C_HWSX1],    c[C_HWSX2],    L.cap(L_HW2X), phase);
-    uint* xcmd = c + C_ICMDSX + (phase - 1u) * 5u;  // the spline parts without records (hw2x): boxes as the state lists'
-    xcmd[0] = 36u;
-    xcmd[1] = hx.x;
-    xcmd[2] = 0u;
-    xcmd[3] = 0u;
-    xcmd[4] = hx.y;
-    uint2 hp = held(c[C_HWP1],     c[C_HWP2],     L.cap(L_HW3),  phase);
-    uint2 ht = held(c[C_HWT1],     c[C_HWT2],     L.cap(L_HW4),  phase);
-    uint2 hs = held(c[C_SMALL1],   c[C_SMALL2],   L.cap(L_SMALL), phase);
-    uint* cmd = c + C_CMD + (phase - 1u) * 2u * 4u;
-    cmd[0] = 4u;                                    // spheres: a strip of 4 (sphere_vs)
-    cmd[1] = h0.x;
-    cmd[2] = 0u;
-    cmd[3] = h0.y;
-    uint* icmd = c + C_ICMD + (phase - 1u) * 5u;    // capsules: indexed, a quad (6 indices over 4 corners)
-    icmd[0] = 6u;
-    icmd[1] = h1.x;
-    icmd[2] = 0u;
-    icmd[3] = 0u;
-    icmd[4] = h1.y;
-    uint* scmd = c + C_ICMDS + (phase - 1u) * 5u;   // spline parts: the same boxes
-    scmd[0] = 36u;
-    scmd[1] = hg.x;                                 // a box per group of a part's pieces (hw2g)
-    scmd[2] = 0u;
-    scmd[3] = 0u;
-    scmd[4] = hg.y;
-    uint* fcmd = c + C_ICMDSF + (phase - 1u) * 5u;  // the spline boxes without sections (hw2f)
-    fcmd[0] = 36u;
-    fcmd[1] = hf.x;
-    fcmd[2] = 0u;
-    fcmd[3] = 0u;
-    fcmd[4] = hf.y;
-    uint* pcmd = c + C_ICMDP + (phase - 1u) * 5u;   // polygons: boxes too
-    pcmd[0] = 36u;
-    pcmd[1] = hp.x;
-    pcmd[2] = 0u;
-    pcmd[3] = 0u;
-    pcmd[4] = hp.y;
-    uint* tcmd = c + C_CMDT + (phase - 1u) * 4u;    // triangles: themselves, three corners each
-    tcmd[0] = 3u;
-    tcmd[1] = ht.x;
-    tcmd[2] = 0u;
-    tcmd[3] = ht.y;
+    // each list's draw of this phase, of what it holds (held): its instances, its first
+    uint p4 = (phase - 1u) * 4u, p5 = (phase - 1u) * 5u;
+    put_draw (c + C_CMD + 2u * p4, 4u,  held(c[C_HW1],      c[C_HW2],      L.cap(L_HW0),  phase));  // spheres: a strip of 4 (sphere_vs)
+    put_idraw(c + C_ICMD + p5,     6u,  held(c[C_HW1 + 1u], c[C_HW2 + 1u], L.cap(L_HW1),  phase));  // capsules: a quad (6 indices, 4 corners)
+    put_idraw(c + C_ICMDS + p5,    36u, held(c[C_HWSG1],    c[C_HWSG2],    L.cap(L_HW2G), phase));  // spline parts: a box per group of pieces (hw2g)
+    put_idraw(c + C_ICMDSF + p5,   36u, held(c[C_HWSF1],    c[C_HWSF2],    L.cap(L_HW2F), phase));  // ... without sections (hw2f)
+    put_idraw(c + C_ICMDSX + p5,   36u, held(c[C_HWSX1],    c[C_HWSX2],    L.cap(L_HW2X), phase));  // ... without records (hw2x)
+    put_idraw(c + C_ICMDP + p5,    36u, held(c[C_HWP1],     c[C_HWP2],     L.cap(L_HW3),  phase));  // polygons: boxes too
+    put_draw (c + C_CMDT + p4,     3u,  held(c[C_HWT1],     c[C_HWT2],     L.cap(L_HW4),  phase));  // triangles: three corners each
     // the transparent ones, of both phases so far: the last phase's are drawn
-    uint* r0 = c + C_TRCMD;
-    r0[0] = 4u;  r0[1] = min(c[C_TR], L.cap(L_TR0));      r0[2] = 0u; r0[3] = 0u;
-    uint* r1 = c + C_TRCMD + 4u;
-    r1[0] = 6u; r1[1] = min(c[C_TR + 1u], L.cap(L_TR1)); r1[2] = 0u; r1[3] = 0u; r1[4] = 0u;
-    uint* r4 = c + C_TRCMD + 12u;
-    r4[0] = 3u;  r4[1] = min(c[C_TR + 2u], L.cap(L_TR4)); r4[2] = 0u; r4[3] = 0u;
-    uint ns = hs.x;
-    uint* gs = c + C_GRID_SMALL + (phase - 1u) * 4u;
-    gs[0] = min((ns + 63u) / 64u, 65535u); gs[1] = 1u; gs[2] = 1u;
-    // the small clusters' blocks: a group each
-    uint nb = held(c[C_CR1], c[C_CR2], L.cap(L_CR), phase).x;
-    uint* gb = c + C_GRID_CR + (phase - 1u) * 4u;
-    gb[0] = min(nb, 65535u); gb[1] = 1u; gb[2] = 1u;
-    // the tiny ones: 8 blocks a group
-    uint nt = held(c[C_CRT1], c[C_CRT2], L.cap(L_CRT), phase).x;
-    uint* gt = c + C_GRID_CRT + (phase - 1u) * 4u;
-    gt[0] = min((nt + 7u) / 8u, 65535u); gt[1] = 1u; gt[2] = 1u;
-    uint nk = held(c[C_CRC1], c[C_CRC2], L.cap(L_CRC), phase).x;
-    uint* gk = c + C_GRID_CRC + (phase - 1u) * 4u;
-    gk[0] = min(nk, 65535u); gk[1] = 1u; gk[2] = 1u;
-    // The compute raster's merge, drawn when this phase has small elements
-    uint* mc = c + C_CMDM + (phase - 1u) * 4u;
-    mc[0] = 3u; mc[1] = ns + nb + nk + nt > 0u ? 1u : 0u; mc[2] = 0u; mc[3] = 0u;
+    put_draw (c + C_TRCMD,       4u, uint2(min(c[C_TR], L.cap(L_TR0)), 0u));
+    put_idraw(c + C_TRCMD + 4u,  6u, uint2(min(c[C_TR + 1u], L.cap(L_TR1)), 0u));
+    put_draw (c + C_TRCMD + 12u, 3u, uint2(min(c[C_TR + 2u], L.cap(L_TR4)), 0u));
+    // the compute raster's grids: the small elements a thread each, the small clusters' blocks a group each, the
+    // tiny ones' 8 a group
+    uint ns = held(c[C_SMALL1], c[C_SMALL2], L.cap(L_SMALL), phase).x;
+    uint nb = held(c[C_CR1],    c[C_CR2],    L.cap(L_CR),    phase).x;
+    uint nt = held(c[C_CRT1],   c[C_CRT2],   L.cap(L_CRT),   phase).x;
+    uint nk = held(c[C_CRC1],   c[C_CRC2],   L.cap(L_CRC),   phase).x;
+    put_grid(c + C_GRID_SMALL + p4, (ns + 63u) / 64u);
+    put_grid(c + C_GRID_CR + p4,    nb);
+    put_grid(c + C_GRID_CRT + p4,   (nt + 7u) / 8u);
+    put_grid(c + C_GRID_CRC + p4,   nk);
+    // and its merge, drawn when this phase has small elements
+    put_draw(c + C_CMDM + p4, 3u, uint2(ns + nb + nk + nt > 0u ? 1u : 0u, 0u));
 }
 
 // ---------------------------------------------------------------------------
