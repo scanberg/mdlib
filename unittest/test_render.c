@@ -7073,10 +7073,14 @@ static uint32_t distinct_pages(const uint8_t* d, uint32_t pages, uint32_t pb, co
     }
     return n;
 }
+
+#define N 4096
+#define A (2 * N)
+
 UTEST(render, attr_pages_as_flat) {
     fix_t fx;
     if (!f_open(&fx)) UTEST_SKIP(f_skip_reason());
-    const uint32_t W = 512, H = 256, N = 4096, A = 2 * N, SH = 5, PG = 1u << SH, NP = A / PG;
+    const uint32_t W = 512, H = 256, SH = 5, PG = 1u << SH, NP = A / PG;
     cam_t c = { .ortho = true, .half_h = 8.0f, .aspect = 2.0f, .n = 0.0f, .far_ = 100.0f };
     float* pos = malloc((size_t)N * 12);
     for (uint32_t i = 0; i < N; ++i) {
@@ -7228,6 +7232,9 @@ UTEST(render, attr_pages_as_flat) {
     free(pos); free(mk); free(cl); free(pi); free(sidx); free(saxis);
     f_close(&fx);
 }
+
+#undef N
+#undef A
 
 /* Instances over coordinate sets of their own (coord_set): two spheres, two instances without transforms, the second
    reading its positions from a second set (and its attributes past the first's); each set's own bounds: with set 0
