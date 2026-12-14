@@ -884,6 +884,10 @@ typedef struct md_render_frame_t {
     float                    jitter_offset[2];/* GIVEN: this raster's subpixel offset, in
                                                  pixels, x right and y down; motion is
                                                  without it, as without md_render's   */
+    bool                     redraw;          /* GIVEN, NONE: a raster though nothing
+                                                 changed (the caller's laziness the only
+                                                 one: profiling, an application that
+                                                 draws every frame)                   */
     double                   time;            /* of the positions, in the velocities'
                                                  time unit                           */
     uint64_t                 content[MD_RENDER_CONTENT_COUNT];

@@ -754,6 +754,9 @@ struct md_render_view {
     float               raster_view[16];
     float               raster_proj[16];   /* unjittered                       */
     uint32_t            sample;            /* of the targets                   */
+    uint32_t            settle;            /* rasters still to make though nothing changes: the
+                                              aggregates' membership (cull_copies: a group one once
+                                              it was a raster before) settles before the view rests */
     float               jitter[2];
 
     /* GPU */
@@ -3550,6 +3553,7 @@ static bool view_draw(md_gpu_stream_t s, md_render_view_t v, const md_render_fra
     case CHANGE_RASTER:
         raster = resolve = mask = true;
         sample = 0;
+        v->settle = v->agg_n ? 3u : 0u;
         break;
     case CHANGE_APPEARANCE:
         resolve = mask = true;
@@ -3559,7 +3563,13 @@ static bool view_draw(md_gpu_stream_t s, md_render_view_t v, const md_render_fra
         mask = true;
         break;
     case CHANGE_NONE:
-        if (f->jitter == MD_RENDER_JITTER_ALWAYS ||
+        if (f->redraw && (f->jitter == MD_RENDER_JITTER_GIVEN || f->jitter == MD_RENDER_JITTER_NONE)) {
+            raster = resolve = mask = true;     /* (its sample as it was: the same jitter) */
+        } else if (v->settle > 0u) {            /* (the samples begin again from the settled raster) */
+            raster = resolve = mask = true;
+            sample = 0;
+            v->settle -= 1u;
+        } else if (f->jitter == MD_RENDER_JITTER_ALWAYS ||
             (f->jitter == MD_RENDER_JITTER_STATIC && v->sample + 1 < samples)) {
             raster = resolve = mask = true;
             sample = v->sample + 1;
