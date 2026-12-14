@@ -1114,6 +1114,22 @@ float capsule_reach(Batch b) {
     return (b.flags & F_SHAPED) != 0u ? max(b.s0, b.cap_end) : b.s0;
 }
 
+// The instance's (coordinate set's: with_inst_set) root: its box, largest factor in lo.w (refit_roots), and its
+// counts of visible elements and clusters with any
+float4 root_lo(Batch b) { return b.p->roots[3u * b.si_ + 0u]; }
+float4 root_hi(Batch b) { return b.p->roots[3u * b.si_ + 1u]; }
+uint2  root_n(Batch b)  { return asuint(b.p->roots[3u * b.si_ + 2u].xy); }
+
+// How far an element reaches past its points, of a box whose largest factor (radius) is w: a box's lo.w
+float elem_pad(Batch b, float w) {
+    return b.kind == KIND_SPHERES ? w * b.s0 + b.s1 : b.kind == KIND_SPLINES ? w : b.kind == KIND_TRIANGLES ? 0.0 : w * capsule_reach(b);
+}
+
+// A batch whose instances are drawn in groups of copies with aggregates, their lead (its own groups, not another's)
+bool agg_lead_batch(Batch b) {
+    return b.p->copy_mode == COPY_GROUPS && b.p->agg_data != nullptr && b.p->agg_lead == 0u;
+}
+
 // ---------------------------------------------------------------------------
 // Rays and intersections (view space)
 // ---------------------------------------------------------------------------
@@ -3588,11 +3604,20 @@ uint cluster_groups(uint n) { uint s = cluster_span(n); return min((n + s - 1u) 
 
 // The batch of work item i: the last with offset <= i (batches without work
 // share their offset with the next one, which wins)
-uint find_batch_work(BatchData* batches, uint count, uint i) {
-    uint lo = 0u, hi = count;
-    while (hi - lo > 1u) { uint mid = (lo + hi) >> 1; if (batches[mid].work_offset <= i) lo = mid; else hi = mid; }
-    return lo;
-}
+#define FIND_BATCH(name, field) \
+    uint name(BatchData* batches, uint count, uint i) { \
+        uint lo = 0u, hi = count; \
+        while (hi - lo > 1u) { uint mid = (lo + hi) >> 1; if (batches[mid].field <= i) lo = mid; else hi = mid; } \
+        return lo; \
+    }
+// (and of the other offsets: the cluster work, the clusters, the roots, the instance, copy and molecule work)
+FIND_BATCH(find_batch_work, work_offset)
+FIND_BATCH(find_batch_cluster_work, cluster_work_offset)
+FIND_BATCH(find_batch_cluster, cluster_base)
+FIND_BATCH(find_batch_root, root_base)
+FIND_BATCH(find_batch_inst_work, inst_work_offset)
+FIND_BATCH(find_batch_copy_work, copy_work_offset)
+FIND_BATCH(find_batch_mol_work, mol_work_offset)
 // An element list entry (a global work index) as batch, instance, element
 Elem decode_work(BatchData* batches, uint batch_count, uint w) {
     Elem el;
@@ -3609,16 +3634,6 @@ uint2 elem_id(BatchData* batches, Elem el) {
     return encode_id(el.slot, uint64_t(el.inst) * uint64_t(batches[el.slot].count) + uint64_t(el.e));
 }
 
-uint find_batch_cluster_work(BatchData* batches, uint count, uint i) {
-    uint lo = 0u, hi = count;
-    while (hi - lo > 1u) { uint mid = (lo + hi) >> 1; if (batches[mid].cluster_work_offset <= i) lo = mid; else hi = mid; }
-    return lo;
-}
-uint find_batch_cluster(BatchData* batches, uint count, uint i) {
-    uint lo = 0u, hi = count;
-    while (hi - lo > 1u) { uint mid = (lo + hi) >> 1; if (batches[mid].cluster_base <= i) lo = mid; else hi = mid; }
-    return lo;
-}
 
 // Without clusters of its own: runs of 64 consecutive elements; a tube's stand-in spheres (F_SPL_INDEX) runs of 8
 // (a template's few a tiny block each: md_render.c's batch_clusters)
@@ -3897,7 +3912,7 @@ ClusterSphere box_sphere_t(ViewData v, Batch b, Mat T, float4 lo, float4 hi, uin
     float s  = length(T.c0.xyz);
     float3 ctr = 0.5 * (lo.xyz + hi.xyz);
     float3 ext = 0.5 * (hi.xyz - lo.xyz);
-    float pad = b.kind == KIND_SPHERES ? lo.w * b.s0 + b.s1 : b.kind == KIND_SPLINES ? lo.w : b.kind == KIND_TRIANGLES ? 0.0 : lo.w * capsule_reach(b);
+    float pad = elem_pad(b, lo.w);
     cs.c   = mulp(M(v, view), mulp(T, ctr));
     if (b.kind == KIND_CAPSULES && (b.flags & F_RADIUS_PX) != 0u) {
         // in pixels: as wide as a pixel is where the sphere is deepest (w at
@@ -4005,26 +4020,6 @@ groupshared float4 rr_hi[64];
 groupshared uint2  rr_n[64];        // refit_roots: visible elements, clusters with any; cull_roots: the prefix
 groupshared uint   rr_base;
 
-uint find_batch_root(BatchData* batches, uint count, uint i) {
-    uint lo = 0u, hi = count;
-    while (hi - lo > 1u) { uint mid = (lo + hi) >> 1; if (batches[mid].root_base <= i) lo = mid; else hi = mid; }
-    return lo;
-}
-uint find_batch_inst_work(BatchData* batches, uint count, uint i) {
-    uint lo = 0u, hi = count;
-    while (hi - lo > 1u) { uint mid = (lo + hi) >> 1; if (batches[mid].inst_work_offset <= i) lo = mid; else hi = mid; }
-    return lo;
-}
-uint find_batch_copy_work(BatchData* batches, uint count, uint i) {
-    uint lo = 0u, hi = count;
-    while (hi - lo > 1u) { uint mid = (lo + hi) >> 1; if (batches[mid].copy_work_offset <= i) lo = mid; else hi = mid; }
-    return lo;
-}
-uint find_batch_mol_work(BatchData* batches, uint count, uint i) {
-    uint lo = 0u, hi = count;
-    while (hi - lo > 1u) { uint mid = (lo + hi) >> 1; if (batches[mid].mol_work_offset <= i) lo = mid; else hi = mid; }
-    return lo;
-}
 
 // root_mem's parts (md_render.c, upload_tables)
 uint*  root_pre(ViewData v)   { return v.root_mem + v.inst_words; }                    // cull_roots' slots' prefixes
@@ -4067,9 +4062,9 @@ void bound_copies(uint3 tid : SV_DispatchThreadID, uint gi : SV_GroupIndex) {
         if (b.p->bbox != nullptr && m < (grp ? b.p->instance_count : b.p->mols_per_copy)) {
             if (grp) m = ig_order(v)[i0 + gi];          // the group's place m: its instance in the grid's order
             Batch bs = b.p->copy_mode == COPY_TRANSFORMS ? b : with_inst_set(b, m);
-            float4 l = bs.p->roots[3u * bs.si_ + 0u], h = bs.p->roots[3u * bs.si_ + 1u];
+            float4 l = root_lo(bs), h = root_hi(bs);
             if (l.x <= h.x) {
-                nv = asuint(bs.p->roots[3u * bs.si_ + 2u].xy);
+                nv = root_n(bs);
                 // its own transform (none where the batch's transforms are its copies)
                 Mat T = b.p->copy_mode == COPY_TRANSFORMS ? mat_of(float4(1, 0, 0, 0), float4(0, 1, 0, 0), float4(0, 0, 1, 0), float4(0, 0, 0, 1))
                                                           : load_transform(b.p->transforms, m);
@@ -4382,7 +4377,7 @@ void agg_stats(uint3 tid : SV_DispatchThreadID, uint3 gid : SV_GroupID, uint gi 
         float  pad = 0.0;
         for (uint slot = 0u; slot < v.batch_count; ++slot) {
             Batch b = batch_at(a.batches, slot);
-            if (b.p->copy_mode != COPY_GROUPS || b.p->agg_data == nullptr || b.p->agg_lead != 0u) continue;
+            if (!agg_lead_batch(b)) continue;
             uint* gb = ig_bounds(v) + 8u * slot;
             lo = min(lo, float3(-of_ord(gb[0]), -of_ord(gb[1]), -of_ord(gb[2])));
             hi = max(hi, float3(of_ord(gb[4]), of_ord(gb[5]), of_ord(gb[6])));
@@ -4406,7 +4401,7 @@ void agg_stats(uint3 tid : SV_DispatchThreadID, uint3 gid : SV_GroupID, uint gi 
         bool  any[4] = { false, false, false, false };
         for (uint slot = 0u; slot < v.batch_count; ++slot) {
             Batch b = batch_at(a.batches, slot);
-            if (b.p->copy_mode != COPY_GROUPS || b.p->agg_data == nullptr || b.p->agg_lead != 0u) continue;
+            if (!agg_lead_batch(b)) continue;
             float d = field_inst_size(b);
             uint  c = field_class_of(d);
             dm[c] = max(dm[c], d); any[c] = true;
@@ -4427,11 +4422,11 @@ void agg_stats(uint3 tid : SV_DispatchThreadID, uint3 gid : SV_GroupID, uint gi 
         for (uint i = tid.x; i < nm; i += 65535u * 64u) {
             uint  slot = find_batch_mol_work(a.batches, v.batch_count, i);
             Batch b    = batch_at(a.batches, slot);
-            if (b.p->copy_mode != COPY_GROUPS || b.p->agg_data == nullptr || b.p->agg_lead != 0u) continue;
+            if (!agg_lead_batch(b)) continue;
             uint m = i - b.p->mol_work_offset;
             if (m >= b.p->instance_count) continue;
             Batch  bs = with_inst_set(b, m);
-            float4 l = bs.p->roots[3u * bs.si_ + 0u], hh = bs.p->roots[3u * bs.si_ + 1u];
+            float4 l = root_lo(bs), hh = root_hi(bs);
             if (!(l.x <= hh.x)) continue;
             float3 g  = (mulp(load_transform(b.p->transforms, m), 0.5 * (l.xyz + hh.xyz)) - field_lo(F)) / h - 0.5;
             int3   i0 = int3(floor(g));
@@ -4486,7 +4481,7 @@ void agg_stats(uint3 tid : SV_DispatchThreadID, uint3 gid : SV_GroupID, uint gi 
         for (uint i = tid.x; i < n; i += 65535u * 64u) {
             uint  slot = find_batch_copy_work(a.batches, v.batch_count, i);
             Batch b    = batch_at(a.batches, slot);
-            if (b.p->copy_mode != COPY_GROUPS || b.p->agg_data == nullptr || b.p->agg_lead != 0u) continue;
+            if (!agg_lead_batch(b)) continue;
             uint  c = i - b.p->copy_work_offset, G = b.p->copy_items;
             if ((c & (span - 1u)) != 0u) continue;
             uint* dd = b.p->agg_data;
@@ -4531,7 +4526,7 @@ void agg_stats(uint3 tid : SV_DispatchThreadID, uint3 gid : SV_GroupID, uint gi 
         for (uint i = gid.x; i < n; i += min(n, 65535u)) {          // uniform over the group
             uint  slot = find_batch_copy_work(a.batches, v.batch_count, i);
             Batch b    = batch_at(a.batches, slot);
-            if (b.p->copy_mode != COPY_GROUPS || b.p->agg_data == nullptr || b.p->agg_lead != 0u) continue;
+            if (!agg_lead_batch(b)) continue;
             uint  c = i - b.p->copy_work_offset, G = b.p->copy_items;
             uint  p = c * 64u + gi;
             bool  ok = p < b.p->instance_count;
@@ -4542,9 +4537,9 @@ void agg_stats(uint3 tid : SV_DispatchThreadID, uint3 gid : SV_GroupID, uint gi 
             Mat    T;
             if (ok) {
                 Batch  bs = with_inst_set(b, m);
-                float4 l = bs.p->roots[3u * bs.si_ + 0u], h = bs.p->roots[3u * bs.si_ + 1u];
+                float4 l = root_lo(bs), h = root_hi(bs);
                 ok = l.x <= h.x;
-                float pad = b.kind == KIND_SPHERES ? l.w * b.s0 + b.s1 : b.kind == KIND_SPLINES ? l.w : l.w * capsule_reach(b);   // (the largest radius: lo.w, as box_bounds)
+                float pad = elem_pad(b, l.w);   // (the largest radius: lo.w, as box_bounds)
                 T  = load_transform(b.p->transforms, m);
                 ci = mulp(T, 0.5 * (l.xyz + h.xyz));
                 hl = 0.5 * (h.xyz - l.xyz) + pad;
@@ -4759,9 +4754,9 @@ float2 field_band(uint* F, ViewData v, uint c) {
 // A lead's molecule's size: its first instance's box's diagonal and its elements' reach; its class (FIELD_FQ's)
 float field_inst_size(Batch b) {
     Batch  bs = with_inst_set(b, 0u);
-    float4 l = bs.p->roots[3u * bs.si_ + 0u], h = bs.p->roots[3u * bs.si_ + 1u];
+    float4 l = root_lo(bs), h = root_hi(bs);
     if (!(l.x <= h.x)) return 0.0;
-    float pad = b.kind == KIND_SPHERES ? l.w * b.s0 + b.s1 : b.kind == KIND_SPLINES ? l.w : l.w * capsule_reach(b);
+    float pad = elem_pad(b, l.w);
     return length(h.xyz - l.xyz) + 2.0 * pad;
 }
 uint field_class_of(float d) { return d < 12.0 ? 0u : d < 36.0 ? 1u : d < 108.0 ? 2u : 3u; }
@@ -4806,7 +4801,7 @@ float3 field_color(uint* F, float3 g) {
 void field_inst_deposit(Args a, Batch b, uint slot, uint m, bool sub) {
     uint* F = lists_at(a.lists).field;
     Batch  bs = with_inst_set(b, m);
-    float4 l = bs.p->roots[3u * bs.si_ + 0u], h = bs.p->roots[3u * bs.si_ + 1u];
+    float4 l = root_lo(bs), h = root_hi(bs);
     // its colour and how much of it is shown (the representation's visibility, of its own atoms: a copy's are not its
     // template's), of four of its points, the same four each time (taken out as put in)
     float3 col = float3(0.0);
@@ -4830,7 +4825,7 @@ void field_inst_deposit(Args a, Batch b, uint slot, uint m, bool sub) {
         if (WaveIsFirstLane()) InterlockedAdd(F[19], sub ? 0u - c : c);
     }
     if (nvis == 0u) return;     // (none of it shown: not in it)
-    float pad = b.kind == KIND_SPHERES ? l.w * b.s0 + b.s1 : b.kind == KIND_SPLINES ? l.w : l.w * capsule_reach(b);
+    float pad = elem_pad(b, l.w);
     Mat    T  = load_transform(b.p->transforms, m);
     float3 ci = mulp(T, 0.5 * (l.xyz + h.xyz));
     float3 hl = 0.5 * (h.xyz - l.xyz) + pad;
@@ -5081,7 +5076,7 @@ void splat(uint3 tid : SV_DispatchThreadID, uint3 gid : SV_GroupID, uint gi : SV
         for (uint i = tid.x; i < n; i += 65535u * 256u) {
             uint  slot = find_batch_copy_work(a.batches, v.batch_count, i);
             Batch b    = batch_at(a.batches, slot);
-            if (b.p->copy_mode != COPY_GROUPS || b.p->agg_data == nullptr || b.p->agg_lead != 0u) continue;
+            if (!agg_lead_batch(b)) continue;
             uint  c = i - b.p->copy_work_offset, G = b.p->copy_items;
             uint* dd = b.p->agg_data;
             if (((agg_bits(dd, G)[c >> 5] >> (c & 31u)) & 1u) == 0u) continue;
@@ -5464,7 +5459,7 @@ void inst_grid(uint3 tid : SV_DispatchThreadID, uint gi : SV_GroupIndex) {
         bool has = false;
         if (valid) {
             Batch bs = with_inst_set(b, m);
-            float4 l = bs.p->roots[3u * bs.si_ + 0u], h = bs.p->roots[3u * bs.si_ + 1u];
+            float4 l = root_lo(bs), h = root_hi(bs);
             has = l.x <= h.x;
             if (has) c = mulp(load_transform(b.p->transforms, m), 0.5 * (l.xyz + h.xyz));
         }
@@ -5615,8 +5610,8 @@ void cull_roots(uint3 tid : SV_DispatchThreadID, uint gi : SV_GroupIndex) {
             Batch b    = batch_at(a.batches, slot);
             uint  inst = i - b.p->inst_work_offset;
             b = with_inst_set(b, inst);
-            float4 lo = b.p->roots[3u * b.si_ + 0u], hi = b.p->roots[3u * b.si_ + 1u];
-            uint2  nv = asuint(b.p->roots[3u * b.si_ + 2u].xy);    // visible elements, clusters with any
+            float4 lo = root_lo(b), hi = root_hi(b);
+            uint2  nv = root_n(b);    // visible elements, clusters with any
             if (lo.x <= hi.x) {
                 ClusterSphere cs = box_sphere(v, b, inst, lo, hi, 1u);
                 Bounds bd = box_bounds(v, cs);
