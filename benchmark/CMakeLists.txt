@@ -192,9 +192,3 @@ if (MD_RENDER_WINDOW AND MD_ENABLE_GPU)
     FRAGMENT  compose_fs
   )
 endif()
-
-# Where the bytes of a system go, per array, and how much of it is repeated molecules (see sys_census.c). Diagnostic.
-add_executable(md_sys_census sys_census.c bench_common.h)
-target_compile_options(md_sys_census PRIVATE ${MD_FLAGS} $<$<CONFIG:Debug>:${MD_FLAGS_DEB}> $<$<CONFIG:Release>:${MD_FLAGS_REL}>)
-target_link_options(md_sys_census PRIVATE ${MD_LINK_FLAGS} $<$<CONFIG:Debug>:${MD_LINK_FLAGS_DEB}> $<$<CONFIG:Release>:${MD_LINK_FLAGS_REL}>)
-target_link_libraries(md_sys_census PRIVATE mdlib)
