@@ -2913,6 +2913,34 @@ static bool run_raster_small(md_gpu_stream_t s, md_render_view_t v, uint32_t pha
 /* Phase 1 clears; phase 2 adds. The compute raster's result goes in first, as
    depth and ids, then each kind in one indirect draw whose instance count the
    cull wrote. The CPU's cost is independent of the number of batches. */
+/* Each hardware kind's draws (hw_kind's order: spheres, capsules, splines, polygons, triangles): its pipelines
+   (offsets in programs_t), the index buffer its proxies take (spheres and triangles none, capsules the quad's, splines
+   and polygons a box's), its indirect commands (the raster's of phase 1, the next phase's `stride` words on, and the
+   state lists'), its lists (md_render.slang's Args.list) and its face culling (the quads: one face, none) */
+enum { IDX_NONE, IDX_QUAD, IDX_BOX };
+typedef struct kind_draw_t {
+    size_t        vis, depth, mask;
+    uint32_t      index;
+    uint32_t      cmd, stride, state_cmd;
+    uint32_t      list, mask_list;
+    md_gpu_cull_t cull;
+} kind_draw_t;
+static const kind_draw_t kind_draws[HW_KINDS] = {
+    { offsetof(programs_t, sphere_vis),   offsetof(programs_t, sphere_depth),   offsetof(programs_t, sphere_mask),   IDX_NONE, C_CMD,   8, C_STCMD,   0, 2, MD_GPU_CULL_NONE },
+    { offsetof(programs_t, capsule_vis),  offsetof(programs_t, capsule_depth),  offsetof(programs_t, capsule_mask),  IDX_QUAD, C_ICMD,  5, C_STICMD,  1, 3, MD_GPU_CULL_NONE },
+    { offsetof(programs_t, spline_vis),   offsetof(programs_t, spline_depth),   offsetof(programs_t, spline_mask),   IDX_BOX,  C_ICMDS, 5, C_STICMDS, 4, 5, MD_GPU_CULL_BACK },
+    { offsetof(programs_t, polygon_vis),  offsetof(programs_t, polygon_depth),  offsetof(programs_t, polygon_mask),  IDX_BOX,  C_ICMDP, 5, C_STICMDP, 6, 7, MD_GPU_CULL_BACK },
+    { offsetof(programs_t, triangle_vis), offsetof(programs_t, triangle_depth), offsetof(programs_t, triangle_mask), IDX_NONE, C_CMDT,  4, C_STCMDT,  8, 9, MD_GPU_CULL_NONE },
+};
+static md_gpu_pipeline_t prog_pipe(md_render_ctx_t r, size_t off) { return *(const md_gpu_pipeline_t*)((const char*)&r->prog + off); }
+
+/* One indirect draw of kind k's proxies (its index buffer, if any) by the command at counter word cmd */
+static void draw_kind(md_gpu_stream_t s, md_render_view_t v, md_gpu_pipeline_t p, uint32_t k, uint32_t cmd, const gpu_args_t* a) {
+    const uint32_t idx = kind_draws[k].index;
+    if (idx == IDX_NONE) md_gpu_draw_indirect(s, p, CTR(v, cmd), 1, a, sizeof(*a));
+    else md_gpu_draw_indexed_indirect(s, p, idx == IDX_QUAD ? v->quad_idx : v->box_idx, MD_GPU_INDEX_U16, CTR(v, cmd), 1, a, sizeof(*a));
+}
+
 static bool run_raster(md_gpu_stream_t s, md_render_view_t v, uint32_t phase, bool compute, const bool has_kind[HW_KINDS]) {
     md_render_ctx_t r = v->r;
     const bool d = v->depth_only;       /* the depth alone: no colour attachment */
@@ -2940,25 +2968,23 @@ static bool run_raster(md_gpu_stream_t s, md_render_view_t v, uint32_t phase, bo
         md_gpu_set_draw_state(s, &ds);
         md_gpu_draw_indirect(s, d ? r->merge_depth : r->merge, CTR(v, C_CMDM + (phase - 1) * 4), 1, &a, sizeof(a));
     }
+    a.mode = 0;
     for (uint32_t k = 0; k < HW_KINDS; ++k) {
         if (!has_kind[k]) continue;
-        ds.cull = k == 0 || k == 1 || k == 4 ? MD_GPU_CULL_NONE : MD_GPU_CULL_BACK;   /* quads: one face */
+        const kind_draw_t* K = &kind_draws[k];
+        ds.cull = K->cull;
         md_gpu_set_draw_state(s, &ds);
-        a.mode = 0;
-        a.list = k == 2 ? 4 : k == 3 ? 6 : k == 4 ? 8 : k;
-        if (k == 0)      md_gpu_draw_indirect(s, d ? r->sphere_depth : r->sphere_vis, CTR(v, C_CMD + (phase - 1) * 2 * 4), 1, &a, sizeof(a));
-        else if (k == 4) md_gpu_draw_indirect(s, d ? r->triangle_depth : r->triangle_vis, CTR(v, C_CMDT + (phase - 1) * 4), 1, &a, sizeof(a));
-        else if (k == 1) md_gpu_draw_indexed_indirect(s, d ? r->capsule_depth : r->capsule_vis, v->quad_idx, MD_GPU_INDEX_U16, CTR(v, C_ICMD + (phase - 1) * 5), 1, &a, sizeof(a));
-        else if (k == 2) {
-            md_gpu_draw_indexed_indirect(s, d ? r->spline_depth : r->spline_vis, v->box_idx, MD_GPU_INDEX_U16, CTR(v, C_ICMDS + (phase - 1) * 5), 1, &a, sizeof(a));
+        a.list = K->list;
+        draw_kind(s, v, prog_pipe(r, d ? K->depth : K->vis), k, K->cmd + (phase - 1) * K->stride, &a);
+        if (k == 2) {
+            const md_gpu_pipeline_t full = d ? r->spline_full_depth : r->spline_full;
             /* the parts whose sections the buffer did not hold (none, but where the count asked for grew) */
             a.list = 15;
-            md_gpu_draw_indexed_indirect(s, d ? r->spline_full_depth : r->spline_full, v->box_idx, MD_GPU_INDEX_U16, CTR(v, C_ICMDSF + (phase - 1) * 5), 1, &a, sizeof(a));
+            draw_kind(s, v, full, k, C_ICMDSF + (phase - 1) * 5, &a);
             /* the parts past hw2's entries (its records' list at its most): each made again in its fragments */
             a.list = 16;
-            md_gpu_draw_indexed_indirect(s, d ? r->spline_full_depth : r->spline_full, v->box_idx, MD_GPU_INDEX_U16, CTR(v, C_ICMDSX + (phase - 1) * 5), 1, &a, sizeof(a));
+            draw_kind(s, v, full, k, C_ICMDSX + (phase - 1) * 5, &a);
         }
-        else             md_gpu_draw_indexed_indirect(s, d ? r->polygon_depth : r->polygon_vis, v->box_idx, MD_GPU_INDEX_U16, CTR(v, C_ICMDP + (phase - 1) * 5), 1, &a, sizeof(a));
     }
     return md_gpu_render_end(s);
 }
@@ -2992,8 +3018,7 @@ static bool run_raster_kb(md_gpu_stream_t s, md_render_view_t v, const uint64_t 
             a.list = 10 + k;
             md_gpu_pipeline_t p = k == 0 ? (mode == 2u ? r->sphere_kb : r->sphere_kb2) : k == 1 ? (mode == 2u ? r->capsule_kb : r->capsule_kb2)
                                                                                          : (mode == 2u ? r->triangle_kb : r->triangle_kb2);
-            if (k == 1) md_gpu_draw_indexed_indirect(s, p, v->quad_idx, MD_GPU_INDEX_U16, CTR(v, C_TRCMD + 4), 1, &a, sizeof(a));
-            else        md_gpu_draw_indirect(s, p, CTR(v, k == 0 ? C_TRCMD : C_TRCMD + 12), 1, &a, sizeof(a));
+            draw_kind(s, v, p, k == 2 ? 4u : k, C_TRCMD + (k == 0 ? 0u : k == 1 ? 4u : 12u), &a);     /* (k: spheres, capsules, triangles) */
         }
         if (!md_gpu_render_end(s)) return false;
     }
@@ -3100,17 +3125,14 @@ static bool run_masks(md_gpu_stream_t s, md_render_view_t v, const md_render_fra
     if (!md_gpu_render_begin(s, &rd)) return false;
     md_gpu_draw_state_t ds = {0};
     ds.depth_compare = MD_GPU_COMPARE_ALWAYS;
+    a.mode = 1;
     for (uint32_t k = 0; k < HW_KINDS; ++k) {
         if (!has[k]) continue;
-        ds.cull = k == 0 || k == 1 || k == 4 ? MD_GPU_CULL_NONE : MD_GPU_CULL_BACK;   /* quads: one face */
+        const kind_draw_t* K = &kind_draws[k];
+        ds.cull = K->cull;
         md_gpu_set_draw_state(s, &ds);
-        a.mode = 1;
-        a.list = k == 2 ? 5 : k == 3 ? 7 : k == 4 ? 9 : 2 + k;
-        if (k == 0)      md_gpu_draw_indirect(s, v->r->sphere_mask, CTR(v, C_STCMD), 1, &a, sizeof(a));
-        else if (k == 4) md_gpu_draw_indirect(s, v->r->triangle_mask, CTR(v, C_STCMDT), 1, &a, sizeof(a));
-        else if (k == 1) md_gpu_draw_indexed_indirect(s, v->r->capsule_mask, v->quad_idx, MD_GPU_INDEX_U16, CTR(v, C_STICMD), 1, &a, sizeof(a));
-        else if (k == 2) md_gpu_draw_indexed_indirect(s, v->r->spline_mask, v->box_idx, MD_GPU_INDEX_U16, CTR(v, C_STICMDS), 1, &a, sizeof(a));
-        else             md_gpu_draw_indexed_indirect(s, v->r->polygon_mask, v->box_idx, MD_GPU_INDEX_U16, CTR(v, C_STICMDP), 1, &a, sizeof(a));
+        a.list = K->mask_list;
+        draw_kind(s, v, prog_pipe(v->r, K->mask), k, K->state_cmd, &a);
     }
     return md_gpu_render_end(s);
 }
