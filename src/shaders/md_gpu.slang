@@ -107,10 +107,17 @@
 // Use uint4 and ignore .w, or three scalars. Everywhere else -- locals,
 // groupshared, arithmetic -- 3-vectors are fine and cost nothing.
 //
+// A TABLE'S RECORDS END ON A MULTIPLE OF 16. The end of a struct is rounded up
+// to its alignment, which with a vec4 in it is 16 in MSL and C, 8 (a pointer's)
+// or 4 in SPIR-V. The members agree all the same, and so does record 0 of an
+// array of them; every later one is off by the difference times its index. Pad
+// the end of a struct indexed through a pointer, here and in its mirror.
+//
 // This is enforced, not trusted: tools/check_gpu_arg_layout.py compiles each
 // kernel for both targets and rejects any argument struct containing a
-// 3-vector, or whose two layouts disagree at any member. If it passes, one C
-// mirror written with the md_gpu_* types is correct on every backend.
+// 3-vector, whose two layouts disagree at any member, or that is indexed with
+// two strides. If it passes, one C mirror written with the md_gpu_* types is
+// correct on every backend.
 
 // ---------------------------------------------------------------------------
 // Bindless binding assignment

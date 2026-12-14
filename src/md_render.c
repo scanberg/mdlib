@@ -255,6 +255,7 @@ typedef struct gpu_batch_t {
     float         res_px;             /* md_render_batch_t.resident_px: its instances so many pixels across candidates */
     uint32_t      attr_span;      /* md_render_batch_t.attr_span */
     uint32_t      agg_color;      /* a lead: the batch whose colours its field deposit takes, slot + 1; 0 its own (agg_color_of) */
+    uint32_t      _pad[3];        /* to a multiple of 16: the shader's records are as far apart on every backend */
 } gpu_batch_t;
 _Static_assert(sizeof(gpu_batch_t) == 880, "Batch mirror");
 
