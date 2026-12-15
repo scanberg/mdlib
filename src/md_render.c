@@ -250,8 +250,10 @@ typedef struct gpu_batch_t {
     md_gpu_addr_t pk_vbox;            /* packed velocities (pk_on bit 1): their blocks' boxes */
     float         res_px;             /* md_render_batch_t.resident_px: its instances so many pixels across candidates */
     uint32_t      attr_span;      /* md_render_batch_t.attr_span */
+    uint32_t      res_cost;       /* md_render_batch_t.resident_cost, or its count */
+    uint32_t      _pad[3];
 } gpu_batch_t;                    /* (a multiple of 16: the shader's records are as far apart on every backend) */
-_Static_assert(sizeof(gpu_batch_t) == 848, "Batch mirror");
+_Static_assert(sizeof(gpu_batch_t) == 864, "Batch mirror");
 
 typedef struct gpu_args_t {
     md_gpu_addr_t        batches;
@@ -301,7 +303,7 @@ typedef struct gpu_lists_t {
     md_gpu_addr_t crt;              /* cr's blocks of clusters of at most 8 spheres: 8 to a group (raster_clusters_tiny) */
     md_gpu_addr_t caps;             /* uint32 [L_COUNT]: the entries each list holds (after this in lists_buf);
                                        an append past them is lost, its count kept */
-    uint32_t      res_cap, res_budget;     /* the residency's candidates held; its budget (elements, saturated) */
+    uint32_t      res_cap, res_budget;     /* the residency's candidates held; its budget (resident_cost's units, saturated) */
     md_gpu_addr_t res;                     /* its header, histogram, candidates, chosen (md_render.slang's res_*); 0 none */
 } gpu_lists_t;
 
@@ -2328,6 +2330,7 @@ static bool upload_tables(md_gpu_stream_t s, md_render_view_t v, const md_render
             g->flags |= F_SHARED;
         }
         g->res_px = b->resident_px > 0.0f ? b->resident_px : 0.0f;
+        g->res_cost = b->resident_cost ? b->resident_cost : b->count;
         g->attr_span  = b->attr_offset ? b->attr_span : 0u;
         g->attr_first = b->attr_offset ? b->attr_first : 0u;
         /* its instances (one without transforms): culled whole first (cull_roots), their fates read by its clusters */
@@ -3048,8 +3051,8 @@ static void record_stats(md_gpu_stream_t s, md_render_view_t v, const md_render_
     memcpy(v->stats[best].caps, v->list_cap, sizeof(v->list_cap));
 }
 
-void md_render_view_set_resident_budget(md_render_view_t v, uint64_t elements) {
-    if (v) v->res_budget = elements;
+void md_render_view_set_resident_budget(md_render_view_t v, uint64_t budget) {
+    if (v) v->res_budget = budget;
 }
 
 bool md_render_view_residents(md_render_view_t v, md_render_resident_t* out, uint32_t cap, uint32_t* out_count, uint32_t* out_raster) {

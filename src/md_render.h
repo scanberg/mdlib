@@ -805,6 +805,11 @@ typedef struct md_render_batch_t {
        instance drawn from a coordinate set of its own (its batch's set_of not
        0: a resident) favoured by 1.25. 0: none. */
     float              resident_px;
+    /* What an instance of this batch counts against the budget, in the
+       budget's units (the caller's: its atoms, say): 0, the batch's count.
+       Of batches over the same instances (a molecule's representations, its
+       levels of detail) give one resident_px, the rest 0, or each counts. */
+    uint32_t           resident_cost;
     /* With attr_offset: the attributes instance i reads, at most: attr_first
        + attr_offset[i] and attr_span after (a template's atoms, attr_first its
        first), so that the view tells the instances with marks from those
@@ -1056,7 +1061,7 @@ bool md_render_view_stats(md_render_view_t view, md_render_stats_t* out_stats);
 
 /* The resident set the view chose (the consumer's: it sees what is on screen), for the caller to supply (the
    instances' own coordinate sets): of the candidates of a raster (md_render_batch_t.resident_px), the largest on
-   screen whose elements (count a batch's instance) fit the budget, by size classes (a sixth of an octave): the
+   screen whose costs (md_render_batch_t.resident_cost) fit the budget, by size classes (a sixth of an octave): the
    last one in part, its residents first, each in an order of its own the same every raster (a class of large
    instances over the budget alone: some, not none; the same ones while nothing moves). A resident occluded is a
    candidate still: the choice is of the frustum and the sizes, not of an occlusion test that flickers at its edge.
@@ -1069,7 +1074,7 @@ typedef struct md_render_resident_t {
     uint32_t instance;
     float    px;           /* across on screen, as chosen (a resident's times 1.25) */
 } md_render_resident_t;
-void md_render_view_set_resident_budget(md_render_view_t view, uint64_t elements);
+void md_render_view_set_resident_budget(md_render_view_t view, uint64_t budget);     /* (in resident_cost's units) */
 bool md_render_view_residents(md_render_view_t view, md_render_resident_t* out, uint32_t cap, uint32_t* out_count,
                               uint32_t* out_raster);
 

@@ -14578,8 +14578,10 @@ UTEST(render, residency) {
     f.jitter = MD_RENDER_JITTER_GIVEN;
     md_render_stats_t st;
     md_render_resident_t* res = malloc(sizeof(md_render_resident_t) * MD_RENDER_RESIDENT_CAP);
-    for (int pass = 0; pass < 2; ++pass) {
-        const uint64_t budget = pass == 0 ? 100u * 4u : 0u;     /* a hundred instances' elements; none */
+    for (int pass = 0; pass < 3; ++pass) {
+        /* a hundred instances' elements; none; a hundred instances' costs of their own (resident_cost 25: atoms, say) */
+        const uint64_t budget = pass == 0 ? 100u * 4u : pass == 1 ? 0u : 100u * 25u;
+        b.resident_cost = pass == 2 ? 25u : 0u;
         md_render_view_set_resident_budget(fx.view, budget);
         uint32_t n = 0, raster = 0, got = 0;
         for (int k = 0; k < 4; ++k) {
@@ -14595,9 +14597,9 @@ UTEST(render, residency) {
             if (res[j].key != 7u || res[j].instance >= NI) { ++wrong; continue; }
             near += (int)(res[j].instance % NX) < NX / 2;
         }
-        printf("    budget %llu elements: %u chosen (%d of the near half), raster %u\n", (unsigned long long)budget, n, near, raster);
+        printf("    budget %llu: %u chosen (%d of the near half), raster %u\n", (unsigned long long)budget, n, near, raster);
         EXPECT_EQ(0, wrong);
-        if (pass == 0) {
+        if (pass != 1) {
             EXPECT_LE(n, 100u);
             EXPECT_GE(n, 30u);                      /* (the histogram's bins a sixth of an octave: the cut under it) */
             EXPECT_EQ((int)n, near);

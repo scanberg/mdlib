@@ -302,8 +302,11 @@ struct BatchData {
     uint*   pk_vbox;            // packed velocities: their blocks' boxes (packed.vel_box), 0: half3
     float   res_px;             // its instances so many pixels across residency candidates (cull_roots), 0 none
     uint    attr_span;          // with attr_offset: an instance's attributes past its offset, at most (0: not known)
-};                              // (848 bytes: a multiple of 16, as C and Metal round it; SPIR-V rounds to 8, and the
-                                // table's records after the first would be read askew otherwise)
+    uint    res_cost;           // an instance's cost against the residency's budget (resident_cost, or the count)
+    uint    _pad0;              // (864 bytes: a multiple of 16, as C and Metal round it; SPIR-V rounds to 8, and the
+    uint    _pad1;              // table's records after the first would be read askew otherwise)
+    uint    _pad2;
+};
 static const uint COPY_NONE = 0u, COPY_COPIES = 1u, COPY_TRANSFORMS = 2u;
 // COPY_GROUPS: no copies, its instances in groups of mols_per_copy (64) each culled whole as a copy, by a bound of its
 // own (bbox + 16 each): copy c its instances [64 c, 64 c + 64)
@@ -537,7 +540,7 @@ struct ListsData {
     uint*     caps;             // entries each list holds (L_*): an append past it goes to its spare entry at caps[i]
                                 // (every list has one) and is lost, its count kept (md_render.c sizes the next from it)
     uint      res_cap;          // the residency's candidates held (res_*)
-    uint      res_budget;       // its budget: elements (an instance its batch's count)
+    uint      res_budget;       // its budget (an instance its batch's res_cost)
     uint*     res;              // its header, histogram, candidates, chosen (null: none)
 };
 
@@ -4468,11 +4471,11 @@ void cull_roots(uint3 tid : SV_DispatchThreadID, uint gi : SV_GroupIndex) {
                     if (b.si_ != 0u) px *= 1.25;
                     if (px >= b.p->res_px) {
                         uint bin = res_bin(px);
-                        ((Atomic<uint>*)(L.res + 4u + bin))->add(b.count);
+                        ((Atomic<uint>*)(L.res + 4u + bin))->add(b.p->res_cost);
                         ((Atomic<uint>*)(L.res + 68u + bin))->add(1u);
                         if (bin + 1u >= L.res[3]) {
                             uint j = ((Atomic<uint>*)L.res)->add(1u);
-                            if (j < L.res_cap) ((uint4*)(L.res + RES_HEAD))[j] = uint4(slot, inst, asuint(px), min(b.count, 0x7FFFFFFFu) | (b.si_ != 0u ? 0x80000000u : 0u));
+                            if (j < L.res_cap) ((uint4*)(L.res + RES_HEAD))[j] = uint4(slot, inst, asuint(px), min(b.p->res_cost, 0x7FFFFFFFu) | (b.si_ != 0u ? 0x80000000u : 0u));
                         }
                     }
                 }
@@ -4481,10 +4484,10 @@ void cull_roots(uint3 tid : SV_DispatchThreadID, uint gi : SV_GroupIndex) {
             // raster its bounds are made in)
             if (a.mode == 2u && !(lo.x <= hi.x) && b.si_ != 0u && b.p->res_px > 0.0 && L.res != nullptr) {
                 uint bin = 63u;
-                ((Atomic<uint>*)(L.res + 4u + bin))->add(b.count);
+                ((Atomic<uint>*)(L.res + 4u + bin))->add(b.p->res_cost);
                 ((Atomic<uint>*)(L.res + 68u + bin))->add(1u);
                 uint j = ((Atomic<uint>*)L.res)->add(1u);
-                if (j < L.res_cap) ((uint4*)(L.res + RES_HEAD))[j] = uint4(slot, inst, asuint(1.0e6), min(b.count, 0x7FFFFFFFu) | 0x80000000u);
+                if (j < L.res_cap) ((uint4*)(L.res + RES_HEAD))[j] = uint4(slot, inst, asuint(1.0e6), min(b.p->res_cost, 0x7FFFFFFFu) | 0x80000000u);
             }
             uint w = words[i];
             if (a.mode == 2u) {
