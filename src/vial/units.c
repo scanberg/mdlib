@@ -12,6 +12,7 @@
 #include <core/md_unit.h>
 
 #include <math.h>
+#include <stdio.h>
 #include <string.h>
 
 typedef struct vial_unit_name_t {
