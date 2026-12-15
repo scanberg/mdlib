@@ -69,7 +69,16 @@ static uint64_t system_hash(const md_system_t* sys, const md_system_state_t* st)
     }
     if (nr) h = fnv(h, sys->residue.atom_offset, (nr + 1) * sizeof(uint32_t));
     h = fnv(h, sys->residue.seq_id, nr * sizeof(md_sequence_id_t));
-    h = fnv(h, sys->bond.pairs, sys->bond.count * sizeof(md_atom_pair_t));
+    // The pairs of the bonds, of either form (md_bond_data_t, COMPACT)
+    {
+        enum { CHUNK = 4096 };
+        md_atom_pair_t pairs[CHUNK];
+        for (size_t i = 0; i < sys->bond.count; i += CHUNK) {
+            const size_t n = sys->bond.count - i < CHUNK ? sys->bond.count - i : CHUNK;
+            md_bond_get(pairs, NULL, &sys->bond, i, i + n);
+            h = fnv(h, pairs, n * sizeof(md_atom_pair_t));
+        }
+    }
     if (sys->instance.count) h = fnv(h, sys->instance.res_offset, (sys->instance.count + 1) * sizeof(uint32_t));
     return h;
 }
@@ -222,9 +231,9 @@ int main(int argc, char** argv) {
     printf("md_load_bench %s: structure files loaded over threads\n", MD_LOAD_BENCH_REV);
     printf("mdlib %s\n", MD_BENCH_SOURCE_REV);
     printf("CPU %d logical cores | %d timed load%s per count | %s | %s\n\n", cores, reps, reps == 1 ? "" : "s",
-           mmap_mode == 2 ? "from a mapping of the file, prefetched" : mmap_mode == 1 ? "from a mapping of the file" :
-           from_str ? "from a string (the parse, not the reads)" : "from the file",
-           reuse ? "into the same memory (faulted in once)" : "into fresh memory each load");
+        mmap_mode == 2 ? "from a mapping of the file, prefetched" : mmap_mode == 1 ? "from a mapping of the file" :
+        from_str ? "from a string (the parse, not the reads)" : "from the file",
+        reuse ? "into the same memory (faulted in once)" : "into fresh memory each load");
 
     for (int f = 0; f < num_files; ++f) {
         const md_str_t path = md_str_from_cstr(files[f]);
@@ -305,7 +314,7 @@ int main(int argc, char** argv) {
                 first_hash = hash;
             }
             printf("  %7d %9.1f %9.1f %8.2fx %9.0f %9llu   %zu atoms %016llx%s\n", counts[c], best, median, base / best, mb / (best * 1e-3),
-                   (unsigned long long)best_faults, num_atoms, (unsigned long long)hash, hash == first_hash ? "" : " !");
+                (unsigned long long)best_faults, num_atoms, (unsigned long long)hash, hash == first_hash ? "" : " !");
             if (phases && best_line[0]) {
                 // Without the source location the log appends
                 char* at = strstr(best_line, " [");
