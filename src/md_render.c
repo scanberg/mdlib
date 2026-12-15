@@ -1421,6 +1421,7 @@ static void bounds_canonical(md_render_batch_t* x, const md_render_batch_t* a) {
 
 /* Each batch's first batch of the frame with the same cluster bounds (bounds_canonical equal), itself for the first,
    by a hash of the canonical form: frames of many batches (one per template and part) without comparing each pair */
+_Static_assert(sizeof(md_render_batch_t) % 8 == 0, "bounds_owners hashes a batch by words");
 static bool bounds_owners(md_allocator_i* a, uint32_t* owner, const md_render_frame_t* f) {
     const uint32_t n = f->batch_count;
     uint32_t cap = 16;
@@ -1434,9 +1435,13 @@ static bool bounds_owners(md_allocator_i* a, uint32_t* owner, const md_render_fr
         owner[i] = i;
         if (!batch_clusters(&f->batches[i])) continue;
         bounds_canonical(&canon[i], &f->batches[i]);
-        const uint8_t* p = (const uint8_t*)&canon[i];
+        /* by words (zeroed, padding too: canonical_geometry), mixed once at the end: a frame's hundreds of
+           batches (a replica's templates') a byte at a time were 0.7 ms */
+        uint64_t w[sizeof(md_render_batch_t) / 8];
+        memcpy(w, &canon[i], sizeof(w));
         uint64_t h = 1469598103934665603ull;
-        for (size_t k = 0; k < sizeof(md_render_batch_t); ++k) h = (h ^ p[k]) * 1099511628211ull;
+        for (size_t k = 0; k < MD_COUNTOF(w); ++k) h = (h ^ w[k]) * 0x9E3779B97F4A7C15ull;
+        h ^= h >> 31; h *= 0xBF58476D1CE4E5B9ull; h ^= h >> 29;
         hash[i] = h;
         uint32_t k = (uint32_t)(h ^ (h >> 32)) & (cap - 1);
         for (;;) {
