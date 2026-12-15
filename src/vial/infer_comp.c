@@ -494,8 +494,7 @@ bool vx_check_for(infer_t* x, vial_node_id s) {
 // ### FRAMES: fold, frame(), time() ###
 
 static T call_fold(infer_t* x, vial_node_id call) {
-    static const vx_param_t params[] = {{"step", VX_KIND_WHOLE, true}, {"x", VX_KIND_WHOLE, true}, {"init", VX_KIND_WHOLE, true},
-                                         {"skip", VX_KIND_WHOLE, false}, {"axis", VX_KIND_WHOLE, false}};
+    const vx_param_t* const params = vial_builtin_params("fold", 5);
     vial_node_id a[5];
     if (!vx_bind(x, call, "fold", params, 5, a)) return err();
     // axis=0: along the first dimension of x, within a frame. Without it, or with axis='frame', over the frames.
@@ -681,8 +680,8 @@ static bool calls_at(infer_t* x, vial_node_id root) {
 static T call_over_frames(infer_t* x, vial_node_id call, md_str_t name, const char* fname) {
     if (md_str_eq(name, MD_STR_LIT("smooth")) || md_str_eq(name, MD_STR_LIT("derivative"))) {
         const bool smooth = md_str_eq(name, MD_STR_LIT("smooth"));
-        static const vx_param_t ps[] = {{"x", VX_KIND_WHOLE, true}, {"n", VX_KIND_WHOLE, true}};
-        static const vx_param_t pd[] = {{"x", VX_KIND_WHOLE, true}};
+        const vx_param_t* const ps = vial_builtin_params("smooth", 2);
+        const vx_param_t* const pd = vial_builtin_params("derivative", 1);
         vial_node_id a[2] = {0};
         if (!vx_bind(x, call, fname, smooth ? ps : pd, smooth ? 2 : 1, a)) return err();
         const T v = x->out->types[(a[0]) - x->out->base];
@@ -706,8 +705,7 @@ static T call_over_frames(infer_t* x, vial_node_id call, md_str_t name, const ch
         return t;
     }
     if (md_str_eq(name, MD_STR_LIT("histogram"))) {
-        static const vx_param_t p[] = {{"x", VX_KIND_WHOLE, true}, {"axis", VX_KIND_WHOLE, false}, {"bins", VX_KIND_WHOLE, true},
-                                       {"range", VX_KIND_WHOLE, true}, {"density", VX_KIND_WHOLE, false}};
+        const vx_param_t* const p = vial_builtin_params(fname, 5);
         vial_node_id a[5];
         if (!vx_bind(x, call, fname, p, 5, a)) return err();
         const T v = x->out->types[(a[0]) - x->out->base];
@@ -735,7 +733,7 @@ static T call_over_frames(infer_t* x, vial_node_id call, md_str_t name, const ch
         return t;
     }
     if (md_str_eq(name, MD_STR_LIT("autocorrelation"))) {
-        static const vx_param_t p[] = {{"x", VX_KIND_WHOLE, true}, {"max_lag", VX_KIND_WHOLE, true}};
+        const vx_param_t* const p = vial_builtin_params(fname, 2);
         vial_node_id a[2];
         if (!vx_bind(x, call, fname, p, 2, a)) return err();
         const T v = x->out->types[(a[0]) - x->out->base];
@@ -752,7 +750,7 @@ static T call_over_frames(infer_t* x, vial_node_id call, md_str_t name, const ch
         return t;
     }
     if (md_str_eq(name, MD_STR_LIT("at"))) {
-        static const vx_param_t p[] = {{"x", VX_KIND_WHOLE, true}, {"frame", VX_KIND_WHOLE, false}, {"time", VX_KIND_WHOLE, false}};
+        const vx_param_t* const p = vial_builtin_params(fname, 3);
         vial_node_id a[3] = {0, 0, 0};
         if (!vx_bind(x, call, fname, p, 3, a)) return err();
         const T v = x->out->types[(a[0]) - x->out->base];

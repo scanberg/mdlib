@@ -1,4 +1,5 @@
 def distance(a, b=None, between=None):
+    """The distance between two points, or with between= the closest or farthest approach of two groups of points."""
     if b is None:
         # One argument: two points stacked along its last dimension, as angle and dihedral take them
         p = a.xyz
@@ -18,9 +19,11 @@ def _between(a: points, b: points, op):
     return shown(d, line(pa[i], pb[j], text=d))
 
 def centroid(s):
+    """The centre of geometry: com(s, weights=None)."""
     return com(s, weights=None)
 
 def gyration(p: points, weights='mass'):
+    """The radius of gyration of a group of points, by mass unless weights= says otherwise."""
     w = weight(p, weights)                       # 'mass', None or one number per point, as everywhere
     c = com(p, weights)
     r = norm(displacement(c, p))                 # minimum image from a periodic-aware centre
@@ -28,6 +31,7 @@ def gyration(p: points, weights='mass'):
     return shown(rg, sphere(c, rg))
 
 def normal(p: points):
+    """The direction of least spread of a group of points: the normal of their plane."""
     c = com(p, weights=None)
     d = displacement(c, p)                       # float[n][3]
     w, v = eigh(d.T @ d)                         # eigenvalues ascending
@@ -35,6 +39,7 @@ def normal(p: points):
     return shown(n, arrow(c, direction=n, length=5.0))
 
 def planarity(p: points):
+    """The RMS distance of a group of points from their plane of least spread; 0 for a flat ring."""
     c = com(p, weights=None)
     d = displacement(c, p)                       # float[n][3]
     w, v = eigh(d.T @ d)                         # eigenvalues ascending
@@ -43,6 +48,7 @@ def planarity(p: points):
     return shown(r, arrow(c, direction=v[:, 0], length=5.0))
 
 def shape_weights(p: points, weights='mass'):
+    """How linear, planar and isotropic a group of points is: three numbers that sum to 1."""
     w = weight(p, weights)
     c = com(p, weights)
     d = displacement(c, p)                       # minimum image from a periodic-aware centre
@@ -52,22 +58,26 @@ def shape_weights(p: points, weights='mass'):
     return shown(s, arrow(c, direction=v[:, 2], length=r[2]) + arrow(c, direction=v[:, 1], length=r[1]) + arrow(c, direction=v[:, 0], length=r[0]))
 
 def rmsd(p: points, ref: points, on=None, weights=None, superpose=True):
+    """The root mean square deviation of p from ref, after superposing p on ref unless superpose=False."""
     q = fit(p, ref, on=on, weights=weights) if superpose else p
     w = weight(q, weights)
     d2 = norm(q - ref)**2
     return sqrt(sum(w * d2) / sum(w))
 
 def rmsf(p: points, superpose=True):
+    """Each particle's root mean square fluctuation about its mean position over the frames."""
     q = fit(p, at(p, frame=0)) if superpose else p   # each frame on the first, so that tumbling is no fluctuation
     return sqrt(sum(var(q, axis='frame'), axis=1))
 
 def previous(x, n=1):
+    """x from n frames back; missing in the first n frames."""
     def step(s, v):
         return concatenate((s[1:], v[None]))
     h = fold(step, x, init=[x for _ in range(n + 1)], skip=False)
     return missing_where(frame() < n, h[0])
 
 def cumulative(x, op='sum'):
+    """The running sum, min or max of x over the frames."""
     assert op in ('sum', 'min', 'max'), "op= takes 'sum', 'min' or 'max'"
     def step(s, v):
         if op == 'max':
@@ -78,6 +88,7 @@ def cumulative(x, op='sum'):
     return fold(step, x, init=zeros_like(x) if op == 'sum' else x)
 
 def ema(x, alpha):
+    """The exponential moving average of x over the frames."""
     def step(s, v):
         return s + alpha * (v - s)
     return fold(step, x, init=x)

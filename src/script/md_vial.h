@@ -225,6 +225,30 @@ size_t md_vial_builtin_names(md_str_t* out, size_t cap);
 // Whether a script, or a stored selection it reads, may bind name: an identifier that is no keyword and no built-in name
 bool md_vial_name_valid(md_str_t name);
 
+// What VIAL says of a name a script reads without binding it: a built-in function, a selector, a predefined set, a
+// property after a dot, or a def of the prelude. For a tooltip, a list of functions to pick from, and the reference's
+// index, which is generated from the same. A built-in's is declared once, with its parameters (src/vial/builtins.c); a
+// prelude def's is its header and its docstring (src/vial/prelude.vial).
+typedef struct md_vial_doc_t {
+    md_str_t name;
+    // How a script calls it, each of its forms: "within(r, of)", "angle(a, b, c)" and "angle(points)", "gyration(p:
+    // points, weights='mass')", "residue(id=, name=, kind=, ...)". Empty for what is not called, and the second for
+    // what has one form.
+    char     forms[2][224];
+    md_str_t result;    // what it gives, as the reference prints a type: "float[3] Å"; empty where it is not said
+    md_str_t doc;       // one line on what it is
+    md_str_t group;     // the heading the reference lists it under: "Geometry", "Prelude"
+} md_vial_doc_t;
+
+// Of a name. False when VIAL has no such name, or it starts with _.
+bool   md_vial_doc(md_str_t name, md_vial_doc_t* out);
+// Every name md_vial_doc knows, in the reference's order: how many there are, and up to cap of them into out, which
+// may be NULL
+size_t md_vial_doc_names(md_str_t* out, size_t cap);
+// Of the name at a byte offset of prog's source, where it reads a built-in or a def of the prelude and not a name
+// the script binds: for a tooltip on what the cursor is on. A def of the script's own gives its header and docstring.
+bool   md_vial_doc_at(const md_vial_program_t* prog, uint32_t offset, md_vial_doc_t* out);
+
 // The path attr() reads an attribute by, in a script evaluated over run: its name past "<run>/", empty when the
 // attribute is not one of the run's
 md_str_t md_vial_attr_path(md_str_t run, md_str_t attribute_name);

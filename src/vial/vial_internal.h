@@ -139,6 +139,9 @@ bool md_vial__line_result(const md_vial_program_t* prog, uint32_t line, md_vial_
 struct vial_ir_t;
 const struct vial_ir_t* md_vial__ir(const md_vial_program_t* prog);
 const struct vial_ir_t* md_vial__run_ir(const md_vial_program_t* prog);   // inlined, for evaluation; NULL when not
+// The reference's index of functions as markdown, from what md_vial_doc says of every name: what
+// docs/vial_reference.md holds between its two markers. For the tests, and to write it anew.
+md_str_t md_vial__reference_index(md_allocator_i* alloc);
 // The script's source, and the line, from 1, of an offset into it
 md_str_t md_vial__src(const md_vial_program_t* prog);
 uint32_t md_vial__line_of(const md_vial_program_t* prog, uint32_t offset);

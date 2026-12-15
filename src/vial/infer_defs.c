@@ -482,22 +482,25 @@ T vx_call_def_types(infer_t* x, vial_node_id site, vial_node_id def, const T* ty
 // ### DRAWING ###
 
 // A primitive's parameters: points map, lengths map as floats, a label maps when it is a number
+// A drawing primitive: its name, and its parameters as the built-in table declares them
 typedef struct prim_t {
-    const char* name;
-    vx_param_t  params[4];
-    uint32_t    np;
+    const char*         name;
+    const vx_param_t*   params;
+    uint32_t            np;
 } prim_t;
 
-static const prim_t prims[] = {
-    {"marker",    {{"p", VX_KIND_POINT, true}}, 1},
-    {"line",      {{"a", VX_KIND_POINT, true}, {"b", VX_KIND_POINT, true}, {"text", VX_KIND_WHOLE, false}}, 3},
-    {"arrow",     {{"a", VX_KIND_POINT, true}, {"b", VX_KIND_POINT, false}, {"direction", VX_KIND_POINT, false}, {"length", VX_KIND_FLOAT, false}}, 4},
-    {"sphere",    {{"c", VX_KIND_POINT, true}, {"r", VX_KIND_FLOAT, true}}, 2},
-    {"arc",       {{"c", VX_KIND_POINT, true}, {"a", VX_KIND_POINT, true}, {"b", VX_KIND_POINT, true}, {"text", VX_KIND_WHOLE, false}}, 4},
-    {"disk",      {{"c", VX_KIND_POINT, true}, {"n", VX_KIND_POINT, true}, {"r", VX_KIND_FLOAT, true}}, 3},
-    {"text",      {{"p", VX_KIND_POINT, true}, {"x", VX_KIND_WHOLE, true}}, 2},
-    {"highlight", {{"s", VX_KIND_SET, true}}, 1},
-};
+static const char* const prim_names[] = {"marker", "line", "arrow", "sphere", "arc", "disk", "text", "highlight"};
+
+static bool prim_find(md_str_t name, prim_t* out) {
+    for (size_t i = 0; i < MD_COUNTOF(prim_names); ++i) {
+        if (!md_str_eq(name, md_str_from_cstr(prim_names[i]))) continue;
+        const vial_builtin_t* b = vial_builtin_find(name);
+        if (!b || !b->sigs[0].params) return false;
+        *out = (prim_t){prim_names[i], b->sigs[0].params, b->sigs[0].np};
+        return true;
+    }
+    return false;
+}
 
 static T call_primitive(infer_t* x, vial_node_id call, const prim_t* pr) {
     vial_node_id args[4];
@@ -566,7 +569,7 @@ bool vx_call_draw(infer_t* x, vial_node_id call, const vial_builtin_t* b, T* out
     const md_str_t name = md_str_from_cstr(b->name);
     if (md_str_eq(name, MD_STR_LIT("shown"))) {
         // shown(x, d) is x, with d attached for hover. When x failed, d is not checked: one mistake, one diagnostic.
-        static const vx_param_t params[] = {{"x", VX_KIND_WHOLE, true}, {"d", VX_KIND_WHOLE, true}};
+        const vx_param_t* const params = vial_builtin_params("shown", 2);
         vx_record_sig(x, call, params, 2);
         vial_node_id first = 0, second = 0;
         uint32_t pos = 0;
@@ -603,8 +606,7 @@ bool vx_call_draw(infer_t* x, vial_node_id call, const vial_builtin_t* b, T* out
         vx_set_value(x, call, vx_value_of(x, first));
         return true;
     }
-    for (size_t i = 0; i < MD_COUNTOF(prims); ++i) {
-        if (md_str_eq(name, md_str_from_cstr(prims[i].name))) { *out = call_primitive(x, call, &prims[i]); return true; }
-    }
+    prim_t pr;
+    if (prim_find(name, &pr)) { *out = call_primitive(x, call, &pr); return true; }
     return false;
 }

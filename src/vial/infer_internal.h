@@ -99,15 +99,6 @@ uint8_t vx_operand_dtype(const vial_type_t* self, const vial_type_t* other);   /
 
 // infer_geom.c
 
-// A parameter of a built-in: its name, its kind (how much of an argument one call takes) and whether it must be given
-typedef struct vx_param_t {
-    const char* name;
-    uint8_t     kind;       // VX_KIND_*
-    bool        required;
-} vx_param_t;
-
-enum { VX_KIND_WHOLE = 0, VX_KIND_SET, VX_KIND_POINT, VX_KIND_POINTS, VX_KIND_FLOAT, VX_KIND_INT, VX_KIND_BOOL };
-
 // What one call takes of an argument under a kind (core) and what it maps over (loop's dims); reports E0302, E0313
 bool vx_split(infer_t* x, vial_node_id node, const vial_type_t* a, uint8_t kind, const char* fname, const char* pname,
               vial_type_t* core, vial_type_t* loop);

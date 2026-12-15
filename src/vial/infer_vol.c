@@ -227,9 +227,7 @@ static T volume_type(const uint32_t dims[3], bool known, vial_node_id call, md_u
 }
 
 static T call_sdf(infer_t* x, vial_node_id call, const char* fname) {
-    static const vx_param_t p[] = {{"structures", VX_KIND_WHOLE, true}, {"target", VX_KIND_WHOLE, true}, {"extent", VX_KIND_WHOLE, true},
-                                   {"samples", VX_KIND_WHOLE, false}, {"ref", VX_KIND_WHOLE, false}, {"weights", VX_KIND_WHOLE, false},
-                                   {"sigma", VX_KIND_WHOLE, false}};
+    const vx_param_t* const p = vial_builtin_params(fname, 7);
     vial_node_id a[7] = {0};
     if (!vx_bind(x, call, fname, p, 7, a)) return err();
     bool ok = true;
@@ -256,8 +254,7 @@ static T call_sdf(infer_t* x, vial_node_id call, const char* fname) {
 }
 
 static T call_density(infer_t* x, vial_node_id call, const char* fname) {
-    static const vx_param_t p[] = {{"points", VX_KIND_WHOLE, true}, {"samples", VX_KIND_WHOLE, false}, {"box", VX_KIND_WHOLE, false},
-                                   {"weights", VX_KIND_WHOLE, false}, {"sigma", VX_KIND_WHOLE, false}};
+    const vx_param_t* const p = vial_builtin_params(fname, 5);
     vial_node_id a[5] = {0};
     if (!vx_bind(x, call, fname, p, 5, a)) return err();
     bool ok = target_ok(x, a[0], fname, "points");
@@ -295,7 +292,7 @@ static T call_density(infer_t* x, vial_node_id call, const char* fname) {
 // mappings by frame 0's positions
 static T call_mcs(infer_t* x, vial_node_id call, const char* fname) {
     // mcs(*structures, match='element', least=0.5): every positional argument is a set or an array of sets, static
-    static const vx_param_t sig[] = {{"structures", VX_KIND_WHOLE, true}, {"match", VX_KIND_WHOLE, false}, {"least", VX_KIND_WHOLE, false}};
+    const vx_param_t* const sig = vial_builtin_params("mcs", 3);
     vx_record_sig(x, call, sig, 3);
     bool ok = true;
     const vial_sets_t* parts[64];
@@ -400,8 +397,7 @@ static bool rdf_cutoff(infer_t* x, vial_node_id n, double* lo, double* hi) {
 }
 
 static T call_rdf(infer_t* x, vial_node_id call, const char* fname) {
-    static const vx_param_t p[] = {{"a", VX_KIND_WHOLE, true}, {"b", VX_KIND_WHOLE, true}, {"cutoff", VX_KIND_WHOLE, true},
-                                   {"bins", VX_KIND_WHOLE, false}};
+    const vx_param_t* const p = vial_builtin_params(fname, 4);
     vial_node_id a[4] = {0};
     if (!vx_bind(x, call, fname, p, 4, a)) return err();
     bool ok = target_ok(x, a[0], fname, "a");

@@ -276,37 +276,10 @@ static md_unit_t angstrom(void) {
     return u;
 }
 
-// What a built-in takes an argument in: lengths and points in Å; values it compares or chooses between in the unit of
-// its result; a histogram's range in its values' unit, atan2's x in y's. A parameter of kind point or points is a length
-// without being listed.
-enum { UNIT_AS_GIVEN = 0, UNIT_LENGTH, UNIT_RESULT, UNIT_LIKE };
-
-typedef struct arg_unit_t {
-    const char* fn;
-    const char* param;      // NULL: every argument
-    int8_t      pos;        // its position, for an argument written positionally to a built-in the check does not bind
-    uint8_t     to;
-    const char* like;       // UNIT_LIKE: the parameter whose unit it takes
-} arg_unit_t;
-
-static const arg_unit_t arg_units[] = {
-    {"within", "r", 0, UNIT_LENGTH, NULL},          {"within", "of", -1, UNIT_LENGTH, NULL},
-    {"sdf", "target", 1, UNIT_LENGTH, NULL},        {"sdf", "extent", 2, UNIT_LENGTH, NULL},
-    {"sdf", "ref", 4, UNIT_LENGTH, NULL},           {"sdf", "sigma", 6, UNIT_LENGTH, NULL},
-    {"density", "points", 0, UNIT_LENGTH, NULL},    {"density", "box", 2, UNIT_LENGTH, NULL},
-    {"density", "sigma", 4, UNIT_LENGTH, NULL},
-    {"rdf", "a", 0, UNIT_LENGTH, NULL},             {"rdf", "b", 1, UNIT_LENGTH, NULL},
-    {"rdf", "cutoff", 2, UNIT_LENGTH, NULL},        {"contacts", "surface_distance", 2, UNIT_LENGTH, NULL},
-    {"contacts", "cutoff", 3, UNIT_LENGTH, NULL},
-    {"sphere", "r", 1, UNIT_LENGTH, NULL},          {"disk", "r", 2, UNIT_LENGTH, NULL},
-    {"arrow", "length", 3, UNIT_LENGTH, NULL},
-    {"min", NULL, -1, UNIT_RESULT, NULL},           {"max", NULL, -1, UNIT_RESULT, NULL},
-    {"clip", NULL, -1, UNIT_RESULT, NULL},          {"filled", NULL, -1, UNIT_RESULT, NULL},
-    {"where", "a", 1, UNIT_RESULT, NULL},           {"where", "b", 2, UNIT_RESULT, NULL},
-    {"concatenate", NULL, -1, UNIT_RESULT, NULL},
-    {"linspace", NULL, -1, UNIT_RESULT, NULL},      {"arange", NULL, -1, UNIT_RESULT, NULL},
-    {"histogram", "range", 3, UNIT_LIKE, "x"},      {"atan2", "x", 1, UNIT_LIKE, "y"},
-};
+// What a built-in takes an argument in is its parameter's, declared with it in the built-in table (builtins.c): a
+// length, in Å; the unit of the result, for values it compares or chooses between; another parameter's, as a
+// histogram's range is its values'. A parameter of kind point or points is a length without saying so.
+enum { UNIT_AS_GIVEN = VIAL_ARG_AS_GIVEN, UNIT_LENGTH = VIAL_ARG_LENGTH, UNIT_RESULT = VIAL_ARG_RESULT, UNIT_LIKE = VIAL_ARG_LIKE };
 
 // Each argument of a call to built-in fn in the unit it is taken in. names are the parameters the check bound them to
 // (bound, with their kinds), or as written: a keyword's name, empty for a positional argument.
@@ -320,11 +293,22 @@ static void args_in_units(infer_t* x, vial_node_id at, const char* fn, const vx_
         uint8_t to = UNIT_AS_GIVEN;
         const char* like = NULL;
         if (bound && i < bound->np && (bound->params[i].kind == VX_KIND_POINT || bound->params[i].kind == VX_KIND_POINTS)) to = UNIT_LENGTH;
-        for (size_t k = 0; to == UNIT_AS_GIVEN && k < MD_COUNTOF(arg_units); ++k) {
-            const arg_unit_t* u = &arg_units[k];
-            if (strcmp(u->fn, fn)) continue;
-            const bool match = !u->param || (positional ? (int64_t)p == u->pos && !bound : md_str_eq(names[i], md_str_from_cstr(u->param)));
-            if (match) { to = u->to; like = u->like; }
+        if (to == UNIT_AS_GIVEN) {
+            // The parameter: the one the check bound the argument to, or for a call it does not bind, the one at its
+            // position or of its keyword in the built-in's first form
+            const vx_param_t* prm = NULL;
+            if (bound && i < bound->np) {
+                prm = &bound->params[i];
+            } else if (!bound) {
+                const vial_builtin_t* b = vial_builtin_find(md_str_from_cstr(fn));
+                const vial_sig_t* sg = b ? &b->sigs[0] : NULL;
+                // Every argument of a call that lists values, min(a, b, ...) as written, is taken as its first is
+                const uint32_t pi = positional ? (sg && sg->np && p >= sg->np && sg->params[0].unit == VIAL_ARG_RESULT ? 0 : p) : UINT32_MAX;
+                for (uint32_t q = 0; sg && sg->params && q < sg->np && !prm; ++q) {
+                    if (positional ? q == pi : md_str_eq(names[i], md_str_from_cstr(sg->params[q].name))) prm = &sg->params[q];
+                }
+            }
+            if (prm) { to = prm->unit; like = prm->like; }
         }
         md_unit_t unit;
         if (to == UNIT_LENGTH) {

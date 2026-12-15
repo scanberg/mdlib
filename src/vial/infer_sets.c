@@ -1684,7 +1684,7 @@ static T call_bonds(infer_t* x, vial_node_id call) {
 // set[?][2]. A bond breaks beyond (1 + tolerance) times its cutoff and forms within (1 - tolerance) times it, and only
 // the bonds of the origins breakable break.
 static T call_bond_changes(infer_t* x, vial_node_id call, const char* fname) {
-    static const vx_param_t p[] = {{"s", VX_KIND_WHOLE, false}, {"tolerance", VX_KIND_WHOLE, false}, {"breakable", VX_KIND_WHOLE, false}};
+    const vx_param_t* const p = vial_builtin_params(fname, 3);
     vial_node_id a[3] = {0, 0, 0};
     if (!vx_bind(x, call, fname, p, 3, a)) return err();
     if (a[0]) {
@@ -1736,7 +1736,7 @@ static T call_bond_changes(infer_t* x, vial_node_id call, const char* fname) {
 
 // spread(values, groups, combine=None): each particle of a group gets that group's value, the reverse of by=
 static T call_spread(infer_t* x, vial_node_id call) {
-    static const vx_param_t p[] = {{"values", VX_KIND_WHOLE, true}, {"groups", VX_KIND_WHOLE, true}, {"combine", VX_KIND_WHOLE, false}};
+    const vx_param_t* const p = vial_builtin_params("spread", 3);
     vial_node_id a[3];
     if (!vx_bind(x, call, "spread", p, 3, a)) return err();
     const T v = x->out->types[(a[0]) - x->out->base], g = x->out->types[(a[1]) - x->out->base];
@@ -1843,8 +1843,7 @@ static bool on_match(const int32_t* atom_idx, size_t width, uint32_t unit, void*
 // smiles(pattern, scope=None, level='molecule', mode='unique') and smiles_atoms(...)
 static T call_smiles(infer_t* x, vial_node_id call, bool atoms) {
     const char* fname = atoms ? "smiles_atoms" : "smiles";
-    static const vx_param_t p[] = {{"pattern", VX_KIND_WHOLE, true}, {"scope", VX_KIND_WHOLE, false}, {"level", VX_KIND_WHOLE, false},
-                                   {"mode", VX_KIND_WHOLE, false}};
+    const vx_param_t* const p = vial_builtin_params(fname, 4);
     vial_node_id a[4];
     if (!vx_bind(x, call, fname, p, 4, a)) return err();
     for (int k = 0; k < 4; ++k) if (a[k] && vial_type_is_error(&x->out->types[(a[k]) - x->out->base])) return err();
@@ -2110,7 +2109,7 @@ static T attr_of(infer_t* x, vial_node_id at, md_str_t name, vial_node_id on) {
 // attr(path): an attribute of the run, such as an energy term; a path with * gives one member per match. attr(name,
 // of=s): a per-atom attribute of the system, one value per particle of s (attr_of)
 static T call_attr(infer_t* x, vial_node_id call) {
-    static const vx_param_t p[] = {{"path", VX_KIND_WHOLE, true}, {"of", VX_KIND_WHOLE, false}};
+    const vx_param_t* const p = vial_builtin_params("attr", 2);
     vial_node_id args[2] = {0, 0};
     if (!vx_bind(x, call, "attr", p, 2, args)) return err();
     const vial_node_id a = args[0];

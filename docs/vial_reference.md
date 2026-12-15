@@ -789,10 +789,11 @@ per_res = drift(residue)                             # -> float[15] Å, frame: e
 
 ## The prelude
 
-Functions marked *prelude* in the tables below are written in VIAL and compiled before every script. They are ordinary `def`s: specialized per call, fused like a user's code, shown in hover with their source. This section is generated from `vial/prelude.vial`, and the examples that use each function elsewhere in this reference are its tests. An error or warning raised inside a prelude function is reported at the user's call and names the function, as “distance: residues(1..4, chain='A') holds 4 sets of several particles”.
+Functions marked *prelude* in the tables below are written in VIAL and compiled before every script. They are ordinary `def`s: specialized per call and fused like a user's code. The first line of each, its docstring, is what an editor shows of it, as it shows a line of a built-in (`md_vial_doc`). This section is generated from `vial/prelude.vial`, and the examples that use each function elsewhere in this reference are its tests. An error or warning raised inside a prelude function is reported at the user's call and names the function, as “distance: residues(1..4, chain='A') holds 4 sets of several particles”.
 
 ```python
 def distance(a, b=None, between=None):
+    """The distance between two points, or with between= the closest or farthest approach of two groups of points."""
     if b is None:
         # One argument: two points stacked along its last dimension, as angle and dihedral take them
         p = a.xyz
@@ -812,9 +813,11 @@ def _between(a: points, b: points, op):
     return shown(d, line(pa[i], pb[j], text=d))
 
 def centroid(s):
+    """The centre of geometry: com(s, weights=None)."""
     return com(s, weights=None)
 
 def gyration(p: points, weights='mass'):
+    """The radius of gyration of a group of points, by mass unless weights= says otherwise."""
     w = weight(p, weights)                       # 'mass', None or one number per point, as everywhere
     c = com(p, weights)
     r = norm(displacement(c, p))                 # minimum image from a periodic-aware centre
@@ -822,6 +825,7 @@ def gyration(p: points, weights='mass'):
     return shown(rg, sphere(c, rg))
 
 def normal(p: points):
+    """The direction of least spread of a group of points: the normal of their plane."""
     c = com(p, weights=None)
     d = displacement(c, p)                       # float[n][3]
     w, v = eigh(d.T @ d)                         # eigenvalues ascending
@@ -829,6 +833,7 @@ def normal(p: points):
     return shown(n, arrow(c, direction=n, length=5.0))
 
 def planarity(p: points):
+    """The RMS distance of a group of points from their plane of least spread; 0 for a flat ring."""
     c = com(p, weights=None)
     d = displacement(c, p)                       # float[n][3]
     w, v = eigh(d.T @ d)                         # eigenvalues ascending
@@ -837,6 +842,7 @@ def planarity(p: points):
     return shown(r, arrow(c, direction=v[:, 0], length=5.0))
 
 def shape_weights(p: points, weights='mass'):
+    """How linear, planar and isotropic a group of points is: three numbers that sum to 1."""
     w = weight(p, weights)
     c = com(p, weights)
     d = displacement(c, p)                       # minimum image from a periodic-aware centre
@@ -846,22 +852,26 @@ def shape_weights(p: points, weights='mass'):
     return shown(s, arrow(c, direction=v[:, 2], length=r[2]) + arrow(c, direction=v[:, 1], length=r[1]) + arrow(c, direction=v[:, 0], length=r[0]))
 
 def rmsd(p: points, ref: points, on=None, weights=None, superpose=True):
+    """The root mean square deviation of p from ref, after superposing p on ref unless superpose=False."""
     q = fit(p, ref, on=on, weights=weights) if superpose else p
     w = weight(q, weights)
     d2 = norm(q - ref)**2
     return sqrt(sum(w * d2) / sum(w))
 
 def rmsf(p: points, superpose=True):
+    """Each particle's root mean square fluctuation about its mean position over the frames."""
     q = fit(p, at(p, frame=0)) if superpose else p   # each frame on the first, so that tumbling is no fluctuation
     return sqrt(sum(var(q, axis='frame'), axis=1))
 
 def previous(x, n=1):
+    """x from n frames back; missing in the first n frames."""
     def step(s, v):
         return concatenate((s[1:], v[None]))
     h = fold(step, x, init=[x for _ in range(n + 1)], skip=False)
     return missing_where(frame() < n, h[0])
 
 def cumulative(x, op='sum'):
+    """The running sum, min or max of x over the frames."""
     assert op in ('sum', 'min', 'max'), "op= takes 'sum', 'min' or 'max'"
     def step(s, v):
         if op == 'max':
@@ -872,6 +882,7 @@ def cumulative(x, op='sum'):
     return fold(step, x, init=zeros_like(x) if op == 'sum' else x)
 
 def ema(x, alpha):
+    """The exponential moving average of x over the frames."""
     def step(s, v):
         return s + alpha * (v - s)
     return fold(step, x, init=x)
@@ -1561,6 +1572,249 @@ def end_to_end(s: set):
 ca = particle(name='CA')                                       # -> set
 e  = end_to_end(ca)                                              # -> float Å, frame: published as a series; hover draws it
 ```
+
+## Index of functions
+
+Every name a script reads without binding it, with how it is called, what it gives and a line on what it is. An editor shows the same of the name under the cursor (`md_vial_doc`). The sections above say the rest: what the parameters mean, how the arguments map and broadcast, and examples. A parameter written `name: kind` takes that kind of its argument and maps over what is left of it (see Mapping a def over arrays); one written `name=value` may be left out.
+
+<!-- vial:index:begin, generated from src/vial/builtins.c and src/vial/prelude.vial: VIAL_REFERENCE_UPDATE=1 md_unittest --filter=vial_spec.index_matches -->
+
+### Selectors
+
+| Written | Gives | What it is |
+| --- | --- | --- |
+| `particle(name=, element=, kind=, type=, resid=, resname=, chain=, scope=, role=, hybridization=, aromatic=, metallic=, hydrogens=, formal_charge=)` | `set` | the particles that match: atoms, beads and virtual sites; given sets, their particles as one set |
+| `atom(name=, element=, type=, resid=, resname=, chain=, scope=, role=, hybridization=, aromatic=, metallic=, hydrogens=, formal_charge=)` | `set` | particle(kind='atom') |
+| `bead(name=, element=, type=, resid=, resname=, chain=, scope=, role=, hybridization=, aromatic=, metallic=, hydrogens=, formal_charge=)` | `set` | particle(kind='bead') |
+| `residue(name=, kind=, chain=, id=, scope=, role=, gap=, resolved=, ss=)` | `set[n]` | one set per residue |
+| `part(name=, kind=, chain=, scope=)` | `set[n]` | one set per part: a piece of a molecule by its bonds |
+| `polymer(name=, kind=, chain=, scope=)` | `set[n]` | one set per polymer strand, whole over the breaks of its chain |
+| `molecule(name=, chain=, scope=)` | `set[n]` | one set per molecule: what the bonds hold together, or a topology's molecule |
+| `chain(id=, scope=)` | `set[n]` | one set per author chain id; one set by one id |
+| `tail(scope=)` | `set[n]` | one set per tail of a lipid |
+| `head(scope=)` | `set[n]` | one set per head of a lipid |
+| `ring(kind=, scope=, size=, pucker=)` | `set[n]` | one set per ring of the bonds, 3 to 7 atoms |
+| `group(name=, scope=, role=)` | `set[n]` | one set per named group of the data or the user; one set by one name |
+| `fragment(name=, scope=)` | `set[n]` | one set per chemical piece of a molecule, by its name |
+
+### Predefined sets
+
+| Written | Gives | What it is |
+| --- | --- | --- |
+| `protein` | `set` | the particles of the peptide parts |
+| `nucleic` | `set` | the particles of the nucleic acid parts |
+| `water` | `set` | the particles of the waters |
+| `ion` | `set` | the particles of the ions |
+| `lipid` | `set` | the particles of the lipids |
+| `backbone` | `set` | particle(role='backbone') |
+| `sidechain` | `set` | the amino acids' share of particle(role='side') |
+| `nucleobase` | `set` | particle(role='base') |
+| `nucleoside` | `set` | the nucleotides' share of particle(role='side') |
+| `system()` | `set` | every particle, whatever the scope |
+
+### Particle properties
+
+| Written | Gives | What it is |
+| --- | --- | --- |
+| `mass(s)` | `float[n] u` | the mass of each particle of a set |
+| `charge(s)` | `float[n] e` | the charge of each particle of a set |
+| `element(s)` | `str[n]` | the element of each particle of a set |
+| `name(s)` | `str[n]` | the name of each particle of a set |
+| `bfactor(s)` | `float[n] Å²` | the file's B-factor of each particle of a set |
+| `kind(s)` | `str[n]` | atom, bead or virtual, of each particle of a set |
+| `type(s)` | `str[n]` | the force field's type of each particle of a set |
+| `hybridization(s)` | `str[n]` | sp, sp2 or sp3, of each particle of a set; '' where it has none |
+| `aromatic(s)` | `bool[n]` | whether each particle of a set is in an aromatic ring |
+| `metallic(s)` | `bool[n]` | whether each particle of a set is of a metallic phase |
+| `hydrogens(s)` | `int[n]` | the hydrogens attached to each particle of a set, explicit and implicit |
+| `formal_charge(s)` | `int[n]` | the formal charge of each particle of a set |
+| `weight(p, weights='mass')` | `float[n]` | one weight per point, as weights= means it everywhere: masses, ones for None, or the array given |
+
+### Geometry
+
+| Written | Gives | What it is |
+| --- | --- | --- |
+| `com(s: points, weights='mass')` | `float[3] Å` | the centre of mass, periodic-aware; of geometry with weights=None; maps over an array of sets |
+| `displacement(a: point, b: point)` | `float[3] Å` | b minus a, by the minimum image |
+| `closest_pair(p: points, q: points, distinct=False)` | `(float Å, int, int)` | the shortest distance from a point of p to a point of q, and the two points' indices |
+| `farthest_pair(p: points, q: points, distinct=False)` | `(float Å, int, int)` | the longest distance from a point of p to a point of q, and the two points' indices |
+| `angle(a: point, b: point, c: point)`, `angle(points)` | `float °` | the angle at b; or of three points stacked along a last dimension, float[3][3] or set[3] |
+| `dihedral(a: point, b: point, c: point, d: point)`, `dihedral(points)` | `float °` | the dihedral about b-c, in (-180, 180]; or of four points stacked along a last dimension |
+| `pucker(r: set)` | `(float Å, float °, float °)` | a ring's Cremer-Pople amplitude Q, theta and phase |
+| `backbone_angles(r: set)` | `float[3] °` | phi, psi and omega of the residue a set is in |
+| `pseudorotation(r: set)` | `(float °, float °)` | a furanose's phase P and amplitude, after Altona and Sundaralingam |
+| `contacts(a, b=None, surface_distance=1.0, cutoff=None, bond_separation=4)` | `bool[n][m]` | whether each set of a touches each set of b: surfaces within surface_distance, or centres within cutoff |
+| `within(r, of)` | `set, frame` | the scope's particles within r of any particle or point of `of`, which is always written of= |
+| `fit(p: points, ref: points, on=None, weights=None)` | `float[n][3] Å` | p superposed onto ref, by the particles in on= |
+
+### Reductions
+
+| Written | Gives | What it is |
+| --- | --- | --- |
+| `sum(a, axis=None, by=None)` | `the dimensions not reduced` | the sum over every dimension, over axis=, or in groups by= |
+| `mean(a, axis=None, by=None)` | `the dimensions not reduced` | the mean; circular for a periodic value |
+| `min(a, axis=None, by=None)`, `min(a, b)` | `the dimensions not reduced` | the least value; of two arguments, the lesser of each pair |
+| `max(a, axis=None, by=None)`, `max(a, b)` | `the dimensions not reduced` | the greatest value; of two arguments, the greater of each pair |
+| `std(a, axis=None, by=None)` | `the dimensions not reduced` | the standard deviation; circular for a periodic value |
+| `var(a, axis=None, by=None)` | `the dimensions not reduced` | the variance, in the unit squared |
+| `any(a, axis=None, by=None)` | `bool` | whether any is true; of an array of sets, their union |
+| `all(a, axis=None, by=None)` | `bool` | whether all are true; of an array of sets, their intersection |
+| `argmin(a, axis=None, by=None)` | `int` | the position of the least value along the reduced dimension |
+| `argmax(a, axis=None, by=None)` | `int` | the position of the greatest value along the reduced dimension |
+| `len(a)` | `int` | the extent of an array's first dimension: how many sets, not how many particles |
+| `count(s)` | `int` | the number of particles in a set, or in each set of an array |
+| `prod(a, axis=None, by=None)` | `the dimensions not reduced` | the product, of numbers without a unit |
+| `median(a, axis=None, by=None)` | `the dimensions not reduced` | the middle value |
+| `percentile(a, q, axis=None, by=None)` | `the dimensions not reduced` | the q-th percentile, q from 0 to 100, interpolated as NumPy's default |
+
+### Math
+
+| Written | Gives | What it is |
+| --- | --- | --- |
+| `abs(x)` | `as x` | the absolute value |
+| `floor(x)` | `as x` | rounded down |
+| `ceil(x)` | `as x` | rounded up |
+| `round(x)` | `as x` | rounded to the nearest whole number |
+| `clip(x, lo, hi)` | `as x` | x kept within lo and hi |
+| `sqrt(x)` | `float` | the square root, with the unit's |
+| `exp(x)` | `float` | e to the power of x, a value without a unit |
+| `log(x)` | `float` | the natural logarithm of a value without a unit |
+| `log10(x)` | `float` | the logarithm to base 10 of a value without a unit |
+| `sin(x)` | `float` | the sine of an angle; a number without a unit is in radians |
+| `cos(x)` | `float` | the cosine of an angle; a number without a unit is in radians |
+| `tan(x)` | `float` | the tangent of an angle; a number without a unit is in radians |
+| `asin(x)` | `float °` | the angle whose sine is x |
+| `acos(x)` | `float °` | the angle whose cosine is x |
+| `atan(x)` | `float °` | the angle whose tangent is x |
+| `atan2(y, x)` | `float °` | the angle of the point (x, y) |
+| `dot(u, v)` | `float` | the sum of products over the last dimension, row by row: NumPy's vecdot |
+| `cross(u, v)` | `float[3]` | the cross product over a last dimension of 3, row by row |
+| `norm(v, axis=-1)` | `float` | the length over a dimension |
+| `normalize(v)` | `as v` | v divided by its length over the last dimension |
+| `where(c, a, b)` | `as a and b` | a where c is true, b elsewhere |
+| `unitless(x)` | `as x, without a unit` | x without its unit, on purpose: the number in VIAL's unit |
+| `float(x)` | `float` | the same values as floats, keeping the unit |
+| `int(x)` | `int` | the same values as ints, truncated toward zero, keeping the unit |
+| `pi` | `float` | 3.1415927 |
+
+### Arrays
+
+| Written | Gives | What it is |
+| --- | --- | --- |
+| `diff(a, axis=0)` | `one shorter along axis` | the differences of neighbours along a dimension |
+| `cumsum(a, axis=0)` | `as a` | the running sum along a dimension |
+| `sort(a, axis=-1)` | `as a` | the values along a dimension in ascending order |
+| `argsort(a, axis=-1)` | `int, as a` | the positions that would sort a along a dimension |
+| `zip(a, b)` | `pairs` | Python's: pairs the elements of a and b in order, for a comprehension |
+| `range(n)` | `int[n]` | Python's: the positions 0 to n - 1 |
+| `common(a, b, match='id')` | `(set[k], set[k])` | the elements of a and b that match, as two arrays in a's order |
+| `label(a, axis=0)` | `str[n]` | the labels of a dimension |
+| `spread(values, groups, combine=None)` | `one value per particle` | each particle of a group given that group's value, the reverse of by= |
+| `missing_where(c, x)` | `as x, | missing` | x with the entries where c is true marked missing |
+| `valid(x)` | `bool, as x` | true where x is present |
+| `filled(x, v)` | `as x` | x with its missing entries replaced by v |
+| `zeros(shape, unit=None)` | `float, of shape` | zeros of a shape: an int, a tuple of ints or shape(a) |
+| `ones(shape, unit=None)` | `float, of shape` | ones of a shape |
+| `full(shape, value, unit=None)` | `float, of shape` | a value repeated over a shape |
+| `zeros_like(x)` | `as x` | zeros of x's dtype, shape, unit and descriptions |
+| `ones_like(x)` | `as x` | ones of x's dtype, shape, unit and descriptions |
+| `shape(a)` | `int[k]` | a's extents, which remember what each dimension runs over |
+| `linspace(lo, hi, n)` | `float[n]` | n values from lo to hi, both included |
+| `arange(lo, hi, step=1)` | `float[n]` | the values from lo up to hi, a step apart |
+| `eye(n)` | `float[n][n]` | the n by n identity matrix |
+| `reshape(a, shape)` | `of shape` | the same values in a new shape of as many elements; -1 infers one extent |
+| `flatten(a)` | `one dimension` | the values of a in one dimension |
+| `concatenate(arrays, axis=0)` | `joined along axis` | the arrays of a tuple or a list joined along an existing dimension |
+
+### Linear algebra
+
+| Written | Gives | What it is |
+| --- | --- | --- |
+| `covariance(x, axis=0)` | `float[n][n]` | the covariance of the n values of x over a dimension or the frames |
+| `eigh(m)` | `(float[n], float[n][n])` | the eigenvalues, ascending, and the eigenvectors in the columns, of a symmetric matrix |
+| `trace(m)` | `float` | the sum of the diagonal of a square matrix |
+| `det(m)` | `float` | the determinant of a square matrix |
+| `inv(m)` | `float[n][n]` | the inverse of a square matrix |
+| `solve(m, b)` | `as b` | the x of m x = b, for a square matrix m |
+
+### Patterns, bonds and attributes
+
+| Written | Gives | What it is |
+| --- | --- | --- |
+| `smiles(pattern, scope=None, level='molecule', mode='unique')` | `set[k]` | one set per match of a SMILES pattern |
+| `smiles_atoms(pattern, scope=None, level='molecule', mode='unique')` | `set[k][w]` | one particle per pattern atom of each match, in pattern order |
+| `bond(s=None, kind='covalent', order=None, origin=None)` | `set[n][2]` | per bond with both ends in s, its two particles; bare, every bond the system stores |
+| `formed(s=None, tolerance=0.1, breakable=['file', 'inferred'])` | `set[?][2], frame` | the bonds of the frame that the system does not have, with an atom in s |
+| `broken(s=None, tolerance=0.1, breakable=['file', 'inferred'])` | `set[?][2], frame` | the system's bonds that the frame has broken, with an atom in s |
+| `attr(path, of=None)` | `as the attribute` | an attribute of the run by its path, or a per-particle one by its name with of= |
+| `mcs(structures, match='element', least=0.5)` | `set[k][w]` | which particles of each structure play the parts of which of the first: their largest common substructure |
+
+### Frames
+
+| Written | Gives | What it is |
+| --- | --- | --- |
+| `histogram(x, axis='frame', bins, range, density=False)` | `float[bins], trajectory` | the counts of x in bins over range, over the frames |
+| `rdf(a, b, cutoff, bins=None)` | `float[bins], trajectory` | the radial distribution function of b about a, from 0 to cutoff or over lo..hi |
+| `sdf(structures, target, extent, samples=4, ref=None, weights=None, sigma=None)` | `float[nx][ny][nz] count/Å³, trajectory` | target's density about the structures, each fitted every frame onto the reference |
+| `density(points, samples=4, box=None, weights=None, sigma=None)` | `float[nx][ny][nz] count/Å³, trajectory` | the density of points in a box, or over the unit cell |
+| `smooth(x, n)` | `as x, per frame` | x over a centred window of n frames, n odd |
+| `derivative(x)` | `as x per ps, per frame` | the change of x over time, by central differences |
+| `autocorrelation(x, max_lag)` | `float[max_lag + 1], trajectory` | the autocorrelation of x over the frames, 1 at lag 0 |
+| `fold(step, x, init, skip=True, axis='frame')` | `as init, per frame; [n] and init's shape along axis=0` | one state stepped over the frames in order, or along the first dimension of x: step(state, value) gives the next state |
+| `at(x, frame=None, time=None)` | `as x, static` | x at frame k, or at the frame closest to a time, read once before the other frames |
+| `time()` | `float64 ps, frame` | the time of the frame |
+| `frame()` | `int, frame` | the number of the frame, from 0 |
+
+### Drawing
+
+| Written | Gives | What it is |
+| --- | --- | --- |
+| `shown(x, d)` | `as x` | x, with the drawing d shown when it is hovered |
+| `marker(p: point)` | `drawing` | a point, marked |
+| `line(a: point, b: point, text=None)` | `drawing` | a segment, labelled at its middle with text= |
+| `arrow(a: point, b: point=None, direction: point=None, length: float=None)` | `drawing` | a segment with a head, from a to b, or from a along direction= for length= |
+| `sphere(c: point, r: float)` | `drawing` | a sphere of radius r |
+| `arc(c: point, a: point, b: point, text=None)` | `drawing` | the angle at c from a to b, labelled with text= |
+| `disk(c: point, n: point, r: float)` | `drawing` | a disk of radius r through c with normal n: a plane |
+| `text(p: point, x)` | `drawing` | text at p: a number with its unit, or a string |
+| `highlight(s: set)` | `drawing` | a set's particles, highlighted |
+
+### Properties
+
+| Written | Gives | What it is |
+| --- | --- | --- |
+| `T` | `the dimensions reversed` | a.T: an array with its dimensions reversed |
+| `xyz` | `float[n][3] Å` | s.xyz: a set's positions; coordinates themselves on coordinates |
+| `x` | `float[n] Å` | s.x: the first component of the positions |
+| `y` | `float[n] Å` | s.y: the second component of the positions |
+| `z` | `float[n] Å` | s.z: the third component of the positions |
+
+### Kinds
+
+| Written | Gives | What it is |
+| --- | --- | --- |
+| `set` |  | a parameter's kind: one set per call |
+| `point` |  | a parameter's kind: one position, float[3], or a set of one particle |
+| `points` |  | a parameter's kind: positions, float[n][3], one set as its particles' positions, or one point |
+| `bool` |  | a parameter's kind: one element |
+
+### Prelude
+
+| Written | Gives | What it is |
+| --- | --- | --- |
+| `distance(a, b=None, between=None)` |  | The distance between two points, or with between= the closest or farthest approach of two groups of points. |
+| `centroid(s)` |  | The centre of geometry: com(s, weights=None). |
+| `gyration(p: points, weights='mass')` |  | The radius of gyration of a group of points, by mass unless weights= says otherwise. |
+| `normal(p: points)` |  | The direction of least spread of a group of points: the normal of their plane. |
+| `planarity(p: points)` |  | The RMS distance of a group of points from their plane of least spread; 0 for a flat ring. |
+| `shape_weights(p: points, weights='mass')` |  | How linear, planar and isotropic a group of points is: three numbers that sum to 1. |
+| `rmsd(p: points, ref: points, on=None, weights=None, superpose=True)` |  | The root mean square deviation of p from ref, after superposing p on ref unless superpose=False. |
+| `rmsf(p: points, superpose=True)` |  | Each particle's root mean square fluctuation about its mean position over the frames. |
+| `previous(x, n=1)` |  | x from n frames back; missing in the first n frames. |
+| `cumulative(x, op='sum')` |  | The running sum, min or max of x over the frames. |
+| `ema(x, alpha)` |  | The exponential moving average of x over the frames. |
+
+<!-- vial:index:end -->
 
 ## Diagnostics: every code, its message and its fix
 

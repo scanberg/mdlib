@@ -306,6 +306,12 @@ typedef vx_param_t param_t;
 
 // Binds a call's arguments to parameters by position, then by keyword; reports E0202 and E0204. Every argument is typed.
 static bool bind(infer_t* x, vial_node_id call, const char* fname, const param_t* params, uint32_t np, vial_node_id* args) {
+    if (!params && np) {
+        // The form is not in the built-in table (builtins.c): a mistake of VIAL's, said and not followed
+        vx_diag_fix(x, "E0801", call, NULL, "Internal error: `%s` has no form of %u parameters in the built-in table. This is a bug", fname, np);
+        memset(args, 0, np * sizeof(vial_node_id));
+        return false;
+    }
     vx_record_sig(x, call, params, np);
     bool ok = true;
     uint32_t pos = 0;
@@ -438,7 +444,7 @@ bool vx_weights_ok(infer_t* x, vial_node_id n, const char* fname, const T* point
 }
 
 static T call_com(infer_t* x, vial_node_id call, const char* fname, vial_node_id s_node, vial_node_id weights_node) {
-    static const param_t params[] = {{"s", VK_POINTS, true}, {"weights", VK_WHOLE, false}};
+    const vx_param_t* const params = vial_builtin_params(fname, 2);
     vial_node_id args[2] = {s_node, weights_node};
     if (!s_node && !bind(x, call, fname, params, 2, args)) return err();
     if (!vx_weights_ok(x, args[1], fname, args[0] ? &x->out->types[(args[0]) - x->out->base] : NULL)) return err();
@@ -454,7 +460,7 @@ static T call_com(infer_t* x, vial_node_id call, const char* fname, vial_node_id
 // weight(p, weights='mass'): one weight per point of p, as weights= means it everywhere: the particles' masses for
 // 'mass', ones for None, or the array given, one number per point. What the prelude's defs weigh with.
 static T call_weight(infer_t* x, vial_node_id call) {
-    static const param_t params[] = {{"p", VK_WHOLE, true}, {"weights", VK_WHOLE, false}};
+    const vx_param_t* const params = vial_builtin_params("weight", 2);
     vial_node_id args[2];
     if (!bind(x, call, "weight", params, 2, args)) return err();
     const T p = x->out->types[(args[0]) - x->out->base];
@@ -482,10 +488,10 @@ static T call_weight(infer_t* x, vial_node_id call) {
 // mass, charge, element, name, bfactor, and the values of the keywords of particle() that are one per particle (kind,
 // type, hybridization, aromatic, metallic, hydrogens, formal_charge): one value per particle of a set
 static T call_property(infer_t* x, vial_node_id call, md_str_t name) {
-    static const param_t params[] = {{"s", VK_WHOLE, true}};
     vial_node_id args[1];
     char fname[16];
     snprintf(fname, sizeof(fname), "%.*s", (int)name.len, name.ptr);
+    const vx_param_t* const params = vial_builtin_params(fname, 1);
     if (!bind(x, call, fname, params, 1, args)) return err();
     const T s = x->out->types[(args[0]) - x->out->base];
     if (vial_type_is_error(&s)) return err();
@@ -530,7 +536,7 @@ static T call_property(infer_t* x, vial_node_id call, md_str_t name) {
 }
 
 static T call_displacement(infer_t* x, vial_node_id call) {
-    static const param_t params[] = {{"a", VK_POINT, true}, {"b", VK_POINT, true}};
+    const vx_param_t* const params = vial_builtin_params("displacement", 2);
     vial_node_id args[2];
     split_t sp[2];
     T loop;
@@ -546,13 +552,13 @@ static T call_displacement(infer_t* x, vial_node_id call) {
 static T call_angle(infer_t* x, vial_node_id call, bool dihedral) {
     const char* fname = dihedral ? "dihedral" : "angle";
     const uint32_t n = dihedral ? 4 : 3;
-    static const param_t params4[] = {{"a", VK_POINT, true}, {"b", VK_POINT, true}, {"c", VK_POINT, true}, {"d", VK_POINT, true}};
+    const vx_param_t* const params4 = vial_builtin_params(fname, n);
     vx_record_sig(x, call, params4, n);     // what completion offers while the call is being written
     uint32_t num_pos = 0;
     for (uint32_t i = 1; i < vx_num_children(x, call); ++i) num_pos += vx_child(x, call, i) && vx_kind(x, vx_child(x, call, i)) != VIAL_N_KWARG;
     T loop;
     if (num_pos == 1) {
-        static const param_t one[] = {{"points", VK_WHOLE, true}};
+        const vx_param_t* const one = vial_builtin_params(fname, 1);
         vial_node_id arg;
         if (!bind(x, call, fname, one, 1, &arg)) return err();
         const T a = x->out->types[(arg) - x->out->base];
@@ -599,7 +605,7 @@ static T call_angle(infer_t* x, vial_node_id call, bool dihedral) {
 // where the residue has none (md_backbone_segment_dihedrals): phi at the start of a strand or after a gap, psi and
 // omega at its end or before one, all three of a residue of no protein backbone or of a CA trace
 static T call_backbone_angles(infer_t* x, vial_node_id call) {
-    static const param_t params[] = {{"r", VK_SET, true}};
+    const vx_param_t* const params = vial_builtin_params("backbone_angles", 1);
     vial_node_id args[1];
     if (!bind(x, call, "backbone_angles", params, 1, args)) return err();
     split_t sp[1];
@@ -637,7 +643,7 @@ static T call_backbone_angles(infer_t* x, vial_node_id call) {
 // furanose, Altona and Sundaralingam's. The phases are periodic in [0, 360), theta runs over [0, 180].
 static T call_pucker(infer_t* x, vial_node_id call, bool pseudo) {
     const char* fname = pseudo ? "pseudorotation" : "pucker";
-    static const param_t params[] = {{"r", VK_SET, true}};
+    const vx_param_t* const params = vial_builtin_params(fname, 1);
     vial_node_id args[1];
     if (!bind(x, call, fname, params, 1, args)) return err();
     split_t sp[1];
@@ -697,8 +703,7 @@ static uint32_t count_no_radius(infer_t* x, vial_node_id node, uint32_t* total) 
 // whether two of their particles touch (md_contact_query), bool with the dimensions of a then of b; without b, of a with
 // itself, where a set is none with itself; sets joined by a path of at most bond_separation bonds are none
 static T call_contacts(infer_t* x, vial_node_id call) {
-    static const param_t params[] = {{"a", VK_WHOLE, true}, {"b", VK_WHOLE, false}, {"surface_distance", VK_WHOLE, false}, {"cutoff", VK_WHOLE, false},
-                                     {"bond_separation", VK_WHOLE, false}};
+    const vx_param_t* const params = vial_builtin_params("contacts", 5);
     vial_node_id args[5];
     if (!bind(x, call, "contacts", params, 5, args)) return err();
     T ts[5];
@@ -790,7 +795,7 @@ static bool shares_units(const split_t* p, const split_t* q) {
 
 static T call_pair(infer_t* x, vial_node_id call, bool closest) {
     const char* fname = closest ? "closest_pair" : "farthest_pair";
-    static const param_t params[] = {{"p", VK_POINTS, true}, {"q", VK_POINTS, true}, {"distinct", VK_WHOLE, false}};
+    const vx_param_t* const params = vial_builtin_params(fname, 3);
     vial_node_id args[3];
     split_t sp[3];
     T loop;
@@ -823,7 +828,7 @@ static T call_pair(infer_t* x, vial_node_id call, bool closest) {
 }
 
 static T call_fit(infer_t* x, vial_node_id call) {
-    static const param_t params[] = {{"p", VK_POINTS, true}, {"ref", VK_POINTS, true}, {"on", VK_WHOLE, false}, {"weights", VK_WHOLE, false}};
+    const vx_param_t* const params = vial_builtin_params("fit", 4);
     vial_node_id args[4];
     split_t sp[4];
     T loop;
