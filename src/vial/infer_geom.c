@@ -118,7 +118,13 @@ static bool positions_of(infer_t* x, vial_node_id node, const T* s, vial_node_id
     excerpt(ex, sizeof(ex), x, node);
     const char* fix = fix_around(buf, sizeof(buf), x, node, "particle(", ").xyz");
     uint32_t lo, hi;
-    if (set_sizes(x, node, &lo, &hi) && lo != hi) {
+    // A def's parameter given an array of sets: merging them is rarely what was meant. Annotated as one set, the def
+    // is called once for each.
+    const vial_symbol_t* psym = x->frame && !x->frame->prelude && vx_kind(x, node) == VIAL_N_NAME ? vial_names_symbol(x->n, node) : NULL;
+    if (psym && psym->kind == VIAL_SYM_PARAM) {
+        vx_diag_fix(x, "E0318", at, NULL, "`%s` holds several sets, whose positions do not form one array; annotated `%s: set`, the def is "
+            "called once for each set", ex, ex);
+    } else if (set_sizes(x, node, &lo, &hi) && lo != hi) {
         vx_diag_fix(x, "E0318", at, fix, "`%s` holds %u sets of %u to %u particles; their positions do not form one array", ex,
             s->dims[0].n, lo, hi);
     } else {
@@ -494,7 +500,8 @@ static T call_property(infer_t* x, vial_node_id call, md_str_t name) {
         excerpt(ex, sizeof(ex), x, args[0]);
         snprintf(pre, sizeof(pre), "%s(particle(", fname);
         const char* fix = fix_around(buf, sizeof(buf), x, args[0], pre, "))");
-        vx_diag_fix(x, "E0318", args[0], fix, "`%s` holds sets whose sizes may differ; their particles' %ss do not form one array", ex, fname);
+        vx_diag_fix(x, "E0318", args[0], fix, "`%s` holds sets whose sizes may differ; their particles' %s%s do not form one array", ex, fname,
+            fname[strlen(fname) - 1] == 's' ? "es" : "s");
         return err();
     }
     const bool str = md_str_eq(name, MD_STR_LIT("element")) || md_str_eq(name, MD_STR_LIT("name")) || md_str_eq(name, MD_STR_LIT("kind")) ||

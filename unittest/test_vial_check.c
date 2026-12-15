@@ -263,6 +263,39 @@ UTEST_F(vial_check, static_conditions) {
     EXPECT_STREQ(want, got_); \
 } while (0)
 
+// What compiles and is not what was meant says so: a call of what is no function, at() of what no frame changes, a
+// reduction that reduces nothing, and degrees given to sin as a bare number
+UTEST_F(vial_check, silent_mistakes) {
+    const md_system_t* P = vial_test_system('P');
+    ASSERT_TRUE(P != NULL);
+    // A call of a value: once silent, so that the line and all that read it vanished
+    EXPECT_DIAGS_ON(P, "foo = 3.0\na = foo(1, 2)\nb = a + 1\n", "E0319 2: `foo` is float, not a function\n");
+    EXPECT_DIAGS_ON(P, "ca = particle(name='CA')\nangle = angle(ca[0], ca[1], ca[2])\na2 = angle(ca[1], ca[2], ca[3])\n",
+        "W0201 2: `angle` now names a variable; the built-in is hidden from here on\n"
+        "E0319 3: `angle` is float here, not a function: line 2 bound the name, which hides the built-in\n");
+    EXPECT_DIAGS_ON(P, "a = pi(1)\n", "E0319 1: `pi` is a value, not a function\n");
+    EXPECT_DIAGS_ON(P, "a = [1, 2](0)\n", "E0319 1: a call takes a function by its name; this is int\n");
+    EXPECT_DIAGS_ON(P, "def sq(v):\n    return v * v\ndef apply(f, v):\n    return f(v)\na = apply(sq, 3.0)\n",
+        "E0801 4: calling a def that came as an argument is not supported yet; `fold` takes one as its step\n");
+    // at() of a set is the set: rmsd against it compares each frame with itself
+    EXPECT_DIAGS_ON(P, "bb = particle(role='backbone')\nr = rmsd(bb, at(bb, frame=0))\n",
+        "W0409 2: a set is the same particles in every frame, so at() of it is the set; its positions at that frame are at(bb.xyz, ...) | bb.xyz\n");
+    EXPECT_DIAGS_ON(P, "bb = particle(role='backbone')\nr = rmsd(bb, at(bb.xyz, frame=0))\n", "");
+    EXPECT_DIAGS_ON(P, "n = 3\nm = at(n, frame=0)\n", "W0409 2: `n` does not change per frame, so at() of it is the value itself\n");
+    // The frame is only reduced when named
+    EXPECT_DIAGS_ON(P, "ca = particle(name='CA')\nd = distance(ca[0], ca[1])\nm = mean(d)\n",
+        "W0410 3: `mean` of one value is the value itself: the frame is only reduced when named, mean(d, axis='frame') | mean(d, axis='frame')\n");
+    EXPECT_DIAGS_ON(P, "ca = particle(name='CA')\nd = distance(ca[0], ca[1])\nm = mean(d, axis='frame')\nx = max(ca.x)\n", "");
+    // Radians without a unit, as in Python; a literal past 2 pi is taken for degrees meant
+    EXPECT_DIAGS_ON(P, "s = sin(90)\n", "W0504 1: a number without a unit is in radians, so this is `sin` of 90 rad; degrees are written 90 deg | 90 deg\n");
+    EXPECT_DIAGS_ON(P, "s = sin(90 deg)\nt = cos(pi / 2)\nu = tan(0.5)\n", "");
+    // A def's parameter given several sets: the annotation is the fix, not merging them
+    EXPECT_DIAGS_ON(P, "def sp(r):\n    return max(r.z)\nb = sp(residue)\n",
+        "E0318 2: `r` holds several sets, whose positions do not form one array; annotated `r: set`, the def is called once for each set\n");
+    EXPECT_DIAGS_ON(P, "a = protein - backbone\n",
+        "E0319 1: sets combine with `and`, `or` and `not`, not `-`: what is in one and not the other is `a and not b` | and not\n");
+}
+
 // s['CA']: within each set of s, its particle of that name, so a point; a glob gives the particles that match
 UTEST_F(vial_check, particle_names) {
     const md_system_t* T = vial_test_system('T');
@@ -985,14 +1018,14 @@ UTEST_F(vial_check, prelude_defs) {
     EXPECT_TYPE_ON(T, "g = gyration(residue(chain='A', kind='amino_acid'))\n", 1, u8"float[433] Å, frame");
     EXPECT_TYPE_ON(T, "c = centroid(particle(resname='GTP'))\n", 1, u8"float[3] Å, frame");
     EXPECT_DIAGS_ON(T, "g = particle(resname='GTP')\nd = distance(g, particle(resname='GDP'))\n",
-        "E0302 2: `displacement` needs a point for a; `g` may hold several particles, so write .com for its centre or between='closest' | g.com\n"
-        "E0302 2: `displacement` needs a point for b; `particle(resname='GDP')` may hold several particles, so write .com for its centre"
+        "E0302 2: distance: `displacement` needs a point for a; `g` may hold several particles, so write .com for its centre or between='closest' | g.com\n"
+        "E0302 2: distance: `displacement` needs a point for b; `particle(resname='GDP')` may hold several particles, so write .com for its centre"
         " or between='closest' | particle(resname='GDP').com\n");
     EXPECT_DIAGS_ON(T, "g = particle(resname='GTP')\nd = distance(g, g, between='closest')\n",
-        "W0608 2: `closest_pair` pairs every point with itself, so the shortest distance is zero; distinct=True leaves those pairs out\n");
+        "W0608 2: distance: `closest_pair` pairs every point with itself, so the shortest distance is zero; distinct=True leaves those pairs out\n");
     EXPECT_DIAGS_ON(T, "d = distance(particle(name='MG'), particle(name='MG'), between='nearest')\n",
-        "E0314 1: between= takes 'closest' or 'farthest'\n");
-    EXPECT_DIAGS_ON(T, "g = gyration(protein, weights='charge')\n", "E0313 1: weights= takes 'mass', None, or one number per point, float[n]; this is str\n");
+        "E0314 1: distance: between= takes 'closest' or 'farthest'\n");
+    EXPECT_DIAGS_ON(T, "g = gyration(protein, weights='charge')\n", "E0313 1: gyration: weights= takes 'mass', None, or one number per point, float[n]; this is str\n");
 }
 
 UTEST_F(vial_check, comprehensions) {
@@ -1265,7 +1298,7 @@ UTEST_F(vial_check, w0605) {
     EXPECT_DIAGS_ON(T, "a, b = common(residue(id=1..4, chain='A'), residue(id=1..4, chain='B'), match='id')\nd = distance(a.com, b.com)\n", "");
     EXPECT_DIAGS_ON(T, "g = particle(resname='GTP')\nd = distance(g[0:3].xyz, g[3:6].xyz)\n", "");
     EXPECT_DIAGS_ON(T, "d = distance(particle(name='CA', resid=1..4, chain='A').xyz, particle(name='CB', resid=1..4, chain='A').xyz)\n",
-        "W0605 1: dimensions of 4 that run over different units are paired by position: 0 is CA/MET1/A against CB/MET1/A;"
+        "W0605 1: distance: dimensions of 4 that run over different units are paired by position: 0 is CA/MET1/A against CB/MET1/A;"
         " common(a, b, match='id') pairs them by id\n");
 }
 

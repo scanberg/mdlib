@@ -54,7 +54,7 @@ static bool unit_sqrt(md_unit_t u, md_unit_t* out) {
 
 static bool is_angle_unit(const T* t) {
     if (t->unit_kind != VIAL_UNIT_KNOWN) return t->unit_kind == VIAL_UNIT_OPEN;
-    if (md_unit_is_none(t->unit)) return true;      // a bare number is in radians, as in Python
+    if (md_unit_is_none(t->unit)) return true;      // a number without a unit is in radians, as in Python
     md_unit_base_t b = t->unit.base;
     const int8_t angle = b.dim.angle;
     b.dim.angle = 0;
@@ -252,6 +252,13 @@ static T call_reduce(infer_t* x, vial_node_id call, int red, const char* fname) 
         vx_diag_fix(x, "E0313", args[0], NULL, "`%s` takes numbers or bools; this is %s", fname, tstr(&a));
         return err();
     }
+    // One value per frame, reduced over nothing: the frame is only reduced when named, so this is the value itself
+    if (!args[1] && !args[2] && !x->frame && a.ndim == 0 && a.stage != VIAL_STAGE_STATIC && red != RED_ARGMIN && red != RED_ARGMAX) {
+        char ex[VIAL_EXCERPT_MAX + 4], fix[VIAL_EXCERPT_MAX + 64];
+        const md_str_t e = vial_excerpt(ex, sizeof(ex), vx_text(x, args[0]));
+        snprintf(fix, sizeof(fix), "%s(%.*s, axis='frame')", fname, (int)e.len, e.ptr);
+        vx_diag_fix(x, "W0410", call, fix, "`%s` of one value is the value itself: the frame is only reduced when named, %s", fname, fix);
+    }
     T t;
     if (args[2]) {
         if (args[1]) {
@@ -374,6 +381,20 @@ static T call_unary(infer_t* x, vial_node_id call, md_str_t name, const char* fn
             vx_diag_fix(x, "W0501", call, "unitless(...)", "`%s` takes an angle; this is %s", fname, tstr(&a));
             t.unit_kind = VIAL_UNIT_UNKNOWN;
             return t;
+        }
+        // A number written without a unit is in radians: sin(90) is of 90 rad, which is seldom what was meant
+        if (a.unit_kind != VIAL_UNIT_KNOWN || md_unit_is_none(a.unit)) {
+            vial_node_id lit = arg;
+            if (lit && vx_kind(x, lit) == VIAL_N_UNARY) lit = vx_child(x, lit, 0);
+            const vial_value_t lv = lit && (vx_kind(x, lit) == VIAL_N_INT || vx_kind(x, lit) == VIAL_N_FLOAT) ? value(x, lit) : (vial_value_t){0};
+            const double mag = lv.kind == VIAL_VAL_INT ? (double)lv.i : lv.kind == VIAL_VAL_FLOAT ? lv.f : 0.0;
+            if (mag > 6.2831853 || mag < -6.2831853) {
+                char fix[96];
+                const md_str_t e = vx_text(x, arg);
+                snprintf(fix, sizeof(fix), "%.*s deg", (int)MD_MIN(e.len, 64), e.ptr);
+                vx_diag_fix(x, "W0504", arg, fix, "a number without a unit is in radians, so this is `%s` of %.*s rad; degrees are written %s",
+                    fname, (int)MD_MIN(e.len, 64), e.ptr, fix);
+            }
         }
         no_unit(&t);
         return t;

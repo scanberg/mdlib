@@ -722,6 +722,19 @@ static T call_over_frames(infer_t* x, vial_node_id call, md_str_t name, const ch
             vx_diag_fix(x, "E0204", call, NULL, "`at` takes the frame as frame= or as time=, one of them");
             return err();
         }
+        // A value that is the same in every frame: at() of it is the value. Of a set it is a mistake worth a word, since
+        // rmsd(s, at(s, frame=0)) compares each frame with itself, where at(s.xyz, frame=0) was meant.
+        if (v.stage == VIAL_STAGE_STATIC && !x->frame) {
+            char ex[VIAL_EXCERPT_MAX + 4], fix[VIAL_EXCERPT_MAX + 16];
+            const md_str_t e = vial_excerpt(ex, sizeof(ex), vx_text(x, a[0]));
+            if (v.dtype == VIAL_DT_SET) {
+                snprintf(fix, sizeof(fix), "%.*s.xyz", (int)e.len, e.ptr);
+                vx_diag_fix(x, "W0409", a[0], v.ndim == 0 ? fix : NULL, "a set is the same particles in every frame, so at() of it is the set; "
+                    "its positions at that frame are at(%.*s.xyz, ...)", (int)e.len, e.ptr);
+            } else {
+                vx_diag_fix(x, "W0409", a[0], NULL, "`%.*s` does not change per frame, so at() of it is the value itself", (int)e.len, e.ptr);
+            }
+        }
         // The frame, by its number or the time closest to it, and the time it has: hover shows both
         const vial_sys_t* vs = x->sys;
         const md_str_t run = x->c->run;

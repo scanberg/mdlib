@@ -69,7 +69,7 @@ A script is a Python 3 module: UTF-8 text, `#` comments, indentation for blocks,
 | Statement | Status | Notes |
 | --- | --- | --- |
 | Assignment, tuple unpacking | Supported | A top-level name is bound once (E0305) |
-| `def`, `return`, defaults, keyword arguments, docstrings | Supported | Specialized per call. No recursion (E0802). A `return` outside a def, at top level or in a top-level loop, is E0101, as Python refuses it. A def may be nested in another and read its names; it cannot be returned or stored, but may be passed as an argument, to fold or to another def, and each def passed gives its own specialization. Parameters may be annotated with a kind, which maps a call over arrays; see Mapping a def over arrays |
+| `def`, `return`, defaults, keyword arguments, docstrings | Supported | Specialized per call. No recursion (E0802). A `return` outside a def, at top level or in a top-level loop, is E0101, as Python refuses it. A def may be nested in another and read its names; it cannot be returned or stored, but may be passed to `fold` as its step. Calling a def that came as an argument is not supported yet (E0801). Parameters may be annotated with a kind, which maps a call over arrays; see Mapping a def over arrays |
 | `if`, `elif`, `else` | Supported | At top level the condition must be static (E0403); inside functions it may change per frame. Code that a static condition does not reach, the untaken branch of an if or a ternary and what follows a return taken on a static condition, is parsed and its names checked, but not type-checked. A condition on an array is E0303, which points to `where()`. A ternary `a if c else b` on a frame-stage scalar is allowed anywhere and lowers to `where()` |
 | `for`, `break`, `continue` | Supported | Over a range, an array or a set; over a set, each particle as a one-particle set. A loop is unrolled when compiling, so how many turns it runs must be known then: a range of constants, an array of static extent or a selection, up to 4096 turns; over a per-frame selection it is E0801, and a comprehension or a reduction runs over any number. A name bound before the loop that the body binds again accumulates, at top level too: `t = 0` and `t = t + q` in the body give the sum, and `t` after the loop is the last value. The loop variable, and a name first bound in the body, belong to the loop: at top level they are not published, and do not count for E0305. `break` and `continue` take a static condition (E0403), since every frame runs the same turns |
 | List comprehensions | Supported | They build an array whose first dimension is what they iterate over; a nested comprehension adds a dimension per level. An `if` clause gives a dynamic extent |
@@ -162,7 +162,7 @@ c : float[433][3] Å                                    frame
 
 - `+`, `-`, comparisons and `in` convert compatible units, such as nm and Å, and so do the items of a list, the values a built-in compares or chooses between (`min`, `max`, `clip`, `where`, `filled`, `concatenate`, `linspace`, `arange`), a histogram's `range=`, which is taken in its values' unit, and every length and point a built-in takes, which geometry computes in Å: `within(0.5 nm, of=s)` searches 5 Å, and `fit` of points in nm gives positions in Å. Incompatible units give W0501, and the result's unit becomes unknown, so later steps do not warn again.
 - A bare number, and an array built by zeros, ones or full without unit=, takes the unit the operation expects. That is the other operand's unit in `+`, `-`, comparisons, `min`, `max`, `where` and `clip`, and the parameter's declared unit elsewhere, such as Å for a point, the radius of `within` and the `range` of a histogram. In `*` and `/` it has no unit.
-- Trigonometric functions take angles in any angle unit. `exp`, `log` and the like take values without a unit; anything else gives W0501.
+- Trigonometric functions take angles in any angle unit, and a number without a unit as radians, as Python's do: `sin(pi / 2)` is 1, and degrees are written `sin(90 deg)`. The angles VIAL gives, from `angle`, `dihedral` and `acos`, carry their unit, so `cos(angle(a, b, c))` needs no conversion. A literal past 2π, as `sin(90)`, is W0504. `exp`, `log` and the like take values without a unit; anything else gives W0501.
 - `unitless(x)` drops the unit on purpose, without a warning.
 - A number followed by a unit is a quantity literal: `10 ns`, `0.5 nm`, `90 deg`. The space is optional, `10ns`, and the quantity is one atom, so `t / 2 ps` is `t / (2 ps)` and `-10 ns` is minus ten nanoseconds. It converts like any value with a unit, so `within(0.5 nm, of=protein)` is a radius of 5 Å.
 - The unit is a name from a fixed table, divided by any units written against a slash, `1.5 kJ/mol` or `0.0083145 kJ/mol/K`, or for anything else a string in md_unit's notation, `1.5 'kJ/(mol*nm^2)'`. A string that is not a unit is E0502. A unit name means a unit only right after a number, and Python's grammar gives a number followed by a name no other meaning, so `ps = ...` remains an ordinary variable while `10 ps` is ten picoseconds.
@@ -220,6 +220,9 @@ scaled = dg / 10.0                                       # -> float Å
 mixed = dg + angle(gtp, gdp, cv)                         # warning W0501 -> float ?
 sw    = 1 / (1 + exp((dg - 4.0) / 0.5))                  # warning W0501 -> float ?: exp of a length
 sw2   = 1 / (1 + exp(unitless(dg - 4.0) / 0.5))          # -> float
+s90   = sin(90 deg)                                      # -> 1.0
+srad  = sin(pi / 2)                                      # -> 1.0: a number without a unit is in radians
+sbare = sin(90)                                          # warning W0504 -> float: of 90 rad; 90 deg
 ```
 
 ## Stages
@@ -255,6 +258,8 @@ sm     = smooth(ends, 5)                               # -> float Å, trajectory
 hist   = histogram(ends, axis='frame', bins=32, range=(0.0, 50.0))   # -> float[32], trajectory
 first  = at(ends, frame=0)                             # -> float Å, static: read from frame 0 before the other frames
 drift  = ends - first                                  # -> float Å, frame
+same   = at(ca, frame=0)                               # warning W0409 -> set, static: a set is the same particles in every frame; at(ca.xyz, frame=0)
+m_now  = mean(ends)                                    # warning W0410 -> float Å, frame: ends itself; mean(ends, axis='frame') is over the frames
 dev    = ends - mean_e                                 # -> float Å, trajectory, per frame, pass 2
 near   = residue(within(4.0, of=residue[0]))        # -> set[?], frame: published as a recipe, evaluated per frame
 n_near = len(near)                                     # -> int, frame
@@ -1071,7 +1076,7 @@ Reductions remove dimensions, math works elementwise, and the array functions sa
 | `where(c, a, b)` | a bool array and two values | elementwise choice |
 | `unitless(x)` | any unit | no unit, without a warning |
 | `float(x)`, `int(x)` | any | the same values as float or int, keeping the unit; int truncates toward zero |
-| `pi` | — | 3.1415927, a float: `2 * pi * r`. Angles are degrees, so `sin(90)` needs no pi |
+| `pi` | — | 3.1415927, a float: `2 * pi * r`, and `sin(pi / 2)` is 1 |
 
 ### Arrays
 
@@ -1563,7 +1568,7 @@ Codes are stable: E for errors, W for warnings, R for errors found while evaluat
 | E0316 | An axis the array does not have | axis=2 on float\[433\]\[3\] | axis=1 |
 | E0317 | is on a value that is not static | is compares static values; d changes per frame | == |
 | E0318 | The coordinates of an array of sets whose sizes differ, or what a def mapped over them gives per set | `res_a` holds 433 sets of 4 to 14 particles; their positions do not form one array | `particle(res_a).xyz`, or a def with a `points` parameter |
-| E0319 | An operator or property on a value it does not take | `+` takes numbers; this is str and int | |
+| E0319 | An operator, a property or a call on a value it does not take | `+` takes numbers; this is str and int. `angle` is float here, not a function: line 2 bound the name, which hides the built-in | |
 | E0320 | Structures of an sdf that are not alike, particle by particle | the structures of `sdf` are fitted particle by particle; structure 1 has 10 particles and the first 13 |  |
 | E0321 | Structures with too little in common to pair: mcs, or a kind of an sdf | the two have 13 heavy atoms in common, of 32 and 59; least=0.5 asks for 16 | least=, or poses= |
 | E0401 | A published value, other than a selection, whose shape changes between frames | `d_near` has a different length in each frame | a reduction, or `_d_near` |
@@ -1577,8 +1582,11 @@ Codes are stable: E for errors, W for warnings, R for errors found while evaluat
 | W0406 | More than three passes over the trajectory | pcs2 is pass 4; each pass reads every frame again |  |
 | W0407 | A volume of more than 512³ voxels: sampled coarser | 13,824,000,000 voxels at 4 samples per Å are more than 512³; it is sampled at 0.853 per Å, 512×512×512 | a smaller extent, or fewer samples |
 | W0408 | mcs gave up before it was sure of the largest in common | the search gave up before it was sure: 130 heavy atoms in common is the most it found |  |
+| W0409 | `at()` of a value that is the same in every frame, at the top level | a set is the same particles in every frame, so at() of it is the set; its positions at that frame are at(bb.xyz, ...) | `bb.xyz` |
+| W0410 | A reduction of one value per frame without `axis=`, at the top level: it reduces nothing | `mean` of one value is the value itself: the frame is only reduced when named, mean(d, axis='frame') | `mean(d, axis='frame')` |
 | W0501 | Units that do not match | adds Å to degrees; the result's unit becomes unknown | `unitless(...)` |
 | E0502 | A unit string that md_unit cannot read | `'kJ/mool'` is not a unit |  |
+| W0504 | A literal past 2π without a unit in `sin`, `cos` or `tan` | a number without a unit is in radians, so this is `sin` of 90 rad; degrees are written 90 deg | `90 deg` |
 | E0503 | A unit after the slash of a compound unit that the script also binds as a name | `K` is a unit in `kJ/mol/K`, and a name here | `(1.0 kJ/mol)/K` divides by the name, `1.0 'kJ/mol/K'` is the unit |
 | W0601 | A selector that matches nothing in its scope, or a particle name no particle has; set algebra such as a and b never warns | `residue(id=250)` is not among this group's 241 particles | `residue('GTP')` for `residue['GTP']` |
 | W0602 | `particle(resid=...)` with an id in several chains | `resid=501` matches chains A and B; the merge would hide it | `chain='A'` |
@@ -1591,7 +1599,7 @@ Codes are stable: E for errors, W for warnings, R for errors found while evaluat
 | W0611 | Contacts by bond separation in a system without bonds, which leaves nothing out | the system has no bonds, so bond\_separation leaves nothing out: neighbours along a chain are in contact | `bond_separation=0` |
 | W0612 | `bond()[i]`, the covalent bonds numbered among themselves, where the system's bond i is `bond[i]` | bond() is the covalent bonds, numbered among themselves; the system's bond 4 is bond[4] | `bond[4]`, or `bond(kind='covalent')[4]` |
 | E0701 | A v1 spelling | `residue(1:4)` is v1; positions are subscripts | `residue[0:4]` |
-| E0801 | A construct not supported yet | `while` is not supported yet |  |
+| E0801 | A construct not supported yet | `while` is not supported yet; calling a def that came as an argument is not supported yet |  |
 | E0802 | Recursion | `walk` calls itself |  |
 | E0803 | A construct never supported | classes are not part of VIAL |  |
 | R0101 | A position outside a dynamic extent | frame 12: position 5 is outside `[4]` |  |
@@ -1622,6 +1630,7 @@ m = smiles("O=P(O)(O)O")
 x = spread(count(m), m)                                 # error E0306: the phosphates of GTP share bridging oxygens
 n = rmsd(particle(name='CA', resid=1..4, chain='A'), particle(name='CB', resid=1..4, chain='A'))   # warning W0605: particle 0: CA against CB
 residue = 5                                           # warning W0201: last, so the lines above still see the selector
+r5 = residue(id=5)                                    # error E0319: residue is int here, not a function; the line above bound the name
 ```
 
 ```python

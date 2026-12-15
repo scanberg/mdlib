@@ -56,6 +56,19 @@ static void diag_fix(infer_t* x, const char code[6], vial_node_id at, const char
         const vial_node_id p = provenance(x, at);
         if (p) span = x->c->tree->nodes[p].span;
         else { span = x->c->tree->nodes[x->frame->site].span; fix = NULL; }
+        // It names the prelude's function the script called, since the message may speak of what that calls
+        const vx_frame_t* f = x->frame;
+        while (f->parent && f->parent->prelude) f = f->parent;
+        const vial_node_id dn = f->t && f->def ? vial_child(f->t, f->def, 0) : 0;
+        if (dn) {
+            const md_vial_span_t ns = f->t->nodes[dn].span;
+            const int nl = (int)(ns.end - ns.beg);
+            const char* np = x->c->prelude_src.ptr + ns.beg;
+            char pre[400];
+            if (nl > 0 && nl < 64 && np[0] != '_' && strncmp(buf, np, (size_t)nl) != 0 && snprintf(pre, sizeof(pre), "%.*s: %s", nl, np, buf) < (int)sizeof(pre)) {
+                memcpy(buf, pre, strlen(pre) + 1);
+            }
+        }
     }
     if (vial_diag_at(x->diags, span.beg)) {
         const size_t n = md_array_size(x->diags->items);
@@ -603,6 +616,8 @@ static T infer_binary(infer_t* x, vial_node_id id) {
     if (!is_number(&a) || !is_number(&b) || (bits && (is_float(a.dtype) || is_float(b.dtype)))) {
         if (a.dtype == VIAL_DT_SET && b.dtype == VIAL_DT_SET && (op == VIAL_OP_AMP || op == VIAL_OP_PIPE)) {
             diag_fix(x, "E0319", id, op == VIAL_OP_AMP ? "and" : "or", "sets combine with `and`, `or` and `not`, not `%s`", vial_op_str((vial_op_t)op));
+        } else if (a.dtype == VIAL_DT_SET && b.dtype == VIAL_DT_SET && op == VIAL_OP_MINUS) {
+            diag_fix(x, "E0319", id, "and not", "sets combine with `and`, `or` and `not`, not `-`: what is in one and not the other is `a and not b`");
         } else {
             diag(x, "E0319", id, "`%s` takes %s; this is %s and %s", vial_op_str((vial_op_t)op), bits ? "ints" : "numbers",
                 dtype_word(&a), dtype_word(&b));
@@ -1513,6 +1528,41 @@ static T infer_attr(infer_t* x, vial_node_id id) {
     return err();
 }
 
+// A call of what is no function: a name bound to a value, a value that is no def, or a def that came as an argument.
+// Without this the call has no type and what is built on it gives no diagnostic, so its line would vanish in silence.
+static void not_callable(infer_t* x, vial_node_id call, vial_node_id callee) {
+    if (!callee) return;
+    if (kind_of(x, callee) != VIAL_N_NAME) {
+        const T c = infer(x, callee);
+        if (!vial_type_is_error(&c)) diag(x, "E0319", call, "a call takes a function by its name; this is %s", dtype_word(&c));
+        return;
+    }
+    const vial_symbol_t* sym = vial_names_symbol(x->n, callee);
+    if (!sym) return;       // not defined: E0201
+    const md_str_t name = text(x, callee);
+    if (sym->kind == VIAL_SYM_BUILTIN) {
+        if (sym->builtin && (sym->builtin->flags & VIAL_BUILTIN_FUNC)) return;      // a built-in the check does not type yet
+        diag(x, "E0319", call, "`%.*s` is %s, not a function", (int)name.len, name.ptr,
+            sym->builtin && (sym->builtin->flags & VIAL_BUILTIN_KIND) ? "a kind, for a parameter's annotation" : "a value");
+        return;
+    }
+    if (sym->kind == VIAL_SYM_DEF || sym->kind == VIAL_SYM_PRELUDE) return;
+    const T c = infer(x, callee);
+    if (vial_type_is_error(&c)) return;
+    if (c.dtype == VIAL_DT_DEF) {
+        diag(x, "E0801", call, "calling a def that came as an argument is not supported yet; `fold` takes one as its step");
+        return;
+    }
+    // A name that hides a built-in function: say where it was bound
+    const vial_builtin_t* b = vial_builtin_find(name);
+    if (b && (b->flags & VIAL_BUILTIN_FUNC) && sym->node && !sym->in_prelude && x->t == x->c->tree) {
+        diag(x, "E0319", call, "`%.*s` is %s here, not a function: line %u bound the name, which hides the built-in", (int)name.len, name.ptr,
+            dtype_word(&c), vial_line_of(x->diags, x->t->nodes[sym->node].span.beg));
+        return;
+    }
+    diag(x, "E0319", call, "`%.*s` is %s, not a function", (int)name.len, name.ptr, dtype_word(&c));
+}
+
 static T infer_uncached(infer_t* x, vial_node_id id) {
     switch (kind_of(x, id)) {
     case VIAL_N_INT: {
@@ -1583,6 +1633,7 @@ static T infer_uncached(infer_t* x, vial_node_id id) {
                 if (d && kind_of(x, d) == VIAL_N_DEF) return vx_call_def(x, id, x->t, x->n, x->src, x->t == x->c->prelude, d);
             }
         }
+        not_callable(x, id, callee);
     }
     // fallthrough
     default:
