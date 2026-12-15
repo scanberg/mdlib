@@ -178,6 +178,9 @@ enum {
 #define SM_SPL_AXIS   8u
 #define SM_CAP_SIDE   16u
 #define SM_TRI_NORMAL 32u
+#define SM_PK_WORDS   64u     /* packed positions (md_render_points_t.packed): their words, their blocks' boxes */
+#define SM_PK_BOX     128u
+#define SM_PK_VBOX    256u    /* packed velocities' boxes */
 
 typedef struct gpu_batch_t {
     uint32_t      kind, count, instance_count, flags;
@@ -2092,9 +2095,10 @@ static void set_fields(gpu_batch_t* g, const md_render_batch_t* b, md_gpu_addr_t
     g->set_mask  = 0;
     if (batch_sets(b) < 2 || !coord_set || !set_delta) { g->kind &= ~KIND_COORD_SETS; return; }
     const md_gpu_addr_t lo = b->coord_set_base[0], hi = lo + b->coord_set_bytes;
-    const md_gpu_addr_t f[6] = { g->position, g->velocity, g->radius, g->spl_axis, g->cap_side, g->tri_normal };
-    const uint32_t bit[6] = { SM_POSITION, SM_VELOCITY, SM_RADIUS, SM_SPL_AXIS, SM_CAP_SIDE, SM_TRI_NORMAL };
-    for (int k = 0; k < 6; ++k) if (f[k] && f[k] >= lo && f[k] < hi) g->set_mask |= bit[k];
+    /* (the packed copy's too: without, a batch of packed points drew set 0, its template, for every instance) */
+    const md_gpu_addr_t f[9] = { g->position, g->velocity, g->radius, g->spl_axis, g->cap_side, g->tri_normal, g->pk_words, g->pk_box, g->pk_vbox };
+    const uint32_t bit[9] = { SM_POSITION, SM_VELOCITY, SM_RADIUS, SM_SPL_AXIS, SM_CAP_SIDE, SM_TRI_NORMAL, SM_PK_WORDS, SM_PK_BOX, SM_PK_VBOX };
+    for (int k = 0; k < 9; ++k) if (f[k] && f[k] >= lo && f[k] < hi) g->set_mask |= bit[k];
     g->set_count = batch_sets(b);
     g->coord_set = coord_set;
     g->set_delta = set_delta;

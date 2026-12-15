@@ -7296,6 +7296,52 @@ UTEST(render, coord_sets_per_instance) {
     f_close(&fx);
 }
 
+/* As coord_sets_per_instance, of packed points (md_render_points_t.packed): each set its own words and boxes. The
+   packed copy's fields were not of the set's (set_fields): every instance drew set 0's points */
+UTEST(render, coord_sets_packed) {
+    fix_t fx;
+    if (!f_open(&fx)) UTEST_SKIP(f_skip_reason());
+    const uint32_t W = 64, H = 16;
+    cam_t c = { .ortho = true, .half_h = 1.0f, .aspect = 4.0f, .n = 0.0f, .far_ = 100.0f };
+    /* a set: two words (q = 0 and 2 along x), padding, its one block's box (min corner, step 1) */
+    typedef struct { uint32_t words[4]; float box[4]; } set_t;
+    const set_t set0 = { { 0u, 2u, 0u, 0u }, { -3, 0, -10, 1 } };
+    const set_t set1 = { { 0u, 2u, 0u, 0u }, {  1, 0, -10, 1 } };
+    uint32_t colors[4] = { 0xFF0000FFu, 0xFF00FF00u, 0xFFFF0000u, 0xFF808080u };
+    uint32_t offs[2] = { 0, 2 };
+    uint32_t sets[2] = { 0, 1 };
+    md_gpu_addr_t base[2] = { f_buf(&fx, &set0, sizeof(set0)), f_buf(&fx, &set1, sizeof(set1)) };
+    md_render_batch_t b = {0};
+    b.key = 1; b.kind = MD_RENDER_SPHERES; b.count = 2; b.points.count = 2;
+    b.points.position = base[0];
+    b.points.packed.words = base[0];
+    b.points.packed.box = base[0] + 16u;
+    b.points.packed.split[0] = b.points.packed.split[1] = UINT32_MAX;
+    b.points.attr_count = 4;
+    b.points.color.data = f_buf(&fx, colors, sizeof(colors));
+    b.style.spheres.radius_add = 0.5f;
+    float xf[32] = { 1,0,0,0, 0,1,0,0, 0,0,1,0, 0,0,0,1,   1,0,0,0, 0,1,0,0, 0,0,1,0, 0,0,0,1 };
+    b.transform = xf;
+    b.transform_count = 2;
+    b.attr_offset = f_buf(&fx, offs, sizeof(offs));
+    b.coord_set = sets;
+    b.coord_set_base = base;
+    b.coord_set_count = 2;
+    b.coord_set_bytes = sizeof(set_t);
+    md_render_frame_t f = frame_of(W, H, make_camera(&c), &b, 1);
+    uint32_t* col = malloc(W * H * 4);
+    #define AT(wx) col[(H / 2) * W + (uint32_t)(((wx) / 4.0 * 0.5 + 0.5) * W)]
+    ASSERT_TRUE(md_render_view_draw(fx.gfx, fx.view, &f, NULL));
+    ASSERT_TRUE(f_read(&fx, md_render_view_targets(fx.view).color, col, W * H * 4));
+    EXPECT_TRUE(near_rgba(colors[0], AT(-3.0)));
+    EXPECT_TRUE(near_rgba(colors[1], AT(-1.0)));
+    EXPECT_TRUE(near_rgba(colors[2], AT(1.0)));
+    EXPECT_TRUE(near_rgba(colors[3], AT(3.0)));
+    #undef AT
+    free(col);
+    f_close(&fx);
+}
+
 UTEST(render, color_modes) {
     fix_t fx;
     if (!f_open(&fx)) UTEST_SKIP(f_skip_reason());

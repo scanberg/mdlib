@@ -312,6 +312,7 @@ static const uint COPY_NONE = 0u, COPY_COPIES = 1u, COPY_TRANSFORMS = 2u;
 // own (bbox + 16 each): copy c its instances [64 c, 64 c + 64)
 static const uint COPY_GROUPS = 3u;
 static const uint SM_POSITION = 1u, SM_VELOCITY = 2u, SM_RADIUS = 4u, SM_SPL_AXIS = 8u, SM_CAP_SIDE = 16u, SM_TRI_NORMAL = 32u;
+static const uint SM_PK_WORDS = 64u, SM_PK_BOX = 128u, SM_PK_VBOX = 256u;     // the packed copy's (md_render_points_t.packed)
 
 // A field moved by a coordinate set's delta, in 16-byte units, negative where the set lies before set 0. On the address
 // as an integer, not as an index on the pointer (p + d * 4): NVIDIA's compiler (610.60, RTX 3080) takes a pointer's
@@ -402,6 +403,9 @@ struct Batch {
     property uint* id_visible1 { get { return p->id_visible1; } }
     property float cap_end { get { return p->cap_end; } }
     property float cap_px { get { return p->cap_px; } }
+    property uint* pk_words { get { return (ATTR_OFFSETS & 1u) != 0u && (sm_ & SM_PK_WORDS) != 0u ? set_moved(p->pk_words, sd_) : p->pk_words; } }
+    property uint* pk_box { get { return (ATTR_OFFSETS & 1u) != 0u && (sm_ & SM_PK_BOX) != 0u ? set_moved(p->pk_box, sd_) : p->pk_box; } }
+    property uint* pk_vbox { get { return (ATTR_OFFSETS & 1u) != 0u && (sm_ & SM_PK_VBOX) != 0u ? set_moved(p->pk_vbox, sd_) : p->pk_vbox; } }
     property uint* tri_normal { get { return (ATTR_OFFSETS & 1u) != 0u && (sm_ & SM_TRI_NORMAL) != 0u ? set_moved(p->tri_normal, sd_) : p->tri_normal; } }
     property uint tri_nstride { get { return p->tri_nstride; } }
     property uint group { get { return p->group; } }
@@ -754,8 +758,8 @@ uint pk_block_of(BatchData* d, uint i) {
 float3 load_pos(Batch b, uint i) {
     if (b.p->pk_on != 0u) {                         // 10 bits an axis in its block's box (md_render_points_t.packed)
         BatchData* d = b.p;
-        uint w = d->pk_words[i];
-        float4 bx = loadAligned<16>((float4*)d->pk_box + pk_block_of(d, i));
+        uint w = b.pk_words[i];                     // (of the instance's coordinate set)
+        float4 bx = loadAligned<16>((float4*)b.pk_box + pk_block_of(d, i));
         return bx.xyz + float3(float(w & 1023u), float((w >> 10u) & 1023u), float((w >> 20u) & 1023u)) * bx.w;
     }
     uint* p = b.position + i * (b.stride >> 2);
@@ -767,7 +771,7 @@ float3 load_vel(Batch b, uint i) {
     uint* p = b.velocity + gated(b, F_VELOCITY, i) * (b.vel_stride >> 2);
     if ((b.p->pk_on & 2u) != 0u) {                  // packed (md_render_points_t.packed.vel_box)
         uint w = p[0];
-        float4 bx = loadAligned<16>((float4*)b.p->pk_vbox + pk_block_of(b.p, i));
+        float4 bx = loadAligned<16>((float4*)b.pk_vbox + pk_block_of(b.p, i));
         return bx.xyz + float3(float(w & 1023u), float((w >> 10u) & 1023u), float((w >> 20u) & 1023u)) * bx.w;
     }
     uint w0 = p[0];
