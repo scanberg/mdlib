@@ -359,15 +359,85 @@ md_float3x3_t md_float3x3_cross_covariance_matrix_float4(const md_float4_t* cons
     };
 }
 
-md_float3x3_t md_float3x3_extract_rotation(md_float3x3_t M) {
-    md_float3x3_svd_t svd = md_float3x3_svd(M);
+// The eigenvector of the largest eigenvalue of a symmetric 4 x 4 matrix, by cyclic Jacobi rotations in double precision.
+// Jacobi is slow for large matrices and the most accurate there is for a small one: it converges to the eigenvectors of
+// a matrix whose eigenvalues differ by many orders of magnitude, which is what an elongated molecule's covariance is.
+static void sym4_largest_eigenvector(double a[4][4], double out[4]) {
+    double v[4][4] = {{1, 0, 0, 0}, {0, 1, 0, 0}, {0, 0, 1, 0}, {0, 0, 0, 1}};
+    for (int sweep = 0; sweep < 32; ++sweep) {
+        double off = 0.0, diag = 0.0;
+        for (int i = 0; i < 4; ++i) {
+            diag += a[i][i] * a[i][i];
+            for (int j = i + 1; j < 4; ++j) off += a[i][j] * a[i][j];
+        }
+        if (off <= 1.0e-30 * diag || off == 0.0) break;
+        for (int p = 0; p < 3; ++p) {
+            for (int q = p + 1; q < 4; ++q) {
+                if (a[p][q] == 0.0) continue;
+                const double theta = (a[q][q] - a[p][p]) / (2.0 * a[p][q]);
+                const double t = (theta >= 0.0 ? 1.0 : -1.0) / (fabs(theta) + sqrt(theta * theta + 1.0));
+                const double c = 1.0 / sqrt(t * t + 1.0);
+                const double s = t * c;
+                for (int k = 0; k < 4; ++k) {       // columns p and q
+                    const double akp = a[k][p], akq = a[k][q];
+                    a[k][p] = c * akp - s * akq;
+                    a[k][q] = s * akp + c * akq;
+                }
+                for (int k = 0; k < 4; ++k) {       // rows p and q
+                    const double apk = a[p][k], aqk = a[q][k];
+                    a[p][k] = c * apk - s * aqk;
+                    a[q][k] = s * apk + c * aqk;
+                }
+                for (int k = 0; k < 4; ++k) {
+                    const double vkp = v[k][p], vkq = v[k][q];
+                    v[k][p] = c * vkp - s * vkq;
+                    v[k][q] = s * vkp + c * vkq;
+                }
+            }
+        }
+    }
+    int best = 0;
+    for (int i = 1; i < 4; ++i) if (a[i][i] > a[best][best]) best = i;
+    for (int k = 0; k < 4; ++k) out[k] = v[k][best];
+}
 
-    md_float3x3_t Ut = md_float3x3_transpose(svd.U);
-    float  d  = md_float3x3_determinant(md_float3x3_mul(svd.V, Ut));
-    float  s  = md_f32_sign(d);
-    md_float3x3_t D  = {1.0f, 0.0f, 0.0f, 0.0f, 1.0f, 0.0f, 0.0f, 0.0f, s};
-    md_float3x3_t R  = md_float3x3_mul(md_float3x3_mul(svd.V, D), Ut);
-    return R;
+// The rotation R that maximizes tr(R M): for M the cross covariance of two sets of points, sum of q p^T, the one that
+// takes the points q onto the points p with the least squared deviation, and for any M the rotation of its polar
+// decomposition, V D U^T of its singular value decomposition U S V^T, with D keeping it a proper rotation.
+//
+// Found as Horn's quaternion (Closed-form solution of absolute orientation using unit quaternions, 1987): the
+// eigenvector of the largest eigenvalue of a symmetric 4 x 4 matrix built from M, computed in double precision. It was
+// once taken from a singular value decomposition in single precision (svd3), which is fast and good to three or four
+// digits: a set of points superposed on itself came back up to 0.15 A off where its covariance was far from isotropic,
+// as a stretched peptide's is.
+md_float3x3_t md_float3x3_extract_rotation(md_float3x3_t M) {
+    // S[a][b] = sum of q_a p_b, the element of M in row a and column b
+    double S[3][3];
+    for (int a = 0; a < 3; ++a) {
+        for (int b = 0; b < 3; ++b) S[a][b] = (double)M.elem[b][a];
+    }
+    double N[4][4] = {
+        {S[0][0] + S[1][1] + S[2][2], S[1][2] - S[2][1],           S[2][0] - S[0][2],           S[0][1] - S[1][0]},
+        {S[1][2] - S[2][1],           S[0][0] - S[1][1] - S[2][2], S[0][1] + S[1][0],           S[2][0] + S[0][2]},
+        {S[2][0] - S[0][2],           S[0][1] + S[1][0],          -S[0][0] + S[1][1] - S[2][2], S[1][2] + S[2][1]},
+        {S[0][1] - S[1][0],           S[2][0] + S[0][2],           S[1][2] + S[2][1],          -S[0][0] - S[1][1] + S[2][2]},
+    };
+    double q[4];
+    sym4_largest_eigenvector(N, q);
+    const double len = sqrt(q[0] * q[0] + q[1] * q[1] + q[2] * q[2] + q[3] * q[3]);
+    if (!(len > 0.0) || !isfinite(len)) return md_float3x3_ident();
+    const double w = q[0] / len, x = q[1] / len, y = q[2] / len, z = q[3] / len;
+    // R[row][col], stored by columns
+    const double R[3][3] = {
+        {w * w + x * x - y * y - z * z, 2.0 * (x * y - w * z),         2.0 * (x * z + w * y)},
+        {2.0 * (x * y + w * z),         w * w - x * x + y * y - z * z, 2.0 * (y * z - w * x)},
+        {2.0 * (x * z - w * y),         2.0 * (y * z + w * x),         w * w - x * x - y * y + z * z},
+    };
+    md_float3x3_t out;
+    for (int c = 0; c < 3; ++c) {
+        for (int r = 0; r < 3; ++r) out.elem[c][r] = (float)R[r][c];
+    }
+    return out;
 }
 
 md_float3x3_t md_float3x3_orthonormalize(md_float3x3_t M) {
