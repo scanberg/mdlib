@@ -303,9 +303,9 @@ struct BatchData {
     float   res_px;             // its instances so many pixels across residency candidates (cull_roots), 0 none
     uint    attr_span;          // with attr_offset: an instance's attributes past its offset, at most (0: not known)
     uint    res_cost;           // an instance's cost against the residency's budget (resident_cost, or the count)
+    uint    res_first;          // its instances before it never candidates (resident_first)
     uint    _pad0;              // (864 bytes: a multiple of 16, as C and Metal round it; SPIR-V rounds to 8, and the
     uint    _pad1;              // table's records after the first would be read askew otherwise)
-    uint    _pad2;
 };
 static const uint COPY_NONE = 0u, COPY_COPIES = 1u, COPY_TRANSFORMS = 2u;
 // COPY_GROUPS: no copies, its instances in groups of mols_per_copy (64) each culled whole as a copy, by a bound of its
@@ -4468,7 +4468,7 @@ void cull_roots(uint3 tid : SV_DispatchThreadID, uint gi : SV_GroupIndex) {
                 // occluded too: what is chosen then depends on the frustum and the sizes alone, not on an occlusion
                 // test that flickers at its edge as the jitter moves the pyramid (the residents would come and go
                 // with the camera still)
-                if (a.mode == 2u && (fate == FATE_SHOWN || (fate == FATE_OCCLUDED && b.si_ != 0u)) && b.p->res_px > 0.0 && L.res != nullptr) {
+                if (a.mode == 2u && (fate == FATE_SHOWN || (fate == FATE_OCCLUDED && b.si_ != 0u)) && b.p->res_px > 0.0 && inst >= b.p->res_first && L.res != nullptr) {
                     float gw = length(float3(v.proj0.w, v.proj1.w, v.proj2.w));
                     float wn = w_clip(v, cs.c) - cs.r * gw;
                     float px = wn > 0.0 ? 2.0 * cs.r / pixel_size(v, wn) : 1.0e6;
@@ -4486,7 +4486,7 @@ void cull_roots(uint3 tid : SV_DispatchThreadID, uint gi : SV_GroupIndex) {
             }
             // (a resident whose set is not bounded yet, new: a candidate still, chosen as it was, not dropped for the
             // raster its bounds are made in)
-            if (a.mode == 2u && !(lo.x <= hi.x) && b.si_ != 0u && b.p->res_px > 0.0 && L.res != nullptr) {
+            if (a.mode == 2u && !(lo.x <= hi.x) && b.si_ != 0u && b.p->res_px > 0.0 && inst >= b.p->res_first && L.res != nullptr) {
                 uint bin = 63u;
                 ((Atomic<uint>*)(L.res + 4u + bin))->add(b.p->res_cost);
                 ((Atomic<uint>*)(L.res + 68u + bin))->add(1u);

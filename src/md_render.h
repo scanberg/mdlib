@@ -810,6 +810,9 @@ typedef struct md_render_batch_t {
        Of batches over the same instances (a molecule's representations, its
        levels of detail) give one resident_px, the rest 0, or each counts. */
     uint32_t           resident_cost;
+    /* Its instances before this one never candidates: drawn as themselves
+       already (a template's own molecule, its coordinate set 0). */
+    uint32_t           resident_first;
     /* With attr_offset: the attributes instance i reads, at most: attr_first
        + attr_offset[i] and attr_span after (a template's atoms, attr_first its
        first), so that the view tells the instances with marks from those

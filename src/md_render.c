@@ -254,7 +254,8 @@ typedef struct gpu_batch_t {
     float         res_px;             /* md_render_batch_t.resident_px: its instances so many pixels across candidates */
     uint32_t      attr_span;      /* md_render_batch_t.attr_span */
     uint32_t      res_cost;       /* md_render_batch_t.resident_cost, or its count */
-    uint32_t      _pad[3];
+    uint32_t      res_first;      /* md_render_batch_t.resident_first */
+    uint32_t      _pad[2];
 } gpu_batch_t;                    /* (a multiple of 16: the shader's records are as far apart on every backend) */
 _Static_assert(sizeof(gpu_batch_t) == 864, "Batch mirror");
 
@@ -2340,6 +2341,7 @@ static bool upload_tables(md_gpu_stream_t s, md_render_view_t v, const md_render
         }
         g->res_px = b->resident_px > 0.0f ? b->resident_px : 0.0f;
         g->res_cost = b->resident_cost ? b->resident_cost : b->count;
+        g->res_first = b->resident_first;
         g->attr_span  = b->attr_offset ? b->attr_span : 0u;
         g->attr_first = b->attr_offset ? b->attr_first : 0u;
         /* its instances (one without transforms): culled whole first (cull_roots), their fates read by its clusters */
