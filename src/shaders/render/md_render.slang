@@ -4325,6 +4325,13 @@ void refit_roots(uint3 gid : SV_GroupID, uint gi : SV_GroupIndex) {
 // elements fit the budget and count res_cap, and the candidates of it or larger chosen
 static const uint RES_HEAD = 132u;
 groupshared uint res_sum;          // cull_roots mode 3: the chosen's elements
+groupshared uint res_try;          // and of a threshold's (the bin under the cut)
+// A candidate's place in the bin under the cut: a hash of its batch's slot and instance (lowbias32)
+uint res_hash(uint2 si) {
+    uint x = si.x * 0x9E3779B9u ^ si.y;
+    x ^= x >> 16; x *= 0x7FEB352Du; x ^= x >> 15; x *= 0x846CA68Bu; x ^= x >> 16;
+    return x;
+}
 uint res_bin(float px) { return uint(clamp((log2(max(px, 1.0)) - 1.0) * 6.0, 0.0, 63.0)); }
 
 // The roots' cull, a thread an instance. Mode 1 (phase 1 without occlusion): every instance, its fate against the
@@ -4370,19 +4377,44 @@ void cull_roots(uint3 tid : SV_DispatchThreadID, uint gi : SV_GroupIndex) {
             chos[at] = c.xy;
         }
         // and of the bin under the cut, as many as the budget leaves: the residents first (no flicker), then the rest
-        // in any order (a bin of large units, over the budget alone: some chosen, not none)
+        // (a bin of large units, over the budget alone: some chosen, not none), each in the order of a hash of the
+        // instance, the same every raster: those under a threshold, the largest that fits (a binary search over it).
+        // Not in the order the threads come: of a bin of more residents than fit, another few each raster (with the
+        // camera still)
         if (cut == 0u) return;
         for (uint pass = 0u; pass < 2u; ++pass) {
             GroupMemoryBarrierWithGroupSync();
+            uint left = L.res_budget - min(res_sum, L.res_budget);
+            uint X = 0u;                    // those of a hash under X chosen
+            for (int bit = 31; bit >= -1; --bit) {
+                // bit -1: every one (X past the hashes' range) if they all fit
+                uint T = bit >= 0 ? X | (1u << uint(bit)) : 0xFFFFFFFFu;
+                if (gi == 0u) res_try = 0u;
+                GroupMemoryBarrierWithGroupSync();
+                uint part = 0u;
+                for (uint j = gi; j < nc; j += 64u) {
+                    uint4 c = cand[j];
+                    if (res_bin(asfloat(c.z)) != cut - 1u || ((c.w >> 31) == 0u) == (pass == 0u)) continue;
+                    uint h = res_hash(c.xy);
+                    if (bit >= 0 ? h < T : true) part = min(part + (c.w & 0x7FFFFFFFu), 0x7FFFFFFFu);
+                }
+                InterlockedAdd(res_try, part);
+                GroupMemoryBarrierWithGroupSync();
+                bool fits = res_try <= left && res_try < 0x80000000u;
+                GroupMemoryBarrierWithGroupSync();
+                if (bit >= 0 && fits) X = T;
+                if (bit < 0 && fits) X = 0xFFFFFFFFu, left = 0xFFFFFFFFu;     // (all: the hash's last value too)
+            }
+            uint sum = 0u;
             for (uint j = gi; j < nc; j += 64u) {
                 uint4 c = cand[j];
                 if (res_bin(asfloat(c.z)) != cut - 1u || ((c.w >> 31) == 0u) == (pass == 0u)) continue;
-                uint e = c.w & 0x7FFFFFFFu, old;
-                InterlockedAdd(res_sum, e, old);
-                if (old + e > L.res_budget || old + e < old) continue;
+                if (!(res_hash(c.xy) < X || left == 0xFFFFFFFFu)) continue;
+                sum += c.w & 0x7FFFFFFFu;
                 uint at = ((Atomic<uint>*)(rs + 1u))->add(1u);
                 chos[at] = c.xy;
             }
+            InterlockedAdd(res_sum, sum);
         }
         return;
     }
@@ -4425,8 +4457,11 @@ void cull_roots(uint3 tid : SV_DispatchThreadID, uint gi : SV_GroupIndex) {
                 Bounds bd = box_bounds(v, cs);
                 fate = bd.outside ? FATE_OUTSIDE : (a.mode == 2u && !bd.near_clip && hiz_occluded(v, MD_ARGS.hiz, bd)) ? FATE_OCCLUDED : FATE_SHOWN;
                 // a residency candidate: seen, at least res_px across where nearest (a resident, of its own set,
-                // favoured by 1.25: no flicker between the two), its elements into its size's bin
-                if (a.mode == 2u && fate == FATE_SHOWN && b.p->res_px > 0.0 && L.res != nullptr) {
+                // favoured by 1.25: no flicker between the two), its elements into its size's bin. A resident
+                // occluded too: what is chosen then depends on the frustum and the sizes alone, not on an occlusion
+                // test that flickers at its edge as the jitter moves the pyramid (the residents would come and go
+                // with the camera still)
+                if (a.mode == 2u && (fate == FATE_SHOWN || (fate == FATE_OCCLUDED && b.si_ != 0u)) && b.p->res_px > 0.0 && L.res != nullptr) {
                     float gw = length(float3(v.proj0.w, v.proj1.w, v.proj2.w));
                     float wn = w_clip(v, cs.c) - cs.r * gw;
                     float px = wn > 0.0 ? 2.0 * cs.r / pixel_size(v, wn) : 1.0e6;

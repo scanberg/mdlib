@@ -798,7 +798,8 @@ typedef struct md_render_batch_t {
     md_render_fade_t   fade;
 
     /* Residency (md_render_view_residents): an instance of this batch seen at
-       least resident_px pixels across is a candidate to be drawn as
+       least resident_px pixels across (a resident: in the frustum, occluded
+       or not) is a candidate to be drawn as
        itself, the view choosing among them up to its budget
        (md_render_view_set_resident_budget), the largest on screen first, an
        instance drawn from a coordinate set of its own (its batch's set_of not
@@ -1056,7 +1057,9 @@ bool md_render_view_stats(md_render_view_t view, md_render_stats_t* out_stats);
 /* The resident set the view chose (the consumer's: it sees what is on screen), for the caller to supply (the
    instances' own coordinate sets): of the candidates of a raster (md_render_batch_t.resident_px), the largest on
    screen whose elements (count a batch's instance) fit the budget, by size classes (a sixth of an octave): the
-   last one in part, its residents first (a class of large instances over the budget alone: some, not none).
+   last one in part, its residents first, each in an order of its own the same every raster (a class of large
+   instances over the budget alone: some, not none; the same ones while nothing moves). A resident occluded is a
+   candidate still: the choice is of the frustum and the sizes, not of an occlusion test that flickers at its edge.
    Asynchronous as md_render_view_stats: the latest
    raster complete since the last call, a frame or two late; false if none. At most cap entries written; *out_count
    those chosen (past cap: the list's own cap, MD_RENDER_RESIDENT_CAP, in the order found). */
