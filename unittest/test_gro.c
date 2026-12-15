@@ -4,6 +4,7 @@
 
 #include <md_gro.h>
 #include <md_system.h>
+#include <md_infer.h>
 #include <core/md_allocator.h>
 #include <core/md_file.h>
 #include <core/md_array.h>
@@ -361,4 +362,27 @@ UTEST(gro, blocks_and_pieces) {
 
     remove(path);
     md_vm_arena_destroy(alloc);
+}
+
+// Bentopy writes a molecule as one residue whose atoms all carry one name, no element's (aerosol's peptides: "PEP2").
+// Their elements from their geometry (md_system_infer_unnamed_elements): no phosphorus from the name, which bonded
+// every atom to its neighbours' neighbours. The ions, one atom named as its residue, keep theirs.
+UTEST(gro, unnamed_atoms_elements_from_geometry) {
+    md_allocator_i* alloc = md_arena_allocator_create(md_get_heap_allocator(), MD_MEGABYTES(4));
+    md_system_t sys = { .alloc = alloc };
+    md_system_state_t st = { .alloc = alloc };
+    ASSERT_TRUE(md_gro_system_init_from_file(&sys, &st, MD_STR_LIT(MD_UNITTEST_DATA_DIR "/bentopy_unnamed.gro"), NULL));
+    ASSERT_EQ(402, (int)sys.atom.count);
+    size_t num[128] = {0};
+    for (size_t i = 0; i < 400; ++i) num[MD_MIN(md_atom_atomic_number(&sys.atom, i), 127)]++;
+    EXPECT_EQ(400, (int)(num[1] + num[6] + num[8]));
+    EXPECT_GT(num[1], 120);     // (a protein: about half hydrogen)
+    EXPECT_GT(num[6], 120);
+    EXPECT_GT(num[8], 5);
+    EXPECT_EQ(19, (int)md_atom_atomic_number(&sys.atom, 400));     // POT
+    ASSERT_TRUE(md_system_infer(&sys, &st, NULL));
+    EXPECT_LT(sys.bond.count, 440);     // about one an atom (the name's phosphorus: 2.3)
+    EXPECT_GT(sys.bond.count, 360);
+    md_system_free(&sys);
+    md_arena_allocator_destroy(alloc);
 }
