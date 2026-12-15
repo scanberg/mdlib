@@ -1993,12 +1993,12 @@ void vx_frame_return(infer_t* x, vial_node_id at, const T* t) {
     f->result = m;
 }
 
-// What a top-level name publishes must keep its shape from frame to frame (E0401), selections apart, and should not
-// take more than 64 MB over the run (W0404)
+// What a top-level name publishes keeps its shape from frame to frame, selections apart: one that does not is not
+// published, and says so (W0401). And it should not take more than 64 MB over the run (W0404).
 static void check_published(infer_t* x, vial_node_id target, const T* t) {
     if (x->frame || kind_of(x, target) != VIAL_N_NAME || vial_type_is_error(t)) return;
     const md_str_t name = text(x, target);
-    if (!vial_types_published(x->out, name)) return;
+    if (!vial_types_published(name, NULL)) return;
     const bool publishable = t->dtype == VIAL_DT_BOOL || t->dtype == VIAL_DT_INT || t->dtype == VIAL_DT_FLOAT ||
                              t->dtype == VIAL_DT_FLOAT64 || t->dtype == VIAL_DT_SET;
     if (!publishable || t->dtype == VIAL_DT_SET) return;
@@ -2011,8 +2011,8 @@ static void check_published(infer_t* x, vial_node_id target, const T* t) {
     char fix[80];
     snprintf(fix, sizeof(fix), "_%.*s", (int)(name.len < 70 ? name.len : 70), name.ptr);
     if (dynamic) {
-        diag_fix(x, "E0401", target, fix, "`%.*s` has a different length in each frame, so it cannot be published as a series; reduce it, or name it %s",
-            (int)name.len, name.ptr, fix);
+        diag_fix(x, "W0401", target, fix, "`%.*s` has a different length in each frame, so it is not published: a series needs one shape. "
+            "Reduce it to publish it; named %s, it says so itself", (int)name.len, name.ptr, fix);
         return;
     }
     const bool per_frame = t->stage == VIAL_STAGE_FRAME || (t->flags & VIAL_TYPE_PER_FRAME);
@@ -2146,42 +2146,17 @@ static bool check_stmt(infer_t* x, vial_node_id s) {
     }
 }
 
-// __all__ = ['a', 'b']: exactly the names it lists are published, as Python exports them. A list of strings, each a
-// name the script binds at top level. Read before the statements, so that what it leaves out is not held to what a
-// published value must be (E0401); that each name is bound is checked after them, since Python lets it come first.
-static void read_all(infer_t* x, bool before) {
+// __all__ = ['a', 'b'] once chose what a script publishes, as Python's exports do. It was there for a value whose length
+// changes per frame, which could not be published and was an error unless left out; that is no error now, so the one
+// way to keep a name to oneself is the _ it starts with.
+static void refuse_all(infer_t* x) {
     const vial_node_id root = x->t->root;
     for (uint32_t i = 0; i < num_children(x, root); ++i) {
         const vial_node_id s = child(x, root, i);
         if (kind_of(x, s) != VIAL_N_ASSIGN || num_children(x, s) != 2) continue;
-        const vial_node_id target = child(x, s, 0), value = child(x, s, 1);
+        const vial_node_id target = child(x, s, 0);
         if (kind_of(x, target) != VIAL_N_NAME || !md_str_eq(text(x, target), MD_STR_LIT("__all__"))) continue;
-        const vial_node_kind_t vk = kind_of(x, value);
-        if (vk != VIAL_N_LIST && vk != VIAL_N_TUPLE) {
-            if (before) diag(x, "E0313", value, "`__all__` is a list of the published names, as strings: __all__ = ['d', 'rg']");
-            return;
-        }
-        bool ok = true;
-        md_str_t* all = NULL;
-        for (uint32_t k = 0; k < num_children(x, value); ++k) {
-            const vial_node_id item = child(x, value, k);
-            if (kind_of(x, item) != VIAL_N_STRING) {
-                if (before) diag(x, "E0313", item, "`__all__` lists names as strings: __all__ = ['d', 'rg']");
-                ok = false;
-                continue;
-            }
-            const md_str_t name = string_value(x, item);
-            if (!before) {
-                const uint32_t sym = vial_names_lookup_top(x->n, name);
-                if (!sym || x->n->symbols[sym].kind != VIAL_SYM_GLOBAL) {
-                    diag(x, "E0201", item, "`__all__` lists '%.*s', which the script does not bind at top level", (int)name.len, name.ptr);
-                    ok = false;
-                }
-                continue;
-            }
-            md_array_push(all, name, x->alloc);
-        }
-        if (before && ok) { x->out->has_all = true; x->out->all = all; }
+        diag(x, "E0803", target, "`__all__` is not part of VIAL: every top-level name is published but one that starts with _");
         return;
     }
 }
@@ -2213,16 +2188,18 @@ void vial_check_types(vial_check_t* c, vial_types_t* out) {
         vx_sizes_ssa(&x, out, num, nsym);
     }
     const vial_node_id root = c->tree->root;
-    read_all(&x, true);
+    refuse_all(&x);
     for (uint32_t i = 0; i < num_children(&x, root); ++i) check_stmt(&x, child(&x, root, i));
-    read_all(&x, false);
     if (c->ir) vx_emit_finish(&x);
     vial_diags_sort(c->diags);
 }
 
-bool vial_types_published(const vial_types_t* t, md_str_t name) {
-    if (!name.len) return false;
-    if (!t->has_all) return name.ptr[0] != '_';
-    for (size_t i = 0; i < md_array_size(t->all); ++i) if (md_str_eq(t->all[i], name)) return true;
-    return false;
+bool vial_types_published(md_str_t name, const vial_type_t* t) {
+    if (!name.len || name.ptr[0] == '_') return false;
+    // A value whose length changes per frame has no series to be: it is computed for what reads it, and for hover.
+    // A selection is published as a recipe, whatever its length.
+    if (t && t->dtype != VIAL_DT_SET) {
+        for (uint8_t k = 0; k < t->ndim; ++k) if (t->dims[k].kind == VIAL_EXT_DYNAMIC) return false;
+    }
+    return true;
 }

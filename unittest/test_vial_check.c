@@ -58,12 +58,8 @@ UTEST_F(vial_check, top_level_bindings) {
     EXPECT_DIAGS("x = 0\nc = True\nif c:\n    x = 1\n", "E0305 4: `x` is already bound on line 1\n");
     // A top-level loop's variable belongs to the loop
     EXPECT_DIAGS("for r in range(3):\n    q = r\nfor r in range(4):\n    q = r\n", "");
-    // __all__ lists the published names, as strings, each bound at top level
-    EXPECT_DIAGS("x = 1\ny = 2\n__all__ = ['x']\n", "");
-    EXPECT_DIAGS("__all__ = ['x']\nx = 1\n", "");
-    EXPECT_DIAGS("__all__ = ['x']\n", "E0201 1: `__all__` lists 'x', which the script does not bind at top level\n");
-    EXPECT_DIAGS("x = 1\n__all__ = [x]\n", "E0313 2: `__all__` lists names as strings: __all__ = ['d', 'rg']\n");
-    EXPECT_DIAGS("x = 1\n__all__ = 'x'\n", "E0313 2: `__all__` is a list of the published names, as strings: __all__ = ['d', 'rg']\n");
+    // __all__ once chose what is published; the _ a name starts with is the one way now
+    EXPECT_DIAGS("x = 1\ny = 2\n__all__ = ['x']\n", "E0803 3: `__all__` is not part of VIAL: every top-level name is published but one that starts with _\n");
 }
 
 UTEST_F(vial_check, visibility) {
@@ -614,10 +610,12 @@ UTEST_F(vial_check, selector_diagnostics) {
     EXPECT_TYPE_ON(T, "c = chain(id=['A', 'B'])\n", 1, "set[2], static");
     EXPECT_TYPE_ON(T, "c = chain\n", 1, "set[3], static");
     EXPECT_DIAGS_ON(T, "s = polymers\n", "E0201 1: `polymers` is not defined | polymer\n");
-    // What __all__ leaves out is not published, so it need not keep its shape (E0401)
-    EXPECT_DIAGS_ON(T, "near = residue(within(5.0, of=particle(resname='GTP')))\nd = distance(near.com, particle(name='MG'))\n__all__ = ['d']\n",
-        "E0401 2: `d` has a different length in each frame, so it cannot be published as a series; reduce it, or name it _d | _d\n");
-    EXPECT_DIAGS_ON(T, "near = residue(within(5.0, of=particle(resname='GTP')))\nd = distance(near.com, particle(name='MG'))\n__all__ = ['near']\n", "");
+    // A value whose length changes per frame is not published, and says so; it is no error, and what reads it runs
+    EXPECT_DIAGS_ON(T, "near = residue(within(5.0, of=particle(resname='GTP')))\nd = distance(near.com, particle(name='MG'))\nm = min(d)\n",
+        "W0401 2: `d` has a different length in each frame, so it is not published: a series needs one shape. Reduce it to publish it; "
+        "named _d, it says so itself | _d\n"
+        "W0405 3: `min` over an extent that may be empty is missing in the frames where it is\n");
+    EXPECT_DIAGS_ON(T, "near = residue(within(5.0, of=particle(resname='GTP')))\n_d = distance(near.com, particle(name='MG'))\n", "");
     EXPECT_TYPE_ON(P, "l = label(residue)[0]\n", 1, "str, static = 'ALA1'");
     EXPECT_TYPE_ON(P, "l = label(part)[0]\n", 1, "str, static = 'peptide1'");
 }
@@ -1224,7 +1222,7 @@ UTEST_F(vial_check, stages) {
     // A value per frame is never None, which its type says
     EXPECT_STREQ("", diags_frames(WITH("b = ends is None\n"), P, 0, utest_fixture->alloc));
     EXPECT_TYPE_ON(P, WITH("b = ends is not None\n"), 3, "bool, static = True");
-    EXPECT_STREQ("E0401 3\n", diags_frames(WITH("d = distance(within(3.0, of=ca[0]).xyz, ca[0])\n"), P, 0, utest_fixture->alloc));
+    EXPECT_STREQ("W0401 3\n", diags_frames(WITH("d = distance(within(3.0, of=ca[0]).xyz, ca[0])\n"), P, 0, utest_fixture->alloc));
     EXPECT_STREQ("", diags_frames(WITH("_d = distance(within(3.0, of=ca[0]).xyz, ca[0])\n"), P, 0, utest_fixture->alloc));
     EXPECT_STREQ("W0404 3\n", diags_frames(WITH("dm = distance(particle.xyz[:, None], particle.xyz)\n"), P, 1000, utest_fixture->alloc));
     EXPECT_STREQ("W0406 5\nW0406 6\n", diags_frames(WITH("a = ends - mean(ends, axis='frame')\nb = a - mean(a, axis='frame')\n"

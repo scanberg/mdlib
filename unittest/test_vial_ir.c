@@ -320,35 +320,56 @@ static vial_ssa_t vial_ir__output(const vial_ir_t* ir, const char* name) {
     return 0;
 }
 
-// __all__: exactly the names it lists are published; the others stay for hover, as _names do
-UTEST(vial_ir, all_publishes) {
+// What is published: every top-level name but one that starts with _, and but a value whose length changes per frame,
+// which has no series to be. Neither is an error, both are computed for what reads them, and hover shows them.
+UTEST(vial_ir, what_is_published) {
     md_allocator_i* alloc = md_arena_allocator_create(md_get_heap_allocator(), MD_MEGABYTES(4));
     const md_system_t* sys = vial_test_system('P');
     ASSERT_TRUE(sys != NULL);
-    const char* src = "ca = particle(name='CA')\nd = distance(ca[0], ca[14])\n_h = d * 2\nshown_too = _h + 1\n__all__ = ['d', '_h']\n";
-    md_vial_program_t* prog = md_vial_compile(md_str_from_cstr(src), &(md_vial_compile_desc_t){.sys = sys}, alloc);
-    ASSERT_EQ(0u, (unsigned)md_vial_diagnostics(prog, NULL));
+    const int64_t nf = vial_test_run('P');
+    ASSERT_GT(nf, 0);
+    const char* src = "ca = particle(name='CA')\nd = distance(ca[0], ca[14])\n_h = d * 2\nnear = residue(within(6.0, of=ca[7]))\n"
+                      "rows = distance(near.com, ca[7])\nfar = max(rows)\n";
+    md_vial_program_t* prog = md_vial_compile(md_str_from_cstr(src), &(md_vial_compile_desc_t){.sys = sys, .num_frames = (uint64_t)nf, .run = MD_STR_LIT("run")}, alloc);
+    const md_vial_diagnostic_t* dg;
+    const size_t nd = md_vial_diagnostics(prog, &dg);
+    size_t errors = 0;
+    bool told = false;
+    for (size_t i = 0; i < nd; ++i) {
+        errors += dg[i].severity == MD_VIAL_SEVERITY_ERROR;
+        told = told || !strncmp(dg[i].code, "W0401", 5);
+    }
+    EXPECT_EQ(0u, (unsigned)errors);
+    EXPECT_TRUE(told);
     const md_vial_output_t* o;
     const size_t n = md_vial_outputs(prog, &o);
-    bool d = false, h = false, s = false, ca = false, all = false;
+    bool d = false, h = false, near = false, rows = false, far = false;
     for (size_t i = 0; i < n; ++i) {
         d = d || md_str_eq(o[i].name, MD_STR_LIT("d"));
         h = h || md_str_eq(o[i].name, MD_STR_LIT("_h"));
-        s = s || md_str_eq(o[i].name, MD_STR_LIT("shown_too"));
-        ca = ca || md_str_eq(o[i].name, MD_STR_LIT("ca"));
-        all = all || md_str_eq(o[i].name, MD_STR_LIT("__all__"));
+        near = near || md_str_eq(o[i].name, MD_STR_LIT("near"));
+        rows = rows || md_str_eq(o[i].name, MD_STR_LIT("rows"));
+        far = far || md_str_eq(o[i].name, MD_STR_LIT("far"));
     }
     EXPECT_TRUE(d);
-    EXPECT_TRUE(h);         // listed, so published despite its _
-    EXPECT_FALSE(s);
-    EXPECT_FALSE(ca);
-    EXPECT_FALSE(all);
+    EXPECT_FALSE(h);
+    EXPECT_TRUE(near);      // a selection is a recipe, whatever its length
+    EXPECT_FALSE(rows);     // float[?]: no series
+    EXPECT_TRUE(far);       // reduced from it
     const vial_ir_t* ir = md_vial__run_ir(prog);
     ASSERT_TRUE(ir != NULL);
     for (size_t i = 0; i < md_array_size(ir->outputs); ++i) {
-        const bool listed = md_str_eq(ir->outputs[i].name, MD_STR_LIT("d")) || md_str_eq(ir->outputs[i].name, MD_STR_LIT("_h"));
-        EXPECT_EQ(!listed, ir->outputs[i].hidden);
+        const bool kept = md_str_eq(ir->outputs[i].name, MD_STR_LIT("_h")) || md_str_eq(ir->outputs[i].name, MD_STR_LIT("rows"));
+        EXPECT_EQ(kept, ir->outputs[i].hidden);
     }
+    // It evaluates, and what is reduced from the unpublished rows is there
+    md_vial_eval_t* e = md_vial_eval_create(prog, &(md_vial_eval_desc_t){.sys = sys, .run = MD_STR_LIT("run")}, alloc);
+    ASSERT_TRUE(e != NULL);
+    EXPECT_TRUE(md_vial_eval_run(e));
+    const md_attributes_t* at = md_vial_eval_attributes(e);
+    EXPECT_TRUE(md_attributes_find(at, MD_STR_LIT("script/far")) != NULL);
+    EXPECT_TRUE(md_attributes_find(at, MD_STR_LIT("script/rows")) == NULL);
+    md_vial_eval_free(e);
     md_vial_program_free(prog);
     md_arena_allocator_destroy(alloc);
 }

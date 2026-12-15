@@ -246,7 +246,7 @@ Every value has one of three stages, inferred from what it reads. Nobody declare
 - A value's stage is the latest stage among its inputs and its operation. A trajectory value that keeps the frame axis, as `smooth()` gives, is marked per frame.
 - A frame value carries the frame axis, and every operation maps over it unless the operation names it.
 - A value's pass is the read over the trajectory in which it is complete. Static values are pass 0, and frame values are pass 1 at the earliest. A frame value, a fold, and a reduction that streams over frames, such as `mean` or `histogram` with `axis='frame'`, are complete in the same pass as their latest input. A bounded window, as in `smooth` and `derivative`, also stays in its input's pass: what reads it waits until the window has arrived, as long as frames arrive in order. A value that reads a finished whole-trajectory result of pass k, such as `ends - mean_e`, is pass k + 1, since that result is known only when pass k ends. An operation on whole-trajectory results with no frame axis, such as `eigh(C)`, keeps pass k. So `ends` and `mean_e` are pass 1; `dev = ends - mean_e` and `mean(dev, axis='frame')` are pass 2; `ends - previous(ends)` and `ends - smooth(ends, 5)` are pass 1. Hover and the IR dump show the pass, and more than three passes is W0406.
-- A published frame value must have the same shape in every frame (E0401). Selections are the exception: a frame-stage set or array of sets is published as a recipe and evaluated for the frame being shown.
+- A frame value is published as a series, which needs one shape: a value whose length changes per frame is not published, and W0401 says so. It is no error: the value is computed for what reads it, and for hover. Selections are the exception: a frame-stage set or array of sets is published as a recipe and evaluated for the frame being shown.
 - A value from another system must be pinned to one of its frames with `at()` (E0402).
 - `at(x, frame=k)` is static: it is evaluated once, in a step before evaluation reads any other frame, by reading frame k, and remembered, so compiling never waits for a frame. The checker uses the remembered value once there is one; until the first evaluation it knows its type but not its value. `x` may depend on static values and on frame k alone: a trajectory value or another `at()` inside it is E0404, and a k past the run's last frame is E0405. `at(x, time=t)` reads the frame closest to t on the run's time axis, t a time such as `10 ns`, or ps without a unit, as `time()` gives it; equally close frames give the earlier, and a t outside the run, before its first frame or past its last by more than half a frame, is E0405. Hover on either names the frame it reads and the run's time there: `frame 12, t = 1200 ps`. `at()` takes `frame=` or `time=`, one of them (E0204). A dynamic selection is pinned the same way: `residue(at(within(5.0, of=x), frame=0))` is the residues near x as they were at frame 0, where `residue(within(5.0, of=x))` follows x.
 - A value can be missing in a frame: an empty set where a point is needed, a group with no values, a position outside a dynamic extent (R0101), an integer out of range (R0102), or a set empty in that frame under `between=`. Evaluation goes on. A value that may be missing has an optional type, shown in hover as `float[433] | missing`, and carries a validity bitmask whatever its dtype, float included; a value the compiler knows is always present carries none. `missing_where(c, x)` marks values missing, `valid(x)` gives the mask as a bool array, and `filled(x, v)` replaces missing values and drops the mask. Elementwise operations are missing where an input is; reductions skip missing entries and frames and count them, published series show gaps, and W0405 is given at compile time, once per statement, where a value may be missing; values computed from it do not warn again. By default a fold skips a frame whose input is missing: `step` is not called and the state carries over. NaN from arithmetic is a value, not missing, and reductions do not skip it, so a bug shows as NaN.
@@ -271,8 +271,9 @@ m_now  = mean(ends)                                    # warning W0410 -> float 
 dev    = ends - mean_e                                 # -> float Å, trajectory, per frame, pass 2
 near   = residue(within(4.0, of=residue[0]))        # -> set[?], frame: published as a recipe, evaluated per frame
 n_near = len(near)                                     # -> int, frame
-d_near = distance(near.com, ca[0])                     # error E0401: a value, not a selection, and its length changes
-_d     = distance(near.com, ca[0])                     # -> float[?] Å, frame
+d_near = distance(near.com, ca[0])                     # warning W0401 -> float[?] Å, frame: not published, as its length changes; no error
+_d     = distance(near.com, ca[0])                     # -> float[?] Å, frame: the _ says so itself
+d_min  = min(d_near)                                   # warning W0405 -> float Å | missing, frame: reduced, so it is a series
 ```
 
 ## Selectors, keywords and scope
@@ -952,7 +953,7 @@ b_gtp  = bfactor(gtp)                             # -> float[32] Å²
 
 Under `between=` a set is a body of its particles and a position is a location on its own, so `ps` against `vlb` is 32 closest approaches, `float[32]`, never one.
 
-So a point against a point is `float`, a point against `cas` or `res_a.com` is `float[433]`, two arrays of the same extent pair element by element, and two different `?` or two different extents are E0301. A dimension of unknown length, `[?]`, broadcasts only with 1 or with the same `?`. A result with `[?]` cannot be published (E0401) until it is reduced. The forms beyond one dimension, and the edge cases:
+So a point against a point is `float`, a point against `cas` or `res_a.com` is `float[433]`, two arrays of the same extent pair element by element, and two different `?` or two different extents are E0301. A dimension of unknown length, `[?]`, broadcasts only with 1 or with the same `?`. A result with `[?]` is not published (W0401) until it is reduced. The forms beyond one dimension, and the edge cases:
 
 ```python
 # on T, with the names above
@@ -1422,7 +1423,7 @@ far  = mcs(particle(resname='GTP'), particle(resname='VLB'))   # error E0321: 13
 
 ## Outputs: what is published and how
 
-Every top-level name bound to a number or a set is published under `script/<name>`, and a name starting with `_` is not. A script that binds `__all__` publishes exactly the names it lists, as Python exports them: `__all__ = ['d', 'rg']` is a list of strings, each a name the script binds at top level (E0201 otherwise), and it may come before them. Then `_` means nothing, and a name left out is held to nothing a published value must be, so a value whose length changes per frame may stay unlisted instead of being renamed. `__all__` itself is not published, and hover shows every name either way.
+Every top-level name bound to a number or a set is published under `script/<name>`. Two kinds are not: a name starting with `_`, which says so itself, and a value whose length changes per frame, which has no series to be (W0401). Neither is an error: both are computed for what reads them, and hover shows every name. A selection is published whatever its length, as a recipe.
 
 | Value | Published as | Alongside |
 | --- | --- | --- |
@@ -1444,7 +1445,7 @@ Every top-level name bound to a number or a set is published under `script/<name
 | Static array of sets | one selection under its name, holding the array: filters use the name for the union, or name\[i\] | labels |
 | Three dimensions or more, but a volume, `str`, `range`, tuples, drawings | not published; shown in hover |  |
 
-- A published frame value must have the same shape in every frame (E0401), since it is stored as a series. A matrix of truths, such as `contacts(residue)`, is stored as the frames each pair is true in, for the pairs true in some frame, a bit per frame, rather than as the whole matrix at every frame: a contact map over a run costs the pairs ever in contact, not every pair, and how often a pair is in contact over any frames, a plot period's, is counted from those bits. One that a value over the frames reads is kept so too: `mean`, `sum`, `any` and `all` of it with `axis='frame'` are counted from the bits, over every frame and over a period's, and whatever else reads it gets its frames made from them. Selections are the exception: a set or array of sets whose length changes per frame, such as `residue(within(5.0, of=particle(resname='GTP')))`, is published as a recipe. It holds no values; representations and filters evaluate it for the frame they show. Other values whose length changes are kept private, or reduced with `len` or another reduction.
+- A published frame value has the same shape in every frame, since it is stored as a series; one whose length changes is not published (W0401). A matrix of truths, such as `contacts(residue)`, is stored as the frames each pair is true in, for the pairs true in some frame, a bit per frame, rather than as the whole matrix at every frame: a contact map over a run costs the pairs ever in contact, not every pair, and how often a pair is in contact over any frames, a plot period's, is counted from those bits. One that a value over the frames reads is kept so too: `mean`, `sum`, `any` and `all` of it with `axis='frame'` are counted from the bits, over every frame and over a period's, and whatever else reads it gets its frames made from them. Selections are the exception: a set or array of sets whose length changes per frame, such as `residue(within(5.0, of=particle(resname='GTP')))`, is published as a recipe. It holds no values; representations and filters evaluate it for the frame they show. Other values whose length changes are not published, until they are reduced with `len` or another reduction.
 - A published per-frame value that would take more than 64 MB over the whole run, 16 million values, gives W0404 with its size. It is usually an intermediate missing its `_`.
 - Beside `script/<name>` go `/labels`, the labels of a value's first dimension (`CA/ALA1`), `/column_labels` those of a matrix's second, or the components a builtin names (`phi`, `psi`, `omega` for `backbone_angles`), and for a frame value of floats with one dimension of two or more, its summary over them at each frame: `/mean`, `/variance` in the unit squared, and `/extent`, the least and the greatest. A periodic value is summarized around its circle, as `/period` and `/seam` beside it describe: the circular mean, the square of the circular standard deviation, and the shortest arc holding every value, which may run past the period's end. Missing values are left out.
 - Each published value has a fingerprint of what it depends on, so an edit re-evaluates only what it feeds.
@@ -1466,8 +1467,8 @@ dm    = distance(_c[:, None], _c[None, :])             # -> float[15][15] Å, fr
 ca   = particle(name='CA')
 ends = distance(ca[0], ca[14])
 near = residue(within(5.0, of=ca[0]))
-rows = distance(near.com, ca[0])                       # -> float[?] Å, frame: unlisted below, so it need not be a series
-__all__ = ['ends', 'near']                             # published: ends and near; ca and rows stay for hover
+rows = distance(near.com, ca[0])                       # warning W0401 -> float[?] Å, frame: not published; ends and near are
+n_in = sum(rows < 4.0)                                 # -> int, frame: reduced from it, so published
 ```
 
 ## Drawing: what hover shows
@@ -1579,7 +1580,8 @@ Codes are stable: E for errors, W for warnings, R for errors found while evaluat
 | E0319 | An operator, a property or a call on a value it does not take | `+` takes numbers; this is str and int. `angle` is float here, not a function: line 2 bound the name, which hides the built-in | |
 | E0320 | Structures of an sdf that are not alike, particle by particle | the structures of `sdf` are fitted particle by particle; structure 1 has 10 particles and the first 13 |  |
 | E0321 | Structures with too little in common to pair: mcs, or a kind of an sdf | the two have 13 heavy atoms in common, of 32 and 59; least=0.5 asks for 16 | least=, or poses= |
-| E0401 | A published value, other than a selection, whose shape changes between frames | `d_near` has a different length in each frame | a reduction, or `_d_near` |
+| W0401 | A top-level value, other than a selection, whose length changes per frame: it is not published | `d_near` has a different length in each frame, so it is not published: a series needs one shape | a reduction, or `_d_near` |
+| E0401 | A filter that needs the trajectory, or the coordinates where there are none | a filter picks at one frame; this needs the trajectory |  |
 | E0402 | A value from another system not pinned to a frame | values from `crystal` need a frame | `at(..., frame=0)` |
 | E0403 | A top-level `if` on a value that changes per frame | the condition changes per frame; outputs cannot | `where(...)` |
 | W0404 | A published per-frame value over 64 MB for the run, but a matrix of truths, kept as its entries ever true | `dm` takes 2.1 GB over 22,000 frames | `_dm` |
@@ -1608,7 +1610,7 @@ Codes are stable: E for errors, W for warnings, R for errors found while evaluat
 | E0701 | A v1 spelling | `residue(1:4)` is v1; positions are subscripts | `residue[0:4]` |
 | E0801 | A construct not supported yet | `while` is not supported yet; calling a def that came as an argument is not supported yet |  |
 | E0802 | Recursion | `walk` calls itself |  |
-| E0803 | A construct never supported | classes are not part of VIAL |  |
+| E0803 | A construct never supported | classes are not part of VIAL; `__all__` is not part of VIAL |  |
 | R0101 | A position outside a dynamic extent | frame 12: position 5 is outside `[4]` |  |
 | R0102 | An integer result outside 32 bits | sum over frames is 3,118,402,117, more than int holds | sum(float(x)) |
 | R0103 | Extents known only when evaluating that do not fit together, such as two per-frame lengths that do not broadcast | frame 7: extents 12 and 9 do not broadcast |  |

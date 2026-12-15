@@ -900,7 +900,7 @@ void vx_emit_finish(infer_t* x) {
             const md_vial_span_t sp = t->nodes[nn].span;
             const md_str_t name = {x->c->src.ptr + sp.beg, sp.end - sp.beg};
             if (!v || !name.len) continue;
-            const bool hidden = !vial_types_published(x->out, name);
+            const bool hidden = !vial_types_published(name, &x->ir->values[v].type);
             md_array_push(ir->outputs, ((vial_ir_output_t){.name = name, .value = v, .span = sp, .hidden = hidden}), ir->alloc);
         }
     }
