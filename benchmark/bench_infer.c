@@ -110,11 +110,21 @@ static void stages_print(const stages_t* st, const int counts[], int num_counts)
     printf("\n");
 }
 
+// The pairs of the first range, then their flags, of either form (md_bond_data_t, COMPACT): the bytes of the arrays
 static uint64_t bonds_hash(uint64_t h, const md_bond_data_t* b) {
     h = fnv(h, &b->count, sizeof(b->count));
-    if (b->count) {
-        h = fnv(h, b->pairs, b->count * sizeof(md_atom_pair_t));
-        h = fnv(h, b->flags, b->count * sizeof(md_bond_flags_t));
+    enum { CHUNK = 4096 };
+    md_atom_pair_t  pairs[CHUNK];
+    md_bond_flags_t flags[CHUNK];
+    for (size_t i = 0; i < b->count; i += CHUNK) {
+        const size_t n = b->count - i < CHUNK ? b->count - i : CHUNK;
+        md_bond_get(pairs, NULL, b, i, i + n);
+        h = fnv(h, pairs, n * sizeof(md_atom_pair_t));
+    }
+    for (size_t i = 0; i < b->count; i += CHUNK) {
+        const size_t n = b->count - i < CHUNK ? b->count - i : CHUNK;
+        md_bond_get(NULL, flags, b, i, i + n);
+        h = fnv(h, flags, n * sizeof(md_bond_flags_t));
     }
     return h;
 }
@@ -244,7 +254,7 @@ int main(int argc, char** argv) {
     printf("md_infer_bench %s: %s over threads\n", MD_INFER_BENCH_REV, bonds_only ? "md_bond_infer" : "md_system_infer");
     printf("mdlib %s\n", MD_BENCH_SOURCE_REV);
     printf("CPU %d logical cores | %d timed run%s per count | %s\n\n", cores, reps, reps == 1 ? "" : "s",
-           reuse ? "into the same memory (faulted in once)" : "into fresh memory each run");
+        reuse ? "into the same memory (faulted in once)" : "into fresh memory each run");
 
     for (int f = 0; f < num_files; ++f) {
         // The system as loaded, which every run starts from
@@ -319,7 +329,7 @@ int main(int argc, char** argv) {
                 first_hash = hash;
             }
             printf("  %7d %9.1f %9.1f %8.2fx %9llu   %zu bonds %016llx%s\n", counts[c], best, median, base_ms / best,
-                   (unsigned long long)best_faults, num_bonds, (unsigned long long)hash, hash == first_hash ? "" : " !");
+                (unsigned long long)best_faults, num_bonds, (unsigned long long)hash, hash == first_hash ? "" : " !");
         }
         if (profile) {
             printf("\n");
