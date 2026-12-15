@@ -797,28 +797,8 @@ typedef struct md_render_batch_t {
 
     md_render_fade_t   fade;
 
-    /* Aggregates: with instances in groups (transform_count of at least
-       128, no copies: culled 64 at a time, the groups along a grid of their
-       centres), a group whose bound is under aggregate_px pixels across
-       where it is nearest is drawn as one splat of its instances' statistics
-       in place of them: a soft, flat-topped blob of their covariance (their
-       centres' and each one's own extent) projected to the screen, its
-       optical depth their mass, in the mean of their colours (four points of
-       each), shaded by the principal axis of their surface normals and
-       darkened where those disagree (a rough, crowded group). Neighbouring
-       groups (8, 64 and 512 of the grid's order) under twice that together,
-       and flat on the screen (their spread out of their plane within a
-       pixel: not where the surface curves away at a profile), are one splat. The splats are blended front to back, a transparent
-       layer over the opaque surfaces, and where they are half opaque they
-       occlude (the depth pyramid's: what they hide is culled). A group stays
-       so up to 1.25 times that (no flicker at the threshold). Opaque batches
-       only, with the compute raster and the occlusion test on (else none).
-       No ids: a pick reports what is drawn behind a splat, if anything. 0:
-       none. */
-    float              aggregate_px;
     /* Residency (md_render_view_residents): an instance of this batch seen at
-       least resident_px pixels across (the culled instances of grouped
-       batches: those not drawn as aggregates) is a candidate to be drawn as
+       least resident_px pixels across is a candidate to be drawn as
        itself, the view choosing among them up to its budget
        (md_render_view_set_resident_budget), the largest on screen first, an
        instance drawn from a coordinate set of its own (its batch's set_of not
