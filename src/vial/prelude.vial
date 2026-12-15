@@ -57,6 +57,10 @@ def rmsd(p: points, ref: points, on=None, weights=None, superpose=True):
     d2 = norm(q - ref)**2
     return sqrt(sum(w * d2) / sum(w))
 
+def rmsf(p: points, superpose=True):
+    q = fit(p, at(p, frame=0)) if superpose else p   # each frame on the first, so that tumbling is no fluctuation
+    return sqrt(sum(var(q, axis='frame'), axis=1))
+
 def previous(x, n=1):
     def step(s, v):
         return concatenate((s[1:], v[None]))

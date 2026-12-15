@@ -374,6 +374,81 @@ UTEST(vial_ir, what_is_published) {
     md_arena_allocator_destroy(alloc);
 }
 
+// fold(step, x, init, axis=0): one state along the first dimension of an array, within a frame, the state after each
+// element stacked. Against what reductions give: a running sum is cumsum, a running maximum ends at max. And rmsf, the
+// prelude's, against its definition.
+UTEST(vial_ir, fold_along_an_axis) {
+    const md_system_t* sys = vial_test_system('P');
+    ASSERT_TRUE(sys != NULL);
+    const int64_t nf = vial_test_run('P');
+    ASSERT_GT(nf, 2);
+    md_allocator_i* alloc = md_arena_allocator_create(md_get_heap_allocator(), MD_MEGABYTES(16));
+    const char* src =
+        "def add(s, v):\n    return s + v\n"
+        "def far(s, p):\n    return max(s, norm(p))\n"
+        "def in_a_row(n, h):\n    return where(h, n + 1, 0)\n"
+        "ca    = particle(name='CA').xyz\n"
+        "d     = norm(ca)\n"
+        "sums  = fold(add, d, init=0.0, axis=0)\n"
+        "e_sum = max(abs(sums - cumsum(d)))\n"
+        "tops  = fold(far, ca, init=0.0, axis=0)\n"
+        "e_max = abs(tops[-1] - max(d))\n"
+        "vec   = fold(add, ca, init=[0.0, 0.0, 0.0], axis=0)\n"
+        "e_vec = max(abs(vec[-1] - sum(ca, axis=0)))\n"
+        "row   = fold(in_a_row, d > 60.0, init=0, axis=0)\n"
+        "n_far = sum(d > 60.0)\n"
+        "ok    = max(row) <= n_far\n"
+        "four  = fold(add, [1.0, 2.0, 3.0, 4.0], init=0.0, axis=0)\n"
+        "fl    = rmsf(particle)\n"
+        "_p    = particle.xyz\n"
+        "_q    = fit(_p, at(_p, frame=0))\n"
+        "e_fl  = max(abs(fl - sqrt(sum(var(_q, axis='frame'), axis=1))))\n";
+    md_vial_program_t* prog = md_vial_compile(md_str_from_cstr(src), &(md_vial_compile_desc_t){.sys = sys, .num_frames = (uint64_t)nf, .run = MD_STR_LIT("run")}, alloc);
+    const md_vial_diagnostic_t* dg;
+    const size_t nd = md_vial_diagnostics(prog, &dg);
+    for (size_t i = 0; i < nd; ++i) printf("%.5s %.*s\n", dg[i].code, (int)dg[i].message.len, dg[i].message.ptr);
+    ASSERT_EQ(0u, (unsigned)nd);
+    md_vial_hover_t h;
+    ASSERT_TRUE(md_vial_hover(prog, (uint32_t)(strstr(src, "sums  =") - src), &h));
+    EXPECT_STREQ(u8"float[15] Å", h.type);
+    ASSERT_TRUE(md_vial_hover(prog, (uint32_t)(strstr(src, "vec   =") - src), &h));
+    EXPECT_STREQ(u8"float[15][3] Å", h.type);
+    ASSERT_TRUE(md_vial_hover(prog, (uint32_t)(strstr(src, "row   =") - src), &h));
+    EXPECT_STREQ("int[15]", h.type);
+    ASSERT_TRUE(md_vial_hover(prog, (uint32_t)(strstr(src, "four  =") - src), &h));
+    EXPECT_STREQ("float[4]", h.type);
+    md_vial_eval_t* e = md_vial_eval_create(prog, &(md_vial_eval_desc_t){.sys = sys, .run = MD_STR_LIT("run"), .executor = test_executor_of_threads(2)}, alloc);
+    ASSERT_TRUE(e != NULL);
+    ASSERT_TRUE(md_vial_eval_run(e));
+    const md_attributes_t* at = md_vial_eval_attributes(e);
+    const md_attribute_t* es = md_attributes_find(at, MD_STR_LIT("script/e_sum"));
+    const md_attribute_t* em = md_attributes_find(at, MD_STR_LIT("script/e_max"));
+    const md_attribute_t* ev = md_attributes_find(at, MD_STR_LIT("script/e_vec"));
+    const md_attribute_t* ok = md_attributes_find(at, MD_STR_LIT("script/ok"));
+    const md_attribute_t* f4 = md_attributes_find(at, MD_STR_LIT("script/four"));
+    const md_attribute_t* ef = md_attributes_find(at, MD_STR_LIT("script/e_fl"));
+    ASSERT_TRUE(es && em && ev && ok && f4 && ef && es->data && em->data && ev->data && ok->data && f4->data && ef->data);
+    for (int64_t f = 0; f < nf; ++f) {
+        EXPECT_NEAR(0.0f, ((const float*)es->data)[f], 2e-3f);      // sums of 15 distances of some 50 A, in another order
+        EXPECT_EQ(0.0f, ((const float*)em->data)[f]);
+        EXPECT_NEAR(0.0f, ((const float*)ev->data)[f], 2e-3f);
+        EXPECT_EQ(1, ((const uint8_t*)ok->data)[f]);
+    }
+    EXPECT_EQ(1.0f, ((const float*)f4->data)[0]);
+    EXPECT_EQ(3.0f, ((const float*)f4->data)[1]);
+    EXPECT_EQ(6.0f, ((const float*)f4->data)[2]);
+    EXPECT_EQ(10.0f, ((const float*)f4->data)[3]);
+    EXPECT_NEAR(0.0f, ((const float*)ef->data)[0], 1e-4f);
+    md_vial_eval_free(e);
+    md_vial_program_free(prog);
+    // Only the first dimension, or the frames
+    md_vial_program_t* bad = md_vial_compile(MD_STR_LIT("def add(s, v):\n    return s + v\nx = fold(add, particle.xyz, init=0.0, axis=1)\n"), &(md_vial_compile_desc_t){.sys = sys}, alloc);
+    ASSERT_EQ(1u, (unsigned)md_vial_diagnostics(bad, &dg));
+    EXPECT_EQ(0, strncmp(dg[0].code, "E0316", 5));
+    md_vial_program_free(bad);
+    md_arena_allocator_destroy(alloc);
+}
+
 // pi, prod, median, percentile, cumsum, sort and argsort: NumPy's answers on small arrays
 UTEST(vial_ir, more_builtins) {
     vial_ir__run_t r;

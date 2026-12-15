@@ -71,7 +71,7 @@ A script is a Python 3 module: UTF-8 text, `#` comments, indentation for blocks,
 | Assignment, tuple unpacking | Supported | A top-level name is bound once (E0305) |
 | `def`, `return`, defaults, keyword arguments, docstrings | Supported | Specialized per call. No recursion (E0802). A `return` outside a def, at top level or in a top-level loop, is E0101, as Python refuses it. A def may be nested in another and read its names; it cannot be returned or stored, but may be passed to `fold` as its step. Calling a def that came as an argument is not supported yet (E0801). Parameters may be annotated with a kind, which maps a call over arrays; see Mapping a def over arrays |
 | `if`, `elif`, `else` | Supported | At top level the condition must be static (E0403); inside functions it may change per frame. Code that a static condition does not reach, the untaken branch of an if or a ternary and what follows a return taken on a static condition, is parsed and its names checked, but not type-checked. A condition on an array is E0303, which points to `where()`. A ternary `a if c else b` on a frame-stage scalar is allowed anywhere and lowers to `where()` |
-| `for`, `break`, `continue` | Supported | Over a range, an array or a set; over a set, each particle as a one-particle set. A loop is unrolled when compiling, so how many turns it runs must be known then: a range of constants, an array of static extent or a selection, up to 4096 turns; over a per-frame selection it is E0801, and a comprehension or a reduction runs over any number. A name bound before the loop that the body binds again accumulates, at top level too: `t = 0` and `t = t + q` in the body give the sum, and `t` after the loop is the last value. The loop variable, and a name first bound in the body, belong to the loop: at top level they are not published, and do not count for E0305. `break` and `continue` take a static condition (E0403), since every frame runs the same turns |
+| `for`, `break`, `continue` | Supported | Over a range, an array or a set; over a set, each particle as a one-particle set. A loop is unrolled when compiling, so how many turns it runs must be known then: a range of constants, an array of static extent or a selection, up to 4096 turns; over a per-frame selection it is E0801, and a comprehension, a reduction or `fold(step, x, init, axis=0)`, for a state carried from one element to the next, runs over any number. A name bound before the loop that the body binds again accumulates, at top level too: `t = 0` and `t = t + q` in the body give the sum, and `t` after the loop is the last value. The loop variable, and a name first bound in the body, belong to the loop: at top level they are not published, and do not count for E0305. `break` and `continue` take a static condition (E0403), since every frame runs the same turns |
 | List comprehensions | Supported | They build an array whose first dimension is what they iterate over; a nested comprehension adds a dimension per level. An `if` clause gives a dynamic extent |
 | `pass` | Supported |  |
 | `assert c, 'message'` | Supported | c must be static; when it is false, compiling fails with E0314 and the message, at the user's call. A condition that changes per frame is E0403. The prelude uses it to refuse unknown options |
@@ -146,7 +146,7 @@ Float arithmetic is IEEE 754 single precision, rounded once per operation, excep
 - `axis=` takes an int, negative from the end, or a tuple. `.T` reverses the dimensions, and `a[:, None]` adds one.
 - Reductions reduce every dimension by default, as in NumPy. The frame is the exception: it is only reduced when named, `axis='frame'`.
 - Positions and other 3-vectors are a last dimension of 3. `x.xyz` is the coordinates of x: a set's positions, or x itself when it is already coordinates. `x.x`, `x.y` and `x.z` are `x.xyz[..., 0]`, `[..., 1]` and `[..., 2]`, so they work on sets and arrays alike. These four are the only coordinate properties: VIAL has no swizzles, and `c.xy` is an unknown name (E0201) with the fix `c[..., 0:2]`.
-- Every dimension can carry a description of what it runs over, such as the residues of chain A, a pattern's matches, or x, y and z. Descriptions give labels in plots and exports, show in hover, and are the identity that `rmsf[r]`, `by=`, `spread`, `fit(on=)` and `common` need; those refuse an array without one (E0311). Descriptions never refuse arithmetic. Two dimensions of equal extent that describe different particles or units, paired by position, give W0605 and run, unless both derive from slices of one array or set, through elementwise operations, .xyz, fit() and calls, such as c\[1:\] - c\[:-1\] or ca\[0:7\].xyz against ca\[8:15\].xyz; or both come from one common() call; or a zip in a comprehension pairs them.
+- Every dimension can carry a description of what it runs over, such as the residues of chain A, a pattern's matches, or x, y and z. Descriptions give labels in plots and exports, show in hover, and are the identity that `fl[r]`, `by=`, `spread`, `fit(on=)` and `common` need; those refuse an array without one (E0311). Descriptions never refuse arithmetic. Two dimensions of equal extent that describe different particles or units, paired by position, give W0605 and run, unless both derive from slices of one array or set, through elementwise operations, .xyz, fit() and calls, such as c\[1:\] - c\[:-1\] or ca\[0:7\].xyz against ca\[8:15\].xyz; or both come from one common() call; or a zip in a comprehension pairs them.
 - A result's labels come from the inputs that have each dimension; an extent of 1 or a missing dimension does not count. One such input gives its labels, inputs that describe the same units keep them, and inputs that describe different units give pair labels such as `MET1/A–GLU3/A`. Hover says what was paired with what, for example “dim 0: residues 1–4 of chain A with residues 1–4 of chain B”.
 - A value has at most six dimensions (E0308).
 - A dynamic extent `?` has an identity, the selection that produced it. Elementwise operations, `.com`, `.xyz`, indexing by a set, particles(x), per-particle properties such as mass(), and shape() keep it. A slice by fixed offsets, such as \[1:\] or \[:-1\], gives a related identity, ?−1, which pairs with any slice of the same ? and length, so c\[1:\] - c\[:-1\] and diff() work on a dynamic extent. Other slicing, a comprehension with an `if`, and a new selector give a new one. Two different `?` never broadcast (E0301).
@@ -250,7 +250,8 @@ Every value has one of three stages, inferred from what it reads. Nobody declare
 - A value from another system must be pinned to one of its frames with `at()` (E0402).
 - `at(x, frame=k)` is static: it is evaluated once, in a step before evaluation reads any other frame, by reading frame k, and remembered, so compiling never waits for a frame. The checker uses the remembered value once there is one; until the first evaluation it knows its type but not its value. `x` may depend on static values and on frame k alone: a trajectory value or another `at()` inside it is E0404, and a k past the run's last frame is E0405. `at(x, time=t)` reads the frame closest to t on the run's time axis, t a time such as `10 ns`, or ps without a unit, as `time()` gives it; equally close frames give the earlier, and a t outside the run, before its first frame or past its last by more than half a frame, is E0405. Hover on either names the frame it reads and the run's time there: `frame 12, t = 1200 ps`. `at()` takes `frame=` or `time=`, one of them (E0204). A dynamic selection is pinned the same way: `residue(at(within(5.0, of=x), frame=0))` is the residues near x as they were at frame 0, where `residue(within(5.0, of=x))` follows x.
 - A value can be missing in a frame: an empty set where a point is needed, a group with no values, a position outside a dynamic extent (R0101), an integer out of range (R0102), or a set empty in that frame under `between=`. Evaluation goes on. A value that may be missing has an optional type, shown in hover as `float[433] | missing`, and carries a validity bitmask whatever its dtype, float included; a value the compiler knows is always present carries none. `missing_where(c, x)` marks values missing, `valid(x)` gives the mask as a bool array, and `filled(x, v)` replaces missing values and drops the mask. Elementwise operations are missing where an input is; reductions skip missing entries and frames and count them, published series show gaps, and W0405 is given at compile time, once per statement, where a value may be missing; values computed from it do not warn again. By default a fold skips a frame whose input is missing: `step` is not called and the state carries over. NaN from arithmetic is a value, not missing, and reductions do not skip it, so a bug shows as NaN.
-- `fold(step, x, init)` keeps one state from frame to frame, in order. With skip=False, step is also called for a frame whose x is missing, and the state may hold missing values. An init that is a frame value is taken from the first frame where it is present. Folds run once over the whole run and their per-frame results are stored, so evaluating a subset of frames reads them rather than running the fold again. Its result is a trajectory value per frame, and it is the only operation that needs frames in order.
+- `fold(step, x, init)` keeps one state from frame to frame, in order. `fold(step, x, init, axis=0)` is the same step along the first dimension of an array within a frame, where the frames are not involved: see Frames. A bare number as `init` takes the unit the step gives it.
+- Over the frames: With skip=False, step is also called for a frame whose x is missing, and the state may hold missing values. An init that is a frame value is taken from the first frame where it is present. Folds run once over the whole run and their per-frame results are stored, so evaluating a subset of frames reads them rather than running the fold again. Its result is a trajectory value per frame, and it is the only operation that needs frames in order.
 - Everything evaluated within a frame-stage scope is frame stage.
 - Only published and hovered values are computed.
 - Hover shows an expression's type and value and draws it: sets as their particles, points as markers, and what `angle`, `dihedral`, `within` and `shown()` draw. A set's value is described rather than listed: its shape, then what each set is when they are alike, a particle by its name or a whole residue, ring, chain or molecule, else their sizes: `60 × (N, CA, C)` for `residue('ALA')[['N', 'CA', 'C']]`, `60 residues ALA, 5 particles each` for `residue('ALA')`, `8 × 2: (N, CA), (CA, C), …` for a residue's bonds. A literal is shown through what it selects: `'ALA'` in `residue('ALA')` is those residues, `'CB'` in `rs['CB']` or `rs.particle('CB')` those particles, `5` in `within(5, of=x)` what is within, `'O'` in `rs[['N', 'CA', 'C', 'O']]` the O of every set selected, and `'GLY'` in `residue(['ALA', 'GLY'])` the residues named GLY: the selection as if the list held that item alone. The list itself, `[0, 1, 2]` in `particle[[0, 1, 2]]`, is the whole selection. The type shown is the literal's own. A literal anywhere else, `90` in `percentile(x, 90)`, is itself.
@@ -624,7 +625,7 @@ Positions count from 0 and are written as subscripts; ids are the file's numbers
 | `s.residue`, `s.ring`, `s.atom`... alone, on one set | `residue(scope=s)`: every unit of the selector that shares particles with the set, each cut to it: `protein.residue` is the residues of the protein, `chain[0].residue[0:2]` its first two, `residue('PHE')[0].ring` one PHE's ring. On an array of sets it would be ragged, and is E0319 | `set[n]` for a grouping selector, `set` for `.particle`, `.atom` and `.bead`; frame stage when the set is |
 | `s[mask]` on a set, with a bool per particle of s | its particles where the mask is true: `particle[particle.z in 20.0..25.0]` is a slab, as v1's `within_z(20:25)` | a set; frame stage when the mask is |
 | `at(x, frame=k)`, `at(x, time=t)` | frame k of a frame value, or the frame closest to time t, read once before the other frames | a static value |
-| `rmsf[s]` with a set | the values of the particles in set s; an intersection | a shorter dimension over those particles |
+| `fl[s]` with a set, `fl` a value per particle | the values of the particles in set s; an intersection | a shorter dimension over those particles |
 | `a[mask]` with a bool array matching a's leading dimensions | the entries where the mask is true | a shorter dimension; per frame if the mask is |
 | `mean(a, by=g)` | for each set in array g, the reduction of `a[set]` | one value per set in g |
 | `label(a, axis=0)` | the labels of a dimension | `str` array |
@@ -685,7 +686,8 @@ one_r = [angle(r[0], r[1], r[2]) for r in res_a[0]]    # error E0304: a for over
 ```python
 # on P
 _p     = particle.xyz                                # -> float[153][3] Å, frame
-rmsf   = sqrt(sum(var(_p, axis='frame'), axis=1))      # -> float[153] Å, trajectory
+fl     = rmsf(particle)                              # -> float[153] Å, trajectory: each particle's fluctuation, every frame fitted on the first
+raw    = sqrt(sum(var(_p, axis='frame'), axis=1))     # -> float[153] Å, trajectory: rmsf(particle, superpose=False), written out
 cmap   = contacts(residue)                           # -> bool[15][15], frame: surfaces within 1 Å, i±1 and i±2 left out
 freq   = mean(contacts(residue), axis='frame')       # -> float[15][15], trajectory: how often each pair is in contact
 tight  = contacts(residue, surface_distance=0.4)     # -> bool[15][15], frame: surfaces within 0.4 Å, as ChimeraX's contacts
@@ -694,9 +696,9 @@ two    = contacts(residue, surface_distance=1.0, cutoff=4.5)   # error E0313: su
 deg    = sum(contacts(residue), axis=1)              # -> int[15], frame: each residue's contacts
 ends   = contacts(residue[0:3], residue[-3:])        # -> bool[3][3], frame: the first three against the last three
 every  = contacts(residue, bond_separation=0)        # -> bool[15][15], frame: neighbours too, through their bonds
-ca     = rmsf[particle(name='CA')]                   # -> float[15] Å
-per_r  = mean(rmsf, by=residue)                      # -> float[15] Å
-same   = [mean(rmsf[r]) for r in residue]            # -> float[15] Å
+ca     = fl[particle(name='CA')]                     # -> float[15] Å
+per_r  = mean(fl, by=residue)                        # -> float[15] Å
+same   = [mean(fl[r]) for r in residue]              # -> float[15] Å
 end0   = at(particle(name='CA').xyz, frame=0)        # -> float[15][3] Å, static
 _close = residue[distance(residue.com, residue[0].com) < 6.0]    # -> set[?], frame
 rs     = residue[1:6]                                # -> set[5]
@@ -848,6 +850,10 @@ def rmsd(p: points, ref: points, on=None, weights=None, superpose=True):
     w = weight(q, weights)
     d2 = norm(q - ref)**2
     return sqrt(sum(w * d2) / sum(w))
+
+def rmsf(p: points, superpose=True):
+    q = fit(p, at(p, frame=0)) if superpose else p   # each frame on the first, so that tumbling is no fluctuation
+    return sqrt(sum(var(q, axis='frame'), axis=1))
 
 def previous(x, n=1):
     def step(s, v):
@@ -1010,6 +1016,7 @@ cnt   = sum(distance(c[:, None], vlb.xyz) < 8.0, axis=1)      # -> int[433], fra
 | --- | --- | --- |
 | `fit(p, ref, on=None, weights=None)` | `float[n][3]` Å | superposes p onto ref using the particles in `on`, applied to all of p; equal weights, by mass with `weights='mass'`, or one per point |
 | `rmsd(p, ref, on=None, weights=None, superpose=True)` | `float` Å | prelude: the weighted root mean square of `q - ref`, with `q = fit(p, ref)`, or `p` itself when `superpose=False`; weights are equal, by mass with `weights='mass'`, or one per point, in the fit and the mean alike |
+| `rmsf(p, superpose=True)` | `float[n]` Å, trajectory | prelude: each particle's root mean square fluctuation about its mean position over the frames, `sqrt(sum(var(q, axis='frame'), axis=1))`, with q every frame fitted on the first, or the positions as they are when `superpose=False`. One value per particle of the set, so `mean(rmsf(protein), by=residue)` is each residue's |
 
 Positions from the same set pair by particle. Positions from different sets pair in order: different counts do not broadcast (E0301), and different particles paired by position give W0605, which names the first pair that differs; slices of one set do not warn. To pair by residue id and particle name, pair the sets first with `common(sa, sb, match='label')`; it keeps only the particles present in both.
 
@@ -1346,6 +1353,7 @@ occ_r = attr('occupancy', of=residue)                     # error E0318: of=part
 | `derivative(x)` | keeps the frame; unit per ps | trajectory, per frame; central differences over time(), one-sided at the ends |
 | `autocorrelation(x, max_lag=)` | `float[max_lag+1]` | trajectory; the mean removed and normalized to 1 at lag 0, so it has no unit; complete when its pass ends |
 | `fold(step, x, init=)` | the state after each frame, with the type and shape of `init`; `step(state, x)` is a `def` | trajectory, per frame; frames in order, streams as they arrive in order; skip=False also steps over missing frames |
+| `fold(step, x, init=, axis=0)` | along the first dimension of x within a frame: the state after each element, stacked, `[n]` and the shape of `init`; the last state is `[-1]` | that of x: a scan in order, of any length, which a `for` over a dynamic extent cannot be |
 | `previous(x, n=1)`, `cumulative(x, op='sum')`, `ema(x, alpha)` | x from n frames back, missing in the first n and where that frame was missing; a running sum, min or max; an exponential moving average | trajectory, per frame; prelude, as folds |
 | `at(x, frame=k)`, `at(x, time=t)` | frame k, or the frame closest to t | static |
 | `time()`, `frame()` | `float64` ps, the one 64-bit value, rounded to 32 bits where it meets other data; `int` | frame |
@@ -1364,6 +1372,17 @@ def step(state, x):
     return where(x > 30.0, state + 1, 0)
 run  = fold(step, ends, init=0)                        # -> int, trajectory, per frame: frames in a row above 30 Å
 long = max(run, axis='frame')                          # -> int, trajectory
+
+def in_a_row(n, h):
+    return where(h, n + 1, 0)
+phi_   = backbone_angles(residue)[:, 0]               # -> float[15] °, frame: missing for the first residue
+hel    = filled((phi_ > -100.0) and (phi_ < -30.0), False)   # -> bool[15], frame: a helical phi
+row    = fold(in_a_row, hel, init=0, axis=0)           # -> int[15], frame: along the residues, how many in a row so far
+longest = max(row)                                     # -> int, frame: the longest helical stretch of each frame
+
+def add(s, v):
+    return s + v
+steps  = fold(add, [1.0, 2.0, 3.0, 4.0], init=0.0, axis=0)   # -> float[4]: 1, 3, 6, 10, as cumsum gives
 ```
 
 ### Radial distribution
@@ -1458,7 +1477,7 @@ Every top-level name bound to a number or a set is published under `script/<name
 # on P
 ca    = particle(name='CA')                          # published: a selection
 _p    = particle.xyz                                 # private
-rmsf  = sqrt(sum(var(_p, axis='frame'), axis=1))       # published: 153 values, one per particle
+fl    = sqrt(sum(var(_p, axis='frame'), axis=1))       # published: 153 values, one per particle
 ends  = distance(ca[0], ca[14])                        # published: a series of 38 values
 h     = histogram(ends, axis='frame', bins=32, range=(0.0, 50.0))   # published: a curve with its bin edges
 _c    = ca.xyz

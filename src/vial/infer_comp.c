@@ -495,9 +495,25 @@ bool vx_check_for(infer_t* x, vial_node_id s) {
 
 static T call_fold(infer_t* x, vial_node_id call) {
     static const vx_param_t params[] = {{"step", VX_KIND_WHOLE, true}, {"x", VX_KIND_WHOLE, true}, {"init", VX_KIND_WHOLE, true},
-                                         {"skip", VX_KIND_WHOLE, false}};
-    vial_node_id a[4];
-    if (!vx_bind(x, call, "fold", params, 4, a)) return err();
+                                         {"skip", VX_KIND_WHOLE, false}, {"axis", VX_KIND_WHOLE, false}};
+    vial_node_id a[5];
+    if (!vx_bind(x, call, "fold", params, 5, a)) return err();
+    // axis=0: along the first dimension of x, within a frame. Without it, or with axis='frame', over the frames.
+    bool along = false;
+    if (a[4]) {
+        const vial_value_t av = vx_value_of(x, a[4]);
+        const T at = x->out->types[(a[4]) - x->out->base];
+        const T xt = x->out->types[(a[1]) - x->out->base];
+        if (vial_type_is_error(&at)) return err();
+        const bool frame = av.kind == VIAL_VAL_STR && md_str_eq(av.s, MD_STR_LIT("frame"));
+        const bool first = av.kind == VIAL_VAL_INT && (av.i == 0 || (xt.ndim && av.i == -(int64_t)xt.ndim));
+        if (!frame && !first) {
+            vx_diag_fix(x, "E0316", a[4], NULL, "`fold` steps over the frames, axis='frame', or along the first dimension of x, axis=0; "
+                "for another dimension, move it first, as x.T does");
+            return err();
+        }
+        along = first;
+    }
     // The step is a def, named
     const vial_node_id sn = a[0];
     const vial_symbol_t* sym = vx_kind(x, sn) == VIAL_N_NAME ? vial_names_symbol(x->n, sn) : NULL;
@@ -510,8 +526,12 @@ static T call_fold(infer_t* x, vial_node_id call) {
     }
     const T v = x->out->types[(a[1]) - x->out->base], init = x->out->types[(a[2]) - x->out->base];
     if (vial_type_is_error(&v) || vial_type_is_error(&init)) return err();
-    if (v.stage == VIAL_STAGE_STATIC) {
-        vx_diag_fix(x, "E0313", a[1], NULL, "`fold` steps over frames, and %s is static", vx_tstr(&v));
+    if (along && (v.ndim == 0 || v.dtype == VIAL_DT_TUPLE || v.dtype == VIAL_DT_DEF)) {
+        vx_diag_fix(x, "E0313", a[1], NULL, "`fold` along axis=0 steps over the elements of an array; this is %s", vx_tstr(&v));
+        return err();
+    }
+    if (!along && v.stage == VIAL_STAGE_STATIC) {
+        vx_diag_fix(x, "E0313", a[1], NULL, "`fold` steps over frames, and %s is static; along its first dimension it is fold(..., axis=0)", vx_tstr(&v));
         return err();
     }
     bool skip = true;
@@ -525,6 +545,12 @@ static T call_fold(infer_t* x, vial_node_id call) {
     s.stage = VIAL_STAGE_STATIC; s.pass = 0; s.flags &= ~VIAL_TYPE_PER_FRAME;
     T one = v;
     one.flags &= ~VIAL_TYPE_PER_FRAME;
+    if (along) {
+        // One element of x: its first dimension gone
+        for (uint8_t k = 1; k < v.ndim; ++k) one.dims[k - 1] = v.dims[k];
+        one.ndim = (uint8_t)(v.ndim - 1);
+        if (one.dtype == VIAL_DT_SET && one.ndim == 0) one.flags &= ~VIAL_TYPE_OVERLAP;
+    }
     if (!skip) { s.flags |= v.flags & VIAL_TYPE_MISSING; }
     else one.flags &= ~VIAL_TYPE_MISSING;
     const T types[2] = {s, one};
@@ -552,8 +578,9 @@ static T call_fold(infer_t* x, vial_node_id call) {
         same = vx_extent_join(r.dims[k], init.dims[k], &e) && !(r.dims[k].kind == VIAL_EXT_STATIC && init.dims[k].kind == VIAL_EXT_STATIC &&
                r.dims[k].n != init.dims[k].n);
     }
-    const bool same_unit = r.unit_kind == init.unit_kind &&
-                           (r.unit_kind != VIAL_UNIT_KNOWN || md_unit_base_equal(r.unit, init.unit) || (md_unit_is_none(r.unit) && md_unit_is_none(init.unit)));
+    // A bare number as init takes the unit the step gives it, as a bare number takes the unit it meets anywhere
+    const bool same_unit = init.unit_kind == VIAL_UNIT_OPEN || (r.unit_kind == init.unit_kind &&
+                           (r.unit_kind != VIAL_UNIT_KNOWN || md_unit_base_equal(r.unit, init.unit) || (md_unit_is_none(r.unit) && md_unit_is_none(init.unit))));
     if (!same || (!same_unit && !(r.dtype == VIAL_DT_INT && init.dtype == VIAL_DT_INT))) {
         T rr = r, ii = init;
         rr.flags = 0; ii.flags = 0;
@@ -561,15 +588,32 @@ static T call_fold(infer_t* x, vial_node_id call) {
         return err();
     }
     T t = init;
-    t.stage = VIAL_STAGE_TRAJECTORY;
-    t.flags |= VIAL_TYPE_PER_FRAME;
-    t.flags |= r.flags & VIAL_TYPE_MISSING;
-    const uint8_t pv = vx_pass(&v), pi = vx_pass(&init);
-    t.pass = pv > pi ? pv : pi;
+    if (init.unit_kind == VIAL_UNIT_OPEN) { t.unit_kind = r.unit_kind; t.unit = r.unit; }
+    if (along) {
+        // The state after each element, stacked along a new first dimension, x's: a value of the frame like any other
+        if (init.dtype != VIAL_DT_BOOL && init.dtype != VIAL_DT_INT && init.dtype != VIAL_DT_FLOAT && init.dtype != VIAL_DT_FLOAT64) {
+            vx_diag_fix(x, "E0313", a[2], NULL, "`fold` along axis=0 keeps a state of numbers or bools; this is %s", vx_tstr(&init));
+            return err();
+        }
+        if (init.ndim + 1 > VIAL_MAX_DIMS) { vx_diag_fix(x, "E0308", call, NULL, "the result would have 7 dimensions; the limit is 6"); return err(); }
+        for (uint8_t k = init.ndim; k > 0; --k) t.dims[k] = init.dims[k - 1];
+        t.dims[0] = v.dims[0];
+        t.ndim = (uint8_t)(init.ndim + 1);
+        vx_join_stage(&t, &v, &r);
+        t.flags |= r.flags & VIAL_TYPE_MISSING;
+        t.flags &= ~(VIAL_TYPE_PERIODIC | VIAL_TYPE_ONE_PARTICLE | VIAL_TYPE_EMPTY);
+    } else {
+        t.stage = VIAL_STAGE_TRAJECTORY;
+        t.flags |= VIAL_TYPE_PER_FRAME;
+        t.flags |= r.flags & VIAL_TYPE_MISSING;
+        const uint8_t pv = vx_pass(&v), pi = vx_pass(&init);
+        t.pass = pv > pi ? pv : pi;
+    }
     if (x->ir) {
         const vial_ssa_t xs = vx_ssa(x, a[1]), is = vx_ssa(x, a[2]);
         if (stepped && xs && is) {
-            const uint32_t op = vial_ir_emit(x->ir, &(vial_ir_emit_t){.kind = VIAL_IR_FOLD, .sub = skip, .args = (vial_ssa_t[]){xs, is}, .num_args = 2,
+            const uint32_t op = vial_ir_emit(x->ir, &(vial_ir_emit_t){.kind = VIAL_IR_FOLD, .sub = (uint16_t)((skip ? VIAL_FOLD_SKIP : 0) | (along ? VIAL_FOLD_AXIS : 0)),
+                                                                     .args = (vial_ssa_t[]){xs, is}, .num_args = 2,
                                                                      .types = &t, .num_results = 1, .span = vx_span(x, call)});
             vial_ir_attach(x->ir, op, 0, region);
             vx_set_ssa(x, call, x->ir->ops[op].result);
