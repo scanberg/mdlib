@@ -429,6 +429,29 @@ UTEST(gto_dmat, pattern_follows_motion) {
 // The host's tiles on the device (md_gto_gpu_dmat_upload): the same pattern, their values rounded to float and nothing
 // else; a dmat like it (md_gto_gpu_dmat_create_like) the same pattern, zero until built, and its build the same as
 // into a dmat of its own pattern made from the same inputs
+// The tile pairs of a device index read back (map, in format fmt: gto_dmat_common.slang) that do not give the host's
+// entry for every tile pair I <= J (none where the host keeps none)
+static size_t dmat_index_wrong(const uint32_t* map, uint32_t fmt, size_t nt, const md_gto_dmat_t* cpu) {
+    const size_t nb = (nt + 15) / 16;
+    size_t wrong = 0, kept = 0;
+    for (size_t I = 0; I < nt; ++I) {
+        size_t e = cpu->row_ptr[I];
+        for (size_t J = I; J < nt; ++J) {
+            const uint32_t want = (e < cpu->row_ptr[I + 1] && cpu->cols[e] == J) ? (uint32_t)e++ : 0xFFFFFFFFu;
+            uint32_t got;
+            if (fmt == 0u) {
+                got = map[I * nt + J];
+            } else {
+                const uint32_t top = map[(I >> 4) * nb + (J >> 4)];
+                got = top == 0xFFFFFFFFu ? 0xFFFFFFFFu : map[top + (I & 15) * 16 + (J & 15)];
+            }
+            wrong += got != want;
+            kept += want != 0xFFFFFFFFu;
+        }
+    }
+    return wrong + (kept != (size_t)cpu->num_tiles ? 1 : 0);
+}
+
 UTEST(gto_dmat, upload_is_the_hosts_tiles_in_float) {
     dm_src_t s;
     ASSERT_TRUE(dm_load(&s, "mol.h5"));
@@ -461,19 +484,22 @@ UTEST(gto_dmat, upload_is_the_hosts_tiles_in_float) {
     md_gto_gpu_dmat_view(&vu, up);
     md_gto_gpu_dmat_view(&vl, like);
     md_gto_gpu_dmat_view(&vo, own);
-    md_gpu_mem_t rb = md_gpu_malloc(g.s, MD_GPU_MEM_HOST_READ, sizeof(float) * 3 * nf + sizeof(uint32_t) * 2 * (nt * nt + cpu.num_ao));
+    // the like reads the uploaded tiles' pattern where it is (md_gto_gpu_dmat_create_like)
+    EXPECT_TRUE(vl.map == vu.map);
+    EXPECT_TRUE(vl.tao == vu.tao);
+    const size_t nw = iu.index_bytes / sizeof(uint32_t);
+    ASSERT_GT(nw, (size_t)0);
+    md_gpu_mem_t rb = md_gpu_malloc(g.s, MD_GPU_MEM_HOST_READ, sizeof(float) * 3 * nf + sizeof(uint32_t) * (nw + 2 * cpu.num_ao));
     ASSERT_TRUE(rb.cpu != NULL);
     float* fu = (float*)rb.cpu;
     float* fl = fu + nf;
     float* fo = fl + nf;
     uint32_t* map_u = (uint32_t*)(fo + nf);
-    uint32_t* map_l = map_u + nt * nt;
-    uint32_t* tao_u = map_l + nt * nt;
+    uint32_t* tao_u = map_u + nw;
     uint32_t* tao_l = tao_u + cpu.num_ao;
     ASSERT_TRUE(md_gpu_copy(g.s, rb.gpu, vu.tiles, sizeof(float) * nf));
     ASSERT_TRUE(md_gpu_copy(g.s, rb.gpu + sizeof(float) * nf, vl.tiles, sizeof(float) * nf));     // zero: not built
-    ASSERT_TRUE(md_gpu_copy(g.s, (md_gpu_addr_t)(rb.gpu + (uint8_t*)map_u - (uint8_t*)rb.cpu), vu.map, sizeof(uint32_t) * nt * nt));
-    ASSERT_TRUE(md_gpu_copy(g.s, (md_gpu_addr_t)(rb.gpu + (uint8_t*)map_l - (uint8_t*)rb.cpu), vl.map, sizeof(uint32_t) * nt * nt));
+    ASSERT_TRUE(md_gpu_copy(g.s, (md_gpu_addr_t)(rb.gpu + (uint8_t*)map_u - (uint8_t*)rb.cpu), vu.map, sizeof(uint32_t) * nw));
     ASSERT_TRUE(md_gpu_copy(g.s, (md_gpu_addr_t)(rb.gpu + (uint8_t*)tao_u - (uint8_t*)rb.cpu), vu.tao, sizeof(uint32_t) * cpu.num_ao));
     ASSERT_TRUE(md_gpu_copy(g.s, (md_gpu_addr_t)(rb.gpu + (uint8_t*)tao_l - (uint8_t*)rb.cpu), vl.tao, sizeof(uint32_t) * cpu.num_ao));
     md_gpu_stream_sync(g.s);
@@ -484,7 +510,31 @@ UTEST(gto_dmat, upload_is_the_hosts_tiles_in_float) {
     }
     EXPECT_EQ(0u, differ);
     EXPECT_EQ(0u, nonzero);
-    EXPECT_EQ(0, memcmp(map_u, map_l, sizeof(uint32_t) * nt * nt));
+    // the index (gto_dmat_common.slang): every tile pair I <= J its entry in the host's rows, or none; mol.h5's 240 AOs
+    // a table of every pair, then the same tiles uploaded in two levels (GTO_DMAT_INDEX), that index read back too
+    EXPECT_EQ(0u, iu.index_format);
+    EXPECT_EQ(0u, dmat_index_wrong(map_u, iu.index_format, nt, &cpu));
+    {
+        ASSERT_TRUE(md_os_env_set("GTO_DMAT_INDEX", "levels"));
+        md_gto_gpu_dmat_t up2 = md_gto_gpu_dmat_upload(g.s, &cpu);
+        ASSERT_TRUE(md_os_env_set("GTO_DMAT_INDEX", NULL));
+        ASSERT_TRUE(up2 != NULL);
+        md_gto_gpu_dmat_info_t i2;
+        md_gto_gpu_dmat_info(&i2, up2);
+        md_gto_gpu_dmat_view_t v2;
+        md_gto_gpu_dmat_view(&v2, up2);
+        EXPECT_EQ(1u, i2.index_format);
+        EXPECT_EQ(1u, v2.map_format);
+        const size_t nw2 = i2.index_bytes / sizeof(uint32_t);
+        md_gpu_mem_t rb2 = md_gpu_malloc(g.s, MD_GPU_MEM_HOST_READ, sizeof(uint32_t) * nw2);
+        ASSERT_TRUE(rb2.cpu != NULL);
+        ASSERT_TRUE(md_gpu_copy(g.s, rb2.gpu, v2.map, sizeof(uint32_t) * nw2));
+        md_gpu_stream_sync(g.s);
+        EXPECT_EQ(0u, dmat_index_wrong((const uint32_t*)rb2.cpu, 1u, nt, &cpu));
+        printf("  mol.h5: the tile pairs' index a table of %zu words; in two levels %zu\n", nw, nw2);
+        md_gpu_free(g.s, rb2.gpu);
+        md_gto_gpu_dmat_destroy(g.s, up2);
+    }
     EXPECT_EQ(0, memcmp(tao_u, tao_l, sizeof(uint32_t) * cpu.num_ao));
     EXPECT_EQ(0, memcmp(tao_u, cpu.tao, sizeof(uint32_t) * cpu.num_ao));
 

@@ -382,8 +382,9 @@ typedef struct md_gto_gpu_dmat_desc_t {
 
 md_gto_gpu_dmat_t md_gto_gpu_dmat_create(md_gpu_stream_t stream, const md_gto_gpu_dmat_desc_t* desc);
 
-// A dmat of like's pattern (copied), its tiles zero: for another density to be built into the same pattern, so that
-// what reads both reads one pattern (md_gto_iso_gpu_set_create).
+// A dmat of like's pattern, its tiles zero: for another density to be built into the same pattern, so that what reads
+// both reads one pattern (md_gto_iso_gpu_set_create). It reads like's pattern on the device where it is (the map of
+// tile pairs alone is nt^2 entries, 1 GB at 260k AOs) and allocates only its tiles: like must outlive it.
 md_gto_gpu_dmat_t md_gto_gpu_dmat_create_like(md_gpu_stream_t stream, md_gto_gpu_dmat_t like);
 
 // The copy of tiles built on the host (md_gto_dmat_build): their pattern, and their values in float, uploaded on
@@ -416,10 +417,13 @@ typedef struct md_gto_gpu_dmat_info_t {
     size_t num_tiles;        // tile pairs kept
     size_t num_tiles_total;  // tile pairs in the triangle
     double cutoff, margin;   // of the pattern (md_gto_gpu_dmat_desc_t)
-    size_t bytes;            // device memory: tiles, map and tables (not the orbital scratch)
+    size_t bytes;            // device memory: tiles, index and tables (not the orbital scratch)
+    size_t index_bytes;      // of which the tile pairs' index (gto_dmat_common.slang)
+    uint32_t index_format;   // its format: 0 a table of every tile pair (up to 65536 AOs), 1 two levels (past them)
     const char* revision;    // of the build (gto_dmat.slang), for measurements: bumped with every change to it
 } md_gto_gpu_dmat_info_t;
 
+// dmat NULL: the revision alone, the rest zero
 void md_gto_gpu_dmat_info(md_gto_gpu_dmat_info_t* out, md_gto_gpu_dmat_t dmat);
 
 // Where a dmat is on the device, for the kernels of other modules that read it (as gto_dmat_common.slang's
@@ -429,6 +433,7 @@ typedef struct md_gto_gpu_dmat_view_t {
     uint32_t      num_ao, nt;
     uint64_t      num_tiles;
     md_gpu_addr_t tao, map, tiles;
+    uint32_t      map_format;   // map's format (gto_dmat_common.slang): 0 a table of every tile pair, 1 two levels
 } md_gto_gpu_dmat_view_t;
 
 void md_gto_gpu_dmat_view(md_gto_gpu_dmat_view_t* out, md_gto_gpu_dmat_t dmat);

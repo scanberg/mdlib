@@ -231,9 +231,9 @@ int main(int argc, char** argv) {
     printf("md_load_bench %s: structure files loaded over threads\n", MD_LOAD_BENCH_REV);
     printf("mdlib %s\n", MD_BENCH_SOURCE_REV);
     printf("CPU %d logical cores | %d timed load%s per count | %s | %s\n\n", cores, reps, reps == 1 ? "" : "s",
-           mmap_mode == 2 ? "from a mapping of the file, prefetched" : mmap_mode == 1 ? "from a mapping of the file" :
-           from_str ? "from a string (the parse, not the reads)" : "from the file",
-           reuse ? "into the same memory (faulted in once)" : "into fresh memory each load");
+        mmap_mode == 2 ? "from a mapping of the file, prefetched" : mmap_mode == 1 ? "from a mapping of the file" :
+        from_str ? "from a string (the parse, not the reads)" : "from the file",
+        reuse ? "into the same memory (faulted in once)" : "into fresh memory each load");
 
     for (int f = 0; f < num_files; ++f) {
         const md_str_t path = md_str_from_cstr(files[f]);
@@ -314,7 +314,7 @@ int main(int argc, char** argv) {
                 first_hash = hash;
             }
             printf("  %7d %9.1f %9.1f %8.2fx %9.0f %9llu   %zu atoms %016llx%s\n", counts[c], best, median, base / best, mb / (best * 1e-3),
-                   (unsigned long long)best_faults, num_atoms, (unsigned long long)hash, hash == first_hash ? "" : " !");
+                (unsigned long long)best_faults, num_atoms, (unsigned long long)hash, hash == first_hash ? "" : " !");
             if (phases && best_line[0]) {
                 // Without the source location the log appends
                 char* at = strstr(best_line, " [");

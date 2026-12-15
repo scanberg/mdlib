@@ -254,7 +254,7 @@ int main(int argc, char** argv) {
     printf("md_infer_bench %s: %s over threads\n", MD_INFER_BENCH_REV, bonds_only ? "md_bond_infer" : "md_system_infer");
     printf("mdlib %s\n", MD_BENCH_SOURCE_REV);
     printf("CPU %d logical cores | %d timed run%s per count | %s\n\n", cores, reps, reps == 1 ? "" : "s",
-           reuse ? "into the same memory (faulted in once)" : "into fresh memory each run");
+        reuse ? "into the same memory (faulted in once)" : "into fresh memory each run");
 
     for (int f = 0; f < num_files; ++f) {
         // The system as loaded, which every run starts from
@@ -329,7 +329,7 @@ int main(int argc, char** argv) {
                 first_hash = hash;
             }
             printf("  %7d %9.1f %9.1f %8.2fx %9llu   %zu bonds %016llx%s\n", counts[c], best, median, base_ms / best,
-                   (unsigned long long)best_faults, num_bonds, (unsigned long long)hash, hash == first_hash ? "" : " !");
+                (unsigned long long)best_faults, num_bonds, (unsigned long long)hash, hash == first_hash ? "" : " !");
         }
         if (profile) {
             printf("\n");

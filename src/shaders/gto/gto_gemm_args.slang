@@ -40,7 +40,7 @@ struct RootArgs {
     uint     num_mos;           // orbital GEMM: number of MO rows in D_matrix (the coefficients)
     uint     mo_mode;           // orbital GEMM: 0 = psi, 1 = psi^2
     uint     has_weights;       // orbital GEMM: mo_weights is valid
-    uint     dm_pad;
+    uint     dm_fmt;            // its index's format (gto_dmat_common.slang: GTO_DMAT_TABLE, GTO_DMAT_LEVELS)
     uint     dm_nt;             // its tiles per edge
     uint     d_spin_offset;     // floats into D_blocks of the spin being gathered and multiplied (ELF, LOL: two spins)
     uint     spin;              // ELF, LOL: the spin of this GEMM pass (its terms)
@@ -65,7 +65,7 @@ struct RootArgs {
     float*   D_blocks;          // batch scratch (d_mode 1): D_b, n_ao x n_ao per block, lower triangle filled
     float*   mo_weights;        // orbital GEMM: per-MO weight applied after psi / psi^2 (if has_weights)
     uint*    dm_tao;            // density: AO -> tiled index
-    uint*    dm_map;            // density: tile pair -> pool entry
+    uint*    dm_map;            // density: tile pair -> pool entry (gto_dmat_entry)
     float*   terms;             // ELF, LOL: per spin rho, grad rho (3), tau of the batch's voxels: [spin][5][entry][512]
     DescriptorHandle<RWTexture3D<float>> out_tex;
     DescriptorHandle<RWTexture3D<float4>> out_grad;     // lol 2: the density's gradient (xyz)
@@ -84,7 +84,7 @@ uint3 block_voxel(uint p) {
 
 // D[i][j] of the density, from its tiles
 float gto_d(uint i, uint j) {
-    return gto_dmat_at(args.dm_tao, args.dm_map, args.D_matrix, args.dm_nt, i, j);
+    return gto_dmat_at(args.dm_tao, args.dm_map, args.D_matrix, args.dm_nt, args.dm_fmt, i, j);
 }
 
 #endif

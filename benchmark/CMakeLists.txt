@@ -67,6 +67,19 @@ if (MD_ENABLE_HDF5 AND MD_ENABLE_GPU)
     target_include_directories(md_gto_gemm_bench PRIVATE ${CMAKE_CURRENT_BINARY_DIR})
 endif()
 
+# The GPU isosurfaces of a density given as its tiles, as viamd makes them for a large system: the tiles' device
+# memory (their index), the D form's set, meshes and points, for the density and ELF (see bench_gto_iso.c). Its own
+# executable, which takes options.
+if (MD_ENABLE_HDF5 AND MD_ENABLE_GPU)
+    add_executable(md_gto_iso_bench bench_gto_iso.c)
+    target_compile_definitions(md_gto_iso_bench PRIVATE MD_BENCHMARK_DATA_DIR=\"${CMAKE_CURRENT_SOURCE_DIR}/../test_data\" ${MD_DEFINES})
+    target_compile_options(md_gto_iso_bench PRIVATE ${MD_FLAGS} $<$<CONFIG:Debug>:${MD_FLAGS_DEB}> $<$<CONFIG:Release>:${MD_FLAGS_REL}>)
+    target_link_options(md_gto_iso_bench PRIVATE ${MD_LINK_FLAGS} $<$<CONFIG:Debug>:${MD_LINK_FLAGS_DEB}> $<$<CONFIG:Release>:${MD_LINK_FLAGS_REL}>)
+    target_link_libraries(md_gto_iso_bench PRIVATE mdlib)
+    add_dependencies(md_gto_iso_bench md_bench_rev)
+    target_include_directories(md_gto_iso_bench PRIVATE ${CMAKE_CURRENT_BINARY_DIR})
+endif()
+
 # What a density matrix kept in memory in 16 x 16 tiles would hold: the patterns of its consumers (the GPU density,
 # ELF/LOL, the certified topology, a D-weighted bound) and the ESP's error with D cut to them (see bench_dmat_census.c).
 # CPU only. Its own executable, which takes options.

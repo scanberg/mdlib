@@ -5070,9 +5070,9 @@ UTEST(gto_iso_gpu_lib, evaluate_matches_cpu) {
 // 1. Points shuffled, then in Morton order (md_gto_iso_gpu_morton_order): the same values point by point, to the
 // evaluation cutoff.
 // A density's tiles given with its field (md_gto_iso_field_set_gpu_dmat), as viamd gives the host's tiles uploaded
-// (md_gto_gpu_dmat_upload): a set of that density alone reads them where they are; beside another density a set copies
-// them (its pool their copy, their cutoff its tiles') and builds the other into their pattern; either evaluates as from
-// tiles of its own. Tiles made for a looser cutoff than the set's are not taken
+// (md_gto_gpu_dmat_upload): a set reads them where they are, alone or beside another density, which it builds into
+// their pattern, that too read where it is (the set holds the built tiles alone); either evaluates as from tiles of its
+// own. Tiles made for a looser cutoff than the set's are not taken
 UTEST(gto_iso_gpu_lib, given_tiles_are_taken) {
     iso_gpu_t g;
     if (!iso_gpu_init(&g)) { iso_gpu_free(&g); UTEST_SKIP(iso_gpu_no_device()); }
@@ -5122,8 +5122,9 @@ UTEST(gto_iso_gpu_lib, given_tiles_are_taken) {
         md_gto_gpu_dmat_view_t v;
         md_gto_gpu_dmat_view(&v, up[k]);
         const bool taken = cut_exp[k] >= 6;
-        EXPECT_EQ(taken, set->dm_borrowed);
-        EXPECT_EQ(taken, set->dmat.gpu == v.tiles);
+        EXPECT_EQ(taken, set->dmat_u[0] == v.tiles);
+        EXPECT_EQ(taken, set->dm_map == v.map);
+        EXPECT_EQ(taken, set->dm_store.gpu == 0 && set->dm_own == NULL);     // nothing of the set's own
         EXPECT_EQ(taken ? cut_exp[k] : 6, set->dm_eps_exp);
         ASSERT_TRUE(md_gto_iso_gpu_evaluate(g.s, set, (const uint32_t[]){0}, 1, pts, 0, N, val, grad));
         const iso_ev_err_t e = iso_ev_compare(scf, pts, 0, N, val, grad, 3);
@@ -5152,35 +5153,26 @@ UTEST(gto_iso_gpu_lib, given_tiles_are_taken) {
         md_gto_iso_gpu_set_destroy(g.s, own);
         md_gto_iso_gpu_set_destroy(g.s, set);
     }
-    // beside another density: copied, the other built into their pattern
+    // beside another density: read where they are, the other built into their pattern, which is read where it is
     for (int k = 0; k < NC; ++k) {
         md_gto_iso_field_set_gpu_dmat(scf, up[k]);
         const md_gto_iso_field_t* fl[2] = {scf, diff};
         md_gto_iso_gpu_set_t* set = md_gto_iso_gpu_set_create(g.s, &s.basis, s.xyz, 0, fl, 2, md_get_heap_allocator());
         ASSERT_TRUE(set != NULL);
         ASSERT_EQ(2u, set->num_dmat);
-        EXPECT_FALSE(set->dm_borrowed);
-        md_gto_gpu_dmat_info_t hi;
-        md_gto_gpu_dmat_info(&hi, up[k]);
-        const size_t pool = 256 * (size_t)hi.num_tiles;
         const bool taken = cut_exp[k] >= 6;
-        // taken: its pattern, its cutoff, the SCF density's pool its tiles exactly; not taken (made for 1e-5): a pattern
-        // of the set's own for its cutoff, the SCF density built on the device (not the host's tiles to the bit)
+        // taken: the SCF density's tiles and pattern the given ones, the difference density built in the set's builder
+        // (no store beside it: one matrix built); not taken (made for 1e-5): a pattern of the set's own for its cutoff
         EXPECT_EQ(taken ? cut_exp[k] : 6, set->dm_eps_exp);
-        if (pool == (size_t)set->dm_pool) {     // a small molecule keeps every tile at either cutoff
-            md_gto_gpu_dmat_view_t v;
-            md_gto_gpu_dmat_view(&v, up[k]);
-            md_gpu_mem_t rb = md_gpu_malloc(g.s, MD_GPU_MEM_HOST_READ, sizeof(float) * 2 * pool);
-            ASSERT_TRUE(rb.cpu != NULL);
-            ASSERT_TRUE(md_gpu_copy(g.s, rb.gpu, set->dmat.gpu, sizeof(float) * pool));     // field 0's: the first matrix
-            ASSERT_TRUE(md_gpu_copy(g.s, rb.gpu + sizeof(float) * pool, v.tiles, sizeof(float) * pool));
-            md_gpu_stream_sync(g.s);
-            const bool same = memcmp(rb.cpu, (const float*)rb.cpu + pool, sizeof(float) * pool) == 0;
-            EXPECT_EQ(taken, same);
-            md_gpu_free(g.s, rb.gpu);
-        } else {
-            EXPECT_FALSE(taken);
-        }
+        md_gto_gpu_dmat_view_t v, vo;
+        md_gto_gpu_dmat_view(&v, up[k]);
+        ASSERT_TRUE(set->dm_own != NULL);
+        md_gto_gpu_dmat_view(&vo, set->dm_own);
+        EXPECT_EQ(taken, set->dmat_u[0] == v.tiles);
+        EXPECT_EQ(taken, set->dm_map == v.map);
+        EXPECT_TRUE(set->dm_map == vo.map);                 // the builder made like the given tiles shares their pattern
+        EXPECT_TRUE(set->dmat_u[1] == vo.tiles);
+        EXPECT_EQ(taken ? 0u : 1u, set->dm_store.gpu != 0 ? 1u : 0u);  // not taken: both built, the first stored
         ASSERT_TRUE(md_gto_iso_gpu_evaluate(g.s, set, (const uint32_t[]){0, 1}, 2, pts, 0, N, val, grad));
         for (int f = 0; f < 2; ++f) {
             const iso_ev_err_t e = iso_ev_compare(fl[f], pts, 0, N, val + (size_t)f * N, grad + 3 * (size_t)f * N, 3);
@@ -5211,7 +5203,7 @@ UTEST(gto_iso_gpu_lib, given_tiles_are_taken) {
 // holds its products. On the CPU it evaluates from the tiles (to their cutoff: at 1e-10 the products' field's values,
 // at 1e-6 within what the GPU's evaluation cutoff costs); the CPU's cache declines it. On the GPU only in the D form,
 // from its tiles on the device, which it needs: read where they are alone; beside a density of products, which is built
-// into their pattern; beside another density given as tiles in the same pattern, both copied; one in another pattern
+// into their pattern; beside another density given as tiles in the same pattern, both read where they are; one in another pattern
 // declined. Its values those of the products' field, and its meshes theirs but for the lattice: its surface box is
 // bounded from |D| rather than from the functions, so the root differs.
 UTEST(gto_iso_gpu_lib, density_as_tiles) {
@@ -5338,8 +5330,9 @@ UTEST(gto_iso_gpu_lib, density_as_tiles) {
             md_gto_gpu_dmat_view(&v, u6);
             EXPECT_TRUE(set->factorless);
             EXPECT_EQ(0u, set->num_fn);
-            EXPECT_TRUE(set->dm_borrowed);
-            EXPECT_TRUE(set->dmat.gpu == v.tiles);
+            EXPECT_TRUE(set->dmat_u[0] == v.tiles);
+            EXPECT_TRUE(set->dm_map == v.map);
+            EXPECT_TRUE(set->dm_own == NULL && set->dm_store.gpu == 0);
             ASSERT_TRUE(md_gto_iso_gpu_evaluate(g.s, set, (const uint32_t[]){0}, 1, pts, 0, N, val, grad));
             const iso_ev_err_t e = iso_ev_compare(scf, pts, 0, N, val, grad, 3);
             printf("  amide, the SCF density as its tiles alone (device): |df| %.1e rel, |dgrad| %.1e rel\n", e.val / e.fmax, e.grad / e.gmax);
@@ -5382,7 +5375,7 @@ UTEST(gto_iso_gpu_lib, density_as_tiles) {
             md_gto_iso_gpu_set_destroy(g.s, set);
         }
         // beside a density of products: that one built into their pattern; beside another given as tiles in the same
-        // pattern: both copied
+        // pattern: both read where they are, the set holding none
         {
             const md_gto_iso_field_t* sets[2][2] = { { f6, diff }, { f6, fd } };
             for (int k = 0; k < 2; ++k) {
@@ -5390,7 +5383,20 @@ UTEST(gto_iso_gpu_lib, density_as_tiles) {
                 ASSERT_TRUE(set != NULL);
                 EXPECT_EQ(2u, set->num_dmat);
                 EXPECT_EQ(0u, set->num_fn);
-                EXPECT_FALSE(set->dm_borrowed);
+                md_gto_gpu_dmat_view_t v6, vk;
+                md_gto_gpu_dmat_view(&v6, u6);
+                EXPECT_TRUE(set->dmat_u[0] == v6.tiles);
+                EXPECT_TRUE(set->dm_map == v6.map);
+                if (k == 1) {
+                    md_gto_gpu_dmat_view(&vk, ud);
+                    EXPECT_TRUE(set->dmat_u[1] == vk.tiles);
+                    EXPECT_TRUE(set->dm_own == NULL);
+                } else {
+                    ASSERT_TRUE(set->dm_own != NULL);
+                    md_gto_gpu_dmat_view(&vk, set->dm_own);
+                    EXPECT_TRUE(set->dmat_u[1] == vk.tiles);
+                    EXPECT_TRUE(vk.map == v6.map);      // made like the given tiles: their pattern, not a copy
+                }
                 ASSERT_TRUE(md_gto_iso_gpu_evaluate(g.s, set, (const uint32_t[]){0, 1}, 2, pts, 0, N, val, grad));
                 for (int f = 0; f < 2; ++f) {
                     const iso_ev_err_t e = iso_ev_compare(f == 0 ? scf : diff, pts, 0, N, val + (size_t)f * N, grad + 3 * (size_t)f * N, 3);
@@ -5568,7 +5574,9 @@ UTEST(gto_iso_gpu_lib, composite_of_tiles) {
     iso_gpu_free(&g);
 }
 
-UTEST(gto_iso_gpu_lib, dform_past_65535_aos) {
+// Slow (minutes on a software device: 1287 copies of amide, a mesh of 1.8M vertices): MD_UNITTEST_LARGE=1 runs it.
+UTEST(gto_iso_gpu_lib, dform_past_65535_shells) {
+    if (!getenv("MD_UNITTEST_LARGE")) UTEST_SKIP("set MD_UNITTEST_LARGE=1 (1287 copies of amide past 65535 shells, a mesh of 1.8M vertices)");
     iso_dens_src_t s;
     ASSERT_TRUE(iso_dens_src_load(&s, "amide.h5"));
     iso_dens_prod_t ps;
@@ -5579,8 +5587,10 @@ UTEST(gto_iso_gpu_lib, dform_past_65535_aos) {
         const double* a = ps.left + t * na;
         for (size_t i = 0; i < na; ++i) for (size_t j = 0; j < na; ++j) D[i * na + j] += ps.w[t] * a[i] * a[j];
     }
-    const size_t N = 65536 / na + 2;
+    // past 65535 shells (and so AOs): the D form's local lists keep a shell in 18 bits
+    const size_t N = 65536 / nsh + 2;
     const double S = 24.0;      // bohr: a multiple of the cell size below
+    enum { G = 12 };            // copies a row: layers of G^2, the last copy at ~200 bohr
     md_gto_basis_t big = {0};
     big.num_shells = (uint32_t)(N * nsh);
     big.num_primitives = (uint32_t)(N * npr);
@@ -5589,7 +5599,7 @@ UTEST(gto_iso_gpu_lib, dform_past_65535_aos) {
     big.coeff = (float*)malloc(sizeof(float) * big.num_primitives);
     float* xyz = (float*)malloc(sizeof(float) * 3 * N * nat);
     for (size_t c = 0; c < N; ++c) {
-        const float sx = (float)(S * (double)(c % 9)), sy = (float)(S * (double)((c / 9) % 9)), sz = (float)(S * (double)(c / 81));
+        const float sx = (float)(S * (double)(c % G)), sy = (float)(S * (double)((c / G) % G)), sz = (float)(S * (double)(c / (G * G)));
         for (size_t k = 0; k < nsh; ++k) {
             md_gto_shell_t sh = s.basis.shells[k];
             sh.atom_idx += (uint32_t)(c * nat);
@@ -5607,6 +5617,7 @@ UTEST(gto_iso_gpu_lib, dform_past_65535_aos) {
     const size_t nao = md_gto_basis_num_ao(&big);
     ASSERT_EQ(N * na, nao);
     ASSERT_GT(nao, (size_t)65535);
+    ASSERT_GT(big.num_shells, 65535u);
     printf("  amide x %zu: %zu AOs, %u shells\n", N, nao, big.num_shells);
 
     // the tiles: amide's matrix within a copy, zero across
@@ -5634,7 +5645,7 @@ UTEST(gto_iso_gpu_lib, dform_past_65535_aos) {
     float* p1 = (float*)malloc(sizeof(float) * 3 * M);
     iso_dens_points(pd3, M, &s, &rng);
     const size_t cl = N - 1;
-    const float shift[3] = { (float)(S * (double)(cl % 9)), (float)(S * (double)((cl / 9) % 9)), (float)(S * (double)(cl / 81)) };
+    const float shift[3] = { (float)(S * (double)(cl % G)), (float)(S * (double)((cl / G) % G)), (float)(S * (double)(cl / (G * G))) };
     for (int i = 0; i < M; ++i) for (int c = 0; c < 3; ++c) { p0[3 * i + c] = (float)pd3[3 * i + c]; p1[3 * i + c] = p0[3 * i + c] + shift[c]; }
     double* rv = (double*)malloc(sizeof(double) * M);
     double* rg = (double*)malloc(sizeof(double) * 3 * M);
@@ -5664,7 +5675,7 @@ UTEST(gto_iso_gpu_lib, dform_past_65535_aos) {
         ASSERT_TRUE(set != NULL);
         EXPECT_TRUE(set->factorless);
         ASSERT_TRUE(md_gto_iso_gpu_evaluate(g.s, set, (const uint32_t[]){0}, 1, p1, 0, M, val, grad));
-        // against the same field on the CPU at the same points: what the device's AO indices past 65535 read
+        // against the same field on the CPU at the same points: what the device's shell and AO indices past 65535 read
         double dv = 0.0, dg = 0.0, fmx = 0.0, gmx = 0.0;
         for (int i = 0; i < M; ++i) {
             fmx = fmax(fmx, fabs(rv[i]));
