@@ -142,3 +142,46 @@ UTEST(vec_math, md_float4_cross) {
 	EXPECT_EQ(0.0f, z.y);
 	EXPECT_EQ(1.0f, z.z);
 }
+
+// The rotation of a cross covariance: exact for a set of points superposed on itself, however stretched the set is,
+// and the rotation that was applied for a set against itself turned. A singular value decomposition in single
+// precision (svd3) was off by up to 0.1 in an element here, which gave a stretched peptide fitted on itself an RMSD of
+// 0.15 A.
+UTEST(vec_math, extract_rotation_of_stretched_points) {
+    uint32_t state = 12345u;
+    #define NEXT() (state = state * 1664525u + 1013904223u, (double)(state >> 8) / 16777216.0 * 2.0 - 1.0)
+    double worst_self = 0.0, worst_known = 0.0;
+    for (int it = 0; it < 2000; ++it) {
+        const int n = 5 + it % 40;
+        // Spreads of up to a factor of a thousand between the axes
+        const double sx = pow(10.0, NEXT() * 1.5), sy = pow(10.0, NEXT() * 1.5), sz = pow(10.0, NEXT() * 1.5);
+        double ax = NEXT(), ay = NEXT(), az = NEXT();
+        const double an = sqrt(ax * ax + ay * ay + az * az) + 1.0e-12, ang = NEXT() * 3.1;
+        ax /= an; ay /= an; az /= an;
+        const double c = cos(ang), s = sin(ang), t = 1.0 - c;
+        const double Rk[3][3] = {{t * ax * ax + c,      t * ax * ay - s * az, t * ax * az + s * ay},
+                                 {t * ax * ay + s * az, t * ay * ay + c,      t * ay * az - s * ax},
+                                 {t * ax * az - s * ay, t * ay * az + s * ax, t * az * az + c}};
+        double A[3][3] = {{0}}, As[3][3] = {{0}};
+        for (int i = 0; i < n; ++i) {
+            const double p[3] = {NEXT() * sx, NEXT() * sy, NEXT() * sz};
+            double q[3];
+            for (int a = 0; a < 3; ++a) q[a] = Rk[0][a] * p[0] + Rk[1][a] * p[1] + Rk[2][a] * p[2];   // q = Rk^T p, so Rk q = p
+            for (int a = 0; a < 3; ++a) for (int b = 0; b < 3; ++b) { A[a][b] += p[a] * q[b]; As[a][b] += p[a] * p[b]; }
+        }
+        md_float3x3_t C, Cs;
+        for (int a = 0; a < 3; ++a) for (int b = 0; b < 3; ++b) { C.elem[a][b] = (float)(A[a][b] / n); Cs.elem[a][b] = (float)(As[a][b] / n); }
+        const md_float3x3_t R = md_float3x3_extract_rotation(C), I = md_float3x3_extract_rotation(Cs);
+        for (int col = 0; col < 3; ++col) for (int row = 0; row < 3; ++row) {
+            worst_known = MD_MAX(worst_known, fabs((double)R.elem[col][row] - Rk[row][col]));
+            worst_self  = MD_MAX(worst_self,  fabs((double)I.elem[col][row] - (col == row ? 1.0 : 0.0)));
+        }
+    }
+    #undef NEXT
+    EXPECT_LT(worst_self, 1.0e-6);
+    EXPECT_LT(worst_known, 2.0e-4);     // what the covariance, held in single precision, allows
+    // Nothing to fit: the identity
+    const md_float3x3_t Z = md_float3x3_extract_rotation((md_float3x3_t){0});
+    EXPECT_NEAR(1.0f, Z.elem[0][0], 1.0e-6f);
+    EXPECT_NEAR(0.0f, Z.elem[0][1], 1.0e-6f);
+}

@@ -43,7 +43,7 @@ static const vial_bench_pair_t vial_bench_pairs[] = {
     {"p = distance(com(atom(1:50)), com(atom(51:100)));",     "p = distance(particle[0:50].com, particle[50:100].com)"},
     {"p = angle(1, 2, 3);",                                   "p = angle(particle[0], particle[1], particle[2])"},
     {"p = distance_min(atom(1:50), atom(51:100));",           "p = distance(particle[0:50], particle[50:100], between='closest')"},
-    {"p = count(within(5.0, atom(1:50)));",                   "p = len(within(5.0, of=particle[0:50]) and not particle[0:50])"},
+    {"p = count(within(5.0, atom(1:50)));",                   "p = count(within(5.0, of=particle[0:50]) and not particle[0:50])"},
     {"p = distance(residue(1), residue(2));",                 "p = distance(residue[0].com, residue[1].com)"},
     // The rest of the comparison corpus (test_vial_compare.c), on what the catalyst has
     {"p = distance(1, 300);",                                 "p = distance(particle[0], particle[299])"},
@@ -51,7 +51,7 @@ static const vial_bench_pair_t vial_bench_pairs[] = {
     {"p = angle(1, 50, 120);",                                "p = angle(particle[0], particle[49], particle[119])"},
     {"p = distance_max(atom(1:50), atom(51:100));",           "p = distance(particle[0:50], particle[50:100], between='farthest')"},
     {"p = distance_min(atom(1:20), atom(100:130));",          "p = distance(particle[0:20], particle[99:130], between='closest')"},
-    {"p = count(within(8.0, atom(1:10)));",                   "p = len(within(8.0, of=particle[0:10]) and not particle[0:10])"},
+    {"p = count(within(8.0, atom(1:10)));",                   "p = count(within(8.0, of=particle[0:10]) and not particle[0:10])"},
     {"p = coord_x(atom(10));",                                "p = particle[9].x"},
     {"p = coord_z(com(residue(2)));",                         "p = residue[1].com.z"},
     {"p = angle(residue(1), residue(2), residue(3));",        "p = angle(residue[0].com, residue[1].com, residue[2].com)"},

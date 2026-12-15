@@ -323,36 +323,132 @@ static vial_ssa_t vial_ir__output(const vial_ir_t* ir, const char* name) {
     return 0;
 }
 
-// __all__: exactly the names it lists are published; the others stay for hover, as _names do
-UTEST(vial_ir, all_publishes) {
+// What is published: every top-level name but one that starts with _, and but a value whose length changes per frame,
+// which has no series to be. Neither is an error, both are computed for what reads them, and hover shows them.
+UTEST(vial_ir, what_is_published) {
     md_allocator_i* alloc = md_arena_allocator_create(md_get_heap_allocator(), MD_MEGABYTES(4));
     const md_system_t* sys = vial_test_system('P');
     ASSERT_TRUE(sys != NULL);
-    const char* src = "ca = particle(name='CA')\nd = distance(ca[0], ca[14])\n_h = d * 2\nshown_too = _h + 1\n__all__ = ['d', '_h']\n";
-    md_vial_program_t* prog = md_vial_compile(md_str_from_cstr(src), &(md_vial_compile_desc_t){.sys = sys}, alloc);
-    ASSERT_EQ(0u, (unsigned)md_vial_diagnostics(prog, NULL));
+    const int64_t nf = vial_test_run('P');
+    ASSERT_GT(nf, 0);
+    const char* src = "ca = particle(name='CA')\nd = distance(ca[0], ca[14])\n_h = d * 2\nnear = residue(within(6.0, of=ca[7]))\n"
+                      "rows = distance(near.com, ca[7])\nfar = max(rows)\n";
+    md_vial_program_t* prog = md_vial_compile(md_str_from_cstr(src), &(md_vial_compile_desc_t){.sys = sys, .num_frames = (uint64_t)nf, .run = MD_STR_LIT("run")}, alloc);
+    const md_vial_diagnostic_t* dg;
+    const size_t nd = md_vial_diagnostics(prog, &dg);
+    size_t errors = 0;
+    bool told = false;
+    for (size_t i = 0; i < nd; ++i) {
+        errors += dg[i].severity == MD_VIAL_SEVERITY_ERROR;
+        told = told || !strncmp(dg[i].code, "W0401", 5);
+    }
+    EXPECT_EQ(0u, (unsigned)errors);
+    EXPECT_TRUE(told);
     const md_vial_output_t* o;
     const size_t n = md_vial_outputs(prog, &o);
-    bool d = false, h = false, s = false, ca = false, all = false;
+    bool d = false, h = false, near = false, rows = false, far = false;
     for (size_t i = 0; i < n; ++i) {
         d = d || md_str_eq(o[i].name, MD_STR_LIT("d"));
         h = h || md_str_eq(o[i].name, MD_STR_LIT("_h"));
-        s = s || md_str_eq(o[i].name, MD_STR_LIT("shown_too"));
-        ca = ca || md_str_eq(o[i].name, MD_STR_LIT("ca"));
-        all = all || md_str_eq(o[i].name, MD_STR_LIT("__all__"));
+        near = near || md_str_eq(o[i].name, MD_STR_LIT("near"));
+        rows = rows || md_str_eq(o[i].name, MD_STR_LIT("rows"));
+        far = far || md_str_eq(o[i].name, MD_STR_LIT("far"));
     }
     EXPECT_TRUE(d);
-    EXPECT_TRUE(h);         // listed, so published despite its _
-    EXPECT_FALSE(s);
-    EXPECT_FALSE(ca);
-    EXPECT_FALSE(all);
+    EXPECT_FALSE(h);
+    EXPECT_TRUE(near);      // a selection is a recipe, whatever its length
+    EXPECT_FALSE(rows);     // float[?]: no series
+    EXPECT_TRUE(far);       // reduced from it
     const vial_ir_t* ir = md_vial__run_ir(prog);
     ASSERT_TRUE(ir != NULL);
     for (size_t i = 0; i < md_array_size(ir->outputs); ++i) {
-        const bool listed = md_str_eq(ir->outputs[i].name, MD_STR_LIT("d")) || md_str_eq(ir->outputs[i].name, MD_STR_LIT("_h"));
-        EXPECT_EQ(!listed, ir->outputs[i].hidden);
+        const bool kept = md_str_eq(ir->outputs[i].name, MD_STR_LIT("_h")) || md_str_eq(ir->outputs[i].name, MD_STR_LIT("rows"));
+        EXPECT_EQ(kept, ir->outputs[i].hidden);
     }
+    // It evaluates, and what is reduced from the unpublished rows is there
+    md_vial_eval_t* e = md_vial_eval_create(prog, &(md_vial_eval_desc_t){.sys = sys, .run = MD_STR_LIT("run")}, alloc);
+    ASSERT_TRUE(e != NULL);
+    EXPECT_TRUE(md_vial_eval_run(e));
+    const md_attributes_t* at = md_vial_eval_attributes(e);
+    EXPECT_TRUE(md_attributes_find(at, MD_STR_LIT("script/far")) != NULL);
+    EXPECT_TRUE(md_attributes_find(at, MD_STR_LIT("script/rows")) == NULL);
+    md_vial_eval_free(e);
     md_vial_program_free(prog);
+    md_arena_allocator_destroy(alloc);
+}
+
+// fold(step, x, init, axis=0): one state along the first dimension of an array, within a frame, the state after each
+// element stacked. Against what reductions give: a running sum is cumsum, a running maximum ends at max. And rmsf, the
+// prelude's, against its definition.
+UTEST(vial_ir, fold_along_an_axis) {
+    const md_system_t* sys = vial_test_system('P');
+    ASSERT_TRUE(sys != NULL);
+    const int64_t nf = vial_test_run('P');
+    ASSERT_GT(nf, 2);
+    md_allocator_i* alloc = md_arena_allocator_create(md_get_heap_allocator(), MD_MEGABYTES(16));
+    const char* src =
+        "def add(s, v):\n    return s + v\n"
+        "def far(s, p):\n    return max(s, norm(p))\n"
+        "def in_a_row(n, h):\n    return where(h, n + 1, 0)\n"
+        "ca    = particle(name='CA').xyz\n"
+        "d     = norm(ca)\n"
+        "sums  = fold(add, d, init=0.0, axis=0)\n"
+        "e_sum = max(abs(sums - cumsum(d)))\n"
+        "tops  = fold(far, ca, init=0.0, axis=0)\n"
+        "e_max = abs(tops[-1] - max(d))\n"
+        "vec   = fold(add, ca, init=[0.0, 0.0, 0.0], axis=0)\n"
+        "e_vec = max(abs(vec[-1] - sum(ca, axis=0)))\n"
+        "row   = fold(in_a_row, d > 60.0, init=0, axis=0)\n"
+        "n_far = sum(d > 60.0)\n"
+        "ok    = max(row) <= n_far\n"
+        "four  = fold(add, [1.0, 2.0, 3.0, 4.0], init=0.0, axis=0)\n"
+        "fl    = rmsf(particle)\n"
+        "_p    = particle.xyz\n"
+        "_q    = fit(_p, at(_p, frame=0))\n"
+        "e_fl  = max(abs(fl - sqrt(sum(var(_q, axis='frame'), axis=1))))\n";
+    md_vial_program_t* prog = md_vial_compile(md_str_from_cstr(src), &(md_vial_compile_desc_t){.sys = sys, .num_frames = (uint64_t)nf, .run = MD_STR_LIT("run")}, alloc);
+    const md_vial_diagnostic_t* dg;
+    const size_t nd = md_vial_diagnostics(prog, &dg);
+    for (size_t i = 0; i < nd; ++i) printf("%.5s %.*s\n", dg[i].code, (int)dg[i].message.len, dg[i].message.ptr);
+    ASSERT_EQ(0u, (unsigned)nd);
+    md_vial_hover_t h;
+    ASSERT_TRUE(md_vial_hover(prog, (uint32_t)(strstr(src, "sums  =") - src), &h));
+    EXPECT_STREQ(u8"float[15] Å", h.type);
+    ASSERT_TRUE(md_vial_hover(prog, (uint32_t)(strstr(src, "vec   =") - src), &h));
+    EXPECT_STREQ(u8"float[15][3] Å", h.type);
+    ASSERT_TRUE(md_vial_hover(prog, (uint32_t)(strstr(src, "row   =") - src), &h));
+    EXPECT_STREQ("int[15]", h.type);
+    ASSERT_TRUE(md_vial_hover(prog, (uint32_t)(strstr(src, "four  =") - src), &h));
+    EXPECT_STREQ("float[4]", h.type);
+    md_vial_eval_t* e = md_vial_eval_create(prog, &(md_vial_eval_desc_t){.sys = sys, .run = MD_STR_LIT("run"), .executor = test_executor_of_threads(2)}, alloc);
+    ASSERT_TRUE(e != NULL);
+    ASSERT_TRUE(md_vial_eval_run(e));
+    const md_attributes_t* at = md_vial_eval_attributes(e);
+    const md_attribute_t* es = md_attributes_find(at, MD_STR_LIT("script/e_sum"));
+    const md_attribute_t* em = md_attributes_find(at, MD_STR_LIT("script/e_max"));
+    const md_attribute_t* ev = md_attributes_find(at, MD_STR_LIT("script/e_vec"));
+    const md_attribute_t* ok = md_attributes_find(at, MD_STR_LIT("script/ok"));
+    const md_attribute_t* f4 = md_attributes_find(at, MD_STR_LIT("script/four"));
+    const md_attribute_t* ef = md_attributes_find(at, MD_STR_LIT("script/e_fl"));
+    ASSERT_TRUE(es && em && ev && ok && f4 && ef && es->data && em->data && ev->data && ok->data && f4->data && ef->data);
+    for (int64_t f = 0; f < nf; ++f) {
+        EXPECT_NEAR(0.0f, ((const float*)es->data)[f], 2e-3f);      // sums of 15 distances of some 50 A, in another order
+        EXPECT_EQ(0.0f, ((const float*)em->data)[f]);
+        EXPECT_NEAR(0.0f, ((const float*)ev->data)[f], 2e-3f);
+        EXPECT_EQ(1, ((const uint8_t*)ok->data)[f]);
+    }
+    EXPECT_EQ(1.0f, ((const float*)f4->data)[0]);
+    EXPECT_EQ(3.0f, ((const float*)f4->data)[1]);
+    EXPECT_EQ(6.0f, ((const float*)f4->data)[2]);
+    EXPECT_EQ(10.0f, ((const float*)f4->data)[3]);
+    EXPECT_NEAR(0.0f, ((const float*)ef->data)[0], 1e-4f);
+    md_vial_eval_free(e);
+    md_vial_program_free(prog);
+    // Only the first dimension, or the frames
+    md_vial_program_t* bad = md_vial_compile(MD_STR_LIT("def add(s, v):\n    return s + v\nx = fold(add, particle.xyz, init=0.0, axis=1)\n"), &(md_vial_compile_desc_t){.sys = sys}, alloc);
+    ASSERT_EQ(1u, (unsigned)md_vial_diagnostics(bad, &dg));
+    EXPECT_EQ(0, strncmp(dg[0].code, "E0316", 5));
+    md_vial_program_free(bad);
     md_arena_allocator_destroy(alloc);
 }
 
@@ -686,7 +782,7 @@ UTEST(vial_ir, eval_threads) {
         "ends = distance(ca[0], ca[14])\n"
         "m    = mean(ends, axis='frame')\n"
         "dev  = ends - m\n"
-        "near = len(within(6.0, of=ca[0:3]))\n"
+        "near = count(within(6.0, of=ca[0:3]))\n"
         "cp   = distance(ca[0:5], ca[8:15], between='closest')\n"
         "big  = zeros(100) + ends\n"
         "acc  = cumulative(ends, op='sum')\n";
@@ -1988,7 +2084,7 @@ UTEST(vial_ir, hover_values) {
         ASSERT_TRUE(md_vial_expr_info(prog, AT("contacts(rs, cutoff", 1), &h));
         EXPECT_STREQ(u8"particle centres within 4.5 Å", h.note);
         ASSERT_TRUE(md_vial_expr_info(prog, AT("contacts(rs, surface", 1), &h));
-        EXPECT_STREQ("between van der Waals surfaces", h.note);
+        EXPECT_STREQ("van der Waals surfaces within 0.5 Å", h.note);
     }
     md_vial_draw_desc_t desc = {.prog = prog, .sys = sys, .run = MD_STR_LIT("run"), .frame = 3, .element = -1};
     md_vial_value_t v;
@@ -2674,6 +2770,8 @@ UTEST(vial_ir, attr_reads_the_run_per_frame) {
     ASSERT_NE(MD_ATTRIBUTE_INVALID, vial_ir__publish_f64(t, "run/t/obs/time", f1, MD_ATTRIBUTE_FLAG_TEMPORAL, md_unit_picosecond(), ot));
     ASSERT_NE(MD_ATTRIBUTE_INVALID, vial_ir__publish_f64(t, "run/t/obs/value", f1, MD_ATTRIBUTE_FLAG_TEMPORAL, md_unit_kelvin(), ov));
     ASSERT_NE(MD_ATTRIBUTE_INVALID, vial_ir__publish_f64(t, "run/t/obs/vec", f3, MD_ATTRIBUTE_FLAG_TEMPORAL, md_unit_none(), ow));
+    // A length a file gives in nm, as an energy file gives its box: read in VIAL's unit for a length
+    ASSERT_NE(MD_ATTRIBUTE_INVALID, vial_ir__publish_f64(t, "run/t/obs/len", f1, MD_ATTRIBUTE_FLAG_TEMPORAL, md_unit_nanometer(), ov));
     double* ov3 = md_alloc(alloc, R * sizeof(double));
     for (uint32_t r = 0; r < R; ++r) ov3[r] = 3.0 * ot[r];
     ASSERT_NE(MD_ATTRIBUTE_INVALID, vial_ir__publish_f64(t, "run/t/obs/value_b", f1, MD_ATTRIBUTE_FLAG_TEMPORAL, md_unit_kelvin(), ov3));
@@ -2698,7 +2796,7 @@ UTEST(vial_ir, attr_reads_the_run_per_frame) {
     ASSERT_NE(MD_ATTRIBUTE_INVALID, md_attributes_publish_atom_column(t, MD_STR_LIT("atom/q"), md_unit_elementary_charge(), 1, q0, N));
 
     const char* src = "v = attr('obs/value')\nw = attr('obs/vec')[2]\ns = attr('sparse/v')\nk = attr('k')[1]\n"
-                      "q = attr('q', of=particle[0:3])[2]\nvs = attr('obs/value*')\nvb = vs[1]\n";
+                      "q = attr('q', of=particle[0:3])[2]\nvs = attr('obs/value*')\nvb = vs[1]\nln = attr('obs/len')\nrl = attr('obs/len') / 1 nm\n";
     md_vial_program_t* prog = md_vial_compile(md_str_from_cstr(src), &(md_vial_compile_desc_t){.sys = &sys, .run = MD_STR_LIT("run/t")}, alloc);
     ASSERT_TRUE(prog != NULL);
     const md_vial_diagnostic_t* dg;
@@ -2712,6 +2810,10 @@ UTEST(vial_ir, attr_reads_the_run_per_frame) {
     EXPECT_TRUE(strstr(h.type, "missing") != NULL);
     ASSERT_TRUE(md_vial_hover(prog, (uint32_t)(strstr(src, "v = ") - src), &h));
     EXPECT_TRUE(strstr(h.type, "missing") == NULL);
+    ASSERT_TRUE(md_vial_hover(prog, (uint32_t)(strstr(src, "ln = ") - src), &h));
+    EXPECT_STREQ(u8"float Å", h.type);
+    ASSERT_TRUE(md_vial_hover(prog, (uint32_t)(strstr(src, "rl = ") - src), &h));
+    EXPECT_STREQ("float", h.type);
     md_vial_eval_t* e = md_vial_eval_create(prog, &(md_vial_eval_desc_t){.sys = &sys, .run = MD_STR_LIT("run/t"), .executor = test_executor_of_threads(2)}, alloc);
     ASSERT_TRUE(e != NULL);
     const bool ran = md_vial_eval_run(e);
@@ -2726,7 +2828,11 @@ UTEST(vial_ir, attr_reads_the_run_per_frame) {
     const md_attribute_t* aq = md_attributes_find(out, MD_STR_LIT("script/q"));
     const md_attribute_t* ak = md_attributes_find(out, MD_STR_LIT("script/k"));
     const md_attribute_t* ab = md_attributes_find(out, MD_STR_LIT("script/vb"));
+    const md_attribute_t* al = md_attributes_find(out, MD_STR_LIT("script/ln"));
+    const md_attribute_t* ar = md_attributes_find(out, MD_STR_LIT("script/rl"));
     ASSERT_TRUE(av && aw && as && aq && ak && ab && av->data && aw->data && as->data && aq->data && ak->data && ab->data);
+    ASSERT_TRUE(al && ar && al->data && ar->data);
+    EXPECT_TRUE(md_unit_equal(al->unit, md_unit_angstrom()));
     ASSERT_EQ(F, av->format.shape[0]);
     for (uint32_t f = 0; f < F; ++f) {
         EXPECT_NEAR(2.0 * ft[f], ((const float*)av->data)[f], 1e-3 * (1.0 + ft[f]));
@@ -2736,6 +2842,9 @@ UTEST(vial_ir, attr_reads_the_run_per_frame) {
         else EXPECT_TRUE(sv != sv);     // missing, published as NaN
         EXPECT_NEAR(100.0 * f + 2.0, ((const float*)aq->data)[f], 1e-3);
         EXPECT_NEAR(3.0 * ft[f], ((const float*)ab->data)[f], 1e-3 * (1.0 + ft[f]));
+        // 2 t nm is 20 t Å, and over 1 nm the number 2 t again
+        EXPECT_NEAR(20.0 * ft[f], ((const float*)al->data)[f], 1e-2 * (1.0 + ft[f]));
+        EXPECT_NEAR(2.0 * ft[f], ((const float*)ar->data)[f], 1e-3 * (1.0 + ft[f]));
     }
     EXPECT_NEAR(4.0, ((const float*)ak->data)[0], 1e-6);
     md_vial_eval_free(e);
@@ -3922,9 +4031,9 @@ UTEST(vial_ir, within_matches_matrix) {
     const char* src =
         "_e = distance(particle.xyz[:, None], particle[0:3].xyz)\n"
         "_f = distance(particle.xyz[:, None], particle(name='CA').xyz)\n"
-        "bad = abs(len(within(4.5, of=particle[0:3])) - sum(any(_e <= 4.5, axis=1)))"
-        " + abs(len(within(6.0, of=particle(name='CA'))) - sum(any(_f <= 6.0, axis=1)))"
-        " + abs(len(within(0.5, of=particle[0:3])) - sum(any(_e <= 0.5, axis=1)))\n";
+        "bad = abs(count(within(4.5, of=particle[0:3])) - sum(any(_e <= 4.5, axis=1)))"
+        " + abs(count(within(6.0, of=particle(name='CA'))) - sum(any(_f <= 6.0, axis=1)))"
+        " + abs(count(within(0.5, of=particle[0:3])) - sum(any(_e <= 0.5, axis=1)))\n";
     for (int plain = 0; plain < 2; ++plain) {
         vial_ir__run_t r;
         ASSERT_TRUE(vial_ir__start(&r, src, sys));
@@ -4146,8 +4255,8 @@ UTEST(vial_ir, at_in_a_def) {
     ASSERT_GT(vial_test_run('P'), 3);
     md_allocator_i* alloc = md_arena_allocator_create(md_get_heap_allocator(), MD_MEGABYTES(8));
     const char* src =
-        "def first_x(r: body):\n    return at(r.xyz, frame=0)[0, 0]\n"
-        "def drift(r: body):\n    return rmsd(r, at(r.xyz, frame=0))\n"
+        "def first_x(r: points):\n    return at(r.xyz, frame=0)[0, 0]\n"
+        "def drift(r: points):\n    return rmsd(r, at(r.xyz, frame=0))\n"
         "x0 = first_x(residue)\n"
         "x  = residue[1].xyz[0, 0]\n"
         "per_res = drift(residue)\n"
