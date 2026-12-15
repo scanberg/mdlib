@@ -14,17 +14,31 @@
 #include "vial_test_systems.h"
 
 #define VIAL_REFERENCE_PATH MD_UNITTEST_SOURCE_DIR "/../docs/vial_reference.md"
+#define VIAL_GUIDE_PATH     MD_UNITTEST_SOURCE_DIR "/../docs/vial_guide.md"
 #define VIAL_PRELUDE_PATH   MD_UNITTEST_SOURCE_DIR "/../src/vial/prelude.vial"
 
 struct vial_spec {
     md_allocator_i* alloc;
     md_str_t text;
+    size_t guide_at;        // where the guide starts in text, which is the reference and then the guide
     vial_spec_t spec;
 };
 
 UTEST_F_SETUP(vial_spec) {
     utest_fixture->alloc = md_arena_allocator_create(md_get_heap_allocator(), MD_MEGABYTES(4));
-    utest_fixture->text  = md_load_textfile(MD_STR_LIT(VIAL_REFERENCE_PATH), utest_fixture->alloc);
+    // The reference, and after it the guide, whose examples are held to their results as the reference's are: a line
+    // number past the reference's last is the guide's, counted on from there (vial_spec.reads prints where it starts)
+    const md_str_t ref   = md_load_textfile(MD_STR_LIT(VIAL_REFERENCE_PATH), utest_fixture->alloc);
+    const md_str_t guide = md_load_textfile(MD_STR_LIT(VIAL_GUIDE_PATH), utest_fixture->alloc);
+    ASSERT_FALSE(md_str_empty(ref));
+    ASSERT_FALSE(md_str_empty(guide));
+    char* both = md_alloc(utest_fixture->alloc, ref.len + guide.len + 2);
+    memcpy(both, ref.ptr, ref.len);
+    both[ref.len] = '\n';
+    memcpy(both + ref.len + 1, guide.ptr, guide.len);
+    both[ref.len + 1 + guide.len] = '\0';
+    utest_fixture->text = (md_str_t){both, ref.len + 1 + guide.len};
+    utest_fixture->guide_at = ref.len + 1;
     ASSERT_FALSE(md_str_empty(utest_fixture->text));
     vial_spec_read(&utest_fixture->spec, utest_fixture->text, utest_fixture->alloc);
 }
@@ -40,6 +54,11 @@ UTEST_F(vial_spec, reads) {
     const size_t num_blocks = md_array_size(spec->blocks);
     EXPECT_GE(num_blocks, 20);
     EXPECT_EQ(0, spec->num_unparsed);
+
+    // The guide's examples follow the reference's, and a line reported past the reference's last is the guide's
+    size_t ref_lines = 0;
+    for (size_t i = 0; i < utest_fixture->guide_at; ++i) ref_lines += utest_fixture->text.ptr[i] == '\n';
+    printf("vial reference: %zu lines; a line past it is docs/vial_guide.md's, less %zu\n", ref_lines, ref_lines);
 
     size_t num_result = 0, num_error = 0, num_warning = 0, num_filter_blocks = 0, num_cont = 0;
     size_t by_structure[3] = {0};  // T, P, none
@@ -706,7 +725,7 @@ UTEST_F(vial_spec, index_matches) {
         fwrite("\n", 1, 1, f);
         fwrite(want.ptr, 1, want.len, f);
         fwrite("\n", 1, 1, f);
-        fwrite(e, 1, text.len - (size_t)(e - text.ptr), f);
+        fwrite(e, 1, utest_fixture->guide_at - 1 - (size_t)(e - text.ptr), f);    // the reference alone: the guide follows it in text
         fclose(f);
         printf("docs/vial_reference.md: the index of functions written anew\n");
         return;
