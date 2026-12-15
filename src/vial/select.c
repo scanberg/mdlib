@@ -1309,13 +1309,32 @@ md_str_t md_vial_part_name(const md_system_t* sys, size_t part_idx) {
     return sys && part_idx < sys->part.count ? vial_part_name(sys, (uint32_t)part_idx) : (md_str_t){0};
 }
 
-static bool part_passes(const vial_sys_t* s, const vial_select_t* q, uint32_t p) {
+// Whether any of the residues [rb, re) is filed under a chain the filter takes. A chain id is a label the data files
+// residues under, and a part, a strand or a molecule is what the bonds make: neither is nested in the other, so one of
+// them may hold residues of several chains, and is of a chain when any of its residues is.
+static bool chain_matches_residues(const vial_sys_t* s, const vial_filter_t* f, uint32_t rb, uint32_t re) {
+    int32_t last = INT32_MIN;
+    for (uint32_t r = rb; r < re; ++r) {
+        const int32_t c = vial_sys_res_chain(s, r);
+        if (c == last) continue;
+        last = c;
+        if (chain_matches(s, f, c)) return true;
+    }
+    return false;
+}
+
+// last_part: the last part of the unit, p itself but for a strand of several
+static bool part_passes(const vial_sys_t* s, const vial_select_t* q, uint32_t p, uint32_t last_part) {
     if (q->particle_kind && !(s->part_kind[p] >= VIAL_PART_PEPTIDE && s->part_kind[p] <= VIAL_PART_POLYMER)) return false;    // polymer()
     for (size_t i = 0; i < md_array_size(q->filters); ++i) {
         const vial_filter_t* f = &q->filters[i];
         switch (f->key) {
         case VIAL_KEY_KIND:  if (!match_part_kind(f, s->part_kind[p])) return false; break;
-        case VIAL_KEY_CHAIN: if (!chain_matches(s, f, s->part_chain[p])) return false; break;
+        case VIAL_KEY_CHAIN: {
+            const md_urange_t r0 = md_system_part_residue_range(s->sys, p), r1 = md_system_part_residue_range(s->sys, last_part);
+            if (!chain_matches_residues(s, f, r0.beg, r1.end)) return false;
+            break;
+        }
         case VIAL_KEY_NAME:  if (!match_str(f, vial_part_name(s->sys, p), true)) return false; break;
         default: break;
         }
@@ -1437,7 +1456,18 @@ static bool molecule_passes(const vial_sys_t* s, const vial_select_t* q, uint32_
             if (t < 0 || !match_str(f, md_system_molecule_type_name(s->sys, (size_t)t), true)) return false;
             break;
         }
-        case VIAL_KEY_CHAIN: if (!chain_matches(s, f, s->mol_chain[m])) return false; break;     // need_mols ran
+        case VIAL_KEY_CHAIN: {      // need_mols ran: its particles ascend, so its residues do
+            bool any = false;
+            uint32_t last = NONE32;
+            for (uint32_t k = s->mol_offset[m]; k < s->mol_offset[m + 1] && !any; ++k) {
+                const uint32_t r = atom_res(s, s->mol_atoms[k]);
+                if (r == last || r == NONE32) continue;
+                last = r;
+                any = chain_matches(s, f, vial_sys_res_chain(s, r));
+            }
+            if (!any) return false;
+            break;
+        }
         default: break;
         }
     }
@@ -1581,10 +1611,10 @@ vial_sets_t* vial_select(vial_sys_t* s, const vial_select_t* q, md_allocator_i* 
         case VIAL_LEVEL_RESIDUE:  pass = residue_passes(s, q, u);  size = (uint32_t)md_system_residue_atom_count(s->sys, u); break;
         case VIAL_LEVEL_PART:
             if (strands) {
-                pass = part_passes(s, q, strand_part[u]);
+                pass = part_passes(s, q, strand_part[u], strand_part[u + 1] - 1);
                 size = md_system_part_atom_range(s->sys, strand_part[u + 1] - 1).end - md_system_part_atom_range(s->sys, strand_part[u]).beg;
             } else {
-                pass = part_passes(s, q, u);
+                pass = part_passes(s, q, u, u);
                 const md_urange_t r = md_system_part_atom_range(s->sys, u);
                 size = r.end - r.beg;
             }

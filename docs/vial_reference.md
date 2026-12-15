@@ -278,9 +278,9 @@ d_min  = min(d_near)                                   # warning W0405 -> float 
 
 ## Selectors, keywords and scope
 
-A system is built of particles, residues, parts and molecules, each nested in the next. A part is a piece of a molecule by its bonds: one segment of a polymer strand, one glycan tree, one ligand, one lipid, one ion or one water. A strand goes on over a gap, residues missing between two that the bonds do not join, as two parts, its segments, and ends where the chemistry says it does; `polymer` is the strand whole. A molecule is what the bonds hold together, and with a topology it is the topology's molecule, so a glycoprotein is one molecule of several parts. A chain is not a level of it: it is the author's chain id, a label that the data files particles of any level under, and it is never inferred. Where the data gives no chain ids, as in a GRO file or a PDB file written by a simulation, the system has no chains, and a strand is found as a part.
+A selector names a way of cutting a system into units: particles, residues, parts, polymers, molecules, chains, rings, fragments, groups. They are ranges on different scales, and none is nested in another by rule. A residue is the data's: the particles it files under one name and number. A part is a piece of a molecule by its bonds: one segment of a polymer strand, one glycan tree, one ligand, one lipid, one ion or one water. A strand goes on over a gap, residues missing between two that the bonds do not join, as two parts, its segments, and ends where the chemistry says it does; `polymer` is the strand whole. A molecule is what the bonds hold together, and with a topology it is the topology's molecule, so a glycoprotein is one molecule of several parts. A chain is the author's chain id, a label that the data files residues under, and it is never inferred: where the data gives no chain ids, as in a GRO file or a PDB file written by a simulation, the system has no chains, and a strand is found as a part. A ring or a fragment may cross from one residue into the next, a molecule may hold residues of two chains, and a group holds whatever it was given. So no selector assumes that one kind of unit lies within another: wherever two kinds meet, as in `residue(s)`, `s.residue` or `part(chain='A')`, what counts is the particles they share.
 
-`particle()` returns one set; the grouping selectors return one set per unit. A selector written without parentheses means all its units, and every selector searches its scope. A selector is narrowed in two ways, which differ at the edges of a set: `residue(s)` is every residue that holds a particle of `s`, whole, and `s.residue` is every residue within `s`, each with only the particles it shares with `s`. See Scope.
+`particle()` returns one set; the grouping selectors return one set per unit. A selector written without parentheses means all its units, and every selector searches its scope. A selector meets a set in two ways, which differ at the edges of the set: `residue(s)` is every residue that shares a particle with `s`, whole, and `s.residue` is every residue that shares a particle with `s`, each cut to the particles it shares. The second is the selector with `s` as its scope, and that is all a dot means: `s.residue(...)[i]` is `residue(scope=s, ...)[i]`. See Scope.
 
 Names are singular, as every function's is, whatever the shape of what they give: the type says that, `particle()` one set and `residue()` one per residue. `atom` and `bead` are `particle` narrowed to a kind, not other names for it, so positions count within them: `atom[i]` is the i-th atom, which is `particle[i]` only where no bead or virtual site comes before it, and a number from another tool, which counts every particle, is a position in `particle`. Where a system holds both, `atom(name='C1')` and `bead(name='C1')` pick different particles. A bare number is not a selector argument (E0205), since it says neither which count it is in nor where that starts: `residue(id=5)` is the file's residue 5, in every chain that has one, and `residue[4]` the fifth residue, v1's `residue(5)`.
 
@@ -327,15 +327,15 @@ Names are singular, as every function's is, whatever the shape of what they give
 |  | `ss` | its secondary structure in the frame, by DSSP: helix\_alpha, helix\_310, helix\_pi, sheet, bridge, turn, bend, coil, and helix any of the three helices; see Roles. A selection by it is made per frame | string or list |
 | `part` | `name` | the description of its type: the file's, as an mmCIF entity's, else what it is, the kind of a polymer or water and the residue names of anything else, such as GTP or NAG-NAG | a glob, or a list |
 |  | `kind` | polymer, peptide, nucleic, dna, rna, glycan, ligand, lipid, ion, water; see below | string or list |
-|  | `chain` | the author id of its chain | string or list |
+|  | `chain` | an author chain id any of its residues is filed under | string or list |
 | `polymer` | `name` | as a part's | a glob, or a list |
 |  | `kind` | polymer, peptide, nucleic, dna, rna | string or list |
-|  | `chain` | the author id of its chain | string or list |
+|  | `chain` | an author chain id any of its residues is filed under | string or list |
 | `ring` | `kind` | its tags: aromatic (every bond), hetero (an atom other than C), fused (a bond shared with another ring), fused\_aromatic (an aromatic ring of a fused aromatic system, a bond shared with another aromatic ring: naphthalene, indole, a purine), sugar (a furanose or pyranose). An aliphatic ring is `not 'aromatic'`, a heteroaromatic one `'hetero' and 'aromatic'` | string or list |
 |  | `size` | the number of atoms | int, `a..b` or a list |
 |  | `pucker` | the kind of its conformation in the frame: planar, chair, boat, skew, half\_chair, envelope, twist; a ring of 5 or 6 atoms has one, under 0.1 Å of amplitude planar. A selection by it is made per frame | string or list |
 | `molecule` | `name` | the name of its molecule type: the topology's, else what its parts are, such as peptide, GTP or water | a glob, or a list |
-|  | `chain` | the author id of its chain | string or list |
+|  | `chain` | an author chain id any of its residues is filed under | string or list |
 | `chain` | `id` | the author chain id | string or list |
 | `group` | `name` | the group's name | a glob, or a list |
 | `fragment` | `name` | the fragment's name, as a particle's tooltip gives it | a glob, or a list |
@@ -517,7 +517,7 @@ A group is a named set of particles that the data or the user gives rather than 
 eg   = group(role='energy')                            # -> set[n]: Protein, then SOL
 prot = group('Protein')                                # -> set: one group, with both roles
 d    = distance(eg[0], eg[1], between='closest')       # -> float Å, frame: the closest approach of the two
-lys  = group('Protein').residue(name='LYS')            # -> set: the lysines' particles within the group
+lys  = group('Protein').residue(name='LYS')            # -> set[n]: the lysines within the group, each cut to it
 ```
 
 ### Predefined names
@@ -528,8 +528,8 @@ lys  = group('Protein').residue(name='LYS')            # -> set: the lysines' pa
 
 - In a script the scope is the system. In a filter it is the set viamd evaluates it within: a representation group, or one reference structure of a density volume.
 - Positions count from the scope's start; ids are kept. The scope is all there is, so a unit partly inside it appears with only its particles inside.
-- A selector is narrowed to a set in two ways. `residue(s)`, with the set as its positional argument, is every residue that holds a particle of `s`, whole within the scope: `residue(within(5.0, of=lig))` is the whole residues near the ligand. `s.residue`, the selector after a dot, is every residue within `s`, each with only the particles it shares with `s`: `protein.residue` is the protein's residues, and `s.residue[0]` the first of them. A view takes the selector's arguments too, `s.residue('HIS')`, and `s['CA']` is `s.particle['CA']`; see Indexing. `particle(s)` and `s.particle` are both `s`.
-- `scope=` is the dotted form as a keyword: `residue(scope=s, name='HIS')` is `s.residue('HIS')`. It is there for a filter, whose scope is its representation group, to reach outside it with `scope=system`, and for a def that is handed its scope as an argument. Spatial selectors search the scope, but their points may lie outside it.
+- A selector meets a set in two ways. `residue(s)`, with the set as its positional argument, is every residue that shares a particle with `s`, whole within the scope: `residue(within(5.0, of=lig))` is the whole residues near the ligand. `s.residue`, the selector after a dot, is the same residues, each cut to the particles it shares with `s`: `protein.residue` is the protein's residues, and `s.residue[0]` the first of them. Neither asks whether residues lie within `s` or `s` within residues: only what they share. `particle(s)` and `s.particle` are both `s`.
+- The dot is the keyword `scope=`, and nothing else: `s.residue` is `residue(scope=s)`, `s.residue('HIS')` is `residue(scope=s, name='HIS')`, and a subscript after either picks among those units, so `s.residue('HIS')[0]` is the first HIS within `s`. The keyword is there for a filter, whose scope is its representation group, to reach outside it with `scope=system`, and for a def that is handed its scope as an argument; written with the dot, a call takes no `scope=` (E0202). Spatial selectors search the scope, but their points may lie outside it. On an array of sets the dot is the same of each set; see Indexing.
 - Scopes nest. A scope that changes per frame makes everything evaluated within it frame stage.
 
 ```python
@@ -539,6 +539,7 @@ ch     = chain                                       # -> set[3]
 a      = chain('A')                                  # -> set: every particle filed under chain A
 pa     = particle(chain='A')                         # -> set
 n_gtp  = count(particle(resname='GTP'))              # -> 32
+l_gtp  = len(particle(resname='GTP'))                # error E0313: one set has no dimension; its particles are count(...)
 both   = residue(id=501)                                # -> set[2]: GTP in A, GDP in B; the shape shows it
 p501   = particle(resid=501)                         # warning W0602: the merge would hide two chains
 wat    = residue(kind='water')                       # -> set[8]
@@ -616,11 +617,11 @@ Positions count from 0 and are written as subscripts; ids are the file's numbers
 | `s[['N', 'CA', 'C']]` | within each set, the particle of each name, stacked along a new last dimension: `angle(rs[['N', 'CA', 'C']])` | the shape and `[3]`, one particle each |
 | `s.particle[i]` on a set or an array of sets | within each set, its particle at position i, counted from the end when negative: v1's positions within a structure | the same shape, a set of one particle per set |
 | `s.particle[[1, 0, 2]]` | within each set, its particles at those positions, stacked along a new last dimension: `angle(rs.particle[[1, 0, 2]])` is v1's `angle(2,1,3) in residue(...)` for every residue of `rs` | the shape and `[3]`, one particle each |
-| `s.particle(element='O')` | within each set, the particles the selector with those arguments gives, as `particle()` takes them | the same shape, a set per set |
 | `s.atom[i]`, `s.bead[i]` | within each set, its i-th atom or bead, counted among those alone | the same shape, a set of one particle per set |
-| `s.residue[i]`, and `.ring`, `.part`, `.polymer`, `.molecule`, `.head`, `.tail` | within each set, the i-th unit of the selector it holds, in the system's order, with the particles it shares with the set: `chain.residue[[0, -1]]` is the first and last residue of each chain, `residue('PHE').ring[0]` each PHE's ring | the same shape, a set per set; a list stacks |
-| `s.residue('HIS')` | within each set, the particles of the units the selector with those arguments gives | the same shape, a set per set |
-| `s.residue`, `s.ring`, `s.atom`... alone, on one set | every unit of the selector within the set, each with the particles it shares with the set: `protein.residue` is the residues of the protein, `chain[0].residue[0:2]` its first two, `residue('PHE')[0].ring` one PHE's ring. The same as `residue(scope=s)`; on an array of sets it would be ragged, and is E0319 | `set[n]` for a grouping selector, `set` for `.particle`, `.atom` and `.bead`; frame stage when the set is |
+| `s.residue[i]`, and `.ring`, `.part`, `.polymer`, `.molecule`, `.chain`, `.head`, `.tail` | `residue(scope=s)[i]`: of the units of the selector that share particles with the set, the i-th in the system's order, cut to the set. On an array of sets, of each: `chain.residue[[0, -1]]` is the first and last residue of each chain, `residue('PHE').ring[0]` each PHE's ring | on one set a set, or a shorter array; on an array the same shape, a set per set; a list stacks |
+| `s.residue('HIS')`, `s.residue('HIS')[i]` | `residue(scope=s, name='HIS')`: the units within the set that the selector with those arguments gives, each cut to the set, and the i-th of them. On an array of sets the units of each differ in number, so only a position stacks, `rs.ring(kind='aromatic')[0]`, the first of each; alone it is E0319 | on one set `set[n]`; on an array with a position the same shape, a set per set |
+| `s.particle(element='O')`, and `.atom(...)`, `.bead(...)` | `particle(scope=s, element='O')`: the particles of the set that the selector with those arguments gives, one set. On an array of sets one set per set, which stacks: the particles of each chain's HIS are `chain.particle(resname='HIS')` | the same shape, a set per set |
+| `s.residue`, `s.ring`, `s.atom`... alone, on one set | `residue(scope=s)`: every unit of the selector that shares particles with the set, each cut to it: `protein.residue` is the residues of the protein, `chain[0].residue[0:2]` its first two, `residue('PHE')[0].ring` one PHE's ring. On an array of sets it would be ragged, and is E0319 | `set[n]` for a grouping selector, `set` for `.particle`, `.atom` and `.bead`; frame stage when the set is |
 | `s[mask]` on a set, with a bool per particle of s | its particles where the mask is true: `particle[particle.z in 20.0..25.0]` is a slab, as v1's `within_z(20:25)` | a set; frame stage when the mask is |
 | `at(x, frame=k)`, `at(x, time=t)` | frame k of a frame value, or the frame closest to time t, read once before the other frames | a static value |
 | `rmsf[s]` with a set | the values of the particles in set s; an intersection | a shorter dimension over those particles |
@@ -634,7 +635,7 @@ Positions count from 0 and are written as subscripts; ids are the file's numbers
 - What a `for` takes follows the type, never how many sets there are: `for r in residue(within(5.0, of=residue[14]))` takes residues in every frame, also one where a single residue is near, since a selector gives an array (`set[?]`). Only one set, with no dimension, gives particles.
 - A `for` over one set takes its particles one at a time, as over any set: `for r in residue[2]` gives the particles of that residue, so `r[2]` in it is E0304. Over one residue as an array of one, slice it, `residue[2:3]`; or take its particles at once, `angle(residue[2][[2, 8, 9]])`.
 - A list in a subscript stacks: `s[['N', 'CA', 'C']]` by names and `s.particle[[1, 0, 2]]` by positions give one particle per entry along a new last dimension, which `angle`, `dihedral` and `distance` take as their one argument. On one set, `s[[1, 0, 2]]` is the same as `s.particle[[1, 0, 2]]`; `particle(s[[1, 0, 2]])` merges them back into one set. A name in a list has no `*` or `?`.
-- A selector after a dot is that selector within each set, for the subscript or call it starts. `.particle`, `.atom` and `.bead` count particles, `.residue`, `.ring`, `.part`, `.polymer`, `.molecule`, `.head` and `.tail` the units each set holds, each with the particles it shares with the set. Positions count within each set in the system's order, so a particle's position depends on how a force field orders a residue's atoms, which a name does not. A set too short for a position has an empty set in its place, as for a name (W0609). A view must be finer than the units it looks into: `residue.chain[0]` is E0319 with the fix `chain(residue)`, the chains that hold them, while one set may hold any, so `protein.residue[-1]` is the last residue of the protein. Alone, on one set, a view is every unit within it, `residue(scope=s)`: `protein.residue`. Alone on an array of sets it is E0319, since the result would be ragged, with the fix `residue(rs)` for the residues of them all. `bond` is no view: a set's bonds are pairs whose number differs from set to set, so `bond(s)` takes one set. VIAL has no other methods, and `s.count` is E0319 with the fix `count(s)`.
+- A selector after a dot is that selector with the set as its scope: `x.sel(args)[i]` is `sel(scope=x, args)[i]`, whatever `sel` and `x` are. `.particle`, `.atom` and `.bead` give particles, the other selectors the units that share particles with the set, each cut to it. Any selector may follow any set, since no unit is nested in another by rule: `residue.chain[0]` is the chain each residue is filed under, cut to the residue, and `part[1].chain` the chains a part's residues are filed under, which may be two. On an array of sets the dot is the same of each set, and the results must stack: a position does, `rs.residue[0]`; particles do, `rs.particle(element='O')`; the units of each do not, so `rs.residue` and `rs.residue('HIS')` alone are E0319, with `residue(rs)` the residues of them all. Positions count in the system's order, so a particle's position depends on how a force field orders a residue's atoms, which a name does not. A set too short for a position has an empty set in its place, as for a name (W0609). `bond` is no view: a set's bonds are pairs whose number differs from set to set, so `bond(s)` takes one set. VIAL has no other methods, and `s.count` is E0319 with the fix `count(s)`.
 - `by=` works with every reduction and is defined as `[f(a[s]) for s in g]`. A group with no values gives a missing value and W0603, which counts them. `a[s]` and `by=` act on the first dimension of `a` that describes particles; an array with no such dimension is E0311.
 - `var` and `std` over frames run in one pass, with Welford's algorithm.
 - A unit's label is how the data names it: a residue `MET1/A`, or `ALA1` where the data gives no chain ids; a particle `CA/MET1/A`; a chain its id, `A`. A part or a molecule of one residue is labelled as that residue, `GTP501/A`, and a longer one by its kind or its molecule's name and its chain, `peptide/A`, or by its kind and number where there are no chains, `peptide1`.
@@ -669,11 +670,14 @@ one_o = water['O']                                     # warning W0609 -> set | 
 ends  = chain.residue[[0, -1]]                         # -> set[3][2]: the first and last residue of each chain
 nterm = chain[0].residue[0]                            # -> set: MET1/A
 rings = residue('PHE').ring[0]                         # -> set[42]: the ring of each PHE
-his_a = chain.residue('HIS')                           # -> set[3]: the particles of each chain's HIS
+his_a = chain[0].residue('HIS')                        # -> set[13]: the HIS of chain A, residue(scope=chain[0], name='HIS')
+his_p = chain.particle(resname='HIS')                  # -> set[3]: the particles of each chain's HIS, one set per chain
+his_0 = chain.residue('HIS')[0]                        # warning W0609 -> set[3] | missing: the first HIS of each chain; chain C has none
+his_n = chain.residue('HIS')                           # error E0319: the HIS of each chain differ in number; a position picks one of each
 in_a  = chain[0].residue                               # -> set[442]: every residue within chain A, residue(scope=chain[0])
 two   = chain[0].residue[0:2]                          # -> set[2]: its first two
 all_r = chain.residue                                  # error E0319: ragged on an array of sets; residue(chain) is the residues of them all
-no    = residue.chain[0]                               # error E0319: a residue holds no chain
+of_r  = residue.chain[0]                               # -> set[880]: the chain each residue is filed under, cut to the residue
 each  = [angle(r[0], r[1], r[2]) for r in res_a[0:3]]  # -> float[3] °, frame: positions within each of three residues
 one_r = [angle(r[0], r[1], r[2]) for r in res_a[0]]    # error E0304: a for over one set takes its particles; res_a[0:1] is one residue
 ```
@@ -721,15 +725,14 @@ A parameter can be annotated with a kind. The kind says how much of an argument 
 | Kind | One call takes | Given `set[433]` | Given `float[32][3]` |
 | --- | --- | --- | --- |
 | `set` | one set | maps over the 433 | E0313 |
-| `body` | one set, or one point as a body of one location, which the def sees as `float[1][3]` | maps over the 433 | maps over the 32 points |
 | `point` | `float[3]`, or a set known to hold one particle | E0302 | maps over the 32 points |
-| `points` | `float[n][3]`, or one set as its particles' positions | maps over the 433 | one call |
+| `points` | `float[n][3]`, one set as its particles' positions, or one point, `float[3]`, as a group of one | maps over the 433 | one call |
 | `float`, `int`, `bool` | one element | E0313 | maps over every dimension |
 
 - An unannotated parameter takes its argument whole, as in Python. When an unannotated argument has a dimension that describes the same units as a mapped one, W0607 suggests the annotation that pairs them.
 - Inside the body the mapped dimensions are not visible, so a reduction there reduces only what one call took. An extent that changes from call to call, such as the number of particles in each residue, behaves like `?`: it broadcasts only with itself or 1, and hover shows its range, `float[4..14][3]`. As for `?`, a slice by fixed offsets keeps it related, so `p[1:] - p[:-1]` and `w[:, None] * d` work in the body. What a call gives must not keep such an extent, since the calls' values would not stack into one array (E0318): reduce it in the def.
-- A set taken as a body that is empty in some frame gives a missing entry, which reductions skip.
-- Any other annotation, and a return annotation, is E0312. An int where a point or body is expected is E0302, with the particles[i] fix; any other argument that does not fit its kind, such as a float for int, is E0313. particles(p), per-particle properties and shape() keep the identity of p's extents, so the weights in gyration pair with its positions.
+- A set taken as points that is empty in some frame gives a missing entry, which reductions skip.
+- Any other annotation, and a return annotation, is E0312. An int where a point or points are expected is E0302, with the `particle[i]` fix; any other argument that does not fit its kind, such as a float for int, is E0313. `particle(p)`, per-particle properties and shape() keep the identity of p's extents, so the weights in gyration pair with its positions.
 
 ```python
 # on T
@@ -776,7 +779,7 @@ taus = tau(residue[1:-1])                            # -> float[13] °, frame
 
 ```python
 # on P
-def drift(r: body):
+def drift(r: points):
     return rmsd(r, at(r.xyz, frame=0))
 
 per_res = drift(residue)                             # -> float[15] Å, frame: each residue fitted on its own first frame
@@ -799,9 +802,9 @@ def distance(a, b=None, between=None):
         return shown(r, line(a, b, text=r))
     return _between(a, b, between)
 
-def _between(a: body, b: body, op):
+def _between(a: points, b: points, op):
     assert op in ('closest', 'farthest'), "between= takes 'closest' or 'farthest'"
-    pa = a.xyz                                   # one body each; maps over arrays of them
+    pa = a.xyz                                   # one group of points each; maps over arrays of sets
     pb = b.xyz
     d, i, j = closest_pair(pa, pb) if op == 'closest' else farthest_pair(pa, pb)   # i and j only when drawn
     return shown(d, line(pa[i], pb[j], text=d))
@@ -868,7 +871,7 @@ def ema(x, alpha):
     return fold(step, x, init=x)
 ```
 
-The prelude uses nothing a script cannot, drawing included: `shown` attaches what hover draws, as any def may (see Drawing). `_between` is VIAL; only the search for the closest or farthest pair, `closest_pair` and `farthest_pair`, is built in, since a search that skips pairs is not an equation over arrays. `_between`, `gyration`, `normal`, `shape_weights` and `rmsd` annotate their parameters with kinds, so they map over arrays of sets: `_between` only ever sees one body per argument. `_between` calls `norm(displacement())` rather than `distance`, since a cycle of calls is recursion (E0802). `gyration`, `normal` and `shape_weights` measure from `com`, a periodic-aware centre, under the minimum image, so they are right for any group smaller than half the box, whether or not the trajectory was made whole; positions themselves are as the trajectory gives them. A fold's step is a nested `def`, which may read the names of the function around it, as `cumulative`'s reads `op` and `ema`'s reads `alpha`; there is no `lambda`. `atom()` and `bead()` are built-in shorthands for `particle(kind=...)`, since forwarding keywords would need `**kwargs`.
+The prelude uses nothing a script cannot, drawing included: `shown` attaches what hover draws, as any def may (see Drawing). `_between` is VIAL; only the search for the closest or farthest pair, `closest_pair` and `farthest_pair`, is built in, since a search that skips pairs is not an equation over arrays. `_between`, `gyration`, `normal`, `shape_weights` and `rmsd` annotate their parameters with kinds, so they map over arrays of sets: `_between` only ever sees one group of points per argument. `_between` calls `norm(displacement())` rather than `distance`, since a cycle of calls is recursion (E0802). `gyration`, `normal` and `shape_weights` measure from `com`, a periodic-aware centre, under the minimum image, so they are right for any group smaller than half the box, whether or not the trajectory was made whole; positions themselves are as the trajectory gives them. A fold's step is a nested `def`, which may read the names of the function around it, as `cumulative`'s reads `op` and `ema`'s reads `alpha`; there is no `lambda`. `atom()` and `bead()` are built-in shorthands for `particle(kind=...)`, since forwarding keywords would need `**kwargs`.
 
 ## Built-in functions: geometry and structure
 
@@ -890,7 +893,7 @@ Keywords mean the same wherever they appear. `weights=` takes `'mass'`, `None` o
 
 | Function | Result | Notes |
 | --- | --- | --- |
-| `s.xyz` | `float[n][3]` Å | frame stage; n is `count(s)`. On coordinates, a float array whose last dimension is 3, itself. On an array of sets that each hold one particle, one position per set; on other arrays of sets E0318, since their positions do not form one array: `particle(res_a).xyz` merges them, and a def with a `points` or `group` parameter maps over them |
+| `s.xyz` | `float[n][3]` Å | frame stage; n is `count(s)`. On coordinates, a float array whose last dimension is 3, itself. On an array of sets that each hold one particle, one position per set; on other arrays of sets E0318, since their positions do not form one array: `particle(res_a).xyz` merges them, and a def with a `points` parameter maps over them |
 | `mass(s)`, `charge(s)`, `element(s)`, `name(s)`, `bfactor(s)` | `float[n]` u, e, Å², or `str[n]` | per-particle properties of a set; static. `bfactor` is the file's, a PDB's or an mmCIF's: missing for an atom it gives none (an mmCIF's `?`), and E0208 where it gives no column, or one where every atom has the same value, which is not kept |
 | `kind(s)`, `type(s)`, `hybridization(s)`, `aromatic(s)`, `metallic(s)`, `hydrogens(s)`, `formal_charge(s)` | `str[n]`, `bool[n]` or `int[n]` | the value of each particle for the keyword of `particle` of that name, spelt as the keyword takes it; static. Defined for every particle: what has no such property, a bead's hybridization or a hydrogen's, gives `''`, `False` or `0`; `type` is E0208 where the data gives no types |
 | `particle(x)` on an array | `set` | the particles an array's first particle dimension describes, so `mass(particle(fit(s.xyz, ref)))` works after a fit; an array with no such dimension is E0311 |
@@ -898,7 +901,7 @@ Keywords mean the same wherever they appear. `weights=` takes `'mass'`, `None` o
 | `weight(p, weights='mass')` | `float[n]` | one weight per point of p, as `weights=` means it everywhere: the particles' masses (u) for `'mass'`, ones for None, or the array given. What the prelude's defs weigh with, and a def of your own can |
 | `centroid(s)` | `float[3]` Å | prelude: `com(s, weights=None)` |
 | `distance(a: point, b: point)` | `float` Å | prelude: `norm(displacement(a, b))`; leading dimensions broadcast. Also takes one argument of two points stacked along its last dimension, `float[2][3]` or `set[2]` of single particles, as `distance(r[['N', 'CA']])`, mapping over the dimensions before them. Drawn as a line labelled with the value |
-| `distance(a, b, between='closest')` | `float` Å | prelude: `_between(a: body, b: body)`, which is `min(distance(a.xyz[:, None], b.xyz))` for one body each and maps over arrays of them; `max` for `'farthest'`. A body is a set, or a point on its own. Replaces v1's `distance_min`, `distance_max` and `distance_pair`. The pair comes from `closest_pair`, a search that skips most pairs, so no n×m matrix is computed or stored. Drawn as a line between the pair |
+| `distance(a, b, between='closest')` | `float` Å | prelude: `_between(a: points, b: points)`, which is `min(distance(a.xyz[:, None], b.xyz))` for one group of points each and maps over arrays of sets; `max` for `'farthest'`. A group is one set's particles, positions `float[n][3]`, or one point. Replaces v1's `distance_min`, `distance_max` and `distance_pair`. The pair comes from `closest_pair`, a search that skips most pairs, so no n×m matrix is computed or stored. Drawn as a line between the pair |
 | `displacement(a: point, b: point)` | `float[3]` Å | b minus a, minimum image |
 | `contacts(a, b=None, surface_distance=1.0, cutoff=None, bond_separation=4)` | `bool`, the dimensions of a then of b | per frame, of each set of a and each set of b, whether two of their particles touch under the minimum image (md\_contact): a contact map. By default two particles touch when their van der Waals surfaces are within surface\_distance, Å, `r < r_a + r_b + surface_distance`, so one setting suits every element and coarse-grained beads, which have radii of their own: two carbons touch within 4.4 Å, two oxygens within 4.0. `cutoff=` counts centres within it instead, as MDTraj's 4.5 Å between heavy atoms or 8 Å between Cα do; given both is E0313, and atoms of no known element, whose radius is a placeholder, by surface distance W0610; a virtual site, as the M of a 4 site water, has no radius and touches nothing. Two sets joined by a path of at most bond\_separation bonds, from a particle of one to a particle of the other, are in no contact, and a set is 0 bonds from itself and from one it shares a particle with. Along a protein's strand a residue is 1 bond from its neighbours and 4 from theirs, so the default 4 leaves out the two neighbours on either side, as MDTraj's contacts do; single particles 4 bonds apart, as ChimeraX's bondSeparation. As the bonds go, the two ends of a cyclic peptide are neighbours, the two cysteines of a disulfide too, and two residues across a chain break are not; along a nucleic acid the next residue but one is 7 bonds away. Without bonds, as coarse-grained beads read without their topology, nothing is left out (W0611); `bond_separation=0` leaves nothing out. Without b, of a with itself, `bool[n][n]` and symmetric. The particles are those the sets hold: heavy atoms alone are `rs.atom(element=not 'H')`. `mean(contacts(rs), axis='frame')` is how often each pair is in contact, `sum(contacts(rs), axis=1)` each residue's contacts |
 | `closest_pair(p: points, q: points, distinct=False)` | `(float Å, int, int)` | the shortest distance from a point of p to a point of q under the minimum image, and the two points' indices; built in, with mdlib's distance kernel, which takes p eight points at a time and skips every point of q whose distance from their bounding sphere rules it out, so most pairs are never computed. The distance is the matrix's entry for the pair, the same bits `distance()` gives, and on equal entries the first pair in row order wins, as `argmin` has it: the kernel rounds in another order, so it also collects the pairs within rounding of its own extreme, and those are compared by their entries. `distinct=True` leaves out the pairs of a particle, or a unit such as a residue, with itself, by the dimensions' descriptions; for the nearest other point. The indices are computed only where they are used, as when hover draws the pair. Missing, with W0601, when p or q is empty |
@@ -918,7 +921,7 @@ A matrix of distances needs no special function; broadcasting gives it: `distanc
 
 ### Every form of distance
 
-`distance` is a prelude function with two forms. `distance(a, b)` is `norm(displacement(a, b))` between points. `distance(a, b, between='closest')` calls `_between`, whose parameters are `body`s: one call takes one set, or one point on its own, and computes what `min(distance(a.xyz[:, None], b.xyz))` would, through `closest_pair`; `'farthest'` is `max`, through `farthest_pair`. An array of bodies maps, adding its dimensions, so residues of different sizes never meet in one array, and no matrix of every pair is ever made. Everything else follows from the point rule, the kinds and broadcasting: each argument's kind decides what it becomes and which dimension it adds, and the dimensions broadcast as for any function. Every form gives Å under the minimum image and is frame stage because positions are.
+`distance` is a prelude function with two forms. `distance(a, b)` is `norm(displacement(a, b))` between points. `distance(a, b, between='closest')` calls `_between`, whose parameters are `points`: one call takes one group of points, a set's particles, positions `float[n][3]` or one point, and computes what `min(distance(a.xyz[:, None], b.xyz))` would, through `closest_pair`; `'farthest'` is `max`, through `farthest_pair`. An array of sets maps, adding its dimensions, so residues of different sizes never meet in one array, and no matrix of every pair is ever made. Everything else follows from the point rule, the kinds and broadcasting: each argument's kind decides what it becomes and which dimension it adds, and the dimensions broadcast as for any function. Every form gives Å under the minimum image and is frame stage because positions are.
 
 The examples use these names:
 
@@ -940,8 +943,8 @@ b_gtp  = bfactor(gtp)                             # -> float[32] Å²
 
 | Kind | On T | Without `between=` | With `between=` | Adds |
 | --- | --- | --- | --- | --- |
-| a position, `float[3]` | `p`, `[0.0, 0.0, 0.0]` | itself | one location | — |
-| positions, `float[n][3]` | `ps`, `res_a.com` | n points | n locations, each on its own | `[n]` |
+| a position, `float[3]` | `p`, `[0.0, 0.0, 0.0]` | itself | a group of one point | — |
+| positions, `float[n][3]` | `ps`, `res_a.com` | n points, adding `[n]` | one group of n points | — |
 | a set of one particle | `mg`, `cas[0]`, `gtp[0]` | its position | its particle | — |
 | a set of several particles | `gtp`, `vlb` | E0302; `gtp.com` is a point | its particles | — |
 | an array of one-particle sets | `cas` | one position per set | one particle per set | `[k]` |
@@ -951,7 +954,7 @@ b_gtp  = bfactor(gtp)                             # -> float[32] Å²
 | an int | `12` | E0302 | E0302 | — |
 | a set known to be empty | `particle(resname='ATP')` | missing, with W0601 | missing, with W0601 | — |
 
-Under `between=` a set is a body of its particles and a position is a location on its own, so `ps` against `vlb` is 32 closest approaches, `float[32]`, never one.
+Under `between=` positions are one group, as a set's particles are: `ps` against `vlb` is one closest approach, `float`. Each point's own nearest is the reduction of the matrix, `min(distance(ps[:, None], vlb.xyz), axis=1)`, `float[32]`, which is computed by the same search and never made (see Reductions over every pair).
 
 So a point against a point is `float`, a point against `cas` or `res_a.com` is `float[433]`, two arrays of the same extent pair element by element, and two different `?` or two different extents are E0301. A dimension of unknown length, `[?]`, broadcasts only with 1 or with the same `?`. A result with `[?]` is not published (W0401) until it is reduced. The forms beyond one dimension, and the edge cases:
 
@@ -1064,7 +1067,7 @@ Reductions remove dimensions, math works elementwise, and the array functions sa
 
 - `axis=` takes an int, negative from the end, a tuple, or `'frame'`. Without it every dimension is reduced, as in NumPy, but never the frame. Every reduction takes `axis='frame'`, `median` and `percentile` included: they gather the series, where `sum`, `mean`, `std` and `var` stream.
 - `by=` reduces in groups; see the indexing section. A reduction over an extent that is empty in some frame gives its identity where it has one, 0 for sum and len, 1 for prod, false for any and true for all, and otherwise a missing value, for min, max, mean, median, percentile, std, var, argmin and argmax, with W0405.
-- `len(a)` is the extent of the first dimension, so `len(residue)` is the number of residues. On a single set it is the number of particles, the same as `count(s)`.
+- `len(a)` is the extent of the first dimension, so `len(residue)` is the number of residues. One set has no dimension: its particles are `count(s)`, and `len(s)` is E0313 with that fix. So `len` is always how many sets and `count` how many particles in each, whatever is given.
 - `min(a, b)` and `max(a, b)` with two arguments work elementwise, as Python's do; with one argument they reduce.
 - Sums accumulate in 64 bits in one fixed order, the same in every backend. An integer sum that does not fit in 32 bits is R0102 rather than wrapping around.
 - `mean`, `std` and `var` of a periodic value, such as a dihedral, are circular, and hover says so. The mean is the direction of the summed unit vectors, `atan2(Σ sin, Σ cos)`, in the value's own range, so the mean of 179° and −179° is 180°, not 0°. It keeps the period. `std` is the circular standard deviation, `sqrt(−2 ln R)` in the value's unit, where R is the length of the mean unit vector; `var` is its square, so `var == std**2` holds for every value. Neither is periodic. When R is 0, as for 0° and 180°, there is no mean direction and the spread is unbounded: all three are missing. All three stream over frames, since they need only the sums of sines and cosines. `sum`, `min` and `max` stay arithmetic on the values as given, and the arithmetic mean is `sum(x) / len(x)`.
@@ -1570,7 +1573,7 @@ Codes are stable: E for errors, W for warnings, R for errors found while evaluat
 | E0309 | `concatenate` of arrays whose other extents differ | `[4][3]` and `[4][2]` differ in dimension 1 |  |
 | E0310 | A matrix function on a matrix that is not square | `eigh` needs a square matrix; this is `float[433][3]` |  |
 | E0311 | A set index, by=, spread, fit(on=), common or particles(x) on an array with no particle description | zeros((10,)) has no dimension over particles | zeros(shape(res\_a)) |
-| E0312 | An annotation that is not a kind, or a return annotation | str is not a parameter kind; the kinds are set, body, point, points, float, int and bool | remove it |
+| E0312 | An annotation that is not a kind, or a return annotation | str is not a parameter kind; the kinds are set, point, points, float, int and bool | remove it |
 | E0313 | An argument that does not fit its parameter's kind | r: set got float\[433\]\[3\], which is not a set |  |
 | E0314 | A static assert that fails | cumulative: op= takes 'sum', 'min' or 'max'; got 'avg' | the assert's message |
 | E0315 | A fold step whose result differs from init in dtype, shape or unit | step returns float\[3\] Å; init is float Å |  |

@@ -106,7 +106,7 @@ typedef struct vx_param_t {
     bool        required;
 } vx_param_t;
 
-enum { VX_KIND_WHOLE = 0, VX_KIND_SET, VX_KIND_BODY, VX_KIND_POINT, VX_KIND_POINTS, VX_KIND_FLOAT, VX_KIND_INT, VX_KIND_BOOL };
+enum { VX_KIND_WHOLE = 0, VX_KIND_SET, VX_KIND_POINT, VX_KIND_POINTS, VX_KIND_FLOAT, VX_KIND_INT, VX_KIND_BOOL };
 
 // What one call takes of an argument under a kind (core) and what it maps over (loop's dims); reports E0302, E0313
 bool vx_split(infer_t* x, vial_node_id node, const vial_type_t* a, uint8_t kind, const char* fname, const char* pname,
@@ -205,6 +205,9 @@ vial_type_t        vx_particle_at(infer_t* x, vial_node_id id, vial_node_id obj,
 // s[['N', 'CA', 'C']]: the named particles within each set, stacked along a new last dimension
 vial_type_t        vx_named_list(infer_t* x, vial_node_id id, vial_node_id on, vial_node_id in, const vial_type_t* a);
 vial_type_t        vx_particles_call(infer_t* x, vial_node_id call, vial_node_id view, const vial_type_t* a);
+vial_type_t        vx_view_call_at(infer_t* x, vial_node_id id, vial_node_id call, vial_node_id in, const vial_type_t* a);
+// A call of a view on an array of sets whose units a position picks one of: rs.ring(...)[i]
+bool               vx_is_view_call(const infer_t* x, vial_node_id n);
 const vial_sets_t* vx_named_particles(infer_t* x, md_str_t name);     // every particle of the name, NULL without a system
 
 // ### LOWERING (emit.c) ###

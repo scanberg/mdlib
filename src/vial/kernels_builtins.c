@@ -2273,7 +2273,6 @@ static uint8_t core_rank(uint8_t kind, const vial_val_t* v) {
     switch (kind) {
     case VX_KIND_POINT:  return v->dtype == VIAL_DT_SET ? 0 : 1;
     case VX_KIND_POINTS: return v->dtype == VIAL_DT_SET ? 0 : (v->ndim >= 2 ? 2 : 1);
-    case VX_KIND_BODY:  return v->dtype == VIAL_DT_SET ? 0 : 1;
     case VX_KIND_SET: case VX_KIND_FLOAT: case VX_KIND_INT: case VX_KIND_BOOL: return 0;
     default:             return v->ndim;
     }

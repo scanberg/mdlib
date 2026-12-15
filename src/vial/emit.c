@@ -478,7 +478,8 @@ static vial_ssa_t emit_subscript(infer_t* x, vial_node_id id, const T* t) {
         return op1(x, id, VIAL_IR_ELEM, 0, (uint32_t)i, &a, 1, t);
     }
     const T* in_t = type_at(x, in);
-    const bool each = at->dtype == VIAL_DT_SET && (vx_is_particles_view(x, on) ||
+    const bool view_call = at->dtype == VIAL_DT_SET && vx_is_view_call(x, on);
+    const bool each = at->dtype == VIAL_DT_SET && (vx_is_particles_view(x, on) || view_call ||
                       (at->ndim == 0 && vx_kind(x, in) != VIAL_N_SLICE && in_t->dtype == VIAL_DT_INT && in_t->ndim == 1));
     if (at->dtype == VIAL_DT_SET && vx_kind(x, in) == VIAL_N_LIST && t->ndim == at->ndim + 1 && in_t->dtype != VIAL_DT_INT) {
         // s[['N', 'CA', 'C']]: s[..., None] and the particles of each name, one of each per set
@@ -531,10 +532,13 @@ static vial_ssa_t emit_subscript(infer_t* x, vial_node_id id, const T* t) {
         if (!iv) return 0;
         uint8_t vpk = 0;
         md_str_t vname = {0};
-        const uint8_t vl = vx_view_level(x, on, &vpk, &vname);
+        const vial_node_id view = view_call ? vx_child(x, on, 0) : on;
+        const uint8_t vl = vx_view_level(x, view, &vpk, &vname);
         vial_ssa_t us = 0;
         if (vl != VIAL_LEVEL_NONE && vl != VIAL_LEVEL_PARTICLE) {
-            const vial_sets_t* units = vx_view_units(x, vname);
+            // Every unit of the selector, or of a view called those its arguments give, which the check left on the view
+            const vial_value_t cv = view_call ? vx_value_of(x, view) : (vial_value_t){0};
+            const vial_sets_t* units = view_call ? (cv.kind == VIAL_VAL_SETS && !cv.sets->single ? cv.sets : NULL) : vx_view_units(x, vname);
             if (!units) { vx_lower_fail(x, on, "units within each set without a system"); return 0; }
             const vial_val_t uv = vial_val_sets(units);
             T ut = vial_type_scalar(VIAL_DT_SET);
@@ -693,10 +697,44 @@ static vial_ssa_t items_as_tuple(infer_t* x, vial_node_id an) {
 static vial_ssa_t emit_call(infer_t* x, vial_node_id id, const T* t) {
     const vial_node_id callee = vx_child(x, id, 0);
     if (callee && vx_is_particles_view(x, callee)) {
-        // s.particle(name=...): each set of s and the selection, which the check left on the view
         const vial_ssa_t a = vx_ssa(x, vx_child(x, callee, 0));
-        const vial_value_t sv = vx_value_of(x, callee);
         if (!a) return 0;
+        uint8_t vpk = 0;
+        md_str_t vname = {0};
+        const uint8_t vl = vx_view_level(x, callee, &vpk, &vname);
+        const T* at = type_at(x, vx_child(x, callee, 0));
+        if (vl != VIAL_LEVEL_PARTICLE && at->ndim == 0) {
+            // s.residue(...): residue(scope=s, ...), its arguments as written and the set before the dot as its scope
+            char buf[16];
+            snprintf(buf, sizeof(buf), "%.*s", (int)(vname.len < 15 ? vname.len : 15), vname.ptr);
+            const vial_builtin_t* sb = vial_builtin_find(md_str_from_cstr(buf));
+            vial_ssa_t args[16];
+            md_str_t names[16];
+            uint32_t n = 0;
+            for (uint32_t i = 1; sb && i < vx_num_children(x, id) && n < 15; ++i) {
+                const vial_node_id an = vx_child(x, id, i);
+                if (!an) continue;
+                if (vx_kind(x, an) == VIAL_N_KWARG) {
+                    const vial_node_id kn = vx_child(x, an, 0), vn = vx_child(x, an, 1);
+                    names[n] = kn ? node_text(x, kn) : (md_str_t){0};
+                    args[n] = vx_ssa(x, vn);
+                } else {
+                    names[n] = (md_str_t){0};
+                    args[n] = vx_ssa(x, an);
+                }
+                if (!args[n]) return 0;
+                ++n;
+            }
+            if (!sb) return 0;
+            names[n] = MD_STR_LIT("scope");
+            args[n++] = a;
+            const uint32_t op = vial_ir_emit(x->ir, &(vial_ir_emit_t){.kind = VIAL_IR_BUILTIN, .aux = vial_builtin_index(sb), .args = args,
+                                                                      .names = names, .num_args = n, .types = t, .num_results = 1, .span = vx_span(x, id)});
+            return x->ir->ops[op].result;
+        }
+        if (vl != VIAL_LEVEL_PARTICLE) return a;    // rs.ring(...)[i]: the subscript picks among the selection, left on the view
+        // s.particle(name=...): each set of s and the selection, which the check left on the view
+        const vial_value_t sv = vx_value_of(x, callee);
         if (sv.kind != VIAL_VAL_SETS) { vx_lower_fail(x, id, "a selection within each set that changes per frame"); return 0; }
         const vial_val_t v = vial_val_sets(sv.sets->single ? sv.sets : vial_sets_merge(sv.sets, x->ir->alloc));
         const T st = vial_type_scalar(VIAL_DT_SET);
@@ -927,8 +965,8 @@ void vx_emit_return(infer_t* x, vial_node_id value, vial_node_id at) {
 // An argument as the parameter's kind takes it: a set's positions, a set of one particle's position, a point as a
 // group of one. Identity otherwise.
 static vial_ssa_t to_kind(infer_t* x, vial_node_id at, vial_ssa_t v, const T* vt, uint8_t kind, const T* core) {
-    const bool from_set = vt->dtype == VIAL_DT_SET && (kind == VX_KIND_POINT || kind == VX_KIND_POINTS || kind == VX_KIND_BODY);
-    const bool one_point = vt->dtype != VIAL_DT_SET && (kind == VX_KIND_POINTS || kind == VX_KIND_BODY) && vt->ndim == 1;
+    const bool from_set = vt->dtype == VIAL_DT_SET && (kind == VX_KIND_POINT || kind == VX_KIND_POINTS);
+    const bool one_point = vt->dtype != VIAL_DT_SET && kind == VX_KIND_POINTS && vt->ndim == 1;
     if (!from_set && !one_point) return v;
     return op1(x, at, VIAL_IR_KIND, kind, 0, &v, 1, core);
 }

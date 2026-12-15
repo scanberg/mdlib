@@ -409,7 +409,12 @@ static void report_logic_unknown(infer_t* x, vial_node_id at) {
     vx_diag_fix(x, "E0801", at, NULL, "and/or/not over values not known when compiling is not supported yet; a list takes values of any stage");
 }
 
-static T selector_call(infer_t* x, vial_node_id call, md_str_t name) {
+// A selector called: name(...) with its keywords. scope_on is the set before a dot, s.name(...), which is the scope the
+// keyword scope= would give, or 0.
+static T selector_call_in(infer_t* x, vial_node_id call, md_str_t name, vial_node_id scope_on);
+static T selector_call(infer_t* x, vial_node_id call, md_str_t name) { return selector_call_in(x, call, name, 0); }
+
+static T selector_call_in(infer_t* x, vial_node_id call, md_str_t name, vial_node_id scope_on) {
     uint8_t pkind = 0;
     const uint8_t level = selector_level(name, &pkind);
     vial_select_t q = {.level = level, .particle_kind = pkind};
@@ -424,6 +429,14 @@ static T selector_call(infer_t* x, vial_node_id call, md_str_t name) {
     const uint32_t n = vx_num_children(x, call);
 
     if (level == VIAL_LEVEL_CHAIN && no_chains(x)) { report_no_chains(x, call); failed = true; }
+
+    if (scope_on) {
+        const T st = x->out->types[scope_on - x->out->base];
+        join_stage(&stage, &st);
+        const vial_value_t v = vx_value_of(x, scope_on);
+        if (v.kind == VIAL_VAL_SETS) q.scope = v.sets->single ? v.sets : vial_sets_merge(v.sets, x->alloc);
+        else known = false;
+    }
 
     for (uint32_t i = 1; i < n; ++i) {
         const vial_node_id arg = vx_child(x, call, i);
@@ -452,6 +465,11 @@ static T selector_call(infer_t* x, vial_node_id call, md_str_t name) {
             }
             join_stage(&stage, &vt);
             if (key == VIAL_KEY_SCOPE) {
+                if (scope_on) {
+                    vx_diag_fix(x, "E0202", arg, NULL, "the set before the dot is the scope: `s.%s(...)` is `%s(scope=s, ...)`, so it takes no scope=", sel, sel);
+                    failed = true;
+                    continue;
+                }
                 if (vt.dtype != VIAL_DT_SET) {
                     vx_diag_fix(x, "E0206", vn, NULL, "`scope` takes a set or system; this is %s", vx_tstr(&vt));
                     failed = true;
@@ -869,6 +887,16 @@ uint8_t vx_view_level(const infer_t* x, vial_node_id n, uint8_t* particle_kind, 
     return selector_level(t, particle_kind);
 }
 
+bool vx_is_view_call(const infer_t* x, vial_node_id n) {
+    if (!n || vx_kind(x, n) != VIAL_N_CALL) return false;
+    const vial_node_id view = vx_child(x, n, 0);
+    uint8_t pk;
+    if (vx_view_level(x, view, &pk, NULL) == VIAL_LEVEL_NONE || vx_view_level(x, view, &pk, NULL) == VIAL_LEVEL_PARTICLE) return false;
+    const vial_node_id on = vx_child(x, view, 0);
+    const vial_type_t* t = on ? &x->out->types[on - x->out->base] : NULL;
+    return t && t->dtype == VIAL_DT_SET && t->ndim > 0;
+}
+
 bool vx_is_particles_view(const infer_t* x, vial_node_id n) {
     uint8_t pk;
     return vx_view_level(x, n, &pk, NULL) != VIAL_LEVEL_NONE;
@@ -1125,21 +1153,40 @@ T vx_named_list(infer_t* x, vial_node_id id, vial_node_id on, vial_node_id in, c
     return t;
 }
 
+// s.residue(...), s.particle(...): the selector with those arguments, scope=s. That is the one rule of the dot, for a
+// subscript, a call and a view alone: x.sel(args)[i] is sel(scope=x, args)[i].
+//
+//   on one set         residue(scope=s, ...): the units within s that match, set[n], each with the particles it shares
+//                      with s; for particle, atom and bead one set
+//   on an array        the same of each set. The particles of each are one set, so they stack: rs.particle(element='O')
+//                      is a set per set. The units of each would be ragged, and are an error unless a position follows,
+//                      rs.ring(kind='aromatic')[0], the first of each
 T vx_particles_call(infer_t* x, vial_node_id call, vial_node_id view, const T* a) {
     uint8_t pkind;
     md_str_t vname = MD_STR_LIT("particle");
-    vx_view_level(x, view, &pkind, &vname);
-    // Its arguments as the selector takes them: residue('HIS') within each set is s.residue('HIS')
-    // The selector with these keywords, then each set of a and the particles of what it gives
+    const uint8_t level = vx_view_level(x, view, &pkind, &vname);
+    const vial_node_id on = vx_child(x, view, 0);
+    if (level != VIAL_LEVEL_PARTICLE && a->ndim == 0) return selector_call_in(x, call, vname, on);
+    // Its arguments as the selector takes them, then each set of a and what the selection gives
     const T sel = selector_call(x, call, vname);
     if (vial_type_is_error(&sel)) return err();
     const vial_value_t sv = vx_value_of(x, call);
     vx_set_value(x, call, (vial_value_t){0});
     vx_set_value(x, view, sv);     // what emit reads: the selection, which the keywords make known when compiling
+    if (level != VIAL_LEVEL_PARTICLE) {
+        // Units of each set of an array: a position picks one of each, and anything else would be ragged
+        const vial_node_id p = x->n->parent[call];
+        const bool indexed = p && vx_kind(x, p) == VIAL_N_SUBSCRIPT && vx_child(x, p, 0) == call;
+        if (indexed) return *a;
+        vx_diag_fix(x, "E0319", call, NULL, "`.%.*s(...)` on an array of sets is the %.*ss within each, whose number differs from set to set; a "
+            "position after it picks one of each, .%.*s(...)[0], and their particles as one set per set are .particle(...) with the "
+            "particle's keywords", (int)vname.len, vname.ptr, (int)vname.len, vname.ptr, (int)vname.len, vname.ptr);
+        return err();
+    }
     T t = *a;
     t.flags &= ~(VIAL_TYPE_ONE_PARTICLE | VIAL_TYPE_EMPTY);
     join_stage(&t, &sel);
-    const vial_value_t av = vx_value_of(x, vx_child(x, view, 0));
+    const vial_value_t av = vx_value_of(x, on);
     if (av.kind == VIAL_VAL_SETS && sv.kind == VIAL_VAL_SETS && t.stage == VIAL_STAGE_STATIC) {
         const vial_sets_t* one = sv.sets->single ? sv.sets : vial_sets_merge(sv.sets, x->alloc);
         const vial_value_t r = av.sets->single ? sets_value(vial_sets_and(av.sets, 0, one, 0, x->alloc))
@@ -1149,6 +1196,20 @@ T vx_particles_call(infer_t* x, vial_node_id call, vial_node_id view, const T* a
         vx_set_value(x, call, r);
     }
     return t;
+}
+
+// rs.ring(kind='aromatic')[i]: within each set of rs, the i-th of the units the selector with those arguments gives
+T vx_view_call_at(infer_t* x, vial_node_id id, vial_node_id call, vial_node_id in, const T* a) {
+    const vial_node_id view = vx_child(x, call, 0);
+    uint8_t pkind;
+    md_str_t name = {0};
+    vx_view_level(x, view, &pkind, &name);
+    const vial_value_t sv = vx_value_of(x, view);
+    if (sv.kind != VIAL_VAL_SETS || sv.sets->single) {
+        if (x->sys) vx_diag_fix(x, "E0801", call, NULL, "a selection that changes per frame, within each set of an array, is not supported yet");
+        return x->sys ? err() : *a;
+    }
+    return view_at(x, id, in, a, vx_value_of(x, vx_child(x, view, 0)), sv.sets, name);
 }
 
 // ### INDEXING ###
@@ -1296,17 +1357,23 @@ static T call_len(infer_t* x, vial_node_id call) {
     if (!arg) return err();
     const T a = vx_infer(x, arg);
     if (vial_type_is_error(&a)) return err();
-    if (a.ndim == 0 && a.dtype != VIAL_DT_SET && a.dtype != VIAL_DT_TUPLE) {
-        vx_diag_fix(x, "E0313", arg, NULL, "`len` takes an array or a set; this is %s", vx_tstr(&a));
+    if (a.ndim == 0 && a.dtype != VIAL_DT_TUPLE) {
+        // One set has no dimension to be the extent of. Its particles are count(s), which is also what maps over an
+        // array of sets: len is how many sets, count how many particles in each, whatever is given.
+        if (a.dtype == VIAL_DT_SET) {
+            char ex[VIAL_EXCERPT_MAX + 4], fix[VIAL_EXCERPT_MAX + 16];
+            const md_str_t e = vial_excerpt(ex, sizeof(ex), vx_text(x, arg));
+            snprintf(fix, sizeof(fix), "count(%.*s)", (int)e.len, e.ptr);
+            vx_diag_fix(x, "E0313", call, fix, "`len` is the extent of an array's first dimension, and one set has none: its particles are %s", fix);
+        } else {
+            vx_diag_fix(x, "E0313", arg, NULL, "`len` takes an array; this is %s", vx_tstr(&a));
+        }
         return err();
     }
     T t = vial_type_scalar(VIAL_DT_INT);
     t.stage = a.stage; t.pass = a.pass;
     if (a.dtype == VIAL_DT_TUPLE) {
         vx_set_value(x, call, (vial_value_t){.kind = VIAL_VAL_INT, .i = a.num_elems});
-    } else if (a.ndim == 0) {
-        const vial_value_t v = vx_value_of(x, arg);
-        if (v.kind == VIAL_VAL_SETS && a.stage == VIAL_STAGE_STATIC) vx_set_value(x, call, (vial_value_t){.kind = VIAL_VAL_INT, .i = vial_sets_size(v.sets, 0)});
     } else if (a.dims[0].kind == VIAL_EXT_STATIC) {
         t.stage = VIAL_STAGE_STATIC; t.pass = 0;
         vx_set_value(x, call, (vial_value_t){.kind = VIAL_VAL_INT, .i = a.dims[0].n});

@@ -57,7 +57,7 @@ static const vial_builtin_t builtins[] = {
     // Properties that exist only after a dot
     {"T", P}, {"xyz", P}, {"x", P}, {"y", P}, {"z", P},
     // Kinds, for annotations only
-    {"set", K}, {"body", K}, {"point", K}, {"points", K}, {"bool", K},
+    {"set", K}, {"point", K}, {"points", K}, {"bool", K},
 };
 
 #undef F

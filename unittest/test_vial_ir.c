@@ -704,7 +704,7 @@ UTEST(vial_ir, eval_threads) {
         "ends = distance(ca[0], ca[14])\n"
         "m    = mean(ends, axis='frame')\n"
         "dev  = ends - m\n"
-        "near = len(within(6.0, of=ca[0:3]))\n"
+        "near = count(within(6.0, of=ca[0:3]))\n"
         "cp   = distance(ca[0:5], ca[8:15], between='closest')\n"
         "big  = zeros(100) + ends\n"
         "acc  = cumulative(ends, op='sum')\n";
@@ -3953,9 +3953,9 @@ UTEST(vial_ir, within_matches_matrix) {
     const char* src =
         "_e = distance(particle.xyz[:, None], particle[0:3].xyz)\n"
         "_f = distance(particle.xyz[:, None], particle(name='CA').xyz)\n"
-        "bad = abs(len(within(4.5, of=particle[0:3])) - sum(any(_e <= 4.5, axis=1)))"
-        " + abs(len(within(6.0, of=particle(name='CA'))) - sum(any(_f <= 6.0, axis=1)))"
-        " + abs(len(within(0.5, of=particle[0:3])) - sum(any(_e <= 0.5, axis=1)))\n";
+        "bad = abs(count(within(4.5, of=particle[0:3])) - sum(any(_e <= 4.5, axis=1)))"
+        " + abs(count(within(6.0, of=particle(name='CA'))) - sum(any(_f <= 6.0, axis=1)))"
+        " + abs(count(within(0.5, of=particle[0:3])) - sum(any(_e <= 0.5, axis=1)))\n";
     for (int plain = 0; plain < 2; ++plain) {
         vial_ir__run_t r;
         ASSERT_TRUE(vial_ir__start(&r, src, sys));
@@ -4177,8 +4177,8 @@ UTEST(vial_ir, at_in_a_def) {
     ASSERT_GT(vial_test_run('P'), 3);
     md_allocator_i* alloc = md_arena_allocator_create(md_get_heap_allocator(), MD_MEGABYTES(8));
     const char* src =
-        "def first_x(r: body):\n    return at(r.xyz, frame=0)[0, 0]\n"
-        "def drift(r: body):\n    return rmsd(r, at(r.xyz, frame=0))\n"
+        "def first_x(r: points):\n    return at(r.xyz, frame=0)[0, 0]\n"
+        "def drift(r: points):\n    return rmsd(r, at(r.xyz, frame=0))\n"
         "x0 = first_x(residue)\n"
         "x  = residue[1].xyz[0, 0]\n"
         "per_res = drift(residue)\n"

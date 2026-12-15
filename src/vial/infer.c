@@ -1154,6 +1154,7 @@ static T infer_subscript(infer_t* x, vial_node_id id) {
             "bond(kind='covalent')[%.*s] says the covalent one", (int)it.len, it.ptr, fix, (int)it.len, it.ptr);
     }
     if (a.dtype == VIAL_DT_SET && vx_is_particles_view(x, on) && !vx_view_bare(x, on)) return vx_view_at(x, id, on, in, &a);
+    if (a.dtype == VIAL_DT_SET && vx_is_view_call(x, on)) return vx_view_call_at(x, id, on, in, &a);
     if (a.dtype == VIAL_DT_SET && in && kind_of(x, in) == VIAL_N_LIST && num_children(x, in) && kind_of(x, child(x, in, 0)) == VIAL_N_STRING) {
         return vx_named_list(x, id, on, in, &a);
     }
@@ -1492,16 +1493,8 @@ static T infer_attr(infer_t* x, vial_node_id id) {
         const int nl = (int)name.len;
         char fix[160];
         snprintf(fix, sizeof(fix), "%.*s(%.*s)", nl, name.ptr, (int)MD_MIN(o.len, 120), o.ptr);
-        // Only what a unit can hold: a residue holds rings but no chains
-        static const uint8_t rank[] = {[VIAL_LEVEL_PARTICLE] = 1, [VIAL_LEVEL_RING] = 2, [VIAL_LEVEL_HEAD] = 2, [VIAL_LEVEL_TAIL] = 2,
-                                       [VIAL_LEVEL_RESIDUE] = 3, [VIAL_LEVEL_PART] = 4, [VIAL_LEVEL_MOLECULE] = 5, [VIAL_LEVEL_CHAIN] = 6};
-        const vial_value_t av = value_of(x, on);
-        if (av.kind == VIAL_VAL_SETS && !av.sets->single && av.sets->level < MD_COUNTOF(rank) && rank[av.sets->level] &&
-            vlevel < MD_COUNTOF(rank) && rank[vlevel] >= rank[av.sets->level]) {
-            const char* unit = vial_select_name(av.sets->level);
-            diag_fix(x, "E0319", id, fix, "a %s holds no %.*s of its own; the %.*ss that hold them are %s", unit, nl, name.ptr, nl, name.ptr, fix);
-            return err();
-        }
+        // Any selector within any set: the units that share particles with it, cut to it. Nothing is nested in
+        // anything by rule: a residue need not lie in one part, chain or molecule, so none is refused for its level.
         if (!vx_view_bare(x, id)) return a;
         // Alone, on one set: every unit within it. On an array of sets that would be ragged
         if (a.ndim == 0) return vx_view_all(x, id, on, &a);

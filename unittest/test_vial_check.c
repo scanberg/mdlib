@@ -103,7 +103,7 @@ UTEST_F(vial_check, unknown_names) {
 UTEST_F(vial_check, annotations) {
     EXPECT_DIAGS("def f(a: set, b: points, c: float = 1.0):\n    return a\n", "");
     EXPECT_DIAGS("def f(a: str):\n    return a\n",
-        "E0312 1: `str` is not a parameter kind; the kinds are set, body, point, points, float, int and bool\n");
+        "E0312 1: `str` is not a parameter kind; the kinds are set, point, points, float, int and bool\n");
     EXPECT_DIAGS("def f(a) -> float:\n    return a\n", "E0312 1: a def's result is not annotated; it is inferred at each call\n");
 }
 
@@ -113,7 +113,7 @@ UTEST_F(vial_check, quoted_source) {
     EXPECT_DIAGS("x = 2 'abcdefghijklmnopqrstuvwxyz\xC3\xA5\xC3\xA4\xC3\xB6" "abc'\n",
         "E0502 1: `'abcdefghijklmnopqrstuvwxyz\xC3\xA5\xC3\xA4…` is not a unit\n");
     EXPECT_DIAGS("def f(a: [1,\n         2]):\n    return a\n",
-        "E0312 1: `[1,…` is not a parameter kind; the kinds are set, body, point, points, float, int and bool\n");
+        "E0312 1: `[1,…` is not a parameter kind; the kinds are set, point, points, float, int and bool\n");
 }
 
 UTEST_F(vial_check, recursion) {
@@ -316,6 +316,16 @@ UTEST_F(vial_check, silent_mistakes) {
     // A def's parameter given several sets: the annotation is the fix, not merging them
     EXPECT_DIAGS_ON(P, "def sp(r):\n    return max(r.z)\nb = sp(residue)\n",
         "E0318 2: `r` holds several sets, whose positions do not form one array; annotated `r: set`, the def is called once for each set\n");
+    // len is how many sets, count how many particles: one set has no dimension to be the extent of
+    EXPECT_DIAGS_ON(P, "n = len(particle(name='CA'))\n",
+        "E0313 1: `len` is the extent of an array's first dimension, and one set has none: its particles are count(particle(name='CA')) | count(particle(name='CA'))\n");
+    EXPECT_TYPE_ON(P, "n = len(residue)\n", 1, "int, static = 15");
+    EXPECT_TYPE_ON(P, "n = count(particle(name='CA'))\n", 1, "int, static = 15");
+    // between= takes a group of points each: positions are one group, as a set's particles are
+    EXPECT_TYPE_ON(P, "d = distance(residue[0:3].com, residue[14], between='closest')\n", 1, u8"float Å, frame");
+    EXPECT_TYPE_ON(P, "d = distance(residue[0:3], residue[14], between='closest')\n", 1, u8"float[3] Å, frame");
+    EXPECT_DIAGS_ON(P, "def f(r: body):\n    return r.com\nc = f(residue[0])\n",
+        "E0312 1: `body` is not a parameter kind; the kinds are set, point, points, float, int and bool\n");
     EXPECT_DIAGS_ON(P, "a = protein - backbone\n",
         "E0319 1: sets combine with `and`, `or` and `not`, not `-`: what is in one and not the other is `a and not b` | and not\n");
 }
@@ -424,6 +434,33 @@ UTEST_F(vial_check, stacked_particles) {
 
 // A selector after a dot is that selector within each set: s.residue[0] the first residue of each set, s.atom[0] its
 // first atom, s.ring(kind='aromatic') its aromatic rings as one set
+// A chain id is a label the data files residues under, and a part is what the bonds make: neither is nested in the
+// other. A part, a strand or a molecule that holds residues of two chains is of both, not of its first residue's alone.
+UTEST_F(vial_check, units_are_not_nested_in_chains) {
+    md_system_t* T = (md_system_t*)vial_test_system('T');
+    ASSERT_TRUE(T != NULL && T->chain.res_chain != NULL);
+    EXPECT_TYPE_ON(T, "n = len(part(chain='B'))\n", 1, "int, static = 6");
+    EXPECT_TYPE_ON(T, "n = len(polymer(chain='B'))\n", 1, "int, static = 1");
+    EXPECT_TYPE_ON(T, "n = len(molecule(chain='B'))\n", 1, "int, static = 6");
+    // The last ten residues of chain A's strand, refiled under chain B: its second segment now holds residues of both
+    const md_urange_t seg = md_system_part_residue_range(T, 1);
+    ASSERT_GT(seg.end - seg.beg, 20u);
+    md_chain_idx_t saved[10];
+    const md_chain_idx_t a = T->chain.res_chain[seg.beg], b = T->chain.res_chain[md_system_part_residue_range(T, 2).beg];
+    ASSERT_TRUE(a != b && a >= 0 && b >= 0);
+    for (uint32_t i = 0; i < 10; ++i) { saved[i] = T->chain.res_chain[seg.end - 10 + i]; T->chain.res_chain[seg.end - 10 + i] = b; }
+    EXPECT_TYPE_ON(T, "n = len(part(chain='B'))\n", 1, "int, static = 7");         // and of chain A still
+    EXPECT_TYPE_ON(T, "n = len(part(chain='A' and 'B'))\n", 1, "int, static = 0"); // a residue is under one id; the part passes by any
+    EXPECT_TYPE_ON(T, "n = len(polymer(chain='B'))\n", 1, "int, static = 2");
+    EXPECT_TYPE_ON(T, "n = len(polymer(chain='A'))\n", 1, "int, static = 1");
+    EXPECT_TYPE_ON(T, "n = len(molecule(chain='B'))\n", 1, "int, static = 7");
+    // The selector within a set is by the particles shared, whatever holds what
+    EXPECT_TYPE_ON(T, "n = len(part[1].chain)\n", 1, "int, static = 2");
+    EXPECT_TYPE_ON(T, "n = len(chain('B').polymer)\n", 1, "int, static = 2");
+    for (uint32_t i = 0; i < 10; ++i) T->chain.res_chain[seg.end - 10 + i] = saved[i];
+    EXPECT_TYPE_ON(T, "n = len(part(chain='B'))\n", 1, "int, static = 6");
+}
+
 UTEST_F(vial_check, selector_views) {
     const md_system_t* T = vial_test_system('T');
     ASSERT_TRUE(T != NULL);
@@ -434,13 +471,26 @@ UTEST_F(vial_check, selector_views) {
     EXPECT_TYPE_ON(T, "r = residue('PHE').ring[0]\n", 1, "set[42], static");
     EXPECT_TYPE_ON(T, "n = count(residue('PHE').ring[0])\n", 1, "int[42], static");
     EXPECT_TYPE_ON(T, "a = residue('PHE').atom[0]\n", 1, "set[42], static");
-    EXPECT_TYPE_ON(T, "h = chain.residue(name='HIS')\n", 1, "set[3], static");
+    // One rule: x.sel(args)[i] is sel(scope=x, args)[i]. On one set the units; on an array their particles stack as one
+    // set per set, their units do not, and a position picks one of each
+    EXPECT_TYPE_ON(T, "h = chain.particle(resname='HIS')\n", 1, "set[3], static");
+    EXPECT_TYPE_ON(T, "h = chain[0].residue(name='HIS')\n", 1, "set[13], static");
+    EXPECT_TYPE_ON(T, "h = residue(scope=chain[0], name='HIS')\n", 1, "set[13], static");
+    EXPECT_TYPE_ON(T, "n = count(chain[0].residue(name='HIS')[0])\n", 1, "int, static = 10");
+    EXPECT_TYPE_ON(T, "r = residue('PHE').ring(kind='aromatic')[0]\n", 1, "set[42], static");
+    EXPECT_DIAGS_ON(T, "h = chain.residue(name='HIS')\n",
+        "E0319 1: `.residue(...)` on an array of sets is the residues within each, whose number differs from set to set; a position after it "
+        "picks one of each, .residue(...)[0], and their particles as one set per set are .particle(...) with the particle's keywords\n");
+    EXPECT_DIAGS_ON(T, "h = chain[0].residue(name='HIS', scope=protein)\n",
+        "E0202 1: the set before the dot is the scope: `s.residue(...)` is `residue(scope=s, ...)`, so it takes no scope=\n");
     EXPECT_TYPE_ON(T, "n = count(part(kind='peptide')[0].residue[0])\n", 1, "int, static = 8");
     EXPECT_TYPE_ON(T, "n = count(chain[0].particle(name='CA'))\n", 1, "int, static = 433");
-    EXPECT_TYPE_ON(T, "n = count(chain[0].residue('HIS'))\n", 1, "int, static = 130");
-    // Only within: a residue holds no chain; alone, a view is no value
-    EXPECT_DIAGS_ON(T, "c = residue.chain[0]\n",
-        "E0319 1: a residue holds no chain of its own; the chains that hold them are chain(residue) | chain(residue)\n");
+    EXPECT_TYPE_ON(T, "n = count(chain[0].residue('HIS'))\n", 1, "int[13], static");
+    EXPECT_TYPE_ON(T, "n = count(particle(chain[0].residue('HIS')))\n", 1, "int, static = 130");
+    // Nothing is nested in anything by rule: any selector within any set, the units that share particles with it
+    EXPECT_TYPE_ON(T, "c = residue.chain[0]\n", 1, "set[880], static");
+    EXPECT_TYPE_ON(T, "n = count(residue[0].chain[0])\n", 1, "int, static = 8");
+    // Alone, a view on an array is no value
     EXPECT_DIAGS_ON(T, "r = chain.residue\n",
         "E0319 1: `.residue` on an array of sets picks within each, as .residue[i] or .residue(name=...); the residues of them all are residue(chain) | residue(chain)\n");
     // Alone on one set: every unit within it, residue(scope=s)
@@ -1155,10 +1205,10 @@ UTEST_F(vial_check, fold_int_shape) {
 UTEST_F(vial_check, mapped_tuple) {
     const md_system_t* P = vial_test_system('P');
     ASSERT_TRUE(P != NULL);
-    EXPECT_DIAGS_ON(P, "def two(r: body):\n    return (r.com, gyration(r))\nt = two(residue)\n",
+    EXPECT_DIAGS_ON(P, "def two(r: points):\n    return (r.com, gyration(r))\nt = two(residue)\n",
         "E0801 3: `two` returns a tuple, and a def that does is not mapped over arrays yet: call it on one group, or return one value and call it "
         "once per value\n");
-    EXPECT_DIAGS_ON(P, "def two(r: body):\n    return (r.com, gyration(r))\nc, n = two(residue[0])\n", "");
+    EXPECT_DIAGS_ON(P, "def two(r: points):\n    return (r.com, gyration(r))\nc, n = two(residue[0])\n", "");
 }
 
 UTEST_F(vial_check, w0607) {
