@@ -64,6 +64,7 @@ typedef struct infer_t {
     // loop's unrolling for a break
     uint8_t             loop_ctl;   // 0, VX_LOOP_BREAK or VX_LOOP_CONTINUE: set by the statement, read by the loop
     uint8_t             loop_depth; // the loops the statement being checked is in
+    uint8_t             callee_depth;   // the calls of a value whose callee is being inferred (not_callable): bounded, as each takes frames
     uint8_t             dyn_if;     // the ifs chosen per frame it is in: a break or continue there cannot be unrolled
 } infer_t;
 

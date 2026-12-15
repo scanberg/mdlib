@@ -1533,8 +1533,16 @@ static T infer_attr(infer_t* x, vial_node_id id) {
 static void not_callable(infer_t* x, vial_node_id call, vial_node_id callee) {
     if (!callee) return;
     if (kind_of(x, callee) != VIAL_N_NAME) {
-        const T c = infer(x, callee);
-        if (!vial_type_is_error(&c)) diag(x, "E0319", call, "a call takes a function by its name; this is %s", dtype_word(&c));
+        // f()()()... is as high as it is long, up to VIAL_MAX_HEIGHT, and a frame of inference per call would be more
+        // than a 1 MB stack: the first call is inferred, and the one made of its result is the one that is said
+        vial_node_id low = callee, at = call;
+        while (kind_of(x, low) == VIAL_N_CALL && child(x, low, 0) && kind_of(x, child(x, low, 0)) == VIAL_N_CALL) { at = low; low = child(x, low, 0); }
+        // and through f()[0]()[0]... what is called is inferred a few calls down, no further
+        if (x->callee_depth >= 8) return;
+        x->callee_depth += 1;
+        const T c = infer(x, low);
+        x->callee_depth -= 1;
+        if (!vial_type_is_error(&c)) diag(x, "E0319", at, "a call takes a function by its name; this is %s", dtype_word(&c));
         return;
     }
     const vial_symbol_t* sym = vial_names_symbol(x->n, callee);
@@ -1662,23 +1670,13 @@ static bool chain_link(infer_t* x, vial_node_id id) {
     return k == VIAL_N_BINARY || k == VIAL_N_ATTR || k == VIAL_N_SUBSCRIPT;
 }
 
-static T infer(infer_t* x, vial_node_id id) {
-    if (!id) return err();
-    if (x->out->typed[(id) - x->out->base]) return x->out->types[(id) - x->out->base];
-    // A chain a + b + c + ... (or a.b.c..., a[1][2]...) is up to VIAL_MAX_HEIGHT high, and each level would take a stack frame of inference: a
-    // thousand of them is more than a 1 MB stack (Windows' main thread). Its links are inferred from the bottom up
-    // instead, one at a time, each finding its left operand done: the order recursion takes, so the same types and
-    // diagnostics, in a frame or two.
-    while (chain_link(x, id) && chain_link(x, child(x, id, 0))) {
-        vial_node_id low = child(x, id, 0);
-        while (chain_link(x, child(x, low, 0))) low = child(x, low, 0);
-        infer(x, low);
-    }
-    T t = infer_uncached(x, id);
-    if (t.ndim > VIAL_MAX_DIMS) t = err();
-    // Values of one dimension are held in one unit, VIAL's own for it (vial_unit_canonical): Å, ps, degrees, kJ. What
-    // comes in another, a literal in nm, a product of two units, an attribute a file gives in nm, is scaled here, once,
-    // where it comes to be. So nm / Å is 10 and no number of scale 10 passed off as one, and + never converts.
+// Values of one dimension are held in one unit, VIAL's own for it (vial_unit_canonical): Å, ps, degrees, kJ. What
+// comes in another, a literal in nm, a product of two units, an attribute a file gives in nm, is scaled here, once,
+// where it comes to be. So nm / Å is 10 and no number of scale 10 passed off as one, and + never converts.
+// Apart from infer(), and never inlined into it: infer() recurses once per level of nesting, and what this needs on the
+// stack would be taken at every level (vial_fuzz.extremes: a thousand levels on a 1 MB stack).
+static MD_NOINLINE bool infer_canonical(infer_t* x, vial_node_id id, T* out) {
+    T t = *out;
     md_unit_t cu;
     double cf;
     if ((t.dtype == VIAL_DT_INT || is_float(t.dtype)) && t.unit_kind == VIAL_UNIT_KNOWN && vial_unit_canonical(t.unit, &cu, &cf)) {
@@ -1708,8 +1706,27 @@ static T infer(infer_t* x, vial_node_id id) {
             x->out->values[(id) - x->out->base] = val_none();
             if (x->ir) { vx_emit(x, id, &raw); vx_emit_scaled(x, id, &raw, cu); }
         }
-        return t;
+        *out = t;
+        return true;
     }
+    return false;
+}
+
+static T infer(infer_t* x, vial_node_id id) {
+    if (!id) return err();
+    if (x->out->typed[(id) - x->out->base]) return x->out->types[(id) - x->out->base];
+    // A chain a + b + c + ... (or a.b.c..., a[1][2]...) is up to VIAL_MAX_HEIGHT high, and each level would take a stack frame of inference: a
+    // thousand of them is more than a 1 MB stack (Windows' main thread). Its links are inferred from the bottom up
+    // instead, one at a time, each finding its left operand done: the order recursion takes, so the same types and
+    // diagnostics, in a frame or two.
+    while (chain_link(x, id) && chain_link(x, child(x, id, 0))) {
+        vial_node_id low = child(x, id, 0);
+        while (chain_link(x, child(x, low, 0))) low = child(x, low, 0);
+        infer(x, low);
+    }
+    T t = infer_uncached(x, id);
+    if (t.ndim > VIAL_MAX_DIMS) t = err();
+    if (t.unit_kind == VIAL_UNIT_KNOWN && infer_canonical(x, id, &t)) return t;
     x->out->types[(id) - x->out->base] = t;
     x->out->typed[(id) - x->out->base] = 1;
     if (x->ir) vx_emit(x, id, &t);
