@@ -5564,6 +5564,7 @@ void refit_roots(uint3 gid : SV_GroupID, uint gi : SV_GroupIndex) {
 // largest), the chosen (uint2: slot, instance). Mode 3 (one group): the cut, the least bin whose and the larger's
 // elements fit the budget and count res_cap, and the candidates of it or larger chosen
 static const uint RES_HEAD = 132u;
+groupshared uint res_sum;          // cull_roots mode 3: the chosen's elements
 uint res_bin(float px) { return uint(clamp((log2(max(px, 1.0)) - 1.0) * 6.0, 0.0, 63.0)); }
 
 // The roots' cull, a thread an instance. Mode 1 (phase 1 without occlusion): every instance, its fate against the
@@ -5596,6 +5597,7 @@ void cull_roots(uint3 tid : SV_DispatchThreadID, uint gi : SV_GroupIndex) {
             }
             rs[2] = cut;
             rs[3] = cut;
+            res_sum = sum;
         }
         GroupMemoryBarrierWithGroupSync();
         uint cut = rs[2], nc = min(rs[0], L.res_cap);
@@ -5606,6 +5608,21 @@ void cull_roots(uint3 tid : SV_DispatchThreadID, uint gi : SV_GroupIndex) {
             if (res_bin(asfloat(c.z)) < cut) continue;
             uint at = ((Atomic<uint>*)(rs + 1u))->add(1u);
             chos[at] = c.xy;
+        }
+        // and of the bin under the cut, as many as the budget leaves: the residents first (no flicker), then the rest
+        // in any order (a bin of large units, over the budget alone: some chosen, not none)
+        if (cut == 0u) return;
+        for (uint pass = 0u; pass < 2u; ++pass) {
+            GroupMemoryBarrierWithGroupSync();
+            for (uint j = gi; j < nc; j += 64u) {
+                uint4 c = cand[j];
+                if (res_bin(asfloat(c.z)) != cut - 1u || ((c.w >> 31) == 0u) == (pass == 0u)) continue;
+                uint e = c.w & 0x7FFFFFFFu, old;
+                InterlockedAdd(res_sum, e, old);
+                if (old + e > L.res_budget || old + e < old) continue;
+                uint at = ((Atomic<uint>*)(rs + 1u))->add(1u);
+                chos[at] = c.xy;
+            }
         }
         return;
     }
@@ -5660,7 +5677,7 @@ void cull_roots(uint3 tid : SV_DispatchThreadID, uint gi : SV_GroupIndex) {
                         ((Atomic<uint>*)(L.res + 68u + bin))->add(1u);
                         if (bin + 1u >= L.res[3]) {
                             uint j = ((Atomic<uint>*)L.res)->add(1u);
-                            if (j < L.res_cap) ((uint4*)(L.res + RES_HEAD))[j] = uint4(slot, inst, asuint(px), 0u);
+                            if (j < L.res_cap) ((uint4*)(L.res + RES_HEAD))[j] = uint4(slot, inst, asuint(px), min(b.count, 0x7FFFFFFFu) | (b.si_ != 0u ? 0x80000000u : 0u));
                         }
                     }
                 }
@@ -5672,7 +5689,7 @@ void cull_roots(uint3 tid : SV_DispatchThreadID, uint gi : SV_GroupIndex) {
                 ((Atomic<uint>*)(L.res + 4u + bin))->add(b.count);
                 ((Atomic<uint>*)(L.res + 68u + bin))->add(1u);
                 uint j = ((Atomic<uint>*)L.res)->add(1u);
-                if (j < L.res_cap) ((uint4*)(L.res + RES_HEAD))[j] = uint4(slot, inst, asuint(1.0e6), 0u);
+                if (j < L.res_cap) ((uint4*)(L.res + RES_HEAD))[j] = uint4(slot, inst, asuint(1.0e6), min(b.count, 0x7FFFFFFFu) | 0x80000000u);
             }
             uint w = words[i];
             if (a.mode == 2u) {

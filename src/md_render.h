@@ -1075,7 +1075,9 @@ bool md_render_view_stats(md_render_view_t view, md_render_stats_t* out_stats);
 
 /* The resident set the view chose (the consumer's: it sees what is on screen), for the caller to supply (the
    instances' own coordinate sets): of the candidates of a raster (md_render_batch_t.resident_px), the largest on
-   screen whose elements (count a batch's instance) fit the budget. Asynchronous as md_render_view_stats: the latest
+   screen whose elements (count a batch's instance) fit the budget, by size classes (a sixth of an octave): the
+   last one in part, its residents first (a class of large instances over the budget alone: some, not none).
+   Asynchronous as md_render_view_stats: the latest
    raster complete since the last call, a frame or two late; false if none. At most cap entries written; *out_count
    those chosen (past cap: the list's own cap, MD_RENDER_RESIDENT_CAP, in the order found). */
 #define MD_RENDER_RESIDENT_CAP 16384u
