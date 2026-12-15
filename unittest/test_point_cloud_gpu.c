@@ -160,6 +160,73 @@ UTEST(point_cloud_gpu, field_is_the_volume) {
     md_gpu_device_destroy(dev);
 }
 
+static float pcg_half(uint16_t h) {
+    const uint32_t e = (h >> 10) & 0x1Fu, m = h & 0x3FFu;
+    float v = e == 0 ? ldexpf((float)m, -24) : e == 31 ? (m ? NAN : INFINITY) : ldexpf((float)(m | 0x400u), (int)e - 25);
+    return (h & 0x8000u) ? -v : v;
+}
+
+// A field whose texture is RGBA16F: its channels (md_point_cloud_field_read) those of one of RGBA32F exactly, its texture
+// them to half precision; and the 32-bit field's read the same as its texture
+UTEST(point_cloud_gpu, half_field) {
+    md_gpu_device_t dev = md_gpu_device_create(&(md_gpu_device_desc_t){.label = "md_point_cloud_gpu unittest"});
+    if (!dev) UTEST_SKIP("no GPU device");
+    md_gpu_stream_t s = md_gpu_stream_default(dev, MD_GPU_STREAM_COMPUTE);
+    md_allocator_i* heap = md_get_heap_allocator();
+    pcg_cloud_t* c = md_alloc(heap, sizeof(*c));
+    pcg_make(c);
+    const size_t nv = (size_t)N * N * N;
+    float* r32 = md_alloc(heap, nv * 4 * sizeof(float));
+    float* r16 = md_alloc(heap, nv * 4 * sizeof(float));
+    float* t32 = md_alloc(heap, nv * 4 * sizeof(float));
+    uint16_t* t16 = md_alloc(heap, nv * 4 * sizeof(uint16_t));
+    md_point_cloud_gpu_t* g = md_point_cloud_gpu_create(s, &c->pc);
+    ASSERT_TRUE(g != NULL);
+    md_point_cloud_field_desc_t fd = {.dims = {N, N, N}, .origin = {{-10.0f, -10.0f, -10.0f}}, .voxel = 20.0f / N};
+    md_point_cloud_field_t* f32 = md_point_cloud_field_create(s, &fd);
+    fd.format = MD_GPU_FORMAT_RGBA16_FLOAT;
+    md_point_cloud_field_t* f16 = md_point_cloud_field_create(s, &fd);
+    ASSERT_TRUE(f32 && f16);
+    const md_float4x4_t R = {.elem = {{0, 1, 0, 0}, {-1, 0, 0, 0}, {0, 0, 1, 0}, {0, 0, 0, 1}}};
+    for (int k = 0; k < 2; ++k) {
+        md_point_cloud_field_t* f = k ? f16 : f32;
+        ASSERT_TRUE(md_point_cloud_field_deposit(f, s, &(md_point_cloud_deposit_desc_t){.points = g, .channel = 0}));
+        ASSERT_TRUE(md_point_cloud_field_deposit(f, s, &(md_point_cloud_deposit_desc_t){.points = g, .channel = 3, .transform = &R}));
+    }
+    ASSERT_TRUE(md_point_cloud_field_read(f32, s, r32));
+    ASSERT_TRUE(md_point_cloud_field_read(f16, s, r16));
+    ASSERT_TRUE(pcg_read(s, f32, t32));
+    md_gpu_texture_t tex16 = md_point_cloud_field_texture(f16);
+    md_gpu_mem_t rb = md_gpu_malloc(s, MD_GPU_MEM_HOST_READ, nv * 4 * sizeof(uint16_t));
+    ASSERT_TRUE(md_gpu_copy_from_texture(s, rb.gpu, tex16, NULL));
+    md_gpu_stream_sync(s);
+    md_memcpy(t16, rb.cpu, nv * 4 * sizeof(uint16_t));
+    md_gpu_free(s, rb.gpu);
+    float most = 0.0f, worst16 = 0.0f;
+    size_t differ = 0, differ_tex = 0;
+    for (size_t i = 0; i < nv * 4; ++i) {
+        most = fmaxf(most, fabsf(r32[i]));
+        differ += r32[i] != r16[i];
+        differ_tex += r32[i] != t32[i];
+        worst16 = fmaxf(worst16, fabsf(pcg_half(t16[i]) - r16[i]));
+    }
+    printf("    the channels of the two: %zu values differ; the RGBA16F texture off them by %.2g of the largest at most\n", differ, worst16 / most);
+    EXPECT_GT(most, 0.0f);
+    EXPECT_EQ((size_t)0, differ);
+    EXPECT_EQ((size_t)0, differ_tex);
+    EXPECT_LT(worst16 / most, 1e-3f);
+    md_point_cloud_field_destroy(f32);
+    md_point_cloud_field_destroy(f16);
+    md_point_cloud_gpu_destroy(g);
+    md_gpu_stream_sync(s);
+    md_free(heap, r32, nv * 4 * sizeof(float));
+    md_free(heap, r16, nv * 4 * sizeof(float));
+    md_free(heap, t32, nv * 4 * sizeof(float));
+    md_free(heap, t16, nv * 4 * sizeof(uint16_t));
+    md_free(heap, c, sizeof(*c));
+    md_gpu_device_destroy(dev);
+}
+
 // An sdf of the catalyst evaluated by VIAL, deposited as the Density Volume window lays its field (VIAMD): cubic voxels
 // of a third of the smoothing in steps of an eighth of an octave, the box laid on 16 voxels about the cloud's grid, the
 // cloud placed by a base transform (here moved by (3, -2, 1) Å), on the stream a view draws with. What it holds is the

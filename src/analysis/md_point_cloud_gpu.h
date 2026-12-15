@@ -34,6 +34,9 @@ typedef struct md_point_cloud_field_desc_t {
     uint32_t    dims[3];        // voxels along x, y, z
     md_float3_t origin;         // Å: the corner of voxel (0, 0, 0)
     float       voxel;          // Å
+    // The texture's (md_point_cloud_field_texture): MD_GPU_FORMAT_RGBA32_FLOAT (INVALID: that) or RGBA16_FLOAT, half
+    // the bytes a texel to sample. The channels are kept in 32-bit floats either way (md_point_cloud_field_read).
+    md_gpu_format_t format;
 } md_point_cloud_field_desc_t;
 
 typedef struct md_point_cloud_field_t md_point_cloud_field_t;
@@ -67,7 +70,12 @@ bool md_point_cloud_field_deposit(md_point_cloud_field_t* field, md_gpu_stream_t
 // A channel 0
 void md_point_cloud_field_clear(md_point_cloud_field_t* field, md_gpu_stream_t stream, uint32_t channel);
 
-// The field: RGBA32F, width, height and depth its dims along x, y and z, a channel a component
+// The channels as deposited, in 32-bit floats: RGBA a voxel, x fastest (dims[0] * dims[1] * dims[2] * 4 floats), read
+// back to the host (waiting for the stream). False when they cannot be.
+bool md_point_cloud_field_read(md_point_cloud_field_t* field, md_gpu_stream_t stream, float* rgba);
+
+// The field to sample: RGBA32F or RGBA16F (md_point_cloud_field_desc_t::format), width, height and depth its dims
+// along x, y and z, a channel a component
 md_gpu_texture_t md_point_cloud_field_texture(const md_point_cloud_field_t* field);
 const md_point_cloud_field_desc_t* md_point_cloud_field_desc(const md_point_cloud_field_t* field);
 
