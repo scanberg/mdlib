@@ -257,6 +257,13 @@ static vial_ssa_t to_unit(infer_t* x, vial_node_id at, vial_ssa_t v, const T* vt
     return op1(x, at, VIAL_IR_BINARY, VIAL_OP_STAR, 0, (vial_ssa_t[]){v, c}, 2, &r);
 }
 
+void vx_emit_scaled(infer_t* x, vial_node_id id, const T* from, md_unit_t to) {
+    if (!x->ir) return;
+    const vial_ssa_t v = vx_ssa(x, id);
+    if (!v) return;
+    vx_set_ssa(x, id, to_unit(x, id, v, from, to));
+}
+
 // b converted to a's unit for + - % and comparisons, as the check folds it: compatible units convert to the left's
 static vial_ssa_t in_unit_of(infer_t* x, vial_node_id at, const T* a, vial_ssa_t bv, const T* b) {
     if (a->unit_kind != VIAL_UNIT_KNOWN) return bv;

@@ -230,6 +230,8 @@ void        vx_record_bind(infer_t* x, vial_node_id call, const vx_param_t* para
 vial_ssa_t  vx_ssa(const infer_t* x, vial_node_id id);
 void        vx_set_ssa(infer_t* x, vial_node_id id, vial_ssa_t v);
 void        vx_emit(infer_t* x, vial_node_id id, const vial_type_t* t);    // the node's value, once it is typed
+// The node's value, lowered in the unit of type from, converted to unit to: times the factor, as a float
+void        vx_emit_scaled(infer_t* x, vial_node_id id, const vial_type_t* from, md_unit_t to);
 void        vx_lower_fail(infer_t* x, vial_node_id id, const char* what);
 md_vial_span_t vx_span(const infer_t* x, vial_node_id id);                  // in the script, for an op
 

@@ -279,7 +279,14 @@ static void unit_join(infer_t* x, vial_node_id at, const char* verb, const T* a,
     if (a->unit_kind == VIAL_UNIT_OPEN && b->unit_kind == VIAL_UNIT_OPEN) { out->unit_kind = VIAL_UNIT_OPEN; return; }
     if (a->unit_kind == VIAL_UNIT_OPEN) { out->unit_kind = VIAL_UNIT_KNOWN; out->unit = b->unit; return; }
     if (b->unit_kind == VIAL_UNIT_OPEN) { out->unit_kind = VIAL_UNIT_KNOWN; out->unit = a->unit; return; }
-    if (md_unit_base_equal(a->unit, b->unit)) { out->unit_kind = VIAL_UNIT_KNOWN; out->unit = a->unit; return; }
+    if (md_unit_base_equal(a->unit, b->unit)) {
+        out->unit_kind = VIAL_UNIT_KNOWN;
+        out->unit = a->unit;
+        // Units of one dimension that VIAL holds no scale of its own for, bar and atm: the right converts to the
+        // left's, which an int does not survive
+        if (out->dtype == VIAL_DT_INT && !md_unit_equal(a->unit, b->unit)) out->dtype = VIAL_DT_FLOAT;
+        return;
+    }
     diag_fix(x, "W0501", at, "unitless(...)", "%s %s %s %s; the result's unit becomes unknown", verb, ustr(b),
         strcmp(verb, "compares") == 0 ? "with" : "to", ustr(a));
     out->unit_kind = VIAL_UNIT_UNKNOWN;
@@ -432,7 +439,7 @@ static T infer_quantity(infer_t* x, vial_node_id id) {
         const size_t q = (b + 2 < ut.len && ut.ptr[b + 1] == ut.ptr[b] && ut.ptr[b + 2] == ut.ptr[b]) ? 3 : 1;
         ok = ut.len >= b + 2 * q && vial_unit_string(md_str_substr(ut, b + q, ut.len - b - 2 * q), &u);
     } else {
-        ok = vial_unit_written(ut, &u);
+        ok = vial_unit_name(ut, &u);
     }
     if (!ok) return err();  // E0502, from the parser
     t.unit_kind = VIAL_UNIT_KNOWN;
@@ -1676,6 +1683,40 @@ static T infer(infer_t* x, vial_node_id id) {
     }
     T t = infer_uncached(x, id);
     if (t.ndim > VIAL_MAX_DIMS) t = err();
+    // Values of one dimension are held in one unit, VIAL's own for it (vial_unit_canonical): Å, ps, degrees, kJ. What
+    // comes in another, a literal in nm, a product of two units, an attribute a file gives in nm, is scaled here, once,
+    // where it comes to be. So nm / Å is 10 and no number of scale 10 passed off as one, and + never converts.
+    md_unit_t cu;
+    double cf;
+    if ((t.dtype == VIAL_DT_INT || is_float(t.dtype)) && t.unit_kind == VIAL_UNIT_KNOWN && vial_unit_canonical(t.unit, &cu, &cf)) {
+        const T raw = t;
+        t.unit = cu;
+        if (t.dtype == VIAL_DT_INT) t.dtype = VIAL_DT_FLOAT;
+        if (t.flags & VIAL_TYPE_PERIODIC) { t.period_beg *= (float)cf; t.period_end *= (float)cf; t.seam *= (float)cf; }
+        const vial_value_t v = x->out->values[(id) - x->out->base];
+        double d;
+        const bool known = (v.kind == VIAL_VAL_INT || v.kind == VIAL_VAL_FLOAT) && val_num(&v, &d);
+        x->out->types[(id) - x->out->base] = t;
+        x->out->typed[(id) - x->out->base] = 1;
+        if (known) {
+            // A whole number of the unit that is a whole number of VIAL's stays an int, 10 ns the int 10000 ps, so that
+            // it is as exact beside time() as 10000 is. Anything else as evaluation would scale it: times the
+            // factor, in float unless it is a float64.
+            const double whole = round(d * cf);
+            if (raw.dtype == VIAL_DT_INT && v.kind == VIAL_VAL_INT && fabs(d * cf - whole) <= 1.0e-9 * MD_MAX(1.0, fabs(whole)) && fabs(whole) <= (double)INT32_MAX) {
+                t.dtype = VIAL_DT_INT;
+                x->out->types[(id) - x->out->base] = t;
+                x->out->values[(id) - x->out->base] = val_int((int64_t)whole);
+            } else {
+                x->out->values[(id) - x->out->base] = val_float(vial_k_arith(VIAL_OP_STAR, t.dtype == VIAL_DT_FLOAT64 ? VIAL_DT_FLOAT64 : VIAL_DT_FLOAT, d, cf));
+            }
+            if (x->ir) vx_emit(x, id, &t);
+        } else {
+            x->out->values[(id) - x->out->base] = val_none();
+            if (x->ir) { vx_emit(x, id, &raw); vx_emit_scaled(x, id, &raw, cu); }
+        }
+        return t;
+    }
     x->out->types[(id) - x->out->base] = t;
     x->out->typed[(id) - x->out->base] = 1;
     if (x->ir) vx_emit(x, id, &t);

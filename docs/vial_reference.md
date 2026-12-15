@@ -44,7 +44,7 @@ A script is a Python 3 module: UTF-8 text, `#` comments, indentation for blocks,
 | --- | --- | --- |
 | Integers | `42`, `1_000_000` | 32-bit |
 | Floats | `0.5`, `1e-3` | Stored in 32 bits |
-| Quantities | `10 ns`, `0.5 nm`, `90 deg`, `1.5 kJ/mol` | A number with its unit, one atom: see Units |
+| Quantities | `10 ns`, `0.5 nm`, `90 deg`, `1.5 kJ/mol`, `2 'kJ/(mol*nm^2)'` | A number with its unit, one atom, held in VIAL's unit for it: see Units |
 | Strings | `'CA'`, `"GTP"` | Names and labels; no f-strings |
 | Booleans | `True`, `False` |  |
 | None | `None` | The absent default, as in `between=None` |
@@ -160,26 +160,27 @@ c : float[433][3] Å                                    frame
 
 ### Units
 
-- `+`, `-`, comparisons and `in` convert compatible units, such as nm and Å, and so do the items of a list, the values a built-in compares or chooses between (`min`, `max`, `clip`, `where`, `filled`, `concatenate`, `linspace`, `arange`), a histogram's `range=`, which is taken in its values' unit, and every length and point a built-in takes, which geometry computes in Å: `within(0.5 nm, of=s)` searches 5 Å, and `fit` of points in nm gives positions in Å. Incompatible units give W0501, and the result's unit becomes unknown, so later steps do not warn again.
-- A bare number, and an array built by zeros, ones or full without unit=, takes the unit the operation expects. That is the other operand's unit in `+`, `-`, comparisons, `min`, `max`, `where` and `clip`, and the parameter's declared unit elsewhere, such as Å for a point, the radius of `within` and the `range` of a histogram. In `*` and `/` it has no unit.
+- **One unit for each dimension.** VIAL holds every length in Å, every time in ps, every angle in degrees and every molar energy in kJ/mol, and what is made of them alike: Å/ps, Å³, 1/ps, kJ/(mol*Å). A value that comes in another unit is scaled once, where it comes to be: a literal, so `0.5 nm` is 5 Å and `10 ns` is 10000 ps; a product or a ratio; an attribute a file gives in nm. So two lengths always add and compare as they are, a ratio of two of them is a number, `1 nm / 1 Å` is 10 and `time() / 1 ns` the time in nanoseconds, and what a script publishes is in these units. Showing a value in another unit is the viewer's choice, not the script's.
+- What a simulation does not write in several units has no scale of VIAL's and stays in the unit it came in: a charge or a dipole (`e`, `'D'`), an energy of one particle (`'eV'`, `'hartree'`), a mass, a pressure. Between two of these of one dimension, `+`, `-`, comparisons and `in` convert the right to the left's unit, as a float: `1 'bar' + 1 'Pa'` is 1.00001 bar. Incompatible units give W0501, and the result's unit becomes unknown, so later steps do not warn again.
+- A bare number, and an array built by zeros, ones or full without unit=, takes the unit the operation expects, in VIAL's unit for it. That is the other operand's in `+`, `-`, comparisons, `min`, `max`, `where` and `clip`, so `dg < 12.0` is 12 Å and `0.5 nm + 2.0` is 7 Å; and the parameter's declared unit elsewhere, such as Å for a point, the radius of `within` and the `range` of a histogram. In `*` and `/` it has no unit.
 - Trigonometric functions take angles in any angle unit, and a number without a unit as radians, as Python's do: `sin(pi / 2)` is 1, and degrees are written `sin(90 deg)`. The angles VIAL gives, from `angle`, `dihedral` and `acos`, carry their unit, so `cos(angle(a, b, c))` needs no conversion. A literal past 2π, as `sin(90)`, is W0504. `exp`, `log` and the like take values without a unit; anything else gives W0501.
-- `unitless(x)` drops the unit on purpose, without a warning.
-- A number followed by a unit is a quantity literal: `10 ns`, `0.5 nm`, `90 deg`. The space is optional, `10ns`, and the quantity is one atom, so `t / 2 ps` is `t / (2 ps)` and `-10 ns` is minus ten nanoseconds. It converts like any value with a unit, so `within(0.5 nm, of=protein)` is a radius of 5 Å.
-- The unit is a name from a fixed table, divided by any units written against a slash, `1.5 kJ/mol` or `0.0083145 kJ/mol/K`, or for anything else a string in md_unit's notation, `1.5 'kJ/(mol*nm^2)'`. A string that is not a unit is E0502. A unit name means a unit only right after a number, and Python's grammar gives a number followed by a name no other meaning, so `ps = ...` remains an ordinary variable while `10 ps` is ten picoseconds.
-- A compound unit is written without spaces. After a slash may come a unit name or any one unit md_unit knows, such as `mol`, `s` or `bar`, unless it is called, indexed or read an attribute of, so `10 nm/count(s)` divides by a count, and `10 nm/t` by the variable `t`. With spaces, `1.5 kJ / mol` divides by a name `mol`, E0201, and the fix closes the gap. Only `/` joins units, since `kJ/mol*K` would read as kJ·K/mol; write `kJ/mol/K`, or a string for a product or a power. A unit after the slash that the script also binds is E0503: `10 nm/ps` divided by a variable `ps` before compound units, and neither reading is taken without saying.
-- Units are not values: `10 * ns` is an unknown name (E0201), with the fix `10 ns`. To give a computed value a unit, multiply by a quantity, `x * 1 nm`.
+- `unitless(x)` drops the unit on purpose, without a warning: the number in VIAL's unit, so `unitless(3 nm)` is 30.
+- A number followed by a unit is a quantity literal: `10 ns`, `0.5 nm`, `90 deg`, `1.5 kJ/mol`. The space is optional, `10ns`, and the quantity is one atom, so `t / 2 ps` is `t / (2 ps)` and `-10 ns` is minus ten nanoseconds.
+- The unit is one name from a fixed table, or for anything else a string in md_unit's notation, `0.0083145 'kJ/mol/K'` or `2 'kJ/(mol*nm^2)'`. A string that is not a unit is E0502. Two names of the table hold a slash, `kJ/mol` and `kcal/mol`, the energies of a simulation; after any other unit a slash divides, as it does anywhere, so `10 nm/t` divides by the variable `t` and `1.5 kJ/K` by a name `K`, which is E0201 with the string as its fix when nothing binds it. A unit name means a unit only right after a number, and Python's grammar gives a number followed by a name no other meaning, so `ps = ...` remains an ordinary variable while `10 ps` is ten picoseconds.
+- Units are not values: `10 * ns` is an unknown name (E0201), with the fix `10 ns`. To give a computed value a unit, multiply by a quantity, `x * 1 nm`, which is x times 10 Å.
 - A float needs digits in its exponent, so `2e5` is a float and `2e` is two elementary charges.
 
 | Unit names | Unit |
 | --- | --- |
 | `Å`, `angstrom` | ångström; `A` is the ampere, as in md_unit, so it is not a spelling of Å |
-| `nm`, `pm` | nanometre, picometre |
-| `fs`, `ps`, `ns`, `µs` (also `μs`, `us`) | time |
-| `deg`, `rad` | angles |
+| `nm`, `pm` | nanometre, picometre; held in Å |
+| `fs`, `ps`, `ns`, `µs` (also `μs`, `us`) | time, held in ps |
+| `deg`, `rad` | angles, held in degrees |
 | `K` | kelvin |
 | `e` | elementary charge |
 | `u` | atomic mass unit, the dalton |
-| `kJ`, `kcal` | energy; per mole, `kJ/mol` |
+| `kJ`, `kcal` | energy of one particle or system |
+| `kJ/mol`, `kcal/mol` | molar energy, held in kJ/mol |
 
 ```python
 # on T
@@ -206,15 +207,22 @@ dg    = distance(gtp, gdp)                               # -> float Å
 near  = dg < 12.0                                        # -> bool: 12.0 is read as Å
 near2 = dg < 1.2 nm                                      # -> bool: the same test, 1.2 nm is 12 Å
 short = dg < 1.2 * nm                                    # error E0201: nm is a unit, not a name; 1.2 nm
+half  = 0.5 nm                                           # -> float Å: 5 Å, a length is held in Å
+sum_l = 1 nm + 5 Å                                       # -> 15: no unit is converted, and none truncated
+ratio = 1 nm / 1 Å                                       # -> 10.0: a ratio of two lengths is a number
+in_nm = dg / 1 nm                                        # -> float: the distance in nanometres
+t_ns  = time() / 1 ns                                    # -> float64, frame: the time in nanoseconds
 bent  = angle(gtp, gdp, cv) > 90 deg                     # -> bool
 rate  = dg / 2 ps                                        # -> float Å/ps: dg / (2 ps)
 e_mol = 1.5 kJ/mol                                       # -> float kJ/mol
-k_b   = 0.0083145 kJ/mol/K                               # -> float kJ/(mol*K)
-e_str = 1.5 'kJ/mol'                                     # -> float kJ/mol: the same unit, as a string
-gap   = 1.5 kJ / mol                                     # error E0201: mol is a unit; the fix is 1.5 kJ/mol
-star  = 1.5 kJ/mol*K                                     # error E0201: K is a unit; the fix is 1.5 kJ/mol/K
-K     = 300.0                                            # -> float: K is a name from here on, and 300 K still the temperature
-per_k = 1.0 kJ/mol/K                                     # error E0503: K is a unit in kJ/mol/K, and a name here
+e_cal = 1 kcal/mol                                       # -> float kJ/mol: 4.184 of them
+k_b   = 0.0083145 'kJ/mol/K'                             # -> float kJ/(mol*K): a compound unit is a string
+k_f   = 2 'kJ/(mol*nm^2)'                                # -> float kJ/(mol*Å²): 0.02 of them
+e_str = 1.5 'kJ/mol'                                     # -> float kJ/mol: the same unit as e_mol, as a string
+gap   = 1.5 kJ / K                                       # error E0201: K is a unit, not a name; the fix is 1.5 'kJ/K'
+ps    = 2.0                                              # -> float: ps is a name from here on, and 10 ps still ten picoseconds
+v_ps  = 10 nm / ps                                       # -> float Å: divided by the name, 50 Å
+p_bar = 1 'bar' + 1 'Pa'                                 # -> float bar: a pressure stays as written, and the right converts to the left's
 badu  = 1.5 'kJ/mool'                                    # error E0502: 'kJ/mool' is not a unit
 scaled = dg / 10.0                                       # -> float Å
 mixed = dg + angle(gtp, gdp, cv)                         # warning W0501 -> float ?
@@ -1587,7 +1595,6 @@ Codes are stable: E for errors, W for warnings, R for errors found while evaluat
 | W0501 | Units that do not match | adds Å to degrees; the result's unit becomes unknown | `unitless(...)` |
 | E0502 | A unit string that md_unit cannot read | `'kJ/mool'` is not a unit |  |
 | W0504 | A literal past 2π without a unit in `sin`, `cos` or `tan` | a number without a unit is in radians, so this is `sin` of 90 rad; degrees are written 90 deg | `90 deg` |
-| E0503 | A unit after the slash of a compound unit that the script also binds as a name | `K` is a unit in `kJ/mol/K`, and a name here | `(1.0 kJ/mol)/K` divides by the name, `1.0 'kJ/mol/K'` is the unit |
 | W0601 | A selector that matches nothing in its scope, or a particle name no particle has; set algebra such as a and b never warns | `residue(id=250)` is not among this group's 241 particles | `residue('GTP')` for `residue['GTP']` |
 | W0602 | `particle(resid=...)` with an id in several chains | `resid=501` matches chains A and B; the merge would hide it | `chain='A'` |
 | W0603 | Groups with no values in `by=` | 15 residues have no values in `_z` | a narrower group |

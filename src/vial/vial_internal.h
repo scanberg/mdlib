@@ -102,13 +102,17 @@ const char* vial_kw_str(vial_kw_t kw);
 // ### UNITS ###
 // The names that may follow a number, `10 ns`, and the strings, `1.5 'kJ/mol'`. Both fill unit when it is not NULL.
 
-struct md_unit_t;
+#include <core/md_unit.h>
 bool vial_unit_name(md_str_t name, struct md_unit_t* unit);
 bool vial_unit_string(md_str_t text, struct md_unit_t* unit);
-// A name that may follow the slash of a compound unit, `1.5 kJ/mol`: a unit name, or one name md_unit knows
-bool vial_unit_divisor(md_str_t name, struct md_unit_t* unit);
-// The unit of a quantity literal as written, a unit name and any divisors, `kJ/mol/nm`
-bool vial_unit_written(md_str_t text, struct md_unit_t* unit);
+// The length of the unit name that starts at pos of src, as one follows a number: the longest of the table, kJ/mol
+// before kJ, ending where a word ends; 0 when none does
+size_t vial_unit_name_at(md_str_t src, size_t pos);
+// The unit values of unit's dimension are held in, and the factor that takes a value in unit to it: true when unit is
+// not that one already. A number without a dimension has the factor of its scale, as nm/Å has 10. False for a
+// dimension VIAL has no scale of its own for, a pressure's, which stays as it came.
+bool vial_unit_canonical(struct md_unit_t unit, struct md_unit_t* canonical, double* factor);
+size_t vial_unit_force_text(struct md_unit_t unit, char* buf, size_t cap);
 const char* vial_op_str(vial_op_t op);
 const char* vial_token_kind_str(md_vial_token_kind_t kind);
 

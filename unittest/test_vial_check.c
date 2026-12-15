@@ -158,9 +158,9 @@ UTEST_F(vial_check, literals_and_units) {
     EXPECT_TYPE("big = 1_000_000\n", 1, "int, static = 1000000");
     EXPECT_TYPE("x = 0x1F\n", 1, "int, static = 31");
     EXPECT_TYPE("f = 2.5e-3\n", 1, "float, static = 0.0025");
-    EXPECT_TYPE("t = 10 ns\n", 1, "int ns, static = 10");
-    EXPECT_TYPE("d = 0.5 nm + 2.0\n", 1, "float nm, static = 2.5");
-    EXPECT_TYPE(u8"d = 0.5 nm + 3.0 Å\n", 1, "float nm, static = 0.8");
+    EXPECT_TYPE("t = 10 ns\n", 1, "int ps, static = 10000");
+    EXPECT_TYPE("d = 0.5 nm + 2.0\n", 1, "float Å, static = 7.0");
+    EXPECT_TYPE(u8"d = 0.5 nm + 3.0 Å\n", 1, "float Å, static = 8.0");
     EXPECT_TYPE(u8"c = 0.5 nm > 3.0 Å\n", 1, "bool, static = True");
     EXPECT_TYPE(u8"r = 3.0 Å / 2 ps\n", 1, u8"float Å/ps, static = 1.5");
     EXPECT_TYPE(u8"a = (3.0 Å)**2\n", 1, u8"float Å², static = 9.0");
@@ -176,33 +176,61 @@ UTEST_F(vial_check, literals_and_units) {
     EXPECT_DIAGS(u8"x = 1.0 Å + 90 deg\n", u8"W0501 1: adds ° to Å; the result's unit becomes unknown | unitless(...)\n");
     EXPECT_TYPE(u8"x = 1.0 Å + 90 deg\ny = x * 2.0\n", 2, "float ?, static");
     EXPECT_DIAGS("x = 'CA' + 1\n", "E0319 1: `+` takes numbers; this is str and int\n");
-    EXPECT_DIAGS("x = 2.0 ** 1 nm\n", "W0501 1: a power of nm; an exponent has no unit | unitless(...)\n");
+    EXPECT_DIAGS("x = 2.0 ** 1 nm\n", "W0501 1: a power of Å; an exponent has no unit | unitless(...)\n");
 }
 
 UTEST_F(vial_check, compound_units) {
-    // Written without spaces, a unit divides by the units after it
+    // The table has two names with a slash, the molar energies: one unit each, whatever mol is bound to
     EXPECT_TYPE("e = 1.5 kJ/mol\n", 1, "float kJ/mol, static = 1.5");
     EXPECT_TYPE("e = 1.5kJ/mol\n", 1, "float kJ/mol, static = 1.5");
-    EXPECT_TYPE("k = 2.0 kJ/mol/K\n", 1, "float kJ/(mol*K), static = 2.0");
-    EXPECT_TYPE("v = 0.5 nm/ps > 499.0 'm/s'\n", 1, "bool, static = True");
-    EXPECT_TYPE(u8"v = 2.0 Å/ps\n", 1, u8"float Å/ps, static = 2.0");
-    EXPECT_TYPE("v = 1.0 / 2 nm/ps < 0.6 'ps/nm'\n", 1, "bool, static = True");
+    EXPECT_TYPE("e = 1 kcal/mol\n", 1, "float kJ/mol, static = 4.184");
+    EXPECT_TYPE("mol = 2.0\ne = 1.5 kJ/mol\n", 2, "float kJ/mol, static = 1.5");
     EXPECT_TYPE("r = 1.5 kJ/mol in 1.0 kJ/mol..2.0 kJ/mol\n", 1, "bool, static");
-    // Not a unit after the slash, or a unit that is called: division, as before
-    EXPECT_TYPE("t = 4.0\nv = 10.0 nm/t\n", 2, "float nm, static = 2.5");
-    EXPECT_TYPE("n = 4\nv = 10.0 nm//n\n", 2, "float nm, static = 2.0");
-    // A divisor the script binds is refused: it divided by the name before
-    EXPECT_DIAGS("ps = 2.0\nv = 10 nm/ps\n",
-        "E0503 2: `ps` is a unit in `nm/ps`, and a name here: (10 nm)/ps divides by the name, 10 'nm/ps' is the unit | (10 nm)/ps\n");
-    EXPECT_DIAGS("def f(K):\n    return 1 kJ/mol/K\nx = f(2.0)\n",
-        "E0503 2: `K` is a unit in `kJ/mol/K`, and a name here: (1 kJ/mol)/K divides by the name, 1 'kJ/mol/K' is the unit | (1 kJ/mol)/K\n");
-    EXPECT_TYPE("ps = 2.0\nv = (10 nm)/ps\n", 2, "float nm, static = 5.0");
-    // Spaced, or joined by *: the fix writes the unit
-    EXPECT_DIAGS("e = 1.5 kJ / mol\n", "E0201 1: `mol` is a unit: write a compound unit without spaces, as 1.5 kJ/mol | 1.5 kJ/mol\n");
-    EXPECT_DIAGS("e = 1.5 kJ/mol*K\n",
-        "E0201 1: `K` is a unit: a unit after a number divides by others with /, and anything else is a string, so 1.5 kJ/mol/K | 1.5 kJ/mol/K\n");
+    // Any other compound unit is a string
+    EXPECT_TYPE("k = 2.0 'kJ/mol/K'\n", 1, "float kJ/(mol*K), static = 2.0");
+    EXPECT_TYPE(u8"v = 2.0 'Å/ps'\n", 1, u8"float Å/ps, static = 2.0");
+    EXPECT_TYPE("v = 0.5 'nm/ps' > 499.0 'm/s'\n", 1, "bool, static = True");
+    EXPECT_TYPE(u8"k = 2 'kJ/(mol*nm^2)'\n", 1, u8"float kJ/(mol*Å²), static = 0.02");
+    // A slash after any other unit divides, as it does anywhere: by a name the script binds, or by a number
+    EXPECT_TYPE("t = 4.0\nv = 10.0 nm/t\n", 2, u8"float Å, static = 25.0");
+    EXPECT_TYPE("n = 4\nv = 10.0 nm//n\n", 2, u8"float Å, static = 25.0");
+    EXPECT_TYPE("ps = 2.0\nv = 10 nm/ps\n", 2, u8"float Å, static = 50.0");
+    EXPECT_TYPE("def f(K):\n    return 1 kJ/mol/K\nx = f(2.0)\n", 3, "float kJ/mol, static = 0.5");
+    // By a unit that is no name here: the fix writes the string
+    EXPECT_DIAGS("e = 1.5 kJ / K\n",
+        "E0201 1: `K` is a unit, not a name: a unit after a number is one name, and a compound unit is a string, 1.5 'kJ/K' | 1.5 'kJ/K'\n");
+    EXPECT_DIAGS("e = 1.5 kJ/mol/K\n",
+        "E0201 1: `K` is a unit, not a name: a unit after a number is one name, and a compound unit is a string, 1.5 'kJ/mol/K' | 1.5 'kJ/mol/K'\n");
     EXPECT_DIAGS("e = 1.5 kJ*mol\n",
-        "E0201 1: `mol` is a unit: a unit after a number divides by others with /, and anything else is a string, so 1.5 'kJ*mol' | 1.5 'kJ*mol'\n");
+        "E0201 1: `mol` is a unit, not a name: a unit after a number is one name, and a compound unit is a string, 1.5 'kJ*mol' | 1.5 'kJ*mol'\n");
+    EXPECT_DIAGS("v = 10 nm/ps\n",
+        "E0201 1: `ps` is a unit, not a name: a unit after a number is one name, and a compound unit is a string, 10 'nm/ps' | 10 'nm/ps'\n");
+}
+
+// One scale for each dimension: a value in another unit is scaled where it comes to be, so a ratio of two units of one
+// dimension is a number, and nothing is truncated or converted later
+UTEST_F(vial_check, canonical_units) {
+    EXPECT_TYPE("h = 0.5 nm\n", 1, u8"float Å, static = 5.0");
+    EXPECT_TYPE("p = 1 nm\n", 1, u8"int Å, static = 10");
+    EXPECT_TYPE("o = 10 ns\n", 1, "int ps, static = 10000");
+    EXPECT_TYPE("r = 180 deg\n", 1, u8"int °, static = 180");
+    EXPECT_TYPE("a = 1 nm / 1 Å\n", 1, "float, static = 10.0");
+    EXPECT_TYPE("a = 1 ns / 1 ps\n", 1, "float, static = 1000.0");
+    EXPECT_TYPE("a = 1 kcal/mol / 1 kJ/mol\n", 1, "float, static = 4.184");
+    EXPECT_TYPE(u8"c = 1 nm + 5 Å\n", 1, u8"int Å, static = 15");
+    EXPECT_TYPE(u8"c = 5 Å + 1 nm\n", 1, u8"int Å, static = 15");
+    EXPECT_TYPE(u8"c = 1 nm * 1 Å\n", 1, u8"int Å², static = 10");
+    EXPECT_TYPE(u8"m = sqrt(1.0 nm * 10.0 Å)\n", 1, u8"float Å, static");
+    EXPECT_TYPE("e = exp(2.0 nm / 1 nm)\n", 1, "float, static");
+    // A number without a unit beside a quantity is in VIAL's unit for it
+    EXPECT_TYPE("d = 0.5 nm + 2.0\n", 1, u8"float Å, static = 7.0");
+    EXPECT_TYPE("u = unitless(3.0 nm)\n", 1, "float, static = 30.0");
+    // Per frame: time() in ns is a number, a thousandth of it in ps
+    EXPECT_TYPE("b = time() / 1 ns\n", 1, "float64, frame");
+    // What VIAL holds no scale for stays as written, and the right converts to the left's, never truncated
+    EXPECT_TYPE("u = 1 'eV'\n", 1, "int eV, static = 1");
+    EXPECT_TYPE("d = 1 'D'\n", 1, "int D, static = 1");
+    EXPECT_TYPE("n = 1 'bar' + 1 'Pa'\n", 1, "float bar, static = 1.00001");
 }
 
 // Folding never overflows: a result beyond 32 bits, or a float beyond an int, is typed and not folded
@@ -844,7 +872,7 @@ UTEST_F(vial_check, selectors_without_a_system) {
     EXPECT_TYPE("w = within(5.0, of=protein)\n", 1, "set, frame");
     EXPECT_TYPE("r = residue(within(5.0, of=protein))\n", 1, "set[?], frame");
     EXPECT_DIAGS("w = within(5.0, protein)\n", "E0203 1: `within` takes the radius as its one positional argument; of= is always written, of=protein | of=protein\n");
-    EXPECT_DIAGS("w = within(5.0 ns, of=protein)\n", "E0313 1: `within` takes a radius, one length; this is float ns\n");
+    EXPECT_DIAGS("w = within(5.0 ns, of=protein)\n", "E0313 1: `within` takes a radius, one length; this is float ps\n");
     // What the data gives is not known: a type is a string, and a B-factor may be missing
     EXPECT_TYPE("t = type(particle(name='CA'))\n", 1, "str[n], static");
     EXPECT_TYPE("b = bfactor(particle(name='CA'))\n", 1, u8"float[n] Å² | missing, static");
@@ -949,13 +977,13 @@ UTEST_F(vial_check, math) {
     EXPECT_TYPE("d = sqrt(4.0 'Å^2')\n", 1, u8"float Å, static");
     EXPECT_TYPE("a = asin(0.5)\n", 1, u8"float °, static");
     EXPECT_TYPE("s = sin(30 deg)\n", 1, "float, static");
-    EXPECT_DIAGS("e = exp(2.0 nm)\n", "W0501 1: `exp` takes a value without a unit; this is float nm | unitless(...)\n");
+    EXPECT_DIAGS("e = exp(2.0 nm)\n", "W0501 1: `exp` takes a value without a unit; this is float Å | unitless(...)\n");
     EXPECT_TYPE("d = dot([1.0, 0.0, 0.0], [0.0, 1.0, 0.0])\n", 1, "float, static");
-    EXPECT_TYPE("c = cross([1.0, 0.0, 0.0] * 1 nm, [0.0, 1.0, 0.0])\n", 1, "float[3] nm, static");
-    EXPECT_TYPE("n = norm([[3.0, 4.0, 0.0]] * 1 nm)\n", 1, "float[1] nm, static");
+    EXPECT_TYPE("c = cross([1.0, 0.0, 0.0] * 1 nm, [0.0, 1.0, 0.0])\n", 1, "float[3] Å, static");
+    EXPECT_TYPE("n = norm([[3.0, 4.0, 0.0]] * 1 nm)\n", 1, "float[1] Å, static");
     EXPECT_TYPE("u = normalize([3.0, 4.0, 0.0] * 1 nm)\n", 1, "float[3], static");
     EXPECT_TYPE("w = where([True, False], [1.0, 2.0], 0.0)\n", 1, "float[2], static");
-    EXPECT_TYPE("u = unitless(3.0 nm)\n", 1, "float, static = 3.0");
+    EXPECT_TYPE("u = unitless(3.0 nm)\n", 1, "float, static = 30.0");
     EXPECT_TYPE("i = int(3.7)\n", 1, "int, static = 3");
     EXPECT_TYPE("a = atan2(1.0 nm, 2.0 nm)\n", 1, u8"float °, static");
 }
@@ -966,7 +994,7 @@ UTEST_F(vial_check, building_and_joining) {
     EXPECT_TYPE_ON(T, "w = zeros(shape(residue(chain='A')))\n", 1, "float[442], static");
     EXPECT_TYPE_ON(T, "n = shape(residue(chain='A'))[0]\n", 1, "int, static = 442");
     EXPECT_TYPE("g = zeros((10, 3))\n", 1, "float[10][3], static");
-    EXPECT_TYPE("g = full(4, 2.0 nm)\n", 1, "float[4] nm, static");
+    EXPECT_TYPE("g = full(4, 2.0 nm)\n", 1, "float[4] Å, static");
     EXPECT_TYPE("g = ones(3, unit='kJ/mol')\n", 1, "float[3] kJ/mol, static");
     EXPECT_TYPE("r = linspace(0.0, 20.0, 81)\n", 1, "float[81], static");
     EXPECT_TYPE("r = arange(0, 10, 3)\n", 1, "float[4], static");
@@ -980,7 +1008,7 @@ UTEST_F(vial_check, building_and_joining) {
     EXPECT_TYPE_ON(T, "ab = concatenate([residue(id=1..4, chain='A'), residue(id=1..4, chain='B')])\n", 1, "set[8], static");
     EXPECT_TYPE_ON(T, "a, b = common(residue(chain='A', kind='amino_acid'), residue(chain='B', kind='amino_acid'), match='id')\n", 1,
         "set[424] and set[424], static");
-    EXPECT_TYPE("w, v = eigh(eye(3) * 1 nm)\n", 1, "float[3] nm and float[3][3], static");
+    EXPECT_TYPE("w, v = eigh(eye(3) * 1 nm)\n", 1, "float[3] Å and float[3][3], static");
     EXPECT_DIAGS("d = det(zeros((3, 2)))\n", "E0310 1: `det` needs a square matrix; this is `float[3][2]`\n");
     EXPECT_TYPE("m = missing_where([True, False], [1.0, 2.0])\n", 1, "float[2] | missing, static");
     EXPECT_TYPE("m = filled(missing_where([True, False], [1.0, 2.0]), 0.0)\n", 1, "float[2], static");
@@ -991,10 +1019,10 @@ UTEST_F(vial_check, building_and_joining) {
 UTEST_F(vial_check, defs) {
     const md_system_t* T = vial_test_system('T');
     ASSERT_TRUE(T != NULL);
-    EXPECT_TYPE("def twice(v):\n    return 2 * v\nd = twice(3.0 nm)\n", 3, "float nm, static = 6.0");
-    EXPECT_TYPE("def f(a, b=2.0):\n    return a + b\nd = f(1.0 nm)\n", 3, "float nm, static = 3.0");
-    EXPECT_TYPE("def f(a, b=2.0):\n    return a + b\nd = f(b=1 ns, a=2 ns)\ne = f(5 ns, 1 ns)\n", 3, "int ns, static = 3");
-    EXPECT_TYPE("def f(a, b=2.0):\n    return a + b\nd = f(b=1 ns, a=2 ns)\ne = f(5 ns, 1 ns)\n", 4, "int ns, static = 6");
+    EXPECT_TYPE("def twice(v):\n    return 2 * v\nd = twice(3.0 nm)\n", 3, "float Å, static = 60.0");
+    EXPECT_TYPE("def f(a, b=2.0):\n    return a + b\nd = f(1.0 nm)\n", 3, "float Å, static = 12.0");
+    EXPECT_TYPE("def f(a, b=2.0):\n    return a + b\nd = f(b=1 ns, a=2 ns)\ne = f(5 ns, 1 ns)\n", 3, "int ps, static = 3000");
+    EXPECT_TYPE("def f(a, b=2.0):\n    return a + b\nd = f(b=1 ns, a=2 ns)\ne = f(5 ns, 1 ns)\n", 4, "int ps, static = 6000");
     EXPECT_TYPE("def f(a, op='sum'):\n    if op == 'sum':\n        return a\n    return a > 0\nd = f(1.0)\ne = f(1.0, op='x')\n", 5, "float, static = 1.0");
     EXPECT_TYPE("def f(a, op='sum'):\n    if op == 'sum':\n        return a\n    return a > 0\nd = f(1.0)\ne = f(1.0, op='x')\n", 6, "bool, static = True");
     EXPECT_DIAGS("def f(op):\n    assert op in ('a', 'b'), \"op= takes 'a' or 'b'\"\n    return 1\nx = f('c')\n",
@@ -1215,7 +1243,7 @@ UTEST_F(vial_check, drawings) {
     EXPECT_TYPE_ON(T, "a = arrow([0.0, 0.0, 0.0], direction=[0.0, 0.0, 1.0], length=5.0)\n", 1, "drawing, static");
     EXPECT_TYPE_ON(T, "h = highlight(residue(chain='A'))\n", 1, "drawing[442], static");
     EXPECT_TYPE_ON(T, "t = text(particle(name='MG'), 'MG')\n", 1, "drawing, frame");
-    EXPECT_TYPE_ON(T, "d = shown(2.0 nm, sphere([0.0, 0.0, 0.0], 1.0))\n", 1, "float nm, static = 2.0");
+    EXPECT_TYPE_ON(T, "d = shown(2.0 nm, sphere([0.0, 0.0, 0.0], 1.0))\n", 1, "float Å, static = 20.0");
     EXPECT_DIAGS_ON(T, "s = sphere(particle(name='MG'), 3.0 ps)\n", "E0313 1: `sphere` takes a length for r; this is float ps\n");
     EXPECT_DIAGS_ON(T, "a = arrow([0.0, 0.0, 0.0])\n", "E0204 1: `arrow` runs from a to b, or from a along direction= for length=\n");
     EXPECT_DIAGS_ON(T, "d = shown(2.0, 3.0)\n", "E0313 1: `shown` attaches a drawing, made by a primitive such as line(); this is float\n");
@@ -1355,17 +1383,17 @@ UTEST_F(vial_check, outputs_and_hover) {
     md_vial_program_free(prog);
 
     // A quantity known when compiling: its unit, where the type prints it, and its value as a number
-    const char* q = "v = 10 nm/ps\nm = [1.0 nm, 2.0 nm]\n";
+    const char* q = "v = 10 ns\nm = [1.0 nm, 2.0 nm]\n";
     prog = md_vial_compile(md_str_from_cstr(q), &desc, utest_fixture->alloc);
     ASSERT_TRUE(md_vial_hover(prog, 7, &hv));     // on the unit, which is the quantity's
-    EXPECT_STREQ("int km/s", hv.type);
+    EXPECT_STREQ("int ps", hv.type);    // in VIAL's unit for a time
     EXPECT_EQ(4u, hv.unit_at);
-    EXPECT_EQ(4u, hv.unit_len);
+    EXPECT_EQ(2u, hv.unit_len);
     EXPECT_TRUE(hv.has_number);
-    EXPECT_EQ(10.0, hv.number);
+    EXPECT_EQ(10000.0, hv.number);
     double f = 0.0;
-    EXPECT_TRUE(md_unit_conversion_factor(&f, hv.unit, md_unit_div(md_unit_meter(), md_unit_second())));
-    EXPECT_NEAR(1000.0, f, 1e-9);
+    EXPECT_TRUE(md_unit_conversion_factor(&f, hv.unit, md_unit_second()));
+    EXPECT_NEAR(1.0e-12, f, 1e-21);
     md_vial_program_free(prog);
 }
 

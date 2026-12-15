@@ -62,7 +62,8 @@ static void putf(out_t* o, const char* fmt, ...) {
 
 size_t vial_unit_print(char* buf, size_t cap, md_unit_t unit) {
     char raw[128];
-    const size_t n = md_unit_print(raw, sizeof(raw), unit);
+    size_t n = vial_unit_force_text(unit, raw, sizeof(raw));
+    if (!n) n = md_unit_print(raw, sizeof(raw), unit);
     out_t o = {buf, cap, 0};
     if (cap) buf[0] = '\0';
     // ⁰ to ⁹ as UTF-8 bytes, which every compiler keeps as they are

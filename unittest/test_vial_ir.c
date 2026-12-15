@@ -1985,7 +1985,7 @@ UTEST(vial_ir, hover_values) {
         ASSERT_TRUE(md_vial_expr_info(prog, AT("contacts(rs, cutoff", 1), &h));
         EXPECT_STREQ(u8"particle centres within 4.5 Å", h.note);
         ASSERT_TRUE(md_vial_expr_info(prog, AT("contacts(rs, surface", 1), &h));
-        EXPECT_STREQ("between van der Waals surfaces", h.note);
+        EXPECT_STREQ("van der Waals surfaces within 0.5 Å", h.note);
     }
     md_vial_draw_desc_t desc = {.prog = prog, .sys = sys, .run = MD_STR_LIT("run"), .frame = 3, .element = -1};
     md_vial_value_t v;
@@ -2671,6 +2671,8 @@ UTEST(vial_ir, attr_reads_the_run_per_frame) {
     ASSERT_NE(MD_ATTRIBUTE_INVALID, vial_ir__publish_f64(t, "run/t/obs/time", f1, MD_ATTRIBUTE_FLAG_TEMPORAL, md_unit_picosecond(), ot));
     ASSERT_NE(MD_ATTRIBUTE_INVALID, vial_ir__publish_f64(t, "run/t/obs/value", f1, MD_ATTRIBUTE_FLAG_TEMPORAL, md_unit_kelvin(), ov));
     ASSERT_NE(MD_ATTRIBUTE_INVALID, vial_ir__publish_f64(t, "run/t/obs/vec", f3, MD_ATTRIBUTE_FLAG_TEMPORAL, md_unit_none(), ow));
+    // A length a file gives in nm, as an energy file gives its box: read in VIAL's unit for a length
+    ASSERT_NE(MD_ATTRIBUTE_INVALID, vial_ir__publish_f64(t, "run/t/obs/len", f1, MD_ATTRIBUTE_FLAG_TEMPORAL, md_unit_nanometer(), ov));
     double* ov3 = md_alloc(alloc, R * sizeof(double));
     for (uint32_t r = 0; r < R; ++r) ov3[r] = 3.0 * ot[r];
     ASSERT_NE(MD_ATTRIBUTE_INVALID, vial_ir__publish_f64(t, "run/t/obs/value_b", f1, MD_ATTRIBUTE_FLAG_TEMPORAL, md_unit_kelvin(), ov3));
@@ -2695,7 +2697,7 @@ UTEST(vial_ir, attr_reads_the_run_per_frame) {
     ASSERT_NE(MD_ATTRIBUTE_INVALID, md_attributes_publish_atom_column(t, MD_STR_LIT("atom/q"), md_unit_elementary_charge(), 1, q0, N));
 
     const char* src = "v = attr('obs/value')\nw = attr('obs/vec')[2]\ns = attr('sparse/v')\nk = attr('k')[1]\n"
-                      "q = attr('q', of=particle[0:3])[2]\nvs = attr('obs/value*')\nvb = vs[1]\n";
+                      "q = attr('q', of=particle[0:3])[2]\nvs = attr('obs/value*')\nvb = vs[1]\nln = attr('obs/len')\nrl = attr('obs/len') / 1 nm\n";
     md_vial_program_t* prog = md_vial_compile(md_str_from_cstr(src), &(md_vial_compile_desc_t){.sys = &sys, .run = MD_STR_LIT("run/t")}, alloc);
     ASSERT_TRUE(prog != NULL);
     const md_vial_diagnostic_t* dg;
@@ -2709,6 +2711,10 @@ UTEST(vial_ir, attr_reads_the_run_per_frame) {
     EXPECT_TRUE(strstr(h.type, "missing") != NULL);
     ASSERT_TRUE(md_vial_hover(prog, (uint32_t)(strstr(src, "v = ") - src), &h));
     EXPECT_TRUE(strstr(h.type, "missing") == NULL);
+    ASSERT_TRUE(md_vial_hover(prog, (uint32_t)(strstr(src, "ln = ") - src), &h));
+    EXPECT_STREQ(u8"float Å", h.type);
+    ASSERT_TRUE(md_vial_hover(prog, (uint32_t)(strstr(src, "rl = ") - src), &h));
+    EXPECT_STREQ("float", h.type);
     md_vial_eval_t* e = md_vial_eval_create(prog, &(md_vial_eval_desc_t){.sys = &sys, .run = MD_STR_LIT("run/t"), .executor = test_executor_of_threads(2)}, alloc);
     ASSERT_TRUE(e != NULL);
     const bool ran = md_vial_eval_run(e);
@@ -2723,7 +2729,11 @@ UTEST(vial_ir, attr_reads_the_run_per_frame) {
     const md_attribute_t* aq = md_attributes_find(out, MD_STR_LIT("script/q"));
     const md_attribute_t* ak = md_attributes_find(out, MD_STR_LIT("script/k"));
     const md_attribute_t* ab = md_attributes_find(out, MD_STR_LIT("script/vb"));
+    const md_attribute_t* al = md_attributes_find(out, MD_STR_LIT("script/ln"));
+    const md_attribute_t* ar = md_attributes_find(out, MD_STR_LIT("script/rl"));
     ASSERT_TRUE(av && aw && as && aq && ak && ab && av->data && aw->data && as->data && aq->data && ak->data && ab->data);
+    ASSERT_TRUE(al && ar && al->data && ar->data);
+    EXPECT_TRUE(md_unit_equal(al->unit, md_unit_angstrom()));
     ASSERT_EQ(F, av->format.shape[0]);
     for (uint32_t f = 0; f < F; ++f) {
         EXPECT_NEAR(2.0 * ft[f], ((const float*)av->data)[f], 1e-3 * (1.0 + ft[f]));
@@ -2733,6 +2743,9 @@ UTEST(vial_ir, attr_reads_the_run_per_frame) {
         else EXPECT_TRUE(sv != sv);     // missing, published as NaN
         EXPECT_NEAR(100.0 * f + 2.0, ((const float*)aq->data)[f], 1e-3);
         EXPECT_NEAR(3.0 * ft[f], ((const float*)ab->data)[f], 1e-3 * (1.0 + ft[f]));
+        // 2 t nm is 20 t Å, and over 1 nm the number 2 t again
+        EXPECT_NEAR(20.0 * ft[f], ((const float*)al->data)[f], 1e-2 * (1.0 + ft[f]));
+        EXPECT_NEAR(2.0 * ft[f], ((const float*)ar->data)[f], 1e-3 * (1.0 + ft[f]));
     }
     EXPECT_NEAR(4.0, ((const float*)ak->data)[0], 1e-6);
     md_vial_eval_free(e);
