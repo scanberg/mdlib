@@ -8,6 +8,7 @@
 #include <core/md_log.h>
 #include <core/md_simd.h>
 #include <core/md_array.h>
+#include <core/md_arena_allocator.h>
 #include <core/md_vec_math.h>
 #include <core/md_geom.h>
 #include <core/md_sort.h>
@@ -128,8 +129,11 @@ static int cmp_u32_first(const void* x, const void* y) {
 }
 
 /* Derived points as the plan builds them (see the topology) */
+/* Each array in an arena of its own (md_render_mol_plan's): alone in it, it grows in place, not leaving its old
+   copy behind at each doubling (mitochondrion: 3.6 GB of points in 7.3 GB as one arena) */
+enum { DER_OFFSET, DER_MEMBER, DER_WEIGHT, DER_RADIUS, DER_ATOM, DER_ARRAYS };
 typedef struct derived_build_t {
-    md_allocator_i*    alloc;
+    md_allocator_i*    alloc[DER_ARRAYS];
     md_array(uint32_t) offset;           /* [count + 1] */
     md_array(uint32_t) member;           /* atoms */
     md_array(float)    weight;
@@ -141,12 +145,12 @@ typedef struct derived_build_t {
    `attr`; its index among the derived points */
 static uint32_t derived_add(derived_build_t* d, const int32_t* atoms, const float* w, uint32_t n, uint32_t attr, float radius) {
     for (uint32_t k = 0; k < n; ++k) {
-        md_array_push(d->member, (uint32_t)atoms[k], d->alloc);
-        md_array_push(d->weight, w ? w[k] : 1.0f / (float)n, d->alloc);
+        md_array_push(d->member, (uint32_t)atoms[k], d->alloc[DER_MEMBER]);
+        md_array_push(d->weight, w ? w[k] : 1.0f / (float)n, d->alloc[DER_WEIGHT]);
     }
-    md_array_push(d->offset, (uint32_t)md_array_size(d->member), d->alloc);
-    md_array_push(d->radius, radius, d->alloc);
-    md_array_push(d->atom, attr, d->alloc);
+    md_array_push(d->offset, (uint32_t)md_array_size(d->member), d->alloc[DER_OFFSET]);
+    md_array_push(d->radius, radius, d->alloc[DER_RADIUS]);
+    md_array_push(d->atom, attr, d->alloc[DER_ATOM]);
     return (uint32_t)md_array_size(d->atom) - 1u;
 }
 
@@ -1222,12 +1226,19 @@ static void build_lipids(glyph_build_t* g, const md_system_t* sys, md_allocator_
             for (size_t k = 0; k < md_ring_size(&sys->ring, r); ++k) if ((size_t)ra[k] < sys->atom.count) in_ring[ra[k]] = 1;
         }
     }
+    /* Each lipid's scratch (its heads' splits, roots, buffers) in the thread's other arena, given back after it, not
+       kept to the plan's end (mitochondrion, 6.7M lipids: 1.4 GB) */
+    md_temp_scope_t scratch = md_temp_begin_avoid(temp);
+    md_allocator_i* st = md_temp_allocator(scratch);
+    const md_temp_mark_t mark = md_temp_mark(scratch);
     md_array(tube_root_t) roots = NULL;
     md_array(int32_t) anchors = NULL;
     md_array(int32_t) head_buf = NULL;    /* a head's atoms, of the system */
     md_array(int32_t) spine_buf = NULL;   /* a tail's spine, of the system */
     md_array(int32_t) whole = NULL;
     for (size_t l = 0; l < L->count; ++l) {
+        md_temp_reset(scratch, mark);
+        roots = NULL; anchors = NULL; head_buf = NULL; spine_buf = NULL; whole = NULL;
         const uint32_t h0 = L->head_offset[l], h1 = L->head_offset[l + 1];
         const uint32_t t0 = L->tail_offset[l], t1 = L->tail_offset[l + 1];
         g->ref = -1;
@@ -1236,7 +1247,7 @@ static void build_lipids(glyph_build_t* g, const md_system_t* sys, md_allocator_
             const md_lipid_span_t residues = md_lipid_residues(L, l);
             for (size_t c = 0; c < residues.count; ++c) {
                 const md_urange_t r = md_system_residue_atom_range(sys, (size_t)md_lipid_span_at(residues, c));
-                for (uint32_t i = r.beg; i < r.end; ++i) if (md_atom_atomic_number(&sys->atom, i) != MD_Z_H) md_array_push(whole, (int32_t)i, temp);
+                for (uint32_t i = r.beg; i < r.end; ++i) if (md_atom_atomic_number(&sys->atom, i) != MD_Z_H) md_array_push(whole, (int32_t)i, st);
             }
             const size_t n = md_array_size(whole);
             if (!n) continue;
@@ -1248,19 +1259,19 @@ static void build_lipids(glyph_build_t* g, const md_system_t* sys, md_allocator_
         g->ref = md_lipid_head_atom_count(L, h0) ? md_lipid_span_at(md_lipid_head_atoms(L, h0), 0) : -1;     /* every point in its first head atom's image */
         for (uint32_t h = h0; h < h1; ++h) {
             const size_t n = md_lipid_head_atom_count(L, h);
-            const int32_t* atoms = span_atoms(&head_buf, md_lipid_head_atoms(L, h), temp);
+            const int32_t* atoms = span_atoms(&head_buf, md_lipid_head_atoms(L, h), st);
             if (!n) continue;
             const int32_t color = head_color_atom(sys, atoms, n);
             md_array_shrink(anchors, 0);
             for (uint32_t t = t0; t < t1; ++t) {
-                if (md_lipid_tail_head_beg(L, t) == h) md_array_push(anchors, md_lipid_tail_anchor_beg(L, t), temp);
-                if (md_lipid_tail_head_end(L, t) == h && md_lipid_tail_anchor_end(L, t) != -1) md_array_push(anchors, md_lipid_tail_anchor_end(L, t), temp);
+                if (md_lipid_tail_head_beg(L, t) == h) md_array_push(anchors, md_lipid_tail_anchor_beg(L, t), st);
+                if (md_lipid_tail_head_end(L, t) == h && md_lipid_tail_anchor_end(L, t) != -1) md_array_push(anchors, md_lipid_tail_anchor_end(L, t), st);
             }
             head_split_t split = { 0 };
-            if (!split_head(&split, sys, atoms, n, anchors, md_array_size(anchors), temp)) {
+            if (!split_head(&split, sys, atoms, n, anchors, md_array_size(anchors), st)) {
                 const uint32_t p = gpoint(g, atoms, n, color, head_radius(sys, atoms, n), NULL);
                 if (p != UINT32_MAX) md_array_push(g->sphere[LIPID_SPHERE_ALWAYS], p, g->alloc);
-                md_array_push(roots, ((tube_root_t){ h, -1, p, (uint32_t)n }), temp);
+                md_array_push(roots, ((tube_root_t){ h, -1, p, (uint32_t)n }), st);
                 continue;
             }
             const uint32_t one = gpoint(g, atoms, n, color, head_radius(sys, atoms, n), NULL);
@@ -1274,14 +1285,14 @@ static void build_lipids(glyph_build_t* g, const md_system_t* sys, md_allocator_
                 if (split.outer[k]) continue;
                 const uint32_t root = gpoint(g, ga, gn, gc, 0.0f, NULL);
                 for (size_t a = 0; a < md_array_size(anchors); ++a) {
-                    if (head_local(ga, gn, anchors[a]) >= 0) md_array_push(roots, ((tube_root_t){ h, anchors[a], root, (uint32_t)gn }), temp);
+                    if (head_local(ga, gn, anchors[a]) >= 0) md_array_push(roots, ((tube_root_t){ h, anchors[a], root, (uint32_t)gn }), st);
                 }
             }
         }
         for (uint32_t t = t0; t < t1; ++t) {
             const size_t len = md_lipid_tail_spine_size(L, t);
             if (!len) continue;
-            const int32_t* spine = span_atoms(&spine_buf, md_lipid_tail_spine(L, t), temp);
+            const int32_t* spine = span_atoms(&spine_buf, md_lipid_tail_spine(L, t), st);
             const bool skeleton = md_lipid_tail_kind(L, t) == MD_LIPID_TAIL_SKELETON;
             const uint32_t kind = skeleton ? LIPID_TUBE_SKELETON : LIPID_TUBE_CHAIN;
             const bool beads = atom_is_bead(sys, (size_t)spine[0]);
@@ -1295,7 +1306,7 @@ static void build_lipids(glyph_build_t* g, const md_system_t* sys, md_allocator_
                 if (roots[i].anchor == -1) beg = roots[i];
             }
             if (beg.point == UINT32_MAX) continue;
-            if (skeleton && sterol_slab(g, sys, L, t, beg.point, in_ring, temp)) continue;
+            if (skeleton && sterol_slab(g, sys, L, t, beg.point, in_ring, st)) continue;
             gtube_point(g, kind, beg.point, 0.0f, 0.0f, UINT32_MAX);
             if (beg.size > 1) gtube_point(g, kind, gpoint(g, &anchor_beg, 1, spine[0], 0.0f, NULL), 0.0f, 0.0f, UINT32_MAX);
             size_t k = 0;
@@ -1323,6 +1334,7 @@ static void build_lipids(glyph_build_t* g, const md_system_t* sys, md_allocator_
         }
     }
     g->ref = -1;
+    md_temp_end(scratch);
 }
 
 /* ---- Coarse grained nucleic acids: the rings of an ideal base where its
@@ -1380,9 +1392,28 @@ static uint32_t coarse_grained_base(glyph_build_t* g, const md_system_t* sys, in
     return t->num_corners;
 }
 
+/* The plan's memory (the mitochondrion's rest, 83M of 121M atoms: 37.5 GB, its topology 1 GB): what the block's image
+   reads to the end in temp; a stage's own scratch in `scratch` (the thread's other arena), given back to a mark at the
+   stage's end; the derived points as they are built in arenas of their own (der_arena, an array each: derived_build_t),
+   given back once copied into their templates. md_render_mol_plan owns both. */
+static bool plan_body(md_render_mol_plan_t* out, const md_system_t* sys, const md_bitset_t* resident, md_temp_scope_t temp,
+                      md_temp_scope_t scratch, md_allocator_i* der_arena[DER_ARRAYS]);
+
 bool md_render_mol_plan(md_render_mol_plan_t* out, const md_system_t* sys, const md_bitset_t* resident, md_temp_scope_t temp) {
     if (!out || !sys) return false;
     memset(out, 0, sizeof(*out));
+    md_temp_scope_t scratch   = md_temp_begin_avoid(temp.arena);
+    md_allocator_i* der_arena[DER_ARRAYS] = { 0 };
+    bool ok = true;
+    for (int k = 0; k < DER_ARRAYS; ++k) ok = ok && (der_arena[k] = md_vm_arena_create(md_temp_arena_reservation_size())) != NULL;
+    ok = ok && plan_body(out, sys, resident, temp, scratch, der_arena);
+    for (int k = 0; k < DER_ARRAYS; ++k) if (der_arena[k]) md_vm_arena_destroy(der_arena[k]);
+    md_temp_end(scratch);
+    return ok;
+}
+
+static bool plan_body(md_render_mol_plan_t* out, const md_system_t* sys, const md_bitset_t* resident, md_temp_scope_t temp,
+                      md_temp_scope_t scratch, md_allocator_i* der_arena[DER_ARRAYS]) {
     // The bonds read as arrays here: compact ones (md_bond_data_t, COMPACT) expanded in the scope
     md_system_t sys_view;
     sys = md_system_bonds_explicit(&sys_view, sys, md_temp_allocator(temp));
@@ -1449,9 +1480,10 @@ bool md_render_mol_plan(md_render_mol_plan_t* out, const md_system_t* sys, const
        residue holds, in file order */
     uint32_t* order  = md_temp_alloc(temp, ((size_t)n + 1) * 4u);
     uint32_t* coff   = md_temp_alloc_zero(temp, ((size_t)n + 2) * 4u);
-    uint8_t*  placed = md_temp_alloc_zero(temp, (size_t)n + 1);
-    uint32_t* tmp    = md_temp_alloc(temp, ((size_t)n + 1) * 4u);
-    uint32_t* cl_of  = md_temp_alloc(temp, ((size_t)n + 1) * 4u);
+    const md_temp_mark_t sorted_mark = md_temp_mark(scratch);         /* (to the bonds' sort) */
+    uint8_t*  placed = md_temp_alloc_zero(scratch, (size_t)n + 1);
+    uint32_t* tmp    = md_temp_alloc(scratch, ((size_t)n + 1) * 4u);
+    uint32_t* cl_of  = md_temp_alloc(scratch, ((size_t)n + 1) * 4u);
     if (!order || !coff || !placed || !tmp || !cl_of) return false;
     packer_t P = { order, coff, 0, 0, 0 };
     const md_residue_data_t* R = &sys->residue;
@@ -1460,7 +1492,7 @@ bool md_render_mol_plan(md_render_mol_plan_t* out, const md_system_t* sys, const
        molecule's own clusters: a cluster's bounds over one molecule, and the level of detail within them) */
     uint8_t*  pstart = md_temp_alloc_zero(temp, (size_t)n + 1);        /* per static point: a piece's start, its kind */
     uint32_t* at     = md_temp_alloc(temp, ((size_t)n + 1) * 4u);
-    uint32_t* plen   = md_temp_alloc(temp, ((size_t)n + 1) * 4u);
+    uint32_t* plen   = md_temp_alloc(scratch, ((size_t)n + 1) * 4u);
     if (!pstart || !at || !plen) return false;
     for (uint32_t i = 0; i < n; ++i) at[i] = UINT32_MAX;
     int32_t prev_mol = -2;
@@ -1550,7 +1582,7 @@ bool md_render_mol_plan(md_render_mol_plan_t* out, const md_system_t* sys, const
        first static atom (stable), then those within small molecules
        (covalent only: other kinds between small molecules are rare and stay
        static, in chunks) */
-    uint32_t* bkind = md_temp_alloc(temp, ((size_t)nb + 1) * 4u);
+    uint32_t* bkind = md_temp_alloc(scratch, ((size_t)nb + 1) * 4u);
     uint32_t* key   = md_temp_alloc(temp, ((size_t)nb + 1) * 4u);
     if (!bkind || !key) return false;
     const uint32_t NONE = static_clusters;            /* no static atom: sorted last */
@@ -1572,7 +1604,7 @@ bool md_render_mol_plan(md_render_mol_plan_t* out, const md_system_t* sys, const
 
     /* Counting sort by (kind, key) */
     const size_t nbuckets = (size_t)MD_RENDER_MOL_BOND_KIND_COUNT * nkeys;
-    uint32_t* bucket = md_temp_alloc_zero(temp, (nbuckets + 1) * 4u);
+    uint32_t* bucket = md_temp_alloc_zero(scratch, (nbuckets + 1) * 4u);
     uint32_t* sorted = md_temp_alloc(temp, ((size_t)nb + 1) * 4u);
     uint32_t* sm_bfill = md_temp_alloc_zero(temp, ((size_t)small_mols + 1) * 4u);
     uint32_t* sm_blocal = md_temp_alloc(temp, ((size_t)small_bonds + 1) * 4u);
@@ -1603,6 +1635,7 @@ bool md_render_mol_plan(md_render_mol_plan_t* out, const md_system_t* sys, const
     const uint32_t bond_cells = small_bonds ? cells : 0;
     uint32_t bonds_of_kind[MD_RENDER_MOL_BOND_KIND_COUNT] = {0};
     for (uint32_t i = 0; i < nb; ++i) bonds_of_kind[bkind[i]]++;
+    md_temp_reset(scratch, sorted_mark);                                /* placed, tmp, plen, cl_of, bkind, bucket */
     {
         uint32_t off = 0;
         for (uint32_t c = 0; c < MD_RENDER_MOL_BOND_KIND_COUNT; ++c) { T->bond_kind_offset[c] = off; off += bonds_of_kind[c]; }
@@ -1715,11 +1748,12 @@ bool md_render_mol_plan(md_render_mol_plan_t* out, const md_system_t* sys, const
        ring is left out. */
     /* Derived points (see the topology): the coarse grained bases' rings
        (below), then the lipids' glyphs */
-    derived_build_t der = { .alloc = md_temp_allocator(temp) };
-    md_array_push(der.offset, 0u, der.alloc);
+    derived_build_t der = { 0 };
+    for (int k = 0; k < DER_ARRAYS; ++k) der.alloc[k] = der_arena[k];
+    md_array_push(der.offset, 0u, der.alloc[DER_OFFSET]);
     glyph_build_t gb;
     memset(&gb, 0, sizeof(gb));
-    gb.der = &der; gb.base = n_res; gb.inv = inv; gb.n = n; gb.alloc = der.alloc; gb.ref = -1;
+    gb.der = &der; gb.base = n_res; gb.inv = inv; gb.n = n; gb.alloc = md_temp_allocator(temp); gb.ref = -1;
 
     const md_nucleic_backbone_data_t* NB = &sys->nucleic_backbone;
     const uint32_t n_nseg = NB->segment.atoms ? (uint32_t)NB->segment.count : 0;
@@ -1743,15 +1777,16 @@ bool md_render_mol_plan(md_render_mol_plan_t* out, const md_system_t* sys, const
         /* each atom's rings (sys->ring: 3 to 7 atoms in order around it) */
         const md_ring_data_t* RD = &sys->ring;
         const uint32_t n_rings = (uint32_t)md_ring_data_count(RD);
-        uint32_t* ar_off  = md_temp_alloc_zero(temp, ((size_t)n + 2) * 4u);
+        const md_temp_mark_t rings_mark = md_temp_mark(scratch);
+        uint32_t* ar_off  = md_temp_alloc_zero(scratch, ((size_t)n + 2) * 4u);
         if (!ar_off) return false;
         for (uint32_t r = 0; r < n_rings; ++r) {
             const int32_t* ra = md_ring_atoms(RD, r);
             for (size_t k = 0; k < md_ring_size(RD, r); ++k) if ((uint32_t)ra[k] < n) ar_off[ra[k] + 1]++;
         }
         for (uint32_t i = 0; i < n; ++i) ar_off[i + 1] += ar_off[i];
-        uint32_t* ar_ring = md_temp_alloc(temp, ((size_t)ar_off[n] + 1) * 4u);
-        uint32_t* cursor  = md_temp_alloc(temp, ((size_t)n + 1) * 4u);
+        uint32_t* ar_ring = md_temp_alloc(scratch, ((size_t)ar_off[n] + 1) * 4u);
+        uint32_t* cursor  = md_temp_alloc(scratch, ((size_t)n + 1) * 4u);
         if (!ar_ring || !cursor) return false;
         memcpy(cursor, ar_off, (size_t)n * 4u);
         for (uint32_t r = 0; r < n_rings; ++r) {
@@ -1882,6 +1917,7 @@ bool md_render_mol_plan(md_render_mol_plan_t* out, const md_system_t* sys, const
         }
         #undef NA_ATOM_OK
         #undef RING_HAS
+        md_temp_reset(scratch, rings_mark);                        /* ar_off, ar_ring, cursor */
     }
     #undef RING_PER_NUC
     T->nucleic_count = n_na;
@@ -1942,17 +1978,26 @@ bool md_render_mol_plan(md_render_mol_plan_t* out, const md_system_t* sys, const
     /* The bond orders (see the topology): over the graph of the system's
        bonds, every resident atom ok; the candidates the covalent bonds in
        their order (the clusters', then the small molecules'), so that the
-       multiple bonds of a cluster are near each other */
+       multiple bonds of a cluster are near each other. Only those that can
+       draw anything (build_orders: a double or triple bond, an aromatic or
+       delocalized one), not every covalent bond: the mitochondrion's 123M
+       Martini bonds, single all, took 5.6 GB here for none */
     const uint32_t cov_beg = T->bond_kind_offset[COVALENT];
     const uint32_t cov_n   = bonds_of_kind[COVALENT];
+    #define ORDER_CAND(f) (md_bond_order((md_bond_flags_t)(f)) >= 2 || ((f) & (MD_BOND_FLAG_AROMATIC | MD_BOND_FLAG_DELOCALIZED)))
+    uint32_t n_cand = 0;
+    if (sys->bond.explicit_flags) {
+        for (uint32_t j = 0; j < cov_n; ++j) n_cand += ORDER_CAND(sys->bond.explicit_flags[kept[sorted[cov_beg + j]]]) ? 1u : 0u;
+    }
     orders_host_t oh;
     {
-        uint8_t*  g_ok   = md_temp_alloc(temp, (size_t)n + 1);
-        ocand_t*  cand   = md_temp_alloc(temp, ((size_t)cov_n + 1) * sizeof(ocand_t));
+        const md_temp_mark_t orders_mark = md_temp_mark(scratch);
+        uint8_t*  g_ok   = md_temp_alloc(scratch, (size_t)n + 1);
+        ocand_t*  cand   = md_temp_alloc(scratch, ((size_t)n_cand + 1) * sizeof(ocand_t));
         uint32_t* no_off = NULL;        /* no connectivity: no neighbours */
         const md_bond_conn_data_t* conn = &sys->bond.explicit_conn;
         const bool has_conn = conn->offset && conn->offset_count >= (size_t)n + 1;
-        if (!has_conn) no_off = md_temp_alloc_zero(temp, ((size_t)n + 1) * 4u);
+        if (!has_conn) no_off = md_temp_alloc_zero(scratch, ((size_t)n + 1) * 4u);
         if (!g_ok || !cand || (!has_conn && !no_off)) return false;
         for (uint32_t i = 0; i < n; ++i) g_ok[i] = inv[i] != UINT32_MAX;
         const ograph_t g = {
@@ -1964,11 +2009,14 @@ bool md_render_mol_plan(md_render_mol_plan_t* out, const md_system_t* sys, const
         if (sys->bond.explicit_flags) {
             for (uint32_t j = 0; j < cov_n; ++j) {
                 const uint32_t i = sorted[cov_beg + j];
-                cand[nc++] = (ocand_t){ .a = BA(i), .b = BB(i), .flags = (uint32_t)sys->bond.explicit_flags[kept[i]], .id = kept[i], .edge = kept[i] };
+                const uint32_t f = (uint32_t)sys->bond.explicit_flags[kept[i]];
+                if (ORDER_CAND(f)) cand[nc++] = (ocand_t){ .a = BA(i), .b = BB(i), .flags = f, .id = kept[i], .edge = kept[i] };
             }
         }
         if (!build_orders(&oh, &g, cand, nc, &sys->ring, 0, temp)) return false;
+        md_temp_reset(scratch, orders_mark);                            /* g_ok, cand, no_off */
     }
+    #undef ORDER_CAND
 
     /* The lipids' glyphs (viamd's build_lipids), on derived points; the
        profile of the sterols' slabs from their control points' r and a, as
@@ -2123,6 +2171,10 @@ bool md_render_mol_plan(md_render_mol_plan_t* out, const md_system_t* sys, const
     T->derived_run_count      = n_drun;
     T->derived_template_count = n_dtmpl;
     T->derived_entry_count    = n_dent;
+    /* the derived points as built: in their templates now (de_*) */
+    for (int k = 0; k < DER_ARRAYS; ++k) { md_vm_arena_destroy(der_arena[k]); der_arena[k] = NULL; }
+    memset(&der, 0, sizeof(der));
+
     /* The kinds of small molecule (see small_layout), by a hash of each one's pattern */
     uint32_t* kind_of = md_temp_alloc(temp, ((size_t)small_mols + 1) * 4u);
     uint32_t* kinfo   = md_temp_alloc(temp, ((size_t)small_mols + 1) * 16u);
