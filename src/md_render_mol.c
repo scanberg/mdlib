@@ -128,22 +128,149 @@ static int cmp_u32_first(const void* x, const void* y) {
     return (a > b) - (a < b);
 }
 
-/* Derived points as the plan builds them (see the topology) */
-/* Each array in an arena of its own (md_render_mol_plan's): alone in it, it grows in place, not leaving its old
-   copy behind at each doubling (mitochondrion: 3.6 GB of points in 7.3 GB as one arena) */
-enum { DER_OFFSET, DER_MEMBER, DER_WEIGHT, DER_RADIUS, DER_ATOM, DER_ARRAYS };
+/* Derived points as the plan builds them (see the topology), made into runs of templates as they come: the points
+   of a run (consecutive, their members of one small molecule, or not) held until it ends, then its entries matched
+   with the templates (a hash of them) or kept as a new one, and let go. Not every point's members to the end and
+   the runs made after (the mitochondrion's 6.7M lipids: 94M points, 214M members, 2.6 GB held through the stage for
+   a few templates). Each array in an arena of its own (md_render_mol_plan's): alone in it, it grows in place. */
+enum { DER_OFFSET, DER_MEMBER, DER_WEIGHT, DER_RADIUS, DER_ATOM,                         /* the run being built */
+       DER_RSTART, DER_RINFO, DER_EATTR, DER_ERAD, DER_EOFF, DER_EMEM, DER_EW, DER_TFIRST, DER_THASH, DER_HTAB, DER_ARRAYS };
 typedef struct derived_build_t {
     md_allocator_i*    alloc[DER_ARRAYS];
-    md_array(uint32_t) offset;           /* [count + 1] */
+    /* the run being built */
+    md_array(uint32_t) offset;           /* [its points + 1], into member */
     md_array(uint32_t) member;           /* atoms */
     md_array(float)    weight;
     md_array(float)    radius;           /* the w it is written with */
     md_array(uint32_t) atom;             /* the atom it stands for */
+    int32_t            owner;            /* the small molecule (its small index) of every member, -1 none */
+    uint32_t           first;            /* its first point */
+    uint32_t           count;            /* the points made */
+    /* what a point's owner is of */
+    const int32_t*     mol_of;
+    const uint8_t*     small;            /* 2: a small molecule with resident atoms */
+    const uint32_t*    sm_index;
+    const uint32_t*    sm_aoff;
+    const uint32_t*    sm_atoms;
+    const uint32_t*    inv;
+    uint32_t           static_atoms;
+    /* the runs of templates (the topology's derived_run_*, derived_template, derived_*): a run's info [1] its owner
+       until the mixed molecules are known (mm_of), the members of a run of none atoms until then (MIX_REF_OF) */
+    md_array(uint32_t) run_start;        /* [runs + 1] */
+    md_array(uint32_t) run_info;         /* [4] a run */
+    md_array(uint32_t) e_attr;
+    md_array(float)    e_rad;
+    md_array(uint32_t) e_off;            /* [entries + 1] */
+    md_array(uint32_t) e_mem;
+    md_array(float)    e_w;
+    md_array(uint32_t) t_first;          /* [templates + 1] */
+    md_array(uint32_t) t_hash;
+    md_array(uint32_t) htab;             /* template + 1, of the small molecules' templates */
+    uint32_t           hn;
 } derived_build_t;
+
+static void derived_init(derived_build_t* d) {
+    md_array_push(d->offset, 0u, d->alloc[DER_OFFSET]);
+    md_array_push(d->e_off, 0u, d->alloc[DER_EOFF]);
+    md_array_push(d->t_first, 0u, d->alloc[DER_TFIRST]);
+    md_array_resize(d->htab, 1024, d->alloc[DER_HTAB]);
+    memset(d->htab, 0, 1024 * 4u);
+    d->owner = -1;
+}
+
+/* The run being built into the templates: its entries at their end, kept as a new template or dropped for an alike
+   one (a small molecule's: its members places in it, a template alike for every copy); a run of none its own */
+static void derived_flush(derived_build_t* d) {
+    const uint32_t np = (uint32_t)md_array_size(d->atom);
+    if (!np) return;
+    const int32_t  o = d->owner;
+    const uint32_t ent0 = (uint32_t)md_array_size(d->e_attr), mem0 = (uint32_t)md_array_size(d->e_mem);
+    const uint32_t base = o >= 0 ? d->sm_aoff[o] : 0u;
+    uint32_t h = 0x811C9DC5u ^ (np * 0x9E3779B1u);
+    for (uint32_t q = 0; q < np; ++q) {
+        for (uint32_t j = d->offset[q]; j < d->offset[q + 1]; ++j) {
+            const uint32_t a = d->member[j];
+            const uint32_t m = o >= 0 ? d->inv[a] - d->static_atoms - base : a;
+            const float    w = d->weight[j];
+            md_array_push(d->e_mem, m, d->alloc[DER_EMEM]);
+            md_array_push(d->e_w, w, d->alloc[DER_EW]);
+            uint32_t wb; memcpy(&wb, &w, 4);
+            h ^= m; h *= 0x01000193u; h ^= wb; h *= 0x01000193u; h ^= h >> 15;
+        }
+        const uint32_t attr = o >= 0 ? d->atom[q] - d->sm_atoms[base] : d->atom[q];   /* less the molecule's first atom */
+        md_array_push(d->e_rad, d->radius[q], d->alloc[DER_ERAD]);
+        md_array_push(d->e_attr, attr, d->alloc[DER_EATTR]);
+        uint32_t rb; memcpy(&rb, &d->radius[q], 4);
+        h ^= rb ^ ((d->offset[q + 1] - d->offset[q]) << 24); h *= 0x01000193u;
+        h ^= attr; h *= 0x01000193u;
+        md_array_push(d->e_off, (uint32_t)md_array_size(d->e_mem), d->alloc[DER_EOFF]);
+    }
+    const uint32_t n_ent = (uint32_t)md_array_size(d->e_attr), n_mem = (uint32_t)md_array_size(d->e_mem);
+    const uint32_t hcap = (uint32_t)md_array_size(d->htab);
+    uint32_t t = UINT32_MAX;
+    if (o >= 0) {
+        for (uint32_t slot = h & (hcap - 1); d->htab[slot]; slot = (slot + 1) & (hcap - 1)) {
+            const uint32_t c = d->htab[slot] - 1, c0 = d->t_first[c], c1 = d->t_first[c + 1];
+            if (d->t_hash[c] != h || c1 - c0 != n_ent - ent0 || d->e_off[c1] - d->e_off[c0] != n_mem - mem0) continue;
+            bool same = true;
+            for (uint32_t q = 0; same && q < c1 - c0; ++q) same = d->e_off[c0 + q + 1] - d->e_off[c0] == d->e_off[ent0 + q + 1] - mem0 && d->e_rad[c0 + q] == d->e_rad[ent0 + q] &&
+                                                                 d->e_attr[c0 + q] == d->e_attr[ent0 + q];
+            for (uint32_t j = 0; same && j < n_mem - mem0; ++j) same = d->e_mem[d->e_off[c0] + j] == d->e_mem[mem0 + j] && d->e_w[d->e_off[c0] + j] == d->e_w[mem0 + j];
+            if (same) { t = c; break; }
+        }
+    }
+    if (t != UINT32_MAX) {                          /* alike: the one held */
+        md_array_shrink(d->e_attr, ent0); md_array_shrink(d->e_rad, ent0); md_array_shrink(d->e_off, ent0 + 1u);
+        md_array_shrink(d->e_mem, mem0);  md_array_shrink(d->e_w, mem0);
+    } else {
+        t = (uint32_t)md_array_size(d->t_hash);
+        md_array_push(d->t_hash, h, d->alloc[DER_THASH]);
+        md_array_push(d->t_first, n_ent, d->alloc[DER_TFIRST]);
+        if (o >= 0) {
+            if (2 * (d->hn + 1) > hcap) {           /* grow: every small molecule's template again */
+                const uint32_t ncap = hcap * 2;
+                md_array(uint32_t) nt = NULL;
+                md_array_resize(nt, ncap, d->alloc[DER_HTAB]);
+                memset(nt, 0, (size_t)ncap * 4u);
+                for (uint32_t i = 0; i < hcap; ++i) if (d->htab[i]) {
+                    uint32_t slot = d->t_hash[d->htab[i] - 1] & (ncap - 1);
+                    while (nt[slot]) slot = (slot + 1) & (ncap - 1);
+                    nt[slot] = d->htab[i];
+                }
+                d->htab = nt;
+            }
+            const uint32_t cap = (uint32_t)md_array_size(d->htab);
+            uint32_t slot = h & (cap - 1);
+            while (d->htab[slot]) slot = (slot + 1) & (cap - 1);
+            d->htab[slot] = t + 1;
+            d->hn++;
+        }
+    }
+    md_array_push(d->run_start, d->first, d->alloc[DER_RSTART]);
+    const uint32_t info[4] = { o >= 0 ? d->sm_atoms[base] : 0u,     /* its attributes' base (md_render_point_runs_t) */
+                               o >= 0 ? (uint32_t)o : 0u,           /* (its owner: mm_of[o] once known) */
+                               t | (o >= 0 ? 0x80000000u : 0u), 0u };
+    md_array_push_array(d->run_info, info, 4, d->alloc[DER_RINFO]);
+    md_array_shrink(d->offset, 1);
+    md_array_shrink(d->member, 0);
+    md_array_shrink(d->weight, 0);
+    md_array_shrink(d->radius, 0);
+    md_array_shrink(d->atom, 0);
+}
 
 /* A point of atoms[0 .. n) with weights w (NULL: the mean), standing for
    `attr`; its index among the derived points */
 static uint32_t derived_add(derived_build_t* d, const int32_t* atoms, const float* w, uint32_t n, uint32_t attr, float radius) {
+    /* its owner: the small molecule of every member, if it has resident atoms */
+    int32_t o = -1;
+    for (uint32_t k = 0; k < n; ++k) {
+        const int32_t m = d->mol_of[atoms[k]];
+        const int32_t s = (m >= 0 && d->small[m] == 2) ? (int32_t)d->sm_index[m] : -1;
+        if (s < 0 || (k > 0 && s != o)) { o = -1; break; }
+        o = s;
+    }
+    if (md_array_size(d->atom) && o != d->owner) derived_flush(d);
+    if (!md_array_size(d->atom)) { d->owner = o; d->first = d->count; }
     for (uint32_t k = 0; k < n; ++k) {
         md_array_push(d->member, (uint32_t)atoms[k], d->alloc[DER_MEMBER]);
         md_array_push(d->weight, w ? w[k] : 1.0f / (float)n, d->alloc[DER_WEIGHT]);
@@ -151,7 +278,7 @@ static uint32_t derived_add(derived_build_t* d, const int32_t* atoms, const floa
     md_array_push(d->offset, (uint32_t)md_array_size(d->member), d->alloc[DER_OFFSET]);
     md_array_push(d->radius, radius, d->alloc[DER_RADIUS]);
     md_array_push(d->atom, attr, d->alloc[DER_ATOM]);
-    return (uint32_t)md_array_size(d->atom) - 1u;
+    return d->count++;
 }
 
 static bool ring_has_atom(const md_ring_data_t* rd, uint32_t ring, int32_t atom) {
@@ -1394,8 +1521,8 @@ static uint32_t coarse_grained_base(glyph_build_t* g, const md_system_t* sys, in
 
 /* The plan's memory (the mitochondrion's rest, 83M of 121M atoms: 37.5 GB, its topology 1 GB): what the block's image
    reads to the end in temp; a stage's own scratch in `scratch` (the thread's other arena), given back to a mark at the
-   stage's end; the derived points as they are built in arenas of their own (der_arena, an array each: derived_build_t),
-   given back once copied into their templates. md_render_mol_plan owns both. */
+   stage's end; the derived points' runs and templates in arenas of their own (der_arena, an array each:
+   derived_build_t). md_render_mol_plan owns both. */
 static bool plan_body(md_render_mol_plan_t* out, const md_system_t* sys, const md_bitset_t* resident, md_temp_scope_t temp,
                       md_temp_scope_t scratch, md_allocator_i* der_arena[DER_ARRAYS]);
 
@@ -1414,12 +1541,22 @@ bool md_render_mol_plan(md_render_mol_plan_t* out, const md_system_t* sys, const
 
 static bool plan_body(md_render_mol_plan_t* out, const md_system_t* sys, const md_bitset_t* resident, md_temp_scope_t temp,
                       md_temp_scope_t scratch, md_allocator_i* der_arena[DER_ARRAYS]) {
-    // The bonds read as arrays here: compact ones (md_bond_data_t, COMPACT) expanded in the scope
-    md_system_t sys_view;
-    sys = md_system_bonds_explicit(&sys_view, sys, md_temp_allocator(temp));
+    // The bonds read as arrays here (bpair, bflag): compact ones (md_bond_data_t, COMPACT) expanded in the scope, but
+    // not their connectivity (the mitochondrion's 2.5 GB, to the plan's end): what walks the bonds walks sys's own (its
+    // templates', md_bond_iter); the bond orders' graph builds one for the stage when it has candidates
     md_render_mol_topo_t* T = &out->layout;
     const uint32_t n      = (uint32_t)sys->atom.count;
     const uint32_t nb_sys = (uint32_t)(sys->bond.count + sys->bond.interaction_count);
+    const md_atom_pair_t*  bpair = sys->bond.explicit_pairs;
+    const md_bond_flags_t* bflag = sys->bond.explicit_flags;
+    if (md_bond_data_compact(&sys->bond) && nb_sys) {
+        md_atom_pair_t*  p = md_temp_alloc(temp, (size_t)nb_sys * sizeof(md_atom_pair_t));
+        md_bond_flags_t* f = md_temp_alloc(temp, (size_t)nb_sys * sizeof(md_bond_flags_t));
+        if (!p || !f) return false;
+        md_bond_get(p, f, &sys->bond, 0, nb_sys);
+        bpair = p;
+        bflag = f;
+    }
     T->topology_version = sys->topology_version;
     T->atom_count       = n;
 
@@ -1442,12 +1579,12 @@ static bool plan_body(md_render_mol_plan_t* out, const md_system_t* sys, const m
     if (!kept) return false;
     uint32_t nb = 0;
     for (uint32_t i = 0; i < nb_sys; ++i) {
-        uint32_t a = (uint32_t)sys->bond.explicit_pairs[i].idx[0], b = (uint32_t)sys->bond.explicit_pairs[i].idx[1];
+        uint32_t a = (uint32_t)bpair[i].idx[0], b = (uint32_t)bpair[i].idx[1];
         if (a < n && b < n && RES(a) && RES(b)) kept[nb++] = i;
     }
     T->bond_count = nb;
-    #define BA(j) ((uint32_t)sys->bond.explicit_pairs[kept[j]].idx[0])
-    #define BB(j) ((uint32_t)sys->bond.explicit_pairs[kept[j]].idx[1])
+    #define BA(j) ((uint32_t)bpair[kept[j]].idx[0])
+    #define BB(j) ((uint32_t)bpair[kept[j]].idx[1])
 
     /* Molecules, and which are small */
     const md_molecule_data_t* M = &sys->molecule;
@@ -1590,7 +1727,7 @@ static bool plan_body(md_render_mol_plan_t* out, const md_system_t* sys, const m
     const uint32_t SMALL_KEY = static_clusters + 1;
     uint32_t small_bonds = 0;
     for (uint32_t i = 0; i < nb; ++i) {
-        bkind[i] = MD_RENDER_MOL_BOND_KIND(md_bond_kind(sys->bond.explicit_flags ? sys->bond.explicit_flags[kept[i]] : 0));
+        bkind[i] = MD_RENDER_MOL_BOND_KIND(md_bond_kind(bflag ? bflag[kept[i]] : 0));
         uint32_t a = BA(i), b = BB(i);
         if (bkind[i] == COVALENT && IS_SMALL(a) && mol_of[a] == mol_of[b]) {
             key[i] = SMALL_KEY;
@@ -1750,7 +1887,9 @@ static bool plan_body(md_render_mol_plan_t* out, const md_system_t* sys, const m
        (below), then the lipids' glyphs */
     derived_build_t der = { 0 };
     for (int k = 0; k < DER_ARRAYS; ++k) der.alloc[k] = der_arena[k];
-    md_array_push(der.offset, 0u, der.alloc[DER_OFFSET]);
+    der.mol_of = mol_of; der.small = small; der.sm_index = sm_index; der.sm_aoff = sm_aoff; der.sm_atoms = sm_atoms;
+    der.inv = inv; der.static_atoms = static_atoms;
+    derived_init(&der);
     glyph_build_t gb;
     memset(&gb, 0, sizeof(gb));
     gb.der = &der; gb.base = n_res; gb.inv = inv; gb.n = n; gb.alloc = md_temp_allocator(temp); gb.ref = -1;
@@ -1986,8 +2125,8 @@ static bool plan_body(md_render_mol_plan_t* out, const md_system_t* sys, const m
     const uint32_t cov_n   = bonds_of_kind[COVALENT];
     #define ORDER_CAND(f) (md_bond_order((md_bond_flags_t)(f)) >= 2 || ((f) & (MD_BOND_FLAG_AROMATIC | MD_BOND_FLAG_DELOCALIZED)))
     uint32_t n_cand = 0;
-    if (sys->bond.explicit_flags) {
-        for (uint32_t j = 0; j < cov_n; ++j) n_cand += ORDER_CAND(sys->bond.explicit_flags[kept[sorted[cov_beg + j]]]) ? 1u : 0u;
+    if (bflag) {
+        for (uint32_t j = 0; j < cov_n; ++j) n_cand += ORDER_CAND(bflag[kept[sorted[cov_beg + j]]]) ? 1u : 0u;
     }
     orders_host_t oh;
     {
@@ -1995,21 +2134,27 @@ static bool plan_body(md_render_mol_plan_t* out, const md_system_t* sys, const m
         uint8_t*  g_ok   = md_temp_alloc(scratch, (size_t)n + 1);
         ocand_t*  cand   = md_temp_alloc(scratch, ((size_t)n_cand + 1) * sizeof(ocand_t));
         uint32_t* no_off = NULL;        /* no connectivity: no neighbours */
+        // the graph's connectivity: the bonds' own when they are explicit, else built here when there is anything to draw
+        md_bond_conn_data_t built = { 0 };
         const md_bond_conn_data_t* conn = &sys->bond.explicit_conn;
+        if (md_bond_data_compact(&sys->bond) && n_cand) {
+            md_bond_conn_build(&built, bpair, bflag, sys->bond.count, n, md_temp_allocator(scratch));
+            conn = &built;
+        }
         const bool has_conn = conn->offset && conn->offset_count >= (size_t)n + 1;
         if (!has_conn) no_off = md_temp_alloc_zero(scratch, ((size_t)n + 1) * 4u);
         if (!g_ok || !cand || (!has_conn && !no_off)) return false;
         for (uint32_t i = 0; i < n; ++i) g_ok[i] = inv[i] != UINT32_MAX;
         const ograph_t g = {
             .n = n, .atom = NULL, .off = has_conn ? conn->offset : no_off, .nbr = conn->atom_idx, .nbr_edge = conn->bond_idx,
-            .edge_flags = sys->bond.explicit_flags, .edge_count = nb_sys, .hyb = NULL, .ok = g_ok, .sys = sys,
+            .edge_flags = bflag, .edge_count = nb_sys, .hyb = NULL, .ok = g_ok, .sys = sys,
             .xyz = (md_system_state_has_coords(&sys->reference) && sys->reference.num_atoms >= n) ? (const float*)sys->reference.xyz : NULL,
         };
         uint32_t nc = 0;
-        if (sys->bond.explicit_flags) {
+        if (bflag) {
             for (uint32_t j = 0; j < cov_n; ++j) {
                 const uint32_t i = sorted[cov_beg + j];
-                const uint32_t f = (uint32_t)sys->bond.explicit_flags[kept[i]];
+                const uint32_t f = (uint32_t)bflag[kept[i]];
                 if (ORDER_CAND(f)) cand[nc++] = (ocand_t){ .a = BA(i), .b = BB(i), .flags = f, .id = kept[i], .edge = kept[i] };
             }
         }
@@ -2036,8 +2181,8 @@ static bool plan_body(md_render_mol_plan_t* out, const md_system_t* sys, const m
     uint32_t n_sph = 0, n_tub = 0;
     for (uint32_t k = 0; k < LIPID_SPHERES; ++k) { T->lipid_sphere_count[k] = (uint32_t)md_array_size(gb.sphere[k]); n_sph += T->lipid_sphere_count[k]; }
     for (uint32_t k = 0; k < LIPID_TUBES; ++k)   { T->lipid_tube_count[k]   = (uint32_t)md_array_size(gb.tube[k]);   n_tub += T->lipid_tube_count[k]; }
-    const uint32_t n_der    = (uint32_t)md_array_size(der.atom);
-    const uint32_t n_dmem   = (uint32_t)md_array_size(der.member);
+    derived_flush(&der);                            /* the last run */
+    const uint32_t n_der    = der.count;
     T->derived_count = n_der;
     uint32_t n_mixed = 0;
     for (uint32_t i = 0; i < nb; ++i) {
@@ -2051,8 +2196,14 @@ static bool plan_body(md_render_mol_plan_t* out, const md_system_t* sys, const m
         if (IS_SMALL(BA(i))) sm_mixed[sm_index[mol_of[BA(i)]]] = 1;
         if (IS_SMALL(BB(i))) sm_mixed[sm_index[mol_of[BB(i)]]] = 1;
     }
-    /* and those whose atoms derived points read */
-    for (uint32_t i = 0; i < n_dmem; ++i) if (IS_SMALL(der.member[i])) sm_mixed[sm_index[mol_of[der.member[i]]]] = 1;
+    /* and those whose atoms derived points read: a run's owner, a member of a run of none */
+    const uint32_t n_drun = (uint32_t)md_array_size(der.run_start);
+    for (uint32_t r = 0; r < n_drun; ++r) {
+        const uint32_t* ri = der.run_info + 4 * (size_t)r;
+        if (ri[2] & 0x80000000u) { sm_mixed[ri[1]] = 1; continue; }
+        const uint32_t t = ri[2];
+        for (uint32_t j = der.e_off[der.t_first[t]]; j < der.e_off[der.t_first[t + 1]]; ++j) if (IS_SMALL(der.e_mem[j])) sm_mixed[sm_index[mol_of[der.e_mem[j]]]] = 1;
+    }
     /* each its index among them (mix_point) */
     uint32_t* mm_of = md_temp_alloc(temp, ((size_t)small_mols + 1) * 4u);
     if (!mm_of) return false;
@@ -2066,115 +2217,29 @@ static bool plan_body(md_render_mol_plan_t* out, const md_system_t* sys, const m
     /* An atom's point as a reference that survives regroups (MIX_REF): a static
        atom's point; a mixed molecule's atom as the molecule and its place */
     #define MIX_REF_OF(a) ((mol_of[a] >= 0 && small[mol_of[a]]) ? (MIX_REF | (mm_of[sm_index[mol_of[a]]] << 4) | (inv[a] - static_atoms - sm_aoff[sm_index[mol_of[a]]])) : inv[a])
-    /* The derived points as runs of templates (see the topology): consecutive points of one mixed molecule a run, its
-       members places in it (a template alike for every copy: found by a hash of its entries); the others in runs of
-       templates of their own, members as references (MIX_REF) */
-    uint32_t n_drun = 0, n_dtmpl = 0, n_dent = 0, n_dtmem = 0;
-    uint32_t* dr_start = md_temp_alloc(temp, ((size_t)n_der + 2) * 4u);
-    uint32_t* dr_info  = md_temp_alloc(temp, ((size_t)n_der + 1) * 16u);
-    uint32_t* de_attr  = md_temp_alloc(temp, ((size_t)n_der + 1) * 4u);
-    uint32_t* dt_first = md_temp_alloc(temp, ((size_t)n_der + 2) * 4u);
-    uint32_t* de_off   = md_temp_alloc(temp, ((size_t)n_der + 2) * 4u);
-    uint32_t* de_mem   = md_temp_alloc(temp, ((size_t)n_dmem + 1) * 4u);
-    float*    de_w     = md_temp_alloc(temp, ((size_t)n_dmem + 1) * 4u);
-    float*    de_rad   = md_temp_alloc(temp, ((size_t)n_der + 1) * 4u);
-    int32_t*  d_owner  = md_temp_alloc(temp, ((size_t)n_der + 1) * 4u);
-    if (!dr_start || !dr_info || !de_attr || !dt_first || !de_off || !de_mem || !de_w || !de_rad || !d_owner) return false;
-    for (uint32_t d = 0; d < n_der; ++d) {
-        int32_t o = -1;
-        for (uint32_t j = der.offset[d]; j < der.offset[d + 1]; ++j) {
-            const uint32_t a = der.member[j];
-            const int32_t  k = (mol_of[a] >= 0 && small[mol_of[a]] == 2) ? (int32_t)sm_index[mol_of[a]] : -1;
-            if (k < 0 || !sm_mixed[k] || (j > der.offset[d] && k != o)) { o = -1; break; }
-            o = k;
-        }
-        d_owner[d] = o;
+    /* The derived points as runs of templates (see the topology), made as they came (derived_flush): a run's owner
+       its index among the mixed molecules, a run of none's members references (MIX_REF) */
+    for (uint32_t r = 0; r < n_drun; ++r) {
+        uint32_t* ri = der.run_info + 4 * (size_t)r;
+        if (ri[2] & 0x80000000u) { ri[1] = mm_of[ri[1]]; continue; }
+        const uint32_t t = ri[2];
+        for (uint32_t j = der.e_off[der.t_first[t]]; j < der.e_off[der.t_first[t + 1]]; ++j) der.e_mem[j] = MIX_REF_OF(der.e_mem[j]);
     }
-    {
-        uint32_t  hcap = 1024, hn = 0;
-        uint32_t* htab = md_temp_alloc_zero(temp, (size_t)hcap * 4u);     /* template + 1 */
-        uint32_t* thash = md_temp_alloc(temp, ((size_t)n_der + 1) * 4u);
-        if (!htab || !thash) return false;
-        de_off[0] = 0;
-        dt_first[0] = 0;
-        for (uint32_t d = 0; d < n_der; ) {
-            const int32_t o = d_owner[d];
-            uint32_t e = d + 1;
-            while (e < n_der && d_owner[e] == o) e++;
-            /* the run's entries at the templates' end: kept as a new template, or dropped for an alike one */
-            const uint32_t ent0 = n_dent, mem0 = n_dtmem;
-            uint32_t h = 0x811C9DC5u ^ ((e - d) * 0x9E3779B1u);
-            for (uint32_t q = d; q < e; ++q) {
-                for (uint32_t j = der.offset[q]; j < der.offset[q + 1]; ++j) {
-                    const uint32_t a = der.member[j];
-                    const uint32_t m = o >= 0 ? inv[a] - static_atoms - sm_aoff[o] : MIX_REF_OF(a);
-                    de_mem[n_dtmem] = m;
-                    de_w[n_dtmem]   = der.weight[j];
-                    uint32_t wb; memcpy(&wb, &der.weight[j], 4);
-                    h ^= m; h *= 0x01000193u; h ^= wb; h *= 0x01000193u; h ^= h >> 15;
-                    n_dtmem++;
-                }
-                de_rad[n_dent]  = der.radius[q];
-                de_attr[n_dent] = o >= 0 ? der.atom[q] - sm_atoms[sm_aoff[o]] : der.atom[q];   /* less the molecule's first atom */
-                uint32_t rb; memcpy(&rb, &der.radius[q], 4);
-                h ^= rb ^ ((der.offset[q + 1] - der.offset[q]) << 24); h *= 0x01000193u;
-                h ^= de_attr[n_dent]; h *= 0x01000193u;
-                n_dent++;
-                de_off[n_dent] = n_dtmem;
-            }
-            uint32_t t = UINT32_MAX;
-            if (o >= 0) {
-                for (uint32_t slot = h & (hcap - 1); htab[slot]; slot = (slot + 1) & (hcap - 1)) {
-                    const uint32_t c = htab[slot] - 1, c0 = dt_first[c], c1 = dt_first[c + 1];
-                    if (thash[c] != h || c1 - c0 != n_dent - ent0 || de_off[c1] - de_off[c0] != n_dtmem - mem0) continue;
-                    bool same = true;
-                    for (uint32_t q = 0; same && q < c1 - c0; ++q) same = de_off[c0 + q + 1] - de_off[c0] == de_off[ent0 + q + 1] - mem0 && de_rad[c0 + q] == de_rad[ent0 + q] &&
-                                                                         de_attr[c0 + q] == de_attr[ent0 + q];
-                    for (uint32_t j = 0; same && j < n_dtmem - mem0; ++j) same = de_mem[de_off[c0] + j] == de_mem[mem0 + j] && de_w[de_off[c0] + j] == de_w[mem0 + j];
-                    if (same) { t = c; break; }
-                }
-            }
-            if (t != UINT32_MAX) {
-                n_dent = ent0; n_dtmem = mem0;              /* alike: the one held */
-            } else {
-                t = n_dtmpl++;
-                thash[t] = h;
-                dt_first[n_dtmpl] = n_dent;
-                if (o >= 0) {
-                    if (2 * (hn + 1) > hcap) {                  /* grow: every local template again */
-                        const uint32_t ncap = hcap * 2;
-                        uint32_t* nt = md_temp_alloc_zero(temp, (size_t)ncap * 4u);
-                        if (!nt) return false;
-                        for (uint32_t i = 0; i < hcap; ++i) if (htab[i]) {
-                            uint32_t slot = thash[htab[i] - 1] & (ncap - 1);
-                            while (nt[slot]) slot = (slot + 1) & (ncap - 1);
-                            nt[slot] = htab[i];
-                        }
-                        htab = nt; hcap = ncap;
-                    }
-                    uint32_t slot = h & (hcap - 1);
-                    while (htab[slot]) slot = (slot + 1) & (hcap - 1);
-                    htab[slot] = t + 1;
-                    hn++;
-                }
-            }
-            dr_start[n_drun] = d;
-            dr_info[4 * (size_t)n_drun + 0] = o >= 0 ? sm_atoms[sm_aoff[o]] : 0u;     /* its attributes' base (md_render_point_runs_t) */
-            dr_info[4 * (size_t)n_drun + 1] = o >= 0 ? mm_of[o] : 0u;
-            dr_info[4 * (size_t)n_drun + 2] = t | (o >= 0 ? 0x80000000u : 0u);
-            dr_info[4 * (size_t)n_drun + 3] = 0u;
-            n_drun++;
-            d = e;
-        }
-        dr_start[n_drun] = n_der;
-    }
+    md_array_push(der.run_start, n_der, der.alloc[DER_RSTART]);
+    const uint32_t  n_dtmpl = (uint32_t)md_array_size(der.t_hash);
+    const uint32_t  n_dent  = (uint32_t)md_array_size(der.e_attr);
+    const uint32_t  n_dtmem = (uint32_t)md_array_size(der.e_mem);
+    const uint32_t* dr_start = der.run_start;
+    const uint32_t* dr_info  = der.run_info;
+    const uint32_t* de_attr  = der.e_attr;
+    const uint32_t* dt_first = der.t_first;
+    const uint32_t* de_off   = der.e_off;
+    const uint32_t* de_mem   = der.e_mem;
+    const float*    de_w     = der.e_w;
+    const float*    de_rad   = der.e_rad;
     T->derived_run_count      = n_drun;
     T->derived_template_count = n_dtmpl;
     T->derived_entry_count    = n_dent;
-    /* the derived points as built: in their templates now (de_*) */
-    for (int k = 0; k < DER_ARRAYS; ++k) { md_vm_arena_destroy(der_arena[k]); der_arena[k] = NULL; }
-    memset(&der, 0, sizeof(der));
-
     /* The kinds of small molecule (see small_layout), by a hash of each one's pattern */
     uint32_t* kind_of = md_temp_alloc(temp, ((size_t)small_mols + 1) * 4u);
     uint32_t* kinfo   = md_temp_alloc(temp, ((size_t)small_mols + 1) * 16u);
