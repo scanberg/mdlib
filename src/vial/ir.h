@@ -39,14 +39,14 @@ typedef enum vial_ir_kind_t {
     VIAL_IR_CALL,       // [arguments]; aux: the function
     VIAL_IR_APPLY,      // [arguments]; region: the body of a nested def, which reads the names around it
     VIAL_IR_IF,         // [condition]; regions: then, else; results: what both yield
-    VIAL_IR_FOR,        // [iterable, carried...]; region: body, its parameters the element and the carried values,
-                        //   yielding the carried values; results: their last values
     VIAL_IR_MAP,        // [operands...]; region: one call, its parameters one element of each operand; attr: in ints,
                         //   how many leading dimensions of each operand are mapped (0: passed whole to every call);
                         //   results: the yields, stacked over the mapped dimensions broadcast
     VIAL_IR_KIND,       // [a]; sub: the kind (VX_KIND_*) a parameter takes: a set's positions, or a set of one
                         //   particle's position; a point as a group of one
-    VIAL_IR_FOLD,       // [series, initial state]; region: the step, (state, value) -> state
+    VIAL_IR_FOLD,       // [series, initial state]; region: the step, (state, value) -> state. Over the frames, one state
+                        //   kept from frame to frame, in order; or, with VIAL_FOLD_AXIS in sub, along the first dimension
+                        //   of an array within a frame, the state after each element stacked. sub also VIAL_FOLD_SKIP
     VIAL_IR_PAIRS,      // [x, y, r or 0]: a reduction over the distances d[i][j] = |minimum image of y[j] - x[i]|, x [n][1]
                         //   and y [m] of points or sets of one particle, without the matrix (vial_ir_pairs); sub: the
                         //   vial_pairs_t; attr: in ints, [the axis reduced: 1 rows, 0 columns, VIAL_PAIRS_ALL every pair;
@@ -54,6 +54,11 @@ typedef enum vial_ir_kind_t {
     VIAL_IR_YIELD,      // [values...]: ends a region
     VIAL_IR_KIND_COUNT
 } vial_ir_kind_t;
+
+// VIAL_IR_FOLD's sub: the step is not called for a missing value, the state carried over; and the fold runs along the
+// first dimension of its array, not over the frames
+#define VIAL_FOLD_SKIP 1
+#define VIAL_FOLD_AXIS 2
 
 // VIAL_IR_SETOP's sub for s['CA']: each set of a and b where that is one particle, an empty set where it is not
 #define VIAL_SETOP_ONE 1000
@@ -129,7 +134,7 @@ typedef struct vial_ir_output_t {
     md_str_t           name;
     vial_ssa_t      value;
     md_vial_span_t  span;
-    bool            hidden;     // not published: a name starting with _, or one __all__ leaves out; hover still shows it
+    bool            hidden;     // not published: a name starting with _, or a value whose length changes per frame; hover still shows it
 } vial_ir_output_t;
 
 // What could not be lowered yet: the program checks, but cannot be evaluated

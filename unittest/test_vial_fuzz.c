@@ -241,6 +241,10 @@ static const extreme_t extremes[] = {
     {"nested subscripts", "x = ", "a[",             "",        5000, true},
     {"calls on lines",  "x = ",  "f(\n",           "",        5000, true},
     {"blank lines in a bracket", "x = (", "\n",     "",      200000, false},   // linear, not one scan per line
+    // Within the height the parser allows, so compiled in full: a call of a call's result is said (E0319), and saying
+    // it must not take a frame of inference per call
+    {"calls within the height",      "x = count", "()",    "", 600, false},
+    {"calls of subscripts",          "x = count", "()[0]", "", 300, false},
 };
 
 #define NUM_EXTREMES (sizeof(extremes) / sizeof(extremes[0]))

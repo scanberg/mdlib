@@ -257,6 +257,13 @@ static vial_ssa_t to_unit(infer_t* x, vial_node_id at, vial_ssa_t v, const T* vt
     return op1(x, at, VIAL_IR_BINARY, VIAL_OP_STAR, 0, (vial_ssa_t[]){v, c}, 2, &r);
 }
 
+void vx_emit_scaled(infer_t* x, vial_node_id id, const T* from, md_unit_t to) {
+    if (!x->ir) return;
+    const vial_ssa_t v = vx_ssa(x, id);
+    if (!v) return;
+    vx_set_ssa(x, id, to_unit(x, id, v, from, to));
+}
+
 // b converted to a's unit for + - % and comparisons, as the check folds it: compatible units convert to the left's
 static vial_ssa_t in_unit_of(infer_t* x, vial_node_id at, const T* a, vial_ssa_t bv, const T* b) {
     if (a->unit_kind != VIAL_UNIT_KNOWN) return bv;
@@ -269,37 +276,10 @@ static md_unit_t angstrom(void) {
     return u;
 }
 
-// What a built-in takes an argument in: lengths and points in Å; values it compares or chooses between in the unit of
-// its result; a histogram's range in its values' unit, atan2's x in y's. A parameter of kind point or points is a length
-// without being listed.
-enum { UNIT_AS_GIVEN = 0, UNIT_LENGTH, UNIT_RESULT, UNIT_LIKE };
-
-typedef struct arg_unit_t {
-    const char* fn;
-    const char* param;      // NULL: every argument
-    int8_t      pos;        // its position, for an argument written positionally to a built-in the check does not bind
-    uint8_t     to;
-    const char* like;       // UNIT_LIKE: the parameter whose unit it takes
-} arg_unit_t;
-
-static const arg_unit_t arg_units[] = {
-    {"within", "r", 0, UNIT_LENGTH, NULL},          {"within", "of", -1, UNIT_LENGTH, NULL},
-    {"sdf", "target", 1, UNIT_LENGTH, NULL},        {"sdf", "extent", 2, UNIT_LENGTH, NULL},
-    {"sdf", "ref", 4, UNIT_LENGTH, NULL},           {"sdf", "sigma", 6, UNIT_LENGTH, NULL},
-    {"density", "points", 0, UNIT_LENGTH, NULL},    {"density", "box", 2, UNIT_LENGTH, NULL},
-    {"density", "sigma", 4, UNIT_LENGTH, NULL},     {"volume", "sigma", 2, UNIT_LENGTH, NULL},
-    {"rdf", "a", 0, UNIT_LENGTH, NULL},             {"rdf", "b", 1, UNIT_LENGTH, NULL},
-    {"rdf", "cutoff", 2, UNIT_LENGTH, NULL},        {"contacts", "surface_distance", 2, UNIT_LENGTH, NULL},
-    {"contacts", "cutoff", 3, UNIT_LENGTH, NULL},
-    {"sphere", "r", 1, UNIT_LENGTH, NULL},          {"disk", "r", 2, UNIT_LENGTH, NULL},
-    {"arrow", "length", 3, UNIT_LENGTH, NULL},
-    {"min", NULL, -1, UNIT_RESULT, NULL},           {"max", NULL, -1, UNIT_RESULT, NULL},
-    {"clip", NULL, -1, UNIT_RESULT, NULL},          {"filled", NULL, -1, UNIT_RESULT, NULL},
-    {"where", "a", 1, UNIT_RESULT, NULL},           {"where", "b", 2, UNIT_RESULT, NULL},
-    {"concatenate", NULL, -1, UNIT_RESULT, NULL},
-    {"linspace", NULL, -1, UNIT_RESULT, NULL},      {"arange", NULL, -1, UNIT_RESULT, NULL},
-    {"histogram", "range", 3, UNIT_LIKE, "x"},      {"atan2", "x", 1, UNIT_LIKE, "y"},
-};
+// What a built-in takes an argument in is its parameter's, declared with it in the built-in table (builtins.c): a
+// length, in Å; the unit of the result, for values it compares or chooses between; another parameter's, as a
+// histogram's range is its values'. A parameter of kind point or points is a length without saying so.
+enum { UNIT_AS_GIVEN = VIAL_ARG_AS_GIVEN, UNIT_LENGTH = VIAL_ARG_LENGTH, UNIT_RESULT = VIAL_ARG_RESULT, UNIT_LIKE = VIAL_ARG_LIKE };
 
 // Each argument of a call to built-in fn in the unit it is taken in. names are the parameters the check bound them to
 // (bound, with their kinds), or as written: a keyword's name, empty for a positional argument.
@@ -313,11 +293,22 @@ static void args_in_units(infer_t* x, vial_node_id at, const char* fn, const vx_
         uint8_t to = UNIT_AS_GIVEN;
         const char* like = NULL;
         if (bound && i < bound->np && (bound->params[i].kind == VX_KIND_POINT || bound->params[i].kind == VX_KIND_POINTS)) to = UNIT_LENGTH;
-        for (size_t k = 0; to == UNIT_AS_GIVEN && k < MD_COUNTOF(arg_units); ++k) {
-            const arg_unit_t* u = &arg_units[k];
-            if (strcmp(u->fn, fn)) continue;
-            const bool match = !u->param || (positional ? (int64_t)p == u->pos && !bound : md_str_eq(names[i], md_str_from_cstr(u->param)));
-            if (match) { to = u->to; like = u->like; }
+        if (to == UNIT_AS_GIVEN) {
+            // The parameter: the one the check bound the argument to, or for a call it does not bind, the one at its
+            // position or of its keyword in the built-in's first form
+            const vx_param_t* prm = NULL;
+            if (bound && i < bound->np) {
+                prm = &bound->params[i];
+            } else if (!bound) {
+                const vial_builtin_t* b = vial_builtin_find(md_str_from_cstr(fn));
+                const vial_sig_t* sg = b ? &b->sigs[0] : NULL;
+                // Every argument of a call that lists values, min(a, b, ...) as written, is taken as its first is
+                const uint32_t pi = positional ? (sg && sg->np && p >= sg->np && sg->params[0].unit == VIAL_ARG_RESULT ? 0 : p) : UINT32_MAX;
+                for (uint32_t q = 0; sg && sg->params && q < sg->np && !prm; ++q) {
+                    if (positional ? q == pi : md_str_eq(names[i], md_str_from_cstr(sg->params[q].name))) prm = &sg->params[q];
+                }
+            }
+            if (prm) { to = prm->unit; like = prm->like; }
         }
         md_unit_t unit;
         if (to == UNIT_LENGTH) {
@@ -471,7 +462,8 @@ static vial_ssa_t emit_subscript(infer_t* x, vial_node_id id, const T* t) {
         return op1(x, id, VIAL_IR_ELEM, 0, (uint32_t)i, &a, 1, t);
     }
     const T* in_t = type_at(x, in);
-    const bool each = at->dtype == VIAL_DT_SET && (vx_is_particles_view(x, on) ||
+    const bool view_call = at->dtype == VIAL_DT_SET && vx_is_view_call(x, on);
+    const bool each = at->dtype == VIAL_DT_SET && (vx_is_particles_view(x, on) || view_call ||
                       (at->ndim == 0 && vx_kind(x, in) != VIAL_N_SLICE && in_t->dtype == VIAL_DT_INT && in_t->ndim == 1));
     if (at->dtype == VIAL_DT_SET && vx_kind(x, in) == VIAL_N_LIST && t->ndim == at->ndim + 1 && in_t->dtype != VIAL_DT_INT) {
         // s[['N', 'CA', 'C']]: s[..., None] and the particles of each name, one of each per set
@@ -524,10 +516,13 @@ static vial_ssa_t emit_subscript(infer_t* x, vial_node_id id, const T* t) {
         if (!iv) return 0;
         uint8_t vpk = 0;
         md_str_t vname = {0};
-        const uint8_t vl = vx_view_level(x, on, &vpk, &vname);
+        const vial_node_id view = view_call ? vx_child(x, on, 0) : on;
+        const uint8_t vl = vx_view_level(x, view, &vpk, &vname);
         vial_ssa_t us = 0;
         if (vl != VIAL_LEVEL_NONE && vl != VIAL_LEVEL_PARTICLE) {
-            const vial_sets_t* units = vx_view_units(x, vname);
+            // Every unit of the selector, or of a view called those its arguments give, which the check left on the view
+            const vial_value_t cv = view_call ? vx_value_of(x, view) : (vial_value_t){0};
+            const vial_sets_t* units = view_call ? (cv.kind == VIAL_VAL_SETS && !cv.sets->single ? cv.sets : NULL) : vx_view_units(x, vname);
             if (!units) { vx_lower_fail(x, on, "units within each set without a system"); return 0; }
             const vial_val_t uv = vial_val_sets(units);
             T ut = vial_type_scalar(VIAL_DT_SET);
@@ -686,10 +681,44 @@ static vial_ssa_t items_as_tuple(infer_t* x, vial_node_id an) {
 static vial_ssa_t emit_call(infer_t* x, vial_node_id id, const T* t) {
     const vial_node_id callee = vx_child(x, id, 0);
     if (callee && vx_is_particles_view(x, callee)) {
-        // s.particle(name=...): each set of s and the selection, which the check left on the view
         const vial_ssa_t a = vx_ssa(x, vx_child(x, callee, 0));
-        const vial_value_t sv = vx_value_of(x, callee);
         if (!a) return 0;
+        uint8_t vpk = 0;
+        md_str_t vname = {0};
+        const uint8_t vl = vx_view_level(x, callee, &vpk, &vname);
+        const T* at = type_at(x, vx_child(x, callee, 0));
+        if (vl != VIAL_LEVEL_PARTICLE && at->ndim == 0) {
+            // s.residue(...): residue(scope=s, ...), its arguments as written and the set before the dot as its scope
+            char buf[16];
+            snprintf(buf, sizeof(buf), "%.*s", (int)(vname.len < 15 ? vname.len : 15), vname.ptr);
+            const vial_builtin_t* sb = vial_builtin_find(md_str_from_cstr(buf));
+            vial_ssa_t args[16];
+            md_str_t names[16];
+            uint32_t n = 0;
+            for (uint32_t i = 1; sb && i < vx_num_children(x, id) && n < 15; ++i) {
+                const vial_node_id an = vx_child(x, id, i);
+                if (!an) continue;
+                if (vx_kind(x, an) == VIAL_N_KWARG) {
+                    const vial_node_id kn = vx_child(x, an, 0), vn = vx_child(x, an, 1);
+                    names[n] = kn ? node_text(x, kn) : (md_str_t){0};
+                    args[n] = vx_ssa(x, vn);
+                } else {
+                    names[n] = (md_str_t){0};
+                    args[n] = vx_ssa(x, an);
+                }
+                if (!args[n]) return 0;
+                ++n;
+            }
+            if (!sb) return 0;
+            names[n] = MD_STR_LIT("scope");
+            args[n++] = a;
+            const uint32_t op = vial_ir_emit(x->ir, &(vial_ir_emit_t){.kind = VIAL_IR_BUILTIN, .aux = vial_builtin_index(sb), .args = args,
+                                                                      .names = names, .num_args = n, .types = t, .num_results = 1, .span = vx_span(x, id)});
+            return x->ir->ops[op].result;
+        }
+        if (vl != VIAL_LEVEL_PARTICLE) return a;    // rs.ring(...)[i]: the subscript picks among the selection, left on the view
+        // s.particle(name=...): each set of s and the selection, which the check left on the view
+        const vial_value_t sv = vx_value_of(x, callee);
         if (sv.kind != VIAL_VAL_SETS) { vx_lower_fail(x, id, "a selection within each set that changes per frame"); return 0; }
         const vial_val_t v = vial_val_sets(sv.sets->single ? sv.sets : vial_sets_merge(sv.sets, x->ir->alloc));
         const T st = vial_type_scalar(VIAL_DT_SET);
@@ -893,7 +922,7 @@ void vx_emit_finish(infer_t* x) {
             const md_vial_span_t sp = t->nodes[nn].span;
             const md_str_t name = {x->c->src.ptr + sp.beg, sp.end - sp.beg};
             if (!v || !name.len) continue;
-            const bool hidden = !vial_types_published(x->out, name);
+            const bool hidden = !vial_types_published(name, &x->ir->values[v].type);
             md_array_push(ir->outputs, ((vial_ir_output_t){.name = name, .value = v, .span = sp, .hidden = hidden}), ir->alloc);
         }
     }
@@ -920,8 +949,8 @@ void vx_emit_return(infer_t* x, vial_node_id value, vial_node_id at) {
 // An argument as the parameter's kind takes it: a set's positions, a set of one particle's position, a point as a
 // group of one. Identity otherwise.
 static vial_ssa_t to_kind(infer_t* x, vial_node_id at, vial_ssa_t v, const T* vt, uint8_t kind, const T* core) {
-    const bool from_set = vt->dtype == VIAL_DT_SET && (kind == VX_KIND_POINT || kind == VX_KIND_POINTS || kind == VX_KIND_BODY);
-    const bool one_point = vt->dtype != VIAL_DT_SET && (kind == VX_KIND_POINTS || kind == VX_KIND_BODY) && vt->ndim == 1;
+    const bool from_set = vt->dtype == VIAL_DT_SET && (kind == VX_KIND_POINT || kind == VX_KIND_POINTS);
+    const bool one_point = vt->dtype != VIAL_DT_SET && kind == VX_KIND_POINTS && vt->ndim == 1;
     if (!from_set && !one_point) return v;
     return op1(x, at, VIAL_IR_KIND, kind, 0, &v, 1, core);
 }

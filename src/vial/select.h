@@ -48,10 +48,10 @@ typedef struct vial_sys_t {
     md_allocator_i* alloc;
     uint32_t    num_atoms, num_res, num_parts, num_mols, num_chains, num_types;
     uint8_t*    part_kind;      // [part] vial_part_kind_t
-    int32_t*    part_chain;     // [part] the chain of its first residue, -1 for none
+    int32_t*    part_chain;     // [part] the chain of its first residue, -1 for none: for its label. chain= looks at every residue
     // Molecules, once needed: their particles need not be consecutive
     bool        have_mols;
-    int32_t*    mol_chain;      // [molecule] the chain of its first particle, -1 for none
+    int32_t*    mol_chain;      // [molecule] the chain of its first particle, -1 for none: for its label
     uint32_t*   mol_offset;     // [molecule + 1] the particles of each molecule, ascending, in mol_atoms
     uint32_t*   mol_atoms;
     // Chains, once needed: the particles filed under each

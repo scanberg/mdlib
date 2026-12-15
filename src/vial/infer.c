@@ -56,6 +56,19 @@ static void diag_fix(infer_t* x, const char code[6], vial_node_id at, const char
         const vial_node_id p = provenance(x, at);
         if (p) span = x->c->tree->nodes[p].span;
         else { span = x->c->tree->nodes[x->frame->site].span; fix = NULL; }
+        // It names the prelude's function the script called, since the message may speak of what that calls
+        const vx_frame_t* f = x->frame;
+        while (f->parent && f->parent->prelude) f = f->parent;
+        const vial_node_id dn = f->t && f->def ? vial_child(f->t, f->def, 0) : 0;
+        if (dn) {
+            const md_vial_span_t ns = f->t->nodes[dn].span;
+            const int nl = (int)(ns.end - ns.beg);
+            const char* np = x->c->prelude_src.ptr + ns.beg;
+            char pre[400];
+            if (nl > 0 && nl < 64 && np[0] != '_' && strncmp(buf, np, (size_t)nl) != 0 && snprintf(pre, sizeof(pre), "%.*s: %s", nl, np, buf) < (int)sizeof(pre)) {
+                memcpy(buf, pre, strlen(pre) + 1);
+            }
+        }
     }
     if (vial_diag_at(x->diags, span.beg)) {
         const size_t n = md_array_size(x->diags->items);
@@ -266,7 +279,14 @@ static void unit_join(infer_t* x, vial_node_id at, const char* verb, const T* a,
     if (a->unit_kind == VIAL_UNIT_OPEN && b->unit_kind == VIAL_UNIT_OPEN) { out->unit_kind = VIAL_UNIT_OPEN; return; }
     if (a->unit_kind == VIAL_UNIT_OPEN) { out->unit_kind = VIAL_UNIT_KNOWN; out->unit = b->unit; return; }
     if (b->unit_kind == VIAL_UNIT_OPEN) { out->unit_kind = VIAL_UNIT_KNOWN; out->unit = a->unit; return; }
-    if (md_unit_base_equal(a->unit, b->unit)) { out->unit_kind = VIAL_UNIT_KNOWN; out->unit = a->unit; return; }
+    if (md_unit_base_equal(a->unit, b->unit)) {
+        out->unit_kind = VIAL_UNIT_KNOWN;
+        out->unit = a->unit;
+        // Units of one dimension that VIAL holds no scale of its own for, bar and atm: the right converts to the
+        // left's, which an int does not survive
+        if (out->dtype == VIAL_DT_INT && !md_unit_equal(a->unit, b->unit)) out->dtype = VIAL_DT_FLOAT;
+        return;
+    }
     diag_fix(x, "W0501", at, "unitless(...)", "%s %s %s %s; the result's unit becomes unknown", verb, ustr(b),
         strcmp(verb, "compares") == 0 ? "with" : "to", ustr(a));
     out->unit_kind = VIAL_UNIT_UNKNOWN;
@@ -419,7 +439,7 @@ static T infer_quantity(infer_t* x, vial_node_id id) {
         const size_t q = (b + 2 < ut.len && ut.ptr[b + 1] == ut.ptr[b] && ut.ptr[b + 2] == ut.ptr[b]) ? 3 : 1;
         ok = ut.len >= b + 2 * q && vial_unit_string(md_str_substr(ut, b + q, ut.len - b - 2 * q), &u);
     } else {
-        ok = vial_unit_written(ut, &u);
+        ok = vial_unit_name(ut, &u);
     }
     if (!ok) return err();  // E0502, from the parser
     t.unit_kind = VIAL_UNIT_KNOWN;
@@ -603,6 +623,8 @@ static T infer_binary(infer_t* x, vial_node_id id) {
     if (!is_number(&a) || !is_number(&b) || (bits && (is_float(a.dtype) || is_float(b.dtype)))) {
         if (a.dtype == VIAL_DT_SET && b.dtype == VIAL_DT_SET && (op == VIAL_OP_AMP || op == VIAL_OP_PIPE)) {
             diag_fix(x, "E0319", id, op == VIAL_OP_AMP ? "and" : "or", "sets combine with `and`, `or` and `not`, not `%s`", vial_op_str((vial_op_t)op));
+        } else if (a.dtype == VIAL_DT_SET && b.dtype == VIAL_DT_SET && op == VIAL_OP_MINUS) {
+            diag_fix(x, "E0319", id, "and not", "sets combine with `and`, `or` and `not`, not `-`: what is in one and not the other is `a and not b`");
         } else {
             diag(x, "E0319", id, "`%s` takes %s; this is %s and %s", vial_op_str((vial_op_t)op), bits ? "ints" : "numbers",
                 dtype_word(&a), dtype_word(&b));
@@ -1132,6 +1154,7 @@ static T infer_subscript(infer_t* x, vial_node_id id) {
             "bond(kind='covalent')[%.*s] says the covalent one", (int)it.len, it.ptr, fix, (int)it.len, it.ptr);
     }
     if (a.dtype == VIAL_DT_SET && vx_is_particles_view(x, on) && !vx_view_bare(x, on)) return vx_view_at(x, id, on, in, &a);
+    if (a.dtype == VIAL_DT_SET && vx_is_view_call(x, on)) return vx_view_call_at(x, id, on, in, &a);
     if (a.dtype == VIAL_DT_SET && in && kind_of(x, in) == VIAL_N_LIST && num_children(x, in) && kind_of(x, child(x, in, 0)) == VIAL_N_STRING) {
         return vx_named_list(x, id, on, in, &a);
     }
@@ -1470,16 +1493,8 @@ static T infer_attr(infer_t* x, vial_node_id id) {
         const int nl = (int)name.len;
         char fix[160];
         snprintf(fix, sizeof(fix), "%.*s(%.*s)", nl, name.ptr, (int)MD_MIN(o.len, 120), o.ptr);
-        // Only what a unit can hold: a residue holds rings but no chains
-        static const uint8_t rank[] = {[VIAL_LEVEL_PARTICLE] = 1, [VIAL_LEVEL_RING] = 2, [VIAL_LEVEL_HEAD] = 2, [VIAL_LEVEL_TAIL] = 2,
-                                       [VIAL_LEVEL_RESIDUE] = 3, [VIAL_LEVEL_PART] = 4, [VIAL_LEVEL_MOLECULE] = 5, [VIAL_LEVEL_CHAIN] = 6};
-        const vial_value_t av = value_of(x, on);
-        if (av.kind == VIAL_VAL_SETS && !av.sets->single && av.sets->level < MD_COUNTOF(rank) && rank[av.sets->level] &&
-            vlevel < MD_COUNTOF(rank) && rank[vlevel] >= rank[av.sets->level]) {
-            const char* unit = vial_select_name(av.sets->level);
-            diag_fix(x, "E0319", id, fix, "a %s holds no %.*s of its own; the %.*ss that hold them are %s", unit, nl, name.ptr, nl, name.ptr, fix);
-            return err();
-        }
+        // Any selector within any set: the units that share particles with it, cut to it. Nothing is nested in
+        // anything by rule: a residue need not lie in one part, chain or molecule, so none is refused for its level.
         if (!vx_view_bare(x, id)) return a;
         // Alone, on one set: every unit within it. On an array of sets that would be ragged
         if (a.ndim == 0) return vx_view_all(x, id, on, &a);
@@ -1511,6 +1526,49 @@ static T infer_attr(infer_t* x, vial_node_id id) {
     }
     if (!vial_diag_at(x->diags, x->t->nodes[nn].span.beg)) method_refused(x, id, on, nn, false);
     return err();
+}
+
+// A call of what is no function: a name bound to a value, a value that is no def, or a def that came as an argument.
+// Without this the call has no type and what is built on it gives no diagnostic, so its line would vanish in silence.
+static void not_callable(infer_t* x, vial_node_id call, vial_node_id callee) {
+    if (!callee) return;
+    if (kind_of(x, callee) != VIAL_N_NAME) {
+        // f()()()... is as high as it is long, up to VIAL_MAX_HEIGHT, and a frame of inference per call would be more
+        // than a 1 MB stack: the first call is inferred, and the one made of its result is the one that is said
+        vial_node_id low = callee, at = call;
+        while (kind_of(x, low) == VIAL_N_CALL && child(x, low, 0) && kind_of(x, child(x, low, 0)) == VIAL_N_CALL) { at = low; low = child(x, low, 0); }
+        // and through f()[0]()[0]... what is called is inferred a few calls down, no further
+        if (x->callee_depth >= 8) return;
+        x->callee_depth += 1;
+        const T c = infer(x, low);
+        x->callee_depth -= 1;
+        if (!vial_type_is_error(&c)) diag(x, "E0319", at, "a call takes a function by its name; this is %s", dtype_word(&c));
+        return;
+    }
+    const vial_symbol_t* sym = vial_names_symbol(x->n, callee);
+    if (!sym) return;       // not defined: E0201
+    const md_str_t name = text(x, callee);
+    if (sym->kind == VIAL_SYM_BUILTIN) {
+        if (sym->builtin && (sym->builtin->flags & VIAL_BUILTIN_FUNC)) return;      // a built-in the check does not type yet
+        diag(x, "E0319", call, "`%.*s` is %s, not a function", (int)name.len, name.ptr,
+            sym->builtin && (sym->builtin->flags & VIAL_BUILTIN_KIND) ? "a kind, for a parameter's annotation" : "a value");
+        return;
+    }
+    if (sym->kind == VIAL_SYM_DEF || sym->kind == VIAL_SYM_PRELUDE) return;
+    const T c = infer(x, callee);
+    if (vial_type_is_error(&c)) return;
+    if (c.dtype == VIAL_DT_DEF) {
+        diag(x, "E0801", call, "calling a def that came as an argument is not supported yet; `fold` takes one as its step");
+        return;
+    }
+    // A name that hides a built-in function: say where it was bound
+    const vial_builtin_t* b = vial_builtin_find(name);
+    if (b && (b->flags & VIAL_BUILTIN_FUNC) && sym->node && !sym->in_prelude && x->t == x->c->tree) {
+        diag(x, "E0319", call, "`%.*s` is %s here, not a function: line %u bound the name, which hides the built-in", (int)name.len, name.ptr,
+            dtype_word(&c), vial_line_of(x->diags, x->t->nodes[sym->node].span.beg));
+        return;
+    }
+    diag(x, "E0319", call, "`%.*s` is %s, not a function", (int)name.len, name.ptr, dtype_word(&c));
 }
 
 static T infer_uncached(infer_t* x, vial_node_id id) {
@@ -1583,6 +1641,7 @@ static T infer_uncached(infer_t* x, vial_node_id id) {
                 if (d && kind_of(x, d) == VIAL_N_DEF) return vx_call_def(x, id, x->t, x->n, x->src, x->t == x->c->prelude, d);
             }
         }
+        not_callable(x, id, callee);
     }
     // fallthrough
     default:
@@ -1611,6 +1670,48 @@ static bool chain_link(infer_t* x, vial_node_id id) {
     return k == VIAL_N_BINARY || k == VIAL_N_ATTR || k == VIAL_N_SUBSCRIPT;
 }
 
+// Values of one dimension are held in one unit, VIAL's own for it (vial_unit_canonical): Å, ps, degrees, kJ. What
+// comes in another, a literal in nm, a product of two units, an attribute a file gives in nm, is scaled here, once,
+// where it comes to be. So nm / Å is 10 and no number of scale 10 passed off as one, and + never converts.
+// Apart from infer(), and never inlined into it: infer() recurses once per level of nesting, and what this needs on the
+// stack would be taken at every level (vial_fuzz.extremes: a thousand levels on a 1 MB stack).
+static MD_NOINLINE bool infer_canonical(infer_t* x, vial_node_id id, T* out) {
+    T t = *out;
+    md_unit_t cu;
+    double cf;
+    if ((t.dtype == VIAL_DT_INT || is_float(t.dtype)) && t.unit_kind == VIAL_UNIT_KNOWN && vial_unit_canonical(t.unit, &cu, &cf)) {
+        const T raw = t;
+        t.unit = cu;
+        if (t.dtype == VIAL_DT_INT) t.dtype = VIAL_DT_FLOAT;
+        if (t.flags & VIAL_TYPE_PERIODIC) { t.period_beg *= (float)cf; t.period_end *= (float)cf; t.seam *= (float)cf; }
+        const vial_value_t v = x->out->values[(id) - x->out->base];
+        double d;
+        const bool known = (v.kind == VIAL_VAL_INT || v.kind == VIAL_VAL_FLOAT) && val_num(&v, &d);
+        x->out->types[(id) - x->out->base] = t;
+        x->out->typed[(id) - x->out->base] = 1;
+        if (known) {
+            // A whole number of the unit that is a whole number of VIAL's stays an int, 10 ns the int 10000 ps, so that
+            // it is as exact beside time() as 10000 is. Anything else as evaluation would scale it: times the
+            // factor, in float unless it is a float64.
+            const double whole = round(d * cf);
+            if (raw.dtype == VIAL_DT_INT && v.kind == VIAL_VAL_INT && fabs(d * cf - whole) <= 1.0e-9 * MD_MAX(1.0, fabs(whole)) && fabs(whole) <= (double)INT32_MAX) {
+                t.dtype = VIAL_DT_INT;
+                x->out->types[(id) - x->out->base] = t;
+                x->out->values[(id) - x->out->base] = val_int((int64_t)whole);
+            } else {
+                x->out->values[(id) - x->out->base] = val_float(vial_k_arith(VIAL_OP_STAR, t.dtype == VIAL_DT_FLOAT64 ? VIAL_DT_FLOAT64 : VIAL_DT_FLOAT, d, cf));
+            }
+            if (x->ir) vx_emit(x, id, &t);
+        } else {
+            x->out->values[(id) - x->out->base] = val_none();
+            if (x->ir) { vx_emit(x, id, &raw); vx_emit_scaled(x, id, &raw, cu); }
+        }
+        *out = t;
+        return true;
+    }
+    return false;
+}
+
 static T infer(infer_t* x, vial_node_id id) {
     if (!id) return err();
     if (x->out->typed[(id) - x->out->base]) return x->out->types[(id) - x->out->base];
@@ -1631,6 +1732,7 @@ static T infer(infer_t* x, vial_node_id id) {
         t.flags &= ~VIAL_TYPE_POINT_CLOUD;
         t.ident = 0;
     }
+    if (t.unit_kind == VIAL_UNIT_KNOWN && infer_canonical(x, id, &t)) return t;
     x->out->types[(id) - x->out->base] = t;
     x->out->typed[(id) - x->out->base] = 1;
     if (x->ir) vx_emit(x, id, &t);
@@ -1907,12 +2009,12 @@ void vx_frame_return(infer_t* x, vial_node_id at, const T* t) {
     f->result = m;
 }
 
-// What a top-level name publishes must keep its shape from frame to frame (E0401), selections apart, and should not
-// take more than 64 MB over the run (W0404)
+// What a top-level name publishes keeps its shape from frame to frame, selections apart: one that does not is not
+// published, and says so (W0401). And it should not take more than 64 MB over the run (W0404).
 static void check_published(infer_t* x, vial_node_id target, const T* t) {
     if (x->frame || kind_of(x, target) != VIAL_N_NAME || vial_type_is_error(t)) return;
     const md_str_t name = text(x, target);
-    if (!vial_types_published(x->out, name)) return;
+    if (!vial_types_published(name, NULL)) return;
     const bool publishable = t->dtype == VIAL_DT_BOOL || t->dtype == VIAL_DT_INT || t->dtype == VIAL_DT_FLOAT ||
                              t->dtype == VIAL_DT_FLOAT64 || t->dtype == VIAL_DT_SET;
     if (!publishable || t->dtype == VIAL_DT_SET) return;
@@ -1925,8 +2027,8 @@ static void check_published(infer_t* x, vial_node_id target, const T* t) {
     char fix[80];
     snprintf(fix, sizeof(fix), "_%.*s", (int)(name.len < 70 ? name.len : 70), name.ptr);
     if (dynamic) {
-        diag_fix(x, "E0401", target, fix, "`%.*s` has a different length in each frame, so it cannot be published as a series; reduce it, or name it %s",
-            (int)name.len, name.ptr, fix);
+        diag_fix(x, "W0401", target, fix, "`%.*s` has a different length in each frame, so it is not published: a series needs one shape. "
+            "Reduce it to publish it; named %s, it says so itself", (int)name.len, name.ptr, fix);
         return;
     }
     const bool per_frame = t->stage == VIAL_STAGE_FRAME || (t->flags & VIAL_TYPE_PER_FRAME);
@@ -2060,42 +2162,17 @@ static bool check_stmt(infer_t* x, vial_node_id s) {
     }
 }
 
-// __all__ = ['a', 'b']: exactly the names it lists are published, as Python exports them. A list of strings, each a
-// name the script binds at top level. Read before the statements, so that what it leaves out is not held to what a
-// published value must be (E0401); that each name is bound is checked after them, since Python lets it come first.
-static void read_all(infer_t* x, bool before) {
+// __all__ = ['a', 'b'] once chose what a script publishes, as Python's exports do. It was there for a value whose length
+// changes per frame, which could not be published and was an error unless left out; that is no error now, so the one
+// way to keep a name to oneself is the _ it starts with.
+static void refuse_all(infer_t* x) {
     const vial_node_id root = x->t->root;
     for (uint32_t i = 0; i < num_children(x, root); ++i) {
         const vial_node_id s = child(x, root, i);
         if (kind_of(x, s) != VIAL_N_ASSIGN || num_children(x, s) != 2) continue;
-        const vial_node_id target = child(x, s, 0), value = child(x, s, 1);
+        const vial_node_id target = child(x, s, 0);
         if (kind_of(x, target) != VIAL_N_NAME || !md_str_eq(text(x, target), MD_STR_LIT("__all__"))) continue;
-        const vial_node_kind_t vk = kind_of(x, value);
-        if (vk != VIAL_N_LIST && vk != VIAL_N_TUPLE) {
-            if (before) diag(x, "E0313", value, "`__all__` is a list of the published names, as strings: __all__ = ['d', 'rg']");
-            return;
-        }
-        bool ok = true;
-        md_str_t* all = NULL;
-        for (uint32_t k = 0; k < num_children(x, value); ++k) {
-            const vial_node_id item = child(x, value, k);
-            if (kind_of(x, item) != VIAL_N_STRING) {
-                if (before) diag(x, "E0313", item, "`__all__` lists names as strings: __all__ = ['d', 'rg']");
-                ok = false;
-                continue;
-            }
-            const md_str_t name = string_value(x, item);
-            if (!before) {
-                const uint32_t sym = vial_names_lookup_top(x->n, name);
-                if (!sym || x->n->symbols[sym].kind != VIAL_SYM_GLOBAL) {
-                    diag(x, "E0201", item, "`__all__` lists '%.*s', which the script does not bind at top level", (int)name.len, name.ptr);
-                    ok = false;
-                }
-                continue;
-            }
-            md_array_push(all, name, x->alloc);
-        }
-        if (before && ok) { x->out->has_all = true; x->out->all = all; }
+        diag(x, "E0803", target, "`__all__` is not part of VIAL: every top-level name is published but one that starts with _");
         return;
     }
 }
@@ -2127,16 +2204,18 @@ void vial_check_types(vial_check_t* c, vial_types_t* out) {
         vx_sizes_ssa(&x, out, num, nsym);
     }
     const vial_node_id root = c->tree->root;
-    read_all(&x, true);
+    refuse_all(&x);
     for (uint32_t i = 0; i < num_children(&x, root); ++i) check_stmt(&x, child(&x, root, i));
-    read_all(&x, false);
     if (c->ir) vx_emit_finish(&x);
     vial_diags_sort(c->diags);
 }
 
-bool vial_types_published(const vial_types_t* t, md_str_t name) {
-    if (!name.len) return false;
-    if (!t->has_all) return name.ptr[0] != '_';
-    for (size_t i = 0; i < md_array_size(t->all); ++i) if (md_str_eq(t->all[i], name)) return true;
-    return false;
+bool vial_types_published(md_str_t name, const vial_type_t* t) {
+    if (!name.len || name.ptr[0] == '_') return false;
+    // A value whose length changes per frame has no series to be: it is computed for what reads it, and for hover.
+    // A selection is published as a recipe, whatever its length.
+    if (t && t->dtype != VIAL_DT_SET) {
+        for (uint8_t k = 0; k < t->ndim; ++k) if (t->dims[k].kind == VIAL_EXT_DYNAMIC) return false;
+    }
+    return true;
 }

@@ -15,17 +15,31 @@
 #include "vial_test_systems.h"
 
 #define VIAL_REFERENCE_PATH MD_UNITTEST_SOURCE_DIR "/../docs/vial_reference.md"
+#define VIAL_GUIDE_PATH     MD_UNITTEST_SOURCE_DIR "/../docs/vial_guide.md"
 #define VIAL_PRELUDE_PATH   MD_UNITTEST_SOURCE_DIR "/../src/vial/prelude.vial"
 
 struct vial_spec {
     md_allocator_i* alloc;
     md_str_t text;
+    size_t guide_at;        // where the guide starts in text, which is the reference and then the guide
     vial_spec_t spec;
 };
 
 UTEST_F_SETUP(vial_spec) {
     utest_fixture->alloc = md_arena_allocator_create(md_get_heap_allocator(), MD_MEGABYTES(4));
-    utest_fixture->text  = md_load_textfile(MD_STR_LIT(VIAL_REFERENCE_PATH), utest_fixture->alloc);
+    // The reference, and after it the guide, whose examples are held to their results as the reference's are: a line
+    // number past the reference's last is the guide's, counted on from there (vial_spec.reads prints where it starts)
+    const md_str_t ref   = md_load_textfile(MD_STR_LIT(VIAL_REFERENCE_PATH), utest_fixture->alloc);
+    const md_str_t guide = md_load_textfile(MD_STR_LIT(VIAL_GUIDE_PATH), utest_fixture->alloc);
+    ASSERT_FALSE(md_str_empty(ref));
+    ASSERT_FALSE(md_str_empty(guide));
+    char* both = md_alloc(utest_fixture->alloc, ref.len + guide.len + 2);
+    memcpy(both, ref.ptr, ref.len);
+    both[ref.len] = '\n';
+    memcpy(both + ref.len + 1, guide.ptr, guide.len);
+    both[ref.len + 1 + guide.len] = '\0';
+    utest_fixture->text = (md_str_t){both, ref.len + 1 + guide.len};
+    utest_fixture->guide_at = ref.len + 1;
     ASSERT_FALSE(md_str_empty(utest_fixture->text));
     vial_spec_read(&utest_fixture->spec, utest_fixture->text, utest_fixture->alloc);
 }
@@ -41,6 +55,11 @@ UTEST_F(vial_spec, reads) {
     const size_t num_blocks = md_array_size(spec->blocks);
     EXPECT_GE(num_blocks, 20);
     EXPECT_EQ(0, spec->num_unparsed);
+
+    // The guide's examples follow the reference's, and a line reported past the reference's last is the guide's
+    size_t ref_lines = 0;
+    for (size_t i = 0; i < utest_fixture->guide_at; ++i) ref_lines += utest_fixture->text.ptr[i] == '\n';
+    printf("vial reference: %zu lines; a line past it is docs/vial_guide.md's, less %zu\n", ref_lines, ref_lines);
 
     size_t num_result = 0, num_error = 0, num_warning = 0, num_filter_blocks = 0, num_cont = 0;
     size_t by_structure[3] = {0};  // T, P, none
@@ -268,8 +287,8 @@ static bool vial_spec__is_checked_code(const char* code) {
                                   "E0307", "E0309", "E0310", "E0311", "W0603",
                                   "E0302", "W0608", "E0314", "E0313", "E0204", "W0501", "E0304",
                                   "E0301", "W0405", "W0607", "E0315",
-                                  "E0317", "E0401", "E0403", "E0404", "E0405", "W0404", "W0406", "E0303", "W0605", "E0306",
-                                  "E0320", "E0406", "W0407", "E0321", "W0408", "E0503", "W0609"};
+                                  "E0317", "W0401", "E0403", "E0404", "E0405", "W0404", "W0406", "E0303", "W0605", "E0306",
+                                  "E0320", "E0406", "W0407", "E0321", "W0408", "W0609", "E0319", "W0409", "W0410", "W0504"};
     for (size_t i = 0; i < MD_COUNTOF(codes); ++i) if (strncmp(code, codes[i], 5) == 0) return true;
     return false;
 }
@@ -694,4 +713,94 @@ UTEST_F(vial_spec, deterministic) {
     }
     printf("vial reference: %d blocks evaluated twice; %d of %d values differ\n", num_blocks, num_differ, num_values);
     EXPECT_EQ(0, num_differ);
+}
+
+// The reference's index of functions is what md_vial_doc says of every name, character for character: a built-in's
+// parameters and its line are declared once (src/vial/builtins.c), a prelude def's are its header and docstring, and
+// the index is written from them. VIAL_REFERENCE_UPDATE=1 writes it anew into the reference.
+#define VIAL_INDEX_BEGIN "<!-- vial:index:begin, generated from src/vial/builtins.c and src/vial/prelude.vial: VIAL_REFERENCE_UPDATE=1 md_unittest --filter=vial_spec.index_matches -->\n"
+#define VIAL_INDEX_END   "<!-- vial:index:end -->"
+
+UTEST_F(vial_spec, index_matches) {
+    md_allocator_i* alloc = utest_fixture->alloc;
+    const md_str_t text = utest_fixture->text;
+    const md_str_t want = md_vial__reference_index(alloc);
+    ASSERT_GT(want.len, 4000u);
+    const char* b = strstr(text.ptr, VIAL_INDEX_BEGIN);
+    const char* e = b ? strstr(b, VIAL_INDEX_END) : NULL;
+    ASSERT_TRUE(b != NULL && e != NULL);
+    b += strlen(VIAL_INDEX_BEGIN);
+    const md_str_t have = md_str_trim((md_str_t){b, (size_t)(e - b)});
+    const bool same = md_str_eq(have, md_str_trim(want));
+    if (!same && getenv("VIAL_REFERENCE_UPDATE")) {
+        FILE* f = fopen(VIAL_REFERENCE_PATH, "wb");
+        ASSERT_TRUE(f != NULL);
+        fwrite(text.ptr, 1, (size_t)(b - text.ptr), f);
+        fwrite("\n", 1, 1, f);
+        fwrite(want.ptr, 1, want.len, f);
+        fwrite("\n", 1, 1, f);
+        fwrite(e, 1, utest_fixture->guide_at - 1 - (size_t)(e - text.ptr), f);    // the reference alone: the guide follows it in text
+        fclose(f);
+        printf("docs/vial_reference.md: the index of functions written anew\n");
+        return;
+    }
+    if (!same) {
+        size_t k = 0;
+        const md_str_t w = md_str_trim(want);
+        while (k < have.len && k < w.len && have.ptr[k] == w.ptr[k]) ++k;
+        size_t ls = k;
+        while (ls > 0 && w.ptr[ls - 1] != '\n') --ls;
+        size_t le = k;
+        while (le < w.len && w.ptr[le] != '\n') ++le;
+        printf("the reference's index of functions is not what md_vial_doc says; it first differs at:\n  %.*s\n"
+               "write it anew with VIAL_REFERENCE_UPDATE=1 md_unittest --filter=vial_spec.index_matches\n", (int)(le - ls), w.ptr + ls);
+    }
+    EXPECT_TRUE(same);
+}
+
+// Every function a script calls says what it is: its forms, what it gives and a line; and what an editor asks of a name
+UTEST(vial_spec, doc) {
+    md_str_t names[512];
+    const size_t n = md_vial_doc_names(names, 512);
+    ASSERT_GT(n, 120u);
+    ASSERT_LT(n, 512u);
+    for (size_t i = 0; i < n; ++i) {
+        md_vial_doc_t d;
+        const bool ok = md_vial_doc(names[i], &d);
+        EXPECT_TRUE(ok);
+        if (!ok || !d.doc.len || !d.group.len) printf("`%.*s` says nothing of itself\n", (int)names[i].len, names[i].ptr);
+        EXPECT_GT(d.doc.len, 0u);
+        EXPECT_GT(d.group.len, 0u);
+    }
+    md_vial_doc_t d;
+    ASSERT_TRUE(md_vial_doc(MD_STR_LIT("within"), &d));
+    EXPECT_STREQ("within(r, of)", d.forms[0]);
+    EXPECT_STREQ("", d.forms[1]);
+    EXPECT_TRUE(md_str_eq(d.result, MD_STR_LIT("set, frame")));
+    ASSERT_TRUE(md_vial_doc(MD_STR_LIT("angle"), &d));
+    EXPECT_STREQ("angle(a: point, b: point, c: point)", d.forms[0]);
+    EXPECT_STREQ("angle(points)", d.forms[1]);
+    ASSERT_TRUE(md_vial_doc(MD_STR_LIT("com"), &d));
+    EXPECT_STREQ("com(s: points, weights='mass')", d.forms[0]);
+    ASSERT_TRUE(md_vial_doc(MD_STR_LIT("gyration"), &d));     // the prelude's: its header, and its docstring
+    EXPECT_STREQ("gyration(p: points, weights='mass')", d.forms[0]);
+    EXPECT_TRUE(md_str_eq(d.doc, MD_STR_LIT("The radius of gyration of a group of points, by mass unless weights= says otherwise.")));
+    EXPECT_TRUE(md_str_eq(d.group, MD_STR_LIT("Prelude")));
+    ASSERT_TRUE(md_vial_doc(MD_STR_LIT("residue"), &d));
+    EXPECT_STREQ("residue(name=, kind=, chain=, id=, scope=, role=, gap=, resolved=, ss=)", d.forms[0]);
+    EXPECT_FALSE(md_vial_doc(MD_STR_LIT("_between"), &d));
+    EXPECT_FALSE(md_vial_doc(MD_STR_LIT("no_such_name"), &d));
+    // At a place in a script: the built-in a name reads, a def of the script's own, and nothing for a name it binds
+    md_allocator_i* alloc = md_arena_allocator_create(md_get_heap_allocator(), MD_MEGABYTES(4));
+    const char* src = "def twice(v, k=2):\n    \"\"\"v, k times.\"\"\"\n    return v * k\nca = particle(name='CA')\nd = distance(ca[0], ca[1])\nt = twice(d)\n";
+    md_vial_program_t* prog = md_vial_compile(md_str_from_cstr(src), NULL, alloc);
+    ASSERT_TRUE(prog != NULL);
+    ASSERT_TRUE(md_vial_doc_at(prog, (uint32_t)(strstr(src, "distance(") - src) + 2, &d));
+    EXPECT_STREQ("distance(a, b=None, between=None)", d.forms[0]);
+    ASSERT_TRUE(md_vial_doc_at(prog, (uint32_t)(strstr(src, "twice(d)") - src) + 1, &d));
+    EXPECT_STREQ("twice(v, k=2)", d.forms[0]);
+    EXPECT_TRUE(md_str_eq(d.doc, MD_STR_LIT("v, k times.")));
+    EXPECT_FALSE(md_vial_doc_at(prog, (uint32_t)(strstr(src, "ca[0]") - src), &d));
+    md_vial_program_free(prog);
+    md_arena_allocator_destroy(alloc);
 }
