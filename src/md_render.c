@@ -2552,9 +2552,9 @@ static bool ensure_vis(md_gpu_stream_t s, md_render_view_t v, const md_render_fr
 
 static bool ensure_lists(md_gpu_stream_t s, md_render_view_t v, const uint64_t work[HW_KINDS], uint64_t blocks_all, uint64_t blocks, bool compute,
                          const uint64_t trw[3], uint32_t kbuf_k) {
-    const uint64_t tot = work[0] + work[1] + work[3];
+    const uint64_t tot = work[0] + work[1] + work[2] + work[3];
     /* Cluster entries are 8 bytes, element entries 4 (a global work index).
-       Triangles and spline parts are never small; polygons can be */
+       Triangles are never small */
     const uint64_t tiles = (uint64_t)((v->width + 7u) / 8u) * ((v->height + 7u) / 8u);
     /* the cull's entries: blocks, phase 1's and phase 2's retests of the same */
     const uint64_t worst[L_COUNT] = { 2u * blocks_all, blocks_all, work[0], work[1], work[0], work[1], tot, work[2], work[2], work[3], work[3], work[2], 16u * work[2],
@@ -3339,7 +3339,7 @@ static bool view_draw(md_gpu_stream_t s, md_render_view_t v, const md_render_fra
         gv.hiz_h           = v->hiz_h;
         gv.hiz_levels      = v->hiz_levels;
         gv.occlusion       = occlusion ? 1u : 0u;
-        gv.compute_raster  = compute ? 1u : 0u;
+        gv.compute_raster  = compute ? 1u | ((v->dbg_options & MD_RENDER_DEBUG_NO_SPLINE_TUBES) ? 2u : 0u) : 0u;
         gv.small_px        = md_render_debug_small_px(v);
         gv.jitter_px       = fabsf(jx) > fabsf(jy) ? fabsf(jx) : fabsf(jy);
         gv.spl_stride_px   = g_spl_stride_px;

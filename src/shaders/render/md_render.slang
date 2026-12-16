@@ -45,7 +45,7 @@ struct ViewData {
     uint   hiz_h;
     uint   hiz_levels;
     uint   occlusion;           // cull against the pyramid (phase 1 of this raster built it: phase 2's tests)
-    uint   compute_raster;      // rasterise small primitives in compute
+    uint   compute_raster;      // rasterise small primitives in compute; bit 1: spline parts not (MD_RENDER_DEBUG_NO_SPLINE_TUBES)
     float  small_px;            // up to this many pixels across counts as small
     uint   total_clusters;      // clusters over all batches (refit)
     uint   total_cluster_work;  // clusters times instances (cluster cull)
@@ -2674,6 +2674,17 @@ Geo element_geo_k<let K : int>(ViewData v, Batch b, uint inst, uint e, bool fade
 // A spline part's bounds: a capsule around it (the box proxy's), as
 // element_geo's for capsules
 Geo spline_geo(ViewData v, Batch b, uint inst, uint e, bool fade) {
+    SplinePart sp;
+    return spline_geo_part(v, b, inst, e, fade, sp);
+}
+
+// The round tube a part small on screen is drawn as (the compute raster's): a capsule along its chord, the curve's
+// ends at u0 and u1 (its neighbours' the same: the tube is continuous), its radius the profile's half extent (half
+// width and radius: a tube's own radius), so that it covers the stadium seen from any side. A coarser form loses
+// none of the finer one's volume (more, edge on): no hole where it takes over, and it occludes as much
+float spline_tube_radius(SplinePart sp) { return max(sp.r0, sp.r1) + max(sp.a0, sp.a1); }
+
+Geo spline_geo_part(ViewData v, Batch b, uint inst, uint e, bool fade, out SplinePart sp) {
     Geo g;
     g.ok    = false;
     g.faded = false;
@@ -2689,8 +2700,9 @@ Geo spline_geo(ViewData v, Batch b, uint inst, uint e, bool fade) {
     uint ai = attr_of(b, ie & SPLINE_POINT);
     if (!attr_visible(b, ai)) return g;
     g.st = attr_state(b, ai);
+    sp.ok = false;
     if ((ie & (SPLINE_FIRST | SPLINE_LAST)) == (SPLINE_FIRST | SPLINE_LAST)) return g;   // alone
-    SplinePart sp = spline_part(v, b, inst, e, fade);
+    sp = spline_part(v, b, inst, e, fade);
     if (fade && (b.flags & F_FADE) != 0u) {
         float2 t = fade_ts(b, -sp.p2.z);
         g.faded = ((b.flags & F_FADE_SHRINK) != 0u && fade_size(t) <= 0.0) || ((b.flags & F_FADE_THIN) != 0u && !fade_keeps(t, ai));
@@ -4865,8 +4877,9 @@ void element_pass<let SPL : int>(BatchData* batches, ViewData v, Lists L, uint p
         } else if (SPL == 0 && !state_only && phase == 2u && v.occlusion != 0u && ext > v.occl_min_px && hiz_occluded(v, MD_ARGS.hiz, bd)) {
             out = OUT_OCCLUDED;
         } else {
-            // a polygon small on screen too (raster_small's poly_hit): spline parts stay in hardware
-            out = ((SPL == 0 || g.kind == 3u) && v.compute_raster != 0u && !bd.near_clip && ext <= v.small_px && !hw_only) ? OUT_SMALL : OUT_HW;
+            // the heavy kinds too: a polygon (raster_small's poly_hit), a spline part as its round tube (spline_tube_radius)
+            bool tube = g.kind != 2u || (v.compute_raster & 2u) == 0u;
+            out = (v.compute_raster != 0u && tube && !bd.near_clip && ext <= v.small_px && !hw_only) ? OUT_SMALL : OUT_HW;
         }
         // a joint drawn by its sticks' round ends is not drawn (the state lists keep it): its sticks' pixels there,
         // in either raster, take its id (capsule_fs, raster_small)
@@ -4897,7 +4910,7 @@ void element_pass<let SPL : int>(BatchData* batches, ViewData v, Lists L, uint p
         uint ihx = wave_append(L.counters + (phase == 2u ? C_HWSX2 : C_HWSX1), over);
         if (over) L.hw2x[L.at(L_HW2X, basex + ihx)] = ent;
         else if (out == OUT_HW) { if (poly) L.hw3[L.at(L_HW3, base3 + ih3)] = ent; else L.hw2[L.at(L_HW2, base2 + ih2)] = ent; }
-        // the small polygons: the compute raster's list, with the light kinds' small ones
+        // the small ones: the compute raster's list, with the light kinds' small ones
         uint sm_base = phase == 2u ? L.counters[C_SMALL1] : 0u;
         uint ism = wave_append(L.counters + (phase == 2u ? C_SMALL2 : C_SMALL1), out == OUT_SMALL);
         if (out == OUT_SMALL) L.small[L.at(L_SMALL, sm_base + ism)] = ent;
@@ -5270,7 +5283,8 @@ groupshared float  gs_dn[64];       // the depth of its nearest point (Bounds.dn
 // the top two): an index into the small list, or (bit 29) a block of
 // raster_clusters' list << 6 | the element's lane in it (merge_fs)
 static const uint SMALL_BLOCK = 1u << 29;
-static const float SMALL_POLY = 8.0;    // small_prepare's kind word for a polygon (a capsule's are below 8)
+static const float SMALL_POLY = 8.0;
+static const float SMALL_NORMAL = 4.0;  // the normal the merge writes (its x): outside oct_encode's [-1, 1], the compute raster's pixel    // small_prepare's kind word for a polygon (a capsule's are below 8)
 uint small_name_block(uint block, uint lane) { return SMALL_BLOCK | (block << 6) | lane; }
 
 // One primitive of the group, its pixels' share made ready: its shape in
@@ -5290,7 +5304,7 @@ uint small_prepare(ViewData v, Batch b, Geo g, Bounds bd, uint e, uint name, int
     box = uint4(uint(p0.x), uint(p0.y), w, name);
     // a joint capsule's ends at its points (joint_ends): its pixels on their balls are the joints'
     uint jf = 0u;
-    if (g.kind == 1u && b.joint_slot != 0u) {
+    if (g.kind == 1u && b.kind == KIND_CAPSULES && b.joint_slot != 0u) {
         uint2  pp = capsule_pair(b, e);
         float3 l0 = load_pos(b, pp.x), l1 = load_pos(b, pp.y);
         bool   split;
@@ -5454,7 +5468,16 @@ void raster_small(uint3 tid : SV_DispatchThreadID, uint gi : SV_GroupIndex) {
         if (i < n) {
             Elem  el = decode_work(a.batches, v.batch_count, small[idx]);
             Batch b  = batch_inst(a.batches, el.slot, el.inst);
-            Geo   g  = b.kind == KIND_POLYGONS ? poly_geo(v, b, el.inst, el.e, fade_again(b, 0u)) : element_geo(v, b, el.inst, el.e, fade_again(b, 0u));   // the visibility list
+            Geo   g;
+            if (b.kind == KIND_SPLINES) {           // its round tube: a capsule (spline_tube_radius), its rectangle the tube's
+                SplinePart sp;
+                g = spline_geo_part(v, b, el.inst, el.e, fade_again(b, 0u), sp);
+                g.kind = 1u;
+                g.r    = spline_tube_radius(sp);
+                g.ok   = g.ok && g.r > 0.0;
+            } else {
+                g = b.kind == KIND_POLYGONS ? poly_geo(v, b, el.inst, el.e, fade_again(b, 0u)) : element_geo(v, b, el.inst, el.e, fade_again(b, 0u));   // the visibility list
+            }
             if (g.ok) {
                 Bounds bd = geo_bounds(v, g);
                 cnt = small_prepare(v, b, g, bd, el.e, idx, W, H, ga, gb, box);
@@ -5632,7 +5655,7 @@ MergeOut merge_fs(FullV i) {
     if (val == 0ull) discard;
     *pv = 0ull;     // taken: the buffer is zero for the next raster without a clear
     MergeOut o;
-    o.n      = float2(0.0);
+    o.n      = float2(SMALL_NORMAL);    // the compute raster's: no oct-encoded normal (the resolves write theirs)
     o.color  = float4(0.0);
     o.motion = float2(0.0);
     o.depth  = asfloat(uint(val >> 32));
@@ -7181,10 +7204,12 @@ uint resolve_body<let SPL : int>(uint3 tid) {
     }
     uint kind = a.batches[(idv.y >> 20) - 1u].kind & ~KIND_FLAGS;
     // a raster's frame: polygons the raster shaded (polygon_fs) need no resolve; the compute raster's (colour alpha
-    // 0) do, with their hit and normal (resolve_poly; Args.py: a raster's frame)
-    bool rastered = SPL == 3 ? a.py != 0u : a.mode == 0u;
+    // 0) do, with their hit and normal (resolve_poly; Args.py: a raster's frame). So do the compute raster's spline
+    // parts (the merge's normal), with their tube's normal (resolve_heavy)
+    bool rastered = SPL >= 2 ? a.py != 0u : a.mode == 0u;
     bool cr_poly  = rastered && kind == KIND_POLYGONS && a.shaded.Load(int3(px, 0)).a <= 0.0;
     if ((SPL == 0 || SPL == 3) && rastered && kind == KIND_POLYGONS && !cr_poly) return 0u;
+    bool cr_spl   = SPL == 2 && rastered && kind == KIND_SPLINES && a.normal[px].x > 0.5 * SMALL_NORMAL;
     if (SPL == 0 && heavy_kind(kind)) return kind == KIND_SPLINES ? 1u : kind == KIND_POLYGONS ? 2u : 0u;
     // a raster's frame: spheres and capsules the raster shaded (forward),
     // all but the compute raster's, which leaves the colour's alpha 0
@@ -7197,8 +7222,14 @@ uint resolve_body<let SPL : int>(uint3 tid) {
     Batch  b   = batch_inst(a.batches, h.batch, h.instance);
     float4 col = finish_color(h.color.rgb, color_desat(b, h.element), b.tint, b.unlit != 0u);
     float3 nv  = h.n_view;
+    if (cr_spl) {           // its tube's (raster_small's): from the nearest point of its chord
+        SplinePart sp = spline_part(v, b, h.instance, h.element, true);
+        float3 c0 = spline_centre(sp, sp.u0), ab = spline_centre(sp, sp.u1) - c0;
+        float3 q  = h.p_view - (c0 + ab * saturate(dot(h.p_view - c0, ab) / max(dot(ab, ab), 1e-30)));
+        nv = dot(q, q) > 0.0 ? normalize(q) : float3(0.0, 0.0, 1.0);
+    }
     a.color[px]  = col;
-    if (SPL == 0 || cr_poly) a.normal[px] = oct_encode(nv);   // the heavy kinds': the raster's (VisOut), the compute raster's polygons aside
+    if (SPL == 0 || cr_poly || cr_spl) a.normal[px] = oct_encode(nv);   // the heavy kinds': the raster's (VisOut), the compute raster's aside
 
     float4 cur  = mul4(M(v, proj_cur),  mul4(M(v, view),      float4(h.p_world, 1.0)));
     float4 prev = mul4(M(v, proj_prev), mul4(M(v, view_prev), float4(h.p_world_prev, 1.0)));

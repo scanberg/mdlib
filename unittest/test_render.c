@@ -696,14 +696,14 @@ UTEST(render, spline_straight_parts) {
     EXPECT_GT(judged, (int)(W * H * 8 / 10));
     printf("    %d parts drawn (one hidden), %d pixels judged\n", np, judged);
 
-    /* the same with the compute raster asked for every part: spline parts
-       have none (their code would cost spheres and capsules registers), so
-       the same ids and depths to the bit, all from the hardware raster */
+    /* the same with the compute raster asked for every part but the spline parts' round tubes left out
+       (MD_RENDER_DEBUG_NO_SPLINE_TUBES; spline_tubes_small_in_the_compute_raster has them): the same ids and depths to
+       the bit, all from the hardware raster */
     md_render_view_t hw = md_render_view_create(fx.r, "hardware only");
     md_render_frame_t fh = f;
     md_render_debug_view(hw, MD_RENDER_DEBUG_NO_COMPUTE_RASTER, 0.0f);
     ASSERT_TRUE(md_render_view_draw(fx.gfx, hw, &fh, NULL));
-    md_render_debug_view(fx.view, 0, 1000.0f);
+    md_render_debug_view(fx.view, MD_RENDER_DEBUG_NO_SPLINE_TUBES, 1000.0f);
     ASSERT_TRUE(md_render_view_draw(fx.gfx, fx.view, &f, NULL));
     md_gpu_stream_sync(fx.gfx);
     md_render_stats_t st;
@@ -992,6 +992,84 @@ static void sweep_check_pixels(const cam_t* c, uint32_t W, uint32_t H, const swe
    in depth so its clusters take different strides along it: the parts where
    they change must meet as in the reference, and culling must find the same
    parts. The subsampling drops parts (the faded count) and draws fewer. */
+/* Spline parts small on screen go to the compute raster as their round tubes (spline_tube_radius): a capsule along
+   each part's chord. Of a straight tube (no profile) that is the sweep itself, so against the hardware raster's parts
+   the same pixels, depths within rounding, the same parts but at their seams, and normals (the resolve's, from the
+   tube: none left as the merge's) within a degree */
+UTEST(render, spline_tubes_small_in_the_compute_raster) {
+    fix_t fx;
+    if (!f_open(&fx)) UTEST_SKIP(f_skip_reason());
+    md_render_debug_spline_stride(0.0f);
+    const uint32_t W = 160, H = 120;
+    cam_t c = { .tan_half = 0.45f, .aspect = (float)W / H, .n = 0.1f };
+    enum { CH = 6, PER = 18, N = CH * PER };
+    float pos[N * 3];
+    uint32_t index[N];
+    for (int ch = 0; ch < CH; ++ch) {
+        for (int k = 0; k < PER; ++k) {
+            const int i = ch * PER + k;
+            pos[3 * i + 0] = -5.0f + 0.6f * k;
+            pos[3 * i + 1] = -3.0f + 1.1f * ch + 0.05f * k;
+            pos[3 * i + 2] = -12.0f - 0.3f * ch + 0.1f * k;
+            index[i] = (uint32_t)i | (k == 0 ? MD_RENDER_SPLINE_FIRST : 0u) | (k == PER - 1 ? MD_RENDER_SPLINE_LAST : 0u);
+        }
+    }
+    md_render_batch_t b = {0};
+    b.key = 36; b.kind = MD_RENDER_SPLINES; b.count = N; b.points.count = N;
+    b.points.position = f_buf(&fx, pos, sizeof(pos));
+    b.index = f_buf(&fx, index, sizeof(index));
+    b.style.splines.radius = 0.25f;
+    md_render_frame_t f = frame_of(W, H, make_camera(&c), &b, 1);
+    md_render_view_t hw = md_render_view_create(fx.r, "hardware only");
+    md_render_debug_view(hw, MD_RENDER_DEBUG_NO_COMPUTE_RASTER, 0.0f);
+    md_render_debug_view(fx.view, 0, 1000.0f);         /* every part small */
+    for (int r = 0; r < 2; ++r) {
+        f.content[MD_RENDER_CONTENT_GEOMETRY]++;
+        ASSERT_TRUE(md_render_view_draw(fx.gfx, hw, &f, NULL));
+        ASSERT_TRUE(md_render_view_draw(fx.gfx, fx.view, &f, NULL));
+        md_gpu_stream_sync(fx.gfx);
+    }
+    md_render_stats_t st;
+    ASSERT_TRUE(md_render_view_stats(fx.view, &st));
+    EXPECT_EQ(0u, st.hardware[0] + st.hardware[1]);
+    EXPECT_EQ((uint32_t)N, st.compute[0] + st.compute[1]);            /* a part each point, half parts at the ends */
+    uint32_t* ia = malloc(W * H * 8); uint32_t* ib = malloc(W * H * 8);
+    float* da = malloc(W * H * 4); float* db = malloc(W * H * 4);
+    uint32_t* na = malloc(W * H * 4); uint32_t* nb = malloc(W * H * 4);
+    ASSERT_TRUE(f_read(&fx, md_render_view_targets(fx.view).id, ia, W * H * 8) && f_read(&fx, md_render_view_targets(hw).id, ib, W * H * 8) &&
+                f_read(&fx, md_render_view_targets(fx.view).depth, da, W * H * 4) && f_read(&fx, md_render_view_targets(hw).depth, db, W * H * 4) &&
+                f_read(&fx, md_render_view_targets(fx.view).normal, na, W * H * 4) && f_read(&fx, md_render_view_targets(hw).normal, nb, W * H * 4));
+    int covered = 0, edge = 0, depth_off = 0, ties = 0, normal_off = 0;
+    double worst_n = 0;
+    for (uint32_t i = 0; i < W * H; ++i) {
+        const bool ca = da[i] > 0.0f, cb = db[i] > 0.0f;
+        covered += cb;
+        if (ca != cb) { edge++; continue; }
+        if (!cb) continue;
+        if (fabsf(da[i] - db[i]) > 1e-4f * db[i]) {
+            if (depth_off < 6) printf("    pixel (%u, %u): depth %.9g vs %.9g\n", i % W, i / W, da[i], db[i]);
+            depth_off++;
+        }
+        if (ia[2 * i] != ib[2 * i] || ia[2 * i + 1] != ib[2 * i + 1]) ties++;
+        double n0[3], n1[3];
+        oct_decode(na[i], n0); oct_decode(nb[i], n1);
+        const double cs = dot3(n0, n1), deg = acos(cs > 1 ? 1 : cs < -1 ? -1 : cs) * 180.0 / 3.14159265358979;
+        if (deg > worst_n) worst_n = deg;
+        normal_off += deg > 1.0;
+    }
+    printf("    %d px covered: %d at an edge in one only, %d depths off, %d ties, normals at most %.3f degrees apart (%d past 1)\n",
+           covered, edge, depth_off, ties, worst_n, normal_off);
+    EXPECT_GT(covered, (int)(W * H / 20));
+    EXPECT_LT(edge, 1 + covered / 50);
+    EXPECT_EQ(0, depth_off);
+    EXPECT_LT(ties, 1 + covered / 20);
+    EXPECT_LT(normal_off, 1 + covered / 100);
+    free(ia); free(ib); free(da); free(db); free(na); free(nb);
+    md_render_debug_spline_stride(-1.0f);
+    md_render_view_destroy(fx.gfx, hw);
+    f_close(&fx);
+}
+
 UTEST(render, spline_subsampling_culling_changes_nothing) {
     fix_t fx;
     if (!f_open(&fx)) UTEST_SKIP(f_skip_reason());
@@ -1033,6 +1111,7 @@ UTEST(render, spline_subsampling_culling_changes_nothing) {
        there may differ at equal depths, depths nowhere. */
     md_render_view_t ref = md_render_view_create(fx.r, "reference, subsampled");
     md_render_debug_view(ref, MD_RENDER_DEBUG_NO_OCCLUSION | MD_RENDER_DEBUG_NO_COMPUTE_RASTER, 0.0f);
+    md_render_debug_view(fx.view, MD_RENDER_DEBUG_NO_SPLINE_TUBES, 0.0f);     /* the sweep's parts, small on screen as they are */
     md_render_frame_t fr = frame_of(W, H, make_camera(&c), &b, 1);
     md_render_frame_t f  = frame_of(W, H, make_camera(&c), &b, 1);
     md_render_camera_t moved = make_camera(&c);
@@ -1119,6 +1198,7 @@ UTEST(render, spline_subsampling_blends) {
     b.style.splines.axis    = f_buf(&fx, axis, N * 16);
     b.style.splines.profile = f_buf(&fx, profile, N * 16);
     free(pos); free(axis); free(profile); free(index);
+    md_render_debug_view(fx.view, MD_RENDER_DEBUG_NO_SPLINE_TUBES, 0.0f);     /* the sweep's parts at every stride */
     md_render_frame_t f = frame_of(W, H, make_camera(&c), &b, 1);
     float* d0 = malloc(W * H * 4);
     float* d1 = malloc(W * H * 4);
@@ -1198,6 +1278,8 @@ UTEST(render, spline_parts_past_the_records_drawn) {
     free(pos); free(axis); free(profile); free(index);
     md_render_debug_spline_stride(0.0f);
     md_render_view_t ref = md_render_view_create(fx.r, "reference, every record");
+    md_render_debug_view(ref, MD_RENDER_DEBUG_NO_SPLINE_TUBES, 0.0f);         /* every part in the hardware raster, small or not */
+    md_render_debug_view(fx.view, MD_RENDER_DEBUG_NO_SPLINE_TUBES, 0.0f);
     md_render_frame_t f = frame_of(W, H, make_camera(&c), &b, 1);
     for (int r = 0; r < 3; ++r) {                       /* its counts back: its lists as they ask */
         f.content[MD_RENDER_CONTENT_GEOMETRY]++;
@@ -1374,11 +1456,11 @@ UTEST(render, spline_curves_match_the_sweep) {
     EXPECT_GT(covered, (int)(W * H / 8));
     EXPECT_GT(judged_parts, covered / 2);
 
-    /* the compute raster asked for: spline parts stay with the hardware
-       raster, the same ids and depths to the bit */
+    /* the compute raster asked for, its round tubes left out: spline parts stay with the hardware raster, the same ids
+       and depths to the bit */
     md_render_view_t cr = md_render_view_create(fx.r, "compute raster");
     md_render_frame_t fc = f;
-    md_render_debug_view(cr, 0, 1000.0f);
+    md_render_debug_view(cr, MD_RENDER_DEBUG_NO_SPLINE_TUBES, 1000.0f);
     ASSERT_TRUE(md_render_view_draw(fx.gfx, cr, &fc, NULL));
     md_gpu_stream_sync(fx.gfx);
     md_render_stats_t st;
@@ -1488,6 +1570,7 @@ UTEST(render, spline_curves_match_the_sweep) {
     f.content[MD_RENDER_CONTENT_GEOMETRY]++;
     ASSERT_TRUE(md_render_view_draw(fx.gfx, fx.view, &f, NULL));
     cr = md_render_view_create(fx.r, "compute raster");
+    md_render_debug_view(cr, MD_RENDER_DEBUG_NO_SPLINE_TUBES, 1000.0f);     /* (its round tubes left out, as above) */
     ASSERT_TRUE(md_render_view_draw(fx.gfx, cr, &fc, NULL));
     md_gpu_stream_sync(fx.gfx);
     int cov3 = 0;
