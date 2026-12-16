@@ -413,6 +413,8 @@ typedef struct md_gpu_device_info_t {
     bool     fragment_stores;            /* fragment stages write device memory and take
                                             atomics on it (Vulkan's
                                             fragmentStoresAndAtomics; Metal: always) */
+    bool     fragment_primitive_id;      /* SV_PrimitiveID in fragment stages. Vulkan: geometryShader;
+                                            Metal: Apple7, Mac2 */
     bool     timestamps;                 /* md_gpu_sync_gpu_seconds measures work on
                                             COMPUTE streams                          */
     bool     debug_memory;               /* md_gpu_device_desc_t.debug_memory, or

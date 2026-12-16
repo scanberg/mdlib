@@ -28,6 +28,7 @@ enum {
     MD_RENDER_DEBUG_NO_OCCLUSION     = 1u << 0,
     MD_RENDER_DEBUG_NO_COMPUTE_RASTER = 1u << 1,
     MD_RENDER_DEBUG_KBUFFER_SPLIT    = 1u << 2,
+    MD_RENDER_DEBUG_TRIANGLES_UNSHARED = 1u << 3,   /* three vertices a triangle, as without SV_PrimitiveID in fragments */
 };
 void md_render_debug_view(md_render_view_t view, uint32_t options, float small_pixels);
 /* The compute raster's boundary the view uses: small_pixels, or the device's default */

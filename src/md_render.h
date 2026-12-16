@@ -1114,6 +1114,9 @@ typedef struct md_render_stats_t {
     uint32_t clusters;             /* clusters x instances                          */
     uint32_t clusters_expanded[2]; /* whose elements were tested: phase 1, phase 2  */
     uint32_t clusters_occluded;    /* after both phases                             */
+    uint32_t triangle_vertices;    /* the vertices the triangles drawn (opaque and transparent) share,
+                                      as near as their order lets them; 0 where they do not (a
+                                      device without SV_PrimitiveID in fragments)     */
     bool     refitted;             /* the cluster bounds were refitted              */
     uint32_t raster;               /* which raster of the view these are from (1..) */
     uint64_t dropped;              /* list entries past what the lists held (lost; the

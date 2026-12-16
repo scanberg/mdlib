@@ -3317,8 +3317,8 @@ UTEST(render, mesh_lod_matches_its_mesh) {
 }
 
 /* Moving through the levels, the visible set and both phases draw what no culling draws: a cluster leaves the cut and
-   enters it from raster to raster, its parts and what replaces them each in the set or not. Refused: levels without
-   their clusters */
+   enters it from raster to raster, its parts and what replaces them each in the set or not. The triangles sharing
+   their vertices, against three each. Refused: levels without their clusters */
 UTEST(render, mesh_lod_culling_changes_nothing) {
     fix_t fx;
     if (!f_open(&fx)) UTEST_SKIP(f_skip_reason());
@@ -3327,8 +3327,9 @@ UTEST(render, mesh_lod_culling_changes_nothing) {
     lod_scene_t s;
     ASSERT_TRUE(lod_scene(&fx, &s, 192, 96));
     md_render_view_t ref = md_render_view_create(fx.r, "no culling");
-    md_render_debug_view(ref, MD_RENDER_DEBUG_NO_OCCLUSION | MD_RENDER_DEBUG_NO_COMPUTE_RASTER, 0.0f);
+    md_render_debug_view(ref, MD_RENDER_DEBUG_NO_OCCLUSION | MD_RENDER_DEBUG_NO_COMPUTE_RASTER | MD_RENDER_DEBUG_TRIANGLES_UNSHARED, 0.0f);
     uint32_t occl = 0;
+    uint64_t verts = 0, tris = 0;
     for (int k = 0; k < 10; ++k) {
         md_render_camera_t cam = make_camera(&c);
         const double a = 0.25 * k, dist = 6.0 * pow(1.25, k);
@@ -3338,13 +3339,20 @@ UTEST(render, mesh_lod_culling_changes_nothing) {
         md_render_stats_t st;
         ASSERT_TRUE(raster_stats(&fx, fx.view, &f, &st));
         EXPECT_EQ(st.elements, (uint64_t)st.hidden + st.outside + st.faded + st.occluded + st.hardware[0] + st.hardware[1]);
-        occl += st.occluded;
-        ASSERT_TRUE(md_render_view_draw(fx.gfx, ref, &f, NULL));
+        occl  += st.occluded;
+        verts += st.triangle_vertices;
+        tris  += st.hardware[0] + st.hardware[1];
+        ASSERT_TRUE(raster_stats(&fx, ref, &f, &st));
+        EXPECT_EQ(0u, st.triangle_vertices);
         int covered = 0;
         EXPECT_EQ(0, compare_views(&fx, fx.view, ref, W, H, &covered));
         EXPECT_GT(covered, 100);
     }
     EXPECT_GT(occl, 0u);
+    if (verts) {                            /* shared, where the device has SV_PrimitiveID: 3 a triangle without */
+        printf("    %.2f vertices a triangle\n", (double)verts / (double)tris);
+        EXPECT_LT(verts, 2 * tris);
+    }
     md_render_batch_t x = s.b[1];
     x.cluster_offset = 0;
     md_render_frame_t fr = frame_of(W, H, make_camera(&c), &x, 1);

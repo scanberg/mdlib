@@ -570,6 +570,8 @@ struct ListsData {
     uint      res_budget;       // its budget: elements (an instance its batch's count)
     uint*     res;              // its header, histogram, candidates, chosen (null: none)
     uint*     field;            // PROTOTYPE: the aggregates' density field (field_*), in place of their splats (null: none)
+    uint*     tri_index;        // hw4's triangles as an index buffer (triangles_index), 3 each, then past its spare entry tr4's
+    uint2*    tri_id;           // and their visibility ids, what SV_PrimitiveID looks up
 };
 
 // The lists as the kernels take them: their record's address, each field read
@@ -635,6 +637,8 @@ struct Lists {
     property uint   res_budget { get { return p->res_budget; } }
     property uint*  field { get { return p->field; } }
     property uint*  res { get { return p->res; } }
+    property uint*  tri_index { get { return p->tri_index; } }
+    property uint2* tri_id { get { return p->tri_id; } }
     uint cap(uint i) { return p->caps[i]; }
     // the index an append writes at: its own, or past the list's end its spare entry
     uint at(uint i, uint k) { return min(k, p->caps[i]); }
@@ -727,6 +731,9 @@ static const uint C_CRC2       = 887;  // and phase 2
 static const uint C_CRT1       = 896;  // blocks of clusters of at most 8 spheres (Lists.crt), phase 1
 static const uint C_CRT2       = 897;  // and phase 2
 static const uint C_GRID_CRT   = 900;  // raster_clusters_tiny's grid [phase - 1], 4 words apart: 900, 904
+static const uint C_TRIV       = 908;  // the vertices triangles_index left of the triangles' corners
+static const uint C_ICMDT      = 912;  // md_gpu_draw_indexed_cmd_t over tri_index: phase 1, phase 2, the transparent ones: 912..926
+static const uint C_GRID_TRI   = 928;  // triangles_index' grids, likewise, 4 words apart: 928, 932, 936
 static const uint C_GRID_CRC   = 888;  // raster_clusters_capsules' grid [phase - 1], 4 words apart: 888, 892
 
 // One argument struct for every entry point (md_gpu shares one root between a
@@ -6356,6 +6363,8 @@ void cull_heavy(uint3 tid : SV_DispatchThreadID, uint3 gid : SV_GroupID, uint gi
 void put_draw(uint* p, uint verts, uint2 n)  { p[0] = verts; p[1] = n.x; p[2] = 0u; p[3] = n.y; }
 void put_idraw(uint* p, uint idx, uint2 n)   { p[0] = idx; p[1] = n.x; p[2] = 0u; p[3] = 0u; p[4] = n.y; }
 void put_grid(uint* p, uint n)               { p[0] = min(n, 65535u); p[1] = 1u; p[2] = 1u; }
+// ... n.x triangles of an index buffer, from triangle n.y on
+void put_tris(uint* p, uint2 n)              { p[0] = 3u * n.x; p[1] = 1u; p[2] = 3u * n.y; p[3] = 0u; p[4] = 0u; }
 
 // The indirect commands and grids made of the counts. One thread.
 //   11: after the phase 1 cluster cull: element grid, the set's size (C_VSET)
@@ -6422,6 +6431,13 @@ void finalize(uint3 tid : SV_DispatchThreadID) {
     put_draw (c + C_TRCMD,       4u, uint2(min(c[C_TR], L.cap(L_TR0)), 0u));
     put_idraw(c + C_TRCMD + 4u,  6u, uint2(min(c[C_TR + 1u], L.cap(L_TR1)), 0u));
     put_draw (c + C_TRCMD + 12u, 3u, uint2(min(c[C_TR + 2u], L.cap(L_TR4)), 0u));
+    // the triangles again, over tri_index
+    uint2 ht = held(c[C_HWT1], c[C_HWT2], L.cap(L_HW4), phase);
+    uint  tt = min(c[C_TR + 2u], L.cap(L_TR4));
+    put_tris(c + C_ICMDT + p5,  ht);
+    put_tris(c + C_ICMDT + 10u, uint2(tt, L.cap(L_HW4) + 1u));
+    put_grid(c + C_GRID_TRI + p4, (ht.x + 63u) / 64u);
+    put_grid(c + C_GRID_TRI + 8u, (tt + 63u) / 64u);
     // the compute raster's grids: the small elements a thread each, the small clusters' blocks a group each, the
     // tiny ones' 8 a group
     uint ns = held(c[C_SMALL1], c[C_SMALL2], L.cap(L_SMALL), phase).x;
@@ -6957,6 +6973,7 @@ uint list_entry(Args a, uint i) {
     case 10u: return L.tr0[i];
     case 11u: return L.tr1[i];
     case 16u: return L.hw2x[i];
+    case 17u: return L.hw4[i];          // phase 2's, over tri_index
     default: return L.tr4[i];
     }
 }
@@ -7799,14 +7816,11 @@ struct TriangleV {
     nointerpolation uint  state : STATE;
 };
 
-[shader("vertex")]
-TriangleV triangle_vs(uint vid : SV_VertexID, uint iid : SV_InstanceID,
-                      uint base_vertex : SV_StartVertexLocation, uint base_instance : SV_StartInstanceLocation) {
-    Args      a = MD_ARGS;
+// A corner of the triangle at entry i of the draw's list
+TriangleV triangle_corner(Args a, uint i, uint corner) {
     ViewData  v = a.vd;
     TriangleV o;
-    uint  corner = md_draw_vertex(vid, base_vertex);
-    Elem  el     = decode_work(a.batches, v.batch_count, list_entry(a, base_instance + md_draw_instance(iid, base_instance)));
+    Elem  el     = decode_work(a.batches, v.batch_count, list_entry(a, i));
     Batch b      = batch_inst(a.batches, el.slot, el.inst);
     Mat   T      = inst_transform(b, el.inst);
     float3 q     = mulp(M(v, view), mulp(T, load_pos(b, point_of(b, el.e, corner, 3u))));
@@ -7820,6 +7834,88 @@ TriangleV triangle_vs(uint vid : SV_VertexID, uint iid : SV_InstanceID,
     return o;
 }
 
+[shader("vertex")]
+TriangleV triangle_vs(uint vid : SV_VertexID, uint iid : SV_InstanceID,
+                      uint base_vertex : SV_StartVertexLocation, uint base_instance : SV_StartInstanceLocation) {
+    return triangle_corner(MD_ARGS, base_instance + md_draw_instance(iid, base_instance), md_draw_vertex(vid, base_vertex));
+}
+
+// Triangles sharing their vertices: a list of them (hw4, tr4) as an index buffer, made after the cull that wrote it.
+// An index names a corner of an entry, 3 entry + corner, which is all the vertex stage needs; of the corners of 64
+// consecutive entries that are the same point of the same instance, all name the first. A run of entries is of one
+// cluster mostly (a wave's appended together), so a mesh's corner is transformed about once or twice, not six times.
+// What a triangle is (its id) is no vertex's then: a vertex is several's. It is kept beside (tri_id) and looked up in
+// the fragment stage by SV_PrimitiveID.
+// mode 1, 2: the phase's of hw4; 3: tr4's, both phases'.
+groupshared uint3 gs_tp[64];        // each entry's points
+groupshared uint2 gs_ti[64];        // its batch and instance
+[shader("compute")]
+[numthreads(64, 1, 1)]
+void triangles_index(uint3 gid : SV_GroupID, uint gi : SV_GroupIndex) {
+    Args  a = MD_ARGS;
+    Lists L = lists_at(a.lists);
+    bool  tr = a.mode == 3u;
+    uint2 hn = tr ? uint2(min(L.counters[C_TR + 2u], L.cap(L_TR4)), 0u) : held(L.counters[C_HWT1], L.counters[C_HWT2], L.cap(L_HW4), a.mode);
+    uint  at = tr ? L.cap(L_HW4) + 1u : 0u;             // where the list's triangles start in tri_index
+    for (uint bi = gid.x; 64u * bi < hn.x; bi += 65535u) {      // uniform over the group
+        uint first = hn.y + 64u * bi, t = first + gi;
+        bool mine  = 64u * bi + gi < hn.x;
+        uint3 p    = uint3(~0u, ~0u, ~0u);
+        uint2 of   = uint2(~0u, ~0u);
+        if (mine) {
+            Elem  el = decode_work(a.batches, a.vd.batch_count, tr ? L.tr4[t] : L.hw4[t]);
+            Batch b  = batch_inst(a.batches, el.slot, el.inst);
+            p  = tri_points(b, el.e);
+            of = uint2(el.slot, el.inst);
+            L.tri_id[at + t] = elem_id(a.batches, el);
+        }
+        gs_tp[gi] = p;
+        gs_ti[gi] = of;
+        GroupMemoryBarrierWithGroupSync();
+        uint nv = 0u;                   // its corners no earlier entry has
+        if (mine) {
+            // the first entry with each point, its own at the latest
+            uint3 own = uint3(3u * gi, 3u * gi + 1u, 3u * gi + 2u);
+            uint  found = 0u;
+            for (uint j = 0u; j < gi && found != 7u; ++j) {
+                if (any(gs_ti[j] != of)) continue;
+                uint3 q = gs_tp[j];
+                [ForceUnroll] for (uint k = 0u; k < 3u; ++k) {
+                    if ((found & (1u << k)) != 0u) continue;
+                    uint c = q.x == p[k] ? 0u : q.y == p[k] ? 1u : q.z == p[k] ? 2u : 3u;
+                    if (c < 3u) { own[k] = 3u * j + c; found |= 1u << k; }
+                }
+            }
+            uint* o = L.tri_index + 3u * (at + t);
+            o[0] = 3u * first + own.x;
+            o[1] = 3u * first + own.y;
+            o[2] = 3u * first + own.z;
+            nv = 3u - countbits(found);
+        }
+        wave_add(L.counters + C_TRIV, nv);
+        GroupMemoryBarrierWithGroupSync();
+    }
+}
+
+struct TriangleIV {
+    float4 pos : SV_Position;
+};
+
+[shader("vertex")]
+TriangleIV triangle_ix_vs(uint vid : SV_VertexID, uint base_vertex : SV_StartVertexLocation) {
+    uint i = md_draw_vertex(vid, base_vertex);
+    TriangleIV o;
+    o.pos = triangle_corner(MD_ARGS, i / 3u, i % 3u).pos;
+    return o;
+}
+
+// The id of a draw's triangle `prim`: the draw's first is the list's first of its phase
+uint2 triangle_ix_id(Args a, uint prim) {
+    Lists L = lists_at(a.lists);
+    uint first = a.list == 12u ? L.cap(L_HW4) + 1u : a.list == 17u ? min(L.counters[C_HWT1], L.cap(L_HW4)) : 0u;
+    return L.tri_id[first + prim];
+}
+
 struct TriOut {
     uint2  id : SV_Target0;
     float2 n  : SV_Target1;
@@ -7829,6 +7925,14 @@ struct TriOut {
 TriOut triangle_fs(TriangleV i) {
     TriOut o;
     o.id = i.idv;
+    o.n  = float2(0.0);
+    return o;
+}
+
+[shader("fragment")]
+TriOut triangle_ix_fs(TriangleIV i, uint prim : SV_PrimitiveID) {
+    TriOut o;
+    o.id = triangle_ix_id(MD_ARGS, prim);
     o.n  = float2(0.0);
     return o;
 }
@@ -7999,6 +8103,18 @@ float4 capsule_kb_fs(CapsuleV i) : SV_Target0 {
 [shader("fragment")]
 float4 triangle_kb_fs(TriangleV i) : SV_Target0 {
     kb_insert(MD_ARGS, uint2(i.pos.xy), i.idv, i.pos.z);
+    return float4(0.0);
+}
+
+[shader("fragment")]
+float4 triangle_kb2_ix_fs(TriangleIV i, uint prim : SV_PrimitiveID) : SV_Target0 {
+    kb2_insert(MD_ARGS, uint2(i.pos.xy), triangle_ix_id(MD_ARGS, prim), i.pos.z);
+    return float4(0.0);
+}
+
+[shader("fragment")]
+float4 triangle_kb_ix_fs(TriangleIV i, uint prim : SV_PrimitiveID) : SV_Target0 {
+    kb_insert(MD_ARGS, uint2(i.pos.xy), triangle_ix_id(MD_ARGS, prim), i.pos.z);
     return float4(0.0);
 }
 
