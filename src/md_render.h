@@ -624,10 +624,18 @@ typedef struct md_render_color_t {
    (each by its own key), and SHRINK scales it by the smaller of their
    factors. Clusters are dropped by the bounds of their
    visible elements: every key point must lie within them (a group's
-   centroid does, when its whole group is in the cluster). */
+   centroid does, when its whole group is in the cluster).
+   BY_ID (CAPSULES and POLYGONS, keyed, with ids): `key` gives instead each
+   element id (md_render_batch_t.id) the point that stands for the element,
+   across both bands: its depth how far through, its attribute what THIN
+   hashes. Elements of several batches with one id and one key point (a
+   nucleotide's rings, stick and rod) drop out and come in together: one
+   batch fading out across a band, another fading in across it, hand over
+   whole elements without holes. SHRINK is not keyed this way. */
 enum {
     MD_RENDER_FADE_SHRINK = 1u << 0,
     MD_RENDER_FADE_THIN   = 1u << 1,
+    MD_RENDER_FADE_BY_ID  = 1u << 2,
 };
 
 typedef struct md_render_fade_t {
@@ -635,7 +643,8 @@ typedef struct md_render_fade_t {
     float         in[2];           /* {start, end}, start > end; {0, 0}: none          */
     float         out[2];
     md_gpu_addr_t key;             /* uint32 per point: the point that stands for it
-                                      (an index into the same points); 0: itself  */
+                                      (an index into the same points); 0: itself;
+                                      BY_ID: uint32 per element id                */
 } md_render_fade_t;
 
 /* Copies of templates (CAPSULES): repeated structure held once. Element

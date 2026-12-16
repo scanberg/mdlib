@@ -9575,6 +9575,94 @@ UTEST(render, fade_key_hands_over_groups) {
     f_close(&fx);
 }
 
+/* BY_ID: groups of a hexagon and a stick fading out across a band and a rod
+   fading in across it, each element with its group's id, keyed per id by the
+   group's centre: every group is drawn whole one way or the other (all of its
+   near elements or its rod, never a mix nor nothing), both ways happen within
+   the band, and the faded count is the groups' elements so dropped. */
+UTEST(render, fade_by_id_hands_over_whole_groups) {
+    fix_t fx;
+    if (!f_open(&fx)) UTEST_SKIP(f_skip_reason());
+    enum { COLS = 8, ROWS = 6, G = COLS * ROWS, PG = 8 };
+    const uint32_t W = 32 * COLS, H = 32 * ROWS;
+    cam_t c = { .tan_half = 0.5f, .aspect = (float)W / H, .n = 0.1f };
+    md_render_camera_t cam = make_camera(&c);
+    const float px = fabsf(cam.proj[5]) * 0.5f * (float)H;
+    float pos[G * PG * 3];
+    uint32_t hidx[G * 6], sidx[G * 2], ridx[G * 2], gid[G], key[G];
+    float zg[G];
+    for (uint32_t g = 0; g < G; ++g) {
+        const uint32_t col = g % COLS, row = g / COLS;
+        const double z = -(5.0 + 12.0 * ((g * 7u) % G) / (G - 1));       /* depths 5 .. 17, mixed over the screen */
+        zg[g] = (float)-z;
+        const double cell = 2.0 * -z * c.tan_half / ROWS;                 /* a cell's height at that depth */
+        double ctr[3] = { ((col + 0.5) / COLS * 2.0 - 1.0) * -z * c.tan_half * c.aspect,
+                          ((row + 0.5) / ROWS * 2.0 - 1.0) * -z * c.tan_half, z };
+        double q[8][3];
+        poly_corners(q, 6, ctr, 0.22 * cell, 20, 30, false, 0.0);
+        float* p = pos + g * PG * 3;
+        for (int j = 0; j < 6; ++j) for (int i = 0; i < 3; ++i) p[3 * j + i] = (float)q[j][i];
+        for (int i = 0; i < 3; ++i) p[18 + i] = (float)ctr[i];
+        p[21] = (float)ctr[0]; p[22] = (float)(ctr[1] + 0.3 * cell); p[23] = (float)ctr[2];
+        for (int j = 0; j < 6; ++j) hidx[6 * g + j] = g * PG + j;
+        sidx[2 * g] = g * PG + 6; sidx[2 * g + 1] = g * PG + 0;
+        ridx[2 * g] = g * PG + 6; ridx[2 * g + 1] = g * PG + 7;
+        gid[g] = g;
+        key[g] = g * PG + 6;
+    }
+    const float band[2] = { px / 7.0f, px / 15.0f };
+    md_gpu_addr_t P = f_buf(&fx, pos, sizeof(pos)), ID = f_buf(&fx, gid, sizeof(gid)), K = f_buf(&fx, key, sizeof(key));
+    md_render_batch_t b[3];
+    memset(b, 0, sizeof(b));
+    for (int k = 0; k < 3; ++k) {
+        b[k].key = 31 + k;
+        b[k].count = G;
+        b[k].points.position = P; b[k].points.count = G * PG; b[k].points.attr_count = G * PG;
+        b[k].id = ID;
+        b[k].color.mode = MD_RENDER_COLOR_UNIFORM;
+        b[k].color.uniform = k == 2 ? 0xFF00FF00u : 0xFF0000FFu;
+        b[k].fade.mode = MD_RENDER_FADE_THIN | MD_RENDER_FADE_BY_ID;
+        b[k].fade.key  = K;
+        memcpy(k == 2 ? b[k].fade.in : b[k].fade.out, band, sizeof(band));
+    }
+    b[0].kind = MD_RENDER_POLYGONS; b[0].index = f_buf(&fx, hidx, sizeof(hidx));
+    b[0].style.polygons.corners = 6; b[0].style.polygons.radius = 0.02f;
+    b[1].kind = MD_RENDER_CAPSULES; b[1].index = f_buf(&fx, sidx, sizeof(sidx)); b[1].style.capsules.radius = 0.06f;
+    b[2].kind = MD_RENDER_CAPSULES; b[2].index = f_buf(&fx, ridx, sizeof(ridx)); b[2].style.capsules.radius = 0.15f;
+    md_render_frame_t f = frame_of(W, H, cam, b, 3);
+    uint32_t* col = malloc((size_t)W * H * 4);
+    {
+        ASSERT_TRUE(md_render_view_draw(fx.gfx, fx.view, &f, NULL));
+        md_gpu_stream_sync(fx.gfx);
+        md_render_stats_t st;
+        ASSERT_TRUE(md_render_view_stats(fx.view, &st));
+        ASSERT_TRUE(f_read(&fx, md_render_view_targets(fx.view).color, col, (size_t)W * H * 4));
+        uint32_t n_near = 0, n_far = 0, n_mixed = 0, n_none = 0, in_near = 0, in_far = 0;
+        for (uint32_t g = 0; g < G; ++g) {
+            const uint32_t cx = (g % COLS) * 32, cy = (ROWS - 1 - g / COLS) * 32;
+            uint32_t red = 0, green = 0;
+            for (uint32_t y = cy; y < cy + 32; ++y) for (uint32_t x = cx; x < cx + 32; ++x) {
+                const uint32_t v = col[y * W + x], r = v & 0xFF, gr = (v >> 8) & 0xFF;
+                red += r > 128 && gr < 64;
+                green += gr > 128 && r < 64;
+            }
+            if (red && green) n_mixed++; else if (red) n_near++; else if (green) n_far++; else n_none++;
+            if (zg[g] > 7.0f && zg[g] < 15.0f) { in_near += red && !green; in_far += green && !red; }
+            if (zg[g] < 6.9f) EXPECT_TRUE(red && !green);
+            if (zg[g] > 15.1f) EXPECT_TRUE(green && !red);
+        }
+        EXPECT_EQ(0u, n_mixed);
+        EXPECT_EQ(0u, n_none);
+        EXPECT_GT(in_near, 0u);
+        EXPECT_GT(in_far, 0u);
+        EXPECT_EQ(n_near * 1u + n_far * 2u, (uint32_t)st.faded);
+        printf("    %u groups: %u near, %u as rods (%u and %u within the band), faded %u\n",
+               (unsigned)G, n_near, n_far, in_near, in_far, (unsigned)st.faded);
+    }
+    free(col);
+    f_close(&fx);
+}
+
 /* SHRINK: a sphere's radius scales down to 0 across `out` and up from 0
    across `in`, linearly in depth. Against analytic spheres of those radii
    (coverage, depth, a pick on one in the band), and the spheres past a band

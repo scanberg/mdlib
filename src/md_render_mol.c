@@ -23,7 +23,7 @@
 
 /* The bonds' groups are the kinds' three bits (MD_RENDER_MOL_BOND_KIND) */
 _Static_assert(MD_BOND_FLAG_KIND_MASK == (MD_RENDER_MOL_BOND_KIND_COUNT - 1) << 5, "md_bond_kind_t is no longer bits 5-7");
-_Static_assert(MD_RENDER_MOL_PART_BACKBONE_TUBE + 1 <= MD_RENDER_MOL_PART_HALF, "the parts run into PART_HALF");
+_Static_assert(MD_RENDER_MOL_PART_NUCLEIC_TUBE + 1 <= MD_RENDER_MOL_PART_HALF, "the parts run into PART_HALF");
 #define COVALENT MD_RENDER_MOL_BOND_KIND(MD_BOND_KIND_COVALENT)
 
 /* md_gl's BOND DASHES, and the ionic and halogen bonds between them */
@@ -55,6 +55,7 @@ typedef struct topo_layout_t {
     uint64_t derived_offset, derived_member, derived_weight, derived_radius, derived_run_start, derived_run_info, derived_run_hint, derived_template, derived_attr;
     uint64_t lod_range, lod_residue, lod_cluster_offset[MD_RENDER_MOL_LOD_LEVELS], lod_key[MD_RENDER_MOL_LOD_LEVELS];
     uint64_t ring_points[MD_RENDER_MOL_RING_SIZES], ring_segment[MD_RENDER_MOL_RING_SIZES], stick_points, stick_segment;
+    uint64_t rod_points, rod_segment, nucleotide_key;
     uint64_t gap_points, gap_residue;
     uint64_t single_bonds;
     uint64_t lipid_spheres, lipid_tubes, lipid_slab_profile, lipid_slab_side;
@@ -1026,6 +1027,7 @@ static uint32_t lod_build(lod_level_t lv[MD_RENDER_MOL_LOD_LEVELS], uint32_t** a
 #define STEROL_HALF_WIDTH       2.0f    /* twice as wide, */
 #define STEROL_SECTION          3.2f    /* its sections a ring apart */
 #define BACKBONE_TUBE_RADIUS    1.5f    /* its round tube (cartoon.tube; without a profile) */
+#define NUCLEIC_ROD_RADIUS      1.0f    /* a nucleotide's rod past the tube band (cartoon.rod_radius) */
 #define SKELETON_RADIUS         1.5f    /* without its rings to lay it out: a round tube */
 
 enum { LIPID_TUBE_CHAIN = 0, LIPID_TUBE_SKELETON, LIPID_TUBE_SLAB, LIPID_TUBES };
@@ -1902,6 +1904,9 @@ static bool plan_body(md_render_mol_plan_t* out, const md_system_t* sys, const m
     uint32_t* na_face  = md_temp_alloc(temp, ((size_t)n_nseg + 1) * 4u);
     uint32_t* st_pts   = md_temp_alloc(temp, ((size_t)n_nseg + 1) * 8u);
     uint32_t* st_seg   = md_temp_alloc(temp, ((size_t)n_nseg + 1) * 4u);
+    uint32_t* rd_pts   = md_temp_alloc(temp, ((size_t)n_nseg + 1) * 8u);
+    uint32_t* rd_seg   = md_temp_alloc(temp, ((size_t)n_nseg + 1) * 4u);
+    uint32_t* na_key   = md_temp_alloc_zero(temp, ((size_t)n_nseg + 1) * 4u);
     uint32_t* rg_pts[MD_RENDER_MOL_RING_SIZES];
     uint32_t* rg_seg[MD_RENDER_MOL_RING_SIZES];
     uint32_t  rg_n[MD_RENDER_MOL_RING_SIZES] = { 0 };
@@ -1910,8 +1915,8 @@ static bool plan_body(md_render_mol_plan_t* out, const md_system_t* sys, const m
         rg_seg[k] = md_temp_alloc(temp, ((size_t)n_nseg * RING_PER_NUC + 1) * 4u);
         if (!rg_pts[k] || !rg_seg[k]) return false;
     }
-    if (!na_index || !na_seg || !na_face || !st_pts || !st_seg) return false;
-    uint32_t n_na = 0, n_stick = 0;
+    if (!na_index || !na_seg || !na_face || !st_pts || !st_seg || !rd_pts || !rd_seg || !na_key) return false;
+    uint32_t n_na = 0, n_stick = 0, n_rod = 0;
     if (n_nseg) {
         /* each atom's rings (sys->ring: 3 to 7 atoms in order around it) */
         const md_ring_data_t* RD = &sys->ring;
@@ -1963,8 +1968,14 @@ static bool plan_body(md_render_mol_plan_t* out, const md_system_t* sys, const m
                             st_pts[2 * n_stick + 0] = inv[at.c4];
                             st_pts[2 * n_stick + 1] = base_n;
                             st_seg[n_stick++] = g;
+                            /* the rod: to the ring corner farthest from the glycosidic N (N1 of a purine, C4 of a
+                               pyrimidine: NUCLEOBASE corners N1 C2 N3 C4 C5 C6 N7 C8 N9) */
+                            rd_pts[2 * n_rod + 0] = inv[at.c4];
+                            rd_pts[2 * n_rod + 1] = nc == 9 ? cn[0] : cn[3];
+                            rd_seg[n_rod++] = g;
                         }
                         band = true;
+                        na_key[g]      = inv[at.c4];
                         na_index[n_na] = inv[at.c4];
                         na_seg[n_na]   = g;
                         na_face[n_na]  = base_n != UINT32_MAX ? base_n : NA_ATOM_OK(at.c1) ? inv[at.c1] : UINT32_MAX;
@@ -2034,6 +2045,40 @@ static bool plan_body(md_render_mol_plan_t* out, const md_system_t* sys, const m
                         st_pts[2 * n_stick + 1] = inv[glyco];
                         st_seg[n_stick++] = g;
                     }
+                    /* the key: the C4', else the C1' */
+                    na_key[g] = NA_ATOM_OK(at.c4) ? inv[at.c4] : NA_ATOM_OK(at.c1) ? inv[at.c1] : 0u;
+                    /* the rod: from the C1' (the C4' is in the band, thinner than the rod: its round end stood out
+                       of both faces) to the base rings' atom farthest from the glycosidic N in bonds along them (a
+                       breadth-first walk over the rings' edges; the first found of the farthest) */
+                    if (drew_base_n && NA_ATOM_OK(at.c1)) {
+                        enum { RING_ATOMS_MAX = 2 * RING_PER_NUC * 7 };
+                        int32_t  ba[RING_ATOMS_MAX];
+                        uint8_t  bd[RING_ATOMS_MAX];
+                        uint32_t nba = 0;
+                        ba[nba] = glyco; bd[nba++] = 0;
+                        for (uint32_t head = 0; head < nba; ++head) {
+                            for (uint32_t q = first_base; q < nr; ++q) {
+                                const int32_t* ra = md_ring_atoms(RD, rings[q]);
+                                const uint32_t rn = (uint32_t)md_ring_size(RD, rings[q]);
+                                for (uint32_t l = 0; l < rn; ++l) {
+                                    if (ra[l] != ba[head]) continue;
+                                    const int32_t nbs[2] = { ra[(l + 1) % rn], ra[(l + rn - 1) % rn] };
+                                    for (uint32_t w = 0; w < 2; ++w) {
+                                        bool seen = false;
+                                        for (uint32_t z = 0; z < nba; ++z) seen |= ba[z] == nbs[w];
+                                        if (!seen && nba < RING_ATOMS_MAX) { ba[nba] = nbs[w]; bd[nba++] = (uint8_t)(bd[head] + 1); }
+                                    }
+                                }
+                            }
+                        }
+                        uint32_t far = 0;
+                        for (uint32_t z = 1; z < nba; ++z) if (bd[z] > bd[far] && NA_ATOM_OK(ba[z])) far = z;
+                        if (far) {
+                            rd_pts[2 * n_rod + 0] = inv[at.c1];
+                            rd_pts[2 * n_rod + 1] = inv[ba[far]];
+                            rd_seg[n_rod++] = g;
+                        }
+                    }
                     /* the band: faces the base's N, else the C1' */
                     if (NA_ATOM_OK(at.c4)) {
                         band = true;
@@ -2061,6 +2106,8 @@ static bool plan_body(md_render_mol_plan_t* out, const md_system_t* sys, const m
     #undef RING_PER_NUC
     T->nucleic_count = n_na;
     T->stick_count   = n_stick;
+    T->rod_count     = n_rod;
+    T->nucleotide_count = n_nseg;
     for (uint32_t k = 0; k < MD_RENDER_MOL_RING_SIZES; ++k) T->ring_count[k] = rg_n[k];
 
     /* The gaps of the chains (md_gl's): per break, the cartoon's where a
@@ -2390,6 +2437,9 @@ static bool plan_body(md_render_mol_plan_t* out, const md_system_t* sys, const m
     }
     L.stick_points        = o; o = align256(o + (uint64_t)n_stick * 8u);
     L.stick_segment       = o; o = align256(o + (uint64_t)n_stick * 4u);
+    L.rod_points          = o; o = align256(o + (uint64_t)n_rod * 8u);
+    L.rod_segment         = o; o = align256(o + (uint64_t)n_rod * 4u);
+    L.nucleotide_key      = o; o = align256(o + (uint64_t)n_nseg * 4u);
     L.gap_points          = o; o = align256(o + ((uint64_t)n_gap[0] + n_gap[1]) * 8u);
     L.gap_residue         = o; o = align256(o + ((uint64_t)n_gap[0] + n_gap[1]) * 4u);
     o = orders_layout(&T->orders, &oh, o, false);
@@ -2517,6 +2567,9 @@ static bool plan_body(md_render_mol_plan_t* out, const md_system_t* sys, const m
     }
     memcpy(img + L.stick_points,      st_pts,   (size_t)n_stick * 8u);
     memcpy(img + L.stick_segment,     st_seg,   (size_t)n_stick * 4u);
+    memcpy(img + L.rod_points,        rd_pts,   (size_t)n_rod * 8u);
+    memcpy(img + L.rod_segment,       rd_seg,   (size_t)n_rod * 4u);
+    memcpy(img + L.nucleotide_key,    na_key,   (size_t)n_nseg * 4u);
     memcpy(img + L.gap_points,        gp_pts,   ((size_t)n_gap[0] + n_gap[1]) * 8u);
     memcpy(img + L.gap_residue,       gp_res,   ((size_t)n_gap[0] + n_gap[1]) * 4u);
     orders_image(img, &T->orders, &oh);
@@ -2647,6 +2700,9 @@ static bool plan_body(md_render_mol_plan_t* out, const md_system_t* sys, const m
     }
     T->stick_points        = L.stick_points;
     T->stick_segment       = L.stick_segment;
+    T->rod_points          = L.rod_points;
+    T->rod_segment         = L.rod_segment;
+    T->nucleotide_key      = L.nucleotide_key;
     T->gap_points          = L.gap_points;
     T->gap_residue         = L.gap_residue;
     T->single_bonds        = n_ord_all ? L.single_bonds : 0;
@@ -2712,6 +2768,9 @@ bool md_render_mol_write(md_gpu_stream_t s, md_render_mol_topo_t* out, const md_
     }
     out->stick_points        = base + plan->layout.stick_points;
     out->stick_segment       = base + plan->layout.stick_segment;
+    out->rod_points          = base + plan->layout.rod_points;
+    out->rod_segment         = base + plan->layout.rod_segment;
+    out->nucleotide_key      = base + plan->layout.nucleotide_key;
     out->gap_points          = base + plan->layout.gap_points;
     out->gap_residue         = base + plan->layout.gap_residue;
     orders_at(&out->orders, &plan->layout.orders, base);
@@ -4505,6 +4564,22 @@ static uint32_t emit_batches(const md_render_mol_topo_t* topo, md_gpu_addr_t dyn
            picks as its nucleotide's segment */
         const float band = rep->params.cartoon.band_radius > 0.0f ? rep->params.cartoon.band_radius : 0.25f;
         const float ring = rep->params.cartoon.ring_radius > 0.0f ? rep->params.cartoon.ring_radius : 0.2f;
+        /* Across the tube band (cartoon.tube) a nucleotide's rings and stick hand over to its rod, whole: by its id
+           (its segment) and its key point (nucleotide_key, its C4'), the same in every batch of it (md_render_fade_t
+           BY_ID) */
+        const bool  rods  = topo->rod_count && topo->nucleotide_key && tb[0] > tb[1] && tb[1] > 0.0f;
+        const float rod_r = rep->params.cartoon.rod_radius > 0.0f ? rep->params.cartoon.rod_radius : NUCLEIC_ROD_RADIUS;
+        md_render_fade_t near = base.fade, far_f = base.fade;
+        if (rods) {
+            near.mode  |= MD_RENDER_FADE_THIN | MD_RENDER_FADE_BY_ID;
+            near.out[0] = tb[0];
+            near.out[1] = tb[1];
+            near.key    = topo->nucleotide_key;
+            far_f.mode  |= MD_RENDER_FADE_THIN | MD_RENDER_FADE_BY_ID;
+            far_f.in[0]  = tb[0];
+            far_f.in[1]  = tb[1];
+            far_f.key    = topo->nucleotide_key;
+        }
         if (topo->nucleic_count) {
             md_render_batch_t b = base;
             b.key   = (rep->key << 8) | MD_RENDER_MOL_PART_NUCLEIC;
@@ -4516,7 +4591,23 @@ static uint32_t emit_batches(const md_render_mol_topo_t* topo, md_gpu_addr_t dyn
             b.style.splines.radius  = band;
             b.style.splines.flat    = 1.6f;     /* md_gl's: the width stays */
             b.style.splines.through = true;     /* the sugars hang off the C4' */
+            if (rods || (tb[0] > tb[1] && tb[1] > 0.0f)) {
+                b.fade.mode  |= MD_RENDER_FADE_THIN;
+                b.fade.out[0] = tb[0];
+                b.fade.out[1] = tb[1];
+            }
             put(out, cap, &n, &b);
+            if (tb[0] > tb[1] && tb[1] > 0.0f) {    /* the round tube, as the protein's */
+                md_render_batch_t t = b;
+                t.key   = (rep->key << 8) | MD_RENDER_MOL_PART_NUCLEIC_TUBE;
+                t.style.splines.radius = tube_r;
+                t.style.splines.flat   = 0.0f;
+                t.fade = base.fade;
+                t.fade.mode  |= MD_RENDER_FADE_THIN;
+                t.fade.in[0]  = tb[0];
+                t.fade.in[1]  = tb[1];
+                put(out, cap, &n, &t);
+            }
         }
         for (uint32_t k = 0; k < MD_RENDER_MOL_RING_SIZES; ++k) {
             if (!topo->ring_count[k]) continue;
@@ -4529,6 +4620,7 @@ static uint32_t emit_batches(const md_render_mol_topo_t* topo, md_gpu_addr_t dyn
             b.style.polygons.corners = 3u + k;
             b.style.polygons.radius  = ring;
             b.style.polygons.plate   = rep->params.cartoon.ring_plate > 0.0f ? rep->params.cartoon.ring_plate : 0.6f;   /* viamd's */
+            b.fade  = near;
             put(out, cap, &n, &b);
         }
         if (topo->stick_count) {
@@ -4539,6 +4631,18 @@ static uint32_t emit_batches(const md_render_mol_topo_t* topo, md_gpu_addr_t dyn
             b.index = topo->stick_points;
             b.id    = topo->stick_segment;
             b.style.capsules.radius = ring;
+            b.fade  = near;
+            put(out, cap, &n, &b);
+        }
+        if (rods) {
+            md_render_batch_t b = base;
+            b.key   = (rep->key << 8) | MD_RENDER_MOL_PART_NUCLEIC_RODS;
+            b.kind  = MD_RENDER_CAPSULES;
+            b.count = topo->rod_count;
+            b.index = topo->rod_points;
+            b.id    = topo->rod_segment;
+            b.style.capsules.radius = rod_r;
+            b.fade  = far_f;
             put(out, cap, &n, &b);
         }
         /* The lipids (viamd's): the heads' spheres, their radii the points'
@@ -4885,9 +4989,9 @@ bool md_render_mol_decode_pick(const md_render_pick_t* pick, md_render_mol_hit_t
         hit->atom    = pick->attr;
         return true;
     }
-    if ((part == MD_RENDER_MOL_PART_NUCLEIC && pick->kind == MD_RENDER_SPLINES) ||
+    if (((part == MD_RENDER_MOL_PART_NUCLEIC || part == MD_RENDER_MOL_PART_NUCLEIC_TUBE) && pick->kind == MD_RENDER_SPLINES) ||
         (part >= MD_RENDER_MOL_PART_RINGS && part < MD_RENDER_MOL_PART_RINGS + MD_RENDER_MOL_RING_SIZES && pick->kind == MD_RENDER_POLYGONS) ||
-        (part == MD_RENDER_MOL_PART_STICKS && pick->kind == MD_RENDER_CAPSULES)) {
+        ((part == MD_RENDER_MOL_PART_STICKS || part == MD_RENDER_MOL_PART_NUCLEIC_RODS) && pick->kind == MD_RENDER_CAPSULES)) {
         hit->kind    = MD_RENDER_MOL_HIT_NUCLEOTIDE;
         hit->segment = pick->id;
         hit->atom    = pick->attr;

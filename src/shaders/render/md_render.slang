@@ -117,6 +117,7 @@ static const uint F_SPL_INDEX    = 1u << 19;  // SPHERES: index a SPLINES batch'
 static const uint F_SPL_PROFILE  = 1u << 20;  // SPLINES: spl_profile
 static const uint F_INDEX16      = 1u << 20;  // CAPSULES: a compact index (index_base; the spline bit, of another kind)
 static const uint F_SPL_THROUGH  = 1u << 21;  // SPLINES: through their control points (spline_controls)
+static const uint F_FADE_BY_ID   = 1u << 21;  // CAPSULES, POLYGONS: the fade keyed by the element's id (fade_by_id)
 static const uint F_DASHED       = 1u << 22;  // CAPSULES: dashed (dash_hit)
 static const uint F_DISPLACED    = 1u << 23;  // CAPSULES: moved off their points (capsule_side)
 static const uint F_SIDE         = 1u << 24;  // ... along cap_side
@@ -1567,6 +1568,14 @@ bool fade_keeps2(float2 t, uint attr_out, uint attr_in) {
     return ho >= t.x && hi < t.y;
 }
 
+// Keyed by id (F_FADE_BY_ID): the point that stands for element e across both bands, by its id (elem_id); whether it
+// is kept (THIN), by that point's depth and attribute alone: every element of that id and key point, in any batch,
+// the same
+bool fade_by_id_keeps(ViewData v, Batch b, Mat T, uint e) {
+    uint kp = b.fade_key[gated(b, F_FADE_KEY, elem_id(b, e))];
+    return (b.flags & F_FADE_THIN) == 0u || fade_keeps(fade_ts_keyed(v, b, T, kp, kp), attr_of(b, kp));
+}
+
 // Keyed (md_render_fade_t.key): the point that stands for point pi in the
 // far band, whose depth decides how far through it pi is and whose attribute
 // THIN hashes there; unkeyed, pi itself. The near band is pi's own. Spheres
@@ -2623,7 +2632,9 @@ Geo element_geo_k<let K : int>(ViewData v, Batch b, uint inst, uint e, bool fade
         g.fa = g.a;                                             // a dash's whole: untrimmed
         g.fb = g.b;
         if ((b.flags & F_DASHED) != 0u && !dash_trim(b, p0, p1, s, g.r, g.a, g.b)) return g;   // the spheres meet
-        if (fade && (b.flags & F_FADE) != 0u && g.r > 0.0) {
+        if (fade && (b.flags & F_FADE) != 0u && g.r > 0.0 && (b.flags & F_FADE_BY_ID) != 0u) {
+            g.faded = !fade_by_id_keeps(v, b, T, e);           // by its id's key point
+        } else if (fade && (b.flags & F_FADE) != 0u && g.r > 0.0) {
             if ((b.flags & F_FADE_KEY) != 0u) {                  // each end by its own key
                 uint   k0 = fade_point(b, p0), k1 = fade_point(b, p1);
                 float2 t0 = fade_ts_keyed(v, b, T, p0, k0);
@@ -3309,7 +3320,9 @@ Geo poly_geo_part(ViewData v, Batch b, uint inst, uint e, bool fade, out PolyPar
     if (fade && (b.flags & F_FADE) != 0u) {
         float2 t = fade_ts(b, -pp.c.z);
         bool keep = true;
-        if ((b.flags & F_FADE_THIN) != 0u) {
+        if ((b.flags & F_FADE_BY_ID) != 0u) {
+            keep = fade_by_id_keeps(v, b, inst_transform(b, inst), e);     // by its id's key point
+        } else if ((b.flags & F_FADE_THIN) != 0u) {
             for (uint k = 0u; k < pp.n; ++k) keep = keep && fade_keeps(t, attr_of(b, point_of(b, e, k, pp.n)));
         }
         g.faded = ((b.flags & F_FADE_SHRINK) != 0u && fade_size(t) <= 0.0) || !keep;

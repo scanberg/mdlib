@@ -380,6 +380,18 @@ typedef struct md_render_mol_topo_t {
     uint32_t      stick_count;
     md_gpu_addr_t stick_points;            /* uint32 [2 * stick_count]: C1', N          */
     md_gpu_addr_t stick_segment;           /* uint32 [stick_count]                     */
+    /* The rods, the cartoon's nucleotides far away (cartoon.tube): a
+       nucleotide with a base ring, from its C1' (coarse grained: the C4')
+       to the base's ring atom farthest from the glycosidic N in bonds (a
+       purine's N1, a pyrimidine's C4: the pair's two rods meet between the
+       bases). The
+       key: per nucleotide (segment) the point standing for it in the
+       handover (md_render_fade_t BY_ID): its C4', else its C1', else 0. */
+    uint32_t      rod_count;
+    md_gpu_addr_t rod_points;              /* uint32 [2 * rod_count]: C1', the base's far atom */
+    md_gpu_addr_t rod_segment;             /* uint32 [rod_count]                       */
+    uint32_t      nucleotide_count;        /* sys->nucleic_backbone.segment.count      */
+    md_gpu_addr_t nucleotide_key;          /* uint32 [nucleotide_count]                */
 
     /* The gaps of the chains, md_gl's: per break (a residue with
        MD_RESIDUE_FLAG_BREAK_AFTER) the cartoon's, where a side has a
@@ -984,7 +996,10 @@ typedef struct md_render_mol_rep_t {
            tube, by THIN (its structure no longer readable); {0, 0}: none.
            A nucleic acid's band is 2 (1.6 + band_radius) wide and 2
            band_radius thick; ring_radius rounds the rings and is
-           that of the sticks (half their thickness). 0: md_gl's, 0.25 and
+           that of the sticks (half their thickness). Across `tube` a
+           nucleotide's rings and stick hand over to its rod (rod_count) of
+           rod_radius (0: 1 A), whole, by THIN, and the band to a round tube
+           of tube_radius, as the protein's. 0: md_gl's, 0.25 and
            0.2. ring_plate: the rings' plate within their rims, a fraction
            of ring_radius (md_render_polygon_style_t plate; 1: flat); 0:
            viamd's, 0.6, a dish. lipid_scale: the lipids' spheres and
@@ -1012,6 +1027,7 @@ typedef struct md_render_mol_rep_t {
             float lod_coarse[2];
             float tube[2];
             float tube_radius;
+            float rod_radius;
         } cartoon;
     } params;
 
@@ -1117,6 +1133,8 @@ enum {
                                            cartoon's lod band */
     MD_RENDER_MOL_PART_BACKBONE_TUBE = MD_RENDER_MOL_PART_LIPID_FAR + 2,
                                         /* the protein backbone's round tube past the cartoon's tube band */
+    MD_RENDER_MOL_PART_NUCLEIC_RODS,    /* the nucleotides' rods past the cartoon's tube band */
+    MD_RENDER_MOL_PART_NUCLEIC_TUBE,    /* the nucleic band's round tube past the cartoon's tube band */
     /* | a capsule part: its second halves across the periodic boundary (in a
        periodic cell every capsule part but the gaps is between the points'
        nearest images, drawn whole or in halves by two batches: the part

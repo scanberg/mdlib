@@ -153,6 +153,7 @@ enum {
     F_SPL_PROFILE  = 1u << 20,
     F_INDEX16      = 1u << 20,      /* CAPSULES: a compact index (index_base; the spline bit, of another kind) */
     F_SPL_THROUGH  = 1u << 21,
+    F_FADE_BY_ID   = 1u << 21,    /* CAPSULES, POLYGONS: the fade keyed by the element's id (the through bit, of another kind) */
     F_DASHED       = 1u << 22,
     F_DISPLACED    = 1u << 23,
     F_SIDE         = 1u << 24,
@@ -1176,8 +1177,13 @@ static bool validate(const md_render_frame_t* f) {
                 MD_LOG_ERROR("md_render: batch %u: its fade's `in` band must end where `out` begins or nearer", i);
                 return false;
             }
-            if (b->fade.key && b->kind != MD_RENDER_SPHERES && b->kind != MD_RENDER_CAPSULES) {
+            const bool by_id = (b->fade.mode & MD_RENDER_FADE_BY_ID) != 0;
+            if (b->fade.key && !by_id && b->kind != MD_RENDER_SPHERES && b->kind != MD_RENDER_CAPSULES) {
                 MD_LOG_ERROR("md_render: batch %u: a fade's key is for spheres and capsules", i);
+                return false;
+            }
+            if (by_id && (!b->fade.key || !b->id || (b->kind != MD_RENDER_CAPSULES && b->kind != MD_RENDER_POLYGONS))) {
+                MD_LOG_ERROR("md_render: batch %u: a fade by id is for capsules and polygons with ids and a key", i);
                 return false;
             }
         }
@@ -1897,6 +1903,7 @@ static void fill_batch(gpu_batch_t* g, const md_render_batch_t* b, uint32_t n_in
             if (b->fade.mode & MD_RENDER_FADE_SHRINK) f |= F_FADE_SHRINK;
             if (b->fade.mode & MD_RENDER_FADE_THIN)   f |= F_FADE_THIN;
             if (b->fade.key) { f |= F_FADE_KEY; g->fade_key = b->fade.key; }
+            if (b->fade.key && (b->fade.mode & MD_RENDER_FADE_BY_ID)) f |= F_FADE_BY_ID;
         }
     }
     g->flags         = f;
