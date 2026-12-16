@@ -8359,6 +8359,114 @@ static int compare_views(fix_t* fx, md_render_view_t a, md_render_view_t b, uint
     return compare_views_ex(fx, a, b, W, H, covered, false);
 }
 
+/* Splats (md_render_sphere_style_t.splat): each pixel of a sphere kept by a draw against its Gaussian's opacity there,
+   the same draw in every raster, so the compute raster and the culling still change nothing, raster after raster; and
+   they cover less than the spheres do, the front wall see-through */
+static int count_covered(fix_t* fx, md_render_view_t v, uint32_t W, uint32_t H);
+
+static double srgb_lin(double c) { return c <= 0.04045 ? c / 12.92 : pow((c + 0.055) / 1.055, 2.4); }
+static double lin_srgb(double c) { return c <= 0.0031308 ? c * 12.92 : 1.055 * pow(c, 1.0 / 2.4) - 0.055; }
+
+/* Gaussian splats: not in the opaque raster (its ids), but accumulated along each pixel's ray, nearest first, up to
+   the opaque surface, into the splats' layer: as a reference on the CPU does. Two clouds of splats, red and blue, their
+   depths interleaved, around an opaque sphere. The opacity behind is order-free (a product); the colour is not. */
+UTEST(render, splats_accumulate_into_a_layer) {
+    fix_t fx;
+    if (!f_open(&fx)) UTEST_SKIP(f_skip_reason());
+    const uint32_t W = 160, H = 120;
+    cam_t c = { .tan_half = 0.6f, .aspect = (float)W / H, .n = 0.1f };
+    enum { NS = 600 };
+    const float splat = 1.5f;
+    float* pos = malloc(NS * 12);
+    float* rad = malloc(NS * 4);
+    uint32_t seed = 777;
+    #define RND() (((seed = seed * 1664525u + 1013904223u) >> 8) / 16777216.0f)
+    for (int i = 0; i < NS; ++i) {
+        pos[3 * i + 0] = -7.0f + 14.0f * RND();
+        pos[3 * i + 1] = -5.0f + 10.0f * RND();
+        pos[3 * i + 2] = -10.0f - 10.0f * RND();
+        rad[i] = 0.3f + 0.9f * RND();
+    }
+    #undef RND
+    const float opq[3] = { 0.5f, -0.5f, -15.0f }, opr = 2.5f;
+    md_render_batch_t b[3];
+    memset(b, 0, sizeof(b));
+    b[0].key = 1; b[0].kind = MD_RENDER_SPHERES; b[0].count = 1; b[0].points.count = 1; b[0].points.position = f_buf(&fx, opq, 12);
+    b[0].style.spheres.radius_add = opr; b[0].color.mode = MD_RENDER_COLOR_UNIFORM; b[0].color.uniform = 0xFF808080u;
+    const uint32_t col[2] = { 0xFF2020E0u, 0xFFE04020u };     /* ABGR: red, blue */
+    for (int k = 0; k < 2; ++k) {
+        md_render_batch_t* x = &b[1 + k];
+        x->key = 2u + (uint32_t)k; x->kind = MD_RENDER_SPHERES; x->count = NS / 2; x->points.count = NS / 2;
+        x->points.position = f_buf(&fx, pos + 3 * k * (NS / 2), (NS / 2) * 12); x->points.radius = f_buf(&fx, rad + k * (NS / 2), (NS / 2) * 4);
+        x->style.spheres.radius_scale = 1.0f; x->style.spheres.splat = splat;
+        x->color.mode = MD_RENDER_COLOR_UNIFORM; x->color.uniform = col[k];
+    }
+    md_render_frame_t f = frame_of(W, H, make_camera(&c), b, 3);
+    ASSERT_TRUE(md_render_view_draw(fx.gfx, fx.view, &f, NULL));
+    md_gpu_stream_sync(fx.gfx);
+    md_render_targets_t tg = md_render_view_targets(fx.view);
+    ASSERT_TRUE(tg.layers != 0);
+    ASSERT_EQ(1u, tg.layer_count);
+    const size_t np = (size_t)W * H;
+    uint32_t* L  = malloc(np * 12);
+    uint32_t* id = malloc(np * 8);
+    ASSERT_TRUE(f_read_buf(&fx, tg.layers, L, np * 12) && f_read(&fx, tg.id, id, np * 8));
+    int in_ids = 0, bad_a = 0, bad_c = 0, covered = 0, behind = 0;
+    double lc[2][3];
+    for (int k = 0; k < 2; ++k) for (int j = 0; j < 3; ++j) lc[k][j] = srgb_lin(((col[k] >> (8 * j)) & 0xFFu) / 255.0);
+    int* order = malloc(NS * sizeof(int));
+    for (int i = 0; i < NS; ++i) order[i] = i;
+    for (int i = 1; i < NS; ++i) for (int j = i; j > 0 && pos[3 * order[j] + 2] > pos[3 * order[j - 1] + 2]; --j) { int t = order[j]; order[j] = order[j - 1]; order[j - 1] = t; }
+    for (uint32_t y = 0; y < H; ++y) {
+        for (uint32_t x = 0; x < W; ++x) {
+            const uint32_t p = y * W + x;
+            if (id[2 * p + 1] != 0 && (id[2 * p + 1] >> 20) != 1u) in_ids++;
+            ray_t r = pixel_ray(&c, W, H, x + 0.5, y + 0.5);
+            double top = 1e30;
+            {
+                double oc[3] = { -opq[0], -opq[1], -opq[2] };
+                double bb = dot3(oc, r.d), cc = dot3(oc, oc) - (double)opr * opr, h = bb * bb - cc;
+                if (h >= 0) top = -bb - sqrt(h);
+            }
+            double T = 1.0, C[3] = { 0, 0, 0 };
+            for (int n = 0; n < NS && T >= 1.0 / 255.0; ++n) {
+                const int i = order[n];
+                const double cen[3] = { pos[3 * i], pos[3 * i + 1], pos[3 * i + 2] };
+                const double tc = dot3(cen, r.d);
+                if (tc > top) { behind++; continue; }
+                const double b2 = dot3(cen, cen) - tc * tc, R2 = (double)rad[i] * rad[i];
+                if (b2 >= R2) continue;
+                double al = (1.0 - exp(-(double)splat * rad[i])) * exp(-3.125 * b2 / R2);
+                if (al > 0.99) al = 0.99;
+                if (al < 1.0 / 1024.0) continue;
+                for (int j = 0; j < 3; ++j) C[j] += T * al * lc[i >= NS / 2][j];
+                T *= 1.0 - al;
+            }
+            const double A = 1.0 - T;
+            const uint32_t cw = L[p], dw = L[2 * np + p];
+            const double ga = dw ? (cw >> 24) / 255.0 : 0.0;
+            if (fabs(ga - A) > 3.0 / 255.0) {
+                bad_a++;
+                if (bad_a <= 6) printf("    pixel (%u, %u): the layer's opacity %.3f, the reference's %.3f\n", x, y, ga, A);
+            }
+            if (A >= 8.0 / 255.0 && dw) {
+                covered++;
+                double e = 0.0;
+                for (int j = 0; j < 3; ++j) e = fmax(e, fabs(((cw >> (8 * j)) & 0xFFu) / 255.0 - lin_srgb(C[j] / A)));
+                if (e > 6.0 / 255.0) { bad_c++; if (bad_c <= 6) printf("    pixel (%u, %u): its colour off by %.0f / 255\n", x, y, e * 255.0); }
+            }
+        }
+    }
+    printf("    %d pixels covered, %d splats' pixels behind the opaque sphere; %d opacities and %d colours off\n", covered, behind, bad_a, bad_c);
+    EXPECT_EQ(0, in_ids);
+    EXPECT_GT(covered, (int)(np / 2));
+    EXPECT_GT(behind, 0);
+    EXPECT_LE(bad_a, (int)(np / 200));
+    EXPECT_LE(bad_c, (int)(np / 200));
+    free(order); free(L); free(id); free(pos); free(rad);
+    f_close(&fx);
+}
+
 UTEST(render, culling_and_compute_raster_change_nothing) {
     fix_t fx;
     if (!f_open(&fx)) UTEST_SKIP(f_skip_reason());
@@ -10573,7 +10681,7 @@ static void lod_fit_errors(const lod_host_t* h, const md_system_t* sys, const md
 }
 
 /* The handover from level m to level m + 1 (m = 0: from the atoms to the first level's points; levels 1-based): the
-   lod band set so that its m-th halving lies across the middle of the depths of the points of level m + 1, every
+   lod band set so that its m-th step (MD_RENDER_MOL_LOD_STEP) lies across the middle of the depths of the points of level m + 1, every
    band before wholly passed and every one after not reached (the view far enough for that: its nearest point at
    least as far as the depths' spread). Drawn, against the same batches unfaded with the visibility the THIN hashes
    give each element by the point at level m + 1 that stands for it: a child out where its parent is in, to the bit.
@@ -10625,8 +10733,8 @@ static int lod_handover(fix_t* fx, const lod_host_t* h, const md_render_mol_topo
     rep.key  = 7;
     rep.type = MD_RENDER_MOL_REP_SPACEFILL;
     rep.params.spacefill.radius_scale = 1.0f;
-    rep.params.spacefill.lod[0] = band[0] * (float)(1u << m);
-    rep.params.spacefill.lod[1] = band[1] * (float)(1u << m);
+    rep.params.spacefill.lod[0] = band[0] / powf(MD_RENDER_MOL_LOD_STEP, (float)m);
+    rep.params.spacefill.lod[1] = band[1] / powf(MD_RENDER_MOL_LOD_STEP, (float)m);
     rep.color.mode = MD_RENDER_COLOR_UNIFORM;
     rep.color.uniform = 0xFF8080FFu;
     md_render_batch_t b[2 + 2 * MD_RENDER_MOL_LOD_LEVELS], r[2 + 2 * MD_RENDER_MOL_LOD_LEVELS];
@@ -10660,7 +10768,7 @@ static int lod_handover(fix_t* fx, const lod_host_t* h, const md_render_mol_topo
             int covered = 0;
             diff = compare_views(fx, fx->view, ref, W, H, &covered);
             printf("    level %u to %u across %.2f .. %.2f px/A: %u of %u as their sphere, %d pixels covered, %d differ\n", m, m + 1,
-                   rep.params.spacefill.lod[0] / (float)(1u << m), rep.params.spacefill.lod[1] / (float)(1u << m), *took, np, covered, diff);
+                   rep.params.spacefill.lod[0] * powf(MD_RENDER_MOL_LOD_STEP, (float)m), rep.params.spacefill.lod[1] * powf(MD_RENDER_MOL_LOD_STEP, (float)m), *took, np, covered, diff);
         }
         md_render_view_destroy(fx->gfx, ref);
     }
@@ -10856,9 +10964,10 @@ UTEST(render, mol_lod_of_lipids) {
     EXPECT_GE(pieces, 64u * 5u);
     EXPECT_LE(per_lipid_max, 7u);
     EXPECT_EQ(0u, broken);
-    ASSERT_EQ(2u, h.levels);
-    EXPECT_EQ(64u, h.count[1]);
-    EXPECT_EQ(0u, h.keyed[1]);
+    ASSERT_EQ(3u, h.levels);                                /* pieces, pairs of them or so, the lipids */
+    EXPECT_EQ(64u, h.count[2]);
+    EXPECT_EQ(0u, h.keyed[2]);
+    EXPECT_EQ(h.count[1], h.keyed[1]);
     EXPECT_EQ(h.count[0], h.keyed[0]);
 
     md_gpu_mem_t mem = md_gpu_malloc(fx.gfx, MD_GPU_MEM_DEVICE, plan.size);
@@ -10892,9 +11001,10 @@ UTEST(render, mol_lod_of_lipids) {
     uint32_t zero = 0;
     for (uint32_t i = 0; i < h.total; ++i) {
         const uint32_t j = i < h.count[0] ? 0 : 1;
+        zero += pts[4 * i + 3] == 0.0f;
+        if (j && i < h.count[0] + h.count[1]) continue;     /* the pieces' pairs: neither */
         hi[j] = MD_MAX(hi[j], pts[4 * i + 3]);
         if (j) lo1 = MD_MIN(lo1, pts[4 * i + 3]);
-        zero += pts[4 * i + 3] == 0.0f;
     }
     printf("    piece radii up to %.2f A, a lipid's %.2f to %.2f A, %u not drawn\n", hi[0], lo1, hi[1], zero);
     EXPECT_LT(hi[0], 6.0f);
@@ -10902,13 +11012,13 @@ UTEST(render, mol_lod_of_lipids) {
     EXPECT_LT(hi[1], 14.0f);
     EXPECT_EQ(0u, zero);
 
-    /* the pieces to the lipids' spheres, against the bits (the band halved once, over the lipids' depths) */
+    /* to the lipids' spheres, against the bits (the band stepped twice, over the lipids' depths) */
     const uint32_t W = 160, H = 120;
     double zspan = 0;
     md_render_camera_t cam = lod_camera(&h, &state, n, W, H, 0.0, &zspan);
     cam = lod_camera(&h, &state, n, W, H, zspan * 1.2 + 20.0, NULL);
     uint32_t took = 0, parents = 0;
-    EXPECT_EQ(0, lod_handover(&fx, &h, &topo, dyn, &atoms, pts, n, 1, cam, W, H, content, &took, &parents));
+    EXPECT_EQ(0, lod_handover(&fx, &h, &topo, dyn, &atoms, pts, n, 2, cam, W, H, content, &took, &parents));
     EXPECT_GT(took, parents / 10);
     EXPECT_LT(took, parents - parents / 10);
 
@@ -11006,13 +11116,13 @@ UTEST(render, mol_spacefill_lod) {
         EXPECT_EQ(0u, b[1].fade.mode);
         uint32_t k = 2;
         float s = 1.0f;
-        for (uint32_t j = 0; j < h.levels; ++j, s *= 0.5f) {
+        for (uint32_t j = 0; j < h.levels; ++j, s *= MD_RENDER_MOL_LOD_STEP) {
             if (h.keyed[j]) {
                 EXPECT_EQ((uint64_t)7 << 8 | (MD_RENDER_MOL_PART_LOD + 2 * j), b[k].key);
                 EXPECT_EQ(h.keyed[j], b[k].count);
                 EXPECT_EQ(topo.lod_key[j + 1], b[k].fade.key);
-                EXPECT_EQ(4.0f * s, b[k].fade.in[0]);
-                EXPECT_EQ(1.5f * s, b[k].fade.out[1]);
+                EXPECT_NEAR(4.0f * s, b[k].fade.in[0], 1e-5f);
+                EXPECT_NEAR(3.0f * MD_RENDER_MOL_LOD_STEP * s, b[k].fade.out[1], 1e-5f);
                 k++;
             }
             if (h.count[j] > h.keyed[j]) {
@@ -11036,6 +11146,43 @@ UTEST(render, mol_spacefill_lod) {
         EXPECT_EQ(0, lod_handover(&fx, &h, &topo, dyn, &atoms, pts, n, m, cam, W, H, content, &took, &parents));
         EXPECT_GT(took, parents / 10);
         EXPECT_LT(took, parents - parents / 10);
+    }
+
+    /* Licorice: the same levels as splats, the first's band to the second its own (lod_far), the next ones stepped from
+       it; a far band not past lod's end, or wider than a step, refused */
+    {
+        md_render_mol_rep_t lr = rep;
+        lr.type = MD_RENDER_MOL_REP_LICORICE;
+        memset(&lr.params, 0, sizeof(lr.params));
+        lr.params.licorice.radius = 0.3f;
+        lr.params.licorice.lod[0] = 4.0f; lr.params.licorice.lod[1] = 3.0f;
+        lr.params.licorice.lod_far[0] = 1.2f; lr.params.licorice.lod_far[1] = 0.9f;
+        md_render_batch_t lb[64];
+        const uint32_t ln = md_render_mol_emit(&topo, dyn, &atoms, &lr, lb, 64);
+        ASSERT_GT(ln, 2u);
+        ASSERT_LE(ln, 64u);
+        uint32_t levels_seen = 0;
+        for (uint32_t k = 0; k < ln; ++k) {
+            const uint32_t part = (uint32_t)(lb[k].key & 0xFFu) - MD_RENDER_MOL_PART_LOD;
+            if (part >= 2u * MD_RENDER_MOL_LOD_LEVELS) continue;
+            const uint32_t j = part / 2;
+            const float s = j == 0 ? 1.0f : powf(MD_RENDER_MOL_LOD_STEP, (float)(j - 1));
+            const float in0 = j == 0 ? 4.0f : 1.2f * s, in1 = j == 0 ? 3.0f : 0.9f * s;
+            EXPECT_GT(lb[k].style.spheres.splat, 0.0f);
+            EXPECT_NEAR(in0, lb[k].fade.in[0], 1e-5f);
+            EXPECT_NEAR(in1, lb[k].fade.in[1], 1e-5f);
+            if ((part & 1u) == 0) {                       /* keyed: out across the next level's band */
+                const float t = j == 0 ? 1.0f : MD_RENDER_MOL_LOD_STEP;
+                EXPECT_NEAR(j == 0 ? 1.2f : in0 * t, lb[k].fade.out[0], 1e-5f);
+                EXPECT_NEAR(j == 0 ? 0.9f : in1 * t, lb[k].fade.out[1], 1e-5f);
+            }
+            levels_seen |= 1u << j;
+        }
+        EXPECT_EQ((1u << h.levels) - 1u, levels_seen);
+        lr.params.licorice.lod_far[0] = 3.5f;             /* past lod's end */
+        EXPECT_EQ(0u, md_render_mol_emit(&topo, dyn, &atoms, &lr, lb, 64));
+        lr.params.licorice.lod_far[0] = 1.6f;             /* wider than a step */
+        EXPECT_EQ(0u, md_render_mol_emit(&topo, dyn, &atoms, &lr, lb, 64));
     }
 
     /* From far, each level's spheres, unfaded: a pick is a residue's, and they cover about what the atoms do */

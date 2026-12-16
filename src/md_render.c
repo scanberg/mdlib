@@ -155,6 +155,7 @@ enum {
     F_SPL_THROUGH  = 1u << 21,
     F_FADE_BY_ID   = 1u << 21,    /* CAPSULES, POLYGONS: the fade keyed by the element's id (the through bit, of another kind) */
     F_DASHED       = 1u << 22,
+    F_SPLAT        = 1u << 22,    /* SPHERES: Gaussian splats, their density in `dash` (the dashed bit, of another kind) */
     F_DISPLACED    = 1u << 23,
     F_SIDE         = 1u << 24,
     F_CIRCLE       = 1u << 25,
@@ -310,11 +311,14 @@ typedef struct gpu_lists_t {
                                        an append past them is lost, its count kept */
     uint32_t      res_cap, res_budget;     /* the residency's candidates held; its budget (resident_cost's units, saturated) */
     md_gpu_addr_t res;                     /* its header, histogram, candidates, chosen (md_render.slang's res_*); 0 none */
+    md_gpu_addr_t spl, spr, spp, spt;      /* the splats: their elements, records, tiles' runs, tiles' counts and starts (splat_*) */
+    uint32_t      spt_w, spt_n;            /* tiles of SPLAT_TILE pixels across, in all */
+    uint32_t      lay_k, _sppad;           /* the layer planes: kbuf_k, and the splats' (the last) */
 } gpu_lists_t;
 
 /* The lists (gpu_lists_t.caps; md_render.slang's L_*), in ensure_lists' order */
 enum { L_CVIS, L_CST, L_HW0, L_HW1, L_ST0, L_ST1, L_SMALL, L_HW2, L_ST2, L_HW3, L_ST3, L_HW2B, L_HW2G, L_TILES,
-       L_HW4, L_ST4, L_TR0, L_TR1, L_TR4, L_HW2F, L_CR, L_CRC, L_HW2X, L_CRT, L_COUNT };
+       L_HW4, L_ST4, L_TR0, L_TR1, L_TR4, L_HW2F, L_CR, L_CRC, L_HW2X, L_CRT, L_SPL, L_SPR, L_SPP, L_SPT, L_COUNT };
 
 /* counters[] (md_render.slang C_*) */
 enum {
@@ -363,9 +367,13 @@ enum {
     C_GRID_CRC = 888,               /* raster_clusters_capsules' grid [phase - 1]: 888, 892 */
     C_CRT1 = 896, C_CRT2 = 897,     /* blocks of the clusters of at most 8 spheres (Lists.crt): phase 1, 2 */
     C_GRID_CRT = 900,               /* raster_clusters_tiny's grid [phase - 1]: 900, 904 */
-    C_COUNT = 908,
+    C_SPL = 908,                    /* the splats listed (Lists.spl), both phases */
+    C_SPP = 909,                    /* their tiles, in all (Lists.spp's entries asked for) */
+    C_COUNT = 912,
 };
 #define IMPLICIT_CLUSTER 64u
+#define SPLAT_TILE  8u      /* md_render.slang's SPT */
+#define SPLAT_REC   48u     /* bytes a splat's record (SPLAT_REC float4) */
 #define CTR(v, i) ((v)->counters + (md_gpu_addr_t)(i) * 4u)
 
 #define MAX_BATCHES 4095u
@@ -449,7 +457,8 @@ void md_render_debug_pass_hook(void (*hook)(void* user, const char* pass), void*
     X(k_refit_heavy, refit_heavy) X(k_cull_heavy, cull_heavy) X(k_resolve_heavy, resolve_heavy) X(k_resolve_poly, resolve_poly) \
     X(k_spline_order, spline_order) X(k_spline_records, spline_records) X(k_spline_sections, spline_sections) \
     X(k_refit_roots, refit_roots) X(k_cull_roots, cull_roots) X(k_bound_copies, bound_copies) X(k_cull_copies, cull_copies) \
-    X(k_inst_grid, inst_grid)
+    X(k_inst_grid, inst_grid) X(k_splat_prep, splat_prep) X(k_splat_scan, splat_scan) X(k_splat_fill, splat_fill) \
+    X(k_splat_resolve, splat_resolve)
 /* the compute raster's (64-bit minimum and maximum: atomic_int64) */
 #define MDR_KERNELS_I64(X) \
     X(k_raster_small, raster_small) X(k_raster_spheres, raster_clusters_spheres) X(k_raster_capsules, raster_clusters_capsules) \
@@ -793,6 +802,9 @@ struct md_render_view {
     md_gpu_addr_t       layer_mem;
     size_t              layer_cap;
     uint32_t            kbuf_k;            /* of the last raster; 0: none */
+    uint32_t            lay_k;             /* the layer planes: kbuf_k, and one more for the splats' layer */
+    uint32_t            spt_w, spt_n;      /* the splats' tiles: across, in all */
+    md_gpu_addr_t       spt_mem;           /* their counts, starts and cursors (Lists.spt) */
     bool                kbuf_split;        /* by the two-pass fallback */
     md_gpu_addr_t       bounds_mem;        /* per cluster: 2 float4 bounds, 1 uint state */
     md_gpu_addr_t       smap_mem;          /* per spline part (elements times instances): its record and kept neighbours (Lists.smap) */
@@ -1050,6 +1062,7 @@ static void canonical_geometry(md_render_batch_t* out, const md_render_batch_t* 
         out->style.spheres.radius_scale = b->style.spheres.radius_scale;
         out->style.spheres.radius_add   = b->style.spheres.radius_add;
         out->style.spheres.spline_index = b->style.spheres.spline_index;
+        out->style.spheres.splat        = b->style.spheres.splat;
     } else if (b->kind == MD_RENDER_CAPSULES) {
         const md_render_capsule_style_t* c = &b->style.capsules;
         out->style.capsules.radius       = c->radius;
@@ -1389,6 +1402,11 @@ static uint32_t xform_mats(const md_render_batch_t* b) {
 static uint64_t batch_work(const md_render_batch_t* b) {
     if (!culled_kind(b->kind)) return 0;
     return (uint64_t)b->count * instance_count(b);
+}
+
+/* A batch of Gaussian splats (spheres.splat): accumulated along the rays (splat_resolve), not rastered */
+static bool splat_batch(const md_render_batch_t* b) {
+    return b->kind == MD_RENDER_SPHERES && b->style.spheres.splat > 0.0f && batch_work(b);
 }
 
 /* A batch drawn into the K-buffer (TRANSPARENCY) */
@@ -1834,6 +1852,7 @@ static void fill_batch(gpu_batch_t* g, const md_render_batch_t* b, uint32_t n_in
         g->s0 = b->style.spheres.radius_scale;
         g->s1 = b->style.spheres.radius_add;
         if (b->style.spheres.spline_index && b->index) f |= F_SPL_INDEX;
+        if (b->style.spheres.splat > 0.0f) { f |= F_SPLAT; g->dash = b->style.spheres.splat; }
         if (p->point_color && b->color.mode == MD_RENDER_COLOR_POINTS) {   /* in the capsules' side's place (F_PT_COLOR) */
             g->cap_side = p->point_color;
             f |= F_SIDE;
@@ -2482,6 +2501,9 @@ static void list_needs(uint64_t out[L_COUNT], const uint32_t* c) {
     out[L_CRC]   = (uint64_t)c[C_CRC1] + c[C_CRC2];
     out[L_HW2X]  = (uint64_t)c[C_HWSX1] + c[C_HWSX2];
     out[L_CRT]   = (uint64_t)c[C_CRT1] + c[C_CRT2];
+    out[L_SPL]   = c[C_SPL];
+    out[L_SPR]   = c[C_SPL];
+    out[L_SPP]   = c[C_SPP];
 }
 
 /* The counts of the rasters whose stats have come back: the most each list
@@ -2562,16 +2584,18 @@ static bool ensure_vis(md_gpu_stream_t s, md_render_view_t v, const md_render_fr
 }
 
 static bool ensure_lists(md_gpu_stream_t s, md_render_view_t v, const uint64_t work[HW_KINDS], uint64_t blocks_all, uint64_t blocks, bool compute,
-                         const uint64_t trw[3], uint32_t kbuf_k) {
+                         const uint64_t trw[3], uint32_t kbuf_k, uint64_t spw) {
     const uint64_t tot = work[0] + work[1] + work[2] + work[3];
     /* Cluster entries are 8 bytes, element entries 4 (a global work index).
        Triangles are never small */
     const uint64_t tiles = (uint64_t)((v->width + 7u) / 8u) * ((v->height + 7u) / 8u);
+    const uint32_t spt_w = (v->width + SPLAT_TILE - 1u) / SPLAT_TILE, spt_n = spt_w * ((v->height + SPLAT_TILE - 1u) / SPLAT_TILE);
     /* the cull's entries: blocks, phase 1's and phase 2's retests of the same */
     const uint64_t worst[L_COUNT] = { 2u * blocks_all, blocks_all, work[0], work[1], work[0], work[1], tot, work[2], work[2], work[3], work[3], work[2], 16u * work[2],
                                       (work[2] || work[3]) ? 2u * tiles : 0u, work[4], work[4], trw[0], trw[1], trw[2], 16u * work[2], compute ? 2u * blocks : 0u,
-                                      compute ? 2u * blocks : 0u, work[2], compute ? 2u * blocks : 0u };
-    const uint32_t esize[L_COUNT] = { 16, 16, 4, 4, 4, 4, 4, 4, 4, 4, 4, 320, 4, 4, 4, 4, 4, 4, 4, 4, 16, 16, 4, 16 };   /* SPLINE_RECORD float4; spline_pieces' 16 */
+                                      compute ? 2u * blocks : 0u, work[2], compute ? 2u * blocks : 0u,
+                                      spw, spw, 32u * spw, spw ? 3u * (uint64_t)spt_n + 1u : 0u };
+    const uint32_t esize[L_COUNT] = { 16, 16, 4, 4, 4, 4, 4, 4, 4, 4, 4, 320, 4, 4, 4, 4, 4, 4, 4, 4, 16, 16, 4, 16, 4, SPLAT_REC, 4, 4 };   /* SPLINE_RECORD float4; spline_pieces' 16 */
     const uint64_t npx = (uint64_t)v->width * v->height;
     uint64_t sizes[L_COUNT], mx[L_COUNT];
     for (int i = 0; i < L_COUNT; ++i) {
@@ -2589,6 +2613,10 @@ static bool ensure_lists(md_gpu_stream_t s, md_render_view_t v, const uint64_t w
     sizes[L_TILES] = mx[L_TILES] = worst[L_TILES];
     sizes[L_HW2] = sizes[L_HW2B] = list_cap_for(worst[L_HW2], v->list_seen[L_HW2], esize[L_HW2] + esize[L_HW2B], npx, 0xFFFFFFFEu, &mx[L_HW2]);
     mx[L_HW2B] = mx[L_HW2];
+    /* the splats' records go with their list; the tiles' arrays are the target's */
+    sizes[L_SPL] = sizes[L_SPR] = list_cap_for(worst[L_SPL], v->list_seen[L_SPL], esize[L_SPL] + esize[L_SPR], npx, 0xFFFFFFFEu, &mx[L_SPL]);
+    mx[L_SPR] = mx[L_SPL];
+    sizes[L_SPT] = mx[L_SPT] = worst[L_SPT];
     size_t need = 0;
     for (int i = 0; i < L_COUNT; ++i) need += (size_t)align_addr((sizes[i] + 1) * esize[i]);
     /* The lists' sizes have their headroom already (list_cap_for): their memory an eighth past them when it grows
@@ -2608,7 +2636,7 @@ static bool ensure_lists(md_gpu_stream_t s, md_render_view_t v, const uint64_t w
     uint32_t caps[L_COUNT];
     md_gpu_addr_t o = v->list_mem;
     md_gpu_addr_t* dst[L_COUNT] = { &l.cvis, &l.cst, &l.hw0, &l.hw1, &l.st0, &l.st1, &l.small, &l.hw2, &l.st2, &l.hw3, &l.st3, &l.hw2b, &l.hw2g, &l.tiles, &l.hw4, &l.st4,
-                                    &l.tr0, &l.tr1, &l.tr4, &l.hw2f, &l.cr, &l.crc, &l.hw2x, &l.crt };
+                                    &l.tr0, &l.tr1, &l.tr4, &l.hw2f, &l.cr, &l.crc, &l.hw2x, &l.crt, &l.spl, &l.spr, &l.spp, &l.spt };
     for (int i = 0; i < L_COUNT; ++i) {
         *dst[i] = o;
         o += align_addr((sizes[i] + 1) * esize[i]);
@@ -2632,16 +2660,30 @@ static bool ensure_lists(md_gpu_stream_t s, md_render_view_t v, const uint64_t w
         l.vis_cap = v->vis_cap;
     }
     const size_t px = (size_t)v->width * v->height;
-    /* the K-buffer and its K layer planes */
+    /* the K-buffer and its K layer planes, and the splats' layer after them */
+    const uint32_t lay_k = kbuf_k + (spw ? 1u : 0u);
     if (kbuf_k) {
-        if (!gpu_realloc_exact(s, &v->kbuf, &v->kbuf_cap, px * kbuf_k * 8u) ||
-            !gpu_realloc_exact(s, &v->layer_mem, &v->layer_cap, px * kbuf_k * 12u)) return false;
+        if (!gpu_realloc_exact(s, &v->kbuf, &v->kbuf_cap, px * kbuf_k * 8u)) return false;
     } else {
         if (v->kbuf) md_gpu_free(s, v->kbuf);
-        if (v->layer_mem) md_gpu_free(s, v->layer_mem);
-        v->kbuf = v->layer_mem = 0;
-        v->kbuf_cap = v->layer_cap = 0;
+        v->kbuf = 0;
+        v->kbuf_cap = 0;
     }
+    if (lay_k) {
+        if (!gpu_realloc_exact(s, &v->layer_mem, &v->layer_cap, px * lay_k * 12u)) return false;
+    } else {
+        if (v->layer_mem) md_gpu_free(s, v->layer_mem);
+        v->layer_mem = 0;
+        v->layer_cap = 0;
+    }
+    v->lay_k = lay_k;
+    v->spt_w = spw ? spt_w : 0u;
+    v->spt_n = spw ? spt_n : 0u;
+    v->spt_mem = spw ? l.spt : 0;
+    l.lay_k  = lay_k;
+    l.spt_w  = v->spt_w;
+    l.spt_n  = v->spt_n;
+
     /* the residency's: candidates (cull_roots, phase 2) and the chosen (mode 3) */
     l.res = 0;
     l.res_cap = MD_RENDER_RESIDENT_CAP;
@@ -2664,9 +2706,9 @@ static bool ensure_lists(md_gpu_stream_t s, md_render_view_t v, const uint64_t w
         if (!gpu_realloc(s, &v->ctile_mem, &v->ctile_cap, (words + (size_t)tiles) * 4u)) return false;
         l.ctiles = v->ctile_mem;
     }
-    v->t.layers       = kbuf_k ? v->layer_mem : 0;
-    v->t.layer_count  = kbuf_k;
-    v->t.layer_stride = kbuf_k ? (uint32_t)px : 0;
+    v->t.layers       = lay_k ? v->layer_mem : 0;
+    v->t.layer_count  = lay_k;
+    v->t.layer_stride = lay_k ? (uint32_t)px : 0;
     if (!v->counters) v->counters = md_gpu_malloc(s, MD_GPU_MEM_DEVICE, C_COUNT * 4u).gpu;
     if (!v->lists_buf) v->lists_buf = md_gpu_malloc(s, MD_GPU_MEM_DEVICE, sizeof(gpu_lists_t) + sizeof(caps)).gpu;
     if (!v->counters || !v->lists_buf) return false;
@@ -2924,6 +2966,19 @@ static bool run_raster_kb(md_gpu_stream_t s, md_render_view_t v, const uint64_t 
     return true;
 }
 
+/* The splats the cull listed into the tiles: their records and counts, the tiles' starts, each splat in its tiles'
+   runs (splat_prep, splat_scan, splat_fill). Args.px: the groups striding the list. */
+static bool run_splat_bins(md_gpu_stream_t s, md_render_view_t v) {
+    md_render_ctx_t r = v->r;
+    if (!md_gpu_memset(s, v->spt_mem, 0, ((size_t)3u * v->spt_n + 1u) * 4u) || !md_gpu_memset(s, CTR(v, C_SPP), 0, 4u)) return false;
+    gpu_args_t a = base_args(v);
+    const uint32_t g = v->list_cap[L_SPL] / 64u + 1u;
+    a.px = g < 4096u ? g : 4096u;
+    return md_gpu_launch(s, r->k_splat_prep, md_gpu_grid(a.px, 1, 1), &a, sizeof(a)) &&
+           md_gpu_launch(s, r->k_splat_scan, md_gpu_grid(1, 1, 1), &a, sizeof(a)) &&
+           md_gpu_launch(s, r->k_splat_fill, md_gpu_grid(a.px, 1, 1), &a, sizeof(a));
+}
+
 /* The light kinds' kernel, then a kernel for each heavy kind the frame has:
    splines and polygons together held 255 registers on the 1060 and spilled.
    After a raster (rastered) the light kernel takes only what the raster did
@@ -2980,6 +3035,14 @@ static const char* run_resolve(md_gpu_stream_t s, md_render_view_t v, const md_r
             if (!md_gpu_launch(s, v->r->k_resolve_poly, md_gpu_grid(groups, 1, 1), &ah, sizeof(ah))) return NULL;
             last = "resolve polygons";
         }
+    }
+    /* The splats' layer (splat_resolve) after every kind's resolve (its motion over theirs), before the K-buffer's,
+       which merges it (resolve_layers). Without a raster, their records anew (colours) from the raster's list. */
+    if (v->spt_n) {
+        if (last) PASS_DONE(last);
+        if (!rastered && !run_splat_bins(s, v)) return NULL;
+        if (!md_gpu_launch(s, v->r->k_splat_resolve, md_gpu_grid(v->spt_w, v->spt_n / v->spt_w, 1), &a, sizeof(a))) return NULL;
+        last = "splats";
     }
     /* The layers last: where one makes more of the pixel than the opaque
        surface, the motion is the layer's (over every kind's resolve) */
@@ -3405,6 +3468,7 @@ static bool view_draw(md_gpu_stream_t s, md_render_view_t v, const md_render_fra
         uint64_t work[HW_KINDS] = { 0, 0, 0, 0, 0 };
         bool has_kind[HW_KINDS] = { false, false, false, false, false };
         uint64_t trw[3] = { 0, 0, 0 };       /* transparent: spheres, capsules, triangles */
+        uint64_t spw = 0;                    /* splats */
         uint64_t blocks = 0;                 /* the clusters' blocks of 64 (raster_clusters): at most */
         uint64_t blocks_all = 0;             /* ... of every kind culled (the cull's entries) */
         for (uint32_t i = 0; i < f->batch_count; ++i) {
@@ -3416,6 +3480,7 @@ static bool view_draw(md_gpu_stream_t s, md_render_view_t v, const md_render_fra
             if (b->kind == MD_RENDER_SPHERES || b->kind == MD_RENDER_CAPSULES) blocks += bb;
             if (batch_work(b)) has_kind[k] = true;
             if (transparent(b)) trw[k == 4 ? 2 : k] += batch_work(b);
+            if (splat_batch(b) && !f->depth_only) spw += batch_work(b);
         }
         const uint32_t kbuf_k = (trw[0] || trw[1] || trw[2]) ? (f->layers ? f->layers : 4u) : 0u;
         const bool spl = has_kind[2] || has_kind[3];   /* the heavy twins run */
@@ -3426,7 +3491,7 @@ static bool view_draw(md_gpu_stream_t s, md_render_view_t v, const md_render_fra
         if (!ensure_vis(s, v, f, gv.total_cluster_work, blocks_all)) return false;
         v->res_on = false;
         if (g_root_cull && occlusion) for (uint32_t i = 0; i < f->batch_count; ++i) v->res_on |= f->batches[i].resident_px > 0.0f;
-        if (!ensure_lists(s, v, work, blocks_all, blocks, compute, trw, kbuf_k)) return false;
+        if (!ensure_lists(s, v, work, blocks_all, blocks, compute, trw, kbuf_k, spw)) return false;
         /* (its header but the last cut, its histograms, cleared) */
         if (v->res_on && (!v->res_mem || !md_gpu_memset(s, v->res_mem, 0, 12u) || !md_gpu_memset(s, v->res_mem + 16u, 0, (RES_HEAD - 4u) * 4u))) v->res_on = false;
         /* State lists: rebuilt only when the state bits or the geometry
@@ -3574,6 +3639,10 @@ static bool view_draw(md_gpu_stream_t s, md_render_view_t v, const md_render_fra
         if (kbuf_k) {
             if (!run_raster_kb(s, v, trw)) return false;
             PASS_DONE("raster transparent");
+        }
+        if (v->spt_n) {
+            if (!run_splat_bins(s, v)) return false;
+            PASS_DONE("splat bins");
         }
         if (state_lists) {
             if (!run_state_lists(s, v, gv.total_cluster_work, spl)) return false;

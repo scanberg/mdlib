@@ -184,7 +184,10 @@ extern const md_render_mol_bond_style_t md_render_mol_bond_styles[MD_RENDER_MOL_
 #define MD_RENDER_MOL_SMALL 16
 
 /* Levels of spacefill's level of detail, at most (md_render_mol_topo_t) */
-#define MD_RENDER_MOL_LOD_LEVELS 4
+#define MD_RENDER_MOL_LOD_LEVELS 6
+/* Each level's band the one before's times this: its points stand for up to 4 of the one before's, their radius
+   4^(1/3) the radius of those, as many pixels across where they take over */
+#define MD_RENDER_MOL_LOD_STEP 0.62996f
 
 /* The cartoon's rings of nucleotides: 3 .. 7 atoms (MD_RING_MAX_SIZE), a
    batch for each size there is */
@@ -505,7 +508,7 @@ typedef struct md_render_mol_topo_t {
        hydrogen going with the heavy atom before it. Consecutive light ones
        of a molecule, bonded, merge up to 10 (a glycine and its neighbour).
        Each next level runs over the points of the one before, a cluster's
-       at a time: up to 8 consecutive, about equal, ending where the next is
+       at a time: up to 4 consecutive, about equal, ending where the next is
        not within two bonds of the run (one of atoms of no bonds, a model of
        beads unbonded, joining its neighbour in the molecule's order); a
        level of more than 3/4 of the points it runs over is not made. A cluster of one point (a molecule down to
@@ -526,7 +529,8 @@ typedef struct md_render_mol_topo_t {
        static atom's point (points 0 .. point_count - small_atom_count - 1)
        its first level's point, and lod_key[j] each of level j's first
        lod_keyed[j - 1] points its point at level j + 1, as the batch of its
-       own level numbers the points (from its first: lod_count[j - 1] + k):
+       own level numbers the points (from its first: lod_count[j - 1] + k);
+       lod_key[0] the other points (small molecules', derived) themselves:
        the key of their fade (md_render_fade_t.key), so each hands over
        whole. A point never spans clusters of the level before, so its key
        point lies within their bounds. */
@@ -539,9 +543,9 @@ typedef struct md_render_mol_topo_t {
                                                                    within a molecule   */
     uint32_t      lod_keyed_clusters[MD_RENDER_MOL_LOD_LEVELS];
     md_gpu_addr_t lod_cluster_offset[MD_RENDER_MOL_LOD_LEVELS]; /* uint32 [count + 1] */
-    md_gpu_addr_t lod_key[MD_RENDER_MOL_LOD_LEVELS];            /* uint32: [0] per static
-                                                                   point, [j] per keyed
-                                                                   point of level j    */
+    md_gpu_addr_t lod_key[MD_RENDER_MOL_LOD_LEVELS];            /* uint32: [0] per point
+                                                                   and derived point, [j]
+                                                                   per keyed of level j */
     md_gpu_addr_t lod_range;               /* internal: uint2 per point, its static
                                               points [begin, end)                       */
     md_gpu_addr_t lod_residue;             /* uint32 per point                          */
@@ -973,15 +977,24 @@ typedef struct md_render_mol_rep_t {
            across which the atoms (those not of small molecules) hand over
            to the first level of the topology's spheres (its level of
            detail), each sphere whole, by THIN; level j + 1's to level j +
-           2's across the band halved j + 1 times (each level's spheres
-           about twice the radius of the last's). Their colour, visibility,
+           2's across the band times 4^(-1/3) j + 1 times (each level's
+           spheres about 4^(1/3) the radius of the last's). Their colour, visibility,
            selection and pick their atom's (MD_RENDER_MOL_HIT_RESIDUE).
            {0, 0}: atoms throughout. The representation's own fade goes on:
            its `in` on the atoms, its `out` on the spheres of every level
            that stand in for no coarser ones, THIN only. */
         struct { float radius_scale; float lod[2]; } spacefill;
-        struct { float radius; } licorice;
-        struct { float ball_scale; float stick_radius; } ball_and_stick;
+        /* lod as spacefill's: the atoms and the sticks (each end by its
+           atom's residue's sphere) hand over to the topology's spheres,
+           whole, drawn as Gaussian splats (md_render_sphere_style_t.splat:
+           their opacity what the sticks cover); the small molecules' atoms
+           throughout, their sticks thinning out alone. {0, 0}: none.
+           lod_far: the band across which the first level hands over to the
+           second, each next level's stepped from it (a splat stays fine
+           while it is a few pixels across, farther than the sticks); {0, 0}:
+           stepped from lod, as spacefill's */
+        struct { float radius; float lod[2]; float lod_far[2]; } licorice;
+        struct { float ball_scale; float stick_radius; float lod[2]; float lod_far[2]; } ball_and_stick;
         struct { float radius; } bonds;
         struct { float radius; } pairs;
         /* md_gl's: a ribbon along the protein backbone, oriented as the
@@ -1015,7 +1028,7 @@ typedef struct md_render_mol_rep_t {
            `out` goes to the spheres. lod_coarse: {start, end}, farther,
            across which all of the cartoon hands over to the topology's
            level of detail (spacefill's spheres, each level's band the one
-           before's halved; their colours rep's lod_color), by THIN: the
+           before's times 4^(-1/3); their colours rep's lod_color), by THIN: the
            cartoon's far fallback. {0, 0}: none; not with a fade `out` of the
            representation's own */
         struct {

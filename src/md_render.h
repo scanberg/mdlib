@@ -351,6 +351,14 @@ typedef struct md_render_sphere_style_t {
        sphere at each control point, the tube's stand-in far away (its
        attributes the parts', so a THIN handover between the two is exact) */
     bool  spline_index;
+    /* > 0: Gaussian splats, not opaque spheres: each sphere a Gaussian of
+       sigma radius / 2.5, its peak opacity 1 - e^(-splat radius) (per
+       Angstrom: the coverage of what it stands for grows with its size).
+       Not rastered: accumulated along each pixel's ray, nearest first, up
+       to the opaque surface, into a transparent layer (targets.layers, the
+       last, its depth negated; md_compose lights it as a cloud). Not in the
+       ids (not picked); not in a depth-only frame. Sparse geometry far away */
+    float splat;
 } md_render_sphere_style_t;
 
 typedef struct md_render_capsule_style_t {
@@ -951,12 +959,14 @@ typedef struct md_render_targets_t {
                                   of the raster, jittered as the image; anywhere:
                                   of the view unjittered, still under the jitter  */
     /* The transparent layers (TRANSPARENCY), while the frame last drawn has
-       transparent batches (else 0): three planes of layer_count x
+       transparent batches or splats (else 0): three planes of layer_count x
        layer_stride words, layer i of pixel p (y * width + x) at
        i * layer_stride + p of each:
          colour   RGBA8, sRGB-encoded base colour as `color`, a: opacity
          normal   two halves, view-space unit normal, octahedral as `normal`
-         depth    float, reverse Z as `depth`; 0: no layer here or behind
+         depth    float, reverse Z as `depth`; 0: no layer here or behind;
+                  negated: the splats' (md_render_sphere_style_t.splat),
+                  their accumulation, its depth their opacity's mean
        front to back, nearer than the opaque surface. */
     md_gpu_addr_t    layers;
     uint32_t         layer_count, layer_stride;

@@ -1331,8 +1331,8 @@ CellP lod_cell(Args a) {
     return cell;
 }
 
-// The coarse levels' points (lod_wide_first on), whose runs are long (a level's point stands for up to 8 of the one
-// before: the third level's about a thousand atoms, the fourth's ten): a group each, its lanes striding over the run,
+// The coarse levels' points (lod_wide_first on), whose runs are long (a level's point stands for up to 4 of the one
+// before: the third level's about 300 atoms, the sixth's 20 thousand): a group each, its lanes striding over the run,
 // their sums reduced, into lod_wide for lod_points to pack. A thread each, one lane walked ten thousand atoms while
 // the others idled: 1.9 ms of a trajectory's frame of 6CR4 (100K atoms, M4), each template's its own serial tail.
 groupshared float g_lod[64 * 13];

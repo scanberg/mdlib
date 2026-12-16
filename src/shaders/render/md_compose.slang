@@ -167,6 +167,16 @@ static const float AO_R_MAX         = 0.1;    // of the view's height
 static const float GOLDEN_ANGLE     = 2.39996323;
 static const float BLUR_TOLERANCE   = 2.0;    // tangent-plane distance, pixel footprints
 
+// The splats' layer's depth (md_render's splat_resolve: negated) where it makes at least half of the pixel; else 0
+float splat_surface(Args a, uint p) {
+    for (uint k = 0u; k < a.count && k < 9u; ++k) {
+        float d = asfloat(a.layers[2u * a.count * a.stride + k * a.stride + p]);
+        if (d == 0.0) break;
+        if (d < 0.0) return (a.layers[k * a.stride + p] >> 24) >= 128u ? -d : 0.0;
+    }
+    return 0.0;
+}
+
 // Level `a.level` of the linear depth: 0 from md_render's depth, each other
 // from the one before, a pixel kept per texel (the rotated grid)
 [shader("compute")]
@@ -177,7 +187,11 @@ void ao_linear(uint3 tid : SV_DispatchThreadID) {
     if (tid.x >= s.x || tid.y >= s.y) return;
     float z;
     if (a.level == 0u) {
-        z = linear_depth(a, a.depth.Load(int3(int2(tid.xy), 0)));
+        // the splats' layer where it makes most of the pixel, in front of the opaque surface: occluded and
+        // shadowed at its depth (splat_surface)
+        float d = a.depth.Load(int3(int2(tid.xy), 0));
+        if (a.count != 0u) d = max(d, splat_surface(a, tid.y * a.width + tid.x));
+        z = linear_depth(a, d);
     } else {
         z = lin_at(a, a.level - 1u, pick(int2(tid.xy)));
         if (a.level == 1u) a.nrm_h_out[tid.xy] = a.normal.Load(int3(pick(int2(tid.xy)), 0));
@@ -1322,12 +1336,23 @@ void slice(Args a, inout float3 C, inout float T, uint i, float3 P, float d) {
     }
 }
 
-// Layer k of the pixel p onto the ray
+// Layer k of the pixel p onto the ray. The splats' (its depth negated: md_render's splat_resolve) is a cloud, not a
+// film: occluded and shadowed as the opaque surface is (at its depth where it makes most of the pixel: ao_linear),
+// what it reflects all in proportion to its opacity.
 void layer(Args a, inout float3 C, inout float T, uint k, uint p, float3 V) {
     uint   c8 = a.layers[k * a.stride + p];
     float4 c  = float4(float(c8 & 0xFFu), float((c8 >> 8) & 0xFFu), float((c8 >> 16) & 0xFFu), float(c8 >> 24)) / 255.0;
     uint   nb = a.layers[a.count * a.stride + k * a.stride + p];
     float3 N  = oct_decode(float2(half_to_float(nb & 0xFFFFu), half_to_float(nb >> 16)));
+    float  d  = asfloat(a.layers[2u * a.count * a.stride + k * a.stride + p]);
+    if (d < 0.0) {
+        int2   q  = int2(int(p % a.width), int(p / a.width));
+        float2 vs = (a.use_ao | a.use_sh) != 0u ? vis_at(a, q, linear_depth(a, -d), N) : float2(1.0);
+        Lit    l  = shade(a, c.rgb, V, N, vs.x, vs.y);
+        C += T * c.a * (l.diffuse + l.specular);
+        T *= 1.0 - c.a;
+        return;
+    }
     film(a, C, T, c.rgb, c.a, V, N);
 }
 
@@ -1393,7 +1418,7 @@ void compose_body<let RICH : bool>(uint3 tid) {
     uint  kd[16];
     float sd[16];
     for (uint k = 0u; RICH && k < a.count && k < 8u; ++k) {
-        float d = asfloat(a.layers[2u * a.count * a.stride + k * a.stride + p]);
+        float d = abs(asfloat(a.layers[2u * a.count * a.stride + k * a.stride + p]));     // (negative: the splats')
         if (d == 0.0) break;
         tl[k] = dot(unproject(a, ndc, d) - O, D);
         kd[k] = k;

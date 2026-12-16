@@ -755,8 +755,10 @@ static void pack_unit(packer_t* p, const uint32_t* atoms, uint32_t n) {
 
 #define LOD_SPLIT    16.0f   /* a residue (a molecule's run of atoms of none) heavier than this is cut into pieces, */
 #define LOD_PIECE    10.0f   /* ... about equal and at most this heavy; lighter ones of a molecule, bonded, merge up to it */
-#define LOD_CHILDREN 8u      /* points of a level a point of the next stands for, at most */
-#define LOD_WIDE_LEVEL 2u    /* the level from which a point's sums are a group's (lod_points_wide): runs of ~1000 atoms */
+#define LOD_CHILDREN 4u      /* points of a level a point of the next stands for, at most */
+#define LOD_STEP MD_RENDER_MOL_LOD_STEP
+_Static_assert(LOD_CHILDREN == 4u, "MD_RENDER_MOL_LOD_STEP is 4^(-1/3)");
+#define LOD_WIDE_LEVEL 2u    /* the level from which a point's sums are a group's (lod_points_wide): runs of ~300 atoms */
 
 typedef struct lod_level_t {
     uint32_t  count, keyed, clusters, keyed_clusters;
@@ -2464,7 +2466,7 @@ static bool plan_body(md_render_mol_plan_t* out, const md_system_t* sys, const m
     L.lod_residue         = o; o = align256(o + (uint64_t)n_lp * 4u);
     for (uint32_t j = 0; j < MD_RENDER_MOL_LOD_LEVELS; ++j) {
         L.lod_cluster_offset[j] = o; o = align256(o + ((uint64_t)T->lod_cluster_count[j] + 1u) * 4u);
-        L.lod_key[j]            = o; o = align256(o + (j < n_lod ? (uint64_t)(j ? T->lod_keyed[j - 1] : static_atoms) * 4u : 0u));
+        L.lod_key[j]            = o; o = align256(o + (j < n_lod ? (uint64_t)(j ? T->lod_keyed[j - 1] : n_res + n_der) * 4u : 0u));
     }
     L.small_tables = o; o += small_mols ? SL.size : 0;
     L.size = o ? o : 256;
@@ -2500,7 +2502,10 @@ static bool plan_body(md_render_mol_plan_t* out, const md_system_t* sys, const m
         memcpy(img + L.lod_residue + (size_t)f * 4u, lv[j].res, (size_t)m * 4u);
         memcpy(img + L.lod_cluster_offset[j], lv[j].coff, ((size_t)lv[j].clusters + 1u) * 4u);
         uint32_t* key = (uint32_t*)(img + L.lod_key[j]);
-        if (j == 0) for (uint32_t k = 0; k < static_atoms; ++k) key[k] = n_res + n_der + lod_atom_key[k];
+        if (j == 0) {     /* every point: the static atoms' their first level's, the others (small, derived) themselves */
+            for (uint32_t k = 0; k < static_atoms; ++k) key[k] = n_res + n_der + lod_atom_key[k];
+            for (uint32_t k = static_atoms; k < n_res + n_der; ++k) key[k] = k;
+        }
         else        for (uint32_t k = 0; k < T->lod_keyed[j - 1]; ++k) key[k] = T->lod_count[j - 1] + lv[j - 1].key[k];
     }
     if (res) {
@@ -4199,16 +4204,20 @@ static void put(md_render_batch_t* out, uint32_t cap, uint32_t* n, const md_rend
 }
 
 /* The topology's level of detail (its spheres, coarser level by level), each level thinning in across its band, the
-   first `lod`, each next the one before's halved: spacefill's, and the cartoon's far away. `fade` the representation's
+   first `lod`, each next the one before's times LOD_STEP: spacefill's, and the cartoon's far away. `fade` the representation's
    (its `out` on the spheres that stand in for no coarser ones) */
 static void put_lod_levels(md_render_batch_t* out, uint32_t cap, uint32_t* n, const md_render_batch_t* base, const md_render_mol_topo_t* topo,
-                           const md_render_mol_rep_t* rep, md_gpu_addr_t dynamic, const float lod[2], float sphere_scale, const md_render_fade_t* fade) {
+                           const md_render_mol_rep_t* rep, md_gpu_addr_t dynamic, const float lod[2], const float* lod_far,
+                           float sphere_scale, float splat, const md_render_fade_t* fade) {
     float band[2] = { lod[0], lod[1] };
     for (uint32_t j = 0; j < topo->lod_levels; ++j) {
-        /* level j: its band the one before's halved; first its points that the next level's stand in for,
+        /* level j: its band the one before's times LOD_STEP; first its points that the next level's stand in for,
            keyed by them, thinning out across the next band (each by its own across this one), then the rest,
            the representation's `out` on them */
         const uint32_t keyed = topo->lod_keyed[j], kc = topo->lod_keyed_clusters[j];
+        /* the next level's band: lod_far after the first, if given */
+        const bool  far  = j == 0 && lod_far && lod_far[0] > 0.0f;
+        const float next[2] = { far ? lod_far[0] : LOD_STEP * band[0], far ? lod_far[1] : LOD_STEP * band[1] };
         md_render_batch_t bl = *base;
         bl.kind  = MD_RENDER_SPHERES;
         bl.id    = topo->lod_residue + (md_gpu_addr_t)topo->lod_first[j] * 4u;
@@ -4224,6 +4233,7 @@ static void put_lod_levels(md_render_batch_t* out, uint32_t cap, uint32_t* n, co
         bl.points.radius_table_count = 0;
         bl.cluster_offset = topo->lod_cluster_offset[j];
         bl.style.spheres.radius_scale = sphere_scale;
+        bl.style.spheres.splat        = splat;
         bl.fade = *fade;
         bl.fade.mode = MD_RENDER_FADE_THIN;
         memcpy(bl.fade.in, band, sizeof(bl.fade.in));
@@ -4232,8 +4242,8 @@ static void put_lod_levels(md_render_batch_t* out, uint32_t cap, uint32_t* n, co
             bk.key   = (rep->key << 8) | (MD_RENDER_MOL_PART_LOD + 2u * j);
             bk.count = keyed;
             bk.cluster_count = kc;
-            bk.fade.out[0] = 0.5f * band[0];
-            bk.fade.out[1] = 0.5f * band[1];
+            bk.fade.out[0] = next[0];
+            bk.fade.out[1] = next[1];
             bk.fade.key = topo->lod_key[j + 1];
             put(out, cap, n, &bk);
         }
@@ -4247,8 +4257,8 @@ static void put_lod_levels(md_render_batch_t* out, uint32_t cap, uint32_t* n, co
             br.cluster_count   = topo->lod_cluster_count[j] - kc;
             put(out, cap, n, &br);
         }
-        band[0] *= 0.5f;
-        band[1] *= 0.5f;
+        band[0] = next[0];
+        band[1] = next[1];
     }
 }
 
@@ -4417,6 +4427,53 @@ static void put_orders(md_render_batch_t* out, uint32_t cap, uint32_t* n, const 
     }
 }
 
+/* The splats' density (md_render_sphere_style_t.splat) of sticks of radius rs and balls of radius rb: a sphere of radius
+   R of atoms at SPLAT_RHO a cubic Angstrom holds (4/3) pi R^3 rho of them, each an area a on screen (a bond of
+   SPLAT_BOND seen from anywhere, 2 rs SPLAT_BOND pi/4, and its ball, pi rb^2; a licorice's joint's share of
+   it, half pi rs^2), against the splat's own area, 2 pi (R / 2.5)^2, about R^2: its peak opacity 1 - e^(-(4/3) pi rho a
+   R), the coverage with the overlaps (Beer-Lambert) */
+#define SPLAT_RHO  0.1f      /* atoms (hydrogens counted) a cubic Angstrom, a protein's about */
+#define SPLAT_BOND 1.2f      /* a bond's mean length (Angstrom), hydrogens' counted */
+#define SPLAT_VDW  1.5f      /* an atom's mean van der Waals radius (Angstrom) */
+static float splat_density(float rb, float rs) {
+    const float pi = 3.14159265f;
+    const float a  = 2.0f * rs * SPLAT_BOND * 0.25f * pi + (rb > 0.0f ? pi * rb * rb : 0.5f * pi * rs * rs);
+    return (4.0f / 3.0f) * pi * SPLAT_RHO * a;
+}
+
+/* A representation's level of detail band (spacefill's, licorice's, ball and stick's): {0, 0} none (false), else valid
+   (end / LOD_STEP >= start > end > 0: each level's band the one before's times LOD_STEP), its fade THIN alone and its bands outside the
+   levels'. False with an error (*bad) when not */
+static bool lod_band(const md_render_mol_rep_t* rep, const md_render_mol_topo_t* topo, const float band[2], const float* far, const char* what,
+                     bool* bad) {
+    if (band[0] == 0.0f && band[1] == 0.0f) return false;
+    if (far && (far[0] != 0.0f || far[1] != 0.0f) && !(far[0] > far[1] && far[1] > 0.0f && far[0] <= band[1] && LOD_STEP * far[0] <= far[1])) {
+        MD_LOG_ERROR("md_render_mol: %s's lod_far band is {start, end} with lod's end >= start > end > 0, end / %g >= start (got {%g, %g})",
+                     what, LOD_STEP, far[0], far[1]);
+        *bad = true;
+        return false;
+    }
+    if (!(band[0] > band[1] && band[1] > 0.0f && LOD_STEP * band[0] <= band[1])) {
+        MD_LOG_ERROR("md_render_mol: %s's lod band is {start, end} with end / %g >= start > end > 0 (got {%g, %g})", what, LOD_STEP, band[0], band[1]);
+        *bad = true;
+        return false;
+    }
+    if (rep->fade.mode & ~(uint32_t)MD_RENDER_FADE_THIN) {
+        MD_LOG_ERROR("md_render_mol: %s with a level of detail fades by THIN only", what);
+        *bad = true;
+        return false;
+    }
+    const bool  stepped = far && far[0] > 0.0f && topo->lod_levels > 1;     /* level 1 on from lod_far */
+    const float last = !topo->lod_levels ? band[1] : stepped ? far[1] * powf(LOD_STEP, (float)(topo->lod_levels - 2u))
+                     : band[1] * powf(LOD_STEP, (float)(topo->lod_levels - 1u));
+    if (rep->fade.mode && ((rep->fade.in[0] > 0.0f && rep->fade.in[1] < band[0]) || (rep->fade.out[0] > 0.0f && last < rep->fade.out[0]))) {
+        MD_LOG_ERROR("md_render_mol: %s's level of detail bands must lie between its fade's `in` and `out` bands", what);
+        *bad = true;
+        return false;
+    }
+    return topo->lod_levels != 0;
+}
+
 static uint32_t emit_batches(const md_render_mol_topo_t* topo, md_gpu_addr_t dynamic, const md_render_mol_atoms_t* atoms,
                              const md_render_mol_rep_t* rep, md_render_batch_t* out, uint32_t cap) {
     if (!topo || !atoms || !rep || (cap && !out)) return 0;
@@ -4441,7 +4498,11 @@ static uint32_t emit_batches(const md_render_mol_topo_t* topo, md_gpu_addr_t dyn
     base.fade            = rep->fade;
     base.fade.key        = 0;                   /* keys are the topology's (spacefill's residues) */
 
-    bool  spheres = false, sticks = false, lod = false;   /* spacefill's level of detail */
+    bool  spheres = false, sticks = false, lod = false, bad = false;   /* the level of detail (spacefill's, licorice's, ...) */
+    const float* lod_b = NULL;            /* its band */
+    float lod_scale = 1.0f;               /* its spheres' radius scale: spacefill's own; the others' whole (they grow) */
+    float lod_splat = 0.0f;               /* its spheres as Gaussian splats (the sparse ones'): their density */
+    const float* lod_far = NULL;          /* the first level's own band to the second (the splats'), NULL: stepped */
     float sphere_scale = 0.0f, sphere_add = 0.0f, stick_radius = 0.0f, spread = 0.0f;   /* spread: the multiple bonds' (0: none) */
     md_render_sphere_style_t dash_ends = { 0.0f, 0.0f };     /* the spheres the dashes run between */
     uint32_t kinds = rep->bond_kinds;
@@ -4469,23 +4530,10 @@ static uint32_t emit_batches(const md_render_mol_topo_t* topo, md_gpu_addr_t dyn
     case MD_RENDER_MOL_REP_SPACEFILL: {
         spheres = true;
         sphere_scale = rep->params.spacefill.radius_scale;
-        const float* band = rep->params.spacefill.lod;
-        if (band[0] == 0.0f && band[1] == 0.0f) break;
-        if (!(band[0] > band[1] && band[1] > 0.0f && band[0] <= 2.0f * band[1])) {
-            /* each level's band the one before's halved, one after the other */
-            MD_LOG_ERROR("md_render_mol: spacefill's lod band is {start, end} with 2 end >= start > end > 0 (got {%g, %g})", band[0], band[1]);
-            return 0;
-        }
-        if (rep->fade.mode & ~(uint32_t)MD_RENDER_FADE_THIN) {
-            MD_LOG_ERROR("md_render_mol: spacefill with a level of detail fades by THIN only");
-            return 0;
-        }
-        const float last = topo->lod_levels ? band[1] / (float)(1u << (topo->lod_levels - 1u)) : band[1];
-        if (rep->fade.mode && ((rep->fade.in[0] > 0.0f && rep->fade.in[1] < band[0]) || (rep->fade.out[0] > 0.0f && last < rep->fade.out[0]))) {
-            MD_LOG_ERROR("md_render_mol: spacefill's level of detail bands must lie between its fade's `in` and `out` bands");
-            return 0;
-        }
-        lod = topo->lod_levels != 0;
+        lod_b = rep->params.spacefill.lod;
+        lod_scale = sphere_scale;
+        lod = lod_band(rep, topo, lod_b, NULL, "spacefill", &bad);
+        if (bad) return 0;
         break;
     }
     case MD_RENDER_MOL_REP_LICORICE:
@@ -4493,6 +4541,11 @@ static uint32_t emit_batches(const md_render_mol_topo_t* topo, md_gpu_addr_t dyn
         sphere_add = stick_radius = rep->params.licorice.radius;
         if (!kinds) kinds = default_kinds;
         spread = 1.0f;
+        lod_b = rep->params.licorice.lod;
+        lod_far = rep->params.licorice.lod_far;
+        lod = lod_band(rep, topo, lod_b, lod_far, "licorice", &bad);
+        if (bad) return 0;
+        lod_splat = splat_density(0.0f, stick_radius);
         break;
     case MD_RENDER_MOL_REP_BALL_AND_STICK:
         spheres = sticks = true;
@@ -4500,6 +4553,11 @@ static uint32_t emit_batches(const md_render_mol_topo_t* topo, md_gpu_addr_t dyn
         stick_radius = rep->params.ball_and_stick.stick_radius;
         if (!kinds) kinds = default_kinds;
         spread = 1.3f;
+        lod_b = rep->params.ball_and_stick.lod;
+        lod_far = rep->params.ball_and_stick.lod_far;
+        lod = lod_band(rep, topo, lod_b, lod_far, "ball and stick", &bad);
+        if (bad) return 0;
+        lod_splat = splat_density(SPLAT_VDW * sphere_scale, stick_radius);
         break;
     case MD_RENDER_MOL_REP_BONDS:
         sticks = true;
@@ -4745,7 +4803,7 @@ static uint32_t emit_batches(const md_render_mol_topo_t* topo, md_gpu_addr_t dyn
                 }
                 md_render_fade_t f = base.fade;
                 if (!f.mode) memset(&f, 0, sizeof(f));
-                put_lod_levels(out, cap, &n, &base, topo, rep, dynamic, band, 1.0f, &f);
+                put_lod_levels(out, cap, &n, &base, topo, rep, dynamic, band, NULL, 1.0f, 0.0f, &f);
             }
         }
         return n;
@@ -4823,6 +4881,16 @@ static uint32_t emit_batches(const md_render_mol_topo_t* topo, md_gpu_addr_t dyn
             }
         }
     }
+    if (sticks && lod) {
+        /* The sticks thin out across the band as their atoms do, each end by its atom's first level's point (a small
+           molecule's and a derived point by itself): a residue's sticks go as its sphere comes. What the keys cannot
+           take (polygons) by its own depth */
+        for (uint32_t i = 0; i < n && i < cap; ++i) {
+            out[i].fade.mode |= MD_RENDER_FADE_THIN;
+            memcpy(out[i].fade.out, lod_b, sizeof(out[i].fade.out));
+            if (out[i].kind == MD_RENDER_CAPSULES && !(out[i].fade.mode & MD_RENDER_FADE_BY_ID)) out[i].fade.key = topo->lod_key[0];
+        }
+    }
     if (spheres && sphere_scale == 0.0f) {
         /* the sticks of the spheres' radius are their joints: md_render keeps those it can */
         const uint64_t atoms_key = (rep->key << 8) | MD_RENDER_MOL_PART_ATOMS;
@@ -4855,7 +4923,7 @@ static uint32_t emit_batches(const md_render_mol_topo_t* topo, md_gpu_addr_t dyn
             bs.count         = n_static;
             bs.cluster_count = c_static;
             bs.fade.mode     = MD_RENDER_FADE_THIN;
-            memcpy(bs.fade.out, rep->params.spacefill.lod, sizeof(bs.fade.out));
+            memcpy(bs.fade.out, lod_b, sizeof(bs.fade.out));
             bs.fade.key      = topo->lod_key[0];
             put(out, cap, &n, &bs);
         }
@@ -4868,7 +4936,7 @@ static uint32_t emit_batches(const md_render_mol_topo_t* topo, md_gpu_addr_t dyn
             bm.cluster_count  = topo->grid_cells;
             put(out, cap, &n, &bm);
         }
-        put_lod_levels(out, cap, &n, &base, topo, rep, dynamic, rep->params.spacefill.lod, sphere_scale, &b.fade);
+        put_lod_levels(out, cap, &n, &base, topo, rep, dynamic, lod_b, lod_far, lod_scale, lod_splat, &b.fade);
     }
     return n;
 }

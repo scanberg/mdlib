@@ -119,6 +119,7 @@ static const uint F_INDEX16      = 1u << 20;  // CAPSULES: a compact index (inde
 static const uint F_SPL_THROUGH  = 1u << 21;  // SPLINES: through their control points (spline_controls)
 static const uint F_FADE_BY_ID   = 1u << 21;  // CAPSULES, POLYGONS: the fade keyed by the element's id (fade_by_id)
 static const uint F_DASHED       = 1u << 22;  // CAPSULES: dashed (dash_hit)
+static const uint F_SPLAT        = 1u << 22;  // SPHERES: Gaussian splats, `dash` their opacity's density (splat_resolve; the dashed bit, of another kind)
 static const uint F_DISPLACED    = 1u << 23;  // CAPSULES: moved off their points (capsule_side)
 static const uint F_SIDE         = 1u << 24;  // ... along cap_side
 static const uint F_PT_COLOR     = 1u << 24;  // SPHERES: a colour per point, cap_side's words (points.point_color)
@@ -547,6 +548,14 @@ struct ListsData {
     uint      res_cap;          // the residency's candidates held (res_*)
     uint      res_budget;       // its budget (an instance its batch's res_cost)
     uint*     res;              // its header, histogram, candidates, chosen (null: none)
+    uint*     spl;              // the splats (F_SPLAT): their elements, both phases' (element entries)
+    float4*   spr;              // their records, SPLAT_REC float4 each (splat_prep)
+    uint*     spp;              // the tiles' splats: each tile's run (spt's starts) of splat indices (splat_fill)
+    uint*     spt;              // the tiles' counts [spt_n], starts [spt_n + 1], cursors [spt_n]
+    uint      spt_w;            // tiles of SPT x SPT pixels across (splat_resolve)
+    uint      spt_n;            // tiles in all
+    uint      lay_k;            // the layer planes (layers): kbuf_k, and one more with splats (their layer, the last)
+    uint      _sppad;
 };
 
 // The lists as the kernels take them: their record's address, each field read
@@ -603,6 +612,13 @@ struct Lists {
     property uint   res_cap { get { return p->res_cap; } }
     property uint   res_budget { get { return p->res_budget; } }
     property uint*  res { get { return p->res; } }
+    property uint*   spl { get { return p->spl; } }
+    property float4* spr { get { return p->spr; } }
+    property uint*   spp { get { return p->spp; } }
+    property uint*   spt { get { return p->spt; } }
+    property uint    spt_w { get { return p->spt_w; } }
+    property uint    spt_n { get { return p->spt_n; } }
+    property uint    lay_k { get { return p->lay_k; } }
     uint cap(uint i) { return p->caps[i]; }
     // the index an append writes at: its own, or past the list's end its spare entry
     uint at(uint i, uint k) { return min(k, p->caps[i]); }
@@ -613,6 +629,7 @@ Lists lists_at(ListsData* t) { Lists l; l.p = t; l.counters_ = t->counters; retu
 static const uint L_CVIS = 0u, L_CST = 1u, L_HW0 = 2u, L_HW1 = 3u, L_ST0 = 4u, L_ST1 = 5u, L_SMALL = 6u;
 static const uint L_HW2 = 7u, L_ST2 = 8u, L_HW3 = 9u, L_ST3 = 10u, L_HW2B = 11u, L_HW2G = 12u, L_TILES = 13u, L_HW4 = 14u, L_ST4 = 15u;
 static const uint L_TR0 = 16u, L_TR1 = 17u, L_TR4 = 18u, L_HW2F = 19u, L_CR = 20u, L_CRC = 21u, L_HW2X = 22u, L_CRT = 23u;
+static const uint L_SPL = 24u, L_SPR = 25u, L_SPP = 26u, L_SPT = 27u;
 
 // What of a list's two phases' counts it holds: phase 1's [0, min(c1, cap)),
 // phase 2's after them up to the cap. x: the count, y: the first.
@@ -696,6 +713,8 @@ static const uint C_CRT1       = 896;  // blocks of clusters of at most 8 sphere
 static const uint C_CRT2       = 897;  // and phase 2
 static const uint C_GRID_CRT   = 900;  // raster_clusters_tiny's grid [phase - 1], 4 words apart: 900, 904
 static const uint C_GRID_CRC   = 888;  // raster_clusters_capsules' grid [phase - 1], 4 words apart: 888, 892
+static const uint C_SPL        = 908;  // the splats listed (Lists.spl), both phases
+static const uint C_SPP        = 909;  // their tiles, in all (Lists.spp's entries asked for)
 
 // One argument struct for every entry point (md_gpu shares one root between a
 // draw's two stages, and keeping kernels on it too means one C mirror).
@@ -4867,11 +4886,13 @@ void element_pass<let SPL : int>(BatchData* batches, ViewData v, Lists L, uint p
     uint ent = 0u;                      // the list entry: global work index
     bool hw_only = false;               // triangles, dashed or shaped capsules: no compute raster
     bool tr = false;                    // transparent: the K-buffer's lists
+    bool sp = false;                    // a splat: its list (splat_prep), no raster
     bool joined = false;                // a joint whose stick's round end is drawn (joints)
     if (valid) {
         Batch b = batch_inst(batches, slot, inst);
         ent = b.work_offset + inst * b.count + e;
         tr  = b.opacity < 1.0;
+        sp  = b.kind == KIND_SPHERES && (b.flags & F_SPLAT) != 0u;
         hw_only = tr || b.kind == KIND_TRIANGLES || (b.flags & (F_DASHED | F_SHAPED)) != 0u;
         // the fade: not for the state lists, which do not depend on the
         // camera (the mask's raster applies it), nor in a cluster it does
@@ -4953,7 +4974,11 @@ void element_pass<let SPL : int>(BatchData* batches, ViewData v, Lists L, uint p
     uint hw_base1 = phase == 2u ? L.counters[C_HW1 + 1u] : 0u;
     uint hw_base4 = phase == 2u ? L.counters[C_HWT1] : 0u;
     uint c_hw = phase == 2u ? C_HW2 : C_HW1;
-    bool ohw = out == OUT_HW && !tr;
+    bool ohw = out == OUT_HW && !tr && !sp;
+    // the splats: one list over both phases, accumulated after the raster (splat_resolve)
+    bool osp = out == OUT_HW && sp;
+    uint isp = wave_append(L.counters + C_SPL, osp);
+    if (osp) L.spl[L.at(L_SPL, isp)] = ent;
     uint ih0 = wave_append(L.counters + c_hw + 0u, ohw && k == 0u);
     uint ih1 = wave_append(L.counters + c_hw + 1u, ohw && k == 1u);
     uint ih4 = wave_append(L.counters + (phase == 2u ? C_HWT2 : C_HWT1), ohw && k == 4u);
@@ -7319,6 +7344,245 @@ void resolve_small(uint3 gid : SV_GroupID, uint3 gtid : SV_GroupThreadID) {
     }
 }
 
+// ---- Splats ---------------------------------------------------------------
+// Gaussian splats (F_SPLAT) are not rastered: the cull lists them (Lists.spl), and the resolve accumulates them along
+// each pixel's ray, front to back, up to the opaque surface, into a transparent layer (the layers' last; md_compose
+// shades it as a film). A sphere of radius rad stands for a Gaussian of sigma rad / 2.5, cut at rad: a ray that
+// passes b from its centre takes a0 e^(-3.125 b^2 / rad^2) of what is behind, a0 = 1 - e^(-density rad) (the batch's
+// density: the coverage of what it stands for). On tiles of SPT x SPT pixels: splat_prep makes each splat's record and
+// counts it into the tiles its rectangle touches, splat_scan makes the counts each tile's start, splat_fill lists
+// each splat in its tiles, splat_resolve sorts a tile's by depth in shared memory, then accumulates them.
+// Tiles of 8 x 8: 16 x 16 (four times the pixels testing each splat, few of which it covers) took the whole of H1N1's
+// licorice 7.4 ms against 5.0. The shared memory small, for several groups a core: with 2048 keys and 256 records
+// (17 KB) 8 x 8 took 12 ms.
+static const uint SPT         = 8u;
+static const uint SPLAT_REC   = 3u;     // float4 a record: centre (view), rad; linear colour, a0; pixels, motion, depth
+static const uint SPLAT_SORT  = 1024u;  // a tile's splats sorted at a time (more: in runs of it, each sorted)
+static const uint SPLAT_BATCH = 64u;    // records in shared memory at a time (SPT x SPT)
+float splat_a0(Batch b, float rad) { return 1.0 - exp(-b.dash * rad); }
+
+// A splat's normal: its sphere's turned most of the way to the eye (d: the ray), so it is lit as the soft, flat-ish
+// cloud it stands for, not a ball with a highlight on top
+static const float SPLAT_FLAT = 0.7;
+float3 splat_normal(float3 n, float3 d) { return normalize(lerp(n, -d, SPLAT_FLAT)); }
+
+// Each splat's record, and its count in each tile it touches (Args.px groups striding the list)
+[shader("compute")]
+[numthreads(64, 1, 1)]
+void splat_prep(uint3 tid : SV_DispatchThreadID) {
+    Args     a = MD_ARGS;
+    ViewData v = a.vd;
+    Lists    L = lists_at(a.lists);
+    uint     n = min(L.counters[C_SPL], L.cap(L_SPL));
+    uint     tw = L.spt_w, th = L.spt_n / max(tw, 1u);
+    for (uint i = tid.x; i < n; i += max(a.px, 1u) * 64u) {
+        Elem   el  = decode_work(a.batches, v.batch_count, L.spl[i]);
+        Batch  b   = batch_inst(a.batches, el.slot, el.inst);
+        Mat    T   = inst_transform(b, el.inst);
+        Mat    Tp  = inst_transform_prev(b, el.inst);
+        uint   pi  = point_of(b, el.e, 0u, 1u);
+        float3 lc  = load_pos(b, pi);
+        float3 cw  = mulp(T, lc);
+        float3 cwp = mulp(Tp, lc - load_vel(b, pi) * v.dt);
+        float3 c   = mulp(M(v, view), cw);
+        float  rad = sphere_radius(b, pi) * length(T.c0.xyz);
+        if ((b.flags & F_FADE) != 0u && (b.flags & F_FADE_SHRINK) != 0u) rad *= fade_size(fade_ts_keyed(v, b, T, pi, fade_point(b, pi)));   // as element_geo
+        Bounds bd   = sphere_bounds(v, c, rad);
+        uint4  rect = uint4(1u, 1u, 0u, 0u);        // the pixels x0, y0, x1, y1 it may touch (none)
+        if (!bd.outside && !bd.near_clip && rad > 0.0 && tw > 0u) {
+            int2 lo = int2(floor(max(bd.pmin, 0.0)));
+            int2 hi = int2(floor(min(bd.pmax, v.viewport.xy - 1.0)));
+            if (all(hi >= lo)) rect = uint4(uint2(lo), uint2(hi));
+        }
+        float4 cur  = mul4(M(v, proj_cur),  mul4(M(v, view),      float4(cw, 1.0)));
+        float4 prev = mul4(M(v, proj_prev), mul4(M(v, view_prev), float4(cwp, 1.0)));
+        float2 mo   = to_pixels(v, cur) - to_pixels(v, prev);
+        float3 lin  = srgb_to_linear(unpack_rgba8(sphere_color_packed(b, pi, attr_of(b, pi))).rgb);
+        float  gr   = dot(lin, float3(0.2126, 0.7152, 0.0722));
+        lin = lerp(lin, float3(gr), saturate(b.desaturate));
+        lin = lerp(lin, lin * b.tint.rgb, saturate(b.tint.a));
+        float4* r = L.spr + SPLAT_REC * i;
+        r[0] = float4(c, rad);
+        r[1] = float4(lin, splat_a0(b, rad));
+        r[2] = float4(asfloat(rect.x | (rect.y << 16)), asfloat(rect.z | (rect.w << 16)),
+                      asfloat(float_to_half(mo.x) | (float_to_half(mo.y) << 16)), max(-c.z, 0.0));
+        uint np = 0u;
+        if (rect.x <= rect.z) {
+            uint4 tr = rect / SPT;
+            tr.zw = min(tr.zw, uint2(tw, th) - 1u);
+            for (uint y = tr.y; y <= tr.w; ++y)
+                for (uint x = tr.x; x <= tr.z; ++x) { ((Atomic<uint>*)(L.spt + y * tw + x))->add(1u); ++np; }
+        }
+        if (np != 0u) ((Atomic<uint>*)(L.counters + C_SPP))->add(np);
+    }
+}
+
+// The tiles' counts into their starts (one group)
+groupshared uint gs_spscan[256];
+[shader("compute")]
+[numthreads(256, 1, 1)]
+void splat_scan(uint3 tid : SV_DispatchThreadID, uint gi : SV_GroupIndex) {
+    Args  a   = MD_ARGS;
+    Lists L   = lists_at(a.lists);
+    uint  n   = L.spt_n;
+    uint* cnt = L.spt;
+    uint* off = L.spt + n;
+    uint* cur = L.spt + 2u * n + 1u;
+    uint  per = (n + 255u) / 256u;
+    uint  b0  = min(gi * per, n), b1 = min(b0 + per, n);
+    uint  sum = 0u;
+    for (uint t = b0; t < b1; ++t) sum += cnt[t];
+    gs_spscan[gi] = sum;
+    GroupMemoryBarrierWithGroupSync();
+    for (uint o = 1u; o < 256u; o <<= 1u) {
+        uint x = gi >= o ? gs_spscan[gi - o] : 0u;
+        GroupMemoryBarrierWithGroupSync();
+        gs_spscan[gi] += x;
+        GroupMemoryBarrierWithGroupSync();
+    }
+    uint run = gs_spscan[gi] - sum;
+    for (uint t = b0; t < b1; ++t) { off[t] = run; run += cnt[t]; cur[t] = 0u; }
+    if (gi == 255u) off[n] = gs_spscan[255];
+}
+
+// Each splat into its tiles' runs (Args.px groups striding the list); past Lists.spp's entries, lost (counted: C_SPP)
+[shader("compute")]
+[numthreads(64, 1, 1)]
+void splat_fill(uint3 tid : SV_DispatchThreadID) {
+    Args  a   = MD_ARGS;
+    Lists L   = lists_at(a.lists);
+    uint  n   = min(L.counters[C_SPL], L.cap(L_SPL));
+    uint  tw  = L.spt_w;
+    uint* off = L.spt + L.spt_n;
+    uint* cur = L.spt + 2u * L.spt_n + 1u;
+    uint  cap = L.cap(L_SPP);
+    for (uint i = tid.x; i < n; i += max(a.px, 1u) * 64u) {
+        float4 r2 = L.spr[SPLAT_REC * i + 2u];
+        uint p0 = asuint(r2.x), p1 = asuint(r2.y);
+        if ((p0 & 0xFFFFu) > (p1 & 0xFFFFu)) continue;
+        uint th = L.spt_n / max(tw, 1u);
+        uint4 tr = uint4(p0 & 0xFFFFu, p0 >> 16, p1 & 0xFFFFu, p1 >> 16) / SPT;
+        tr.zw = min(tr.zw, uint2(tw, th) - 1u);
+        for (uint y = tr.y; y <= tr.w; ++y) {
+            for (uint x = tr.x; x <= tr.z; ++x) {
+                uint t = y * tw + x;
+                uint k = ((Atomic<uint>*)(cur + t))->add(1u);
+                uint j = off[t] + k;
+                if (j < cap) L.spp[j] = i;
+            }
+        }
+    }
+}
+
+// A tile's splats, nearest first (their centres' depths), accumulated along each pixel's ray up to the opaque
+// surface (its depth: Args.src) or until it lets less than 1/255 through: the splats' layer, the last of the layers
+// (resolve_layers merges it with the K-buffer's), its depth negated to say so (md_compose lights it as the splats'). The motion is the splat's that makes the most of the pixel, where
+// the layer makes more of it than what is behind.
+groupshared uint   gs_skey[SPLAT_SORT];
+groupshared float4 gs_sr0[SPLAT_BATCH];
+groupshared float4 gs_sr1[SPLAT_BATCH];
+groupshared uint   gs_smo[SPLAT_BATCH];
+groupshared uint   gs_live;
+[shader("compute")]
+[numthreads(8, 8, 1)]
+void splat_resolve(uint3 gid : SV_GroupID, uint3 gtid : SV_GroupThreadID, uint gi : SV_GroupIndex) {
+    Args     a = MD_ARGS;
+    ViewData v = a.vd;
+    Lists    L = lists_at(a.lists);
+    uint  t   = gid.y * L.spt_w + gid.x;
+    uint2 q   = gid.xy * SPT + gtid.xy;
+    bool  in_ = q.x < a.width && q.y < a.height;
+    uint  cap = L.cap(L_SPP);
+    uint* off = L.spt + L.spt_n;
+    uint  s0  = min(off[t], cap), s1 = min(off[t + 1u], cap);
+    float2 pix = float2(q) + 0.5;
+    Ray   r   = pixel_ray(v, pix);
+    float top = 3.0e38;
+    if (in_) {
+        float d = a.src.Load(int3(int2(q), 0));
+        if (d > 0.0) top = dot(unproject(M(v, inv_proj), pixel_ndc(v, pix), d) - r.o, r.d);
+    }
+    float3 C  = float3(0.0), N = float3(0.0);
+    float  Tm = 1.0, td = 0.0, wm = 0.0;
+    uint   mo = 0u;
+    bool   live = in_;
+    bool   done = false;
+    for (uint c0 = s0; c0 < s1 && !done; c0 += SPLAT_SORT) {
+        uint m  = min(s1 - c0, SPLAT_SORT);
+        uint np = 1u;
+        while (np < m) np <<= 1u;
+        for (uint j = gi; j < np; j += SPT * SPT)
+            gs_skey[j] = j < m ? (asuint(L.spr[SPLAT_REC * L.spp[c0 + j] + 2u].w) & 0xFFFFFC00u) | j : 0xFFFFFFFFu;
+        GroupMemoryBarrierWithGroupSync();
+        for (uint k = 2u; k <= np; k <<= 1u) {
+            for (uint jj = k >> 1u; jj > 0u; jj >>= 1u) {
+                for (uint i = gi; i < np; i += SPT * SPT) {
+                    uint l = i ^ jj;
+                    if (l > i) {
+                        uint x = gs_skey[i], y = gs_skey[l];
+                        if ((x > y) == ((i & k) == 0u)) { gs_skey[i] = y; gs_skey[l] = x; }
+                    }
+                }
+                GroupMemoryBarrierWithGroupSync();
+            }
+        }
+        for (uint b0 = 0u; b0 < m; b0 += SPLAT_BATCH) {
+            if (gi == 0u) gs_live = 0u;
+            if (gi < SPLAT_BATCH && b0 + gi < m) {
+                float4* rc = L.spr + SPLAT_REC * L.spp[c0 + (gs_skey[b0 + gi] & 0x3FFu)];
+                gs_sr0[gi] = rc[0];
+                gs_sr1[gi] = rc[1];
+                gs_smo[gi] = asuint(rc[2].z);
+            }
+            GroupMemoryBarrierWithGroupSync();
+            uint nb = min(m - b0, SPLAT_BATCH);
+            for (uint j = 0u; live && j < nb; ++j) {
+                float4 g0 = gs_sr0[j];
+                float3 oc = g0.xyz - r.o;
+                float  tc = dot(oc, r.d);
+                if (tc > top) continue;                 // behind the opaque surface
+                float  b2 = max(dot(oc, oc) - tc * tc, 0.0);
+                float  R2 = g0.w * g0.w;
+                if (b2 >= R2) continue;
+                float4 g1 = gs_sr1[j];
+                float  al = min(g1.w * exp(-3.125 * b2 / R2), 0.99);
+                if (al < 1.0 / 1024.0) continue;
+                float  w  = Tm * al;
+                N  += (w / g0.w) * (r.d * (tc - sqrt(R2 - b2)) - oc);    // its sphere's normal where the ray enters it
+
+                C  += w * g1.rgb;
+                td += w * tc;
+                if (w > wm) { wm = w; mo = gs_smo[j]; }
+                Tm *= 1.0 - al;
+                live = Tm >= 1.0 / 255.0;
+            }
+            if (live) InterlockedAdd(gs_live, 1u);
+            GroupMemoryBarrierWithGroupSync();
+            done = gs_live == 0u;
+            GroupMemoryBarrierWithGroupSync();          // (read before the next round's reset)
+            if (done) break;
+        }
+    }
+    if (!in_) return;
+    uint  P  = a.width * a.height, p = q.y * a.width + q.x;
+    uint  Kl = L.lay_k, k = Kl - 1u;
+    float A  = 1.0 - Tm;
+    if (A < 1.0 / 255.0) { L.layers[(2u * Kl + k) * P + p] = 0u; return; }
+    float3 lin = C / A;
+    uint4  c8  = uint4(round(saturate(float4(linear_to_srgb(saturate(lin)), A)) * 255.0));
+    float3 nv  = dot(N, N) > 0.0 ? splat_normal(normalize(N), r.d) : -r.d;     // the normals' mean, flattened once
+    float2 on  = oct_encode(nv);
+    L.layers[k * P + p]            = c8.x | (c8.y << 8) | (c8.z << 16) | (c8.w << 24);
+    L.layers[(Kl + k) * P + p]     = float_to_half(on.x) | (float_to_half(on.y) << 16);
+    L.layers[(2u * Kl + k) * P + p] = asuint(-clip_depth(v, r.o + r.d * (td / A)));     // negated: the splats' (md_compose)
+    // where the layer makes more of the pixel than what is behind: its motion, and its normal for the ambient
+    // occlusion and the shadows, which md_compose finds at its depth there
+    if (A > Tm) {
+        a.motion[int2(q)] = float2(md_half_to_float(mo & 0xFFFFu), md_half_to_float(mo >> 16));
+        a.normal[int2(q)] = on;
+    }
+}
+
 // The K-buffer into the transparent layers (md_render_targets_t.layers):
 // its slots front to back, each the hit of its element again as the main
 // resolve takes them, but of a group already laid down (a nearer fragment of
@@ -7333,14 +7597,20 @@ void resolve_layers(uint3 tid : SV_DispatchThreadID) {
     if (tid.x >= a.width || tid.y >= a.height) return;
     Lists L = lists_at(a.lists);
     uint  K  = L.kbuf_k;
+    uint  Kl = L.lay_k;             // K, and the splats' layer last (splat_resolve's)
     if (K == 0u) return;
     ViewData  v  = a.vd;
     uint      P  = a.width * a.height;
     uint      p  = tid.y * a.width + tid.x;
     uint*     lc = L.layers;
-    uint*     ln = L.layers + K * P;
-    uint*     ld = L.layers + 2u * K * P;
-    uint groups[8];                 // (K at most 8)
+    uint*     ln = L.layers + Kl * P;
+    uint*     ld = L.layers + 2u * Kl * P;
+    // the splats' layer, read before the layers are written over it, merged in by its depth
+    bool  spl = Kl > K;
+    uint  sc  = spl ? lc[K * P + p] : 0u, sn = spl ? ln[K * P + p] : 0u, sdb = spl ? ld[K * P + p] : 0u;
+    float sd  = abs(asfloat(sdb));   // (negative: the splats' flag, splat_resolve)
+    spl = spl && sd > 0.0;
+    uint groups[9];                 // (K at most 8, and the splats')
     uint n = 0u;
     float  T  = 1.0;        // the share of the pixel behind the layers so far
     float  wm = 0.0;        // the largest layer's share, and its motion
@@ -7349,6 +7619,13 @@ void resolve_layers(uint3 tid : SV_DispatchThreadID) {
         uint64_t en = kb_entry(a, tid.xy, k);
         if (en == 0u) break;
         if (en == ~uint64_t(0)) continue;
+        if (spl && sd > asfloat(uint(en >> 32))) {      // the splats' layer is nearer (reverse Z)
+            groups[n] = 0xFFFFFFFFu;
+            lc[n * P + p] = sc; ln[n * P + p] = sn; ld[n * P + p] = sdb;
+            T *= 1.0 - float(sc >> 24) / 255.0;
+            n += 1u;
+            spl = false;
+        }
         Elem  el = decode_work(a.batches, v.batch_count, uint(en & 0xFFFFFFFFu));
         Batch b  = batch_inst(a.batches, el.slot, el.inst);
         bool seen = false;
@@ -7376,7 +7653,11 @@ void resolve_layers(uint3 tid : SV_DispatchThreadID) {
         ld[n * P + p] = uint(en >> 32);
         n += 1u;
     }
-    for (uint k = n; k < K; ++k) ld[k * P + p] = 0u;
+    if (spl) {
+        lc[n * P + p] = sc; ln[n * P + p] = sn; ld[n * P + p] = sdb;
+        n += 1u;
+    }
+    for (uint k = n; k < Kl; ++k) ld[k * P + p] = 0u;
     // The pixel's motion, for its reprojection: of the surface that makes the
     // most of it, a layer or what is behind them (the opaque surface's, or the
     // background's: 0)
