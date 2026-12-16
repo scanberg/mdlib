@@ -49,20 +49,23 @@ md_render_bench: what clusters to cull by, and what md_render costs.
       both. Default sizes 48 and 96, 1920x1080. --dump writes each case's
       image, PREFIX_<N>_<case>.ppm (tone mapped, sRGB): what was timed.
 
-  md_render_bench mesh [<structure.pdb>] [--h BOHR] [--px P] [--res WxH] [--reps N] [--look NAME] [--prof] [--dump PREFIX]
-      What a large triangle mesh costs: the surface of a protein's atoms (a
-      Gaussian each, md_gto_iso's isosurface of their sum; 1a64 by default,
-      1486 atoms, 1.8M triangles at the default 0.3 bohr and 4.0M at 0.2, what
-      viamd takes) with a potential of its atoms on it, mapped with isolines.
-      Opaque and translucent, whole in view and at 50 and 150 pixels per
-      Angstrom at its front, drawn: as it is, three vertices a triangle (what
-      md_render did) and sharing them; its levels of detail (md_mesh_lod) at P
-      pixels of error (1), both ways; and their finest level alone, the mesh
-      in compact clusters. Per way: the triangles drawn and their vertices, the
-      wall time of a draw with its sync, the view still (every raster the same)
-      and turning half a degree a draw. --prof: each pass too, synced. --dump
-      writes each image, composed. The surface is made on the CPU, first: half
-      a minute or so.
+  md_render_bench mesh [<structure.pdb>] [--atoms N] [--h BOHR] [--px P] [--once PX_PER_A] [--res WxH] [--reps N] [--look NAME] [--prof] [--dump PREFIX]
+      What a large triangle mesh costs: the surface of a protein's atoms, the
+      first N with --atoms (a Gaussian each, md_gto_iso's isosurface of their
+      sum; 1a64 by default, 1486 atoms, 1.8M triangles at the default 0.3 bohr,
+      4.0M at 0.2 and 11M at 0.12: viamd's low, mid and high) with a potential
+      of its atoms on it, mapped with isolines. Opaque and translucent, whole
+      in view and at 50 and 150 pixels per Angstrom at its front, drawn: as it
+      is, three vertices a triangle (what md_render did) and sharing them; the
+      levels' finest alone, the mesh in compact clusters; the mesh simplified
+      once, to a pixel of error at PX_PER_A (50); and its levels of detail
+      (md_mesh_lod) at P pixels of error (1), both ways. Per way: the triangles
+      drawn and their vertices, the GPU's time of a draw by its own clock
+      (md_gpu_stream_profile: median, 10th and 90th percentile) and the host's
+      with the sync, the view still (every raster the same) and turning half a
+      degree a draw. --prof: each kernel's and pass's GPU time too. --dump
+      writes each image, composed. The surface is made on the CPU, first:
+      under a minute at 0.3 bohr, minutes at 0.12.
 
 Every run prints the mdlib revision it was built from, first.
 */
@@ -93,6 +96,7 @@ Every run prints the mdlib revision it was built from, first.
 #include <core/md_gpu.h>
 #include <core/md_mesh_lod.h>
 #include <md_gto_iso.h>
+#include <meshoptimizer.h>
 #endif
 
 #include <math.h>
@@ -2181,9 +2185,9 @@ static int cmp_f(const void* a, const void* b) { const float x = *(const float*)
 
 #define BOHR 0.529177210903
 
-/* The atoms of a PDB file's ATOM records as Gaussians exp(-0.2 r^2) (bohr), the surface where they add up to 0.3: about
+/* The (first max_atoms, unless 0) atoms of a PDB file's ATOM records as Gaussians exp(-0.2 r^2) (bohr), the surface where they add up to 0.3: about
    a solvent excluded one. On it a screened potential of partial charges by element, so that polar groups show. */
-static bool surface_make(surf_t* s, const char* path, double h) {
+static bool surface_make(surf_t* s, const char* path, double h, uint32_t max_atoms) {
     memset(s, 0, sizeof(*s));
     md_tick_t t0 = md_tick_now();
     FILE* f = fopen(path, "rb");
@@ -2193,6 +2197,7 @@ static bool surface_make(surf_t* s, const char* path, double h) {
     char l[256];
     while (fgets(l, sizeof(l), f)) {
         if (strncmp(l, "ATOM", 4) || strlen(l) < 54) continue;
+        if (max_atoms && n == max_atoms) break;
         if (n == cap) { cap = cap ? 2 * cap : 4096; xyz = realloc(xyz, (size_t)cap * 12); q = realloc(q, (size_t)cap * 4); }
         for (int k = 0; k < 3; ++k) { char t[9] = {0}; memcpy(t, l + 30 + 8 * k, 8); xyz[3 * n + k] = (float)(atof(t) / BOHR); }
         const char e = l[13];
@@ -2249,13 +2254,51 @@ static bool surface_make(surf_t* s, const char* path, double h) {
     return ok;
 }
 
-/* reps rasters, each synced, the camera turned by `deg` a draw about the centre (0: still), after two to settle the
-   visible set and the lists */
-static timing_t time_rasters(md_gpu_stream_t s, md_render_view_t v, md_render_frame_t* f, const double ctr[3], double deg, uint32_t reps) {
+/* What draws cost on the GPU by its own clock (md_gpu_stream_profile), the operations of a name in one sum */
+#define MESH_MAX_OPS 48
+typedef struct gpu_ops_t {
+    uint32_t n;
+    char     name[MESH_MAX_OPS][48];
+    double   ms[MESH_MAX_OPS];          /* of all draws */
+} gpu_ops_t;
+
+typedef struct raster_timing_t { double gpu, gpu_lo, gpu_hi, wall; } raster_timing_t;     /* ms: the median, the 10th and 90th percentile; the median on the host */
+
+/* The time of what the stream has run since the last call (it is synced), by name into ops when given */
+static double take_gpu_ms(md_gpu_stream_t s, gpu_ops_t* ops) {
+    md_gpu_timing_t t[256];
+    double sum = 0;
+    for (size_t n; (n = md_gpu_stream_profile_take(s, t, 256)) > 0;) {
+        for (size_t i = 0; i < n; ++i) {
+            if (t[i].seconds < 0) continue;
+            const double ms = t[i].seconds * 1.0e3;
+            sum += ms;
+            if (!ops) continue;
+            uint32_t k = 0;
+            while (k < ops->n && strcmp(ops->name[k], t[i].name)) ++k;
+            if (k == ops->n) {
+                if (k == MESH_MAX_OPS) continue;
+                memcpy(ops->name[k], t[i].name, sizeof(t[i].name));
+                ops->n++;
+            }
+            ops->ms[k] += ms;
+        }
+    }
+    return sum;
+}
+
+/* reps rasters, each synced, the camera turned by `deg` a draw about the centre (0: still), after at least two, and
+   200 ms of them, to settle the visible set, the lists and the GPU's clocks */
+static raster_timing_t time_rasters(md_gpu_stream_t s, md_render_view_t v, md_render_frame_t* f, const double ctr[3], double deg, uint32_t reps, gpu_ops_t* ops) {
+    double* g = malloc(reps * sizeof(double));
     double* t = malloc(reps * sizeof(double));
     const md_render_camera_t cam0 = f->camera;
+    const md_tick_t begin = md_tick_now();
+    uint32_t skip = 0;                  /* draws before the first one kept */
+    bool settled = false;
     f->redraw = true;
-    for (uint32_t r = 0; r < reps + 2; ++r) {
+    for (uint32_t r = 0; r < reps + skip || !settled; ++r) {
+        if (!settled && r >= 2 && md_tick_to_milliseconds(md_tick_now() - begin) >= 200.0) { settled = true; skip = r; }
         const double a = deg * r * 3.14159265358979 / 180.0, ca = cos(a), sa = sin(a);
         /* V T(c) Ry(a) T(-c) */
         float m[16] = { (float)ca, 0, (float)-sa, 0,  0, 1, 0, 0,  (float)sa, 0, (float)ca, 0,  0, 0, 0, 1 };
@@ -2268,18 +2311,41 @@ static timing_t time_rasters(md_gpu_stream_t s, md_render_view_t v, md_render_fr
         md_tick_t t0 = md_tick_now();
         md_render_view_draw(s, v, f, NULL);
         md_gpu_stream_sync(s);
-        if (r >= 2) t[r - 2] = md_tick_to_milliseconds(md_tick_now() - t0);
+        const double wall = md_tick_to_milliseconds(md_tick_now() - t0), gpu = take_gpu_ms(s, settled ? ops : NULL);
+        if (settled) { t[r - skip] = wall; g[r - skip] = gpu; }
     }
     f->camera = cam0;
     qsort(t, reps, sizeof(double), cmp_d);
-    timing_t out = { t[0], t[reps / 2] };
+    qsort(g, reps, sizeof(double), cmp_d);
+    raster_timing_t out = { g[reps / 2], g[reps / 10], g[reps - 1 - reps / 10], t[reps / 2] };
     free(t);
+    free(g);
     return out;
 }
 
+/* The mesh simplified once, to an error of 1 px where an Angstrom is px_per_a of them, by what md_mesh_lod counts
+   as one (its defaults), on the mesh's own vertices: what the levels of detail are to be measured against. Its
+   triangles are put in an order of space again. */
+static uint32_t* simplify_once(const surf_t* m, double px_per_a, uint32_t* out_count) {
+    float* at = malloc((size_t)m->nv * 16);
+    uint32_t* o = malloc((size_t)m->ni * 4);
+    for (uint32_t i = 0; i < m->nv; ++i) {
+        const float x = (m->val[i] - m->lo) / (m->hi - m->lo);
+        memcpy(at + 4 * (size_t)i, m->nrm + 3 * (size_t)i, 12);
+        at[4 * (size_t)i + 3] = x < 0 ? 0 : x > 1 ? 1 : x;
+    }
+    const float weight[4] = { 0.5f, 0.5f, 0.5f, 2.0f };
+    const size_t n = meshopt_simplifyWithAttributes(o, m->idx, m->ni, m->pos, m->nv, 12, at, 16, weight, 4, NULL, 0, (float)(1.0 / px_per_a),
+                                                    meshopt_SimplifyErrorAbsolute | meshopt_SimplifyPermissive, NULL);
+    meshopt_spatialSortTriangles(o, o, n, m->pos, m->nv, 12);
+    free(at);
+    *out_count = (uint32_t)n;
+    return o;
+}
+
 static int run_mesh(int argc, char** argv) {
-    uint32_t W = 1920, H = 1080, reps = 20;
-    double h = 0.3;
+    uint32_t W = 1920, H = 1080, reps = 100, atoms = 0;
+    double h = 0.3, once = 50.0;
     float px = 1.0f;
     const char *path = MD_BENCHMARK_DATA_DIR "/1a64.pdb", *only = NULL, *dump = NULL;
     bool prof = false;
@@ -2288,6 +2354,8 @@ static int run_mesh(int argc, char** argv) {
         else if (!strcmp(argv[i], "--reps") && i + 1 < argc) reps = (uint32_t)atoi(argv[++i]);
         else if (!strcmp(argv[i], "--h") && i + 1 < argc) h = atof(argv[++i]);
         else if (!strcmp(argv[i], "--px") && i + 1 < argc) px = (float)atof(argv[++i]);
+        else if (!strcmp(argv[i], "--once") && i + 1 < argc) once = atof(argv[++i]);
+        else if (!strcmp(argv[i], "--atoms") && i + 1 < argc) atoms = (uint32_t)atoi(argv[++i]);
         else if (!strcmp(argv[i], "--look") && i + 1 < argc) only = argv[++i];
         else if (!strcmp(argv[i], "--dump") && i + 1 < argc) dump = argv[++i];
         else if (!strcmp(argv[i], "--prof")) prof = true;
@@ -2295,6 +2363,7 @@ static int run_mesh(int argc, char** argv) {
         else { fprintf(stderr, "unknown option '%s'\n", argv[i]); return 2; }
     }
     if (reps < 1) reps = 1;
+    if (!(once > 0)) { fprintf(stderr, "--once: pixels per Angstrom, above 0\n"); return 2; }
 
     md_gpu_device_t dev = md_gpu_device_create(&(md_gpu_device_desc_t){ .label = "md_render_bench" });
     if (!dev) { fprintf(stderr, "no GPU device: %s\n", md_gpu_last_error()); return 1; }
@@ -2305,11 +2374,11 @@ static int run_mesh(int argc, char** argv) {
     md_compose_ctx_t cx = dump ? md_compose_create(dev) : NULL;
     if (!s || !r || (dump && !cx)) { fprintf(stderr, "md_render could not start\n"); return 1; }
     printf("mdlib %s\n", MD_BENCH_SOURCE_REV);
-    printf("device: %s (%s), SV_PrimitiveID in fragments: %s\n", info.name, info.driver, info.fragment_primitive_id ? "yes" : "no (vertices not shared)");
+    printf("device: %s (%s), SV_PrimitiveID in fragments: %s, GPU clock: %s\n", info.name, info.driver, info.fragment_primitive_id ? "yes" : "no (vertices not shared)", info.timestamps ? "yes" : "no (the GPU's times are 0)");
     fflush(stdout);
 
     surf_t m;
-    if (!surface_make(&m, path, h)) return 1;
+    if (!surface_make(&m, path, h, atoms)) return 1;
     printf("surface of %s: %u atoms at %.2f bohr, %u vertices, %u triangles, %.0f A across, made in %.1f s\n", path, m.atoms, h, m.nv, m.ni / 3, 2 * m.radius, m.seconds);
     fflush(stdout);
     md_mesh_lod_t lod;
@@ -2321,7 +2390,11 @@ static int run_mesh(int argc, char** argv) {
     while (fine_c < lod.cluster_count && lod.cut[fine_c].level == 0) ++fine_c;
     printf("levels of detail: %u levels, %u clusters, %u triangles in all, built in %.2f s on a thread (%.2f M triangles/s)\n",
            lod.level_count, lod.cluster_count, lod.triangle_count, lod_s, m.ni / 3 / lod_s * 1.0e-6);
-    printf("target %ux%u, %.2f px of error, %u draws per measurement, wall time per draw including the sync, ms (best / median)\n", W, H, px, reps);
+    uint32_t once_n = 0;
+    t0 = md_tick_now();
+    uint32_t* once_idx = simplify_once(&m, once, &once_n);
+    printf("simplified once: %u triangles, 1 px of error at %.0f px/A, in %.2f s on a thread\n", once_n / 3, once, md_tick_to_milliseconds(md_tick_now() - t0) * 1.0e-3);
+    printf("target %ux%u, %.2f px of error in the levels, %u draws per measurement, ms per draw: on the GPU the median (10th .. 90th percentile), and the median on the host with the sync\n", W, H, px, reps);
 
     const uint32_t map[5] = { 0xFF2020C0u, 0xFF80A0F0u, 0xFFF4F4F4u, 0xFFF0A080u, 0xFFC03020u };
     md_render_batch_t b;
@@ -2338,14 +2411,15 @@ static int run_mesh(int argc, char** argv) {
     b.color.values.range[0] = -ext; b.color.values.range[1] = ext;
     b.color.values.isoline_count = 4;
     for (int k = 0; k < 4; ++k) b.color.values.isoline_values[k] = ext * (0.4f * (float)k - 0.6f);
-    const md_gpu_addr_t idx = gpu_copy(s, m.idx, (size_t)m.ni * 4), lidx = gpu_copy(s, lod.index, (size_t)lod.triangle_count * 12);
+    const md_gpu_addr_t idx = gpu_copy(s, m.idx, (size_t)m.ni * 4), oidx = gpu_copy(s, once_idx, (size_t)once_n * 4), lidx = gpu_copy(s, lod.index, (size_t)lod.triangle_count * 12);
     const md_gpu_addr_t off = gpu_copy(s, lod.cluster_offset, ((size_t)lod.cluster_count + 1) * 4), cut = gpu_copy(s, lod.cut, lod.cluster_count * sizeof(md_mesh_lod_cut_t));
-    if (!b.points.position || !b.style.triangles.normal || !b.color.values.value || !idx || !lidx || !off || !cut) { fprintf(stderr, "out of GPU memory\n"); return 1; }
+    if (!b.points.position || !b.style.triangles.normal || !b.color.values.value || !idx || !oidx || !lidx || !off || !cut) { fprintf(stderr, "out of GPU memory\n"); return 1; }
 
-    const struct { const char* name; const char* file; int mesh; uint32_t options; } ways[] = {   /* mesh: 0 as it is, 1 its levels, 2 their finest */
+    const struct { const char* name; const char* file; int mesh; uint32_t options; } ways[] = {   /* mesh: 0 as it is, 1 its levels, 2 their finest, 3 simplified once */
         { "as it is, 3 vertices each",    "mesh3",    0, MD_RENDER_DEBUG_TRIANGLES_UNSHARED },
         { "as it is, vertices shared",    "mesh",     0, 0 },
         { "compact clusters, shared",     "clusters", 2, 0 },
+        { "simplified once, shared",      "once",     3, 0 },
         { "levels, 3 vertices each",      "levels3",  1, MD_RENDER_DEBUG_TRIANGLES_UNSHARED },
         { "levels, vertices shared",      "levels",   1, 0 },
     };
@@ -2353,6 +2427,7 @@ static int run_mesh(int argc, char** argv) {
     const struct { const char* name; const char* file; double px_per_a; } views[] = { { "whole", "whole", 0 }, { "50 px/A", "50", 50 }, { "150 px/A", "150", 150 } };
     md_gpu_texture_t out = dump ? tex_make(s, MD_GPU_TEX_2D, MD_GPU_FORMAT_RGBA16_FLOAT, MD_GPU_TEX_STORAGE, W, H, 1, NULL, 0, "compose") : NULL;
 
+    md_gpu_stream_profile(s, true);
     for (size_t li = 0; li < 2; ++li) {
         if (only && !strstr(looks[li].name, only)) continue;
         for (size_t vi = 0; vi < 3; ++vi) {
@@ -2360,14 +2435,15 @@ static int run_mesh(int argc, char** argv) {
             const double tan_half = 0.4142, front = views[vi].px_per_a > 0 ? H / (2 * tan_half * views[vi].px_per_a) : m.radius * (sqrt(1 + 1 / (tan_half * tan_half)) - 1);
             const md_render_camera_t cam = camera_front(m.ctr, m.ctr[2] + m.radius, front, (float)W / (float)H);
             printf("\n%s, %s: %.0f px/A at its front, %.0f at its back\n", looks[li].name, views[vi].name, H / (2 * tan_half * front), H / (2 * tan_half * (front + 2 * m.radius)));
-            printf("  %-28s %10s %10s %8s | %17s | %17s\n", "", "triangles", "vertices", "per tri", "still", "turning");
+            printf("  %-28s %10s %10s %8s | %-35s | %-35s\n", "", "triangles", "vertices", "per tri", "still: GPU, host", "turning: GPU, host");
             for (size_t w = 0; w < sizeof(ways) / sizeof(ways[0]); ++w) {
                 md_render_batch_t x = b;
                 x.key   = 1 + w;
                 x.color.transparency = looks[li].transparency;
-                x.index = ways[w].mesh ? lidx : idx;
-                x.count = ways[w].mesh == 1 ? lod.triangle_count : m.ni / 3;
-                if (ways[w].mesh) {
+                const bool clustered = ways[w].mesh == 1 || ways[w].mesh == 2;
+                x.index = clustered ? lidx : ways[w].mesh == 3 ? oidx : idx;
+                x.count = ways[w].mesh == 1 ? lod.triangle_count : ways[w].mesh == 3 ? once_n / 3 : m.ni / 3;
+                if (clustered) {
                     x.cluster_offset = off;
                     x.cluster_count  = ways[w].mesh == 1 ? lod.cluster_count : fine_c;
                 }
@@ -2379,24 +2455,21 @@ static int run_mesh(int argc, char** argv) {
                 f.width = W; f.height = H; f.camera = cam; f.batches = &x; f.batch_count = 1;
                 f.jitter = MD_RENDER_JITTER_NONE; f.samples = 1;
                 warm_up_once(s, view, &f);
-                const timing_t still = time_rasters(s, view, &f, m.ctr, 0.0, reps);
+                gpu_ops_t ops = {0};
+                take_gpu_ms(s, NULL);
+                const raster_timing_t still = time_rasters(s, view, &f, m.ctr, 0.0, reps, &ops);
                 md_render_stats_t st = {0};
                 md_render_view_stats(view, &st);
                 /* the transparent ones are in no count of their own: what is left of those submitted */
                 const uint64_t tris = looks[li].transparency > 0 ? st.elements - st.hidden - st.outside - st.faded - st.occluded : (uint64_t)st.hardware[0] + st.hardware[1];
-                const timing_t turn = time_rasters(s, view, &f, m.ctr, 0.5, reps);
-                printf("  %-28s %10llu %10llu %8.2f | %8.3f %8.3f | %8.3f %8.3f%s\n", ways[w].name, (unsigned long long)tris,
+                const raster_timing_t turn = time_rasters(s, view, &f, m.ctr, 0.5, reps, NULL);
+                printf("  %-28s %10llu %10llu %8.2f | %8.3f (%7.3f ..%8.3f) %8.3f | %8.3f (%7.3f ..%8.3f) %8.3f%s\n", ways[w].name, (unsigned long long)tris,
                        (unsigned long long)(st.triangle_vertices ? st.triangle_vertices : 3 * tris), st.triangle_vertices ? (double)st.triangle_vertices / (double)(tris ? tris : 1) : 3.0,
-                       still.best, still.median, turn.best, turn.median, st.dropped ? "  (lists short)" : "");
+                       still.gpu, still.gpu_lo, still.gpu_hi, still.wall, turn.gpu, turn.gpu_lo, turn.gpu_hi, turn.wall, st.dropped ? "  (lists short)" : "");
                 if (prof) {
-                    pass_prof_t p = { .s = s };
-                    f.redraw = true;
-                    p.t = md_tick_now();
-                    md_render_debug_pass_hook(pass_hook, &p);
-                    md_render_view_draw(s, view, &f, NULL);
-                    md_gpu_stream_sync(s);
-                    md_render_debug_pass_hook(NULL, NULL);
-                    print_prof("still", &p);
+                    printf("      still, GPU, mean:");
+                    for (uint32_t k = 0; k < ops.n; ++k) if (ops.ms[k] / reps >= 0.0005) printf("  %s %.3f", ops.name[k], ops.ms[k] / reps);
+                    printf("\n");
                 }
                 if (dump) {
                     f.redraw = true;
@@ -2421,10 +2494,10 @@ static int run_mesh(int argc, char** argv) {
 
     md_gpu_stream_sync(s);
     if (out) md_gpu_texture_destroy(out);
-    const md_gpu_addr_t mem[] = { b.points.position, b.style.triangles.normal, b.color.values.value, b.color.values.map, idx, lidx, off, cut };
+    const md_gpu_addr_t mem[] = { b.points.position, b.style.triangles.normal, b.color.values.value, b.color.values.map, idx, oidx, lidx, off, cut };
     for (size_t i = 0; i < sizeof(mem) / sizeof(mem[0]); ++i) md_gpu_free(s, mem[i]);
     md_mesh_lod_free(&lod);
-    free(m.pos); free(m.nrm); free(m.val); free(m.idx);
+    free(m.pos); free(m.nrm); free(m.val); free(m.idx); free(once_idx);
     if (cx) md_compose_destroy(cx);
     md_render_destroy(r);
     md_gpu_device_destroy(dev);
@@ -2445,7 +2518,7 @@ int main(int argc, char** argv) {
                     "  md_render_bench gpu [--atoms N[,N...]] [--res WxH] [--reps N] [--small P[,P...]] [--host-grid | --implicit] [--look NAME] [--resident F | --resident-random F] [--mol-order cells [--jitter A]]\n"
                     "  md_render_bench heavy [--grid N[,N...]] [--res WxH] [--reps N] [--look NAME] [--data DIR] [--no-roots]   (N x N x N copies; default 1,4,8)\n"
                     "  md_render_bench compose [--res WxH] [--vol N[,N...]] [--reps N] [--dump PREFIX]   (volumes of N^3; default 48,96)\n"
-                    "  md_render_bench mesh [<structure.pdb>] [--h BOHR] [--px P] [--res WxH] [--reps N] [--look NAME] [--prof] [--dump PREFIX]\n"
+                    "  md_render_bench mesh [<structure.pdb>] [--atoms N] [--h BOHR] [--px P] [--once PX_PER_A] [--res WxH] [--reps N] [--look NAME] [--prof] [--dump PREFIX]\n"
 #endif
            );
     return 1;

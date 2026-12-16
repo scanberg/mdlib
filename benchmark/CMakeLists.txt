@@ -128,7 +128,7 @@ target_compile_options(md_render_bench PRIVATE ${MD_FLAGS} $<$<CONFIG:Debug>:${M
 target_link_options(md_render_bench PRIVATE ${MD_LINK_FLAGS} $<$<CONFIG:Debug>:${MD_LINK_FLAGS_DEB}> $<$<CONFIG:Release>:${MD_LINK_FLAGS_REL}>)
 target_link_libraries(md_render_bench PRIVATE mdlib)
 add_dependencies(md_render_bench md_bench_rev)
-target_include_directories(md_render_bench PRIVATE ${CMAKE_CURRENT_BINARY_DIR})
+target_include_directories(md_render_bench PRIVATE ${CMAKE_CURRENT_BINARY_DIR} ${CMAKE_CURRENT_SOURCE_DIR}/../ext/meshoptimizer)
 
 # md_gpu_bench: what md_gpu's ways of reaching data cost on the GPU, kernel against kernel (see bench_gpu.c)
 if (MD_ENABLE_GPU)
