@@ -54,7 +54,10 @@ md_render_bench: what clusters to cull by, and what md_render costs.
       first N with --atoms (a Gaussian each, md_gto_iso's isosurface of their
       sum; 1a64 by default, 1486 atoms, 1.8M triangles at the default 0.3 bohr,
       4.0M at 0.2 and 11M at 0.12: viamd's low, mid and high) with a potential
-      of its atoms on it, mapped with isolines. Opaque and translucent, whole
+      of its atoms on it, mapped with isolines. The surface is extracted on
+      the GPU (md_gto_iso_gpu_extract); --cpu-mesh on the CPU (the double
+      precision reference), --gpu-density on the GPU as a density (psi^2,
+      the same mesh). Opaque and translucent, whole
       in view and at 50 and 150 pixels per Angstrom at its front, drawn: as it
       is, three vertices a triangle (what md_render did) and sharing them; the
       levels' finest alone, the mesh in compact clusters; the mesh simplified
@@ -96,9 +99,11 @@ Every run prints the mdlib revision it was built from, first.
 #include <core/md_gpu.h>
 #include <core/md_mesh_lod.h>
 #include <md_gto_iso.h>
+#include <md_gto.h>
 #include <meshoptimizer.h>
 #endif
 
+#include <float.h>
 #include <math.h>
 #include <stdio.h>
 #include <stdlib.h>
@@ -2179,6 +2184,8 @@ typedef struct surf_t {
     float     lo, hi;   /* the values' 2nd and 98th percentile */
     double    ctr[3], radius;
     double    seconds;
+    bool      on_gpu;   /* the mesh extracted on the GPU (md_gto_iso_gpu_extract), else the CPU's reference */
+    uint32_t  open_edges;   /* the GPU's: crossing edges whose four cells were not all there (0) */
 } surf_t;
 
 static int cmp_f(const void* a, const void* b) { const float x = *(const float*)a, y = *(const float*)b; return x < y ? -1 : x > y; }
@@ -2186,8 +2193,13 @@ static int cmp_f(const void* a, const void* b) { const float x = *(const float*)
 #define BOHR 0.529177210903
 
 /* The (first max_atoms, unless 0) atoms of a PDB file's ATOM records as Gaussians exp(-0.2 r^2) (bohr), the surface where they add up to 0.3: about
-   a solvent excluded one. On it a screened potential of partial charges by element, so that polar groups show. */
-static bool surface_make(surf_t* s, const char* path, double h, uint32_t max_atoms) {
+   a solvent excluded one. On it a screened potential of partial charges by element, so that polar groups show.
+   With a device the surface is extracted on the GPU as the orbital it is: the CPU's mesh, in float (1486 atoms at 0.12 bohr: 11 s, against
+   223 s on the CPU, and 8 of 11 M triangles otherwise, near ties). Without one, or should the GPU fail, the CPU's double precision reference
+   extracts it. gpu_density: on the GPU as a density, psi^2 = 0.09, the same surface (psi is positive everywhere: s functions, positive
+   coefficients): the same mesh, through the GPU's corner kernel of one function (iso_corners_list_f1v4, which wrote psi for a
+   density's psi^2 before 2026-12-16: 8 % of the triangles lost at 5 atoms, 75 % at 1486). */
+static bool surface_make(surf_t* s, const char* path, double h, uint32_t max_atoms, md_gpu_device_t dev, bool gpu_density) {
     memset(s, 0, sizeof(*s));
     md_tick_t t0 = md_tick_now();
     FILE* f = fopen(path, "rb");
@@ -2213,22 +2225,91 @@ static bool surface_make(surf_t* s, const char* path, double h, uint32_t max_ato
     float* alpha = malloc((size_t)n * 4); float* coeff = malloc((size_t)n * 4); double* c = malloc((size_t)n * 8);
     for (uint32_t i = 0; i < n; ++i) { sh[i] = (md_gto_shell_t){ i, i, 1, 0 }; alpha[i] = 0.2f; coeff[i] = 1.0f; c[i] = 1.0; }
     const md_gto_basis_t basis = { n, n, sh, alpha, coeff };
-    md_gto_iso_field_t* field = md_gto_iso_field_create(&basis, xyz, 0, c, alloc);
-    md_gto_iso_cache_t* cache = field ? md_gto_iso_cache_create(field, &(md_gto_iso_cache_desc_t){ .cell_size = h, .iso_min = 0.3 }, alloc) : NULL;
+    md_gto_iso_field_t* field = NULL;
+    md_gto_iso_cache_t* cache = NULL;
     md_gto_iso_mesh_t m;
-    const bool ok = cache && md_gto_iso_mesh_extract(&m, cache, &(md_gto_iso_mesh_desc_t){ .iso = 0.3, .sheets = MD_GTO_ISO_SHEET_POSITIVE,
-                                                                                            .project_iterations = 8, .relax_iterations = 3 }, alloc) && m.index_count;
+    memset(&m, 0, sizeof(m));
+    bool ok = false;
+#if MD_ENABLE_GPU
+    if (dev) {
+        md_gpu_stream_t gs = md_gpu_stream_default(dev, MD_GPU_STREAM_COMPUTE);
+        if (gpu_density) md_gto_gpu_initialize(dev);    /* the density's tiles, built on the device */
+        md_gto_iso_gpu_initialize(dev);
+        const double one = 1.0;
+        md_gto_iso_field_t* gf = gpu_density ? md_gto_iso_field_create_products(&basis, xyz, 0, c, NULL, &one, 1, alloc) : md_gto_iso_field_create(&basis, xyz, 0, c, alloc);
+        const md_gto_iso_field_t* fl[1] = { gf };
+        md_gto_iso_gpu_set_t* set = gf && gs ? md_gto_iso_gpu_set_create(gs, &basis, xyz, 0, fl, 1, alloc) : NULL;
+        md_gto_iso_gpu_desc_t gd = { .cell_size = h, .project_iterations = 8, .relax_iterations = 3 };
+        gd.iso[0] = gpu_density ? 0.09 : 0.3; gd.sheets[0] = MD_GTO_ISO_SHEET_POSITIVE;
+        md_gto_iso_gpu_mesh_t gm;
+        if (set && md_gto_iso_gpu_extract(gs, set, &gd, &gm)) {
+            s->open_edges = gm.open_edges;
+            ok = md_gto_iso_gpu_mesh_read(gs, &gm, 0, &m, alloc) && m.index_count;
+            md_gto_iso_gpu_mesh_free(gs, &gm);
+        }
+        if (set) md_gto_iso_gpu_set_destroy(gs, set);
+        if (gf) md_gto_iso_field_destroy(gf);
+        md_gto_iso_gpu_shutdown();
+        if (gpu_density) md_gto_gpu_shutdown();
+        if (!ok) {
+            if (m.index) md_gto_iso_mesh_free(&m);
+            memset(&m, 0, sizeof(m));
+            fprintf(stderr, "%s: the CPU extracts the surface\n", set ? "the GPU could not extract the surface" : "no GPU set of the field");
+        }
+        s->on_gpu = ok;
+    }
+#else
+    (void)dev;
+#endif
+    if (!ok) {
+        field = md_gto_iso_field_create(&basis, xyz, 0, c, alloc);
+        cache = field ? md_gto_iso_cache_create(field, &(md_gto_iso_cache_desc_t){ .cell_size = h, .iso_min = 0.3 }, alloc) : NULL;
+        ok = cache && md_gto_iso_mesh_extract(&m, cache, &(md_gto_iso_mesh_desc_t){ .iso = 0.3, .sheets = MD_GTO_ISO_SHEET_POSITIVE,
+                                                                                    .project_iterations = 8, .relax_iterations = 3 }, alloc) && m.index_count;
+    }
     if (ok) {
         s->nv = m.vertex_count; s->ni = m.index_count;
         s->pos = malloc((size_t)s->nv * 12); s->nrm = malloc((size_t)s->nv * 12); s->val = malloc((size_t)s->nv * 4); s->idx = malloc((size_t)s->ni * 4);
         memcpy(s->nrm, m.normal, (size_t)s->nv * 12);
         memcpy(s->idx, m.index, (size_t)s->ni * 4);
+        /* the atoms in cells of 10 bohr, for the potential's sum within its reach (20 bohr) at each vertex */
+        const float cs = 10.0f;
+        float alo[3] = { FLT_MAX, FLT_MAX, FLT_MAX }, ahi[3] = { -FLT_MAX, -FLT_MAX, -FLT_MAX };
+        for (uint32_t a = 0; a < n; ++a) for (int k = 0; k < 3; ++k) { alo[k] = fminf(alo[k], xyz[3 * a + k]); ahi[k] = fmaxf(ahi[k], xyz[3 * a + k]); }
+        int gd3[3];
+        for (int k = 0; k < 3; ++k) gd3[k] = (int)((ahi[k] - alo[k]) / cs) + 1;
+        const size_t ncell = (size_t)gd3[0] * gd3[1] * gd3[2];
+        uint32_t* cstart = calloc(ncell + 1, 4);
+        uint32_t* corder = malloc((size_t)n * 4);
+        uint32_t* acell = malloc((size_t)n * 4);
+        for (uint32_t a = 0; a < n; ++a) {
+            int g[3];
+            for (int k = 0; k < 3; ++k) { g[k] = (int)((xyz[3 * a + k] - alo[k]) / cs); g[k] = g[k] < 0 ? 0 : g[k] >= gd3[k] ? gd3[k] - 1 : g[k]; }
+            acell[a] = (uint32_t)((g[2] * gd3[1] + g[1]) * gd3[0] + g[0]);
+            ++cstart[acell[a] + 1];
+        }
+        for (size_t k = 0; k < ncell; ++k) cstart[k + 1] += cstart[k];
+        {
+            uint32_t* fill = malloc(ncell * 4);
+            memcpy(fill, cstart, ncell * 4);
+            for (uint32_t a = 0; a < n; ++a) corder[fill[acell[a]]++] = a;
+            free(fill);
+        }
         for (uint32_t i = 0; i < s->nv; ++i) {
             const float* p = m.position + 3 * (size_t)i;
+            int g0[3], g1[3];
+            for (int k = 0; k < 3; ++k) {
+                g0[k] = (int)floorf((p[k] - 20.0f - alo[k]) / cs); g1[k] = (int)floorf((p[k] + 20.0f - alo[k]) / cs);
+                g0[k] = g0[k] < 0 ? 0 : g0[k]; g1[k] = g1[k] >= gd3[k] ? gd3[k] - 1 : g1[k];
+            }
             double v = 0;
-            for (uint32_t a = 0; a < n; ++a) {
-                const float x = p[0] - xyz[3 * a], y = p[1] - xyz[3 * a + 1], z = p[2] - xyz[3 * a + 2], d2 = x * x + y * y + z * z;
-                if (d2 < 400.0f) { const float d = sqrtf(d2); v += q[a] / d * expf(-d * 0.125f); }
+            for (int gz = g0[2]; gz <= g1[2]; ++gz) for (int gy = g0[1]; gy <= g1[1]; ++gy) for (int gx = g0[0]; gx <= g1[0]; ++gx) {
+                const size_t cell = ((size_t)gz * gd3[1] + gy) * gd3[0] + gx;
+                for (uint32_t j = cstart[cell]; j < cstart[cell + 1]; ++j) {
+                    const uint32_t a = corder[j];
+                    const float x = p[0] - xyz[3 * a], y = p[1] - xyz[3 * a + 1], z = p[2] - xyz[3 * a + 2], d2 = x * x + y * y + z * z;
+                    if (d2 < 400.0f) { const float d = sqrtf(d2); v += q[a] / d * expf(-d * 0.125f); }
+                }
             }
             s->val[i] = (float)v;
             for (int k = 0; k < 3; ++k) { s->pos[3 * (size_t)i + k] = (float)(p[k] * BOHR); s->ctr[k] += p[k] * BOHR / s->nv; }
@@ -2238,6 +2319,7 @@ static bool surface_make(surf_t* s, const char* path, double h, uint32_t max_ato
             for (int k = 0; k < 3; ++k) { const double e = s->pos[3 * (size_t)i + k] - s->ctr[k]; d += e * e; }
             s->radius = fmax(s->radius, sqrt(d));
         }
+        free(cstart); free(corder); free(acell);
         float* o = malloc((size_t)s->nv * 4);
         memcpy(o, s->val, (size_t)s->nv * 4);
         qsort(o, s->nv, 4, cmp_f);
@@ -2343,20 +2425,37 @@ static uint32_t* simplify_once(const surf_t* m, double px_per_a, uint32_t* out_c
     return o;
 }
 
+/* Whether name is one of a comma-separated list, or the list (no comma) a part of it */
+static bool way_listed(const char* list, const char* name) {
+    if (!strchr(list, ',')) return strstr(name, list) != NULL;
+    const size_t n = strlen(name);
+    for (const char* p = list; *p; ) {
+        const char* e = strchr(p, ',');
+        const size_t l = e ? (size_t)(e - p) : strlen(p);
+        if (l == n && !strncmp(p, name, n)) return true;
+        if (!e) break;
+        p = e + 1;
+    }
+    return false;
+}
+
 static int run_mesh(int argc, char** argv) {
     uint32_t W = 1920, H = 1080, reps = 100, atoms = 0;
     double h = 0.3, once = 50.0;
     float px = 1.0f;
-    const char *path = MD_BENCHMARK_DATA_DIR "/1a64.pdb", *only = NULL, *dump = NULL;
-    bool prof = false;
+    const char *path = MD_BENCHMARK_DATA_DIR "/1a64.pdb", *only = NULL, *dump = NULL, *only_way = NULL;
+    bool prof = false, cpu_mesh = false, gpu_density = false;
     for (int i = 0; i < argc; ++i) {
         if (!strcmp(argv[i], "--res") && i + 1 < argc) { if (sscanf(argv[++i], "%ux%u", &W, &H) != 2) return 2; }
         else if (!strcmp(argv[i], "--reps") && i + 1 < argc) reps = (uint32_t)atoi(argv[++i]);
+        else if (!strcmp(argv[i], "--cpu-mesh")) cpu_mesh = true;
+        else if (!strcmp(argv[i], "--gpu-density")) gpu_density = true;
         else if (!strcmp(argv[i], "--h") && i + 1 < argc) h = atof(argv[++i]);
         else if (!strcmp(argv[i], "--px") && i + 1 < argc) px = (float)atof(argv[++i]);
         else if (!strcmp(argv[i], "--once") && i + 1 < argc) once = atof(argv[++i]);
         else if (!strcmp(argv[i], "--atoms") && i + 1 < argc) atoms = (uint32_t)atoi(argv[++i]);
         else if (!strcmp(argv[i], "--look") && i + 1 < argc) only = argv[++i];
+        else if (!strcmp(argv[i], "--way") && i + 1 < argc) only_way = argv[++i];
         else if (!strcmp(argv[i], "--dump") && i + 1 < argc) dump = argv[++i];
         else if (!strcmp(argv[i], "--prof")) prof = true;
         else if (argv[i][0] != '-') path = argv[i];
@@ -2378,8 +2477,11 @@ static int run_mesh(int argc, char** argv) {
     fflush(stdout);
 
     surf_t m;
-    if (!surface_make(&m, path, h, atoms)) return 1;
-    printf("surface of %s: %u atoms at %.2f bohr, %u vertices, %u triangles, %.0f A across, made in %.1f s\n", path, m.atoms, h, m.nv, m.ni / 3, 2 * m.radius, m.seconds);
+    if (!surface_make(&m, path, h, atoms, cpu_mesh ? NULL : dev, gpu_density)) return 1;
+    printf("surface of %s: %u atoms at %.2f bohr, %u vertices, %u triangles, %.0f A across, made in %.1f s on the %s", path, m.atoms, h, m.nv, m.ni / 3,
+           2 * m.radius, m.seconds, m.on_gpu ? (gpu_density ? "GPU, as a density" : "GPU") : "CPU");
+    if (m.on_gpu && m.open_edges) printf(" (%u open edges: cells dropped)", m.open_edges);
+    printf("\n");
     fflush(stdout);
     md_mesh_lod_t lod;
     md_tick_t t0 = md_tick_now();
@@ -2394,6 +2496,20 @@ static int run_mesh(int argc, char** argv) {
     t0 = md_tick_now();
     uint32_t* once_idx = simplify_once(&m, once, &once_n);
     printf("simplified once: %u triangles, 1 px of error at %.0f px/A, in %.2f s on a thread\n", once_n / 3, once, md_tick_to_milliseconds(md_tick_now() - t0) * 1.0e-3);
+    /* meshlets: 48-bit positions (mb), packed in 32 (mb32); and 30 and 28 bits for their grids alone */
+    md_render_meshlets_build_t mb = {0}, mb32 = {0};
+    for (uint32_t pb = 48; pb >= 28; pb = pb == 48 ? 32 : pb - 2) {
+        md_render_meshlets_build_t x;
+        md_render_meshlets_input_t in = { .position = m.pos, .point_count = m.nv, .index = m.idx, .index_count = m.ni, .position_bits = pb };
+        t0 = md_tick_now();
+        if (!md_render_meshlets_build(&x, &in, md_get_heap_allocator())) { fprintf(stderr, "meshlets could not be built\n"); return 1; }
+        const double msh_s = md_tick_to_milliseconds(md_tick_now() - t0) * 1.0e-3;
+        printf("meshlets, %u-bit positions: %u (%u triangles, %u vertices, %.2f triangles a meshlet), %.1f MB (%.1f B a triangle; the index and positions as they are: %.1f), "
+               "grid %.3g A (%.3g A at most off), built in %.2f s on a thread (%.2f M triangles/s)\n", pb,
+               x.desc.meshlet_count, x.triangle_count, x.vertex_count, (double)x.triangle_count / x.desc.meshlet_count, x.bytes * 1.0e-6,
+               (double)x.bytes / x.triangle_count, (double)(m.ni * 4ull + m.nv * 12ull) / (m.ni / 3), x.desc.step, x.max_error, msh_s, m.ni / 3 / msh_s * 1.0e-6);
+        if (pb == 48) mb = x; else if (pb == 32) mb32 = x; else md_render_meshlets_free(&x, md_get_heap_allocator());
+    }
     printf("target %ux%u, %.2f px of error in the levels, %u draws per measurement, ms per draw: on the GPU the median (10th .. 90th percentile), and the median on the host with the sync\n", W, H, px, reps);
 
     const uint32_t map[5] = { 0xFF2020C0u, 0xFF80A0F0u, 0xFFF4F4F4u, 0xFFF0A080u, 0xFFC03020u };
@@ -2413,15 +2529,49 @@ static int run_mesh(int argc, char** argv) {
     for (int k = 0; k < 4; ++k) b.color.values.isoline_values[k] = ext * (0.4f * (float)k - 0.6f);
     const md_gpu_addr_t idx = gpu_copy(s, m.idx, (size_t)m.ni * 4), oidx = gpu_copy(s, once_idx, (size_t)once_n * 4), lidx = gpu_copy(s, lod.index, (size_t)lod.triangle_count * 12);
     const md_gpu_addr_t off = gpu_copy(s, lod.cluster_offset, ((size_t)lod.cluster_count + 1) * 4), cut = gpu_copy(s, lod.cut, lod.cluster_count * sizeof(md_mesh_lod_cut_t));
-    if (!b.points.position || !b.style.triangles.normal || !b.color.values.value || !idx || !oidx || !lidx || !off || !cut) { fprintf(stderr, "out of GPU memory\n"); return 1; }
+    const md_gpu_addr_t mshd = gpu_copy(s, mb.data, mb.bytes), mshd32 = gpu_copy(s, mb32.data, mb32.bytes);
+    /* the points on the meshlets' grids, as they decode them: the old path drawing what the meshlets draw (meshq, meshq32) */
+    md_gpu_addr_t qposd[2];
+    float* qpos = (float*)malloc((size_t)m.nv * 12);
+    for (int g = 0; g < 2; ++g) {
+        const md_render_meshlets_build_t* B = g ? &mb32 : &mb;
+        for (uint32_t i = 0; i < 3 * m.nv; ++i) {
+            const float lo = B->desc.origin[i % 3], st = B->desc.step;
+            double q = floor(((double)m.pos[i] - lo) / (double)st + 0.5);     /* as md_render_meshlets_build */
+            q = q < 0.0 ? 0.0 : q > 16777215.0 ? 16777215.0 : q;
+            qpos[i] = fmaf(st, (float)q, lo);
+        }
+        qposd[g] = gpu_copy(s, qpos, (size_t)m.nv * 12);
+    }
+    free(qpos);
+    /* the normals octahedral, 4 bytes a point (normal_oct) */
+    uint32_t* onrm = (uint32_t*)malloc((size_t)m.nv * 4);
+    for (uint32_t i = 0; i < m.nv; ++i) onrm[i] = md_render_pack_normal(m.nrm + 3 * i);
+    const md_gpu_addr_t onrmd = gpu_copy(s, onrm, (size_t)m.nv * 4);
+    free(onrm);
+    if (!b.points.position || !b.style.triangles.normal || !b.color.values.value || !idx || !oidx || !lidx || !off || !cut || !mshd || !mshd32 ||
+        !qposd[0] || !qposd[1] || !onrmd) { fprintf(stderr, "out of GPU memory\n"); return 1; }
 
-    const struct { const char* name; const char* file; int mesh; uint32_t options; } ways[] = {   /* mesh: 0 as it is, 1 its levels, 2 their finest, 3 simplified once */
-        { "as it is, 3 vertices each",    "mesh3",    0, MD_RENDER_DEBUG_TRIANGLES_UNSHARED },
-        { "as it is, vertices shared",    "mesh",     0, 0 },
-        { "compact clusters, shared",     "clusters", 2, 0 },
-        { "simplified once, shared",      "once",     3, 0 },
-        { "levels, 3 vertices each",      "levels3",  1, MD_RENDER_DEBUG_TRIANGLES_UNSHARED },
-        { "levels, vertices shared",      "levels",   1, 0 },
+    /* mesh: 0 as it is, 1 its levels, 2 their finest, 3 simplified once, 4 meshlets (msh_px: compute raster up to), 5 as it is on
+       the meshlets' grid; pack: 1 32-bit positions (the meshlets', or their grid's), 2 octahedral normals */
+    const struct { const char* name; const char* file; int mesh; uint32_t options; float msh_px; int pack; } ways[] = {
+        { "as it is, 3 vertices each",    "mesh3",    0, MD_RENDER_DEBUG_TRIANGLES_UNSHARED, 0 },
+        { "as it is, vertices shared",    "mesh",     0, 0, 0 },
+        { "compact clusters, shared",     "clusters", 2, 0, 0 },
+        { "simplified once, shared",      "once",     3, 0, 0 },
+        { "levels, 3 vertices each",      "levels3",  1, MD_RENDER_DEBUG_TRIANGLES_UNSHARED, 0 },
+        { "levels, vertices shared",      "levels",   1, 0, 0 },
+        { "as it is, on meshlets' grid",  "meshq",    5, 0, 0 },
+        { "meshlets, all hardware",       "msh_hw",   4, 0, 0 },
+        { "meshlets, compute <= 16 px",   "msh16",    4, 0, 16 },
+        { "meshlets, compute <= 32 px",   "msh32",    4, 0, 32 },
+        { "meshlets, compute <= 64 px",   "msh64",    4, 0, 64 },
+        { "as it is, octahedral normals", "mesh_oct", 0, 0, 0, 2 },
+        { "as it is, on 32-bit grid",     "meshq32",  5, 0, 0, 1 },
+        { "meshlets, hw, 32-bit pos.",    "msh_hw_p32", 4, 0, 0, 1 },
+        { "meshlets, hw, oct normals",    "msh_hw_oct", 4, 0, 0, 2 },
+        { "meshlets, hw, 32-bit + oct",   "msh_hw_pk", 4, 0, 0, 3 },
+        { "meshlets, <= 32 px, 32 + oct", "msh32_pk", 4, 0, 32, 3 },
     };
     const struct { const char* name; const char* file; float transparency; } looks[] = { { "opaque", "opaque", 0.0f }, { "translucent", "translucent", 0.5f } };
     const struct { const char* name; const char* file; double px_per_a; } views[] = { { "whole", "whole", 0 }, { "50 px/A", "50", 50 }, { "150 px/A", "150", 150 } };
@@ -2437,6 +2587,7 @@ static int run_mesh(int argc, char** argv) {
             printf("\n%s, %s: %.0f px/A at its front, %.0f at its back\n", looks[li].name, views[vi].name, H / (2 * tan_half * front), H / (2 * tan_half * (front + 2 * m.radius)));
             printf("  %-28s %10s %10s %8s | %-35s | %-35s\n", "", "triangles", "vertices", "per tri", "still: GPU, host", "turning: GPU, host");
             for (size_t w = 0; w < sizeof(ways) / sizeof(ways[0]); ++w) {
+                if (only_way && !way_listed(only_way, ways[w].file)) continue;
                 md_render_batch_t x = b;
                 x.key   = 1 + w;
                 x.color.transparency = looks[li].transparency;
@@ -2448,6 +2599,17 @@ static int run_mesh(int argc, char** argv) {
                     x.cluster_count  = ways[w].mesh == 1 ? lod.cluster_count : fine_c;
                 }
                 if (ways[w].mesh == 1) { x.style.triangles.lod = cut; x.style.triangles.lod_px = px; }
+                if (ways[w].mesh == 5) x.points.position = qposd[ways[w].pack & 1];
+                if (ways[w].mesh == 4) {
+                    const bool p32 = (ways[w].pack & 1) != 0;
+                    x.index = 0;
+                    x.points.position = 0;
+                    x.count = (p32 ? &mb32 : &mb)->element_count;
+                    x.style.triangles.meshlets = (p32 ? &mb32 : &mb)->desc;
+                    x.style.triangles.meshlets.data = p32 ? mshd32 : mshd;
+                }
+                if (ways[w].pack & 2) { x.style.triangles.normal = onrmd; x.style.triangles.normal_oct = true; }
+                md_render_debug_meshlet_px(ways[w].msh_px);
                 md_render_view_t view = md_render_view_create(r, "mesh");
                 md_render_debug_view(view, ways[w].options, 0.0f);
                 md_render_frame_t f;
@@ -2461,11 +2623,13 @@ static int run_mesh(int argc, char** argv) {
                 md_render_stats_t st = {0};
                 md_render_view_stats(view, &st);
                 /* the transparent ones are in no count of their own: what is left of those submitted */
-                const uint64_t tris = looks[li].transparency > 0 ? st.elements - st.hidden - st.outside - st.faded - st.occluded : (uint64_t)st.hardware[0] + st.hardware[1];
+                const uint64_t tris = ways[w].mesh == 4 ? 64ull * (st.meshlets[0] + st.meshlets[1] + st.meshlets[2]) :
+                                      looks[li].transparency > 0 ? st.elements - st.hidden - st.outside - st.faded - st.occluded : (uint64_t)st.hardware[0] + st.hardware[1];
                 const raster_timing_t turn = time_rasters(s, view, &f, m.ctr, 0.5, reps, NULL);
                 printf("  %-28s %10llu %10llu %8.2f | %8.3f (%7.3f ..%8.3f) %8.3f | %8.3f (%7.3f ..%8.3f) %8.3f%s\n", ways[w].name, (unsigned long long)tris,
                        (unsigned long long)(st.triangle_vertices ? st.triangle_vertices : 3 * tris), st.triangle_vertices ? (double)st.triangle_vertices / (double)(tris ? tris : 1) : 3.0,
                        still.gpu, still.gpu_lo, still.gpu_hi, still.wall, turn.gpu, turn.gpu_lo, turn.gpu_hi, turn.wall, st.dropped ? "  (lists short)" : "");
+                if (ways[w].mesh == 4) printf("      meshlets drawn: %u compute, %u hardware, %u transparent (triangles: their slots, 64 each)\n", st.meshlets[0], st.meshlets[1], st.meshlets[2]);
                 if (prof) {
                     printf("      still, GPU, mean:");
                     for (uint32_t k = 0; k < ops.n; ++k) if (ops.ms[k] / reps >= 0.0005) printf("  %s %.3f", ops.name[k], ops.ms[k] / reps);
@@ -2494,9 +2658,11 @@ static int run_mesh(int argc, char** argv) {
 
     md_gpu_stream_sync(s);
     if (out) md_gpu_texture_destroy(out);
-    const md_gpu_addr_t mem[] = { b.points.position, b.style.triangles.normal, b.color.values.value, b.color.values.map, idx, oidx, lidx, off, cut };
+    const md_gpu_addr_t mem[] = { b.points.position, b.style.triangles.normal, b.color.values.value, b.color.values.map, idx, oidx, lidx, off, cut, mshd, mshd32, qposd[0], qposd[1], onrmd };
     for (size_t i = 0; i < sizeof(mem) / sizeof(mem[0]); ++i) md_gpu_free(s, mem[i]);
     md_mesh_lod_free(&lod);
+    md_render_meshlets_free(&mb, md_get_heap_allocator());
+    md_render_meshlets_free(&mb32, md_get_heap_allocator());
     free(m.pos); free(m.nrm); free(m.val); free(m.idx); free(once_idx);
     if (cx) md_compose_destroy(cx);
     md_render_destroy(r);
@@ -2518,7 +2684,7 @@ int main(int argc, char** argv) {
                     "  md_render_bench gpu [--atoms N[,N...]] [--res WxH] [--reps N] [--small P[,P...]] [--host-grid | --implicit] [--look NAME] [--resident F | --resident-random F] [--mol-order cells [--jitter A]]\n"
                     "  md_render_bench heavy [--grid N[,N...]] [--res WxH] [--reps N] [--look NAME] [--data DIR] [--no-roots]   (N x N x N copies; default 1,4,8)\n"
                     "  md_render_bench compose [--res WxH] [--vol N[,N...]] [--reps N] [--dump PREFIX]   (volumes of N^3; default 48,96)\n"
-                    "  md_render_bench mesh [<structure.pdb>] [--atoms N] [--h BOHR] [--px P] [--once PX_PER_A] [--res WxH] [--reps N] [--look NAME] [--prof] [--dump PREFIX]\n"
+                    "  md_render_bench mesh [<structure.pdb>] [--atoms N] [--h BOHR] [--px P] [--once PX_PER_A] [--res WxH] [--reps N] [--look NAME] [--way FILE] [--prof] [--dump PREFIX] [--cpu-mesh | --gpu-density]\n"
 #endif
            );
     return 1;

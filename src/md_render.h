@@ -548,9 +548,56 @@ typedef struct md_render_polygon_style_t {
    MD_RENDER_CONTENT_APPEARANCE. Coloured by a value per point instead
    (COLOR_VALUES: md_render_values_t), the value is interpolated by the plain
    weights and mapped to a colour at each pixel. */
+
+/* A mesh as MESHLETS (md_render_meshlets_build): the unit the view culls and
+   draws. A meshlet is up to 64 triangles over up to 64 of the points, its
+   triangles' corners an 8-bit index into its own vertices, its vertices' positions
+   16 bits an axis on a grid common to the mesh, from a base of the meshlet's
+   (so a point shared by two meshlets is the same position in both, to the bit:
+   no crack). A meshlet is culled whole (the frustum, the depth pyramid, the
+   visible set), then drawn whole: in hardware, its triangles over its own
+   vertices; or, small on screen, by a compute kernel that rasterises its
+   triangles itself (the hardware's rules: pixel centres, top-left, 1/256 of a
+   pixel), into the same depth and ids. No triangle is culled or listed one by one
+   (but for the masks: the state lists' triangles with a state bit).
+
+   The data is one block (`data`, uploaded as built, 16-byte aligned), flat
+   arrays a GPU pass could write as well:
+       meshlet    2 uint4 each (meshlet_count): x its first vertex, y its first
+                  triangle, z vertex_count | triangle_count << 8; w the longest
+                  edge's length (float bits); then its base on the grid, xyz, and
+                  w its positions' packing: 0 for 48 bits, else 1 << 31 | bx |
+                  by << 8 | bz << 16 (bits an axis, bx + by + bz <= 32; bits
+                  24..30 free)
+       triangle   uint32 each (at tri_offset): its corners' vertices of its
+                  meshlet, bits 0..7, 8..15, 16..23
+       vertex ref uint32 each (at ref_offset): the point it is (attributes,
+                  colours, values, normals, velocity are the points')
+       vertex pos uint2 each (at pos_offset): x | y << 16, z: 16-bit steps past
+                  its meshlet's base; or packed, a uint32 each: x | y << bx |
+                  z << (bx + by), its meshlet's bits an axis
+   A vertex is at origin + step * (base + steps). The batch's elements are the
+   meshlets' triangle slots, 64 each (element 64 m + t: triangle t of meshlet
+   m; past its count none): `count` element_count, its clusters the meshlets
+   (cluster_offset 0, as implicit clusters of 64 are). A pick reports the
+   element and its corner's attribute as for an index. Positions are the
+   meshlets' alone: points.position may be 0. Not with `index`, index_map, id,
+   id_visible, runs, coordinate sets or levels of detail. */
+typedef struct md_render_meshlets_t {
+    md_gpu_addr_t data;            /* 0: the triangles of `index`                     */
+    uint32_t      meshlet_count;
+    uint32_t      tri_offset, ref_offset, pos_offset;    /* bytes into data            */
+    float         origin[3];
+    float         step;
+} md_render_meshlets_t;
+
 typedef struct md_render_triangle_style_t {
     md_gpu_addr_t normal;          /* float3 per point, unit; 0: each triangle's own   */
-    uint32_t      normal_stride;   /* multiple of 4; 0: 12 (16: float4 normals)       */
+    uint32_t      normal_stride;   /* multiple of 4; 0: 12 (16: float4 normals); with
+                                      normal_oct 0: 4                                 */
+    bool          normal_oct;      /* `normal` a uint32 per point, octahedral, 16 bits
+                                      an axis (md_render_pack_normal): within 0.0025
+                                      degrees, a third of a float3's memory           */
 
     /* The mesh at every level of detail at once (core/md_mesh_lod.h): `index`,
        `count` and `cluster_offset` then md_mesh_lod_build's, of all levels,
@@ -562,6 +609,8 @@ typedef struct md_render_triangle_style_t {
        triangles count as faded (md_render_stats_t). 0: the mesh as it is. */
     md_gpu_addr_t lod;             /* md_mesh_lod_cut_t [cluster_count]               */
     float         lod_px;          /* 0: 1                                            */
+
+    md_render_meshlets_t meshlets; /* data 0: `index` (above)                         */
 } md_render_triangle_style_t;
 
 /* ---- Colour: only appearance; a change of it costs a resolve, not a raster */
@@ -1117,6 +1166,8 @@ typedef struct md_render_stats_t {
     uint32_t triangle_vertices;    /* the vertices the triangles drawn (opaque and transparent) share,
                                       as near as their order lets them; 0 where they do not (a
                                       device without SV_PrimitiveID in fragments)     */
+    uint32_t meshlets[3];          /* meshlets drawn (both phases): by the compute raster, in
+                                      hardware, transparent (md_render_meshlets_t)    */
     bool     refitted;             /* the cluster bounds were refitted              */
     uint32_t raster;               /* which raster of the view these are from (1..) */
     uint64_t dropped;              /* list entries past what the lists held (lost; the
@@ -1143,8 +1194,44 @@ bool md_render_view_residents(md_render_view_t view, md_render_resident_t* out, 
 
 /* ---- Helpers ----------------------------------------------------------------- */
 
+/* A mesh's meshlets (md_render_meshlets_t), built on the CPU from its positions
+   and triangles: meshoptimizer's clusterizer (64 vertices, 64 triangles), each
+   meshlet's order optimized, positions quantized on the grid. `data` (bytes of
+   it) for the caller to upload as it is, the descriptor's offsets into it,
+   element_count the batch's count. The descriptor's `data` is the caller's to
+   set to where it put the block. Freed with md_render_meshlets_free. */
+typedef struct md_render_meshlets_build_t {
+    md_render_meshlets_t desc;
+    void*    data;
+    size_t   bytes;
+    uint32_t element_count;        /* 64 x meshlet_count: md_render_batch_t.count     */
+    uint32_t triangle_count;
+    uint32_t vertex_count;         /* the meshlets' vertices, over all of them        */
+    float    max_error;            /* the largest distance of a vertex from its point */
+} md_render_meshlets_build_t;
+
+typedef struct md_render_meshlets_input_t {
+    const float*    position;      /* float3 per point                                */
+    size_t          position_stride;   /* 0: 12                                       */
+    uint32_t        point_count;
+    const uint32_t* index;         /* 3 per triangle                                  */
+    uint32_t        index_count;
+    /* A vertex's position: 48 bits (16 an axis, a uint2), or 18 to 32 of a
+       uint32 (packed: split between the axes by each meshlet's extent; the grid
+       then coarser, the largest meshlets' box volume / 2^bits a step cubed),
+       the bits above them 0, free (32 - bits in every vertex). 0: 48. */
+    uint32_t        position_bits;
+} md_render_meshlets_input_t;
+
+bool md_render_meshlets_build(md_render_meshlets_build_t* out, const md_render_meshlets_input_t* in, struct md_allocator_i* alloc);
+void md_render_meshlets_free(md_render_meshlets_build_t* m, struct md_allocator_i* alloc);
+
 /* A velocity in the packed form md_render_points_t.velocity reads. */
 void md_render_pack_velocity(const float v[3], uint32_t out[2]);
+
+/* A unit normal in the form md_render_triangle_style_t.normal_oct reads: octahedral, 16 bits an axis (snorm), of the
+   four nearest codes the one nearest to it (at most 0.0025 degrees off) */
+uint32_t md_render_pack_normal(const float n[3]);
 
 #ifdef __cplusplus
 }

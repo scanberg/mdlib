@@ -28,11 +28,16 @@ enum {
     MD_RENDER_DEBUG_NO_OCCLUSION     = 1u << 0,
     MD_RENDER_DEBUG_NO_COMPUTE_RASTER = 1u << 1,
     MD_RENDER_DEBUG_KBUFFER_SPLIT    = 1u << 2,
-    MD_RENDER_DEBUG_TRIANGLES_UNSHARED = 1u << 3,   /* three vertices a triangle, as without SV_PrimitiveID in fragments */
+    MD_RENDER_DEBUG_TRIANGLES_UNSHARED = 1u << 3,   /* three vertices a triangle, as without SV_PrimitiveID in fragments
+                                                       (meshlets always are: meshlet_vs) */
 };
 void md_render_debug_view(md_render_view_t view, uint32_t options, float small_pixels);
 /* The compute raster's boundary the view uses: small_pixels, or the device's default */
 float md_render_debug_small_px(md_render_view_t view);
+
+/* Meshlets (md_render_meshlets_t) up to this many pixels across where they are nearest go to the compute raster;
+   0: none (all in hardware), at most 64, < 0 the default (32). From the next raster. */
+void md_render_debug_meshlet_px(float px);
 
 /* Occlusion: the extent under which elements are not tested one by one
    (md_render.c says how it was chosen) */

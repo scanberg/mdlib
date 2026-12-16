@@ -74,6 +74,8 @@ struct ViewData {
                                 // each instance's group, the batches' bounds (ig_*)
     uint   igrid_cells;         // the grouped batches' cells, all
     uint   igrid_blocks;        // ... in scan blocks of 1024
+    float  msh_px;              // meshlets up to this many pixels across go to the compute raster (raster_meshlets); 0: none
+    uint   msh_pad0, msh_pad1, msh_pad2;
 };
 
 Mat mat_of(float4 a, float4 b, float4 c, float4 d) { Mat m; m.c0 = a; m.c1 = b; m.c2 = c; m.c3 = d; return m; }
@@ -116,7 +118,9 @@ static const uint F_TRI_NORMAL   = 1u << 19;  // TRIANGLES: tri_normal (the spli
 static const uint F_SPL_INDEX    = 1u << 19;  // SPHERES: index a SPLINES batch's, its flags masked (the spline bit, of another kind)
 static const uint F_SPL_PROFILE  = 1u << 20;  // SPLINES: spl_profile
 static const uint F_INDEX16      = 1u << 20;  // CAPSULES: a compact index (index_base; the spline bit, of another kind)
+static const uint F_MESHLETS     = 1u << 20;  // TRIANGLES: meshlets (msh*; the spline bit, of another kind)
 static const uint F_SPL_THROUGH  = 1u << 21;  // SPLINES: through their control points (spline_controls)
+static const uint F_TRI_OCT      = 1u << 21;  // TRIANGLES: normals octahedral, a uint each (md_render_pack_normal)
 static const uint F_DASHED       = 1u << 22;  // CAPSULES: dashed (dash_hit)
 static const uint F_DISPLACED    = 1u << 23;  // CAPSULES: moved off their points (capsule_side)
 static const uint F_SIDE         = 1u << 24;  // ... along cap_side
@@ -325,6 +329,13 @@ struct BatchData {
                                 // tri_viso0 then on a 16-byte boundary (928) in SPIR-V as in MSL
     float4  tri_viso0;          // the isolines' values, 0..3 and 4..7 (the C mirror's float[8]); the record ends at
     float4  tri_viso1;          // 960, a multiple of 16 bytes, as C and Metal round it
+    // TRIANGLES as meshlets (F_MESHLETS, md_render_meshlets_t): the meshlets (2 uint4 each), their triangles, their
+    // vertices' points and positions on the grid; the grid (xyz its origin, w its step). The record ends at 1008.
+    uint4*  msh;
+    uint*   msh_tri;
+    uint*   msh_ref;
+    uint2*  msh_pos;
+    float4  msh_grid;
 };
 static const uint COPY_NONE = 0u, COPY_COPIES = 1u, COPY_TRANSFORMS = 2u;
 // COPY_GROUPS: no copies, its instances in groups of mols_per_copy (64) each culled whole as a copy, by a bound of its
@@ -572,6 +583,9 @@ struct ListsData {
     uint*     field;            // PROTOTYPE: the aggregates' density field (field_*), in place of their splats (null: none)
     uint*     tri_index;        // hw4's triangles as an index buffer (triangles_index), 3 each, then past its spare entry tr4's
     uint2*    tri_id;           // and their visibility ids, what SV_PrimitiveID looks up
+    uint2*    msw;              // meshlets (cluster work less the batch's, slot + 1 << 20): the compute raster's, phase 1 then 2
+    uint2*    mhw;              // the hardware raster's, phase 1 then 2
+    uint2*    mtr;              // the transparent ones, both phases
 };
 
 // The lists as the kernels take them: their record's address, each field read
@@ -639,6 +653,9 @@ struct Lists {
     property uint*  res { get { return p->res; } }
     property uint*  tri_index { get { return p->tri_index; } }
     property uint2* tri_id { get { return p->tri_id; } }
+    property uint2* msw { get { return p->msw; } }
+    property uint2* mhw { get { return p->mhw; } }
+    property uint2* mtr { get { return p->mtr; } }
     uint cap(uint i) { return p->caps[i]; }
     // the index an append writes at: its own, or past the list's end its spare entry
     uint at(uint i, uint k) { return min(k, p->caps[i]); }
@@ -649,6 +666,7 @@ Lists lists_at(ListsData* t) { Lists l; l.p = t; l.counters_ = t->counters; retu
 static const uint L_CVIS = 0u, L_CST = 1u, L_HW0 = 2u, L_HW1 = 3u, L_ST0 = 4u, L_ST1 = 5u, L_SMALL = 6u;
 static const uint L_HW2 = 7u, L_ST2 = 8u, L_HW3 = 9u, L_ST3 = 10u, L_HW2B = 11u, L_HW2G = 12u, L_TILES = 13u, L_HW4 = 14u, L_ST4 = 15u;
 static const uint L_TR0 = 16u, L_TR1 = 17u, L_TR4 = 18u, L_HW2F = 19u, L_CR = 20u, L_CRC = 21u, L_HW2X = 22u, L_CRT = 23u;
+static const uint L_MSW = 26u, L_MHW = 27u, L_MTR = 28u;
 
 // What of a list's two phases' counts it holds: phase 1's [0, min(c1, cap)),
 // phase 2's after them up to the cap. x: the count, y: the first.
@@ -734,6 +752,13 @@ static const uint C_GRID_CRT   = 900;  // raster_clusters_tiny's grid [phase - 1
 static const uint C_TRIV       = 908;  // the vertices triangles_index left of the triangles' corners
 static const uint C_ICMDT      = 912;  // md_gpu_draw_indexed_cmd_t over tri_index: phase 1, phase 2, the transparent ones: 912..926
 static const uint C_GRID_TRI   = 928;  // triangles_index' grids, likewise, 4 words apart: 928, 932, 936
+static const uint C_MSW1       = 940;  // meshlets for the compute raster (Lists.msw): phase 1
+static const uint C_MSW2       = 941;  // and phase 2
+static const uint C_MHW1       = 942;  // meshlets for the hardware raster (Lists.mhw): phase 1
+static const uint C_MHW2       = 943;  // and phase 2
+static const uint C_MTR        = 944;  // transparent meshlets (Lists.mtr), both phases
+static const uint C_GRID_MSW   = 948;  // raster_meshlets' grid [phase - 1]: 948, 952
+static const uint C_CMDMV      = 956;  // md_gpu_draw_cmd_t, a meshlet an instance of 192 vertices (meshlet_vs): phase 1, 2, transparent: 956, 960, 964
 static const uint C_GRID_CRC   = 888;  // raster_clusters_capsules' grid [phase - 1], 4 words apart: 888, 892
 
 // One argument struct for every entry point (md_gpu shares one root between a
@@ -1120,9 +1145,114 @@ bool capsule_shape(ViewData v, Batch b, float k, inout float3 a, inout float3 c,
     return true;
 }
 
+// ---------------------------------------------------------------------------
+// Meshlets (F_MESHLETS, md_render_meshlets_t)
+// ---------------------------------------------------------------------------
+// Up to 64 triangles over up to 64 vertices of their own: element 64 m + t is triangle t of meshlet m (none past its
+// count). A vertex is a point (its attributes, colours, values, normal, velocity) and a position on the mesh's grid,
+// 16 bits an axis past its meshlet's base: decoded alike by every stage, by fma (one rounding), so a point two
+// meshlets share is the same position in both, whichever raster draws them.
+static const uint MESHLET_TRIS = 64u;
+struct Meshlet {
+    uint  vo;           // its first vertex (msh_ref, msh_pos)
+    uint  to;           // its first triangle (msh_tri)
+    uint  vc;
+    uint  tc;
+    uint3 base;         // on the grid
+    uint  pack;         // its positions' packing: 0 16 bits an axis (uint2), else 1 << 31 | bx | by << 8 | bz << 16 (uint)
+};
+Meshlet meshlet_at(Batch b, uint m) {
+    uint4 h0 = b.p->msh[2u * m], h1 = b.p->msh[2u * m + 1u];
+    Meshlet ml;
+    ml.vo = h0.x; ml.to = h0.y; ml.vc = h0.z & 0xFFu; ml.tc = (h0.z >> 8) & 0xFFu;
+    ml.base = h1.xyz;
+    ml.pack = h1.w;
+    return ml;
+}
+// Triangle t's corners, its meshlet's vertices
+uint3 meshlet_tri(Batch b, Meshlet ml, uint t) {
+    uint w = b.p->msh_tri[ml.to + t];
+    return uint3(w & 0xFFu, (w >> 8) & 0xFFu, (w >> 16) & 0xFFu);
+}
+uint meshlet_ref(Batch b, Meshlet ml, uint k) { return b.p->msh_ref[ml.vo + k]; }
+// n bits of w from bit `at` (at + n <= 32; no shift of 32)
+uint bits_at(uint w, uint at, uint n) { return n == 0u ? 0u : (w >> at) & (0xFFFFFFFFu >> (32u - n)); }
+// Vertex k's position, batch space
+float3 meshlet_pos(Batch b, Meshlet ml, uint k) {
+    uint3 q;
+    if ((ml.pack & 0x80000000u) != 0u) {        // 32 bits, split by the meshlet's extent
+        uint w  = ((uint*)b.p->msh_pos)[ml.vo + k];
+        uint bx = ml.pack & 0xFFu, by = (ml.pack >> 8) & 0xFFu, bz = (ml.pack >> 16) & 0xFFu;
+        q = ml.base + uint3(bits_at(w, 0u, bx), bits_at(w, bx, by), bits_at(w, bx + by, bz));
+    } else {
+        uint2 w = b.p->msh_pos[ml.vo + k];
+        q = ml.base + uint3(w.x & 0xFFFFu, w.x >> 16, w.y & 0xFFFFu);
+    }
+    float4 g = b.p->msh_grid;
+    return float3(fma(g.w, float(q.x), g.x), fma(g.w, float(q.y), g.y), fma(g.w, float(q.z), g.z));
+}
+// A meshlet list entry (Lists.msw, mhw, mtr: its cluster work less its batch's, its slot + 1 << 20): its batch, its
+// instance, the meshlet
+struct MeshletEnt {
+    uint slot;
+    uint inst;
+    uint m;
+};
+MeshletEnt meshlet_ent(BatchData* batches, uint2 en) {
+    MeshletEnt r;
+    r.slot = (en.y >> 20) - 1u;
+    uint cc = max(batches[r.slot].cluster_count, 1u);
+    r.inst = en.x / cc;
+    r.m    = en.x - r.inst * cc;
+    return r;
+}
+// The meshlet of hardware slot s (meshlet_vs' instance): mhw's, or past its spare entry mtr's
+uint2 meshlet_slot_entry(Lists L, uint s) {
+    uint ch = L.cap(L_MHW);
+    return s <= ch ? L.mhw[s] : L.mtr[s - ch - 1u];
+}
+// Whether a meshlet's triangle is drawn: its corners' attributes visible (tri_state's test, without the states)
+bool meshlet_tri_visible(Batch b, Meshlet ml, uint3 c) {
+    if ((b.flags & (F_VISIBLE0 | F_VISIBLE1)) == 0u) return true;
+    return attr_visible(b, attr_of(b, meshlet_ref(b, ml, c.x))) && attr_visible(b, attr_of(b, meshlet_ref(b, ml, c.y))) &&
+           attr_visible(b, attr_of(b, meshlet_ref(b, ml, c.z)));
+}
+
 // A triangle's points, its corners in order
 uint3 tri_points(Batch b, uint e) {
+    if ((b.flags & F_MESHLETS) != 0u) {
+        Meshlet ml = meshlet_at(b, e >> 6);
+        uint3   c  = meshlet_tri(b, ml, min(e & 63u, max(ml.tc, 1u) - 1u));
+        return uint3(meshlet_ref(b, ml, c.x), meshlet_ref(b, ml, c.y), meshlet_ref(b, ml, c.z));
+    }
     return uint3(point_of(b, e, 0u, 3u), point_of(b, e, 1u, 3u), point_of(b, e, 2u, 3u));
+}
+
+// A triangle: its points and, with `geo`, its corners' positions (batch space). ok false for a meshlet's slot past
+// its count, which is no triangle
+struct Tri {
+    bool   ok;
+    uint3  p;
+    float3 l0;
+    float3 l1;
+    float3 l2;
+};
+Tri tri_of(Batch b, uint e, bool geo) {
+    Tri r;
+    r.ok = true;
+    r.l0 = float3(0.0); r.l1 = float3(0.0); r.l2 = float3(0.0);
+    if ((b.flags & F_MESHLETS) != 0u) {
+        Meshlet ml = meshlet_at(b, e >> 6);
+        uint    t  = e & 63u;
+        r.ok = t < ml.tc;
+        uint3 c = meshlet_tri(b, ml, min(t, max(ml.tc, 1u) - 1u));
+        r.p = uint3(meshlet_ref(b, ml, c.x), meshlet_ref(b, ml, c.y), meshlet_ref(b, ml, c.z));
+        if (geo) { r.l0 = meshlet_pos(b, ml, c.x); r.l1 = meshlet_pos(b, ml, c.y); r.l2 = meshlet_pos(b, ml, c.z); }
+        return r;
+    }
+    r.p = uint3(point_of(b, e, 0u, 3u), point_of(b, e, 1u, 3u), point_of(b, e, 2u, 3u));
+    if (geo) { r.l0 = load_pos(b, r.p.x); r.l1 = load_pos(b, r.p.y); r.l2 = load_pos(b, r.p.z); }
+    return r;
 }
 
 // A triangle's state bits (all its corners'), and whether all its corners are visible
@@ -1135,6 +1265,13 @@ uint tri_state(Batch b, uint3 p, out bool vis) {
 // A point's normal (F_TRI_NORMAL), batch space
 float3 load_normal(Batch b, uint i) {
     uint* p = b.tri_normal + i * (b.tri_nstride >> 2);
+    if ((b.flags & F_TRI_OCT) != 0u) {          // octahedral, 16-bit snorm an axis (md_render_pack_normal)
+        uint   w = p[0];
+        float2 e = max(float2(float(int(w << 16) >> 16), float(int(w) >> 16)) * (1.0 / 32767.0), float2(-1.0));
+        float3 n = float3(e, 1.0 - abs(e.x) - abs(e.y));
+        if (n.z < 0.0) n.xy = (1.0 - abs(n.yx)) * select(n.xy >= 0.0, float2(1.0), float2(-1.0));
+        return normalize(n);
+    }
     return float3(asfloat(p[0]), asfloat(p[1]), asfloat(p[2]));
 }
 
@@ -2730,13 +2867,14 @@ Geo element_geo_k<let K : int>(ViewData v, Batch b, uint inst, uint e, bool fade
         }
     } else if (K == K_ANY && b.kind == KIND_TRIANGLES) {
         // the sphere about its centroid through its farthest corner (no fade)
-        uint3 p = tri_points(b, e);
-        bool  vis;
-        g.st = tri_state(b, p, vis);
+        Tri  tr = tri_of(b, e, true);
+        if (!tr.ok) return g;
+        bool vis;
+        g.st = tri_state(b, tr.p, vis);
         if (!vis) return g;
-        float3 q0 = mulp(M(v, view), mulp(T, load_pos(b, p.x)));
-        float3 q1 = mulp(M(v, view), mulp(T, load_pos(b, p.y)));
-        float3 q2 = mulp(M(v, view), mulp(T, load_pos(b, p.z)));
+        float3 q0 = mulp(M(v, view), mulp(T, tr.l0));
+        float3 q1 = mulp(M(v, view), mulp(T, tr.l1));
+        float3 q2 = mulp(M(v, view), mulp(T, tr.l2));
         g.a  = (q0 + q1 + q2) / 3.0;
         g.b  = g.a;
         g.r  = sqrt(max(max(dot(q0 - g.a, q0 - g.a), dot(q1 - g.a, q1 - g.a)), dot(q2 - g.a, q2 - g.a)));
@@ -3733,14 +3871,14 @@ LocalElem element_local(Batch b, uint e, bool geo) {
         l.ok = l.factor * capsule_reach(b) > 0.0;
     } else if (b.kind == KIND_TRIANGLES) {
         // the box of its corners (factor 0: no pad)
-        uint3 p = tri_points(b, e);
-        bool  vis;
-        l.st = tri_state(b, p, vis);
+        Tri  tr = tri_of(b, e, geo);
+        if (!tr.ok) return l;
+        bool vis;
+        l.st = tri_state(b, tr.p, vis);
         if (!vis) { l.st = 0u; return l; }
         if (geo) {
-            float3 q0 = load_pos(b, p.x), q1 = load_pos(b, p.y), q2 = load_pos(b, p.z);
-            l.a = min(min(q0, q1), q2);
-            l.b = max(max(q0, q1), q2);
+            l.a = min(min(tr.l0, tr.l1), tr.l2);
+            l.b = max(max(tr.l0, tr.l1), tr.l2);
         }
         l.ok = true;
     }
@@ -4035,6 +4173,15 @@ bool lod_in_cut(ViewData v, Batch b, uint inst, uint c) {
 }
 
 uint cluster_blocks(uint2 rng) { return (rng.y - rng.x + 63u) / 64u; }
+
+// A meshlet the compute raster draws (raster_meshlets): opaque, wholly in front of the near plane, its box no more
+// than msh_px pixels across on the screen (and 64 at most: the kernel's edge functions are 32-bit integers of
+// 1/256 pixel over a triangle, which that keeps within 2^29)
+bool meshlet_small(ViewData v, Batch b, Bounds bd) {
+    if (v.compute_raster == 0u || !(v.msh_px > 0.0) || bd.near_clip || bd.outside || b.opacity < 1.0) return false;
+    float ext = max(bd.pmax.x - bd.pmin.x, bd.pmax.y - bd.pmin.y) - 2.0;      // without the pad
+    return ext <= min(v.msh_px, 64.0);
+}
 
 // A cluster no element of which is tested for occlusion: none wider than
 // occl_min_px where it is nearest (cluster_small's measure). Its elements
@@ -5854,6 +6001,8 @@ void cull_clusters(uint3 tid : SV_DispatchThreadID, uint gi : SV_GroupIndex) {
         if (plain) ey |= E_PLAIN;
         if (cs.count > 0u && fate == FATE_SHOWN && b.kind == KIND_TRIANGLES) faded = !lod_in_cut(v, b, inst, c);
         bool untested = false;
+        bool msh    = b.kind == KIND_TRIANGLES && (b.flags & F_MESHLETS) != 0u;  // a meshlet: culled, then drawn whole (no element cull)
+        bool msmall = false;                            // ... by the compute raster (raster_meshlets)
         if (cs.count > 0u && fate != FATE_SHOWN) {
             out = fate == FATE_OUTSIDE ? OUT_OUTSIDE : OUT_OCCLUDED;
         } else if (cs.count > 0u && faded) {
@@ -5865,6 +6014,7 @@ void cull_clusters(uint3 tid : SV_DispatchThreadID, uint gi : SV_GroupIndex) {
             else if (mode == 2u && hiz_occluded(v, MD_ARGS.hiz, bd)) out = OUT_OCCLUDED;
             else out = OUT_HW;      // visible: expand
             if (out == OUT_HW && mode != 3u && cluster_small(v, b, cs, bd)) out = OUT_SMALL;   // visible: whole, in compute
+            if (out == OUT_HW && msh) msmall = meshlet_small(v, b, bd);
         }
         if (mode == 3u) {
             // its elements in the state lists if it has a state bit and is in the frustum (each element outside is
@@ -5892,7 +6042,9 @@ void cull_clusters(uint3 tid : SV_DispatchThreadID, uint gi : SV_GroupIndex) {
             uint vb = wave_reserve(L.counters + C_VNEW, nb);
             if (nb > 0u && vb + nb <= L.vis_cap) {
                 zb = vb;
-                for (uint j = 0u; j < nb; ++j) { L.vout[3u * (vb + j)] = uint4(i, j, nb, 0u); L.vout[3u * (vb + j) + 1u] = uint4(~0u); L.vout[3u * (vb + j) + 2u] = uint4(~0u); }
+                // (a meshlet's elements all in: it is drawn whole, its elements never tested one by one)
+                uint4 ag = msh ? uint4(0u) : uint4(~0u);
+                for (uint j = 0u; j < nb; ++j) { L.vout[3u * (vb + j)] = uint4(i, j, nb, 0u); L.vout[3u * (vb + j) + 1u] = ag; L.vout[3u * (vb + j) + 2u] = ag; }
             } else if (!was) {
                 na = 15u;
             }
@@ -5916,7 +6068,7 @@ void cull_clusters(uint3 tid : SV_DispatchThreadID, uint gi : SV_GroupIndex) {
             // mode 5: the age mode 2 gave its cluster. A block of a cluster whose elements are never tested,
             // phase 1 having drawn it whole, has nothing to retest: its elements stay in the set (age 0).
             uint first = rng.x + blk * 64u;
-            bool whole = untested && valid && set_block_whole(L.vin[3u * k + 1u], L.vin[3u * k + 2u], first < rng.y ? min(rng.y - first, 64u) : 0u, v.vis_keep);
+            bool whole = (msh && valid) || untested && valid && set_block_whole(L.vin[3u * k + 1u], L.vin[3u * k + 2u], first < rng.y ? min(rng.y - first, 64u) : 0u, v.vis_keep);
             nb = vis && !whole ? 1u : 0u;
             // with the roots' set: kept while its instance is in it; an instance not seen this raster (its clusters
             // not tested, their ages not written) whose cluster leaves the set marks it out, so that an age under
@@ -5941,8 +6093,25 @@ void cull_clusters(uint3 tid : SV_DispatchThreadID, uint gi : SV_GroupIndex) {
             }
             ey |= E_RETEST;
         }
-        // the entries: a block each, to the element cull (HW) or the compute raster whole (SMALL)
+        // a meshlet's entry: whole, to the compute raster (small), the hardware raster's list or the transparent one
         bool ph2 = mode != 1u;
+        {
+            bool mtr = b.opacity < 1.0;
+            uint nm  = msh && out == OUT_HW && b.opacity > 0.0 ? nb : 0u;
+            uint sb  = ph2 ? L.counters[C_MSW1] : 0u;
+            uint hb  = ph2 ? L.counters[C_MHW1] : 0u;
+            uint ims = wave_reserve(L.counters + (ph2 ? C_MSW2 : C_MSW1), !mtr && msmall ? nm : 0u);
+            uint imh = wave_reserve(L.counters + (ph2 ? C_MHW2 : C_MHW1), !mtr && !msmall ? nm : 0u);
+            uint imt = wave_reserve(L.counters + C_MTR, mtr ? nm : 0u);
+            uint2 me = uint2(local, (slot + 1u) << 20);
+            if (nm > 0u) {
+                if (mtr)         L.mtr[L.at(L_MTR, imt)] = me;
+                else if (msmall) L.msw[L.at(L_MSW, sb + ims)] = me;
+                else             L.mhw[L.at(L_MHW, hb + imh)] = me;
+            }
+            if (msh) nb = 0u;           // nothing for the element cull
+        }
+        // the entries: a block each, to the element cull (HW) or the compute raster whole (SMALL)
         bool hw  = out == OUT_HW;
         uint vbase = ph2 ? L.counters[C_CVIS1] : 0u;
         uint iv    = wave_reserve(L.counters + (ph2 ? C_CVIS2 : C_CVIS1), hw ? nb : 0u);
@@ -6448,8 +6617,16 @@ void finalize(uint3 tid : SV_DispatchThreadID) {
     put_grid(c + C_GRID_CR + p4,    nb);
     put_grid(c + C_GRID_CRT + p4,   (nt + 7u) / 8u);
     put_grid(c + C_GRID_CRC + p4,   nk);
+    // the meshlets: the compute raster's a group each; the hardware's and the transparent ones an instance each of 64
+    // triangles (meshlet_vs), drawn from their first
+    uint2 hm = held(c[C_MSW1], c[C_MSW2], L.cap(L_MSW), phase);
+    uint2 hh = held(c[C_MHW1], c[C_MHW2], L.cap(L_MHW), phase);
+    uint  tm = min(c[C_MTR], L.cap(L_MTR));
+    put_grid(c + C_GRID_MSW + p4, hm.x);
+    put_draw(c + C_CMDMV + p4,  3u * MESHLET_TRIS, hh);
+    put_draw(c + C_CMDMV + 8u,  3u * MESHLET_TRIS, uint2(tm, L.cap(L_MHW) + 1u));
     // and its merge, drawn when this phase has small elements
-    put_draw(c + C_CMDM + p4, 3u, uint2(ns + nb + nk + nt > 0u ? 1u : 0u, 0u));
+    put_draw(c + C_CMDM + p4, 3u, uint2(ns + nb + nk + nt + hm.x > 0u ? 1u : 0u, 0u));
 }
 
 // ---------------------------------------------------------------------------
@@ -6812,6 +6989,106 @@ void raster_clusters_tiny(uint3 gid : SV_GroupID, uint gi : SV_GroupIndex) { ras
 [numthreads(64, 1, 1)]
 void raster_clusters_capsules(uint3 gid : SV_GroupID, uint gi : SV_GroupIndex) { raster_clusters_k<K_CAPSULES, false>(gid, gi); }
 
+// Meshlets small on screen (meshlet_small; Lists.msw, phase a.mode's), a group each: their triangles rasterised here,
+// as the hardware would, into the compute raster's pixels (vis64), the nearest by a 64-bit max of (depth, name) as
+// raster_small's. Its vertices first, a lane each: projected once, into fixed point, 1/256 of a pixel (the hardware's
+// snap: subPixelPrecisionBits 8). Then its triangles, a lane each: every pixel centre in a triangle's box tested by its
+// three edge functions, exact in integers, a centre on an edge the triangle's where the edge is a top or a left one
+// (the hardware's rule, so that of two triangles that share an edge exactly one takes a pixel on it, whichever raster
+// draws each), its depth the plane's at the centre (z / w, affine on the screen). A pixel holding a nearer depth
+// already skips the atomic. Seen from either side: a triangle wound the other way is turned. Its name: a block past
+// the small clusters' (meshlet_name_base) << 6 | the triangle (merge_fs).
+groupshared int2  gm_xy[64];        // a vertex's pixel coordinates, 1/256ths
+groupshared float gm_z[64];         // its depth
+
+uint meshlet_name_base(Lists L) { return L.cap(L_CR) + L.cap(L_CRC) + 2u + (L.cap(L_CRT) + 7u) / 8u + 1u; }
+
+// A triangle's edge function at o and its steps a pixel across and down, from a to b; its bias: 0 a top or left edge
+// (a centre on it is the triangle's), else 1 (its function must be positive)
+struct Edge {
+    int f;
+    int dx;
+    int dy;
+    int bias;
+};
+Edge edge_of(int2 a, int2 b, int2 o) {
+    Edge e;
+    int2 d = b - a;
+    e.f    = d.x * (o.y - a.y) - d.y * (o.x - a.x);
+    e.dx   = -d.y * 256;
+    e.dy   = d.x * 256;
+    e.bias = (d.y < 0 || (d.y == 0 && d.x > 0)) ? 0 : 1;
+    return e;
+}
+
+void meshlet_tri_raster(int W, int H, uint64_t* vis64, int2 p0, int2 p1, int2 p2, float z0, float z1, float z2, uint name) {
+    int2 mn = min(p0, min(p1, p2)), mx = max(p0, max(p1, p2));
+    // the pixels whose centres (256 x + 128) the box holds
+    int x0 = max((mn.x - 128 + 255) >> 8, 0), x1 = min((mx.x - 128) >> 8, W - 1);
+    int y0 = max((mn.y - 128 + 255) >> 8, 0), y1 = min((mx.y - 128) >> 8, H - 1);
+    if (x1 < x0 || y1 < y0) return;
+    int area = (p1.x - p0.x) * (p2.y - p0.y) - (p1.y - p0.y) * (p2.x - p0.x);
+    if (area == 0) return;
+    if (area < 0) {                     // turned: the edges' functions positive inside
+        int2  t  = p1; p1 = p2; p2 = t;
+        float tz = z1; z1 = z2; z2 = tz;
+        area = -area;
+    }
+    int2  o  = int2(x0 * 256 + 128, y0 * 256 + 128);
+    Edge  e0 = edge_of(p1, p2, o), e1 = edge_of(p2, p0, o), e2 = edge_of(p0, p1, o);     // opposite corner 0, 1, 2
+    float ia = 1.0 / float(area);
+    uint* depth_words = (uint*)vis64;
+    for (int y = y0; y <= y1; ++y) {
+        int f0 = e0.f, f1 = e1.f, f2 = e2.f;
+        for (int x = x0; x <= x1; ++x) {
+            if (f0 >= e0.bias && f1 >= e1.bias && f2 >= e2.bias) {
+                float z = (float(f0) * z0 + float(f1) * z1 + float(f2) * z2) * ia;
+                uint  pix = uint(y) * uint(W) + uint(x);
+                if (z >= 0.0 && z <= 1.0 && depth_words[2u * pix + 1u] <= asuint(z))     // (a plain read: as raster_small's)
+                    atomic_max_u64(vis64 + pix, (uint64_t(asuint(z)) << 32) | uint64_t(name));
+            }
+            f0 += e0.dx; f1 += e1.dx; f2 += e2.dx;
+        }
+        e0.f += e0.dy; e1.f += e1.dy; e2.f += e2.dy;
+    }
+}
+
+[shader("compute")]
+[numthreads(64, 1, 1)]
+void raster_meshlets(uint3 gid : SV_GroupID, uint gi : SV_GroupIndex) {
+    Args     a  = MD_ARGS;
+    ViewData v  = a.vd;
+    Lists    L  = lists_at(a.lists);
+    uint2    hs = held(L.counters[C_MSW1], L.counters[C_MSW2], L.cap(L_MSW), a.mode);
+    int      W  = int(v.viewport.x), H = int(v.viewport.y);
+    float    hw = 0.5 * v.viewport.x, hh = 0.5 * v.viewport.y;
+    uint     nb = meshlet_name_base(L);
+    uint64_t* vis64 = L.vis64;
+    if ((v.dbg_probe & 2u) != 0u) return;               // probe: no pixels
+    for (uint bi = gid.x; bi < hs.x; bi += 65535u) {    // uniform over the group
+        uint       li = hs.y + bi;
+        MeshletEnt me = meshlet_ent(a.batches, L.msw[li]);
+        Batch      b  = batch_inst(a.batches, me.slot, me.inst);
+        Meshlet    ml = meshlet_at(b, me.m);
+        if (gi < ml.vc) {
+            Mat    T  = inst_transform(b, me.inst);
+            float4 c  = mul4(M(v, proj), float4(mulp(M(v, view), mulp(T, meshlet_pos(b, ml, gi))), 1.0));
+            float2 nd = c.xy / c.w;
+            float2 sp = float2(fma(nd.x, hw, hw), fma(nd.y, -hh, hh));       // as the viewport transform
+            gm_xy[gi] = int2(floor(sp * 256.0 + 0.5));
+            gm_z[gi]  = c.z / c.w;
+        }
+        GroupMemoryBarrierWithGroupSync();
+        if (gi < ml.tc) {
+            uint3 k = meshlet_tri(b, ml, gi);
+            if (meshlet_tri_visible(b, ml, k))
+                meshlet_tri_raster(W, H, vis64, gm_xy[k.x], gm_xy[k.y], gm_xy[k.z], gm_z[k.x], gm_z[k.y], gm_z[k.z],
+                                   small_name_block(nb + li, gi));
+        }
+        GroupMemoryBarrierWithGroupSync();              // the arrays are free for the next
+    }
+}
+
 // Whether a fragment's pixel is in the target. A quad at its right or bottom
 // edge can run invocations past it (helpers, or a CPU rasteriser's whole
 // block: llvmpipe's), whose writes go nowhere but whose loads are made: what
@@ -6861,7 +7138,13 @@ MergeOut merge_fs(FullV i) {
     uint lo  = uint(val & 0xFFFFFFFFull);
     uint tag = lo >> 30;
     Elem el;
-    if ((lo & SMALL_BLOCK) != 0u) {
+    uint  mnb = meshlet_name_base(lists_at(a.lists));
+    if ((lo & SMALL_BLOCK) != 0u && ((lo >> 6) & 0x7FFFFFu) >= mnb) {      // a meshlet's triangle (raster_meshlets)
+        MeshletEnt me = meshlet_ent(a.batches, a.lists->msw[((lo >> 6) & 0x7FFFFFu) - mnb]);
+        el.slot = me.slot;
+        el.inst = me.inst;
+        el.e    = MESHLET_TRIS * me.m + (lo & 63u);
+    } else if ((lo & SMALL_BLOCK) != 0u) {
         uint  bk   = (lo >> 6) & 0x7FFFFFu;         // a capsules' block past the spheres' list and its spare (small_name_block)
         uint  capS = a.lists->caps[L_CR];
         uint  tb   = capS + a.lists->caps[L_CRC] + 2u;       // the tiny blocks' names past both (raster_clusters_k)
@@ -7823,7 +8106,14 @@ TriangleV triangle_corner(Args a, uint i, uint corner) {
     Elem  el     = decode_work(a.batches, v.batch_count, list_entry(a, i));
     Batch b      = batch_inst(a.batches, el.slot, el.inst);
     Mat   T      = inst_transform(b, el.inst);
-    float3 q     = mulp(M(v, view), mulp(T, load_pos(b, point_of(b, el.e, corner, 3u))));
+    float3 l;
+    if ((b.flags & F_MESHLETS) != 0u) {         // (the state lists' triangles: the masks)
+        Meshlet ml = meshlet_at(b, el.e >> 6);
+        l = meshlet_pos(b, ml, meshlet_tri(b, ml, min(el.e & 63u, max(ml.tc, 1u) - 1u))[corner]);
+    } else {
+        l = load_pos(b, point_of(b, el.e, corner, 3u));
+    }
+    float3 q     = mulp(M(v, view), mulp(T, l));
     o.pos   = mul4(M(v, proj), float4(q, 1.0));
     o.idv   = elem_id(a.batches, el);
     o.state = 0u;
@@ -7945,6 +8235,36 @@ struct TriMaskOut {
 TriMaskOut triangle_mask_fs(TriangleV i) {
     TriMaskOut o;
     o.m = float4(0.0, mark_value(i.state, 1u), 0.0, mark_value(i.state, 2u));
+    return o;
+}
+
+// Meshlets in hardware: a meshlet an instance (its slot: mhw's, or past its spare mtr's), its 64 triangles three
+// vertices each, what each is by a flat varying (triangle_fs). A triangle past its count, or with a corner not visible,
+// degenerate (its first corner thrice). Never over an index buffer with SV_PrimitiveID: slower on an RTX 3080 at every
+// size tried.
+[shader("vertex")]
+TriangleV meshlet_vs(uint vid : SV_VertexID, uint iid : SV_InstanceID,
+                      uint base_vertex : SV_StartVertexLocation, uint base_instance : SV_StartInstanceLocation) {
+    Args       a  = MD_ARGS;
+    ViewData   v  = a.vd;
+    uint       s  = base_instance + md_draw_instance(iid, base_instance);
+    uint       k  = md_draw_vertex(vid, base_vertex);
+    uint       t  = k / 3u, corner = k - 3u * t;
+    MeshletEnt me = meshlet_ent(a.batches, meshlet_slot_entry(lists_at(a.lists), s));
+    Batch      b  = batch_inst(a.batches, me.slot, me.inst);
+    Meshlet    ml = meshlet_at(b, me.m);
+    Mat        T  = inst_transform(b, me.inst);
+    uint3      c  = meshlet_tri(b, ml, min(t, max(ml.tc, 1u) - 1u));
+    bool       dr = t >= ml.tc || !meshlet_tri_visible(b, ml, c);
+    float3     q  = mulp(M(v, view), mulp(T, meshlet_pos(b, ml, dr ? c.x : c[corner])));
+    TriangleV  o;
+    o.pos = mul4(M(v, proj), float4(q, 1.0));
+    Elem el;
+    el.slot = me.slot;
+    el.inst = me.inst;
+    el.e    = MESHLET_TRIS * me.m + t;
+    o.idv   = elem_id(a.batches, el);
+    o.state = 0u;
     return o;
 }
 
@@ -8419,8 +8739,9 @@ Hit eval_hit<let SPL : int>(ViewData v, BatchData* batches, uint2 idv, float2 pi
         // The pixel's ray through the triangle's plane (Moller-Trumbore), its
         // barycentric weights clamped to the triangle: a pixel the raster
         // gave it lies in it but for rounding
-        uint3  p  = tri_points(b, h.element);
-        float3 l0 = load_pos(b, p.x), l1 = load_pos(b, p.y), l2 = load_pos(b, p.z);
+        Tri    tr = tri_of(b, h.element, true);
+        uint3  p  = tr.p;
+        float3 l0 = tr.l0, l1 = tr.l1, l2 = tr.l2;
         float3 q0 = mulp(M(v, view), mulp(T, l0));
         float3 q1 = mulp(M(v, view), mulp(T, l1));
         float3 q2 = mulp(M(v, view), mulp(T, l2));

@@ -3239,6 +3239,188 @@ static bool lod_scene(fix_t* fx, lod_scene_t* s, uint32_t nu, uint32_t nv) {
 
 static void lod_scene_free(lod_scene_t* s) { test_mesh_free(&s->m); md_mesh_lod_free(&s->l); }
 
+/* Meshlets (md_render_meshlets_build) against the mesh they are made of, its points moved onto their grid (what they
+   decode): in hardware the same pixels to the bit (depth, colour, normal, and ids of the same triangles), through both
+   phases of occlusion and the second raster's phase 1 from the set; by the compute raster (every meshlet small enough)
+   the same but for a few pixels where it and the hardware differ by a rounding (an edge, a tie in depth); the grid
+   within its bound of the points. Near and far, opaque and translucent (never by the compute raster). */
+static void msh_corners(const md_render_meshlets_build_t* mb, uint32_t e, uint32_t out[3]) {
+    const uint32_t* w = (const uint32_t*)mb->data;
+    const uint32_t* h = w + 8u * (e >> 6);
+    const uint32_t tw = w[mb->desc.tri_offset / 4u + h[1] + (e & 63u)];
+    for (int k = 0; k < 3; ++k) out[k] = w[mb->desc.ref_offset / 4u + h[0] + ((tw >> (8 * k)) & 0xFFu)];
+}
+static void sort3(uint32_t v[3]) {
+    uint32_t t;
+    if (v[0] > v[1]) { t = v[0]; v[0] = v[1]; v[1] = t; }
+    if (v[1] > v[2]) { t = v[1]; v[1] = v[2]; v[2] = t; }
+    if (v[0] > v[1]) { t = v[0]; v[0] = v[1]; v[1] = t; }
+}
+
+UTEST(render, meshlets_match_their_mesh) {
+    fix_t fx;
+    if (!f_open(&fx)) UTEST_SKIP(f_skip_reason());
+    const uint32_t W = 480, H = 360, N = W * H;
+    cam_t c = { .tan_half = 0.4f, .aspect = (float)W / H, .n = 0.1f };
+    test_mesh_t m = test_mesh_make(256, 128);
+    uint32_t* onrm = malloc((size_t)m.nv * 4);
+    for (uint32_t i = 0; i < m.nv; ++i) onrm[i] = md_render_pack_normal(m.nrm + 3 * i);
+    {   /* the octahedral normals within their bound */
+        double worst = 0;
+        uint32_t wi = 0;
+        for (uint32_t i = 0; i < m.nv; ++i) {
+            const int32_t qx = (int16_t)(onrm[i] & 0xFFFFu), qy = (int16_t)(onrm[i] >> 16);
+            double u = fmax(qx / 32767.0, -1.0), w = fmax(qy / 32767.0, -1.0), z = 1.0 - fabs(u) - fabs(w);
+            if (z < 0) { const double ou = u; u = (1.0 - fabs(w)) * (ou >= 0 ? 1 : -1); w = (1.0 - fabs(ou)) * (w >= 0 ? 1 : -1); }
+            /* the angle by atan2 of the cross and dot products: acos near 1 would make a float normal's length (1 +- 1e-7) 0.02 degrees */
+            const double* n = (const double[3]){ m.nrm[3 * i], m.nrm[3 * i + 1], m.nrm[3 * i + 2] };
+            const double cx = w * n[2] - z * n[1], cy = z * n[0] - u * n[2], cz = u * n[1] - w * n[0];
+            const double ang = atan2(sqrt(cx * cx + cy * cy + cz * cz), u * n[0] + w * n[1] + z * n[2]) * 180.0 / 3.14159265358979;
+            if (ang > worst) { worst = ang; wi = i; }
+        }
+        printf("    octahedral normals: %.5f degrees off at most (point %u)\n", worst, wi);
+        EXPECT_LT(worst, 0.003);
+    }
+    const double a = 0.9, ca = cos(a), sa = sin(a);
+    float xf[16] = {0};
+    xf[0] = 2.0f; xf[5] = (float)(2 * ca); xf[6] = (float)(2 * sa); xf[9] = (float)(-2 * sa); xf[10] = (float)(2 * ca); xf[15] = 1.0f;
+    const uint32_t map[3] = { 0xFF2040E0u, 0xFFF0F0F0u, 0xFFE04020u };
+    uint32_t *id[3], *cl[3], *nm[3]; float* d[3];
+    for (int k = 0; k < 3; ++k) { id[k] = malloc(N * 8); cl[k] = malloc(N * 4); nm[k] = malloc(N * 4); d[k] = malloc(N * 4); }
+    float* qpos = malloc((size_t)m.nv * 12);
+
+    for (int pk = 0; pk < 3; ++pk) {        /* 48-bit positions and float normals; 32-bit, then 30-bit (2 free), and octahedral normals */
+        const uint32_t pbits = pk == 0 ? 48u : pk == 1 ? 32u : 30u;
+        md_render_meshlets_build_t mb;
+        md_render_meshlets_input_t in = { .position = m.pos, .point_count = m.nv, .index = m.idx, .index_count = m.ni, .position_bits = pbits };
+        ASSERT_TRUE(md_render_meshlets_build(&mb, &in, md_get_heap_allocator()));
+        EXPECT_EQ(m.ni / 3, mb.triangle_count);
+        EXPECT_EQ(64u * mb.desc.meshlet_count, mb.element_count);
+        EXPECT_LE(mb.max_error, 0.87f * mb.desc.step + 1.0e-6f);    /* half a step's diagonal, and the decode's rounding */
+        printf("    %u-bit positions: %u meshlets, %.1f triangles and %.1f vertices each, %.1f bytes a triangle, grid %.3g (%.3g at most off)\n",
+               pbits, mb.desc.meshlet_count, (double)mb.triangle_count / mb.desc.meshlet_count,
+               (double)mb.vertex_count / mb.desc.meshlet_count, (double)mb.bytes / mb.triangle_count, mb.desc.step, mb.max_error);
+        /* every triangle in one meshlet slot, with its corners; packed, every meshlet's bits within 32 */
+        {
+            uint64_t sum_ref = 0, sum_msh = 0;
+            uint32_t n = 0;
+            for (uint32_t t = 0; t < m.ni / 3; ++t) for (int k = 0; k < 3; ++k) sum_ref += (uint64_t)m.idx[3 * t + k] * (m.idx[3 * t + k] + 7u);
+            const uint32_t* w = (const uint32_t*)mb.data;
+            for (uint32_t ml = 0; ml < mb.desc.meshlet_count; ++ml) {
+                const uint32_t tc = (w[8 * ml + 2] >> 8) & 0xFFu, pkw = w[8 * ml + 7];
+                EXPECT_LE(tc, 64u);
+                EXPECT_EQ(pk ? 1u : 0u, pkw >> 31);
+                if (pk) EXPECT_LE((pkw & 0xFFu) + ((pkw >> 8) & 0xFFu) + ((pkw >> 16) & 0xFFu), pbits);
+                for (uint32_t t = 0; t < tc; ++t, ++n) {
+                    uint32_t q[3];
+                    msh_corners(&mb, 64u * ml + t, q);
+                    for (int k = 0; k < 3; ++k) sum_msh += (uint64_t)q[k] * (q[k] + 7u);
+                }
+            }
+            EXPECT_EQ(m.ni / 3, n);
+            EXPECT_EQ(sum_ref, sum_msh);
+            uint32_t spare_set = 0;         /* the free bits above the position's, 0 in every vertex */
+            if (pk && pbits < 32u) for (uint32_t k = 0; k < mb.vertex_count; ++k) spare_set += (w[mb.desc.pos_offset / 4u + k] >> pbits) != 0u;
+            EXPECT_EQ(0u, spare_set);
+        }
+        /* the points on the grid, as the meshlets decode them */
+        for (uint32_t i = 0; i < 3 * m.nv; ++i) {
+            const float lo = mb.desc.origin[i % 3], st = mb.desc.step;
+            double q = floor(((double)m.pos[i] - lo) / (double)st + 0.5);
+            q = q < 0.0 ? 0.0 : q > 16777215.0 ? 16777215.0 : q;
+            qpos[i] = fmaf(st, (float)q, lo);
+        }
+        md_render_batch_t b[2];
+        memset(b, 0, sizeof(b));
+        b[0].key = 71; b[0].kind = MD_RENDER_TRIANGLES; b[0].count = m.ni / 3;
+        b[0].points.count = m.nv;
+        b[0].points.position = f_buf(&fx, qpos, (size_t)m.nv * 12);
+        b[0].index = f_buf(&fx, m.idx, (size_t)m.ni * 4);
+        if (pk) { b[0].style.triangles.normal = f_buf(&fx, onrm, (size_t)m.nv * 4); b[0].style.triangles.normal_oct = true; }
+        else      b[0].style.triangles.normal = f_buf(&fx, m.nrm, (size_t)m.nv * 12);
+        b[0].color.mode = MD_RENDER_COLOR_VALUES;
+        b[0].color.values.value = f_buf(&fx, m.val, (size_t)m.nv * 4);
+        b[0].color.values.map = f_buf(&fx, map, sizeof(map));
+        b[0].color.values.map_count = 3;
+        b[0].color.values.range[0] = -1.0f; b[0].color.values.range[1] = 1.0f;
+        b[0].color.values.isoline_count = 3;
+        b[0].color.values.isoline_values[0] = -0.5f; b[0].color.values.isoline_values[1] = 0.0f; b[0].color.values.isoline_values[2] = 0.5f;
+        b[0].transform = xf; b[0].transform_count = 1;
+        b[1] = b[0];
+        b[1].index = 0; b[1].points.position = 0;
+        b[1].count = mb.element_count;
+        b[1].style.triangles.meshlets = mb.desc;
+        b[1].style.triangles.meshlets.data = f_buf(&fx, mb.data, mb.bytes);
+
+        const double dist[2] = { 9.0, 40.0 };
+        for (int look = 0; look < 2; ++look) {
+            for (int q = 0; q < 2; ++q) {
+                md_render_camera_t cam = make_camera(&c);
+                cam.view[12] = (float)(0.02 * dist[q]); cam.view[14] = (float)-dist[q];
+                md_render_stats_t st[3];
+                for (int k = 0; k < 3; ++k) {       /* the mesh; meshlets in hardware; meshlets by the compute raster where they can */
+                    md_render_batch_t x = b[k ? 1 : 0];
+                    x.color.transparency = look ? 0.5f : 0.0f;
+                    md_render_debug_meshlet_px(k == 2 ? 64.0f : 0.0f);
+                    md_render_view_t v = md_render_view_create(fx.r, "meshlets");
+                    md_render_frame_t f = frame_of(W, H, cam, &x, 1);
+                    ASSERT_TRUE(raster_stats(&fx, v, &f, &st[k]));
+                    f.redraw = true;
+                    ASSERT_TRUE(raster_stats(&fx, v, &f, &st[k]));      /* phase 1 from the first's set */
+                    md_render_targets_t tg = md_render_view_targets(v);
+                    ASSERT_TRUE(f_read(&fx, tg.id, id[k], N * 8) && f_read(&fx, tg.color, cl[k], N * 4) && f_read(&fx, tg.depth, d[k], N * 4) &&
+                                f_read(&fx, tg.normal, nm[k], N * 4));
+                    EXPECT_EQ(0u, st[k].dropped);
+                    md_render_view_destroy(fx.gfx, v);
+                }
+                EXPECT_EQ(0u, st[1].meshlets[0]);
+                EXPECT_GT(st[1].meshlets[look ? 2 : 1], 0u);
+                if (!look) EXPECT_GT(st[2].meshlets[0], 0u);
+                if (look)  EXPECT_EQ(0u, st[2].meshlets[0]);
+                /* the mesh against the meshlets in hardware: to the bit */
+                uint32_t cov = 0, diff_px = 0, diff_tri = 0;
+                for (uint32_t i = 0; i < N; ++i) {
+                    const bool a0 = id[0][2 * i + 1] != 0, a1 = id[1][2 * i + 1] != 0;
+                    cov += a0;
+                    if (a0 != a1 || memcmp(&d[0][i], &d[1][i], 4) || cl[0][i] != cl[1][i] || nm[0][i] != nm[1][i]) { ++diff_px; continue; }
+                    if (!a0) continue;
+                    uint32_t t0[3] = { m.idx[3 * id[0][2 * i]], m.idx[3 * id[0][2 * i] + 1], m.idx[3 * id[0][2 * i] + 2] }, t1[3];
+                    msh_corners(&mb, id[1][2 * i], t1);
+                    sort3(t0); sort3(t1);
+                    if (memcmp(t0, t1, sizeof(t0)) || (id[0][2 * i + 1] >> 20) != (id[1][2 * i + 1] >> 20)) ++diff_tri;
+                }
+                /* the meshlets in hardware against the compute raster's: the same triangle, or a rounding's */
+                uint32_t sw_px = 0, sw_cov = 0, sw_col = 0;
+                double sw_dz = 0;
+                for (uint32_t i = 0; i < N; ++i) {
+                    const bool a1 = id[1][2 * i + 1] != 0, a2 = id[2][2 * i + 1] != 0;
+                    if (a1 != a2) { ++sw_cov; continue; }
+                    if (!a1) continue;
+                    if (id[1][2 * i] != id[2][2 * i]) { ++sw_px; continue; }
+                    sw_dz = fmax(sw_dz, fabs((double)d[1][i] - d[2][i]));
+                    if (!near_rgba(cl[1][i], cl[2][i])) ++sw_col;
+                }
+                printf("    %s at %.0f: %u px covered; meshlets in hardware %u px and %u triangles off the mesh's; by the compute raster (%u of %u meshlets) "
+                       "%u px of another triangle, %u covered or not, %u of another colour, depth within %.2g\n",
+                       look ? "translucent" : "opaque", dist[q], cov, diff_px, diff_tri, st[2].meshlets[0], st[2].meshlets[0] + st[2].meshlets[1],
+                       sw_px, sw_cov, sw_col, sw_dz);
+                if (!look) EXPECT_GT(cov, N / 50);
+                EXPECT_EQ(0u, diff_px);
+                EXPECT_EQ(0u, diff_tri);
+                EXPECT_LE(sw_px + sw_cov, cov / 500u + 2u);
+                EXPECT_LE(sw_col, cov / 500u + 2u);
+                EXPECT_LE(sw_dz, 2.0e-6);           /* (the hardware's plane maybe of the vertices before their snap) */
+            }
+        }
+        md_render_meshlets_free(&mb, md_get_heap_allocator());
+    }
+    md_render_debug_meshlet_px(-1.0f);
+    for (int k = 0; k < 3; ++k) { free(id[k]); free(cl[k]); free(nm[k]); free(d[k]); }
+    free(qpos); free(onrm);
+    test_mesh_free(&m);
+    f_close(&fx);
+}
+
 /* Drawn at a pixel of error, the levels against the mesh itself, near to far: the same surface (its outline within a
    pixel or two, no hole), its depth and its colours all but the same, of ever fewer triangles; the cut the CPU's */
 UTEST(render, mesh_lod_matches_its_mesh) {

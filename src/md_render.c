@@ -54,8 +54,10 @@ typedef struct gpu_view_t {
     md_gpu_addr_t igrid;          /* the instances' grid (inst_grid; md_render.slang's ig_*) */
     uint32_t      igrid_cells;    /* the grouped batches' cells, all */
     uint32_t      igrid_blocks;   /* ... in scan blocks of 1024 */
+    float         msh_px;         /* meshlets up to this many pixels across go to the compute raster (raster_meshlets); 0 none */
+    uint32_t      msh_pad[3];
 } gpu_view_t;
-_Static_assert(sizeof(gpu_view_t) == 688, "ViewData mirror");
+_Static_assert(sizeof(gpu_view_t) == 704, "ViewData mirror");
 
 /* Occlusion: elements no wider than occl_min_px pixels are not tested one by
    one (their clusters are): testing one costs about what drawing it does.
@@ -70,6 +72,10 @@ void md_render_debug_occlusion(float min_px) { g_occl_min_px = min_px; }
    687k, 372k, 156k elements; phase 1's hardware spheres 1.09M, 1.10M, 1.19M). At least 4 keeps an element
    through a 4-offset jitter's sequence (occlusion_under_jitter). */
 static uint32_t g_vis_keep = 8u;
+/* Meshlets up to this many pixels across (their box, where it is nearest) go to the compute raster (raster_meshlets);
+   at most 64 (its integers' range). md_render_debug_meshlet_px */
+static float g_msh_px = 32.0f;
+void md_render_debug_meshlet_px(float px) { g_msh_px = px < 0.0f ? 32.0f : px > 64.0f ? 64.0f : px; }
 static bool g_root_cull = true;
 void md_render_debug_root_cull(bool on) { g_root_cull = on; }
 void md_render_debug_visible_keep(uint32_t rasters) { g_vis_keep = rasters < 1u ? 1u : rasters > 14u ? 14u : rasters; }
@@ -153,7 +159,9 @@ enum {
     F_SPL_INDEX    = 1u << 19,    /* SPHERES: index a SPLINES batch's (the spline bit, of another kind) */
     F_SPL_PROFILE  = 1u << 20,
     F_INDEX16      = 1u << 20,      /* CAPSULES: a compact index (index_base; the spline bit, of another kind) */
+    F_MESHLETS     = 1u << 20,      /* TRIANGLES: meshlets (msh*; the spline bit, of another kind) */
     F_SPL_THROUGH  = 1u << 21,
+    F_TRI_OCT      = 1u << 21,      /* TRIANGLES: normals octahedral, a uint each (the spline bit, of another kind) */
     F_DASHED       = 1u << 22,
     F_DISPLACED    = 1u << 23,
     F_SIDE         = 1u << 24,
@@ -264,9 +272,12 @@ typedef struct gpu_batch_t {
     float         tri_viso_hover_value, tri_viso_width;           /* at this value; their width, pixels */
     md_gpu_addr_t tri_lod;                                        /* TRIANGLES: md_mesh_lod_cut_t per cluster; tri_viso at 928 (float4, 16 bytes) */
     float         tri_viso[MD_RENDER_MAX_ISOLINES];               /* the shader's two float4 */
+    /* TRIANGLES as meshlets (F_MESHLETS, md_render_meshlets_t): their headers, triangles, vertices' points and positions */
+    md_gpu_addr_t msh, msh_tri, msh_ref, msh_pos;
+    md_gpu_float4 msh_grid;                                       /* xyz the grid's origin, w its step */
 } gpu_batch_t;
 /* a multiple of 16 bytes (the shader's records as far apart on every backend: SPIR-V rounds to 8 only) */
-_Static_assert(sizeof(gpu_batch_t) == 960, "Batch mirror");
+_Static_assert(sizeof(gpu_batch_t) == 1008, "Batch mirror");
 _Static_assert(offsetof(gpu_batch_t, tri_value) == 872 && offsetof(gpu_batch_t, tri_viso) == 928, "Batch mirror: tri_value, tri_viso0");
 
 typedef struct gpu_args_t {
@@ -286,7 +297,7 @@ typedef struct gpu_args_t {
     md_gpu_sampled_tex_t shaded;    /* the resolve: the colour target as the raster left it */
     gpu_view_t           vd;        /* the view the kernels read (with the arguments, a uniform buffer) */
 } gpu_args_t;
-_Static_assert(sizeof(gpu_args_t) == 848, "Args mirror");
+_Static_assert(sizeof(gpu_args_t) == 864, "Args mirror");
 
 typedef struct gpu_lists_t {
     md_gpu_addr_t cvis, cst, hw0, hw1, st0, st1, small, counters, vis64, hw2, st2, hw3, st3;
@@ -326,11 +337,13 @@ typedef struct gpu_lists_t {
     md_gpu_addr_t res;                     /* its header, histogram, candidates, chosen (md_render.slang's res_*); 0 none */
     md_gpu_addr_t field;                   /* PROTOTYPE: the aggregates' density field (md_render.slang's field_*); 0 none */
     md_gpu_addr_t tri_index, tri_id;       /* hw4's and tr4's triangles as an index buffer, their ids (triangles_index) */
+    md_gpu_addr_t msw, mhw, mtr;           /* meshlets (uint2: cluster work less the batch's, its slot + 1 << 20): the compute
+                                              raster's, the hardware's (phase 1, 2), the transparent ones */
 } gpu_lists_t;
 
 /* The lists (gpu_lists_t.caps; md_render.slang's L_*), in ensure_lists' order */
 enum { L_CVIS, L_CST, L_HW0, L_HW1, L_ST0, L_ST1, L_SMALL, L_HW2, L_ST2, L_HW3, L_ST3, L_HW2B, L_HW2G, L_TILES,
-       L_HW4, L_ST4, L_TR0, L_TR1, L_TR4, L_HW2F, L_CR, L_CRC, L_HW2X, L_CRT, L_TRIX, L_TRID, L_COUNT };
+       L_HW4, L_ST4, L_TR0, L_TR1, L_TR4, L_HW2F, L_CR, L_CRC, L_HW2X, L_CRT, L_TRIX, L_TRID, L_MSW, L_MHW, L_MTR, L_COUNT };
 
 /* counters[] (md_render.slang C_*) */
 enum {
@@ -382,7 +395,12 @@ enum {
     C_TRIV = 908,                   /* the vertices left of the triangles' corners (triangles_index) */
     C_ICMDT = 912,                  /* md_gpu_draw_indexed_cmd_t over tri_index: phase 1, 2, transparent: 912..926 */
     C_GRID_TRI = 928,               /* triangles_index' grids, likewise: 928, 932, 936 */
-    C_COUNT = 940,
+    C_MSW1 = 940, C_MSW2 = 941,     /* meshlets for the compute raster (Lists.msw): phase 1, 2 */
+    C_MHW1 = 942, C_MHW2 = 943,     /* meshlets for the hardware raster (Lists.mhw): phase 1, 2 */
+    C_MTR = 944,                    /* transparent meshlets (Lists.mtr), both phases */
+    C_GRID_MSW = 948,               /* raster_meshlets' grid [phase - 1]: 948, 952 */
+    C_CMDMV = 956,                  /* md_gpu_draw_cmd_t, a meshlet an instance (meshlet_vs): phase 1, 2, transparent: 956, 960, 964 */
+    C_COUNT = 968,
 };
 #define IMPLICIT_CLUSTER 64u
 #define CTR(v, i) ((v)->counters + (md_gpu_addr_t)(i) * 4u)
@@ -452,6 +470,11 @@ void md_render_debug_pass_hook(void (*hook)(void* user, const char* pass), void*
     X(polygon_depth,     polygon_vs, polygon_depth_fs,     PIPE_DEPTH,  LIST) \
     X(triangle_depth,    triangle_vs, no_fs,               PIPE_DEPTH,  LIST) \
     X(triangle_ix_depth, triangle_ix_vs, no_fs,            PIPE_DEPTH,  LIST) \
+    /* the meshlets in hardware (meshlet_vs): a meshlet an instance, three vertices a triangle, what a triangle is by a
+       flat varying. Never over an index buffer: on an RTX 3080 that was slower at every size (its pass, and
+       SV_PrimitiveID's lookup in the fragments, cost more than the vertices it saved) */ \
+    X(meshlet_vis,       meshlet_vs, triangle_fs,          PIPE_VIS,    LIST) \
+    X(meshlet_depth,     meshlet_vs, no_fs,                PIPE_DEPTH,  LIST) \
     X(merge_depth,       merge_vs,   merge_depth_fs,       PIPE_DEPTH,  LIST) \
     /* the parts without sections (hw2f): spline_full_fs */ \
     X(spline_full,       spline_vs,  spline_full_fs,       PIPE_VIS,    LIST) \
@@ -460,7 +483,8 @@ void md_render_debug_pass_hook(void (*hook)(void* user, const char* pass), void*
 #define MDR_PIPELINES_KB(X) \
     X(sphere_kb,   sphere_vs,   sphere_kb_fs,   PIPE_KB, STRIP) \
     X(capsule_kb,  capsule_vs,  capsule_kb_fs,  PIPE_KB, LIST) \
-    X(triangle_kb, triangle_vs, triangle_kb_fs, PIPE_KB, LIST)
+    X(triangle_kb, triangle_vs, triangle_kb_fs, PIPE_KB, LIST) \
+    X(meshlet_kb,  meshlet_vs,  triangle_kb_fs,  PIPE_KB, LIST)
 /* the triangles over their index buffer (triangles_index), what they are by SV_PrimitiveID: fragment_primitive_id */
 #define MDR_PIPELINES_IX(X)     X(triangle_ix_vis, triangle_ix_vs, triangle_ix_fs,     PIPE_VIS, LIST)
 #define MDR_PIPELINES_IX_KB(X)  X(triangle_ix_kb,  triangle_ix_vs, triangle_kb_ix_fs,  PIPE_KB,  LIST)
@@ -469,7 +493,8 @@ void md_render_debug_pass_hook(void (*hook)(void* user, const char* pass), void*
 #define MDR_PIPELINES_KB2(X) \
     X(sphere_kb2,   sphere_vs,   sphere_kb2_fs,   PIPE_KB, STRIP) \
     X(capsule_kb2,  capsule_vs,  capsule_kb2_fs,  PIPE_KB, LIST) \
-    X(triangle_kb2, triangle_vs, triangle_kb2_fs, PIPE_KB, LIST)
+    X(triangle_kb2, triangle_vs, triangle_kb2_fs, PIPE_KB, LIST) \
+    X(meshlet_kb2,  meshlet_vs,  triangle_kb2_fs,  PIPE_KB, LIST)
 /* A kernel: X(name, entry point). The heavy twins (kind_taken) run only for frames with splines or polygons */
 #define MDR_KERNELS(X) \
     X(k_resolve, resolve) X(k_mask_visible, mask_visible) X(k_export, export_targets) X(k_pick, pick) \
@@ -482,7 +507,7 @@ void md_render_debug_pass_hook(void (*hook)(void* user, const char* pass), void*
 /* the compute raster's (64-bit minimum and maximum: atomic_int64) */
 #define MDR_KERNELS_I64(X) \
     X(k_raster_small, raster_small) X(k_raster_spheres, raster_clusters_spheres) X(k_raster_capsules, raster_clusters_capsules) \
-    X(k_raster_tiny, raster_clusters_tiny)
+    X(k_raster_tiny, raster_clusters_tiny) X(k_raster_meshlets, raster_meshlets)
 
 #define MDR_DECL_PIPE(name, vs, fs, kind, topo) md_gpu_pipeline_t name;
 #define MDR_DECL_KERNEL(name, entry)             md_gpu_kernel_t name;
@@ -806,6 +831,9 @@ struct md_render_view {
     /* Cull lists, counters, compute raster buffer, depth pyramid */
     md_gpu_addr_t       lists_buf;         /* gpu_lists_t                      */
     md_gpu_addr_t       tri_index;         /* its tri_index, for the draws     */
+    bool                msh_on, msh_tr;    /* this raster has meshlets; transparent ones */
+    bool                tri_on;            /* ... and triangles without (the element cull's) */
+    uint64_t            msh_trw;           /* the transparent meshlets' triangle slots (of trw[2]) */
     md_gpu_addr_t       list_mem;          /* the lists themselves             */
     size_t              list_mem_cap;
     md_gpu_addr_t       sect_mem;          /* the spline parts' sections (Lists.hw2s), sized by the count asked */
@@ -1147,6 +1175,8 @@ static void canonical_geometry(md_render_batch_t* out, const md_render_batch_t* 
     } else if (b->kind == MD_RENDER_TRIANGLES) {
         out->style.triangles.normal        = b->style.triangles.normal;
         out->style.triangles.normal_stride = b->style.triangles.normal ? b->style.triangles.normal_stride : 0;
+        out->style.triangles.normal_oct    = b->style.triangles.normal ? b->style.triangles.normal_oct : false;
+        if (b->style.triangles.meshlets.data) out->style.triangles.meshlets = b->style.triangles.meshlets;    /* (no padding: memcmp'd) */
         out->style.triangles.lod           = b->style.triangles.lod;
         out->style.triangles.lod_px        = b->style.triangles.lod ? b->style.triangles.lod_px : 0.0f;
     }
@@ -1344,9 +1374,23 @@ static bool validate(const md_render_frame_t* f) {
                 MD_LOG_ERROR("md_render: batch %u: a normal stride is a multiple of 4 (got %u)", i, b->style.triangles.normal_stride);
                 return false;
             }
+            if (b->style.triangles.normal_oct && !b->style.triangles.normal) {
+                MD_LOG_ERROR("md_render: batch %u: normal_oct without normals", i);
+                return false;
+            }
             if (b->style.triangles.lod && (!b->cluster_offset || !b->cluster_count || !(b->style.triangles.lod_px >= 0.0f) || !isfinite(b->style.triangles.lod_px))) {
                 MD_LOG_ERROR("md_render: batch %u: levels of detail need their clusters (md_mesh_lod_build's) and a finite lod_px not negative", i);
                 return false;
+            }
+            if (b->style.triangles.meshlets.data) {
+                const md_render_meshlets_t* ms = &b->style.triangles.meshlets;
+                if (b->index || b->index_map || b->id || b->id_visible[0].data || b->id_visible[1].data || b->runs.count || b->cluster_offset ||
+                    b->style.triangles.lod || batch_sets(b) > 1 || ms->meshlet_count == 0 || b->count != 64u * ms->meshlet_count ||
+                    (ms->data & 15u) || (ms->tri_offset & 15u) || (ms->ref_offset & 15u) || (ms->pos_offset & 15u) || !(ms->step > 0.0f)) {
+                    MD_LOG_ERROR("md_render: batch %u: meshlets (md_render_meshlets_build's, 16-byte aligned) take a count of 64 per meshlet, "
+                                 "and no index, index map, ids, id visibility, runs, cluster offsets, levels of detail or coordinate sets", i);
+                    return false;
+                }
             }
             if (b->color.mode == MD_RENDER_COLOR_VALUES) {
                 const md_render_values_t* vl = &b->color.values;
@@ -1365,7 +1409,7 @@ static bool validate(const md_render_frame_t* f) {
             return false;
         }
         if (b->count == 0) continue;
-        if (!b->points.position) {
+        if (!b->points.position && !(b->kind == MD_RENDER_TRIANGLES && b->style.triangles.meshlets.data)) {
             MD_LOG_ERROR("md_render: batch %u has no positions", i);
             return false;
         }
@@ -1827,7 +1871,7 @@ static void no_null(gpu_batch_t* g, md_gpu_addr_t zero) {
                              &g->run_record, &g->run_start, &g->run_hint, &g->run_templates, &g->run_pairs, &g->run_ids,
                              &g->pr[0].record, &g->pr[0].start, &g->pr[0].hint, &g->pr[0].templates, &g->pr[0].attrs, &g->pr[0].types,
                              &g->pr[1].record, &g->pr[1].start, &g->pr[1].hint, &g->pr[1].templates, &g->pr[1].attrs, &g->pr[1].types,
-                             &g->pk_words, &g->pk_box, &g->pk_vbox };
+                             &g->pk_words, &g->pk_box, &g->pk_vbox, &g->msh, &g->msh_tri, &g->msh_ref, &g->msh_pos };
     for (size_t i = 0; i < sizeof(opt) / sizeof(opt[0]); ++i) if (!*opt[i]) *opt[i] = zero;
 }
 
@@ -1998,7 +2042,20 @@ static void fill_batch(gpu_batch_t* g, const md_render_batch_t* b, uint32_t n_in
         if (b->style.triangles.normal) {
             f |= F_TRI_NORMAL;
             g->tri_normal  = b->style.triangles.normal;
-            g->tri_nstride = b->style.triangles.normal_stride ? b->style.triangles.normal_stride : 12u;
+            g->tri_nstride = b->style.triangles.normal_stride ? b->style.triangles.normal_stride : b->style.triangles.normal_oct ? 4u : 12u;
+            if (b->style.triangles.normal_oct) f |= F_TRI_OCT;
+        }
+        const md_render_meshlets_t* ms = &b->style.triangles.meshlets;
+        if (ms->data) {
+            f |= F_MESHLETS;
+            g->msh        = ms->data;
+            g->msh_tri    = ms->data + ms->tri_offset;
+            g->msh_ref    = ms->data + ms->ref_offset;
+            g->msh_pos    = ms->data + ms->pos_offset;
+            g->msh_grid.x = ms->origin[0];
+            g->msh_grid.y = ms->origin[1];
+            g->msh_grid.z = ms->origin[2];
+            g->msh_grid.w = ms->step;
         }
         if (b->style.triangles.lod) {
             g->tri_lod    = b->style.triangles.lod;
@@ -2619,6 +2676,9 @@ static void list_needs(uint64_t out[L_COUNT], const uint32_t* c) {
     out[L_CRC]   = (uint64_t)c[C_CRC1] + c[C_CRC2];
     out[L_HW2X]  = (uint64_t)c[C_HWSX1] + c[C_HWSX2];
     out[L_CRT]   = (uint64_t)c[C_CRT1] + c[C_CRT2];
+    out[L_MSW]   = (uint64_t)c[C_MSW1] + c[C_MSW2];
+    out[L_MHW]   = (uint64_t)c[C_MHW1] + c[C_MHW2];
+    out[L_MTR]   = c[C_MTR];
 }
 
 /* The counts of the rasters whose stats have come back: the most each list
@@ -2703,17 +2763,21 @@ static bool tri_shared(md_render_view_t v) {
     return v->r->primitive_id && !(v->dbg_options & MD_RENDER_DEBUG_TRIANGLES_UNSHARED);
 }
 
+/* msh: meshlets opaque, transparent (an entry each a phase); their triangle slots opaque, transparent (in work[4] and
+   trw[2], though never in the element cull's lists but the state ones) */
 static bool ensure_lists(md_gpu_stream_t s, md_render_view_t v, const uint64_t work[HW_KINDS], uint64_t blocks_all, uint64_t blocks, bool compute,
-                         const uint64_t trw[3], uint32_t kbuf_k) {
+                         const uint64_t trw[3], const uint64_t msh[4], uint32_t kbuf_k) {
     const uint64_t tot = work[0] + work[1];
     /* Cluster entries are 8 bytes, element entries 4 (a global work index).
        Triangles are never small */
     const uint64_t tiles = (uint64_t)((v->width + 7u) / 8u) * ((v->height + 7u) / 8u);
     /* the cull's entries: blocks, phase 1's and phase 2's retests of the same */
     const uint64_t worst[L_COUNT] = { 2u * blocks_all, blocks_all, work[0], work[1], work[0], work[1], tot, work[2], work[2], work[3], work[3], work[2], 16u * work[2],
-                                      (work[2] || work[3]) ? 2u * tiles : 0u, work[4], work[4], trw[0], trw[1], trw[2], 16u * work[2], compute ? 2u * blocks : 0u,
-                                      compute ? 2u * blocks : 0u, work[2], compute ? 2u * blocks : 0u, 0, 0 };
-    const uint32_t esize[L_COUNT] = { 16, 16, 4, 4, 4, 4, 4, 4, 4, 4, 4, 320, 4, 4, 4, 4, 4, 4, 4, 4, 16, 16, 4, 16, 12, 8 };   /* SPLINE_RECORD float4; spline_pieces' 16 */
+                                      (work[2] || work[3]) ? 2u * tiles : 0u, work[4] - msh[2], work[4], trw[0], trw[1], trw[2] - msh[3], 16u * work[2],
+                                      compute ? 2u * blocks : 0u, compute ? 2u * blocks : 0u, work[2], compute ? 2u * blocks : 0u, 0, 0,
+                                      compute ? 2u * msh[0] : 0u, 2u * msh[0], msh[1] };
+    const uint32_t esize[L_COUNT] = { 16, 16, 4, 4, 4, 4, 4, 4, 4, 4, 4, 320, 4, 4, 4, 4, 4, 4, 4, 4, 16, 16, 4, 16, 12, 8,   /* SPLINE_RECORD float4; spline_pieces' 16 */
+                                      8, 8, 8 };
     const uint64_t npx = (uint64_t)v->width * v->height;
     uint64_t sizes[L_COUNT], mx[L_COUNT];
     for (int i = 0; i < L_COUNT; ++i) {
@@ -2723,8 +2787,11 @@ static bool ensure_lists(md_gpu_stream_t s, md_render_view_t v, const uint64_t w
         /* (Lists.crt's room: 8 entries a name, in the names Lists.cr and Lists.crc as sized leave, rather than as they
            might be at most: after them in this loop. 0x7FFFF0 at their most; a mitochondrion's tiny spheres after a fast
            zoom asked for 10.8M with Lists.cr far from its most) */
-        const uint64_t names_left = i == L_CRT ? 0x800000u - 2u - sizes[L_CR] - sizes[L_CRC] - 1u : 0u;
-        const uint64_t hard = i == L_SMALL ? 0x1FFFFFFFu : i == L_CR ? 0x5FFFFFu : i == L_CRC ? 0xFFFFEu : i == L_CRT ? 8u * names_left : 0xFFFFFFFEu;
+        /* (Lists.msw's: the names past those, meshlet_name_base) */
+        const uint64_t names_left = i == L_CRT ? 0x800000u - 2u - sizes[L_CR] - sizes[L_CRC] - 1u :
+                                    i == L_MSW ? 0x800000u - 3u - sizes[L_CR] - sizes[L_CRC] - (sizes[L_CRT] + 7u) / 8u - 2u : 0u;
+        const uint64_t hard = i == L_SMALL ? 0x1FFFFFFFu : i == L_CR ? 0x5FFFFFu : i == L_CRC ? 0xFFFFEu : i == L_CRT ? 8u * names_left :
+                              i == L_MSW ? names_left : 0xFFFFFFFEu;
         sizes[i] = list_cap_for(worst[i], v->list_seen[i], esize[i], npx, hard, &mx[i]);
     }
     /* the tiles are the target's; the spline parts' records go with their list, sized for both */
@@ -2732,7 +2799,7 @@ static bool ensure_lists(md_gpu_stream_t s, md_render_view_t v, const uint64_t w
     sizes[L_HW2] = sizes[L_HW2B] = list_cap_for(worst[L_HW2], v->list_seen[L_HW2], esize[L_HW2] + esize[L_HW2B], npx, 0xFFFFFFFEu, &mx[L_HW2]);
     mx[L_HW2B] = mx[L_HW2];
     /* the triangles' index buffer and ids: an entry for each of hw4 (and its spare), then of tr4 */
-    sizes[L_TRIX] = sizes[L_TRID] = mx[L_TRIX] = mx[L_TRID] = tri_shared(v) && (work[4] || trw[2]) ? sizes[L_HW4] + 1u + sizes[L_TR4] : 0u;
+    sizes[L_TRIX] = sizes[L_TRID] = mx[L_TRIX] = mx[L_TRID] = tri_shared(v) && (work[4] - msh[2] || trw[2] - msh[3]) ? sizes[L_HW4] + 1u + sizes[L_TR4] : 0u;
     size_t need = 0;
     for (int i = 0; i < L_COUNT; ++i) need += (size_t)align_addr((sizes[i] + 1) * esize[i]);
     /* The lists' sizes have their headroom already (list_cap_for): their memory an eighth past them when it grows
@@ -2752,7 +2819,8 @@ static bool ensure_lists(md_gpu_stream_t s, md_render_view_t v, const uint64_t w
     uint32_t caps[L_COUNT];
     md_gpu_addr_t o = v->list_mem;
     md_gpu_addr_t* dst[L_COUNT] = { &l.cvis, &l.cst, &l.hw0, &l.hw1, &l.st0, &l.st1, &l.small, &l.hw2, &l.st2, &l.hw3, &l.st3, &l.hw2b, &l.hw2g, &l.tiles, &l.hw4, &l.st4,
-                                    &l.tr0, &l.tr1, &l.tr4, &l.hw2f, &l.cr, &l.crc, &l.hw2x, &l.crt, &l.tri_index, &l.tri_id };
+                                    &l.tr0, &l.tr1, &l.tr4, &l.hw2f, &l.cr, &l.crc, &l.hw2x, &l.crt, &l.tri_index, &l.tri_id,
+                                    &l.msw, &l.mhw, &l.mtr };
     for (int i = 0; i < L_COUNT; ++i) {
         *dst[i] = o;
         o += align_addr((sizes[i] + 1) * esize[i]);
@@ -3000,7 +3068,8 @@ static bool run_raster_small(md_gpu_stream_t s, md_render_view_t v, uint32_t pha
     /* the small clusters' blocks: spheres', capsules' (each kernel of its kind alone: md_render.slang, raster_clusters_k) */
     return md_gpu_launch_indirect(s, v->r->k_raster_spheres, CTR(v, C_GRID_CR + (phase - 1) * 4), &a, sizeof(a)) &&
            md_gpu_launch_indirect(s, v->r->k_raster_tiny, CTR(v, C_GRID_CRT + (phase - 1) * 4), &a, sizeof(a)) &&
-           md_gpu_launch_indirect(s, v->r->k_raster_capsules, CTR(v, C_GRID_CRC + (phase - 1) * 4), &a, sizeof(a));
+           md_gpu_launch_indirect(s, v->r->k_raster_capsules, CTR(v, C_GRID_CRC + (phase - 1) * 4), &a, sizeof(a)) &&
+           (!v->msh_on || md_gpu_launch_indirect(s, v->r->k_raster_meshlets, CTR(v, C_GRID_MSW + (phase - 1) * 4), &a, sizeof(a)));
 }
 
 /* The index buffer of the triangles a phase draws, or of the transparent ones (phase 3) */
@@ -3074,6 +3143,10 @@ static bool run_raster(md_gpu_stream_t s, md_render_view_t v, uint32_t phase, bo
         const kind_draw_t* K = &kind_draws[k];
         ds.cull = K->cull;
         md_gpu_set_draw_state(s, &ds);
+        if (k == 4 && v->msh_on) {
+            md_gpu_draw_indirect(s, d ? r->meshlet_depth : r->meshlet_vis, CTR(v, C_CMDMV + (phase - 1) * 4), 1, &a, sizeof(a));
+            if (!v->tri_on) continue;
+        }
         if (k == 4 && tri_shared(v)) {
             a.list = phase == 1 ? 8 : 17;
             md_gpu_draw_indexed_indirect(s, d ? r->triangle_ix_depth : r->triangle_ix_vis, v->tri_index, MD_GPU_INDEX_U32,
@@ -3122,6 +3195,10 @@ static bool run_raster_kb(md_gpu_stream_t s, md_render_view_t v, const uint64_t 
             ds.cull = MD_GPU_CULL_NONE;     /* spheres', capsules' and triangles' proxies: one face */
             md_gpu_set_draw_state(s, &ds);
             a.list = 10 + k;
+            if (k == 2 && v->msh_tr) {
+                md_gpu_draw_indirect(s, mode == 2u ? r->meshlet_kb : r->meshlet_kb2, CTR(v, C_CMDMV + 8), 1, &a, sizeof(a));
+                if (trw[2] == v->msh_trw) continue;
+            }
             if (k == 2 && tri_shared(v)) {
                 md_gpu_draw_indexed_indirect(s, mode == 2u ? r->triangle_ix_kb : r->triangle_ix_kb2, v->tri_index, MD_GPU_INDEX_U32,
                                              CTR(v, C_ICMDT + 10), 1, &a, sizeof(a));
@@ -3343,6 +3420,9 @@ bool md_render_view_stats(md_render_view_t v, md_render_stats_t* out) {
     out->clusters_expanded[1] = c[C_CVIS2];
     out->clusters_occluded    = c[C_CL_OCC];
     out->triangle_vertices    = c[C_TRIV];
+    out->meshlets[0]          = c[C_MSW1] + c[C_MSW2];
+    out->meshlets[1]          = c[C_MHW1] + c[C_MHW2];
+    out->meshlets[2]          = c[C_MTR];
     out->refitted             = v->stats[best].refitted;
     out->raster      = v->stats[best].raster;
     uint64_t need[L_COUNT];
@@ -3355,7 +3435,7 @@ bool md_render_view_stats(md_render_view_t v, md_render_stats_t* out) {
             "state spheres", "state capsules", "small elements", "spline parts", "state spline parts", "polygons", "state polygons",
             "spline records", "spline boxes", "tiles", "triangles", "state triangles", "transparent spheres", "transparent capsules",
             "transparent triangles", "spline parts without sections", "small sphere blocks", "small capsule blocks", "spline parts without records",
-            "tiny element blocks", "triangle indices", "triangle ids" };
+            "tiny element blocks", "triangle indices", "triangle ids", "small meshlets", "hardware meshlets", "transparent meshlets" };
         _Static_assert(sizeof(names) / sizeof(names[0]) == L_COUNT, "md_render: a list without a name");
         for (int k = 0; k < L_COUNT; ++k) {
             const uint32_t cap = v->stats[best].caps[k];
@@ -3756,6 +3836,7 @@ static bool view_draw(md_gpu_stream_t s, md_render_view_t v, const md_render_fra
         gv.jitter_x        = jx;
         gv.jitter_y        = jy;
         gv.occl_min_px     = g_occl_min_px;
+        gv.msh_px          = g_msh_px;
         gv.vis_keep        = g_vis_keep;
         v->vd = gv;
 
@@ -3804,6 +3885,7 @@ static bool view_draw(md_gpu_stream_t s, md_render_view_t v, const md_render_fra
         uint64_t work[HW_KINDS] = { 0, 0, 0, 0, 0 };
         bool has_kind[HW_KINDS] = { false, false, false, false, false };
         uint64_t trw[3] = { 0, 0, 0 };       /* transparent: spheres, capsules, triangles */
+        uint64_t msh[4] = { 0, 0, 0, 0 };    /* meshlets opaque, transparent; their triangle slots (ensure_lists) */
         uint64_t blocks = 0;                 /* the clusters' blocks of 64 (raster_clusters): at most */
         uint64_t blocks_all = 0;             /* ... of every kind culled (the cull's entries) */
         for (uint32_t i = 0; i < f->batch_count; ++i) {
@@ -3815,6 +3897,11 @@ static bool view_draw(md_gpu_stream_t s, md_render_view_t v, const md_render_fra
             if (b->kind == MD_RENDER_SPHERES || b->kind == MD_RENDER_CAPSULES) blocks += bb;
             if (batch_work(b)) has_kind[k] = true;
             if (transparent(b)) trw[k == 4 ? 2 : k] += batch_work(b);
+            if (b->kind == MD_RENDER_TRIANGLES && b->style.triangles.meshlets.data && batch_work(b)) {
+                const bool t = transparent(b);
+                msh[t ? 1 : 0] += (uint64_t)b->style.triangles.meshlets.meshlet_count * instance_count(b);
+                msh[t ? 3 : 2] += batch_work(b);
+            }
         }
         const uint32_t kbuf_k = (trw[0] || trw[1] || trw[2]) ? (f->layers ? f->layers : 4u) : 0u;
         const bool spl = has_kind[2] || has_kind[3];   /* the heavy twins run */
@@ -3825,7 +3912,11 @@ static bool view_draw(md_gpu_stream_t s, md_render_view_t v, const md_render_fra
         if (!ensure_vis(s, v, f, gv.total_cluster_work, blocks_all)) return false;
         v->res_on = false;
         if (g_root_cull && occlusion) for (uint32_t i = 0; i < f->batch_count; ++i) v->res_on |= f->batches[i].resident_px > 0.0f;
-        if (!ensure_lists(s, v, work, blocks_all, blocks, compute, trw, kbuf_k)) return false;
+        if (!ensure_lists(s, v, work, blocks_all, blocks, compute, trw, msh, kbuf_k)) return false;
+        v->msh_on  = msh[0] || msh[1];
+        v->msh_tr  = msh[1] != 0;
+        v->msh_trw = msh[3];
+        v->tri_on  = work[4] > msh[2] + msh[3];
         /* (its header but the last cut, its histograms, cleared) */
         if (v->res_on && (!v->res_mem || !md_gpu_memset(s, v->res_mem, 0, 12u) || !md_gpu_memset(s, v->res_mem + 16u, 0, (RES_HEAD - 4u) * 4u))) v->res_on = false;
         /* State lists: rebuilt only when the state bits or the geometry
@@ -3932,7 +4023,7 @@ static bool view_draw(md_gpu_stream_t s, md_render_view_t v, const md_render_fra
         PASS_DONE(spl ? "cull1 heavy" : "cull1");
         if (compute && !run_raster_small(s, v, 1)) return false;
         if (compute) PASS_DONE("small1");
-        const bool tris = has_kind[4] && tri_shared(v);
+        const bool tris = has_kind[4] && tri_shared(v) && v->tri_on;
         if (tris && !run_triangles_index(s, v, 1)) return false;
         if (tris) PASS_DONE("triangles1");
         if (!run_raster(s, v, 1, compute, has_kind)) return false;
@@ -4001,7 +4092,7 @@ static bool view_draw(md_gpu_stream_t s, md_render_view_t v, const md_render_fra
             v->vis_ok = false;                      /* cleared when occlusion is back */
         }
         if (kbuf_k) {
-            if (trw[2] && tri_shared(v) && !run_triangles_index(s, v, 3)) return false;
+            if (trw[2] > v->msh_trw && tri_shared(v) && !run_triangles_index(s, v, 3)) return false;
             if (!run_raster_kb(s, v, trw)) return false;
             PASS_DONE("raster transparent");
         }
@@ -4490,6 +4581,47 @@ static uint16_t f32_to_f16(float f) {
 void md_render_pack_velocity(const float v[3], uint32_t out[2]) {
     out[0] = (uint32_t)f32_to_f16(v[0]) | ((uint32_t)f32_to_f16(v[1]) << 16);
     out[1] = (uint32_t)f32_to_f16(v[2]);
+}
+
+/* md_render.slang's load_normal (F_TRI_OCT), in doubles */
+static void oct16_decode(int32_t qx, int32_t qy, double n[3]) {
+    double u = qx / 32767.0, w = qy / 32767.0;
+    if (u < -1.0) u = -1.0;
+    if (w < -1.0) w = -1.0;
+    double z = 1.0 - fabs(u) - fabs(w);
+    if (z < 0.0) {
+        const double ou = u, ow = w;
+        u = (1.0 - fabs(ow)) * (ou >= 0.0 ? 1.0 : -1.0);
+        w = (1.0 - fabs(ou)) * (ow >= 0.0 ? 1.0 : -1.0);
+    }
+    const double l = sqrt(u * u + w * w + z * z);
+    n[0] = u / l; n[1] = w / l; n[2] = z / l;
+}
+
+uint32_t md_render_pack_normal(const float n[3]) {
+    double x = n[0], y = n[1], z = n[2];
+    const double s = fabs(x) + fabs(y) + fabs(z);
+    if (!(s > 0.0)) return 0u;
+    x /= s; y /= s; z /= s;
+    if (z < 0.0) {
+        const double ox = x, oy = y;
+        x = (1.0 - fabs(oy)) * (ox >= 0.0 ? 1.0 : -1.0);
+        y = (1.0 - fabs(ox)) * (oy >= 0.0 ? 1.0 : -1.0);
+    }
+    /* of the four codes about it, the one nearest the normal */
+    const double fx = floor(x * 32767.0), fy = floor(y * 32767.0);
+    int32_t best_x = 0, best_y = 0;
+    double best = -2.0;
+    for (int i = 0; i < 4; ++i) {
+        double cx = fx + (i & 1), cy = fy + (i >> 1);
+        cx = cx < -32767.0 ? -32767.0 : cx > 32767.0 ? 32767.0 : cx;
+        cy = cy < -32767.0 ? -32767.0 : cy > 32767.0 ? 32767.0 : cy;
+        double d[3];
+        oct16_decode((int32_t)cx, (int32_t)cy, d);
+        const double c = d[0] * n[0] + d[1] * n[1] + d[2] * n[2];
+        if (c > best) { best = c; best_x = (int32_t)cx; best_y = (int32_t)cy; }
+    }
+    return ((uint32_t)best_x & 0xFFFFu) | (((uint32_t)best_y & 0xFFFFu) << 16);
 }
 
 /* For md_render_bench: the compiled kernels, by index, with what the driver
