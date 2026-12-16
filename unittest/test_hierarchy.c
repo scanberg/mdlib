@@ -1109,6 +1109,40 @@ UTEST(hierarchy, molecule_type_topology) {
 
 // The molecules of the same make share a type, inferred where no topology gives one: named by their parts, or by their
 // formula where they have none. Inferring them again gives the same types, not more of them.
+// An inferred type is one layout: the k-th atom of each of its molecules the same atom (what a script refers to by its
+// place, what a view draws once for every copy). Two molecules of the same atoms listed in another order are of two
+// types, of the same name
+UTEST(hierarchy, molecule_type_is_one_layout) {
+    md_allocator_i* alloc = md_vm_arena_create(MD_GIGABYTES(1));
+    // three methanols, C O H (a carbon's hydrogens left out): the first two alike, the third O C H
+    const char* gro =
+        "layouts\n"
+        "    9\n"
+        "    1LIG     C1    1   0.000   0.000   0.000\n"
+        "    1LIG     O1    2   0.143   0.000   0.000\n"
+        "    1LIG     H1    3   0.175   0.091   0.000\n"
+        "    2LIG     C1    4   1.000   0.000   0.000\n"
+        "    2LIG     O1    5   1.143   0.000   0.000\n"
+        "    2LIG     H1    6   1.175   0.091   0.000\n"
+        "    3LIG     O1    7   2.143   0.000   0.000\n"
+        "    3LIG     C1    8   2.000   0.000   0.000\n"
+        "    3LIG     H1    9   2.175   0.091   0.000\n"
+        "   4.00000   4.00000   4.00000\n";
+    md_system_t sys = {.alloc = alloc};
+    md_system_state_t state = { .alloc = alloc };
+    ASSERT_TRUE(md_gro_system_init_from_str(&sys, &state, md_str_from_cstr(gro), NULL));
+    ASSERT_TRUE(md_system_infer(&sys, &state, NULL));
+    ASSERT_EQ(md_system_molecule_count(&sys), 3u);
+    const md_molecule_type_idx_t t0 = md_system_molecule_type_idx(&sys, 0);
+    const md_molecule_type_idx_t t1 = md_system_molecule_type_idx(&sys, 1);
+    const md_molecule_type_idx_t t2 = md_system_molecule_type_idx(&sys, 2);
+    EXPECT_EQ(t0, t1);
+    EXPECT_NE(t0, t2);
+    EXPECT_EQ(md_system_molecule_type_count(&sys), 2u);
+    EXPECT_TRUE(md_str_eq(md_system_molecule_type_name(&sys, (size_t)t0), md_system_molecule_type_name(&sys, (size_t)t2)));
+    md_vm_arena_destroy(alloc);
+}
+
 UTEST(hierarchy, molecule_type_inferred) {
     md_allocator_i* alloc = md_vm_arena_create(MD_GIGABYTES(1));
 

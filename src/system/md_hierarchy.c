@@ -830,9 +830,9 @@ static void molecule_type_name(char* buf, size_t cap, const md_system_t* sys, co
 }
 
 // The types of the molecules (md_molecule_type_data_t). The molecule which is all of an instance of a given type (a
-// molecule of a topology) is of that type. The others are of inferred types, one for the molecules made alike: of the
-// same part types in the same order, as many atoms of each particle type, and as many bonds between each pair of
-// particle types. The given types come first (md_instance_data_t::mol_type), keeping their indices.
+// molecule of a topology) is of that type. The others are of inferred types, one for the molecules of one layout: of
+// the same part types in the same order, each atom of the same particle type at the same place and each bond between
+// the same places (MOLECULE TYPES). The given types come first (md_instance_data_t::mol_type), keeping their indices.
 static void infer_molecule_types(md_molecule_data_t* mol, const md_system_t* sys, md_allocator_i* alloc) {
     {
         const md_molecule_type_data_t* type = &sys->instance.mol_type;
@@ -846,14 +846,17 @@ static void infer_molecule_types(md_molecule_data_t* mol, const md_system_t* sys
     md_allocator_i* temp_arena = md_temp_allocator(temp);
 
     int32_t* mol_of_atom = md_temp_alloc_array(temp, int32_t, MD_MAX(1, atom_count));
+    for (size_t a = 0; a < atom_count; ++a) mol_of_atom[a] = -1;      // (an atom of no molecule)
     for (size_t m = 0; m < mol->count; ++m) {
         for (uint32_t slot = mol->offset[m]; slot < mol->offset[m + 1]; ++slot) {
             mol_of_atom[mol->atom_idx[slot]] = (int32_t)m;
         }
     }
 
-    // What each molecule is made of: its part types in order (hashed in sequence), and its particle types and bonds
-    // (summed, as the order of its atoms and bonds is the file's)
+    // What each molecule is made of: its part types in order (hashed in sequence), and its layout: each atom's particle
+    // type at its place, each of its bonds (those which hold it) by its atoms' places and its kind, the places counted
+    // from its first atom (summed, in whatever order they are visited; out of the molecule nothing: a structure counts
+    // the bonds out of it too, the two Mg of 1fez by what they coordinate, its two chains by what they bind)
     uint64_t* seq_key  = md_temp_alloc_zero_array(temp, uint64_t, mol->count);
     uint64_t* atom_sum = md_temp_alloc_zero_array(temp, uint64_t, mol->count);
     uint64_t* bond_sum = md_temp_alloc_zero_array(temp, uint64_t, mol->count);
@@ -879,46 +882,50 @@ static void infer_molecule_types(md_molecule_data_t* mol, const md_system_t* sys
             num_parts[m] += 1;
         }
     }
+    uint32_t* first = md_temp_alloc_array(temp, uint32_t, mol->count);
+    for (size_t m = 0; m < mol->count; ++m) {
+        uint32_t lo = UINT32_MAX;
+        for (uint32_t slot = mol->offset[m]; slot < mol->offset[m + 1]; ++slot) lo = MD_MIN(lo, (uint32_t)mol->atom_idx[slot]);
+        first[m] = lo;
+    }
+    // an atom's place and type, a bond's places and kind, each hashed (summed per molecule)
+    #define LAYOUT_ATOM(la, t) md_hash64((const uint64_t[1]){ ((uint64_t)(la) << 32) | (uint32_t)(t) }, 8, 0x9E3779B97F4A7C15ull)
+    #define LAYOUT_BOND(la, lb, f) md_hash64((const uint64_t[2]){ ((uint64_t)MD_MIN(la, lb) << 32) | MD_MAX(la, lb), (uint64_t)((f) & MD_BOND_FLAG_KIND_MASK) }, 16, 0xC2B2AE3D27D4EB4Full)
     if (mol->structure_idx) {
-        // A copy is made of what its reference is (STRUCTURES): its sums are its reference's. The bonds of a molecule are
-        // those of the connectivity of its atoms, each once, from its first atom.
+        // The bonds of a molecule are those of the connectivity of its atoms, each once, from its first atom (a copy's
+        // its own: a structure is slot by slot, and the slots of two copies may be atoms at other places)
         for (size_t m = 0; m < mol->count; ++m) {
-            const int32_t r = mol->structure_ref[mol->structure_idx[m]];
-            if (r != (int32_t)m) {
-                atom_sum[m] = atom_sum[r];
-                bond_sum[m] = bond_sum[r];
-                continue;
-            }
             for (uint32_t slot = mol->offset[m]; slot < mol->offset[m + 1]; ++slot) {
                 const int32_t a = mol->atom_idx[slot];
                 const md_particle_type_idx_t t = sys->atom.type_idx ? sys->atom.type_idx[a] : 0;
-                atom_sum[m] += md_hash64(&t, sizeof(t), 0x9E3779B97F4A7C15ull);
+                atom_sum[m] += LAYOUT_ATOM((uint32_t)a - first[m], t);
                 const md_urange_t ca = conn_range(&sys->bond, a);
                 for (uint32_t j = ca.beg; j < ca.end; ++j) {
                     const md_bond_idx_t b = sys->bond.explicit_conn.bond_idx[j];
                     const md_atom_pair_t pair = sys->bond.explicit_pairs[b];
                     if (pair.idx[0] != a || (size_t)pair.idx[1] >= atom_count || !bond_holds_molecule(sys, (size_t)b)) continue;
-                    const md_particle_type_idx_t tb = sys->atom.type_idx ? sys->atom.type_idx[pair.idx[1]] : 0;
-                    const uint32_t key = ((uint32_t)MD_MIN(t, tb) << 16) | (uint32_t)MD_MAX(t, tb);
-                    bond_sum[m] += md_hash64(&key, sizeof(key), 0xC2B2AE3D27D4EB4Full);
+                    bond_sum[m] += LAYOUT_BOND((uint32_t)a - first[m], (uint32_t)pair.idx[1] - first[m], (sys->bond.explicit_flags ? sys->bond.explicit_flags[b] : 0));
                 }
             }
         }
     } else {
         for (size_t a = 0; a < atom_count; ++a) {
+            const int32_t m = mol_of_atom[a];
+            if (m < 0) continue;
             const md_particle_type_idx_t t = sys->atom.type_idx ? sys->atom.type_idx[a] : 0;
-            atom_sum[mol_of_atom[a]] += md_hash64(&t, sizeof(t), 0x9E3779B97F4A7C15ull);
+            atom_sum[m] += LAYOUT_ATOM((uint32_t)a - first[m], t);
         }
         for (size_t b = 0; b < sys->bond.count; ++b) {
             if (!bond_holds_molecule(sys, b)) continue;
             const md_atom_pair_t pair = sys->bond.explicit_pairs[b];
             if ((size_t)pair.idx[0] >= atom_count || (size_t)pair.idx[1] >= atom_count) continue;
-            const md_particle_type_idx_t ta = sys->atom.type_idx ? sys->atom.type_idx[pair.idx[0]] : 0;
-            const md_particle_type_idx_t tb = sys->atom.type_idx ? sys->atom.type_idx[pair.idx[1]] : 0;
-            const uint32_t key = ((uint32_t)MD_MIN(ta, tb) << 16) | (uint32_t)MD_MAX(ta, tb);
-            bond_sum[mol_of_atom[pair.idx[0]]] += md_hash64(&key, sizeof(key), 0xC2B2AE3D27D4EB4Full);
+            const int32_t m = mol_of_atom[pair.idx[0]];
+            if (m < 0) continue;
+            bond_sum[m] += LAYOUT_BOND((uint32_t)pair.idx[0] - first[m], (uint32_t)pair.idx[1] - first[m], (sys->bond.explicit_flags ? sys->bond.explicit_flags[b] : 0));
         }
     }
+    #undef LAYOUT_ATOM
+    #undef LAYOUT_BOND
 
     md_hashmap32_t type_of_key = { .allocator = temp_arena };
     md_array(md_part_idx_t) parts = 0;
@@ -948,10 +955,12 @@ static void infer_molecule_types(md_molecule_data_t* mol, const md_system_t* sys
             }
         }
 
-        // A copy of a molecule of an inferred type, of the same parts, is of its type (its key is the same)
+        // A copy of a molecule of an inferred type, of the same parts and laid out alike, is of its type (its key is the
+        // same; a structure is slot by slot, from a root: the same atoms listed in another order can be one)
         if (type < 0 && mol->structure_idx) {
             const int32_t r = mol->structure_ref[mol->structure_idx[m]];
-            if (r != (int32_t)m && seq_key[r] == seq_key[m] && num_parts[r] == num_parts[m] && (mol->type.flags[mol->type_idx[r]] & MD_MOLECULE_TYPE_FLAG_INFERRED)) {
+            if (r != (int32_t)m && seq_key[r] == seq_key[m] && num_parts[r] == num_parts[m] && atom_sum[r] == atom_sum[m] && bond_sum[r] == bond_sum[m] &&
+                (mol->type.flags[mol->type_idx[r]] & MD_MOLECULE_TYPE_FLAG_INFERRED)) {
                 type = mol->type_idx[r];
             }
         }
