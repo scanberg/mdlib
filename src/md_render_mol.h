@@ -549,6 +549,9 @@ typedef struct md_render_mol_topo_t {
     md_gpu_addr_t lod_range;               /* internal: uint2 per point, its static
                                               points [begin, end)                       */
     md_gpu_addr_t lod_residue;             /* uint32 per point                          */
+    md_gpu_addr_t lod_bond;                /* internal: float per static point, half of each
+                                              of its bonds summed (covalent radii): the
+                                              colours' weights (md_render_mol_lod_colors) */
 
     /* The small molecules, regrouped by md_render_mol_update */
     uint32_t      small_molecule_count;
@@ -790,10 +793,14 @@ bool md_render_mol_points_of(md_render_mol_ctx_t kernels, md_gpu_stream_t stream
 
 /* The level of detail's colours: per point of it (topo->lod_point_count, uint32 RGBA8 at `out`, the caller's) the
    mean of its atoms' colours in atom_color, atom a's at a + atom_base (a template's molecule's: its attr_offset), rgb
-   about in linear light, for md_render_mol_rep_t.lod_color. Again whenever the colours change (a point stands for up
-   to thousands of atoms: one of theirs alone is no one's) */
+   about in linear light, for md_render_mol_rep_t.lod_color. Each atom weighted as weigh_as draws it (spacefill its
+   disc, licorice its sticks' halves and joint, ball and stick its ball and sticks' halves; NULL or another type:
+   alike), so the far colour is the near one's mean. Again whenever the colours change (a point stands for up to
+   thousands of atoms: one of theirs alone is no one's), or weigh_as's type or radii */
+struct md_render_mol_rep_t;
 bool md_render_mol_lod_colors(md_render_mol_ctx_t kernels, md_gpu_stream_t stream, const md_render_mol_topo_t* topo,
-                              const md_render_paged_t* atom_color, uint32_t atom_base, md_gpu_addr_t out);
+                              const md_render_paged_t* atom_color, uint32_t atom_base, const struct md_render_mol_rep_t* weigh_as,
+                              md_gpu_addr_t out);
 
 /* A frame's bonds' points (their lists of atoms' twins, what is drawn), as
    md_render_mol_points_of: the update writes those of the bonds it is given

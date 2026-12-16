@@ -11243,21 +11243,21 @@ UTEST(render, mol_spacefill_lod) {
         md_render_paged_t pc = { .data = f_buf(&fx, ac, (size_t)n * 4) };
         const md_gpu_addr_t LC = md_gpu_malloc(fx.gfx, MD_GPU_MEM_DEVICE, (size_t)h.total * 4).gpu;
         const md_gpu_addr_t LP = md_gpu_malloc(fx.gfx, MD_GPU_MEM_DEVICE, (size_t)h.total * 4).gpu;
-        ASSERT_TRUE(md_render_mol_lod_colors(kernels, fx.gfx, &topo, &pc, 0, LC));
+        ASSERT_TRUE(md_render_mol_lod_colors(kernels, fx.gfx, &topo, &pc, 0, NULL, LC));
         const uint32_t np = (n + 31) / 32;
         uint32_t* pg = malloc((size_t)np * 4);
         for (uint32_t i = 0; i < np; ++i) pg[i] = i;
         md_render_paged_t pp = pc;
         pp.pages = f_buf(&fx, pg, (size_t)np * 4);
         pp.page_shift = 5;
-        ASSERT_TRUE(md_render_mol_lod_colors(kernels, fx.gfx, &topo, &pp, 0, LP));
+        ASSERT_TRUE(md_render_mol_lod_colors(kernels, fx.gfx, &topo, &pp, 0, NULL, LP));
         /* a molecule's past atom_base: the colours one on, the same means */
         uint32_t* as = malloc(((size_t)n + 1) * 4);
         as[0] = 0xFF00FF00u;
         memcpy(as + 1, ac, (size_t)n * 4);
         md_render_paged_t ps = { .data = f_buf(&fx, as, ((size_t)n + 1) * 4) };
         const md_gpu_addr_t LS = md_gpu_malloc(fx.gfx, MD_GPU_MEM_DEVICE, (size_t)h.total * 4).gpu;
-        ASSERT_TRUE(md_render_mol_lod_colors(kernels, fx.gfx, &topo, &ps, 1, LS));
+        ASSERT_TRUE(md_render_mol_lod_colors(kernels, fx.gfx, &topo, &ps, 1, NULL, LS));
         md_gpu_stream_sync(fx.gfx);
         uint32_t* gots = malloc((size_t)h.total * 4);
         ASSERT_TRUE(f_read_buf(&fx, LS, gots, (size_t)h.total * 4));
@@ -11326,7 +11326,7 @@ UTEST(render, mol_spacefill_lod) {
 
         for (uint32_t i = 0; i < n; ++i) ac[i] = 0xFF808080u;
         pc.data = f_buf(&fx, ac, (size_t)n * 4);
-        ASSERT_TRUE(md_render_mol_lod_colors(kernels, fx.gfx, &topo, &pc, 0, LC));
+        ASSERT_TRUE(md_render_mol_lod_colors(kernels, fx.gfx, &topo, &pc, 0, NULL, LC));
         rc.atom_color = pc;
         rc.lod_color  = LC;
         DRAW_LEVEL1(pv, rc, c1);

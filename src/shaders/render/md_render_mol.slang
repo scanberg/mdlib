@@ -196,6 +196,11 @@ struct Args {
     uint  has_local;
     uint  lod_wide_first;       // the level of detail's points from it on: summed a group each (lod_points_wide) into lod_wide
     uint* lod_wide;             // float4 x, w (the radius) and float4 velocity per such point
+    uint* lod_bond;             // lod_colors: per static point, half of each of its bonds summed (A)
+    uint  lod_weigh;            // lod_colors: each atom's weight as what it draws: 0 alike, 1 spacefill, 2 licorice, 3 ball and stick
+    float lod_stick;            // the sticks' radius
+    float lod_ball;             // the balls' scale of the atoms' radii
+    float _lwpad;
 };
 MD_SHADER_ARGS(Args);
 
@@ -1405,8 +1410,23 @@ void lod_points(uint3 tid : SV_DispatchThreadID, uint gi : SV_GroupIndex) {
     }
 }
 
+// A static point's weight in its level of detail point's colour: what the representation draws of its atom, seen
+// from afar (lod_weigh): spacefill its disc (r^2), licorice its half of each bond (2 R a length) and its joint, ball
+// and stick its ball and its sticks' halves; all alike else (and past the static points)
+float lod_weight(Args a, uint p) {
+    if (a.lod_weigh == 0u || p >= a.static_atoms) return 1.0;
+    uint  t  = (a.types[p >> 1u] >> ((p & 1u) * 16u)) & 0xFFFFu;
+    float r  = t < a.type_count ? asfloat(a.type_radius[t]) : 0.0;
+    float lb = asfloat(a.lod_bond[p]);
+    const float PI = 3.14159265;
+    if (a.lod_weigh == 1u) return max(r * r, 1.0e-4);
+    if (a.lod_weigh == 2u) return 2.0 * a.lod_stick * lb + PI * a.lod_stick * a.lod_stick;
+    float rb = max(a.lod_ball * r, a.lod_stick);
+    return PI * rb * rb + 2.0 * a.lod_stick * lb;
+}
+
 // The level of detail's colours (md_render_mol_lod_colors): per point the mean of its static points' atoms'
-// colours (rgb as squares, about linear light; alpha as it is), an RGBA8 at qdst[k], atom a's colour that of a + n
+// colours (rgb as squares, about linear light; alpha as it is) weighted as lod_weight, an RGBA8 at qdst[k], atom a's colour that of a + n
 // (a template's molecule's attribute offset). The colours' array is qsrc,
 // in pages when qpar is given (page_shift mode's bits; md_render_paged_t). Over lod_count points
 [shader("compute")]
@@ -1419,14 +1439,17 @@ void lod_colors(uint3 tid : SV_DispatchThreadID, uint gi : SV_GroupIndex) {
         if (k >= n) continue;
         uint p0 = a.lod_range[2u * k], p1 = a.lod_range[2u * k + 1u];
         float4 s = float4(0.0);
+        float  sw = 0.0;
         for (uint p = p0; p < p1; ++p) {
             uint at = a.atom_order[p] + a.n;
             uint ci = a.qpar != nullptr ? (a.qpar[at >> a.mode] << a.mode) | (at & ((1u << a.mode) - 1u)) : at;
             uint c  = a.qsrc[ci];
             float4 f = float4(float(c & 255u), float((c >> 8) & 255u), float((c >> 16) & 255u), float(c >> 24)) / 255.0;
-            s += float4(f.rgb * f.rgb, f.a);
+            float  w = lod_weight(a, p);
+            s  += w * float4(f.rgb * f.rgb, f.a);
+            sw += w;
         }
-        s /= float(max(p1 - p0, 1u));
+        s /= max(sw, 1.0e-12);
         float4 m = float4(sqrt(s.rgb), s.a);
         uint4  q = uint4(round(saturate(m) * 255.0));
         a.qdst[k] = q.x | (q.y << 8) | (q.z << 16) | (q.w << 24);

@@ -53,7 +53,7 @@ typedef struct topo_layout_t {
     uint64_t backbone_index, backbone_segment, backbone_carbonyl, backbone_chain;
     uint64_t nucleic_index, nucleic_segment, nucleic_face;
     uint64_t derived_offset, derived_member, derived_weight, derived_radius, derived_run_start, derived_run_info, derived_run_hint, derived_template, derived_attr;
-    uint64_t lod_range, lod_residue, lod_cluster_offset[MD_RENDER_MOL_LOD_LEVELS], lod_key[MD_RENDER_MOL_LOD_LEVELS];
+    uint64_t lod_range, lod_residue, lod_bond, lod_cluster_offset[MD_RENDER_MOL_LOD_LEVELS], lod_key[MD_RENDER_MOL_LOD_LEVELS];
     uint64_t ring_points[MD_RENDER_MOL_RING_SIZES], ring_segment[MD_RENDER_MOL_RING_SIZES], stick_points, stick_segment;
     uint64_t rod_points, rod_segment, nucleotide_key;
     uint64_t gap_points, gap_residue;
@@ -2464,6 +2464,7 @@ static bool plan_body(md_render_mol_plan_t* out, const md_system_t* sys, const m
     L.derived_radius      = o; o = align256(o + (uint64_t)n_dent * 4u);
     L.lod_range           = o; o = align256(o + (uint64_t)n_lp * 8u);
     L.lod_residue         = o; o = align256(o + (uint64_t)n_lp * 4u);
+    L.lod_bond            = o; o = align256(o + ((uint64_t)n_res - small_atoms + 1) * 4u);   /* the static points' */
     for (uint32_t j = 0; j < MD_RENDER_MOL_LOD_LEVELS; ++j) {
         L.lod_cluster_offset[j] = o; o = align256(o + ((uint64_t)T->lod_cluster_count[j] + 1u) * 4u);
         L.lod_key[j]            = o; o = align256(o + (j < n_lod ? (uint64_t)(j ? T->lod_keyed[j - 1] : n_res + n_der) * 4u : 0u));
@@ -2483,6 +2484,24 @@ static bool plan_body(md_render_mol_plan_t* out, const md_system_t* sys, const m
     }
     const size_t n_ord = (size_t)n_res - small_atoms;      /* atom_order's points before the derived */
     memcpy(img + L.atom_order, order, n_ord * 4u);
+    {   /* each static point's share of its bonds: half of each, as its covalent radius and its partner's make it
+           (md_render_mol_lod_colors' weights: a stick's colours are its two atoms' halves) */
+        float* acc = md_temp_alloc_zero(scratch, ((size_t)n + 1) * sizeof(float));
+        if (!acc) return false;
+        for (uint32_t j = 0; j < nb; ++j) {
+            if (kept[j] >= sys->bond.count) continue;          /* interactions are not drawn as sticks */
+            const uint32_t ia = BA(j), ib = BB(j);
+            float ra = md_atomic_number_covalent_radius(md_atom_atomic_number(&sys->atom, ia));
+            float rb = md_atomic_number_covalent_radius(md_atom_atomic_number(&sys->atom, ib));
+            if (!(ra > 0.0f)) ra = 0.75f;
+            if (!(rb > 0.0f)) rb = 0.75f;
+            const float half = 0.5f * (ra + rb);
+            acc[ia] += half;
+            acc[ib] += half;
+        }
+        float* lb = (float*)(img + L.lod_bond);
+        for (size_t p = 0; p < n_ord; ++p) lb[p] = acc[order[p]];
+    }
     {   /* the static points' runs of consecutive atoms, by their first atom: atom -> point (atom_point_of) */
         uint32_t* run = (uint32_t*)(img + L.static_runs);
         uint32_t r = 0;
@@ -2727,6 +2746,7 @@ static bool plan_body(md_render_mol_plan_t* out, const md_system_t* sys, const m
     T->derived_radius      = L.derived_radius;
     T->lod_range              = L.lod_range;
     T->lod_residue            = L.lod_residue;
+    T->lod_bond               = L.lod_bond;
     for (uint32_t j = 0; j < MD_RENDER_MOL_LOD_LEVELS; ++j) { T->lod_cluster_offset[j] = L.lod_cluster_offset[j]; T->lod_key[j] = L.lod_key[j]; }
     T->small_tables        = small_mols ? L.small_tables : 0;
     #undef RES
@@ -2796,6 +2816,7 @@ bool md_render_mol_write(md_gpu_stream_t s, md_render_mol_topo_t* out, const md_
     out->derived_radius      = base + plan->layout.derived_radius;
     out->lod_range              = base + plan->layout.lod_range;
     out->lod_residue            = base + plan->layout.lod_residue;
+    out->lod_bond               = base + plan->layout.lod_bond;
     for (uint32_t j = 0; j < MD_RENDER_MOL_LOD_LEVELS; ++j) {
         out->lod_cluster_offset[j] = base + plan->layout.lod_cluster_offset[j];
         out->lod_key[j]            = base + plan->layout.lod_key[j];
@@ -3056,8 +3077,11 @@ typedef struct gpu_mol_args_t {
     float    loc[12];                                               /* md_render_mol_atoms_t.to_local (has_local) */
     uint32_t has_local, lod_wide_first;
     md_gpu_addr_t lod_wide;                                         /* the coarse levels' points, summed (lod_points_wide) */
+    md_gpu_addr_t lod_bond;                                         /* lod_colors: per static point, its bonds' halves summed */
+    uint32_t lod_weigh;                                             /* lod_colors: 0 alike, 1 spacefill, 2 licorice, 3 ball and stick */
+    float    lod_stick, lod_ball, _lwpad;                           /* its stick's radius, ball scale */
 } gpu_mol_args_t;
-_Static_assert(sizeof(gpu_mol_args_t) == 84 * 8 + 74 * 4, "gpu_mol_args_t mirrors Args");
+_Static_assert(sizeof(gpu_mol_args_t) == 85 * 8 + 78 * 4, "gpu_mol_args_t mirrors Args");
 
 /* The bench's probes of the regroup's write (not in the header): what it
    leaves out (see Args.dbg in the shader: the atoms' order, the bonds; never
@@ -3359,7 +3383,8 @@ bool md_render_mol_points_of(md_render_mol_ctx_t r, md_gpu_stream_t s, const md_
 }
 
 bool md_render_mol_lod_colors(md_render_mol_ctx_t r, md_gpu_stream_t s, const md_render_mol_topo_t* topo,
-                              const md_render_paged_t* atom_color, uint32_t atom_base, md_gpu_addr_t out) {
+                              const md_render_paged_t* atom_color, uint32_t atom_base, const md_render_mol_rep_t* weigh_as,
+                              md_gpu_addr_t out) {
     if (!r || !s || !topo || !atom_color || !atom_color->data || !out) return false;
     if (!topo->lod_point_count) return true;
     gpu_mol_args_t a;
@@ -3370,6 +3395,23 @@ bool md_render_mol_lod_colors(md_render_mol_ctx_t r, md_gpu_stream_t s, const md
     a.mode      = atom_color->pages ? atom_color->page_shift : 0u;
     a.qdst      = out;
     a.n         = atom_base;
+    a.lod_bond  = topo->lod_bond;
+    a.lod_weigh = 0u;
+    if (weigh_as && topo->lod_bond) {
+        switch (weigh_as->type) {
+        case MD_RENDER_MOL_REP_SPACEFILL: a.lod_weigh = 1u; break;
+        case MD_RENDER_MOL_REP_LICORICE:
+            a.lod_weigh = 2u;
+            a.lod_stick = weigh_as->params.licorice.radius;
+            break;
+        case MD_RENDER_MOL_REP_BALL_AND_STICK:
+            a.lod_weigh = 3u;
+            a.lod_stick = weigh_as->params.ball_and_stick.stick_radius;
+            a.lod_ball  = weigh_as->params.ball_and_stick.ball_scale;
+            break;
+        default: break;
+        }
+    }
     return launch(s, r->k_lod_colors, groups_for(topo->lod_point_count, 64), &a, NULL, NULL, "lod colors");
 }
 
