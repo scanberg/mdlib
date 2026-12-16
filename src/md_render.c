@@ -2261,7 +2261,7 @@ static bool upload_tables(md_gpu_stream_t s, md_render_view_t v, const md_render
     /* Words (uint) of fate_mem, each part's start a multiple of 4:
        - each instance's root word (fate, age): inst_words
        - cull_roots' slots, 64 a record of cull_copies': their inclusive prefixes of the clusters to test, their
-         instances (slot_cap each)
+         instances, their batches (slot_cap each)
        - the records of phase 2's clusters, a uint4 each (at most one per 64 cluster work items and one per 64 slots)
        - each copy's word, its group's prefix (copy_words each), cull_copies' records (at most one per 64 instances of
          the copies seen and one per 64 copies)
@@ -2271,7 +2271,7 @@ static bool upload_tables(md_gpu_stream_t s, md_render_view_t v, const md_render
     v->copy_rec_cap = (iwork + 63u) / 64u + (copy_work + 63u) / 64u + 2u;
     v->slot_cap     = 64u * v->copy_rec_cap;
     v->root_rec_cap = (uint32_t)((cwork_all + 63u) / 64u + v->copy_rec_cap + 2u);
-    v->copy_off     = v->inst_words + 2u * v->slot_cap + 4u * v->root_rec_cap;
+    v->copy_off     = v->inst_words + 3u * v->slot_cap + 4u * v->root_rec_cap;
     const uint32_t bbox_off_before = v->bbox_off;
     v->bbox_off     = v->copy_off + 2u * v->copy_words + 4u * v->copy_rec_cap;
     v->total_copy_work = copy_work;

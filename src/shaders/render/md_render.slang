@@ -4048,7 +4048,8 @@ uint records_emit(uint gi, uint cc, uint i0, uint* counter, uint4* rec, uint cap
 // root_mem's parts (md_render.c, upload_tables)
 uint*  root_pre(ViewData v)   { return v.root_mem + v.inst_words; }                    // cull_roots' slots' prefixes
 uint*  root_inst(ViewData v)  { return v.root_mem + v.inst_words + v.slot_cap; }       // ... their instances
-uint4* root_rec(ViewData v)   { return (uint4*)(v.root_mem + v.inst_words + 2u * v.slot_cap); }
+uint*  root_slot(ViewData v)  { return v.root_mem + v.inst_words + 2u * v.slot_cap; }  // ... and batches
+uint4* root_rec(ViewData v)   { return (uint4*)(v.root_mem + v.inst_words + 3u * v.slot_cap); }
 uint   copy_words(ViewData v) { return (v.total_copy_work + 4u) & ~3u; }
 uint*  copy_word(ViewData v)  { return v.root_mem + v.copy_off; }                      // per copy: fate, age
 uint*  copy_pre(ViewData v)   { return v.root_mem + v.copy_off + copy_words(v); }
@@ -4457,6 +4458,7 @@ void cull_roots(uint3 tid : SV_DispatchThreadID, uint gi : SV_GroupIndex) {
     uint* words = v.root_mem;
     uint* pre   = root_pre(v);
     uint* sinst = root_inst(v);
+    uint* sslot = root_slot(v);
     uint4* rec  = root_rec(v);
     for (uint i0 = group_start(tid, gi); i0 < n; i0 += grid_threads(n)) {      // uniform over the group
         uint i = i0 + gi;
@@ -4478,10 +4480,10 @@ void cull_roots(uint3 tid : SV_DispatchThreadID, uint gi : SV_GroupIndex) {
             uint pl = (cw - bp->copy_work_offset) * bp->mols_per_copy + (valid ? item - before : 0u);
             i = bp->inst_work_offset + (bp->copy_mode == COPY_GROUPS ? ig_order(v)[bp->mol_work_offset + pl] : pl);   // a group's: the grid's order
         }
-        uint fate = FATE_OUTSIDE, cc = 0u;
+        uint fate = FATE_OUTSIDE, cc = 0u, slot = 0u;
         Culled cu = culled_none();     // counted after, by every lane together
         if (valid) {
-            uint  slot = find_batch_inst_work(a.batches, v.batch_count, i);
+            slot = find_batch_inst_work(a.batches, v.batch_count, i);
             Batch b    = batch_at(a.batches, slot);
             uint  inst = i - b.p->inst_work_offset;
             b = with_inst_set(b, inst);
@@ -4541,6 +4543,7 @@ void cull_roots(uint3 tid : SV_DispatchThreadID, uint gi : SV_GroupIndex) {
         // the group's clusters to test: the seen instances' cluster counts, their prefix and records
         pre[i0 + gi]   = records_emit(gi, cc, i0, L.counters + C_ROOTREC, rec, v.root_rec_cap);   // every slot (its records read 64)
         sinst[i0 + gi] = i;
+        sslot[i0 + gi] = slot;      // (its clusters' threads find their batch here: cull_clusters)
     }
 }
 
@@ -4585,7 +4588,7 @@ void cull_clusters(uint3 tid : SV_DispatchThreadID, uint gi : SV_GroupIndex) {
     for (uint i0 = group_start(tid, gi); i0 < n; i0 += stride) {
         bool valid = i0 + gi < n;
         uint k   = min(i0 + gi, n - 1u);
-        uint i   = k, blk = 0u, sblocks = 0u;
+        uint i   = k, blk = 0u, sblocks = 0u, found = 0u;
         if (from_set) { uint4 se = L.vin[3u * k]; i = se.x; blk = se.y; sblocks = se.z; }
         if (from_rec) {
             // the group's record (uniform: a group starts at a multiple of 64): its 64 instances' prefix, the item's
@@ -4600,13 +4603,15 @@ void cull_clusters(uint3 tid : SV_DispatchThreadID, uint gi : SV_GroupIndex) {
             uint before = lo > 0u ? rr_n[lo - 1u].x : 0u;
             GroupMemoryBarrierWithGroupSync();
             uint iw   = root_inst(v)[j0 + lo];
-            uint sl   = find_batch_inst_work(a.batches, v.batch_count, min(iw, v.total_inst_work - 1u));
+            uint sl   = root_slot(v)[j0 + lo];              // its batch, as cull_roots found it: no search
             BatchData* bp = a.batches + sl;
             uint inst = iw - bp->inst_work_offset;
             i = bp->cluster_work_offset + inst * bp->cluster_count + min(item - before, max(bp->cluster_count, 1u) - 1u);
             if (!valid) i = bp->cluster_work_offset;        // a cluster to read either way
+            valid = valid && bp->cluster_count != 0u;
+            found = sl;
         }
-        uint slot  = find_batch_cluster_work(a.batches, v.batch_count, i);
+        uint slot  = from_rec ? found : find_batch_cluster_work(a.batches, v.batch_count, i);
         Batch b    = batch_at(a.batches, slot);
         uint local = i - b.cluster_work_offset;
         uint inst  = local / max(b.cluster_count, 1u);
