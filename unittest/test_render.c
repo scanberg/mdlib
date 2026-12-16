@@ -916,13 +916,16 @@ static float half_bits_to_float(uint32_t h) {
     return s ? -v : v;
 }
 
-/* A still surface's motion: none. On Metal, whose fast math may round the two projections of a point (now and a
-   frame before) their own ways, a rounding's worth (an M4's: 3e-7 px), far below any a resolve would act on */
+/* A still surface's motion: none, but for the rounding of the two projections of a point (now and a frame before),
+   far below any a resolve would act on. On Metal, whose fast math may round them their own ways, 1e-3 px (an M4's:
+   3e-7 px). Elsewhere a pixel coordinate's rounding: an RTX 3080's were at most 2.9e-6 px in a 192 px raster (where a
+   coordinate's float step is 1.5e-5), and 98 % of its still pixels were not exactly 0. 1e-4 px holds for rasters of
+   up to about 2000 px across, as these tests' are */
 static bool motion_still(double mx, double my) {
 #if MD_GPU_BACKEND_METAL
     return fabs(mx) < 1e-3 && fabs(my) < 1e-3;
 #else
-    return mx == 0.0 && my == 0.0;
+    return fabs(mx) < 1e-4 && fabs(my) < 1e-4;
 #endif
 }
 
@@ -2910,15 +2913,15 @@ UTEST(render, triangles_match_their_mesh) {
             const double zv = -c.n / dp[i], tp = zv / r.d[2];
             const double dz = fabs(tp - t) * fabs(r.d[2]);
             double tol = 1e-5 * -zv;                                   /* far more than a float depth's step there */
-#if MD_GPU_BACKEND_METAL
-            /* and on Metal, whose raster snaps the corners to its sub-pixel grid (taken as a 256th of a pixel; an
-               M4's depths were the plane's a thousandth of a pixel away), the plane's depth over that step */
+            /* and, as every raster snaps the corners to its sub-pixel grid (a 256th of a pixel: Vulkan's
+               subPixelPrecisionBits, 8 on an RTX 3080 and a UHD 770, and taken as the same on Metal), the plane's
+               depth over that step. Without it an RTX 3080 failed 726 pixels, the worst 12 times the 1e-5 alone,
+               at the depth of the plane 0.003 px away; an M4's were a thousandth of a pixel away */
             {
                 const double zx = tri_ref_plane_depth(q, pixel_ray(&c, W, H, x + 1.0, y + 0.5)) - tri_ref_plane_depth(q, pixel_ray(&c, W, H, x, y + 0.5));
                 const double zy = tri_ref_plane_depth(q, pixel_ray(&c, W, H, x + 0.5, y + 1.0)) - tri_ref_plane_depth(q, pixel_ray(&c, W, H, x + 0.5, y));
                 tol += fmax(fabs(zx), fabs(zy)) / 256.0;
             }
-#endif
             worst_depth = fmax(worst_depth, dz / tol);
             if (dz > tol) { bad++; if (bad < 8) printf("    pixel (%u, %u): depth %.6f against %.6f\n", x, y, -zv, t * -r.d[2]); continue; }
             /* the normal: by the weights (smooth) or the plane's, facing the eye */
@@ -3022,7 +3025,7 @@ UTEST(render, triangles_match_their_mesh) {
         uint32_t* mo = malloc(W * H * 4);
         ASSERT_TRUE(f_read(&fx, tg.motion, mo, W * H * 4) && f_read(&fx, tg.id, id, W * H * 8));
         int moved = 0, still = 0, mbad = 0;
-        double mworst = 0;
+        double mworst = 0, still_most = 0;
         for (uint32_t y = 0; y < H; ++y) {
             for (uint32_t x = 0; x < W; ++x) {
                 const uint32_t i = y * W + x;
@@ -3032,7 +3035,7 @@ UTEST(render, triangles_match_their_mesh) {
                 int k = tri_ref_cast(ref, nref, r, &t, w);
                 if (k < 0 || (id[2 * i + 1] >> 20) - 1u != ref[k].slot || id[2 * i] != ref[k].linear) continue;
                 const double mx = half_bits_to_float(mo[i] & 0xFFFFu), my = half_bits_to_float(mo[i] >> 16);
-                if (ref[k].slot != 3) { still += motion_still(mx, my); continue; }
+                if (ref[k].slot != 3) { still += motion_still(mx, my); still_most = fmax(still_most, fmax(fabs(mx), fabs(my))); continue; }
                 /* the hit point, the field there (the batch's transform: a move up by 3.4) */
                 double P[3] = { r.o[0] + r.d[0] * t, r.o[1] + r.d[1] * t, r.o[2] + r.d[2] * t };
                 double d[3] = { P[0] - cc[0], P[1] - 3.4 - cc[1], P[2] - cc[2] };
@@ -3046,7 +3049,7 @@ UTEST(render, triangles_match_their_mesh) {
                 moved++;
             }
         }
-        printf("    motion: %d pixels moving, at most %.4f px off; %d still\n", moved, mworst, still);
+        printf("    motion: %d pixels moving, at most %.4f px off; %d still, at most %.2g px\n", moved, mworst, still, still_most);
         EXPECT_EQ(0, mbad);
         EXPECT_GT(moved, 100);
         EXPECT_GT(still, 1000);
@@ -8922,7 +8925,10 @@ UTEST(render, copies_as_expanded) {
             jitter_k(&f[m], k);
             ASSERT_TRUE(md_render_view_draw(fx.gfx, vw[m], &f[m], NULL));
         }
-        bad_id += compare_views(&fx, vw[0], vw[1], W, H, &covered) != 0;
+        /* the ids equal; the depths within a few float steps: the copies' transforms composed on the GPU and the
+           expanded ones on the CPU (mat_mul_cm) round apart. An RTX 3080's differed in up to 165 pixels a raster, at
+           most 9.7e-7 of the depth (14 float steps, the moving copies' rasters); 4e-6 is four times that */
+        bad_id += compare_views_tol(&fx, vw[0], vw[1], W, H, &covered, false, 4e-6) != 0;
         ASSERT_TRUE(f_read(&fx, md_render_view_targets(vw[0]).color, ca, W * H * 4) && f_read(&fx, md_render_view_targets(vw[1]).color, cb, W * H * 4));
         bad_col += memcmp(ca, cb, W * H * 4) != 0;
         ASSERT_TRUE(f_read(&fx, md_render_view_targets(vw[0]).motion, ma, W * H * 4) && f_read(&fx, md_render_view_targets(vw[1]).motion, mb, W * H * 4));
