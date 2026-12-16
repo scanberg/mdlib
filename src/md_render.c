@@ -1922,18 +1922,18 @@ static void fill_batch(gpu_batch_t* g, const md_render_batch_t* b, uint32_t n_in
 
 /* The previous transforms of batch i, as kept (xform_mats): those of the batch
    with its key at the last raster, when it had as many instances and copies;
-   otherwise NULL, its current ones. */
+   otherwise NULL, its current ones. Batch i of the frame is looked for at i
+   first: the batches mostly come in the same order (else, with thousands of
+   them, a search each was quadratic). */
 static const float* prev_transforms(const md_render_view_t v, const md_render_frame_t* prev_frame_scalars,
                                     const md_render_batch_t* prev_batches, const float* prev_xforms,
-                                    const uint32_t* prev_offset, const md_render_batch_t* b) {
+                                    const uint32_t* prev_offset, const md_render_batch_t* b, uint32_t i) {
     if (!prev_frame_scalars) return NULL;
-    for (uint32_t j = 0; j < prev_frame_scalars->batch_count; ++j) {
-        if (prev_batches[j].key == b->key) {
-            const uint32_t n = v->xform_n[j];
-            return n == xform_mats(b) && prev_batches[j].copy_count == copy_n(b) ? prev_xforms + prev_offset[j] : NULL;
-        }
-    }
-    return NULL;
+    const uint32_t n_prev = prev_frame_scalars->batch_count;
+    uint32_t j = i < n_prev && prev_batches[i].key == b->key ? i : UINT32_MAX;
+    for (uint32_t k = 0; k < n_prev && j == UINT32_MAX; ++k) if (prev_batches[k].key == b->key) j = k;
+    if (j == UINT32_MAX) return NULL;
+    return v->xform_n[j] == xform_mats(b) && prev_batches[j].copy_count == copy_n(b) ? prev_xforms + prev_offset[j] : NULL;
 }
 
 /* Whether a surface can have moved since the last raster, so the motion of
@@ -1954,7 +1954,7 @@ static bool surfaces_moved(const md_render_view_t v, const md_render_frame_t* f)
     uint32_t* owner = md_alloc(a, (f->batch_count + 1) * sizeof(uint32_t));
     bool moved = !prv || !owner;
     if (!moved) {
-        for (uint32_t i = 0; i < f->batch_count; ++i) prv[i] = prev_transforms(v, &v->last, v->batches, v->xforms, v->xform_offset, &f->batches[i]);
+        for (uint32_t i = 0; i < f->batch_count; ++i) prv[i] = prev_transforms(v, &v->last, v->batches, v->xforms, v->xform_offset, &f->batches[i], i);
         moved = !share_transforms(a, owner, f, prv);
         for (uint32_t i = 0; i < f->batch_count && !moved; ++i) {
             if (owner[i] != i) continue;
@@ -2015,7 +2015,11 @@ static bool joints_resolve(md_gpu_stream_t s, md_render_view_t v, const md_rende
         const md_render_capsule_style_t* cs = &b->style.capsules;
         if (cs->dash_length > 0.0f || cs->offset != 0.0f || cs->flat || cs->tapered || cs->radius_px > 0.0f ||
             cs->radius_scale || b->fade.mode || v->table[i].opacity < 1.0f) continue;
-        for (uint32_t j = 0; j < f->batch_count; ++j) {
+        /* its spheres' batch by its key, looked for outward from it: emitted beside it (else, with thousands of
+           batches, a search each was quadratic) */
+        for (uint32_t d = 1; d < 2u * f->batch_count; ++d) {
+            const uint32_t j = (d & 1u) ? i - (d + 1u) / 2u : i + d / 2u;     /* i - 1, i + 1, i - 2, ... (wrapping past 0: skipped) */
+            if (j >= f->batch_count) continue;
             const md_render_batch_t* a = &f->batches[j];
             if (a->key != cs->joint_key || a->kind != MD_RENDER_SPHERES) continue;
             if (a->index || a->points.position != b->points.position || a->style.spheres.radius_scale != 0.0f ||
@@ -2193,7 +2197,7 @@ static bool upload_tables(md_gpu_stream_t s, md_render_view_t v, const md_render
         uint32_t* off   = md_alloc(a, (f->batch_count + 1) * sizeof(uint32_t));
         bool ok = prv && owner && off;
         if (ok) {
-            for (uint32_t i = 0; i < f->batch_count; ++i) prv[i] = prev_transforms(v, pf, v->batches, v->xforms, v->xform_offset, &f->batches[i]);
+            for (uint32_t i = 0; i < f->batch_count; ++i) prv[i] = prev_transforms(v, pf, v->batches, v->xforms, v->xform_offset, &f->batches[i], i);
             ok = share_transforms(a, owner, f, prv);
         }
         uint32_t floats = 0;
