@@ -1335,9 +1335,10 @@ void iso_scan(uint3 gid : SV_GroupID, uint tid : SV_GroupIndex) {
     }
 }
 
-// One function, four points per thread: 64 threads take 256 consecutive points of the list (four
-// consecutive per thread), so a shell's staged data, primitives and coefficients are read once for
-// four points, as the volume path's kernel shares them over the voxels of a thread.
+// One function (an orbital, w a, or a density of one function, w a a), four points per thread: 64
+// threads take 256 consecutive points of the list (four consecutive per thread), so a shell's staged
+// data, primitives and coefficients are read once for four points, as the volume path's kernel shares
+// them over the voxels of a thread.
 #define L4_GROUP 64
 #define L4_VPT   4
 groupshared float4 l_lohi[2 * 32];       // per wave: the points' box
@@ -1430,8 +1431,14 @@ void iso_corners_list_f1v4(uint3 gid : SV_GroupID, uint tid : SV_GroupIndex) {
         uint s = a.brick_slot[b[v]];
         for (uint f = 0u; f < a.num_fields; ++f) {
             if (((fbits >> (2u * f)) & 1u) == 0u) continue;
-            IsoTerm tm = a.terms[a.fields[f].term_off];
-            a.corners[s * 125u + pt[v]] = tm.w * acc[v];
+            // the field's terms over the one function: an orbital's w a, a density's w a a
+            IsoField fd = a.fields[f];
+            float x = 0.0;
+            for (uint t = 0u; t < fd.term_count; ++t) {
+                IsoTerm tm = a.terms[fd.term_off + t];
+                x += tm.b == INVALID ? tm.w * acc[v] : tm.w * acc[v] * acc[v];
+            }
+            a.corners[s * 125u + pt[v]] = x;
             s++;
         }
     }

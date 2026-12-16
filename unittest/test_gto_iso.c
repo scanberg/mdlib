@@ -6113,4 +6113,137 @@ UTEST(gto_iso_gpu_lib, large_density) {
     qm_test_free(&t);
 }
 
+// md_render_bench's surface: atoms as s Gaussians exp(-0.2 r^2), psi = sum of them, the orbital at 0.3 and the density
+// psi^2 at 0.09, the same surface (psi > 0 everywhere); and a density of two orbitals (the first atoms', the others'),
+// through the tiled GEMM and in the D form. Each as the GPU extracts it against the CPU cache: the crossing cells of the
+// double precision lattice outside the GPU's bricks, the corners where both have them, the open edges. The density of
+// one function had its corners written as psi (iso_corners_list_f1v4 took every set of one function for an orbital):
+// a larger surface than its octree's bricks, cut open at their faces. GTO_ISO_SYN_ATOMS=n (1..5): the first n atoms.
+UTEST(gto_iso_gpu_lib, synthetic_density_matches_orbital) {
+    iso_gpu_t g;
+    if (!iso_gpu_init(&g)) { iso_gpu_free(&g); UTEST_SKIP(iso_gpu_no_device()); }
+    md_gto_iso_gpu_initialize(g.dev);
+    static const float ang[5][3] = { { 19.373f, 0.578f, -1.569f }, { 17.875f, 0.455f, -1.594f }, { 17.279f, 0.489f, -0.200f },
+                                     { 16.155f, 0.950f, -0.005f }, { 18.043f, 0.000f,  0.774f } };
+    uint32_t n = 5;
+    if (getenv("GTO_ISO_SYN_ATOMS")) { const int e = atoi(getenv("GTO_ISO_SYN_ATOMS")); if (e >= 1 && e <= 5) n = (uint32_t)e; }
+    float xyz[15], alpha[5], coeff[5];
+    double c[5];
+    md_gto_shell_t sh[5];
+    for (uint32_t i = 0; i < n; ++i) {
+        for (int k = 0; k < 3; ++k) xyz[3 * i + k] = (float)(ang[i][k] / 0.529177210903);
+        sh[i] = (md_gto_shell_t){ i, i, 1, 0 };
+        alpha[i] = 0.2f; coeff[i] = 1.0f; c[i] = 1.0;
+    }
+    const md_gto_basis_t basis = { n, n, sh, alpha, coeff };
+    const double h = 0.2, one = 1.0, two[2] = { 1.0, 1.0 };
+    double rows[10] = { 0 };       // the first (n + 1) / 2 atoms' orbital, the others'
+    for (uint32_t i = 0; i < n; ++i) rows[(i < (n + 1) / 2 ? 0 : n) + i] = 1.0;
+    static const char* names[4] = { "orbital", "density of one function", "density of two (GEMM)", "density of two (D form)" };
+    md_gto_iso_gpu_switches_t sw0;
+    md_gto_iso_gpu_switches(&sw0);
+    for (int kind = 0; kind < 4; ++kind) {
+        const double iso = kind ? 0.09 : 0.3;
+        md_gto_iso_field_t* field = kind == 0 ? md_gto_iso_field_create(&basis, xyz, 0, c, md_get_heap_allocator())
+                                  : kind == 1 ? md_gto_iso_field_create_products(&basis, xyz, 0, c, NULL, &one, 1, md_get_heap_allocator())
+                                              : md_gto_iso_field_create_products(&basis, xyz, 0, rows, NULL, two, 2, md_get_heap_allocator());
+        ASSERT_TRUE(field != NULL);
+        md_gto_iso_cache_t* cache = md_gto_iso_cache_create(field, &(md_gto_iso_cache_desc_t){ .cell_size = h, .iso_min = iso }, md_get_heap_allocator());
+        ASSERT_TRUE(cache != NULL);
+        md_gto_iso_mesh_t cm;
+        ASSERT_TRUE(md_gto_iso_mesh_extract(&cm, cache, &(md_gto_iso_mesh_desc_t){ .iso = iso, .project_iterations = 8, .relax_iterations = 3 }, md_get_heap_allocator()));
+
+        const md_gto_iso_field_t* fl[1] = { field };
+        md_gto_iso_gpu_set_t* set = md_gto_iso_gpu_set_create(g.s, &basis, xyz, 0, fl, 1, md_get_heap_allocator());
+        ASSERT_TRUE(set != NULL);
+        md_gto_iso_gpu_desc_t gd = { .cell_size = h, .project_iterations = 8, .relax_iterations = 3 };
+        gd.iso[0] = iso;
+        gd.sheets[0] = MD_GTO_ISO_SHEET_POSITIVE;
+        isog_debug_t dbg = { 0 };
+        isog_debug = &dbg;
+        md_gto_iso_gpu_switches_t sw = sw0;
+        sw.dform = kind == 3;
+        md_gto_iso_gpu_switches_set(&sw);
+        static md_gto_iso_gpu_profile_t prof;
+        memset(&prof, 0, sizeof(prof));
+        md_gto_iso_gpu_profile_set(&prof);
+        md_gto_iso_gpu_mesh_t gm;
+        const bool extracted = md_gto_iso_gpu_extract(g.s, set, &gd, &gm);
+        md_gto_iso_gpu_profile_set(NULL);
+        md_gto_iso_gpu_switches_set(&sw0);
+        isog_debug = NULL;
+        ASSERT_TRUE(extracted);
+        static char steps[16384];
+        md_gto_iso_gpu_profile_print(&prof, steps, sizeof(steps));
+        const char* want = kind <= 1 ? "corners (list f1 x4)" : kind == 2 ? "corners (gemm f16)" : "corners (dform)";
+        const bool ran = strstr(steps, want) != NULL;
+        if (!ran) printf("     expected '%s' among the steps:\n%s\n", want, steps);
+        EXPECT_TRUE(ran);
+        EXPECT_NEAR(dbg.origin[0], cache->origin[0], 1e-9);
+        EXPECT_EQ(dbg.brick_level, cache->brick_levels);
+
+        iso_map_t gmap;
+        iso_map_init(&gmap, dbg.num_bricks + 1);
+        uint32_t gpu_bricks = 0;
+        for (uint32_t b = 0; b < dbg.num_bricks; ++b) {
+            if (dbg.bricks[4 * b + 3] == 0) continue;
+            iso_map_put(&gmap, iso_key3((int)dbg.bricks[4 * b], (int)dbg.bricks[4 * b + 1], (int)dbg.bricks[4 * b + 2]), b);
+            gpu_bricks++;
+        }
+        long crossing = 0, missed = 0, compared = 0, sign_flips = 0, bad = 0;
+        double max_err = 0.0, max_val = 0.0;
+        const iso_brick_store_t* st = &cache->store;
+        iso_lattice_t lat = { .f = &field->f, .h = h, .store = st };
+        memcpy(lat.origin, cache->origin, sizeof(lat.origin));
+        for (uint32_t b = 0; b < st->num_bricks; ++b) {
+            const int32_t* bc = st->coord + 4 * b;
+            uint32_t gb;
+            const bool have = iso_map_get(&gmap, iso_key3(bc[0], bc[1], bc[2]), &gb);
+            for (int cell = 0; cell < 64; ++cell) {
+                const int x = bc[0] * 4 + (cell & 3), y = bc[1] * 4 + ((cell >> 2) & 3), z = bc[2] * 4 + (cell >> 4);
+                int pos = 0;
+                for (int k = 0; k < 8; ++k) pos += iso_lattice_corner(&lat, x + (k & 1), y + ((k >> 1) & 1), z + ((k >> 2) & 1)) - iso > 0.0;
+                if (pos == 0 || pos == 8) continue;
+                crossing++;
+                if (!have || !(dbg.bricks[4 * gb + 3] & 1u)) missed++;
+            }
+            if (!have) continue;
+            for (int k = 0; k < 125; ++k) {
+                const float cv = st->corner[125 * (size_t)b + k];
+                if (cv != cv) continue;
+                const float gv = dbg.corners[125 * (size_t)dbg.slots[gb] + k];
+                compared++;
+                const double e = fabs((double)gv - cv);
+                if (e > 1.0e-5 * fmax(fabs(cv), 1.0)) {
+                    if (bad < 8) printf("     brick (%d %d %d) corner %d (%d %d %d): GPU %.7g CPU %.7g\n", bc[0], bc[1], bc[2], k, k % 5, (k / 5) % 5, k / 25, gv, cv);
+                    bad++;
+                }
+                max_err = fmax(max_err, e);
+                max_val = fmax(max_val, fabs(cv));
+                sign_flips += (cv - iso > 0.0) != (gv - iso > 0.0);
+            }
+        }
+        iso_map_free(&gmap);
+        md_gto_iso_mesh_t hm;
+        ASSERT_TRUE(md_gto_iso_gpu_mesh_read(g.s, &gm, 0, &hm, md_get_heap_allocator()));
+        printf("  %s, %u atoms, iso %.2f: bricks GPU %u CPU %u | crossing cells %ld, missed by GPU %ld | corners %ld: max |gpu-cpu| %.1e "
+               "(max |f| %.1e), %ld off, sign flips %ld | open edges %u | vertices GPU %u CPU %u, triangles GPU %u CPU %u\n",
+               names[kind], n, iso, gpu_bricks, st->num_bricks, crossing, missed, compared, max_err, max_val, bad, sign_flips,
+               gm.open_edges, hm.sheet_vertex_count[0], cm.sheet_vertex_count[0], hm.sheet_index_count[0] / 3, cm.sheet_index_count[0] / 3);
+        EXPECT_EQ(missed, 0);
+        EXPECT_EQ(bad, 0);
+        EXPECT_EQ(gm.open_edges, 0u);
+        md_gto_iso_mesh_free(&hm);
+        md_gto_iso_gpu_mesh_free(g.s, &gm);
+        md_gto_iso_gpu_set_destroy(g.s, set);
+        free(dbg.bricks); free(dbg.slots); free(dbg.corners);
+        md_gto_iso_mesh_free(&cm);
+        md_gto_iso_cache_destroy(cache);
+        md_gto_iso_field_destroy(field);
+    }
+    md_gto_iso_gpu_shutdown();
+    iso_gpu_free(&g);
+}
+
+
 #endif // MD_ENABLE_GPU
