@@ -31,6 +31,7 @@ set (SRC_FILES
     test_interaction.c
     test_water.c
     test_nonbonded.c
+    test_mesh_lod.c
     test_infer_atomic_number.c
     test_str.c
     test_hash.c

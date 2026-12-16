@@ -551,6 +551,17 @@ typedef struct md_render_polygon_style_t {
 typedef struct md_render_triangle_style_t {
     md_gpu_addr_t normal;          /* float3 per point, unit; 0: each triangle's own   */
     uint32_t      normal_stride;   /* multiple of 4; 0: 12 (16: float4 normals)       */
+
+    /* The mesh at every level of detail at once (core/md_mesh_lod.h): `index`,
+       `count` and `cluster_offset` then md_mesh_lod_build's, of all levels,
+       and this its cuts, one per cluster (cluster_count of them). Every raster
+       draws of each place the one level whose error is no more than lod_px
+       pixels where the next coarser one's is more, chosen a cluster at a time
+       on the GPU and without cracks between levels. The points are the mesh's
+       own: colours, values, marks and picks are as without. The other levels'
+       triangles count as faded (md_render_stats_t). 0: the mesh as it is. */
+    md_gpu_addr_t lod;             /* md_mesh_lod_cut_t [cluster_count]               */
+    float         lod_px;          /* 0: 1                                            */
 } md_render_triangle_style_t;
 
 /* ---- Colour: only appearance; a change of it costs a resolve, not a raster */

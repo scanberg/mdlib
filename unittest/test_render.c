@@ -1,6 +1,8 @@
 #include "utest.h"
 
 #include <md_render.h>
+#include <core/md_mesh_lod.h>
+#include "test_mesh.h"
 #include <md_render_mol.h>
 #include <md_render_debug.h>
 #include <md_compose.h>
@@ -549,6 +551,7 @@ UTEST(render, capsules_periodic_halves) {
 /* ---- Splines ------------------------------------------------------------------- */
 
 static int compare_views(fix_t* fx, md_render_view_t a, md_render_view_t b, uint32_t W, uint32_t H, int* covered);
+static bool raster_stats(fix_t* fx, md_render_view_t v, const md_render_frame_t* f, md_render_stats_t* st);
 
 /* Distance from p to the rectangle x in [x0, x1], y in [yc - a, yc + a], z 0 */
 static double rect_dist(const double p[3], double x0, double x1, double yc, double a) {
@@ -3191,6 +3194,163 @@ UTEST(render, triangles_coloured_by_values) {
         EXPECT_FALSE(md_render_view_draw(fx.gfx, fx.view, &fr, NULL));
     }
     free(cl); free(id);
+    f_close(&fx);
+}
+
+/* ---- Levels of detail (md_mesh_lod) ------------------------------------------------ */
+
+/* The bumpy torus of test_mesh.h as the mesh and as its levels of detail, turned, twice its size, its values through a
+   map: b[0] the mesh, b[1] the levels */
+typedef struct { test_mesh_t m; md_mesh_lod_t l; float xf[16]; uint32_t map[3]; md_render_batch_t b[2]; } lod_scene_t;
+
+static bool lod_scene(fix_t* fx, lod_scene_t* s, uint32_t nu, uint32_t nv) {
+    s->m = test_mesh_make(nu, nv);
+    if (!md_mesh_lod_build(&s->l, &(md_mesh_lod_desc_t){ .position = s->m.pos, .vertex_count = s->m.nv, .index = s->m.idx, .index_count = s->m.ni,
+                                                         .normal = s->m.nrm, .value = s->m.val, .value_beg = -1.0f, .value_end = 1.0f }, md_get_heap_allocator())) return false;
+    const double a = 0.9, ca = cos(a), sa = sin(a);
+    memset(s->xf, 0, sizeof(s->xf));
+    s->xf[0] = 2.0f; s->xf[5] = (float)(2 * ca); s->xf[6] = (float)(2 * sa); s->xf[9] = (float)(-2 * sa); s->xf[10] = (float)(2 * ca); s->xf[15] = 1.0f;
+    s->map[0] = 0xFF2040E0u; s->map[1] = 0xFFF0F0F0u; s->map[2] = 0xFFE04020u;
+    md_render_batch_t b;
+    memset(&b, 0, sizeof(b));
+    b.key = 70; b.kind = MD_RENDER_TRIANGLES; b.count = s->m.ni / 3;
+    b.points.count = s->m.nv;
+    b.points.position = f_buf(fx, s->m.pos, (size_t)s->m.nv * 12);
+    b.style.triangles.normal = f_buf(fx, s->m.nrm, (size_t)s->m.nv * 12);
+    b.color.mode = MD_RENDER_COLOR_VALUES;
+    b.color.values.value = f_buf(fx, s->m.val, (size_t)s->m.nv * 4);
+    b.color.values.map = f_buf(fx, s->map, sizeof(s->map));
+    b.color.values.map_count = 3;
+    b.color.values.range[0] = -1.0f; b.color.values.range[1] = 1.0f;
+    b.transform = s->xf; b.transform_count = 1;
+    s->b[0] = b;
+    s->b[0].index = f_buf(fx, s->m.idx, (size_t)s->m.ni * 4);
+    s->b[1] = b;
+    s->b[1].count          = s->l.triangle_count;
+    s->b[1].index          = f_buf(fx, s->l.index, (size_t)s->l.triangle_count * 12);
+    s->b[1].cluster_offset = f_buf(fx, s->l.cluster_offset, ((size_t)s->l.cluster_count + 1) * 4);
+    s->b[1].cluster_count  = s->l.cluster_count;
+    s->b[1].style.triangles.lod = f_buf(fx, s->l.cut, s->l.cluster_count * sizeof(md_mesh_lod_cut_t));
+    return true;
+}
+
+static void lod_scene_free(lod_scene_t* s) { test_mesh_free(&s->m); md_mesh_lod_free(&s->l); }
+
+/* Drawn at a pixel of error, the levels against the mesh itself, near to far: the same surface (its outline within a
+   pixel or two, no hole), its depth and its colours all but the same, of ever fewer triangles; the cut the CPU's */
+UTEST(render, mesh_lod_matches_its_mesh) {
+    fix_t fx;
+    if (!f_open(&fx)) UTEST_SKIP(f_skip_reason());
+    const uint32_t W = 480, H = 360, N = W * H;
+    cam_t c = { .tan_half = 0.4f, .aspect = (float)W / H, .n = 0.1f };
+    lod_scene_t s;
+    ASSERT_TRUE(lod_scene(&fx, &s, 256, 128));
+    uint32_t *id[2], *cl[2]; float* d[2];
+    for (int k = 0; k < 2; ++k) { id[k] = malloc(N * 8); cl[k] = malloc(N * 4); d[k] = malloc(N * 4); }
+    const double dist[4] = { 9.0, 18.0, 40.0, 110.0 };
+    uint32_t last = UINT32_MAX;
+    for (int q = 0; q < 4; ++q) {
+        md_render_camera_t cam = make_camera(&c);
+        cam.view[12] = (float)(0.02 * dist[q]); cam.view[14] = (float)-dist[q];
+        md_render_stats_t st[2];
+        for (int k = 0; k < 2; ++k) {
+            md_render_view_t v = md_render_view_create(fx.r, k ? "levels" : "mesh");
+            md_render_frame_t f = frame_of(W, H, cam, &s.b[k], 1);
+            ASSERT_TRUE(raster_stats(&fx, v, &f, &st[k]));
+            f.redraw = true;
+            ASSERT_TRUE(raster_stats(&fx, v, &f, &st[k]));          /* phase 1 from the first's set */
+            md_render_targets_t tg = md_render_view_targets(v);
+            ASSERT_TRUE(f_read(&fx, tg.id, id[k], N * 8) && f_read(&fx, tg.color, cl[k], N * 4) && f_read(&fx, tg.depth, d[k], N * 4));
+            EXPECT_EQ(st[k].elements, (uint64_t)st[k].hidden + st[k].outside + st[k].faded + st[k].occluded + st[k].hardware[0] + st[k].hardware[1]);
+            EXPECT_EQ(st[k].dropped, 0u);
+            md_render_view_destroy(fx.gfx, v);
+        }
+        /* the levels the CPU's cut takes: what is not faded */
+        double p[3] = { -cam.view[12], 0, dist[q] }, e[3] = { p[0] / 2, 0, 0 };
+        e[1] = (s.xf[5] * p[1] + s.xf[6] * p[2]) / 4; e[2] = (s.xf[9] * p[1] + s.xf[10] * p[2]) / 4;
+        md_mesh_lod_view_t mv = { .eye = { (float)e[0], (float)e[1], (float)e[2] }, .scale = (float)(H / (2 * 0.4)), .znear = 1.0e-6f };
+        uint32_t cut = 0;
+        for (uint32_t i = 0; i < s.l.cluster_count; ++i) if (md_mesh_lod_in_cut(&s.l.cut[i], &mv, 1.0f)) cut += s.l.cluster_offset[i + 1] - s.l.cluster_offset[i];
+
+        uint32_t both = 0, one = 0, far_edge = 0, n_off = 0;
+        double dsum = 0, csum = 0, cmax = 0, gsum = 0;
+        for (uint32_t y = 2; y + 2 < H; ++y) for (uint32_t x = 2; x + 2 < W; ++x) {
+            const uint32_t i = y * W + x;
+            const bool a0 = id[0][2 * i + 1] != 0, a1 = id[1][2 * i + 1] != 0;
+            if (a0 != a1) {
+                /* only by the outline: within two pixels, the mesh has both */
+                one++;
+                bool mixed = false;
+                for (int dy = -2; dy <= 2; ++dy) for (int dx = -2; dx <= 2; ++dx) mixed |= (id[0][2 * ((y + dy) * W + x + dx) + 1] != 0) != a0;
+                far_edge += !mixed;
+                continue;
+            }
+            if (!a0) continue;
+            both++;
+            const double z0 = 0.1 / d[0][i], z1 = 0.1 / d[1][i];        /* infinite far plane: depth n / z */
+            if (fabs(z1 / z0 - 1) > 0.01) { n_off++; continue; }       /* a fold's edge moved by a pixel */
+            dsum += fabs(z1 - z0);
+            double ce = 0;
+            for (int ch = 0; ch < 3; ++ch) ce = fmax(ce, fabs((double)((cl[0][i] >> (8 * ch)) & 0xFF) - ((cl[1][i] >> (8 * ch)) & 0xFF)));
+            csum += ce; cmax = fmax(cmax, ce);
+            /* what the mesh itself changes by over a pixel: how far off an error of one may be */
+            double ge = 0;
+            if (id[0][2 * (i + 1) + 1] != 0)
+                for (int ch = 0; ch < 3; ++ch) ge = fmax(ge, fabs((double)((cl[0][i] >> (8 * ch)) & 0xFF) - ((cl[0][i + 1] >> (8 * ch)) & 0xFF)));
+            gsum += ge;
+        }
+        const uint32_t drawn = st[1].hardware[0] + st[1].hardware[1];
+        printf("    at %5.1f: %u of %u triangles in the cut, %u drawn (the mesh %u); %u pixels, %u on one alone (%u away from the outline), %u at folds; depth %.2e off, colour %.2f (at most %.0f; the mesh's own over a pixel %.2f)\n",
+               dist[q], cut, s.m.ni / 3, drawn, st[0].hardware[0] + st[0].hardware[1], both, one, far_edge, n_off, dsum / both, csum / both, cmax, gsum / both);
+        EXPECT_EQ(s.l.triangle_count - st[1].faded, cut);
+        EXPECT_EQ(far_edge, 0u);
+        EXPECT_GT(both, 400u);
+        EXPECT_LT(one, 20u + both / 10);
+        EXPECT_LT(n_off, 10u + both / 25);
+        EXPECT_LT(csum / both, 0.5 + 0.75 * gsum / both);
+        EXPECT_LT(drawn, last);
+        last = drawn;
+    }
+    for (int k = 0; k < 2; ++k) { free(id[k]); free(cl[k]); free(d[k]); }
+    lod_scene_free(&s);
+    f_close(&fx);
+}
+
+/* Moving through the levels, the visible set and both phases draw what no culling draws: a cluster leaves the cut and
+   enters it from raster to raster, its parts and what replaces them each in the set or not. Refused: levels without
+   their clusters */
+UTEST(render, mesh_lod_culling_changes_nothing) {
+    fix_t fx;
+    if (!f_open(&fx)) UTEST_SKIP(f_skip_reason());
+    const uint32_t W = 320, H = 240;
+    cam_t c = { .tan_half = 0.4f, .aspect = (float)W / H, .n = 0.1f };
+    lod_scene_t s;
+    ASSERT_TRUE(lod_scene(&fx, &s, 192, 96));
+    md_render_view_t ref = md_render_view_create(fx.r, "no culling");
+    md_render_debug_view(ref, MD_RENDER_DEBUG_NO_OCCLUSION | MD_RENDER_DEBUG_NO_COMPUTE_RASTER, 0.0f);
+    uint32_t occl = 0;
+    for (int k = 0; k < 10; ++k) {
+        md_render_camera_t cam = make_camera(&c);
+        const double a = 0.25 * k, dist = 6.0 * pow(1.25, k);
+        cam.view[0] = (float)cos(a); cam.view[2] = (float)-sin(a); cam.view[8] = (float)sin(a); cam.view[10] = (float)cos(a);
+        cam.view[14] = (float)-dist;
+        md_render_frame_t f = frame_of(W, H, cam, &s.b[1], 1);
+        md_render_stats_t st;
+        ASSERT_TRUE(raster_stats(&fx, fx.view, &f, &st));
+        EXPECT_EQ(st.elements, (uint64_t)st.hidden + st.outside + st.faded + st.occluded + st.hardware[0] + st.hardware[1]);
+        occl += st.occluded;
+        ASSERT_TRUE(md_render_view_draw(fx.gfx, ref, &f, NULL));
+        int covered = 0;
+        EXPECT_EQ(0, compare_views(&fx, fx.view, ref, W, H, &covered));
+        EXPECT_GT(covered, 100);
+    }
+    EXPECT_GT(occl, 0u);
+    md_render_batch_t x = s.b[1];
+    x.cluster_offset = 0;
+    md_render_frame_t fr = frame_of(W, H, make_camera(&c), &x, 1);
+    EXPECT_FALSE(md_render_view_draw(fx.gfx, fx.view, &fr, NULL));
+    md_render_view_destroy(fx.gfx, ref);
+    lod_scene_free(&s);
     f_close(&fx);
 }
 

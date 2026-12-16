@@ -309,7 +309,7 @@ struct BatchData {
     uint    attr_span;          // with attr_offset: an instance's attributes past its offset, at most (0: not known)
     uint    agg_color;          // a lead: the batch whose colours its field deposit takes, slot + 1 (what is drawn where
                                 // the field takes over: a level of detail's coarsest); 0 its own
-    uint    _vpadA;             // tri_value on 8 bytes (872)
+    float   tri_lod_px;         // TRIANGLES: the pixels an error may be (tri_lod), 0: no levels of detail
     // TRIANGLES coloured by values (COLOR_VALUES, md_render_values_t): tri_vmap_count 0 for none
     float*  tri_value;          // float per point, tri_vstride bytes apart
     uint*   tri_vmap;           // RGBA8 [tri_vmap_count]: entry 0 at tri_vbeg, the last at the range's end
@@ -321,8 +321,8 @@ struct BatchData {
     uint    tri_viso_hover;     // 1: the transient one, at tri_viso_hover_value
     float   tri_viso_hover_value;
     float   tri_viso_width;     // pixels
-    uint    _vpad0;             // tri_viso0 on a 16-byte boundary (928) in SPIR-V as in MSL
-    uint    _vpad1;
+    float4* tri_lod;            // TRIANGLES: 3 per cluster (md_mesh_lod_cut_t): fine's sphere, coarse's, their two errors;
+                                // tri_viso0 then on a 16-byte boundary (928) in SPIR-V as in MSL
     float4  tri_viso0;          // the isolines' values, 0..3 and 4..7 (the C mirror's float[8]); the record ends at
     float4  tri_viso1;          // 960, a multiple of 16 bytes, as C and Metal round it
 };
@@ -4006,6 +4006,27 @@ bool cluster_small(ViewData v, Batch b, ClusterSphere cs, Bounds bd) {
     return (cs.len + 2.0 * cs.pad) / pixel_size(v, w) <= v.small_px;
 }
 
+// An error's pixels at the nearest point of its sphere (md_mesh_lod.cpp's error_px): by the distance to the eye, not the
+// depth, so that a turn of the camera alone changes no level
+float lod_error_px(ViewData v, Mat T, float k, float4 s, float err) {
+    float gw = length(float3(v.proj0.w, v.proj1.w, v.proj2.w));         // 1, and 0 orthographic
+    float d  = length(mulp(M(v, view), mulp(T, s.xyz))) - s.w * k;
+    return err * k / pixel_size(v, max(gw * d, 0.0) + v.proj3.w + 1.0e-6);
+}
+
+// Whether cluster c of a mesh of levels of detail is of this view's cut (md_mesh_lod.h): its own error within
+// tri_lod_px, what would replace it not. The clusters of a group and those it was simplified to have the same sphere
+// and error to the bit, on either side of the test: no crack, no overlap.
+bool lod_in_cut(ViewData v, Batch b, uint inst, uint c) {
+    float px = b.p->tri_lod_px;
+    if (px == 0.0) return true;
+    float4 fine = b.p->tri_lod[3u * c], coarse = b.p->tri_lod[3u * c + 1u];
+    float2 err  = b.p->tri_lod[3u * c + 2u].xy;
+    Mat    T    = inst_transform(b, inst);
+    float  k    = max(length(T.c0.xyz), max(length(T.c1.xyz), length(T.c2.xyz)));
+    return lod_error_px(v, T, k, fine, err.x) <= px && lod_error_px(v, T, k, coarse, err.y) > px;
+}
+
 uint cluster_blocks(uint2 rng) { return (rng.y - rng.x + 63u) / 64u; }
 
 // A cluster no element of which is tested for occlusion: none wider than
@@ -5824,6 +5845,7 @@ void cull_clusters(uint3 tid : SV_DispatchThreadID, uint gi : SV_GroupIndex) {
             if ((b.flags & F_FADE_SHRINK) != 0u) cs.r -= cs.pad * (1.0 - (1.0 - tn.x) * tf.y) * 0.999;
         }
         if (plain) ey |= E_PLAIN;
+        if (cs.count > 0u && fate == FATE_SHOWN && b.kind == KIND_TRIANGLES) faded = !lod_in_cut(v, b, inst, c);
         bool untested = false;
         if (cs.count > 0u && fate != FATE_SHOWN) {
             out = fate == FATE_OUTSIDE ? OUT_OUTSIDE : OUT_OCCLUDED;

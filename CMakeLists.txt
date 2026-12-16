@@ -109,6 +109,8 @@ set(MD_CORE_FILES
   src/core/md_log.c
   src/core/md_log.h
   src/core/md_lru_cache.inl
+  src/core/md_mesh_lod.cpp
+  src/core/md_mesh_lod.h
   src/core/md_os.c
   src/core/md_os.h
   src/core/md_pair_frames.c
@@ -698,7 +700,7 @@ source_group("proj"     FILES ${PROJ_FILES})
 
 # The sources what is inferred of a system depends on (md_infer_cache.c): system and core but the GPU
 set(INFER_HASH_FILES ${MD_SYSTEM_FILES} ${MD_CORE_FILES})
-list(FILTER INFER_HASH_FILES EXCLUDE REGEX "md_gpu")
+list(FILTER INFER_HASH_FILES EXCLUDE REGEX "md_gpu|md_mesh_lod")
 list(TRANSFORM INFER_HASH_FILES PREPEND "${CMAKE_CURRENT_SOURCE_DIR}/")
 string(REPLACE ";" "\n" _infer_hash_list "${INFER_HASH_FILES}")
 file(WRITE ${GEN_DIR}/infer_hash_files.txt "${_infer_hash_list}\n")
@@ -933,6 +935,11 @@ target_compile_definitions(mdlib PRIVATE ${MD_DEFINES})
 target_compile_options(mdlib PRIVATE ${MD_FLAGS} $<$<CONFIG:Debug>:${MD_FLAGS_DEB}> $<$<CONFIG:Release>:${MD_FLAGS_REL}>)
 target_link_options(mdlib PRIVATE ${MD_LINK_FLAGS} $<$<CONFIG:Debug>:${MD_LINK_FLAGS_DEB}> $<$<CONFIG:Release>:${MD_LINK_FLAGS_REL}>)
 set_source_files_properties(${EXT_FILES} PROPERTIES COMPILE_OPTIONS "${MD_FLAGS_EXT}")
+
+# The one C++ source: meshoptimizer's levels of detail are a C++ header (ext/meshoptimizer/clusterlod.h)
+set_source_files_properties(src/core/md_mesh_lod.cpp PROPERTIES
+  INCLUDE_DIRECTORIES ${CMAKE_CURRENT_SOURCE_DIR}/ext/meshoptimizer)
+target_compile_features(mdlib PRIVATE cxx_std_17)
 
 # The VIAL interpreter's kernels contract nothing: where a multiply and an add fuse is decided once, by the compiler, as
 # an explicit fma in the IR, so the interpreter and native code give the same bits. Kernels every backend calls by
