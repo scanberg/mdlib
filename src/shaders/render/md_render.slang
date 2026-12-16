@@ -2713,12 +2713,15 @@ Geo spline_geo_part(ViewData v, Batch b, uint inst, uint e, bool fade, out Splin
     g.st = attr_state(b, ai);
     sp.ok = false;
     if ((ie & (SPLINE_FIRST | SPLINE_LAST)) == (SPLINE_FIRST | SPLINE_LAST)) return g;   // alone
-    sp = spline_part(v, b, inst, e, fade);
+    // the fade by its control point's own depth, before the part is made (what it drops costs no curve), as the
+    // stand-in spheres of F_SPL_INDEX fade: the same point, so that handover is exact
     if (fade && (b.flags & F_FADE) != 0u) {
-        float2 t = fade_ts(b, -sp.p2.z);
+        float2 t = fade_ts(b, -mulp(M(v, view), mulp(inst_transform(b, inst), spline_ctl_pos(b, ie & SPLINE_POINT, 0.0))).z);
         g.faded = ((b.flags & F_FADE_SHRINK) != 0u && fade_size(t) <= 0.0) || ((b.flags & F_FADE_THIN) != 0u && !fade_keeps(t, ai));
+        if (g.faded) return g;
     }
-    if (!sp.ok || g.faded) return g;
+    sp = spline_part(v, b, inst, e, fade);
+    if (!sp.ok) return g;
     spline_bounds(sp, g.a, g.b, g.r);
     g.ok = g.r > 0.0 && !g.faded;
     return g;
