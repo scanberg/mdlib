@@ -8443,7 +8443,13 @@ Hit eval_hit<let SPL : int>(ViewData v, BatchData* batches, uint2 idv, float2 pi
             n = cross(e1, e2);
         }
         n = dot(n, n) > 0.0 ? normalize(n) : -r.d;
-        h.n_view = dot(n, r.d) > 0.0 ? -n : n;          // both sides: the one facing the eye
+        // both sides, the one facing the eye: the triangle's own, which side of the surface is seen. Its smooth normal may
+        // lean past the outline from there: held to it, not turned about to the opposite side
+        float3 ng = cross(e1, e2);
+        if (dot(ng, n) < 0.0) ng = -ng;
+        if (dot(ng, r.d) > 0.0) n = -n;
+        float  nd = dot(n, r.d);
+        h.n_view = nd > 0.0 ? normalize(n - nd * r.d) : n;
         float3 d0 = mulp(T, l0) - mulp(Tp, l0 - load_vel(b, p.x) * v.dt);
         float3 d1 = mulp(T, l1) - mulp(Tp, l1 - load_vel(b, p.y) * v.dt);
         float3 d2 = mulp(T, l2) - mulp(Tp, l2 - load_vel(b, p.z) * v.dt);
