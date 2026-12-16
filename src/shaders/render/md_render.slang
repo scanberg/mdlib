@@ -4865,7 +4865,8 @@ void element_pass<let SPL : int>(BatchData* batches, ViewData v, Lists L, uint p
         } else if (SPL == 0 && !state_only && phase == 2u && v.occlusion != 0u && ext > v.occl_min_px && hiz_occluded(v, MD_ARGS.hiz, bd)) {
             out = OUT_OCCLUDED;
         } else {
-            out = (SPL == 0 && v.compute_raster != 0u && !bd.near_clip && ext <= v.small_px && !hw_only) ? OUT_SMALL : OUT_HW;
+            // a polygon small on screen too (raster_small's poly_hit): spline parts stay in hardware
+            out = ((SPL == 0 || g.kind == 3u) && v.compute_raster != 0u && !bd.near_clip && ext <= v.small_px && !hw_only) ? OUT_SMALL : OUT_HW;
         }
         // a joint drawn by its sticks' round ends is not drawn (the state lists keep it): its sticks' pixels there,
         // in either raster, take its id (capsule_fs, raster_small)
@@ -4896,6 +4897,10 @@ void element_pass<let SPL : int>(BatchData* batches, ViewData v, Lists L, uint p
         uint ihx = wave_append(L.counters + (phase == 2u ? C_HWSX2 : C_HWSX1), over);
         if (over) L.hw2x[L.at(L_HW2X, basex + ihx)] = ent;
         else if (out == OUT_HW) { if (poly) L.hw3[L.at(L_HW3, base3 + ih3)] = ent; else L.hw2[L.at(L_HW2, base2 + ih2)] = ent; }
+        // the small polygons: the compute raster's list, with the light kinds' small ones
+        uint sm_base = phase == 2u ? L.counters[C_SMALL1] : 0u;
+        uint ism = wave_append(L.counters + (phase == 2u ? C_SMALL2 : C_SMALL1), out == OUT_SMALL);
+        if (out == OUT_SMALL) L.small[L.at(L_SMALL, sm_base + ism)] = ent;
         // a spline part's record and boxes: spline_records, after this pass
         wave_count(L.counters + C_OUTSIDE, out == OUT_OUTSIDE);
         wave_count(L.counters + C_LOD,     out == OUT_LOD);
@@ -5265,6 +5270,7 @@ groupshared float  gs_dn[64];       // the depth of its nearest point (Bounds.dn
 // the top two): an index into the small list, or (bit 29) a block of
 // raster_clusters' list << 6 | the element's lane in it (merge_fs)
 static const uint SMALL_BLOCK = 1u << 29;
+static const float SMALL_POLY = 8.0;    // small_prepare's kind word for a polygon (a capsule's are below 8)
 uint small_name_block(uint block, uint lane) { return SMALL_BLOCK | (block << 6) | lane; }
 
 // One primitive of the group, its pixels' share made ready: its shape in
@@ -5284,7 +5290,7 @@ uint small_prepare(ViewData v, Batch b, Geo g, Bounds bd, uint e, uint name, int
     box = uint4(uint(p0.x), uint(p0.y), w, name);
     // a joint capsule's ends at its points (joint_ends): its pixels on their balls are the joints'
     uint jf = 0u;
-    if (g.kind != 0u && b.joint_slot != 0u) {
+    if (g.kind == 1u && b.joint_slot != 0u) {
         uint2  pp = capsule_pair(b, e);
         float3 l0 = load_pos(b, pp.x), l1 = load_pos(b, pp.y);
         bool   split;
@@ -5292,7 +5298,7 @@ uint small_prepare(ViewData v, Batch b, Geo g, Bounds bd, uint e, uint name, int
         jf = joint_ends(b, split);
     }
     ga = float4(g.a, g.r);
-    gb = float4(g.b, float(g.kind + 2u * jf));     // w: the kind (0 sphere, 1 capsule), twice the ends
+    gb = float4(g.b, g.kind == 3u ? SMALL_POLY : float(g.kind + 2u * jf));     // w: the kind (0 sphere, 1 capsule), twice the ends; a polygon's SMALL_POLY
     return w * h;
 }
 
@@ -5387,10 +5393,16 @@ void small_pixels<let K : int>(ViewData v, uint gi, uint cnt, int W, uint64_t* v
         float4 ea   = gs_a[e];
         float4 eb   = gs_b[e];
         Ray   r = pixel_ray(v, float2(float(x), float(y)) + 0.5);
-        uint  ek = K == K_SPHERES ? 0u : K == K_CAPSULES ? 1u : uint(eb.w) & 1u, jf = uint(eb.w) >> 1;
+        bool  ep = K == K_ANY && eb.w >= SMALL_POLY;   // a polygon: its part again (polygon_fs' per fragment), from its entry
+        uint  ek = K == K_SPHERES ? 0u : K == K_CAPSULES ? 1u : ep ? 2u : uint(eb.w) & 1u, jf = ep ? 0u : uint(eb.w) >> 1;
         float t;
-        if (ek == 0u) t = sphere_hit(r, ea.xyz, ea.w, false);
-        else          t = capsule_hit(r, ea.xyz, eb.xyz, ea.w);
+        if (ep) {
+            Elem  el = decode_work(MD_ARGS.batches, v.batch_count, MD_ARGS.lists->small[bx.w]);
+            Batch pb = batch_inst(MD_ARGS.batches, el.slot, el.inst);
+            t = poly_hit(r, poly_part(v, pb, el.inst, el.e, fade_again(pb, 0u))).t;
+        }
+        else if (ek == 0u) t = sphere_hit(r, ea.xyz, ea.w, false);
+        else               t = capsule_hit(r, ea.xyz, eb.xyz, ea.w);
         if (t < 0.0) continue;
         float d = clip_depth(v, r.o + r.d * t);
         uint  tag = 0u;                 // a joint's: its end + 1, in the entry's top bits (merge_fs)
@@ -5442,7 +5454,7 @@ void raster_small(uint3 tid : SV_DispatchThreadID, uint gi : SV_GroupIndex) {
         if (i < n) {
             Elem  el = decode_work(a.batches, v.batch_count, small[idx]);
             Batch b  = batch_inst(a.batches, el.slot, el.inst);
-            Geo   g  = element_geo(v, b, el.inst, el.e, fade_again(b, 0u));   // the visibility list
+            Geo   g  = b.kind == KIND_POLYGONS ? poly_geo(v, b, el.inst, el.e, fade_again(b, 0u)) : element_geo(v, b, el.inst, el.e, fade_again(b, 0u));   // the visibility list
             if (g.ok) {
                 Bounds bd = geo_bounds(v, g);
                 cnt = small_prepare(v, b, g, bd, el.e, idx, W, H, ga, gb, box);
@@ -7093,7 +7105,7 @@ Hit eval_hit<let SPL : int>(ViewData v, BatchData* batches, uint2 idv, float2 pi
     } else if ((SPL == 1 || SPL == 3) && b.kind == KIND_POLYGONS) {
         PolyPart  pp = poly_part(v, b, h.instance, h.element, true);
         SplineHit ph;
-        if (SPL == 3) {                                 // the raster's point (its depth)
+        if (SPL == 3 && zd >= 0.0) {                    // the raster's point (its depth); the compute raster's (zd -1): the hit
             ph.t = dot(unproject(M(v, inv_proj), pixel_ndc(v, pix), zd) - r.o, r.d);
             ph.n = float3(0.0, 0.0, 1.0);
         } else {
@@ -7168,22 +7180,25 @@ uint resolve_body<let SPL : int>(uint3 tid) {
         return 0u;
     }
     uint kind = a.batches[(idv.y >> 20) - 1u].kind & ~KIND_FLAGS;
-    // a raster's frame: polygons the raster shaded (polygon_fs) need no resolve
-    if (SPL == 0 && a.mode == 0u && kind == KIND_POLYGONS) return 0u;
+    // a raster's frame: polygons the raster shaded (polygon_fs) need no resolve; the compute raster's (colour alpha
+    // 0) do, with their hit and normal (resolve_poly; Args.py: a raster's frame)
+    bool rastered = SPL == 3 ? a.py != 0u : a.mode == 0u;
+    bool cr_poly  = rastered && kind == KIND_POLYGONS && a.shaded.Load(int3(px, 0)).a <= 0.0;
+    if ((SPL == 0 || SPL == 3) && rastered && kind == KIND_POLYGONS && !cr_poly) return 0u;
     if (SPL == 0 && heavy_kind(kind)) return kind == KIND_SPLINES ? 1u : kind == KIND_POLYGONS ? 2u : 0u;
     // a raster's frame: spheres and capsules the raster shaded (forward),
     // all but the compute raster's, which leaves the colour's alpha 0
     if (SPL == 0 && a.mode == 0u && (kind == KIND_SPHERES || kind == KIND_CAPSULES) && a.shaded.Load(int3(px, 0)).a > 0.0) return 0u;
     if (SPL == 2 ? kind != KIND_SPLINES : SPL == 3 ? kind != KIND_POLYGONS : false) return 0u;
     ViewData v = a.vd;
-    Hit h = eval_hit<SPL>(v, a.batches, idv, float2(tid.xy) + 0.5, SPL >= 2 ? a.src.Load(int3(px, 0)) : 0.0);
+    Hit h = eval_hit<SPL>(v, a.batches, idv, float2(tid.xy) + 0.5, cr_poly ? -1.0 : SPL >= 2 ? a.src.Load(int3(px, 0)) : 0.0);
     if (!h.valid) return 0u;    // EXTERNAL: the caller's
 
     Batch  b   = batch_inst(a.batches, h.batch, h.instance);
     float4 col = finish_color(h.color.rgb, color_desat(b, h.element), b.tint, b.unlit != 0u);
     float3 nv  = h.n_view;
     a.color[px]  = col;
-    if (SPL == 0) a.normal[px] = oct_encode(nv);   // the heavy kinds': the raster's (VisOut)
+    if (SPL == 0 || cr_poly) a.normal[px] = oct_encode(nv);   // the heavy kinds': the raster's (VisOut), the compute raster's polygons aside
 
     float4 cur  = mul4(M(v, proj_cur),  mul4(M(v, view),      float4(h.p_world, 1.0)));
     float4 prev = mul4(M(v, proj_prev), mul4(M(v, view_prev), float4(h.p_world_prev, 1.0)));

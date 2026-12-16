@@ -2552,9 +2552,9 @@ static bool ensure_vis(md_gpu_stream_t s, md_render_view_t v, const md_render_fr
 
 static bool ensure_lists(md_gpu_stream_t s, md_render_view_t v, const uint64_t work[HW_KINDS], uint64_t blocks_all, uint64_t blocks, bool compute,
                          const uint64_t trw[3], uint32_t kbuf_k) {
-    const uint64_t tot = work[0] + work[1];
+    const uint64_t tot = work[0] + work[1] + work[3];
     /* Cluster entries are 8 bytes, element entries 4 (a global work index).
-       Triangles are never small */
+       Triangles and spline parts are never small; polygons can be */
     const uint64_t tiles = (uint64_t)((v->width + 7u) / 8u) * ((v->height + 7u) / 8u);
     /* the cull's entries: blocks, phase 1's and phase 2's retests of the same */
     const uint64_t worst[L_COUNT] = { 2u * blocks_all, blocks_all, work[0], work[1], work[0], work[1], tot, work[2], work[2], work[3], work[3], work[2], 16u * work[2],
@@ -2935,8 +2935,8 @@ static const char* run_resolve(md_gpu_stream_t s, md_render_view_t v, const md_r
     a.shaded = md_gpu_texture_sampled(v->t.color);
     a.mode   = rastered ? 0u : 1u;
     const char* last = NULL;
-    /* After a raster, polygons are shaded by it (polygon_fs), as spheres and capsules */
-    if (rastered) poly = false;
+    /* After a raster, polygons are shaded by it (polygon_fs), as spheres and capsules, but for the compute raster's */
+    if (rastered && !compute) poly = false;
     if (!rastered || tri || spl || poly) {
         md_gpu_grid_t g = md_gpu_grid_for(v->r->k_resolve, v->width, v->height, 1);
         if (!md_gpu_launch(s, v->r->k_resolve, g, &a, sizeof(a))) return NULL;
@@ -2958,6 +2958,7 @@ static const char* run_resolve(md_gpu_stream_t s, md_render_view_t v, const md_r
         const uint32_t groups = tiles < 4096u ? tiles : 4096u;
         gpu_args_t ah = a;
         ah.mode = groups;
+        ah.py   = rastered ? 1u : 0u;       /* (resolve_poly: whether a raster shaded its polygons) */
         if (spl) {
             PASS_DONE(last);
             if (!md_gpu_launch(s, v->r->k_resolve_heavy, md_gpu_grid(groups, 1, 1), &ah, sizeof(ah))) return NULL;
