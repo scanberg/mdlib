@@ -756,6 +756,7 @@ static void pack_unit(packer_t* p, const uint32_t* atoms, uint32_t n) {
 #define LOD_SPLIT    16.0f   /* a residue (a molecule's run of atoms of none) heavier than this is cut into pieces, */
 #define LOD_PIECE    10.0f   /* ... about equal and at most this heavy; lighter ones of a molecule, bonded, merge up to it */
 #define LOD_CHILDREN 8u      /* points of a level a point of the next stands for, at most */
+#define LOD_WIDE_LEVEL 2u    /* the level from which a point's sums are a group's (lod_points_wide): runs of ~1000 atoms */
 
 typedef struct lod_level_t {
     uint32_t  count, keyed, clusters, keyed_clusters;
@@ -3009,6 +3010,7 @@ struct md_render_mol {
     md_gpu_kernel_t k_na_axis;                                       /* the nucleic band */
     md_gpu_kernel_t k_derive;                                        /* the derived points */
     md_gpu_kernel_t k_lod;                                           /* the level of detail's points */
+    md_gpu_kernel_t k_lod_wide;                                      /* ... its coarse levels' sums, a group a point */
     md_gpu_kernel_t k_lod_colors;                                    /* ... their colours */
     md_gpu_kernel_t k_bond_sides;                                    /* the double bonds' sides */
     md_gpu_kernel_t k_bond_partners;                                 /* the partners' sides */
@@ -3047,9 +3049,10 @@ typedef struct gpu_mol_args_t {
     md_gpu_addr_t mol_first, slot_of_mol, pts_src, pts_dst;   /* atom -> point (atom_point_of); points_of's lists */
     uint32_t mol_count, pts_count, mol_back, mol_ahead;
     float    loc[12];                                               /* md_render_mol_atoms_t.to_local (has_local) */
-    uint32_t has_local, _lpad;
+    uint32_t has_local, lod_wide_first;
+    md_gpu_addr_t lod_wide;                                         /* the coarse levels' points, summed (lod_points_wide) */
 } gpu_mol_args_t;
-_Static_assert(sizeof(gpu_mol_args_t) == 83 * 8 + 74 * 4, "gpu_mol_args_t mirrors Args");
+_Static_assert(sizeof(gpu_mol_args_t) == 84 * 8 + 74 * 4, "gpu_mol_args_t mirrors Args");
 
 /* The bench's probes of the regroup's write (not in the header): what it
    leaves out (see Args.dbg in the shader: the atoms' order, the bonds; never
@@ -3090,13 +3093,14 @@ md_render_mol_ctx_t md_render_mol_create(md_gpu_device_t device, md_allocator_i*
     kd = md_shader_md_render_mol_na_axis_kernel();     r->k_na_axis    = md_gpu_kernel_create(device, &kd);
     kd = md_shader_md_render_mol_derive_kernel();      r->k_derive     = md_gpu_kernel_create(device, &kd);
     kd = md_shader_md_render_mol_lod_points_kernel();   r->k_lod        = md_gpu_kernel_create(device, &kd);
+    kd = md_shader_md_render_mol_lod_points_wide_kernel(); r->k_lod_wide = md_gpu_kernel_create(device, &kd);
     kd = md_shader_md_render_mol_lod_colors_kernel();   r->k_lod_colors = md_gpu_kernel_create(device, &kd);
     kd = md_shader_md_render_mol_bond_sides_kernel();  r->k_bond_sides = md_gpu_kernel_create(device, &kd);
     kd = md_shader_md_render_mol_bond_partners_kernel(); r->k_bond_partners = md_gpu_kernel_create(device, &kd);
     kd = md_shader_md_render_mol_slab_axes_kernel();   r->k_slab_axes  = md_gpu_kernel_create(device, &kd);
     if (!r->k_clear || !r->k_bounds || !r->k_dims || !r->k_count || !r->k_scan || !r->k_write || !r->k_offsets || !r->k_run_scan || !r->k_place ||
         !r->k_mixed || !r->k_gather || !r->k_velocity || !r->k_points_of || !r->k_fr_gather[0] || !r->k_fr_gather[1] || !r->k_fr_gather[2] ||
-        !r->k_fr_reorder || !r->k_fr_permute || !r->k_bb_support || !r->k_bb_orient || !r->k_bb_profile || !r->k_na_axis || !r->k_derive || !r->k_lod || !r->k_lod_colors || !r->k_bond_sides || !r->k_bond_partners || !r->k_slab_axes) {
+        !r->k_fr_reorder || !r->k_fr_permute || !r->k_bb_support || !r->k_bb_orient || !r->k_bb_profile || !r->k_na_axis || !r->k_derive || !r->k_lod || !r->k_lod_wide || !r->k_lod_colors || !r->k_bond_sides || !r->k_bond_partners || !r->k_slab_axes) {
         MD_LOG_ERROR("md_render_mol: kernel creation failed: %s", md_gpu_last_error());
         md_render_mol_destroy(r);
         return NULL;
@@ -3108,7 +3112,7 @@ void md_render_mol_destroy(md_render_mol_ctx_t r) {
     if (!r) return;
     md_gpu_kernel_t* k[] = { &r->k_clear, &r->k_bounds, &r->k_dims, &r->k_count, &r->k_scan, &r->k_write, &r->k_offsets, &r->k_run_scan, &r->k_place,
                              &r->k_mixed, &r->k_gather, &r->k_velocity, &r->k_points_of, &r->k_fr_gather[0], &r->k_fr_gather[1], &r->k_fr_gather[2],
-                             &r->k_fr_reorder, &r->k_fr_permute, &r->k_bb_support, &r->k_bb_orient, &r->k_bb_profile, &r->k_na_axis, &r->k_derive, &r->k_lod, &r->k_lod_colors, &r->k_bond_sides, &r->k_bond_partners, &r->k_slab_axes };
+                             &r->k_fr_reorder, &r->k_fr_permute, &r->k_bb_support, &r->k_bb_orient, &r->k_bb_profile, &r->k_na_axis, &r->k_derive, &r->k_lod, &r->k_lod_wide, &r->k_lod_colors, &r->k_bond_sides, &r->k_bond_partners, &r->k_slab_axes };
     for (size_t i = 0; i < sizeof(k) / sizeof(k[0]); ++i) if (*k[i]) md_gpu_kernel_destroy(*k[i]);
     md_free(r->alloc, r, sizeof(*r));
 }
@@ -3530,7 +3534,19 @@ static bool update_impl(md_render_mol_ctx_t r, md_gpu_stream_t s, const md_rende
             a.der_cell = 1u;
         }
         if (topo->derived_count)       ok = launch(s, r->k_derive, groups_for(topo->derived_count, 64), &a, hook, user, "derived");
+        /* the levels from the third on (a point's run about a thousand atoms and up) summed a group a point first,
+           into temp memory, then all packed by blocks of 64 points */
+        const uint32_t wide_first = topo->lod_levels > LOD_WIDE_LEVEL ? topo->lod_first[LOD_WIDE_LEVEL] : topo->lod_point_count;
+        const uint32_t wide = topo->lod_point_count - wide_first;
+        md_gpu_temp_t wide_scope = {0};
+        a.lod_wide_first = wide_first;
+        if (ok && wide) {
+            wide_scope = md_gpu_temp_begin(s);
+            a.lod_wide = md_gpu_temp_alloc(wide_scope, MD_GPU_MEM_DEVICE, (size_t)wide * 32u).gpu;
+            ok = a.lod_wide != 0 && launch(s, r->k_lod_wide, md_gpu_grid(wide < 65535u ? wide : 65535u, 1, 1), &a, hook, user, "lod wide");
+        }
         if (ok && topo->lod_point_count) ok = launch(s, r->k_lod, groups_for(topo->lod_point_count, 64), &a, hook, user, "lod");
+        if (wide_scope.stream) md_gpu_temp_end(wide_scope);
     }
     if (ok && topo->backbone_count) {
         /* The backbone's axes, from the copy just gathered; whether each is
