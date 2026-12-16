@@ -588,6 +588,10 @@ static inline bool md_bond_walk_next(md_bond_walk_t* w, md_atom_pair_t* out_pair
 // NULL): a walk of the units, not a search per bond
 void md_bond_get(md_atom_pair_t* out_pairs, md_bond_flags_t* out_flags, const md_bond_data_t* bond_data, size_t beg, size_t end);
 
+// The connectivity of bonds given as arrays (the first bond_count of pairs and flags, the elastic bonds left out), in
+// alloc: what md_bond_data_expand builds, for one that holds the arrays without it
+void md_bond_conn_build(md_bond_conn_data_t* conn, const md_atom_pair_t* pairs, const md_bond_flags_t* flags, size_t bond_count, size_t atom_count, md_allocator_i* alloc);
+
 // The bonds held explicitly, of either form: a copy of the data whose explicit arrays and connectivity are all of the
 // bonds, in alloc (a temporary scope's, typically); for data already explicit, the data itself, nothing allocated. Free
 // nothing of it but what alloc frees.

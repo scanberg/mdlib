@@ -529,7 +529,12 @@ static inline bool resname_in_fallback_list(md_str_t res_name) {
 }
 
 // Inference functions
-md_atomic_number_t md_atomic_number_infer_from_label(md_str_t atom_name, md_str_t res_name, size_t res_size) {    
+md_atomic_number_t md_atomic_number_infer_from_label(md_str_t atom_name, md_str_t res_name, size_t res_size) {
+    // Bentopy prefixes a residue's name with its segment, a lowercase letter ("aPOT", "iSOD"): without it, else the
+    // ions' residue names miss (the atom "POT" polonium, "SOD" sulphur)
+    if (res_name.len >= 3 && res_name.ptr[0] >= 'a' && res_name.ptr[0] <= 'z' && ((res_name.ptr[1] >= 'A' && res_name.ptr[1] <= 'Z') || md_ascii_is_digit(res_name.ptr[1]))) {
+        res_name = md_str_substr(res_name, 1, SIZE_MAX);
+    }
 
     // Special case: if atom name is empty but residue name is an element (ion case)
     if (atom_name.len == 0 && res_name.len > 0) {

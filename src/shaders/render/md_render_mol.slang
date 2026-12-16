@@ -194,7 +194,13 @@ struct Args {
     uint  mol_ahead;
     float loc0, loc1, loc2, loc3, loc4, loc5, loc6, loc7, loc8, loc9, loc10, loc11;   // to_local: rows of M | t (has_local)
     uint  has_local;
-    uint  _lpad;
+    uint  lod_wide_first;       // the level of detail's points from it on: summed a group each (lod_points_wide) into lod_wide
+    uint* lod_wide;             // float4 x, w (the radius) and float4 velocity per such point
+    uint* lod_bond;             // lod_colors: per static point, half of each of its bonds summed (A)
+    uint  lod_weigh;            // lod_colors: each atom's weight as what it draws: 0 alike, 1 spacefill, 2 licorice, 3 ball and stick
+    float lod_stick;            // the sticks' radius
+    float lod_ball;             // the balls' scale of the atoms' radii
+    float _lwpad;
 };
 MD_SHADER_ARGS(Args);
 
@@ -1286,6 +1292,91 @@ void derive(uint3 tid : SV_DispatchThreadID, uint gi : SV_GroupIndex) {
 // rod's length, not as its length: a chain stretched out stays well inside.
 static const float RES_SPREAD = 4.0;
 
+// A point's sums over its static points (at their images nearest ref): of the offsets, their squares, their cross
+// products (xy, xz, yz), the radii squared, the velocities
+struct LodSums { float3 s; float3 sd; float3 so; float r2; float3 v; };
+
+LodSums lod_sums_none() { LodSums z; z.s = z.sd = z.so = z.v = float3(0.0); z.r2 = 0.0; return z; }
+
+void lod_add(Args a, CellP cell, bool hv, float3 ref, uint p, inout LodSums z) {
+    float3 d = mi(cell, pos(a, p) - ref);
+    z.s  += d;
+    z.sd += d * d;
+    z.so += d.xxy * d.yzz;
+    uint  w = pt_w(a, p);
+    float r = a.has_radius != 0u ? asfloat(w) : (w < a.type_count ? asfloat(a.type_radius[w]) : 0.0);
+    z.r2 += r * r;
+    if (hv) z.v += vel(a, p);
+}
+
+// Its point (xyz) and radius (w), and its velocity, from the sums over n points
+float4 lod_finish(LodSums z, uint n, float3 ref, out float3 vo) {
+    float  inv = 1.0 / float(max(n, 1u));
+    float3 m   = z.s * inv;
+    // The sphere of the projected area of the atoms' ellipsoid, the
+    // atoms' radius in each axis: the ellipsoid of a uniform density with
+    // the covariance C + r^2/5 has the semi-axes a_i^2 = 5 l_i, its mean
+    // projection about pi sqrt((a^2b^2 + b^2c^2 + c^2a^2) / 3), from the
+    // second invariant of the covariance. A ball's is 5/3 tr(C) + r^2,
+    // an elongated piece's less than that, its area's.
+    float3 cd  = max(z.sd * inv - m * m, float3(0.0)) + z.r2 * inv / 5.0;
+    float3 co  = z.so * inv - m.xxy * m.yzz;
+    float  i2  = cd.x * cd.y + cd.x * cd.z + cd.y * cd.z - dot(co, co);
+    float  rad = sqrt(5.0 * sqrt(max(i2, 0.0) / 3.0));
+    if (rad > RES_SPREAD * sqrt(z.r2 * inv) * pow(float(max(n, 1u)), 1.0 / 3.0)) rad = 0.0;
+    vo = z.v * inv;
+    return float4(ref + m, rad);
+}
+
+CellP lod_cell(Args a) {
+    CellP cell;
+    cell.ax = cell.bx = cell.by = cell.cx = cell.cy = cell.cz = 0.0;
+    cell.r  = float3(0.0);
+    if (a.der_cell != 0u) cell = cell_p(a.der_cell == 1u ? a.fpar0 : a.fpar1);
+    return cell;
+}
+
+// The coarse levels' points (lod_wide_first on), whose runs are long (a level's point stands for up to 4 of the one
+// before: the third level's about 300 atoms, the sixth's 20 thousand): a group each, its lanes striding over the run,
+// their sums reduced, into lod_wide for lod_points to pack. A thread each, one lane walked ten thousand atoms while
+// the others idled: 1.9 ms of a trajectory's frame of 6CR4 (100K atoms, M4), each template's its own serial tail.
+groupshared float g_lod[64 * 13];
+
+[shader("compute")]
+[numthreads(64, 1, 1)]
+void lod_points_wide(uint3 gid : SV_GroupID, uint gi : SV_GroupIndex) {
+    Args a = MD_ARGS;
+    uint first = a.lod_wide_first, n = a.lod_count > first ? a.lod_count - first : 0u;
+    bool hv = a.has_velocity != 0u || a.has_fvel != 0u;
+    CellP cell = lod_cell(a);
+    for (uint j = gid.x; j < n; j += 65535u) {          // uniform over the group
+        uint   k  = first + j;
+        uint   p0 = a.lod_range[2u * k], p1 = a.lod_range[2u * k + 1u];
+        float3 ref = pos(a, p0);
+        LodSums z = lod_sums_none();
+        for (uint p = p0 + gi; p < p1; p += 64u) lod_add(a, cell, hv, ref, p, z);
+        uint g = 13u * gi;
+        g_lod[g + 0u] = z.s.x;  g_lod[g + 1u] = z.s.y;  g_lod[g + 2u]  = z.s.z;  g_lod[g + 3u]  = z.sd.x; g_lod[g + 4u]  = z.sd.y; g_lod[g + 5u]  = z.sd.z;
+        g_lod[g + 6u] = z.so.x; g_lod[g + 7u] = z.so.y; g_lod[g + 8u]  = z.so.z; g_lod[g + 9u]  = z.r2;   g_lod[g + 10u] = z.v.x;  g_lod[g + 11u] = z.v.y;
+        g_lod[g + 12u] = z.v.z;
+        GroupMemoryBarrierWithGroupSync();
+        for (uint off = 32u; off > 0u; off >>= 1u) {
+            if (gi < off) for (uint c = 0u; c < 13u; ++c) g_lod[13u * gi + c] += g_lod[13u * (gi + off) + c];
+            GroupMemoryBarrierWithGroupSync();
+        }
+        if (gi == 0u) {
+            LodSums t;
+            t.s  = float3(g_lod[0], g_lod[1], g_lod[2]);  t.sd = float3(g_lod[3], g_lod[4], g_lod[5]);
+            t.so = float3(g_lod[6], g_lod[7], g_lod[8]);  t.r2 = g_lod[9];  t.v = float3(g_lod[10], g_lod[11], g_lod[12]);
+            float3 vo;
+            float4 xr = lod_finish(t, p1 - p0, ref, vo);
+            storeAligned<16>((float4*)a.lod_wide + 2u * j, xr);
+            storeAligned<16>((float4*)a.lod_wide + 2u * j + 1u, float4(vo, 0.0));
+        }
+        GroupMemoryBarrierWithGroupSync();               // (g_lod reused by the next point)
+    }
+}
+
 [shader("compute")]
 [numthreads(64, 1, 1)]
 void lod_points(uint3 tid : SV_DispatchThreadID, uint gi : SV_GroupIndex) {
@@ -1293,56 +1384,49 @@ void lod_points(uint3 tid : SV_DispatchThreadID, uint gi : SV_GroupIndex) {
     uint n = a.lod_count;
     uint nb = ((a.atom_count + 63u) >> 6u) + ((a.der_count + 63u) >> 6u);    // the blocks before the level of detail's
     bool hv = a.has_velocity != 0u || a.has_fvel != 0u;
-    CellP cell;
-    cell.ax = cell.bx = cell.by = cell.cx = cell.cy = cell.cz = 0.0;
-    cell.r  = float3(0.0);
-    if (a.der_cell != 0u) cell = cell_p(a.der_cell == 1u ? a.fpar0 : a.fpar1);
+    CellP cell = lod_cell(a);
     for (uint i0 = group_start(tid, gi); i0 < n; i0 += grid_threads(n)) {
       uint k = i0 + gi;
       bool valid = k < n;
       float3 xo = float3(0.0), vo = float3(0.0);
       uint   ro = 0u;
-      if (valid) {
+      if (valid && k >= a.lod_wide_first) {             // summed already, a group each (lod_points_wide)
+        uint   j  = k - a.lod_wide_first;
+        float4 xr = loadAligned<16>((float4*)a.lod_wide + 2u * j);
+        xo = xr.xyz;
+        ro = asuint(xr.w);
+        vo = loadAligned<16>((float4*)a.lod_wide + 2u * j + 1u).xyz;
+      } else if (valid) {
         uint   p0  = a.lod_range[2u * k], p1 = a.lod_range[2u * k + 1u];
         float3 ref = pos(a, p0);
-        float3 s = float3(0.0), v = float3(0.0), sd = float3(0.0), so = float3(0.0);
-        float  r2 = 0.0;
-        for (uint p = p0; p < p1; ++p) {
-            float3 d = mi(cell, pos(a, p) - ref);
-            s  += d;
-            sd += d * d;
-            so += d.xxy * d.yzz;
-            uint  w = pt_w(a, p);
-            uint  t = w;
-            float r = a.has_radius != 0u ? asfloat(w) : (t < a.type_count ? asfloat(a.type_radius[t]) : 0.0);
-            r2 += r * r;
-            if (hv) v += vel(a, p);
-        }
-        float  inv = 1.0 / float(max(p1 - p0, 1u));
-        float3 m   = s * inv;
-        // The sphere of the projected area of the atoms' ellipsoid, the
-        // atoms' radius in each axis: the ellipsoid of a uniform density with
-        // the covariance C + r^2/5 has the semi-axes a_i^2 = 5 l_i, its mean
-        // projection about pi sqrt((a^2b^2 + b^2c^2 + c^2a^2) / 3), from the
-        // second invariant of the covariance. A ball's is 5/3 tr(C) + r^2,
-        // an elongated piece's less than that, its area's.
-        float3 cd  = max(sd * inv - m * m, float3(0.0)) + r2 * inv / 5.0;
-        float3 co  = so * inv - m.xxy * m.yzz;
-        float  i2  = cd.x * cd.y + cd.x * cd.z + cd.y * cd.z - dot(co, co);
-        float  rad = sqrt(5.0 * sqrt(max(i2, 0.0) / 3.0));
-        if (rad > RES_SPREAD * sqrt(r2 * inv) * pow(float(max(p1 - p0, 1u)), 1.0 / 3.0)) rad = 0.0;
-        uint   q   = a.atom_count + a.der_count + k;
-        xo = ref + m;
-        ro = asuint(rad);
-        vo = v * inv;
+        LodSums z = lod_sums_none();
+        for (uint p = p0; p < p1; ++p) lod_add(a, cell, hv, ref, p, z);
+        float4 xr = lod_finish(z, p1 - p0, ref, vo);
+        xo = xr.xyz;
+        ro = asuint(xr.w);
       }
       put_point(a, gi, valid, a.atom_count + a.der_count + k, xo, ro, nb + (i0 >> 6u));
       if (hv) put_vel(a, gi, valid, a.atom_count + a.der_count + k, vo, nb + (i0 >> 6u));
     }
 }
 
+// A static point's weight in its level of detail point's colour: what the representation draws of its atom, seen
+// from afar (lod_weigh): spacefill its disc (r^2), licorice its half of each bond (2 R a length) and its joint, ball
+// and stick its ball and its sticks' halves; all alike else (and past the static points)
+float lod_weight(Args a, uint p) {
+    if (a.lod_weigh == 0u || p >= a.static_atoms) return 1.0;
+    uint  t  = (a.types[p >> 1u] >> ((p & 1u) * 16u)) & 0xFFFFu;
+    float r  = t < a.type_count ? asfloat(a.type_radius[t]) : 0.0;
+    float lb = asfloat(a.lod_bond[p]);
+    const float PI = 3.14159265;
+    if (a.lod_weigh == 1u) return max(r * r, 1.0e-4);
+    if (a.lod_weigh == 2u) return 2.0 * a.lod_stick * lb + PI * a.lod_stick * a.lod_stick;
+    float rb = max(a.lod_ball * r, a.lod_stick);
+    return PI * rb * rb + 2.0 * a.lod_stick * lb;
+}
+
 // The level of detail's colours (md_render_mol_lod_colors): per point the mean of its static points' atoms'
-// colours (rgb as squares, about linear light; alpha as it is), an RGBA8 at qdst[k], atom a's colour that of a + n
+// colours (rgb as squares, about linear light; alpha as it is) weighted as lod_weight, an RGBA8 at qdst[k], atom a's colour that of a + n
 // (a template's molecule's attribute offset). The colours' array is qsrc,
 // in pages when qpar is given (page_shift mode's bits; md_render_paged_t). Over lod_count points
 [shader("compute")]
@@ -1355,14 +1439,17 @@ void lod_colors(uint3 tid : SV_DispatchThreadID, uint gi : SV_GroupIndex) {
         if (k >= n) continue;
         uint p0 = a.lod_range[2u * k], p1 = a.lod_range[2u * k + 1u];
         float4 s = float4(0.0);
+        float  sw = 0.0;
         for (uint p = p0; p < p1; ++p) {
             uint at = a.atom_order[p] + a.n;
             uint ci = a.qpar != nullptr ? (a.qpar[at >> a.mode] << a.mode) | (at & ((1u << a.mode) - 1u)) : at;
             uint c  = a.qsrc[ci];
             float4 f = float4(float(c & 255u), float((c >> 8) & 255u), float((c >> 16) & 255u), float(c >> 24)) / 255.0;
-            s += float4(f.rgb * f.rgb, f.a);
+            float  w = lod_weight(a, p);
+            s  += w * float4(f.rgb * f.rgb, f.a);
+            sw += w;
         }
-        s /= float(max(p1 - p0, 1u));
+        s /= max(sw, 1.0e-12);
         float4 m = float4(sqrt(s.rgb), s.a);
         uint4  q = uint4(round(saturate(m) * 255.0));
         a.qdst[k] = q.x | (q.y << 8) | (q.z << 16) | (q.w << 24);

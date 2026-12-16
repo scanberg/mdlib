@@ -3,6 +3,8 @@
 #include <core/md_hash.h>
 #include <core/md_xxhash.h>     // XXH3 of the residues' labels, in the loop of infer_residue_keys
 #include <core/md_log.h>
+#include <core/md_geom.h>     // md_geom_min_image (md_system_infer_unnamed_elements)
+#include <core/md_spatial_acc.h>
 
 // Particle type inference: the types of the atoms and beads from their names and residues (md_util.h).
 
@@ -925,4 +927,198 @@ void md_system_infer_particle_roles(md_system_t* sys) {
     bool any = false;
     for (size_t t = 1; t < sys->atom.type.count && !any; ++t) any = sys->atom.type.z[t] == 0;
     if (any) predefined_walk(sys, sys->atom.flags);
+}
+
+// ### ELEMENTS FROM GEOMETRY ###
+// A residue whose atoms all carry one name, no element's (Bentopy writes a molecule as one residue, every atom named as it
+// or its kind, the element unknown: aerosol's peptides, "PEP2" in "aPEP2", "MUCA" in "aPEP1"), has no atom names: an element guessed from the name ("P")
+// bonds every atom to its neighbours' neighbours (2.3 bonds an atom, ring perception swamped). Its elements from its
+// geometry instead, within the residue: a covalent bond under UNNAMED_BOND (the closest pairs not bonded, two hydrogens
+// of a carbon, are 1.7 A apart and more); hydrogen of one neighbour under UNNAMED_H (X-H 0.96 to 1.15), oxygen of one
+// further (a carbonyl's 1.21 to 1.30), carbon the rest. Nitrogen and sulphur are not told apart (the sulphur's bonds,
+// 1.8 to 2.05, are as long as the hydrogens' pairs): as carbon.
+// A molecule's copies (one name, one count of atoms) the same: one copy, its template, worked out (md_spatial_acc), the
+// others checked against it (unnamed_matches: its hydrogens and oxygens bonded to their partners of the template), and
+// a copy which differs worked out itself. Aerosol: 1718 copies of 3 molecules.
+#define UNNAMED_MIN  16u        // atoms a residue has at least (an ion, its one atom named as its residue, is named; a residue of a few atoms of one name, a bead or two)
+#define UNNAMED_BOND 1.65f
+#define UNNAMED_H    1.17f
+#define UNNAMED_O    1.32f
+
+enum { UNNAMED_E_H = 0, UNNAMED_E_C = 1, UNNAMED_E_O = 2 };
+
+typedef struct unnamed_group_t {
+    uint32_t tmpl;          // the residue of its template
+    uint32_t n;             // atoms
+    uint8_t*  elem;         // [n] of the template: UNNAMED_E_*
+    uint32_t* partner;      // [n] the one neighbour of a hydrogen or an oxygen
+    bool ok;                // of atoms (most bonded): coarse-grained beads, 4.7 A apart, are left
+} unnamed_group_t;
+
+typedef struct unnamed_t {
+    md_system_t* sys;
+    const md_float3_t* xyz;
+    const md_unitcell_t* cell;              // NULL: none
+    const uint32_t* res;                    // the unnamed residues
+    const uint32_t* grp;                    // per one of them: its group
+    const md_particle_type_idx_t* types;    // per one of them: its H, C, O types
+    unnamed_group_t* groups;
+    uint32_t num_groups;
+    volatile uint64_t mismatched;           // (copies worked out themselves: atomically)
+} unnamed_t;
+
+typedef struct unnamed_pairs_t {
+    uint32_t* deg;
+    float*    near2;
+    uint32_t* partner;
+} unnamed_pairs_t;
+
+static void unnamed_pair(const uint32_t* i_idx, const uint32_t* j_idx, const float* ij_dist2, size_t num_pairs, void* user_param) {
+    unnamed_pairs_t* p = (unnamed_pairs_t*)user_param;
+    for (size_t k = 0; k < num_pairs; ++k) {
+        const uint32_t i = i_idx[k], j = j_idx[k];
+        const float d2 = ij_dist2[k];
+        p->deg[i]++; p->deg[j]++;
+        if (d2 < p->near2[i]) { p->near2[i] = d2; p->partner[i] = j; }
+        if (d2 < p->near2[j]) { p->near2[j] = d2; p->partner[j] = i; }
+    }
+}
+
+// The elements of the atoms [beg, beg + n) from their bonds within UNNAMED_BOND, and the partner of each; whether most
+// of them are bonded
+static bool unnamed_work_out(const unnamed_t* u, uint32_t beg, uint32_t n, uint8_t* elem, uint32_t* partner) {
+    md_allocator_i* heap = md_get_heap_allocator();
+    uint32_t* deg = md_alloc(heap, n * sizeof(uint32_t));
+    float* near2  = md_alloc(heap, n * sizeof(float));
+    for (uint32_t i = 0; i < n; ++i) { deg[i] = 0; near2[i] = 1e30f; partner[i] = i; }
+    md_spatial_acc_t acc = { .alloc = heap };
+    md_spatial_acc_init(&acc, &(md_spatial_acc_desc_t){ .xyz = &u->xyz[beg].x, .stride = sizeof(md_float3_t), .count = n, .cutoff = UNNAMED_BOND, .unitcell = u->cell });
+    unnamed_pairs_t p = { deg, near2, partner };
+    md_spatial_acc_for_each_internal_pair_within_cutoff(&acc, UNNAMED_BOND, unnamed_pair, &p);
+    md_spatial_acc_free(&acc);
+    uint32_t bonded = 0;
+    for (uint32_t i = 0; i < n; ++i) {
+        const float d = sqrtf(near2[i]);
+        elem[i] = deg[i] == 1 && d < UNNAMED_H ? UNNAMED_E_H : deg[i] == 1 && d < UNNAMED_O ? UNNAMED_E_O : UNNAMED_E_C;
+        bonded += deg[i] > 0;
+    }
+    md_free(heap, deg, n * sizeof(uint32_t));
+    md_free(heap, near2, n * sizeof(float));
+    return 2u * bonded > n;
+}
+
+static float unnamed_distance(const unnamed_t* u, uint32_t i, uint32_t j) {
+    md_float3_t dx = md_float3_sub(u->xyz[j], u->xyz[i]);
+    if (u->cell) md_geom_min_image(dx.elem, 0, 1, u->cell);
+    return md_float3_length(dx);
+}
+
+// Whether the copy at beg is the template's molecule, its atoms in its order: each of its hydrogens and oxygens bonded
+// to its partner. Not each classified anew: a copy's conformation moves a dozen of 26k atoms across UNNAMED_H or
+// UNNAMED_O, and the copies of a molecule are to have the same elements (as its replicas, the same template)
+static bool unnamed_matches(const unnamed_t* u, const unnamed_group_t* g, uint32_t beg) {
+    for (uint32_t i = 0; i < g->n; ++i) {
+        if (g->elem[i] == UNNAMED_E_C) continue;
+        if (!(unnamed_distance(u, beg + i, beg + g->partner[i]) < UNNAMED_BOND)) return false;
+    }
+    return true;
+}
+
+static void unnamed_templates(void* arg, uint32_t beg, uint32_t end, uint32_t thread_idx) {
+    (void)thread_idx;
+    unnamed_t* u = (unnamed_t*)arg;
+    for (uint32_t k = beg; k < end; ++k) {
+        unnamed_group_t* g = &u->groups[k];
+        g->ok = unnamed_work_out(u, md_system_residue_atom_range(u->sys, g->tmpl).beg, g->n, g->elem, g->partner);
+    }
+}
+
+static void unnamed_copies(void* arg, uint32_t beg, uint32_t end, uint32_t thread_idx) {
+    (void)thread_idx;
+    unnamed_t* u = (unnamed_t*)arg;
+    md_allocator_i* heap = md_get_heap_allocator();
+    for (uint32_t k = beg; k < end; ++k) {
+        const unnamed_group_t* g = &u->groups[u->grp[k]];
+        if (!g->ok) continue;
+        const uint32_t a = md_system_residue_atom_range(u->sys, u->res[k]).beg;
+        const uint8_t* elem = g->elem;
+        uint8_t* own = NULL;
+        if (u->res[k] != g->tmpl && !unnamed_matches(u, g, a)) {
+            // (another molecule of the name and the count, or its atoms in another order)
+            md_atomic_fetch_add64(&u->mismatched, 1);
+            own = md_alloc(heap, g->n * (1 + sizeof(uint32_t)));
+            const bool ok = unnamed_work_out(u, a, g->n, own, (uint32_t*)(own + g->n));
+            elem = ok ? own : NULL;
+        }
+        if (elem) for (uint32_t i = 0; i < g->n; ++i) u->sys->atom.type_idx[a + i] = u->types[3u * k + elem[i]];
+        if (own) md_free(heap, own, g->n * (1 + sizeof(uint32_t)));
+    }
+}
+
+static bool residue_unnamed(const md_system_t* sys, size_t r) {
+    const md_urange_t range = md_system_residue_atom_range(sys, r);
+    if (range.end - range.beg < UNNAMED_MIN || !sys->residue.name) return false;
+    const md_particle_type_idx_t t = sys->atom.type_idx[range.beg];
+    for (uint32_t i = range.beg + 1; i < range.end; ++i) if (sys->atom.type_idx[i] != t) return false;
+    // (a name of an element is one: a sheet of graphene, all "C")
+    return md_atomic_number_from_symbol(md_particle_type_name(&sys->atom.type, t), false) == 0;
+}
+
+void md_system_infer_unnamed_elements(md_system_t* sys, const md_system_state_t* state, const md_executor_t* ex) {
+    const md_float3_t* xyz = state ? state->xyz : NULL;
+    if (!sys || !xyz || !sys->atom.type_idx || sys->residue.count == 0) return;
+    md_allocator_i* heap = md_get_heap_allocator();
+    md_array(uint32_t) res = NULL;
+    md_array(uint32_t) grp = NULL;
+    md_array(md_particle_type_idx_t) types = NULL;
+    md_array(unnamed_group_t) groups = NULL;
+    md_hashmap32_t type_map  = { .allocator = heap };
+    md_hashmap32_t group_map = { .allocator = heap };    // (type, atoms) -> group
+    size_t atoms = 0;
+    for (size_t r = 0; r < sys->residue.count; ++r) {
+        if (!residue_unnamed(sys, r)) continue;
+        const md_urange_t range = md_system_residue_atom_range(sys, r);
+        const uint32_t n = range.end - range.beg;
+        const md_particle_type_idx_t t = sys->atom.type_idx[range.beg];
+        const md_str_t name = md_particle_type_name(&sys->atom.type, t);
+        const uint64_t key = ((uint64_t)(uint32_t)t << 32) | n;
+        const uint32_t* found = (const uint32_t*)md_hashmap_get(&group_map, key);
+        uint32_t gi;
+        if (found) {
+            gi = *found;
+        } else {
+            gi = (uint32_t)md_array_size(groups);
+            unnamed_group_t g = { .tmpl = (uint32_t)r, .n = n };
+            md_array_push(groups, g, heap);
+            md_hashmap_add(&group_map, key, gi);
+        }
+        md_array_push(res, (uint32_t)r, heap);
+        md_array_push(grp, gi, heap);
+        md_array_push(types, md_system_particle_type_find_or_add(sys, &type_map, name, 1), heap);
+        md_array_push(types, md_system_particle_type_find_or_add(sys, &type_map, name, 6), heap);
+        md_array_push(types, md_system_particle_type_find_or_add(sys, &type_map, name, 8), heap);
+        atoms += n;
+    }
+    const uint32_t num_groups = (uint32_t)md_array_size(groups);
+    if (md_array_size(res)) {
+        for (uint32_t k = 0; k < num_groups; ++k) {
+            groups[k].elem    = md_alloc(heap, groups[k].n);
+            groups[k].partner = md_alloc(heap, groups[k].n * sizeof(uint32_t));
+        }
+        unnamed_t u = { sys, xyz, state->unitcell.flags ? &state->unitcell : NULL, res, grp, types, groups, num_groups, 0 };
+        md_parallel_for(ex, num_groups, 1, unnamed_templates, &u);
+        md_parallel_for(ex, (uint32_t)md_array_size(res), 1, unnamed_copies, &u);
+        MD_LOG_INFO("%zu residues of %zu atoms, all of one name: their elements from their geometry (H, C, O)", md_array_size(res), atoms);
+        MD_LOG_DEBUG("Unnamed atoms: %u templates, %u copies not as their template", num_groups, (uint32_t)u.mismatched);
+        for (uint32_t k = 0; k < num_groups; ++k) {
+            md_free(heap, groups[k].elem, groups[k].n);
+            md_free(heap, groups[k].partner, groups[k].n * sizeof(uint32_t));
+        }
+    }
+    md_hashmap_free(&type_map);
+    md_hashmap_free(&group_map);
+    md_array_free(res, heap);
+    md_array_free(grp, heap);
+    md_array_free(types, heap);
+    md_array_free(groups, heap);
 }

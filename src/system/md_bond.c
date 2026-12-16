@@ -240,6 +240,12 @@ void md_bond_get(md_atom_pair_t* out_pairs, md_bond_flags_t* out_flags, const md
     }
 }
 
+void md_bond_conn_build(md_bond_conn_data_t* conn, const md_atom_pair_t* pairs, const md_bond_flags_t* flags, size_t bond_count, size_t atom_count, md_allocator_i* alloc) {
+    MD_ASSERT(conn);
+    md_memset(conn, 0, sizeof(*conn));
+    build_connectivity(conn, pairs, flags, bond_count, atom_count, alloc);
+}
+
 void md_bond_data_expand(md_bond_data_t* out, const md_bond_data_t* b, size_t atom_count, md_allocator_i* alloc) {
     MD_ASSERT(out);
     MD_ASSERT(b);

@@ -333,10 +333,13 @@ static inline int32_t md_molecule_parent(const md_molecule_t* mol, size_t k) { r
 //   atom_slot to match.
 //
 // MOLECULE TYPES. The molecule of a topology is of the molecule type the topology gives it (a GROMACS molecule type, by
-// its name). Any other molecule is of an inferred type (MD_MOLECULE_TYPE_FLAG_INFERRED), shared by the molecules made
-// alike: of the same part types in the same order, as many atoms of each particle type and as many bonds between each
-// pair of particle types (counted, not placed: two molecules of these which are bonded differently share a type). The given
-// types come first, the inferred after them, and are inferred anew with the molecules.
+// its name). Any other molecule is of an inferred type (MD_MOLECULE_TYPE_FLAG_INFERRED), shared by the molecules of one
+// layout: of the same part types in the same order, each atom of the same particle type at the same place (counted
+// from the molecule's first atom) and each bond which holds it between the same places, of the same kind. So the k-th
+// atom of a molecule of a type is the same atom in each of them: what a script refers to by its place, what a view
+// draws once for every copy. Two molecules of the same parts and atoms listed in another order are of two types (of
+// the same name). Unlike a structure, a type is of the molecule alone (the bonds out of it, a metal's coordination,
+// are not its). The given types come first, the inferred after them, and are inferred anew with the molecules.
 //
 // STRUCTURES. The molecules which are copies of one another share a structure: as many atoms, slot by slot of the same
 // particle type and in the same residue of the molecule (counted from the residue of its first slot), each with the

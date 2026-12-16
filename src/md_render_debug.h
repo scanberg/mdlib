@@ -28,7 +28,9 @@ enum {
     MD_RENDER_DEBUG_NO_OCCLUSION     = 1u << 0,
     MD_RENDER_DEBUG_NO_COMPUTE_RASTER = 1u << 1,
     MD_RENDER_DEBUG_KBUFFER_SPLIT    = 1u << 2,
-    MD_RENDER_DEBUG_TRIANGLES_UNSHARED = 1u << 3,   /* three vertices a triangle, as without SV_PrimitiveID in fragments
+    MD_RENDER_DEBUG_NO_SPLINE_TUBES  = 1u << 3,     /* spline parts in the hardware raster at any size: the exact sweep,
+                                                       never the compute raster's round tube (spline_tube_radius) */
+    MD_RENDER_DEBUG_TRIANGLES_UNSHARED = 1u << 4,   /* three vertices a triangle, as without SV_PrimitiveID in fragments
                                                        (meshlets always are: meshlet_vs) */
 };
 void md_render_debug_view(md_render_view_t view, uint32_t options, float small_pixels);

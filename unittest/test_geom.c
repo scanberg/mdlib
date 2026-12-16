@@ -1644,3 +1644,28 @@ UTEST(geom, unitcell_extent_angles_round_trip) {
     md_unitcell_extract_extent_angles(&v[0], &v[1], &v[2], &v[3], &v[4], &v[5], &none);
     EXPECT_EQ(0.0, v[3]);
 }
+
+// The cross covariances of aerosol's PEP2 (a fibre 565 A long, singular values 26324 : 250 : 98) against two rigid
+// copies. The fast SVD (float Jacobi on C^T C) gave rotations 0.02 off about the fibre's own axis: 1 A at its surface.
+// The optimal R makes R C symmetric (C's polar factor): its asymmetry measures the error
+UTEST(geom, extract_rotation_ill_conditioned) {
+    const float c[2][9] = {
+        { 11745.6895f, 3335.02197f, 717.746155f, 19007.6465f, 5115.68604f, 1248.44849f, 11947.9814f, 3373.69263f, 541.359863f },
+        { 9035.06055f, -8928.49805f, -8394.29785f, 10721.2695f, -10664.3184f, -9718.41406f, -7092.34521f, 6737.22217f, 6513.06934f },
+    };
+    for (int t = 0; t < 2; ++t) {
+        md_float3x3_t C;
+        for (int i = 0; i < 3; ++i) for (int j = 0; j < 3; ++j) C.elem[i][j] = c[t][3 * i + j];
+        const md_float3x3_t R = md_float3x3_extract_rotation(C);
+        const md_float3x3_t H = md_float3x3_mul(R, C);
+        const md_float3x3_t RtR = md_float3x3_mul(md_float3x3_transpose(R), R);
+        double asym = 0.0, orth = 0.0;
+        for (int i = 0; i < 3; ++i) for (int j = 0; j < 3; ++j) {
+            asym = fmax(asym, fabs((double)H.elem[i][j] - H.elem[j][i]));
+            orth = fmax(orth, fabs((double)RtR.elem[i][j] - (i == j)));
+        }
+        EXPECT_LT(asym, 0.1);     // was 7.3 and 5.5
+        EXPECT_LT(orth, 1.0e-5);
+        EXPECT_GT(md_float3x3_determinant(R), 0.0f);
+    }
+}

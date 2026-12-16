@@ -184,7 +184,10 @@ extern const md_render_mol_bond_style_t md_render_mol_bond_styles[MD_RENDER_MOL_
 #define MD_RENDER_MOL_SMALL 16
 
 /* Levels of spacefill's level of detail, at most (md_render_mol_topo_t) */
-#define MD_RENDER_MOL_LOD_LEVELS 4
+#define MD_RENDER_MOL_LOD_LEVELS 6
+/* Each level's band the one before's times this: its points stand for up to 4 of the one before's, their radius
+   4^(1/3) the radius of those, as many pixels across where they take over */
+#define MD_RENDER_MOL_LOD_STEP 0.62996f
 
 /* The cartoon's rings of nucleotides: 3 .. 7 atoms (MD_RING_MAX_SIZE), a
    batch for each size there is */
@@ -380,6 +383,18 @@ typedef struct md_render_mol_topo_t {
     uint32_t      stick_count;
     md_gpu_addr_t stick_points;            /* uint32 [2 * stick_count]: C1', N          */
     md_gpu_addr_t stick_segment;           /* uint32 [stick_count]                     */
+    /* The rods, the cartoon's nucleotides far away (cartoon.tube): a
+       nucleotide with a base ring, from its C1' (coarse grained: the C4')
+       to the base's ring atom farthest from the glycosidic N in bonds (a
+       purine's N1, a pyrimidine's C4: the pair's two rods meet between the
+       bases). The
+       key: per nucleotide (segment) the point standing for it in the
+       handover (md_render_fade_t BY_ID): its C4', else its C1', else 0. */
+    uint32_t      rod_count;
+    md_gpu_addr_t rod_points;              /* uint32 [2 * rod_count]: C1', the base's far atom */
+    md_gpu_addr_t rod_segment;             /* uint32 [rod_count]                       */
+    uint32_t      nucleotide_count;        /* sys->nucleic_backbone.segment.count      */
+    md_gpu_addr_t nucleotide_key;          /* uint32 [nucleotide_count]                */
 
     /* The gaps of the chains, md_gl's: per break (a residue with
        MD_RESIDUE_FLAG_BREAK_AFTER) the cartoon's, where a side has a
@@ -493,7 +508,7 @@ typedef struct md_render_mol_topo_t {
        hydrogen going with the heavy atom before it. Consecutive light ones
        of a molecule, bonded, merge up to 10 (a glycine and its neighbour).
        Each next level runs over the points of the one before, a cluster's
-       at a time: up to 8 consecutive, about equal, ending where the next is
+       at a time: up to 4 consecutive, about equal, ending where the next is
        not within two bonds of the run (one of atoms of no bonds, a model of
        beads unbonded, joining its neighbour in the molecule's order); a
        level of more than 3/4 of the points it runs over is not made. A cluster of one point (a molecule down to
@@ -514,7 +529,8 @@ typedef struct md_render_mol_topo_t {
        static atom's point (points 0 .. point_count - small_atom_count - 1)
        its first level's point, and lod_key[j] each of level j's first
        lod_keyed[j - 1] points its point at level j + 1, as the batch of its
-       own level numbers the points (from its first: lod_count[j - 1] + k):
+       own level numbers the points (from its first: lod_count[j - 1] + k);
+       lod_key[0] the other points (small molecules', derived) themselves:
        the key of their fade (md_render_fade_t.key), so each hands over
        whole. A point never spans clusters of the level before, so its key
        point lies within their bounds. */
@@ -527,12 +543,15 @@ typedef struct md_render_mol_topo_t {
                                                                    within a molecule   */
     uint32_t      lod_keyed_clusters[MD_RENDER_MOL_LOD_LEVELS];
     md_gpu_addr_t lod_cluster_offset[MD_RENDER_MOL_LOD_LEVELS]; /* uint32 [count + 1] */
-    md_gpu_addr_t lod_key[MD_RENDER_MOL_LOD_LEVELS];            /* uint32: [0] per static
-                                                                   point, [j] per keyed
-                                                                   point of level j    */
+    md_gpu_addr_t lod_key[MD_RENDER_MOL_LOD_LEVELS];            /* uint32: [0] per point
+                                                                   and derived point, [j]
+                                                                   per keyed of level j */
     md_gpu_addr_t lod_range;               /* internal: uint2 per point, its static
                                               points [begin, end)                       */
     md_gpu_addr_t lod_residue;             /* uint32 per point                          */
+    md_gpu_addr_t lod_bond;                /* internal: float per static point, half of each
+                                              of its bonds summed (covalent radii): the
+                                              colours' weights (md_render_mol_lod_colors) */
 
     /* The small molecules, regrouped by md_render_mol_update */
     uint32_t      small_molecule_count;
@@ -774,10 +793,14 @@ bool md_render_mol_points_of(md_render_mol_ctx_t kernels, md_gpu_stream_t stream
 
 /* The level of detail's colours: per point of it (topo->lod_point_count, uint32 RGBA8 at `out`, the caller's) the
    mean of its atoms' colours in atom_color, atom a's at a + atom_base (a template's molecule's: its attr_offset), rgb
-   about in linear light, for md_render_mol_rep_t.lod_color. Again whenever the colours change (a point stands for up
-   to thousands of atoms: one of theirs alone is no one's) */
+   about in linear light, for md_render_mol_rep_t.lod_color. Each atom weighted as weigh_as draws it (spacefill its
+   disc, licorice its sticks' halves and joint, ball and stick its ball and sticks' halves; NULL or another type:
+   alike), so the far colour is the near one's mean. Again whenever the colours change (a point stands for up to
+   thousands of atoms: one of theirs alone is no one's), or weigh_as's type or radii */
+struct md_render_mol_rep_t;
 bool md_render_mol_lod_colors(md_render_mol_ctx_t kernels, md_gpu_stream_t stream, const md_render_mol_topo_t* topo,
-                              const md_render_paged_t* atom_color, uint32_t atom_base, md_gpu_addr_t out);
+                              const md_render_paged_t* atom_color, uint32_t atom_base, const struct md_render_mol_rep_t* weigh_as,
+                              md_gpu_addr_t out);
 
 /* A frame's bonds' points (their lists of atoms' twins, what is drawn), as
    md_render_mol_points_of: the update writes those of the bonds it is given
@@ -961,15 +984,24 @@ typedef struct md_render_mol_rep_t {
            across which the atoms (those not of small molecules) hand over
            to the first level of the topology's spheres (its level of
            detail), each sphere whole, by THIN; level j + 1's to level j +
-           2's across the band halved j + 1 times (each level's spheres
-           about twice the radius of the last's). Their colour, visibility,
+           2's across the band times 4^(-1/3) j + 1 times (each level's
+           spheres about 4^(1/3) the radius of the last's). Their colour, visibility,
            selection and pick their atom's (MD_RENDER_MOL_HIT_RESIDUE).
            {0, 0}: atoms throughout. The representation's own fade goes on:
            its `in` on the atoms, its `out` on the spheres of every level
            that stand in for no coarser ones, THIN only. */
         struct { float radius_scale; float lod[2]; } spacefill;
-        struct { float radius; } licorice;
-        struct { float ball_scale; float stick_radius; } ball_and_stick;
+        /* lod as spacefill's: the atoms and the sticks (each end by its
+           atom's residue's sphere) hand over to the topology's spheres,
+           whole, drawn as Gaussian splats (md_render_sphere_style_t.splat:
+           their opacity what the sticks cover); the small molecules' atoms
+           throughout, their sticks thinning out alone. {0, 0}: none.
+           lod_far: the band across which the first level hands over to the
+           second, each next level's stepped from it (a splat stays fine
+           while it is a few pixels across, farther than the sticks); {0, 0}:
+           stepped from lod, as spacefill's */
+        struct { float radius; float lod[2]; float lod_far[2]; } licorice;
+        struct { float ball_scale; float stick_radius; float lod[2]; float lod_far[2]; } ball_and_stick;
         struct { float radius; } bonds;
         struct { float radius; } pairs;
         /* md_gl's: a ribbon along the protein backbone, oriented as the
@@ -984,7 +1016,10 @@ typedef struct md_render_mol_rep_t {
            tube, by THIN (its structure no longer readable); {0, 0}: none.
            A nucleic acid's band is 2 (1.6 + band_radius) wide and 2
            band_radius thick; ring_radius rounds the rings and is
-           that of the sticks (half their thickness). 0: md_gl's, 0.25 and
+           that of the sticks (half their thickness). Across `tube` a
+           nucleotide's rings and stick hand over to its rod (rod_count) of
+           rod_radius (0: 1 A), whole, by THIN, and the band to a round tube
+           of tube_radius, as the protein's. 0: md_gl's, 0.25 and
            0.2. ring_plate: the rings' plate within their rims, a fraction
            of ring_radius (md_render_polygon_style_t plate; 1: flat); 0:
            viamd's, 0.6, a dish. lipid_scale: the lipids' spheres and
@@ -1000,7 +1035,7 @@ typedef struct md_render_mol_rep_t {
            `out` goes to the spheres. lod_coarse: {start, end}, farther,
            across which all of the cartoon hands over to the topology's
            level of detail (spacefill's spheres, each level's band the one
-           before's halved; their colours rep's lod_color), by THIN: the
+           before's times 4^(-1/3); their colours rep's lod_color), by THIN: the
            cartoon's far fallback. {0, 0}: none; not with a fade `out` of the
            representation's own */
         struct {
@@ -1012,6 +1047,7 @@ typedef struct md_render_mol_rep_t {
             float lod_coarse[2];
             float tube[2];
             float tube_radius;
+            float rod_radius;
         } cartoon;
     } params;
 
@@ -1117,6 +1153,8 @@ enum {
                                            cartoon's lod band */
     MD_RENDER_MOL_PART_BACKBONE_TUBE = MD_RENDER_MOL_PART_LIPID_FAR + 2,
                                         /* the protein backbone's round tube past the cartoon's tube band */
+    MD_RENDER_MOL_PART_NUCLEIC_RODS,    /* the nucleotides' rods past the cartoon's tube band */
+    MD_RENDER_MOL_PART_NUCLEIC_TUBE,    /* the nucleic band's round tube past the cartoon's tube band */
     /* | a capsule part: its second halves across the periodic boundary (in a
        periodic cell every capsule part but the gaps is between the points'
        nearest images, drawn whole or in halves by two batches: the part

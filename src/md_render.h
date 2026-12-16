@@ -351,6 +351,14 @@ typedef struct md_render_sphere_style_t {
        sphere at each control point, the tube's stand-in far away (its
        attributes the parts', so a THIN handover between the two is exact) */
     bool  spline_index;
+    /* > 0: Gaussian splats, not opaque spheres: each sphere a Gaussian of
+       sigma radius / 2.5, its peak opacity 1 - e^(-splat radius) (per
+       Angstrom: the coverage of what it stands for grows with its size).
+       Not rastered: accumulated along each pixel's ray, nearest first, up
+       to the opaque surface, into a transparent layer (targets.layers, the
+       last, its depth negated; md_compose lights it as a cloud). Not in the
+       ids (not picked); not in a depth-only frame. Sparse geometry far away */
+    float splat;
 } md_render_sphere_style_t;
 
 typedef struct md_render_capsule_style_t {
@@ -723,10 +731,18 @@ typedef struct md_render_color_t {
    (each by its own key), and SHRINK scales it by the smaller of their
    factors. Clusters are dropped by the bounds of their
    visible elements: every key point must lie within them (a group's
-   centroid does, when its whole group is in the cluster). */
+   centroid does, when its whole group is in the cluster).
+   BY_ID (CAPSULES and POLYGONS, keyed, with ids): `key` gives instead each
+   element id (md_render_batch_t.id) the point that stands for the element,
+   across both bands: its depth how far through, its attribute what THIN
+   hashes. Elements of several batches with one id and one key point (a
+   nucleotide's rings, stick and rod) drop out and come in together: one
+   batch fading out across a band, another fading in across it, hand over
+   whole elements without holes. SHRINK is not keyed this way. */
 enum {
     MD_RENDER_FADE_SHRINK = 1u << 0,
     MD_RENDER_FADE_THIN   = 1u << 1,
+    MD_RENDER_FADE_BY_ID  = 1u << 2,
 };
 
 typedef struct md_render_fade_t {
@@ -734,7 +750,8 @@ typedef struct md_render_fade_t {
     float         in[2];           /* {start, end}, start > end; {0, 0}: none          */
     float         out[2];
     md_gpu_addr_t key;             /* uint32 per point: the point that stands for it
-                                      (an index into the same points); 0: itself  */
+                                      (an index into the same points); 0: itself;
+                                      BY_ID: uint32 per element id                */
 } md_render_fade_t;
 
 /* Copies of templates (CAPSULES): repeated structure held once. Element
@@ -896,33 +913,22 @@ typedef struct md_render_batch_t {
 
     md_render_fade_t   fade;
 
-    /* Aggregates: with instances in groups (transform_count of at least
-       128, no copies: culled 64 at a time, the groups along a grid of their
-       centres), a group whose bound is under aggregate_px pixels across
-       where it is nearest is drawn as one splat of its instances' statistics
-       in place of them: a soft, flat-topped blob of their covariance (their
-       centres' and each one's own extent) projected to the screen, its
-       optical depth their mass, in the mean of their colours (four points of
-       each), shaded by the principal axis of their surface normals and
-       darkened where those disagree (a rough, crowded group). Neighbouring
-       groups (8, 64 and 512 of the grid's order) under twice that together,
-       and flat on the screen (their spread out of their plane within a
-       pixel: not where the surface curves away at a profile), are one splat. The splats are blended front to back, a transparent
-       layer over the opaque surfaces, and where they are half opaque they
-       occlude (the depth pyramid's: what they hide is culled). A group stays
-       so up to 1.25 times that (no flicker at the threshold). Opaque batches
-       only, with the compute raster and the occlusion test on (else none).
-       No ids: a pick reports what is drawn behind a splat, if anything. 0:
-       none. */
-    float              aggregate_px;
     /* Residency (md_render_view_residents): an instance of this batch seen at
-       least resident_px pixels across (the culled instances of grouped
-       batches: those not drawn as aggregates) is a candidate to be drawn as
+       least resident_px pixels across (a resident: in the frustum, occluded
+       or not) is a candidate to be drawn as
        itself, the view choosing among them up to its budget
        (md_render_view_set_resident_budget), the largest on screen first, an
        instance drawn from a coordinate set of its own (its batch's set_of not
        0: a resident) favoured by 1.25. 0: none. */
     float              resident_px;
+    /* What an instance of this batch counts against the budget, in the
+       budget's units (the caller's: its atoms, say): 0, the batch's count.
+       Of batches over the same instances (a molecule's representations, its
+       levels of detail) give one resident_px, the rest 0, or each counts. */
+    uint32_t           resident_cost;
+    /* Its instances before this one never candidates: drawn as themselves
+       already (a template's own molecule, its coordinate set 0). */
+    uint32_t           resident_first;
     /* With attr_offset: the attributes instance i reads, at most: attr_first
        + attr_offset[i] and attr_span after (a template's atoms, attr_first its
        first), so that the view tells the instances with marks from those
@@ -1052,12 +1058,14 @@ typedef struct md_render_targets_t {
                                   of the raster, jittered as the image; anywhere:
                                   of the view unjittered, still under the jitter  */
     /* The transparent layers (TRANSPARENCY), while the frame last drawn has
-       transparent batches (else 0): three planes of layer_count x
+       transparent batches or splats (else 0): three planes of layer_count x
        layer_stride words, layer i of pixel p (y * width + x) at
        i * layer_stride + p of each:
          colour   RGBA8, sRGB-encoded base colour as `color`, a: opacity
          normal   two halves, view-space unit normal, octahedral as `normal`
-         depth    float, reverse Z as `depth`; 0: no layer here or behind
+         depth    float, reverse Z as `depth`; 0: no layer here or behind;
+                  negated: the splats' (md_render_sphere_style_t.splat),
+                  their accumulation, its depth their opacity's mean
        front to back, nearer than the opaque surface. */
     md_gpu_addr_t    layers;
     uint32_t         layer_count, layer_stride;
@@ -1179,7 +1187,11 @@ bool md_render_view_stats(md_render_view_t view, md_render_stats_t* out_stats);
 
 /* The resident set the view chose (the consumer's: it sees what is on screen), for the caller to supply (the
    instances' own coordinate sets): of the candidates of a raster (md_render_batch_t.resident_px), the largest on
-   screen whose elements (count a batch's instance) fit the budget. Asynchronous as md_render_view_stats: the latest
+   screen whose costs (md_render_batch_t.resident_cost) fit the budget, by size classes (a sixth of an octave): the
+   last one in part, its residents first, each in an order of its own the same every raster (a class of large
+   instances over the budget alone: some, not none; the same ones while nothing moves). A resident occluded is a
+   candidate still: the choice is of the frustum and the sizes, not of an occlusion test that flickers at its edge.
+   Asynchronous as md_render_view_stats: the latest
    raster complete since the last call, a frame or two late; false if none. At most cap entries written; *out_count
    those chosen (past cap: the list's own cap, MD_RENDER_RESIDENT_CAP, in the order found). */
 #define MD_RENDER_RESIDENT_CAP 16384u
@@ -1188,7 +1200,7 @@ typedef struct md_render_resident_t {
     uint32_t instance;
     float    px;           /* across on screen, as chosen (a resident's times 1.25) */
 } md_render_resident_t;
-void md_render_view_set_resident_budget(md_render_view_t view, uint64_t elements);
+void md_render_view_set_resident_budget(md_render_view_t view, uint64_t budget);     /* (in resident_cost's units) */
 bool md_render_view_residents(md_render_view_t view, md_render_resident_t* out, uint32_t cap, uint32_t* out_count,
                               uint32_t* out_raster);
 

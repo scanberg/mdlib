@@ -699,14 +699,14 @@ UTEST(render, spline_straight_parts) {
     EXPECT_GT(judged, (int)(W * H * 8 / 10));
     printf("    %d parts drawn (one hidden), %d pixels judged\n", np, judged);
 
-    /* the same with the compute raster asked for every part: spline parts
-       have none (their code would cost spheres and capsules registers), so
-       the same ids and depths to the bit, all from the hardware raster */
+    /* the same with the compute raster asked for every part but the spline parts' round tubes left out
+       (MD_RENDER_DEBUG_NO_SPLINE_TUBES; spline_tubes_small_in_the_compute_raster has them): the same ids and depths to
+       the bit, all from the hardware raster */
     md_render_view_t hw = md_render_view_create(fx.r, "hardware only");
     md_render_frame_t fh = f;
     md_render_debug_view(hw, MD_RENDER_DEBUG_NO_COMPUTE_RASTER, 0.0f);
     ASSERT_TRUE(md_render_view_draw(fx.gfx, hw, &fh, NULL));
-    md_render_debug_view(fx.view, 0, 1000.0f);
+    md_render_debug_view(fx.view, MD_RENDER_DEBUG_NO_SPLINE_TUBES, 1000.0f);
     ASSERT_TRUE(md_render_view_draw(fx.gfx, fx.view, &f, NULL));
     md_gpu_stream_sync(fx.gfx);
     md_render_stats_t st;
@@ -998,6 +998,84 @@ static void sweep_check_pixels(const cam_t* c, uint32_t W, uint32_t H, const swe
    in depth so its clusters take different strides along it: the parts where
    they change must meet as in the reference, and culling must find the same
    parts. The subsampling drops parts (the faded count) and draws fewer. */
+/* Spline parts small on screen go to the compute raster as their round tubes (spline_tube_radius): a capsule along
+   each part's chord. Of a straight tube (no profile) that is the sweep itself, so against the hardware raster's parts
+   the same pixels, depths within rounding, the same parts but at their seams, and normals (the resolve's, from the
+   tube: none left as the merge's) within a degree */
+UTEST(render, spline_tubes_small_in_the_compute_raster) {
+    fix_t fx;
+    if (!f_open(&fx)) UTEST_SKIP(f_skip_reason());
+    md_render_debug_spline_stride(0.0f);
+    const uint32_t W = 160, H = 120;
+    cam_t c = { .tan_half = 0.45f, .aspect = (float)W / H, .n = 0.1f };
+    enum { CH = 6, PER = 18, N = CH * PER };
+    float pos[N * 3];
+    uint32_t index[N];
+    for (int ch = 0; ch < CH; ++ch) {
+        for (int k = 0; k < PER; ++k) {
+            const int i = ch * PER + k;
+            pos[3 * i + 0] = -5.0f + 0.6f * k;
+            pos[3 * i + 1] = -3.0f + 1.1f * ch + 0.05f * k;
+            pos[3 * i + 2] = -12.0f - 0.3f * ch + 0.1f * k;
+            index[i] = (uint32_t)i | (k == 0 ? MD_RENDER_SPLINE_FIRST : 0u) | (k == PER - 1 ? MD_RENDER_SPLINE_LAST : 0u);
+        }
+    }
+    md_render_batch_t b = {0};
+    b.key = 36; b.kind = MD_RENDER_SPLINES; b.count = N; b.points.count = N;
+    b.points.position = f_buf(&fx, pos, sizeof(pos));
+    b.index = f_buf(&fx, index, sizeof(index));
+    b.style.splines.radius = 0.25f;
+    md_render_frame_t f = frame_of(W, H, make_camera(&c), &b, 1);
+    md_render_view_t hw = md_render_view_create(fx.r, "hardware only");
+    md_render_debug_view(hw, MD_RENDER_DEBUG_NO_COMPUTE_RASTER, 0.0f);
+    md_render_debug_view(fx.view, 0, 1000.0f);         /* every part small */
+    for (int r = 0; r < 2; ++r) {
+        f.content[MD_RENDER_CONTENT_GEOMETRY]++;
+        ASSERT_TRUE(md_render_view_draw(fx.gfx, hw, &f, NULL));
+        ASSERT_TRUE(md_render_view_draw(fx.gfx, fx.view, &f, NULL));
+        md_gpu_stream_sync(fx.gfx);
+    }
+    md_render_stats_t st;
+    ASSERT_TRUE(md_render_view_stats(fx.view, &st));
+    EXPECT_EQ(0u, st.hardware[0] + st.hardware[1]);
+    EXPECT_EQ((uint32_t)N, st.compute[0] + st.compute[1]);            /* a part each point, half parts at the ends */
+    uint32_t* ia = malloc(W * H * 8); uint32_t* ib = malloc(W * H * 8);
+    float* da = malloc(W * H * 4); float* db = malloc(W * H * 4);
+    uint32_t* na = malloc(W * H * 4); uint32_t* nb = malloc(W * H * 4);
+    ASSERT_TRUE(f_read(&fx, md_render_view_targets(fx.view).id, ia, W * H * 8) && f_read(&fx, md_render_view_targets(hw).id, ib, W * H * 8) &&
+                f_read(&fx, md_render_view_targets(fx.view).depth, da, W * H * 4) && f_read(&fx, md_render_view_targets(hw).depth, db, W * H * 4) &&
+                f_read(&fx, md_render_view_targets(fx.view).normal, na, W * H * 4) && f_read(&fx, md_render_view_targets(hw).normal, nb, W * H * 4));
+    int covered = 0, edge = 0, depth_off = 0, ties = 0, normal_off = 0;
+    double worst_n = 0;
+    for (uint32_t i = 0; i < W * H; ++i) {
+        const bool ca = da[i] > 0.0f, cb = db[i] > 0.0f;
+        covered += cb;
+        if (ca != cb) { edge++; continue; }
+        if (!cb) continue;
+        if (fabsf(da[i] - db[i]) > 1e-4f * db[i]) {
+            if (depth_off < 6) printf("    pixel (%u, %u): depth %.9g vs %.9g\n", i % W, i / W, da[i], db[i]);
+            depth_off++;
+        }
+        if (ia[2 * i] != ib[2 * i] || ia[2 * i + 1] != ib[2 * i + 1]) ties++;
+        double n0[3], n1[3];
+        oct_decode(na[i], n0); oct_decode(nb[i], n1);
+        const double cs = dot3(n0, n1), deg = acos(cs > 1 ? 1 : cs < -1 ? -1 : cs) * 180.0 / 3.14159265358979;
+        if (deg > worst_n) worst_n = deg;
+        normal_off += deg > 1.0;
+    }
+    printf("    %d px covered: %d at an edge in one only, %d depths off, %d ties, normals at most %.3f degrees apart (%d past 1)\n",
+           covered, edge, depth_off, ties, worst_n, normal_off);
+    EXPECT_GT(covered, (int)(W * H / 20));
+    EXPECT_LT(edge, 1 + covered / 50);
+    EXPECT_EQ(0, depth_off);
+    EXPECT_LT(ties, 1 + covered / 20);
+    EXPECT_LT(normal_off, 1 + covered / 100);
+    free(ia); free(ib); free(da); free(db); free(na); free(nb);
+    md_render_debug_spline_stride(-1.0f);
+    md_render_view_destroy(fx.gfx, hw);
+    f_close(&fx);
+}
+
 UTEST(render, spline_subsampling_culling_changes_nothing) {
     fix_t fx;
     if (!f_open(&fx)) UTEST_SKIP(f_skip_reason());
@@ -1039,6 +1117,7 @@ UTEST(render, spline_subsampling_culling_changes_nothing) {
        there may differ at equal depths, depths nowhere. */
     md_render_view_t ref = md_render_view_create(fx.r, "reference, subsampled");
     md_render_debug_view(ref, MD_RENDER_DEBUG_NO_OCCLUSION | MD_RENDER_DEBUG_NO_COMPUTE_RASTER, 0.0f);
+    md_render_debug_view(fx.view, MD_RENDER_DEBUG_NO_SPLINE_TUBES, 0.0f);     /* the sweep's parts, small on screen as they are */
     md_render_frame_t fr = frame_of(W, H, make_camera(&c), &b, 1);
     md_render_frame_t f  = frame_of(W, H, make_camera(&c), &b, 1);
     md_render_camera_t moved = make_camera(&c);
@@ -1125,6 +1204,7 @@ UTEST(render, spline_subsampling_blends) {
     b.style.splines.axis    = f_buf(&fx, axis, N * 16);
     b.style.splines.profile = f_buf(&fx, profile, N * 16);
     free(pos); free(axis); free(profile); free(index);
+    md_render_debug_view(fx.view, MD_RENDER_DEBUG_NO_SPLINE_TUBES, 0.0f);     /* the sweep's parts at every stride */
     md_render_frame_t f = frame_of(W, H, make_camera(&c), &b, 1);
     float* d0 = malloc(W * H * 4);
     float* d1 = malloc(W * H * 4);
@@ -1204,6 +1284,8 @@ UTEST(render, spline_parts_past_the_records_drawn) {
     free(pos); free(axis); free(profile); free(index);
     md_render_debug_spline_stride(0.0f);
     md_render_view_t ref = md_render_view_create(fx.r, "reference, every record");
+    md_render_debug_view(ref, MD_RENDER_DEBUG_NO_SPLINE_TUBES, 0.0f);         /* every part in the hardware raster, small or not */
+    md_render_debug_view(fx.view, MD_RENDER_DEBUG_NO_SPLINE_TUBES, 0.0f);
     md_render_frame_t f = frame_of(W, H, make_camera(&c), &b, 1);
     for (int r = 0; r < 3; ++r) {                       /* its counts back: its lists as they ask */
         f.content[MD_RENDER_CONTENT_GEOMETRY]++;
@@ -1380,11 +1462,11 @@ UTEST(render, spline_curves_match_the_sweep) {
     EXPECT_GT(covered, (int)(W * H / 8));
     EXPECT_GT(judged_parts, covered / 2);
 
-    /* the compute raster asked for: spline parts stay with the hardware
-       raster, the same ids and depths to the bit */
+    /* the compute raster asked for, its round tubes left out: spline parts stay with the hardware raster, the same ids
+       and depths to the bit */
     md_render_view_t cr = md_render_view_create(fx.r, "compute raster");
     md_render_frame_t fc = f;
-    md_render_debug_view(cr, 0, 1000.0f);
+    md_render_debug_view(cr, MD_RENDER_DEBUG_NO_SPLINE_TUBES, 1000.0f);
     ASSERT_TRUE(md_render_view_draw(fx.gfx, cr, &fc, NULL));
     md_gpu_stream_sync(fx.gfx);
     md_render_stats_t st;
@@ -1494,6 +1576,7 @@ UTEST(render, spline_curves_match_the_sweep) {
     f.content[MD_RENDER_CONTENT_GEOMETRY]++;
     ASSERT_TRUE(md_render_view_draw(fx.gfx, fx.view, &f, NULL));
     cr = md_render_view_create(fx.r, "compute raster");
+    md_render_debug_view(cr, MD_RENDER_DEBUG_NO_SPLINE_TUBES, 1000.0f);     /* (its round tubes left out, as above) */
     ASSERT_TRUE(md_render_view_draw(fx.gfx, cr, &fc, NULL));
     md_gpu_stream_sync(fx.gfx);
     int cov3 = 0;
@@ -7779,6 +7862,52 @@ UTEST(render, coord_sets_per_instance) {
     f_close(&fx);
 }
 
+/* As coord_sets_per_instance, of packed points (md_render_points_t.packed): each set its own words and boxes. The
+   packed copy's fields were not of the set's (set_fields): every instance drew set 0's points */
+UTEST(render, coord_sets_packed) {
+    fix_t fx;
+    if (!f_open(&fx)) UTEST_SKIP(f_skip_reason());
+    const uint32_t W = 64, H = 16;
+    cam_t c = { .ortho = true, .half_h = 1.0f, .aspect = 4.0f, .n = 0.0f, .far_ = 100.0f };
+    /* a set: two words (q = 0 and 2 along x), padding, its one block's box (min corner, step 1) */
+    typedef struct { uint32_t words[4]; float box[4]; } set_t;
+    const set_t set0 = { { 0u, 2u, 0u, 0u }, { -3, 0, -10, 1 } };
+    const set_t set1 = { { 0u, 2u, 0u, 0u }, {  1, 0, -10, 1 } };
+    uint32_t colors[4] = { 0xFF0000FFu, 0xFF00FF00u, 0xFFFF0000u, 0xFF808080u };
+    uint32_t offs[2] = { 0, 2 };
+    uint32_t sets[2] = { 0, 1 };
+    md_gpu_addr_t base[2] = { f_buf(&fx, &set0, sizeof(set0)), f_buf(&fx, &set1, sizeof(set1)) };
+    md_render_batch_t b = {0};
+    b.key = 1; b.kind = MD_RENDER_SPHERES; b.count = 2; b.points.count = 2;
+    b.points.position = base[0];
+    b.points.packed.words = base[0];
+    b.points.packed.box = base[0] + 16u;
+    b.points.packed.split[0] = b.points.packed.split[1] = UINT32_MAX;
+    b.points.attr_count = 4;
+    b.points.color.data = f_buf(&fx, colors, sizeof(colors));
+    b.style.spheres.radius_add = 0.5f;
+    float xf[32] = { 1,0,0,0, 0,1,0,0, 0,0,1,0, 0,0,0,1,   1,0,0,0, 0,1,0,0, 0,0,1,0, 0,0,0,1 };
+    b.transform = xf;
+    b.transform_count = 2;
+    b.attr_offset = f_buf(&fx, offs, sizeof(offs));
+    b.coord_set = sets;
+    b.coord_set_base = base;
+    b.coord_set_count = 2;
+    b.coord_set_bytes = sizeof(set_t);
+    md_render_frame_t f = frame_of(W, H, make_camera(&c), &b, 1);
+    uint32_t* col = malloc(W * H * 4);
+    #define AT(wx) col[(H / 2) * W + (uint32_t)(((wx) / 4.0 * 0.5 + 0.5) * W)]
+    ASSERT_TRUE(md_render_view_draw(fx.gfx, fx.view, &f, NULL));
+    ASSERT_TRUE(f_read(&fx, md_render_view_targets(fx.view).color, col, W * H * 4));
+    EXPECT_TRUE(near_rgba(colors[0], AT(-3.0)));
+    EXPECT_TRUE(near_rgba(colors[1], AT(-1.0)));
+    EXPECT_TRUE(near_rgba(colors[2], AT(1.0)));
+    EXPECT_TRUE(near_rgba(colors[3], AT(3.0)));
+    #undef AT
+    free(col);
+    f_close(&fx);
+}
+
 UTEST(render, color_modes) {
     fix_t fx;
     if (!f_open(&fx)) UTEST_SKIP(f_skip_reason());
@@ -8711,6 +8840,114 @@ static int compare_views_ex(fix_t* fx, md_render_view_t a, md_render_view_t b, u
 
 static int compare_views(fix_t* fx, md_render_view_t a, md_render_view_t b, uint32_t W, uint32_t H, int* covered) {
     return compare_views_ex(fx, a, b, W, H, covered, false);
+}
+
+/* Splats (md_render_sphere_style_t.splat): each pixel of a sphere kept by a draw against its Gaussian's opacity there,
+   the same draw in every raster, so the compute raster and the culling still change nothing, raster after raster; and
+   they cover less than the spheres do, the front wall see-through */
+static int count_covered(fix_t* fx, md_render_view_t v, uint32_t W, uint32_t H);
+
+static double srgb_lin(double c) { return c <= 0.04045 ? c / 12.92 : pow((c + 0.055) / 1.055, 2.4); }
+static double lin_srgb(double c) { return c <= 0.0031308 ? c * 12.92 : 1.055 * pow(c, 1.0 / 2.4) - 0.055; }
+
+/* Gaussian splats: not in the opaque raster (its ids), but accumulated along each pixel's ray, nearest first, up to
+   the opaque surface, into the splats' layer: as a reference on the CPU does. Two clouds of splats, red and blue, their
+   depths interleaved, around an opaque sphere. The opacity behind is order-free (a product); the colour is not. */
+UTEST(render, splats_accumulate_into_a_layer) {
+    fix_t fx;
+    if (!f_open(&fx)) UTEST_SKIP(f_skip_reason());
+    const uint32_t W = 160, H = 120;
+    cam_t c = { .tan_half = 0.6f, .aspect = (float)W / H, .n = 0.1f };
+    enum { NS = 600 };
+    const float splat = 1.5f;
+    float* pos = malloc(NS * 12);
+    float* rad = malloc(NS * 4);
+    uint32_t seed = 777;
+    #define RND() (((seed = seed * 1664525u + 1013904223u) >> 8) / 16777216.0f)
+    for (int i = 0; i < NS; ++i) {
+        pos[3 * i + 0] = -7.0f + 14.0f * RND();
+        pos[3 * i + 1] = -5.0f + 10.0f * RND();
+        pos[3 * i + 2] = -10.0f - 10.0f * RND();
+        rad[i] = 0.3f + 0.9f * RND();
+    }
+    #undef RND
+    const float opq[3] = { 0.5f, -0.5f, -15.0f }, opr = 2.5f;
+    md_render_batch_t b[3];
+    memset(b, 0, sizeof(b));
+    b[0].key = 1; b[0].kind = MD_RENDER_SPHERES; b[0].count = 1; b[0].points.count = 1; b[0].points.position = f_buf(&fx, opq, 12);
+    b[0].style.spheres.radius_add = opr; b[0].color.mode = MD_RENDER_COLOR_UNIFORM; b[0].color.uniform = 0xFF808080u;
+    const uint32_t col[2] = { 0xFF2020E0u, 0xFFE04020u };     /* ABGR: red, blue */
+    for (int k = 0; k < 2; ++k) {
+        md_render_batch_t* x = &b[1 + k];
+        x->key = 2u + (uint32_t)k; x->kind = MD_RENDER_SPHERES; x->count = NS / 2; x->points.count = NS / 2;
+        x->points.position = f_buf(&fx, pos + 3 * k * (NS / 2), (NS / 2) * 12); x->points.radius = f_buf(&fx, rad + k * (NS / 2), (NS / 2) * 4);
+        x->style.spheres.radius_scale = 1.0f; x->style.spheres.splat = splat;
+        x->color.mode = MD_RENDER_COLOR_UNIFORM; x->color.uniform = col[k];
+    }
+    md_render_frame_t f = frame_of(W, H, make_camera(&c), b, 3);
+    ASSERT_TRUE(md_render_view_draw(fx.gfx, fx.view, &f, NULL));
+    md_gpu_stream_sync(fx.gfx);
+    md_render_targets_t tg = md_render_view_targets(fx.view);
+    ASSERT_TRUE(tg.layers != 0);
+    ASSERT_EQ(1u, tg.layer_count);
+    const size_t np = (size_t)W * H;
+    uint32_t* L  = malloc(np * 12);
+    uint32_t* id = malloc(np * 8);
+    ASSERT_TRUE(f_read_buf(&fx, tg.layers, L, np * 12) && f_read(&fx, tg.id, id, np * 8));
+    int in_ids = 0, bad_a = 0, bad_c = 0, covered = 0, behind = 0;
+    double lc[2][3];
+    for (int k = 0; k < 2; ++k) for (int j = 0; j < 3; ++j) lc[k][j] = srgb_lin(((col[k] >> (8 * j)) & 0xFFu) / 255.0);
+    int* order = malloc(NS * sizeof(int));
+    for (int i = 0; i < NS; ++i) order[i] = i;
+    for (int i = 1; i < NS; ++i) for (int j = i; j > 0 && pos[3 * order[j] + 2] > pos[3 * order[j - 1] + 2]; --j) { int t = order[j]; order[j] = order[j - 1]; order[j - 1] = t; }
+    for (uint32_t y = 0; y < H; ++y) {
+        for (uint32_t x = 0; x < W; ++x) {
+            const uint32_t p = y * W + x;
+            if (id[2 * p + 1] != 0 && (id[2 * p + 1] >> 20) != 1u) in_ids++;
+            ray_t r = pixel_ray(&c, W, H, x + 0.5, y + 0.5);
+            double top = 1e30;
+            {
+                double oc[3] = { -opq[0], -opq[1], -opq[2] };
+                double bb = dot3(oc, r.d), cc = dot3(oc, oc) - (double)opr * opr, h = bb * bb - cc;
+                if (h >= 0) top = -bb - sqrt(h);
+            }
+            double T = 1.0, C[3] = { 0, 0, 0 };
+            for (int n = 0; n < NS && T >= 1.0 / 255.0; ++n) {
+                const int i = order[n];
+                const double cen[3] = { pos[3 * i], pos[3 * i + 1], pos[3 * i + 2] };
+                const double tc = dot3(cen, r.d);
+                if (tc > top) { behind++; continue; }
+                const double b2 = dot3(cen, cen) - tc * tc, R2 = (double)rad[i] * rad[i];
+                if (b2 >= R2) continue;
+                double al = (1.0 - exp(-(double)splat * rad[i])) * exp(-3.125 * b2 / R2);
+                if (al > 0.99) al = 0.99;
+                if (al < 1.0 / 1024.0) continue;
+                for (int j = 0; j < 3; ++j) C[j] += T * al * lc[i >= NS / 2][j];
+                T *= 1.0 - al;
+            }
+            const double A = 1.0 - T;
+            const uint32_t cw = L[p], dw = L[2 * np + p];
+            const double ga = dw ? (cw >> 24) / 255.0 : 0.0;
+            if (fabs(ga - A) > 3.0 / 255.0) {
+                bad_a++;
+                if (bad_a <= 6) printf("    pixel (%u, %u): the layer's opacity %.3f, the reference's %.3f\n", x, y, ga, A);
+            }
+            if (A >= 8.0 / 255.0 && dw) {
+                covered++;
+                double e = 0.0;
+                for (int j = 0; j < 3; ++j) e = fmax(e, fabs(((cw >> (8 * j)) & 0xFFu) / 255.0 - lin_srgb(C[j] / A)));
+                if (e > 6.0 / 255.0) { bad_c++; if (bad_c <= 6) printf("    pixel (%u, %u): its colour off by %.0f / 255\n", x, y, e * 255.0); }
+            }
+        }
+    }
+    printf("    %d pixels covered, %d splats' pixels behind the opaque sphere; %d opacities and %d colours off\n", covered, behind, bad_a, bad_c);
+    EXPECT_EQ(0, in_ids);
+    EXPECT_GT(covered, (int)(np / 2));
+    EXPECT_GT(behind, 0);
+    EXPECT_LE(bad_a, (int)(np / 200));
+    EXPECT_LE(bad_c, (int)(np / 200));
+    free(order); free(L); free(id); free(pos); free(rad);
+    f_close(&fx);
 }
 
 UTEST(render, culling_and_compute_raster_change_nothing) {
@@ -9932,6 +10169,94 @@ UTEST(render, fade_key_hands_over_groups) {
     f_close(&fx);
 }
 
+/* BY_ID: groups of a hexagon and a stick fading out across a band and a rod
+   fading in across it, each element with its group's id, keyed per id by the
+   group's centre: every group is drawn whole one way or the other (all of its
+   near elements or its rod, never a mix nor nothing), both ways happen within
+   the band, and the faded count is the groups' elements so dropped. */
+UTEST(render, fade_by_id_hands_over_whole_groups) {
+    fix_t fx;
+    if (!f_open(&fx)) UTEST_SKIP(f_skip_reason());
+    enum { COLS = 8, ROWS = 6, G = COLS * ROWS, PG = 8 };
+    const uint32_t W = 32 * COLS, H = 32 * ROWS;
+    cam_t c = { .tan_half = 0.5f, .aspect = (float)W / H, .n = 0.1f };
+    md_render_camera_t cam = make_camera(&c);
+    const float px = fabsf(cam.proj[5]) * 0.5f * (float)H;
+    float pos[G * PG * 3];
+    uint32_t hidx[G * 6], sidx[G * 2], ridx[G * 2], gid[G], key[G];
+    float zg[G];
+    for (uint32_t g = 0; g < G; ++g) {
+        const uint32_t col = g % COLS, row = g / COLS;
+        const double z = -(5.0 + 12.0 * ((g * 7u) % G) / (G - 1));       /* depths 5 .. 17, mixed over the screen */
+        zg[g] = (float)-z;
+        const double cell = 2.0 * -z * c.tan_half / ROWS;                 /* a cell's height at that depth */
+        double ctr[3] = { ((col + 0.5) / COLS * 2.0 - 1.0) * -z * c.tan_half * c.aspect,
+                          ((row + 0.5) / ROWS * 2.0 - 1.0) * -z * c.tan_half, z };
+        double q[8][3];
+        poly_corners(q, 6, ctr, 0.22 * cell, 20, 30, false, 0.0);
+        float* p = pos + g * PG * 3;
+        for (int j = 0; j < 6; ++j) for (int i = 0; i < 3; ++i) p[3 * j + i] = (float)q[j][i];
+        for (int i = 0; i < 3; ++i) p[18 + i] = (float)ctr[i];
+        p[21] = (float)ctr[0]; p[22] = (float)(ctr[1] + 0.3 * cell); p[23] = (float)ctr[2];
+        for (int j = 0; j < 6; ++j) hidx[6 * g + j] = g * PG + j;
+        sidx[2 * g] = g * PG + 6; sidx[2 * g + 1] = g * PG + 0;
+        ridx[2 * g] = g * PG + 6; ridx[2 * g + 1] = g * PG + 7;
+        gid[g] = g;
+        key[g] = g * PG + 6;
+    }
+    const float band[2] = { px / 7.0f, px / 15.0f };
+    md_gpu_addr_t P = f_buf(&fx, pos, sizeof(pos)), ID = f_buf(&fx, gid, sizeof(gid)), K = f_buf(&fx, key, sizeof(key));
+    md_render_batch_t b[3];
+    memset(b, 0, sizeof(b));
+    for (int k = 0; k < 3; ++k) {
+        b[k].key = 31 + k;
+        b[k].count = G;
+        b[k].points.position = P; b[k].points.count = G * PG; b[k].points.attr_count = G * PG;
+        b[k].id = ID;
+        b[k].color.mode = MD_RENDER_COLOR_UNIFORM;
+        b[k].color.uniform = k == 2 ? 0xFF00FF00u : 0xFF0000FFu;
+        b[k].fade.mode = MD_RENDER_FADE_THIN | MD_RENDER_FADE_BY_ID;
+        b[k].fade.key  = K;
+        memcpy(k == 2 ? b[k].fade.in : b[k].fade.out, band, sizeof(band));
+    }
+    b[0].kind = MD_RENDER_POLYGONS; b[0].index = f_buf(&fx, hidx, sizeof(hidx));
+    b[0].style.polygons.corners = 6; b[0].style.polygons.radius = 0.02f;
+    b[1].kind = MD_RENDER_CAPSULES; b[1].index = f_buf(&fx, sidx, sizeof(sidx)); b[1].style.capsules.radius = 0.06f;
+    b[2].kind = MD_RENDER_CAPSULES; b[2].index = f_buf(&fx, ridx, sizeof(ridx)); b[2].style.capsules.radius = 0.15f;
+    md_render_frame_t f = frame_of(W, H, cam, b, 3);
+    uint32_t* col = malloc((size_t)W * H * 4);
+    {
+        ASSERT_TRUE(md_render_view_draw(fx.gfx, fx.view, &f, NULL));
+        md_gpu_stream_sync(fx.gfx);
+        md_render_stats_t st;
+        ASSERT_TRUE(md_render_view_stats(fx.view, &st));
+        ASSERT_TRUE(f_read(&fx, md_render_view_targets(fx.view).color, col, (size_t)W * H * 4));
+        uint32_t n_near = 0, n_far = 0, n_mixed = 0, n_none = 0, in_near = 0, in_far = 0;
+        for (uint32_t g = 0; g < G; ++g) {
+            const uint32_t cx = (g % COLS) * 32, cy = (ROWS - 1 - g / COLS) * 32;
+            uint32_t red = 0, green = 0;
+            for (uint32_t y = cy; y < cy + 32; ++y) for (uint32_t x = cx; x < cx + 32; ++x) {
+                const uint32_t v = col[y * W + x], r = v & 0xFF, gr = (v >> 8) & 0xFF;
+                red += r > 128 && gr < 64;
+                green += gr > 128 && r < 64;
+            }
+            if (red && green) n_mixed++; else if (red) n_near++; else if (green) n_far++; else n_none++;
+            if (zg[g] > 7.0f && zg[g] < 15.0f) { in_near += red && !green; in_far += green && !red; }
+            if (zg[g] < 6.9f) EXPECT_TRUE(red && !green);
+            if (zg[g] > 15.1f) EXPECT_TRUE(green && !red);
+        }
+        EXPECT_EQ(0u, n_mixed);
+        EXPECT_EQ(0u, n_none);
+        EXPECT_GT(in_near, 0u);
+        EXPECT_GT(in_far, 0u);
+        EXPECT_EQ(n_near * 1u + n_far * 2u, (uint32_t)st.faded);
+        printf("    %u groups: %u near, %u as rods (%u and %u within the band), faded %u\n",
+               (unsigned)G, n_near, n_far, in_near, in_far, (unsigned)st.faded);
+    }
+    free(col);
+    f_close(&fx);
+}
+
 /* SHRINK: a sphere's radius scales down to 0 across `out` and up from 0
    across `in`, linearly in depth. Against analytic spheres of those radii
    (coverage, depth, a pick on one in the band), and the spheres past a band
@@ -10842,7 +11167,7 @@ static void lod_fit_errors(const lod_host_t* h, const md_system_t* sys, const md
 }
 
 /* The handover from level m to level m + 1 (m = 0: from the atoms to the first level's points; levels 1-based): the
-   lod band set so that its m-th halving lies across the middle of the depths of the points of level m + 1, every
+   lod band set so that its m-th step (MD_RENDER_MOL_LOD_STEP) lies across the middle of the depths of the points of level m + 1, every
    band before wholly passed and every one after not reached (the view far enough for that: its nearest point at
    least as far as the depths' spread). Drawn, against the same batches unfaded with the visibility the THIN hashes
    give each element by the point at level m + 1 that stands for it: a child out where its parent is in, to the bit.
@@ -10894,8 +11219,8 @@ static int lod_handover(fix_t* fx, const lod_host_t* h, const md_render_mol_topo
     rep.key  = 7;
     rep.type = MD_RENDER_MOL_REP_SPACEFILL;
     rep.params.spacefill.radius_scale = 1.0f;
-    rep.params.spacefill.lod[0] = band[0] * (float)(1u << m);
-    rep.params.spacefill.lod[1] = band[1] * (float)(1u << m);
+    rep.params.spacefill.lod[0] = band[0] / powf(MD_RENDER_MOL_LOD_STEP, (float)m);
+    rep.params.spacefill.lod[1] = band[1] / powf(MD_RENDER_MOL_LOD_STEP, (float)m);
     rep.color.mode = MD_RENDER_COLOR_UNIFORM;
     rep.color.uniform = 0xFF8080FFu;
     md_render_batch_t b[2 + 2 * MD_RENDER_MOL_LOD_LEVELS], r[2 + 2 * MD_RENDER_MOL_LOD_LEVELS];
@@ -10929,7 +11254,7 @@ static int lod_handover(fix_t* fx, const lod_host_t* h, const md_render_mol_topo
             int covered = 0;
             diff = compare_views(fx, fx->view, ref, W, H, &covered);
             printf("    level %u to %u across %.2f .. %.2f px/A: %u of %u as their sphere, %d pixels covered, %d differ\n", m, m + 1,
-                   rep.params.spacefill.lod[0] / (float)(1u << m), rep.params.spacefill.lod[1] / (float)(1u << m), *took, np, covered, diff);
+                   rep.params.spacefill.lod[0] * powf(MD_RENDER_MOL_LOD_STEP, (float)m), rep.params.spacefill.lod[1] * powf(MD_RENDER_MOL_LOD_STEP, (float)m), *took, np, covered, diff);
         }
         md_render_view_destroy(fx->gfx, ref);
     }
@@ -11125,9 +11450,10 @@ UTEST(render, mol_lod_of_lipids) {
     EXPECT_GE(pieces, 64u * 5u);
     EXPECT_LE(per_lipid_max, 7u);
     EXPECT_EQ(0u, broken);
-    ASSERT_EQ(2u, h.levels);
-    EXPECT_EQ(64u, h.count[1]);
-    EXPECT_EQ(0u, h.keyed[1]);
+    ASSERT_EQ(3u, h.levels);                                /* pieces, pairs of them or so, the lipids */
+    EXPECT_EQ(64u, h.count[2]);
+    EXPECT_EQ(0u, h.keyed[2]);
+    EXPECT_EQ(h.count[1], h.keyed[1]);
     EXPECT_EQ(h.count[0], h.keyed[0]);
 
     md_gpu_mem_t mem = md_gpu_malloc(fx.gfx, MD_GPU_MEM_DEVICE, plan.size);
@@ -11161,9 +11487,10 @@ UTEST(render, mol_lod_of_lipids) {
     uint32_t zero = 0;
     for (uint32_t i = 0; i < h.total; ++i) {
         const uint32_t j = i < h.count[0] ? 0 : 1;
+        zero += pts[4 * i + 3] == 0.0f;
+        if (j && i < h.count[0] + h.count[1]) continue;     /* the pieces' pairs: neither */
         hi[j] = MD_MAX(hi[j], pts[4 * i + 3]);
         if (j) lo1 = MD_MIN(lo1, pts[4 * i + 3]);
-        zero += pts[4 * i + 3] == 0.0f;
     }
     printf("    piece radii up to %.2f A, a lipid's %.2f to %.2f A, %u not drawn\n", hi[0], lo1, hi[1], zero);
     EXPECT_LT(hi[0], 6.0f);
@@ -11171,13 +11498,13 @@ UTEST(render, mol_lod_of_lipids) {
     EXPECT_LT(hi[1], 14.0f);
     EXPECT_EQ(0u, zero);
 
-    /* the pieces to the lipids' spheres, against the bits (the band halved once, over the lipids' depths) */
+    /* to the lipids' spheres, against the bits (the band stepped twice, over the lipids' depths) */
     const uint32_t W = 160, H = 120;
     double zspan = 0;
     md_render_camera_t cam = lod_camera(&h, &state, n, W, H, 0.0, &zspan);
     cam = lod_camera(&h, &state, n, W, H, zspan * 1.2 + 20.0, NULL);
     uint32_t took = 0, parents = 0;
-    EXPECT_EQ(0, lod_handover(&fx, &h, &topo, dyn, &atoms, pts, n, 1, cam, W, H, content, &took, &parents));
+    EXPECT_EQ(0, lod_handover(&fx, &h, &topo, dyn, &atoms, pts, n, 2, cam, W, H, content, &took, &parents));
     EXPECT_GT(took, parents / 10);
     EXPECT_LT(took, parents - parents / 10);
 
@@ -11275,13 +11602,13 @@ UTEST(render, mol_spacefill_lod) {
         EXPECT_EQ(0u, b[1].fade.mode);
         uint32_t k = 2;
         float s = 1.0f;
-        for (uint32_t j = 0; j < h.levels; ++j, s *= 0.5f) {
+        for (uint32_t j = 0; j < h.levels; ++j, s *= MD_RENDER_MOL_LOD_STEP) {
             if (h.keyed[j]) {
                 EXPECT_EQ((uint64_t)7 << 8 | (MD_RENDER_MOL_PART_LOD + 2 * j), b[k].key);
                 EXPECT_EQ(h.keyed[j], b[k].count);
                 EXPECT_EQ(topo.lod_key[j + 1], b[k].fade.key);
-                EXPECT_EQ(4.0f * s, b[k].fade.in[0]);
-                EXPECT_EQ(1.5f * s, b[k].fade.out[1]);
+                EXPECT_NEAR(4.0f * s, b[k].fade.in[0], 1e-5f);
+                EXPECT_NEAR(3.0f * MD_RENDER_MOL_LOD_STEP * s, b[k].fade.out[1], 1e-5f);
                 k++;
             }
             if (h.count[j] > h.keyed[j]) {
@@ -11305,6 +11632,43 @@ UTEST(render, mol_spacefill_lod) {
         EXPECT_EQ(0, lod_handover(&fx, &h, &topo, dyn, &atoms, pts, n, m, cam, W, H, content, &took, &parents));
         EXPECT_GT(took, parents / 10);
         EXPECT_LT(took, parents - parents / 10);
+    }
+
+    /* Licorice: the same levels as splats, the first's band to the second its own (lod_far), the next ones stepped from
+       it; a far band not past lod's end, or wider than a step, refused */
+    {
+        md_render_mol_rep_t lr = rep;
+        lr.type = MD_RENDER_MOL_REP_LICORICE;
+        memset(&lr.params, 0, sizeof(lr.params));
+        lr.params.licorice.radius = 0.3f;
+        lr.params.licorice.lod[0] = 4.0f; lr.params.licorice.lod[1] = 3.0f;
+        lr.params.licorice.lod_far[0] = 1.2f; lr.params.licorice.lod_far[1] = 0.9f;
+        md_render_batch_t lb[64];
+        const uint32_t ln = md_render_mol_emit(&topo, dyn, &atoms, &lr, lb, 64);
+        ASSERT_GT(ln, 2u);
+        ASSERT_LE(ln, 64u);
+        uint32_t levels_seen = 0;
+        for (uint32_t k = 0; k < ln; ++k) {
+            const uint32_t part = (uint32_t)(lb[k].key & 0xFFu) - MD_RENDER_MOL_PART_LOD;
+            if (part >= 2u * MD_RENDER_MOL_LOD_LEVELS) continue;
+            const uint32_t j = part / 2;
+            const float s = j == 0 ? 1.0f : powf(MD_RENDER_MOL_LOD_STEP, (float)(j - 1));
+            const float in0 = j == 0 ? 4.0f : 1.2f * s, in1 = j == 0 ? 3.0f : 0.9f * s;
+            EXPECT_GT(lb[k].style.spheres.splat, 0.0f);
+            EXPECT_NEAR(in0, lb[k].fade.in[0], 1e-5f);
+            EXPECT_NEAR(in1, lb[k].fade.in[1], 1e-5f);
+            if ((part & 1u) == 0) {                       /* keyed: out across the next level's band */
+                const float t = j == 0 ? 1.0f : MD_RENDER_MOL_LOD_STEP;
+                EXPECT_NEAR(j == 0 ? 1.2f : in0 * t, lb[k].fade.out[0], 1e-5f);
+                EXPECT_NEAR(j == 0 ? 0.9f : in1 * t, lb[k].fade.out[1], 1e-5f);
+            }
+            levels_seen |= 1u << j;
+        }
+        EXPECT_EQ((1u << h.levels) - 1u, levels_seen);
+        lr.params.licorice.lod_far[0] = 3.5f;             /* past lod's end */
+        EXPECT_EQ(0u, md_render_mol_emit(&topo, dyn, &atoms, &lr, lb, 64));
+        lr.params.licorice.lod_far[0] = 1.6f;             /* wider than a step */
+        EXPECT_EQ(0u, md_render_mol_emit(&topo, dyn, &atoms, &lr, lb, 64));
     }
 
     /* From far, each level's spheres, unfaded: a pick is a residue's, and they cover about what the atoms do */
@@ -11365,21 +11729,21 @@ UTEST(render, mol_spacefill_lod) {
         md_render_paged_t pc = { .data = f_buf(&fx, ac, (size_t)n * 4) };
         const md_gpu_addr_t LC = md_gpu_malloc(fx.gfx, MD_GPU_MEM_DEVICE, (size_t)h.total * 4).gpu;
         const md_gpu_addr_t LP = md_gpu_malloc(fx.gfx, MD_GPU_MEM_DEVICE, (size_t)h.total * 4).gpu;
-        ASSERT_TRUE(md_render_mol_lod_colors(kernels, fx.gfx, &topo, &pc, 0, LC));
+        ASSERT_TRUE(md_render_mol_lod_colors(kernels, fx.gfx, &topo, &pc, 0, NULL, LC));
         const uint32_t np = (n + 31) / 32;
         uint32_t* pg = malloc((size_t)np * 4);
         for (uint32_t i = 0; i < np; ++i) pg[i] = i;
         md_render_paged_t pp = pc;
         pp.pages = f_buf(&fx, pg, (size_t)np * 4);
         pp.page_shift = 5;
-        ASSERT_TRUE(md_render_mol_lod_colors(kernels, fx.gfx, &topo, &pp, 0, LP));
+        ASSERT_TRUE(md_render_mol_lod_colors(kernels, fx.gfx, &topo, &pp, 0, NULL, LP));
         /* a molecule's past atom_base: the colours one on, the same means */
         uint32_t* as = malloc(((size_t)n + 1) * 4);
         as[0] = 0xFF00FF00u;
         memcpy(as + 1, ac, (size_t)n * 4);
         md_render_paged_t ps = { .data = f_buf(&fx, as, ((size_t)n + 1) * 4) };
         const md_gpu_addr_t LS = md_gpu_malloc(fx.gfx, MD_GPU_MEM_DEVICE, (size_t)h.total * 4).gpu;
-        ASSERT_TRUE(md_render_mol_lod_colors(kernels, fx.gfx, &topo, &ps, 1, LS));
+        ASSERT_TRUE(md_render_mol_lod_colors(kernels, fx.gfx, &topo, &ps, 1, NULL, LS));
         md_gpu_stream_sync(fx.gfx);
         uint32_t* gots = malloc((size_t)h.total * 4);
         ASSERT_TRUE(f_read_buf(&fx, LS, gots, (size_t)h.total * 4));
@@ -11448,7 +11812,7 @@ UTEST(render, mol_spacefill_lod) {
 
         for (uint32_t i = 0; i < n; ++i) ac[i] = 0xFF808080u;
         pc.data = f_buf(&fx, ac, (size_t)n * 4);
-        ASSERT_TRUE(md_render_mol_lod_colors(kernels, fx.gfx, &topo, &pc, 0, LC));
+        ASSERT_TRUE(md_render_mol_lod_colors(kernels, fx.gfx, &topo, &pc, 0, NULL, LC));
         rc.atom_color = pc;
         rc.lod_color  = LC;
         DRAW_LEVEL1(pv, rc, c1);
@@ -15064,8 +15428,12 @@ UTEST(render, residency) {
     f.jitter = MD_RENDER_JITTER_GIVEN;
     md_render_stats_t st;
     md_render_resident_t* res = malloc(sizeof(md_render_resident_t) * MD_RENDER_RESIDENT_CAP);
-    for (int pass = 0; pass < 2; ++pass) {
-        const uint64_t budget = pass == 0 ? 100u * 4u : 0u;     /* a hundred instances' elements; none */
+    for (int pass = 0; pass < 4; ++pass) {
+        /* a hundred instances' elements; none; a hundred instances' costs of their own (resident_cost 25: atoms, say);
+           a hundred's, the first half of the instances never candidates (resident_first: drawn as themselves) */
+        const uint64_t budget = pass == 0 ? 100u * 4u : pass == 1 ? 0u : pass == 2 ? 100u * 25u : 100u * 4u;
+        b.resident_cost = pass == 2 ? 25u : 0u;
+        b.resident_first = pass == 3 ? NI / 2u : 0u;
         md_render_view_set_resident_budget(fx.view, budget);
         uint32_t n = 0, raster = 0, got = 0;
         for (int k = 0; k < 4; ++k) {
@@ -15078,13 +15446,14 @@ UTEST(render, residency) {
         EXPECT_GT(raster, 0u);
         int near = 0, wrong = 0;
         for (uint32_t j = 0; j < n; ++j) {
-            if (res[j].key != 7u || res[j].instance >= NI) { ++wrong; continue; }
+            if (res[j].key != 7u || res[j].instance >= NI || res[j].instance < b.resident_first) { ++wrong; continue; }
             near += (int)(res[j].instance % NX) < NX / 2;
         }
-        printf("    budget %llu elements: %u chosen (%d of the near half), raster %u\n", (unsigned long long)budget, n, near, raster);
+        printf("    budget %llu: %u chosen (%d of the near half), raster %u\n", (unsigned long long)budget, n, near, raster);
         EXPECT_EQ(0, wrong);
-        if (pass == 0) {
+        if (pass != 1) {
             EXPECT_LE(n, 100u);
+            if (pass == 3) { EXPECT_GE(n, 30u); continue; }
             EXPECT_GE(n, 30u);                      /* (the histogram's bins a sixth of an octave: the cut under it) */
             EXPECT_EQ((int)n, near);
         } else {
@@ -15095,222 +15464,3 @@ UTEST(render, residency) {
     f_close(&fx);
 }
 
-/* Aggregates (aggregate_px): a sheet of instances (a template of four spheres, two red, two blue; given shuffled), its
-   groups of 64 splatted as Gaussians of their statistics from far, into a layer of their own: the instances hidden, every
-   element counted once; the layer about the sheet's coverage where it is mostly opaque, its depth the sheet's, its
-   normal facing the eye, its colour the mix of red and blue darkened as the caps of crowded spheres shade; nothing
-   picked there. Off again, the same depths and ids as drawn without culling and no layers. A second batch over the
-   same instances follows the first (one splat a group). From far, eight groups a splat. The template's spheres apart:
-   darkened to 2/3 and 5/6. */
-typedef struct agg_layer_t { int covered, opaque; double red, blue, nz, ddepth; int n; } agg_layer_t;
-static bool agg_layer(fix_t* fx, md_render_view_t v, const uint32_t W, const uint32_t H, const float* ref_depth, agg_layer_t* o) {
-    memset(o, 0, sizeof(*o));
-    md_render_targets_t tg = md_render_view_targets(v);
-    if (!tg.layers || tg.layer_count < 1) return false;
-    const size_t P = (size_t)W * H, K = tg.layer_count;
-    uint32_t* L = malloc(P * K * 12);
-    if (!f_read_buf(fx, tg.layers, L, P * K * 12)) { free(L); return false; }
-    for (size_t p = 0; p < P; ++p) {
-        const uint32_t c = L[p], nb = L[K * P + p];
-        float d;
-        memcpy(&d, &L[2 * K * P + p], 4);
-        if (d <= 0.0f) continue;
-        const uint32_t a = c >> 24;
-        o->covered += a >= 128u;
-        if (a < 230u) continue;
-        o->opaque++;
-        o->red  += (double)(c & 255u);
-        o->blue += (double)((c >> 16) & 255u);
-        /* the normal (octahedral halves): its z */
-        float e[2];
-        for (int k = 0; k < 2; ++k) {
-            const uint32_t h = (nb >> (16 * k)) & 0xFFFFu;
-            uint32_t bits = (h & 0x7FFFu) << 13;
-            float f; memcpy(&f, &bits, 4); f *= 5.192296858534828e33f;
-            e[k] = (h & 0x8000u) ? -f : f;
-        }
-        float n[3] = { e[0], e[1], 1.0f - fabsf(e[0]) - fabsf(e[1]) };
-        if (n[2] < 0.0f) { const float x = n[0], y = n[1]; n[0] = (1.0f - fabsf(y)) * (x >= 0 ? 1.0f : -1.0f); n[1] = (1.0f - fabsf(x)) * (y >= 0 ? 1.0f : -1.0f); }
-        const float ln = sqrtf(n[0] * n[0] + n[1] * n[1] + n[2] * n[2]);
-        o->nz += n[2] / ln;
-        if (ref_depth && ref_depth[p] > 0.0f) o->ddepth += fabs((double)d / ref_depth[p] - 1.0);
-        o->n++;
-    }
-    free(L);
-    if (o->n) { o->red /= o->n; o->blue /= o->n; o->nz /= o->n; o->ddepth /= o->n; }
-    return true;
-}
-
-UTEST(render, instance_aggregates) {
-    fix_t fx;
-    if (!f_open(&fx)) UTEST_SKIP(f_skip_reason());
-    const uint32_t W = 320, H = 240;
-    enum { NX = 32, NY = 32, NI = NX * NY, G = NI / 64 };
-    cam_t c = { .tan_half = 0.6f, .aspect = (float)W / H, .n = 0.1f };
-    float pos[4][3] = { { 0, 0, 0 }, { 0.3f, 0, 0 }, { 0, 0.3f, 0 }, { 0.3f, 0.3f, 0 } };
-    uint32_t col[4] = { 0xFF0000FFu, 0xFFFF0000u, 0xFFFF0000u, 0xFF0000FFu };
-    md_render_batch_t b = {0};
-    b.key = 1; b.kind = MD_RENDER_SPHERES; b.count = 4; b.points.count = 4;
-    b.points.position = f_buf(&fx, pos, sizeof(pos));
-    b.points.color.data = f_buf(&fx, col, sizeof(col));
-    b.style.spheres.radius_add = 0.3f;
-    b.color.mode = MD_RENDER_COLOR_POINTS;
-    float* xf = malloc(sizeof(float) * 16 * NI);
-    uint32_t seed = 4711;
-    uint32_t* at = malloc(sizeof(uint32_t) * NI);
-    for (uint32_t i = 0; i < NI; ++i) at[i] = i;
-    for (uint32_t i = NI - 1; i > 0; --i) {
-        seed = seed * 1664525u + 1013904223u;
-        const uint32_t j = (seed >> 8) % (i + 1), t = at[i]; at[i] = at[j]; at[j] = t;
-    }
-    for (int y = 0, i = 0; y < NY; ++y) for (int x = 0; x < NX; ++x, ++i) {
-        float* m = xf + 16 * at[i];
-        memset(m, 0, 64);
-        m[0] = m[5] = m[10] = m[15] = 1.0f;
-        m[12] = (x - NX / 2) * 0.7f; m[13] = (y - NY / 2) * 0.7f; m[14] = -20.0f;
-    }
-    b.transform = xf;
-    b.transform_count = NI;
-    md_render_view_t ref = md_render_view_create(fx.r, "no culling");
-    md_render_debug_view(ref, MD_RENDER_DEBUG_NO_OCCLUSION | MD_RENDER_DEBUG_NO_COMPUTE_RASTER, 0.0f);
-    md_render_frame_t f = frame_of(W, H, make_camera(&c), &b, 1);
-    f.jitter = MD_RENDER_JITTER_GIVEN;
-    md_render_stats_t st;
-    float* rd = malloc(sizeof(float) * W * H);
-    int cov_ref = 0;
-    agg_layer_t al = {0};
-    for (int k = 0; k < 8; ++k) {
-        const bool agg = k < 3 || k >= 5;
-        b.aggregate_px = agg ? 1.0e6f : 0.0f;
-        jitter_k(&f, k);
-        f.time = k;
-        ASSERT_TRUE(raster_stats(&fx, fx.view, &f, &st));
-        EXPECT_EQ(st.elements, (uint64_t)st.hidden + st.outside + st.occluded + st.hardware[0] + st.hardware[1] + st.compute[0] + st.compute[1]);
-        md_render_frame_t fr = f;
-        ASSERT_TRUE(md_render_view_draw(fx.gfx, ref, &fr, NULL));
-        md_gpu_stream_sync(fx.gfx);
-        if (!agg) {
-            int covered = 0;
-            /* (the template's spheres touch in the sheet's plane: where two meet at the same depth, which one a pixel
-               takes is the atomics' order, under some jitters a pixel or two) */
-            EXPECT_LE(compare_views(&fx, fx.view, ref, W, H, &covered), 2);
-            EXPECT_EQ(0u, md_render_view_targets(fx.view).layer_count);
-            cov_ref = count_covered(&fx, ref, W, H);
-            continue;
-        }
-        /* (switched on: the first raster decides, the next hides its instances, their splats made from that
-           decision, but its phase 1 still draws the visible set the first left: the instances and the splats
-           overlap two rasters) */
-        if (k == 0 || k == 1 || k == 5 || k == 6) continue;
-        EXPECT_EQ(0u, st.hardware[0] + st.hardware[1] + st.compute[0] + st.compute[1]);
-        EXPECT_GE(st.hidden, (uint64_t)NI * 4u);
-        ASSERT_TRUE(f_read(&fx, md_render_view_targets(ref).depth, rd, W * H * 4));
-        ASSERT_TRUE(agg_layer(&fx, fx.view, W, H, rd, &al));
-        md_render_pick_t pk;
-        ASSERT_TRUE(f_pick(&fx, W / 2, H / 2, &pk));
-        EXPECT_EQ(0ull, pk.key);
-        printf("    splats: covered %d (opaque %d), red %.1f blue %.1f, normal z %.3f, depth off %.4f\n", al.covered, al.opaque, al.red, al.blue, al.nz, al.ddepth);
-        /* half red, half blue: each sqrt(1/2) of full (as squares), darkened by the caps' mean normal's length k and
-           the sky they see, 1/2 + k/2: the spheres 0.3 apart, r 0.3, the box 0.6 each way: d = (0.216 / 4)^(1/3),
-           cos asin(d / 0.6) = 0.78: k 0.894, 0.947 */
-        const double expect = 255.0 * sqrt(0.5 * 0.894 * 0.947);
-        EXPECT_NEAR(expect, al.red, 8.0);
-        EXPECT_NEAR(expect, al.blue, 8.0);
-        EXPECT_GT(al.nz, 0.95);
-        EXPECT_LT(al.ddepth, 0.02);
-    }
-    printf("    the splats cover %d pixels (half opaque at least), the instances %d\n", al.covered, cov_ref);
-    EXPECT_GT(al.covered, (int)(0.85 * cov_ref));
-    EXPECT_LT(al.covered, (int)(1.25 * cov_ref));
-    /* behind the splats, all but opaque, a second sheet (not aggregated): culled against the pyramid they enter */
-    {
-        float* xb = malloc(sizeof(float) * 16 * NI);
-        memcpy(xb, xf, sizeof(float) * 16 * NI);
-        for (int i = 0; i < NI; ++i) xb[16 * i + 14] = -24.0f;
-        md_render_batch_t back = b;
-        back.key = 3;
-        back.transform = xb;
-        back.aggregate_px = 0.0f;
-        b.aggregate_px = 1.0e6f;
-        md_render_batch_t pair[2] = { b, back };
-        md_render_frame_t fb = frame_of(W, H, make_camera(&c), pair, 2);
-        fb.jitter = MD_RENDER_JITTER_GIVEN;
-        uint64_t occl = 0;
-        for (int k = 0; k < 5; ++k) {
-            jitter_k(&fb, k);
-            fb.time = 30 + k;
-            ASSERT_TRUE(raster_stats(&fx, fx.view, &fb, &st));
-            if (k >= 3) occl += st.occluded;
-        }
-        printf("    behind the splats: %llu of %d elements occluded a raster\n", (unsigned long long)(occl / 2), NI * 4);
-        EXPECT_GT(occl / 2, (uint64_t)NI * 2u);      /* most of the sheet behind (its edges past the splats' cores not) */
-        free(xb);
-    }
-    /* a second batch over the same instances (another representation of the template): it follows the first, its
-       instances hidden with the first's, one splat a group */
-    md_render_batch_t two[2] = { b, b };
-    two[1].key = 2;
-    two[1].style.spheres.radius_add = 0.2f;
-    md_render_frame_t f2 = frame_of(W, H, make_camera(&c), two, 2);
-    f2.jitter = MD_RENDER_JITTER_GIVEN;
-    for (int k = 0; k < 4; ++k) {
-        jitter_k(&f2, k);
-        f2.time = 10 + k;
-        ASSERT_TRUE(raster_stats(&fx, fx.view, &f2, &st));
-        EXPECT_EQ(st.elements, (uint64_t)st.hidden + st.outside + st.occluded + st.hardware[0] + st.hardware[1] + st.compute[0] + st.compute[1]);
-        if (k < 2) continue;
-        EXPECT_EQ(0u, st.hardware[0] + st.hardware[1] + st.compute[0] + st.compute[1]);
-        EXPECT_GE(st.hidden, (uint64_t)NI * 8u);
-        agg_layer_t a2;
-        ASSERT_TRUE(agg_layer(&fx, fx.view, W, H, NULL, &a2));
-        EXPECT_GT(a2.covered, (int)(0.85 * cov_ref));
-    }
-    /* from five times as far: the groups' splats merged eight a splat (consecutive groups of the instances' grid, their
-       bound under the tiles a splat spans): about the sheet's coverage, its colour the groups' */
-    {
-        for (int i = 0; i < NI; ++i) xf[16 * i + 14] = -100.0f;
-        md_render_frame_t f4 = frame_of(W, H, make_camera(&c), &b, 1);
-        f4.jitter = MD_RENDER_JITTER_GIVEN;
-        int cov_far = 0;
-        for (int k = 0; k < 7; ++k) {
-            b.aggregate_px = k < 2 ? 0.0f : 1.0e6f;
-            jitter_k(&f4, k);
-            f4.time = 40 + k;
-            ASSERT_TRUE(raster_stats(&fx, fx.view, &f4, &st));
-            if (k == 1) cov_far = count_covered(&fx, fx.view, W, H);
-            if (k < 5) continue;
-            EXPECT_EQ(0u, st.hardware[0] + st.hardware[1] + st.compute[0] + st.compute[1]);
-            agg_layer_t a4;
-            ASSERT_TRUE(agg_layer(&fx, fx.view, W, H, NULL, &a4));
-            printf("    merged, from far: covered %d (opaque %d) of the instances' %d, red %.1f blue %.1f\n", a4.covered, a4.opaque, cov_far, a4.red, a4.blue);
-            EXPECT_GT(a4.covered, (int)(0.85 * cov_far));
-            /* (more: one Gaussian for a flat patch, dense, is half opaque past it, about 1.15 its half-width: the sheet's
-               edge out by a fraction of a merged splat) */
-            EXPECT_LT(a4.covered, (int)(1.45 * cov_far));
-            EXPECT_NEAR(255.0 * sqrt(0.5 * 0.894 * 0.947), a4.red, 10.0);
-        }
-        for (int i = 0; i < NI; ++i) xf[16 * i + 14] = -20.0f;
-    }
-    /* the template's spheres apart (2 apart, r 0.3: no neighbour leaves less than a hemisphere): darkened to 2/3 and
-       5/6, about sqrt(5/9) in the colour (squares) */
-    {
-        float apart[4][3] = { { 0, 0, 0 }, { 2, 0, 0 }, { 0, 2, 0 }, { 2, 2, 0 } };
-        b.points.position = f_buf(&fx, apart, sizeof(apart));
-        b.aggregate_px = 1.0e6f;
-        md_render_frame_t f3 = frame_of(W, H, make_camera(&c), &b, 1);
-        f3.jitter = MD_RENDER_JITTER_GIVEN;
-        for (int k = 0; k < 3; ++k) {
-            jitter_k(&f3, k);
-            f3.time = 20 + k;
-            ASSERT_TRUE(raster_stats(&fx, fx.view, &f3, &st));
-        }
-        agg_layer_t a3;
-        ASSERT_TRUE(agg_layer(&fx, fx.view, W, H, NULL, &a3));
-        printf("    spheres apart: red %.1f over %d pixels\n", a3.red, a3.n);
-        EXPECT_GT(a3.n, 1000);
-        EXPECT_NEAR(255.0 * sqrt(0.5 * 5.0 / 9.0), a3.red, 8.0);
-    }
-    md_render_view_destroy(fx.gfx, ref);
-    free(xf); free(at); free(rd);
-    f_close(&fx);
-}

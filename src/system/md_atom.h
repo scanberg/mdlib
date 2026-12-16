@@ -408,6 +408,10 @@ md_particle_type_idx_t md_system_particle_type_find_or_add(struct md_system_t* s
 void md_system_infer_particle_types(struct md_system_t* sys, const md_str_t atom_labels[], const struct md_executor_t* ex);
 // The same, with the labels as labels (8 characters): what a loader keeps per atom at half the size of a string.
 void md_system_infer_particle_types_from_labels(struct md_system_t* sys, const md_label_t atom_labels[], const struct md_executor_t* ex);
+struct md_system_state_t;
+// The elements of the atoms of residues whose atoms all carry one name, no element's (no atom names: Bentopy's molecules)
+// from their geometry (state's xyz, Angstrom): hydrogen, oxygen of a carbonyl, carbon. After the types from the labels
+void md_system_infer_unnamed_elements(struct md_system_t* sys, const struct md_system_state_t* state, const struct md_executor_t* ex);
 
 // Applies the predefined particle type tables (coarse grained beads) to atoms that already have a type,
 // for loaders that know more about their atoms than a name does (a tpr carries the mass and the LJ

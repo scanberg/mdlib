@@ -167,6 +167,16 @@ static const float AO_R_MAX         = 0.1;    // of the view's height
 static const float GOLDEN_ANGLE     = 2.39996323;
 static const float BLUR_TOLERANCE   = 2.0;    // tangent-plane distance, pixel footprints
 
+// The splats' layer's depth (md_render's splat_resolve: negated) where it makes at least half of the pixel; else 0
+float splat_surface(Args a, uint p) {
+    for (uint k = 0u; k < a.count && k < 9u; ++k) {
+        float d = asfloat(a.layers[2u * a.count * a.stride + k * a.stride + p]);
+        if (d == 0.0) break;
+        if (d < 0.0) return (a.layers[k * a.stride + p] >> 24) >= 128u ? -d : 0.0;
+    }
+    return 0.0;
+}
+
 // Level `a.level` of the linear depth: 0 from md_render's depth, each other
 // from the one before, a pixel kept per texel (the rotated grid)
 [shader("compute")]
@@ -177,7 +187,11 @@ void ao_linear(uint3 tid : SV_DispatchThreadID) {
     if (tid.x >= s.x || tid.y >= s.y) return;
     float z;
     if (a.level == 0u) {
-        z = linear_depth(a, a.depth.Load(int3(int2(tid.xy), 0)));
+        // the splats' layer where it makes most of the pixel, in front of the opaque surface: occluded and
+        // shadowed at its depth (splat_surface)
+        float d = a.depth.Load(int3(int2(tid.xy), 0));
+        if (a.count != 0u) d = max(d, splat_surface(a, tid.y * a.width + tid.x));
+        z = linear_depth(a, d);
     } else {
         z = lin_at(a, a.level - 1u, pick(int2(tid.xy)));
         if (a.level == 1u) a.nrm_h_out[tid.xy] = a.normal.Load(int3(pick(int2(tid.xy)), 0));
@@ -881,6 +895,51 @@ Lit shade(Args a, float3 color, float3 V, float3 N, float ao, float sh) {
     return a.misc.y > 0.5 ? shade_basic(a, color, V, N, ao, sh) : shade_pbr(a, color, V, N, ao, sh);
 }
 
+// ---- The splats: what they stand for ---------------------------------------------
+// A splat stands for sticks (balls) too small to see, not a smooth surface: elements whose normals point every way,
+// close enough to shadow each other, which the occlusion cannot see (it has only the splats' smooth depth). So it
+// is in their shading, as a rough surface's microfacets' masking and shadowing is in its BRDF:
+//   the light: each element lit as its own normal has it, their mean over the normals seen (elem_phase), in place
+//     of the surface's n . l;
+//   SPLAT_G of all they reflect where they make the whole pixel (a lone element: all), what the sticks hide of
+//     each other, in the light as in the sky;
+//   the occlusion at their depth softened to SPLAT_AO_FLOOR + (1 - SPLAT_AO_FLOOR) ao: the splats' depth is
+//     smooth, its pits deeper than the sticks' surface is.
+// Both measured against the sticks' own (H1N1 whole, licorice): their occlusion's darkening per 8 x 8 block is
+// 0.10 + 0.66 of the splats' (0.76 (0.13 + 0.87 x)).
+static const float SPLAT_G        = 0.72;   // fitted to the one view above: to be checked on others
+static const float SPLAT_AO_FLOOR = 0.19;
+
+// The elements' phase: the mean over the normals seen from V (weighted by n . V) of max(n . l, 0), l at cos cb from
+// V; a Lambertian sphere's, 2/3 (sin b + (pi - b) cos b) / pi (a facing disc's: 1)
+float elem_phase(float cb) {
+    cb = clamp(cb, -1.0, 1.0);
+    return (2.0 / 3.0) * ONE_OVER_PI * (sqrt(max(1.0 - cb * cb, 0.0)) + (PI - acos(cb)) * cb);
+}
+
+// The splats' layer of opacity A lit (ao: the screen's ambient occlusion at its depth, sh its shadow)
+Lit splat_shade(Args a, float3 color, float3 V, float3 N, float ao, float sh, float A) {
+    A  = saturate(A);
+    if (a.use_ao != 0u) ao = lerp(ao, SPLAT_AO_FLOOR + (1.0 - SPLAT_AO_FLOOR) * ao, A);
+    float g = a.use_ao != 0u ? lerp(1.0, SPLAT_G, A) : 1.0;
+    float3 L  = a.light.xyz;
+    float  ph = elem_phase(dot(L, V));
+    Lit r;
+    if (a.misc.y > 0.5) {
+        float  amb = a.ground.w;
+        float3 c   = saturate(color) * (amb + a.light.w * sh * (1.0 - amb) * ph);
+        r.diffuse  = (a.misc.z > 0.5 ? c : srgb_to_linear(c)) * (ao * g);
+        r.specular = float3(0.0);
+        r.Fe       = 0.0;
+        return r;
+    }
+    r = shade_pbr(a, color, V, N, ao, sh);
+    r.specular *= g;
+    float3 albedo = a.misc.z > 0.5 ? saturate(color) : srgb_to_linear(color);
+    r.diffuse = g * albedo * (ONE_OVER_PI * a.dir_radiance.xyz * (a.light.w * sh) * ph + (1.0 - r.Fe) * environment_irradiance(a, N) * ao);
+    return r;
+}
+
 
 // ---- Volumes ------------------------------------------------------------------
 // A volume's record: VOL_STRIDE float4
@@ -1322,12 +1381,23 @@ void slice(Args a, inout float3 C, inout float T, uint i, float3 P, float d) {
     }
 }
 
-// Layer k of the pixel p onto the ray
+// Layer k of the pixel p onto the ray. The splats' (its depth negated: md_render's splat_resolve) is a cloud, not a
+// film: occluded and shadowed as the opaque surface is (at its depth where it makes most of the pixel: ao_linear),
+// what it reflects all in proportion to its opacity.
 void layer(Args a, inout float3 C, inout float T, uint k, uint p, float3 V) {
     uint   c8 = a.layers[k * a.stride + p];
     float4 c  = float4(float(c8 & 0xFFu), float((c8 >> 8) & 0xFFu), float((c8 >> 16) & 0xFFu), float(c8 >> 24)) / 255.0;
     uint   nb = a.layers[a.count * a.stride + k * a.stride + p];
     float3 N  = oct_decode(float2(half_to_float(nb & 0xFFFFu), half_to_float(nb >> 16)));
+    float  d  = asfloat(a.layers[2u * a.count * a.stride + k * a.stride + p]);
+    if (d < 0.0) {
+        int2   q  = int2(int(p % a.width), int(p / a.width));
+        float2 vs = (a.use_ao | a.use_sh) != 0u ? vis_at(a, q, linear_depth(a, -d), N) : float2(1.0);
+        Lit    l  = splat_shade(a, c.rgb, V, N, vs.x, vs.y, c.a);
+        C += T * c.a * (l.diffuse + l.specular);
+        T *= 1.0 - c.a;
+        return;
+    }
     film(a, C, T, c.rgb, c.a, V, N);
 }
 
@@ -1393,7 +1463,7 @@ void compose_body<let RICH : bool>(uint3 tid) {
     uint  kd[16];
     float sd[16];
     for (uint k = 0u; RICH && k < a.count && k < 8u; ++k) {
-        float d = asfloat(a.layers[2u * a.count * a.stride + k * a.stride + p]);
+        float d = abs(asfloat(a.layers[2u * a.count * a.stride + k * a.stride + p]));     // (negative: the splats')
         if (d == 0.0) break;
         tl[k] = dot(unproject(a, ndc, d) - O, D);
         kd[k] = k;

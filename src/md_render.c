@@ -8,7 +8,6 @@
 
 #include <math.h>
 #include <stddef.h>
-#include <stdlib.h>     /* PROTOTYPE: getenv (MDR_FIELD) */
 #include <string.h>
 
 #include "md_render_shaders.inl"
@@ -162,7 +161,9 @@ enum {
     F_MESHLETS     = 1u << 20,      /* TRIANGLES: meshlets (msh*; the spline bit, of another kind) */
     F_SPL_THROUGH  = 1u << 21,
     F_TRI_OCT      = 1u << 21,      /* TRIANGLES: normals octahedral, a uint each (the spline bit, of another kind) */
+    F_FADE_BY_ID   = 1u << 21,    /* CAPSULES, POLYGONS: the fade keyed by the element's id (the through bit, of another kind) */
     F_DASHED       = 1u << 22,
+    F_SPLAT        = 1u << 22,    /* SPHERES: Gaussian splats, their density in `dash` (the dashed bit, of another kind) */
     F_DISPLACED    = 1u << 23,
     F_SIDE         = 1u << 24,
     F_CIRCLE       = 1u << 25,
@@ -187,6 +188,9 @@ enum {
 #define SM_SPL_AXIS   8u
 #define SM_CAP_SIDE   16u
 #define SM_TRI_NORMAL 32u
+#define SM_PK_WORDS   64u     /* packed positions (md_render_points_t.packed): their words, their blocks' boxes */
+#define SM_PK_BOX     128u
+#define SM_PK_VBOX    256u    /* packed velocities' boxes */
 
 typedef struct gpu_batch_t {
     uint32_t      kind, count, instance_count, flags;
@@ -257,20 +261,20 @@ typedef struct gpu_batch_t {
     md_gpu_addr_t pk_words, pk_box;   /* packed positions (md_render_points_t.packed) */
     uint32_t      pk_base, pk_on, pk_split0, pk_split1;
     md_gpu_addr_t pk_vbox;            /* packed velocities (pk_on bit 1): their blocks' boxes */
-    md_gpu_addr_t agg_data;           /* COPY_GROUPS with aggregate_px: its groups' aggregates (agg_stats), 0 none */
-    float         agg_px;
-    uint32_t      agg_lead;           /* a follower's (the same instances as an earlier aggregating batch): its slot + 1 */
     float         res_px;             /* md_render_batch_t.resident_px: its instances so many pixels across candidates */
     uint32_t      attr_span;      /* md_render_batch_t.attr_span */
-    uint32_t      agg_color;      /* a lead: the batch whose colours its field deposit takes, slot + 1; 0 its own (agg_color_of) */
+    uint32_t      res_cost;       /* md_render_batch_t.resident_cost, or its count */
+    uint32_t      res_first;      /* md_render_batch_t.resident_first */
     float         tri_lod_px;     /* TRIANGLES: the pixels an error may be (tri_lod), 0: no levels of detail */
+    uint32_t      _pad0;          /* tri_value on 8 bytes (864) */
     /* TRIANGLES coloured by values (COLOR_VALUES, md_render_values_t): tri_vmap_count 0 for none */
     md_gpu_addr_t tri_value, tri_vmap;                            /* float per point, tri_vstride bytes apart; RGBA8 [tri_vmap_count] */
     uint32_t      tri_vstride, tri_vmap_count;
     float         tri_vbeg, tri_vinv_ext;                         /* map entry (v - beg) * inv_ext * (count - 1) */
     uint32_t      tri_viso_count, tri_viso_hover;                 /* isolines; 1: the transient one, */
     float         tri_viso_hover_value, tri_viso_width;           /* at this value; their width, pixels */
-    md_gpu_addr_t tri_lod;                                        /* TRIANGLES: md_mesh_lod_cut_t per cluster; tri_viso at 928 (float4, 16 bytes) */
+    md_gpu_addr_t tri_lod;                                        /* TRIANGLES: md_mesh_lod_cut_t per cluster */
+    uint32_t      _pad1[2];                                       /* tri_viso on 16 bytes (928: the shader's float4) */
     float         tri_viso[MD_RENDER_MAX_ISOLINES];               /* the shader's two float4 */
     /* TRIANGLES as meshlets (F_MESHLETS, md_render_meshlets_t): their headers, triangles, vertices' points and positions */
     md_gpu_addr_t msh, msh_tri, msh_ref, msh_pos;
@@ -278,7 +282,8 @@ typedef struct gpu_batch_t {
 } gpu_batch_t;
 /* a multiple of 16 bytes (the shader's records as far apart on every backend: SPIR-V rounds to 8 only) */
 _Static_assert(sizeof(gpu_batch_t) == 1008, "Batch mirror");
-_Static_assert(offsetof(gpu_batch_t, tri_value) == 872 && offsetof(gpu_batch_t, tri_viso) == 928, "Batch mirror: tri_value, tri_viso0");
+_Static_assert(offsetof(gpu_batch_t, tri_value) == 864 && offsetof(gpu_batch_t, tri_viso) == 928 && offsetof(gpu_batch_t, msh_grid) == 992,
+               "Batch mirror: tri_value, tri_viso0, msh_grid");
 
 typedef struct gpu_args_t {
     md_gpu_addr_t        batches;
@@ -328,22 +333,20 @@ typedef struct gpu_lists_t {
     md_gpu_addr_t crt;              /* cr's blocks of clusters of at most 8 spheres: 8 to a group (raster_clusters_tiny) */
     md_gpu_addr_t caps;             /* uint32 [L_COUNT]: the entries each list holds (after this in lists_buf);
                                        an append past them is lost, its count kept */
-    md_gpu_addr_t splat;            /* the aggregates' splats (md_render.slang's splat_*: header, records, counts, entries); 0 none */
-    md_gpu_addr_t splat_img;        /* their layer per pixel: colour, normal, depth planes (0: none this raster) */
-    uint32_t      splat_cap, splat_ecap;   /* records, entries splat holds */
-    uint32_t      splat_tx, splat_ty;      /* its tiles (SPLAT_TILE pixels) across, down */
-    uint32_t      splat_span, layer_n;     /* a splat's tiles each way at most; the layer planes' count (kbuf_k + 1 with splats) */
-    uint32_t      res_cap, res_budget;     /* the residency's candidates held; its budget (elements, saturated) */
+    uint32_t      res_cap, res_budget;     /* the residency's candidates held; its budget (resident_cost's units, saturated) */
     md_gpu_addr_t res;                     /* its header, histogram, candidates, chosen (md_render.slang's res_*); 0 none */
-    md_gpu_addr_t field;                   /* PROTOTYPE: the aggregates' density field (md_render.slang's field_*); 0 none */
     md_gpu_addr_t tri_index, tri_id;       /* hw4's and tr4's triangles as an index buffer, their ids (triangles_index) */
     md_gpu_addr_t msw, mhw, mtr;           /* meshlets (uint2: cluster work less the batch's, its slot + 1 << 20): the compute
                                               raster's, the hardware's (phase 1, 2), the transparent ones */
+    md_gpu_addr_t spl, spr, spp, spt;      /* the splats: their elements, records, tiles' runs, tiles' counts and starts (splat_*) */
+    uint32_t      spt_w, spt_n;            /* tiles of SPLAT_TILE pixels across, in all */
+    uint32_t      lay_k, _sppad;           /* the layer planes: kbuf_k, and the splats' (the last) */
 } gpu_lists_t;
 
 /* The lists (gpu_lists_t.caps; md_render.slang's L_*), in ensure_lists' order */
 enum { L_CVIS, L_CST, L_HW0, L_HW1, L_ST0, L_ST1, L_SMALL, L_HW2, L_ST2, L_HW3, L_ST3, L_HW2B, L_HW2G, L_TILES,
-       L_HW4, L_ST4, L_TR0, L_TR1, L_TR4, L_HW2F, L_CR, L_CRC, L_HW2X, L_CRT, L_TRIX, L_TRID, L_MSW, L_MHW, L_MTR, L_COUNT };
+       L_HW4, L_ST4, L_TR0, L_TR1, L_TR4, L_HW2F, L_CR, L_CRC, L_HW2X, L_CRT, L_TRIX, L_TRID, L_MSW, L_MHW, L_MTR,
+       L_SPL, L_SPR, L_SPP, L_SPT, L_COUNT };
 
 /* counters[] (md_render.slang C_*) */
 enum {
@@ -400,19 +403,19 @@ enum {
     C_MTR = 944,                    /* transparent meshlets (Lists.mtr), both phases */
     C_GRID_MSW = 948,               /* raster_meshlets' grid [phase - 1]: 948, 952 */
     C_CMDMV = 956,                  /* md_gpu_draw_cmd_t, a meshlet an instance (meshlet_vs): phase 1, 2, transparent: 956, 960, 964 */
-    C_COUNT = 968,
+    C_SPL = 968,                    /* the splats listed (Lists.spl), both phases */
+    C_SPP = 969,                    /* their tiles, in all (Lists.spp's entries asked for) */
+    C_COUNT = 972,
 };
 #define IMPLICIT_CLUSTER 64u
+#define SPLAT_TILE  8u      /* md_render.slang's SPT */
+#define SPLAT_REC   48u     /* bytes a splat's record (SPLAT_REC float4) */
 #define CTR(v, i) ((v)->counters + (md_gpu_addr_t)(i) * 4u)
 
 #define MAX_BATCHES 4095u
 #define PICK_SLOTS  4u
 #define STAT_SLOTS  3u
 #define CULL_GROUP  64u
-#define SPLAT_TILE      16u     /* md_render.slang's: the splats' tiles, pixels each way */
-#define SPLAT_BINS      32u     /* depth bins a tile */
-#define SPLAT_SPAN_MAX  8u      /* a splat's tiles each way at most */
-#define SPLAT_NODE_PX   2.0f    /* md_render.slang's */
 #define RES_HEAD        132u    /* the residency's header and histograms (words): md_render.slang's res_* */
 #define RES_BYTES       ((size_t)(RES_HEAD + 6u * MD_RENDER_RESIDENT_CAP) * 4u)    /* + candidates (uint4), chosen (uint2) */
 #define SPLINE_RECORD_GROUPS 256u   /* md_render.slang's: spline_records' fixed grid */
@@ -462,7 +465,6 @@ void md_render_debug_pass_hook(void (*hook)(void* user, const char* pass), void*
     X(triangle_vis,      triangle_vs, triangle_fs,         PIPE_VIS,    LIST) \
     X(triangle_mask,     triangle_vs, triangle_mask_fs,    PIPE_MASK,   LIST) \
     X(merge,             merge_vs,   merge_fs,             PIPE_SHADED, LIST) \
-    X(field,             merge_vs,   field_fs,             PIPE_SHADED, LIST)  /* PROTOTYPE: the field where opaque (field_fs) */ \
     /* depth-only frames': no colour attachment (triangles: no fragment stage) */ \
     X(sphere_depth,      sphere_vs,  sphere_depth_fs,      PIPE_DEPTH,  STRIP) \
     X(capsule_depth,     capsule_vs, capsule_depth_fs,     PIPE_DEPTH,  LIST) \
@@ -503,7 +505,8 @@ void md_render_debug_pass_hook(void (*hook)(void* user, const char* pass), void*
     X(k_refit_heavy, refit_heavy) X(k_cull_heavy, cull_heavy) X(k_resolve_heavy, resolve_heavy) X(k_resolve_poly, resolve_poly) \
     X(k_spline_order, spline_order) X(k_spline_records, spline_records) X(k_spline_sections, spline_sections) \
     X(k_refit_roots, refit_roots) X(k_cull_roots, cull_roots) X(k_bound_copies, bound_copies) X(k_cull_copies, cull_copies) \
-    X(k_inst_grid, inst_grid) X(k_agg_stats, agg_stats) X(k_splat, splat) X(k_field_march, field_march_k)
+    X(k_inst_grid, inst_grid) X(k_splat_prep, splat_prep) X(k_splat_scan, splat_scan) X(k_splat_fill, splat_fill) \
+    X(k_splat_resolve, splat_resolve)
 /* the compute raster's (64-bit minimum and maximum: atomic_int64) */
 #define MDR_KERNELS_I64(X) \
     X(k_raster_small, raster_small) X(k_raster_spheres, raster_clusters_spheres) X(k_raster_capsules, raster_clusters_capsules) \
@@ -810,9 +813,6 @@ struct md_render_view {
     float               raster_view[16];
     float               raster_proj[16];   /* unjittered                       */
     uint32_t            sample;            /* of the targets                   */
-    uint32_t            settle;            /* rasters still to make though nothing changes: the
-                                              aggregates' membership (cull_copies: a group one once
-                                              it was a raster before) settles before the view rests */
     float               jitter[2];
 
     /* GPU */
@@ -865,6 +865,9 @@ struct md_render_view {
     md_gpu_addr_t       layer_mem;
     size_t              layer_cap;
     uint32_t            kbuf_k;            /* of the last raster; 0: none */
+    uint32_t            lay_k;             /* the layer planes: kbuf_k, and one more for the splats' layer */
+    uint32_t            spt_w, spt_n;      /* the splats' tiles: across, in all */
+    md_gpu_addr_t       spt_mem;           /* their counts, starts and cursors (Lists.spt) */
     bool                kbuf_split;        /* by the two-pass fallback */
     md_gpu_addr_t       bounds_mem;        /* per cluster: 2 float4 bounds, 1 uint state */
     md_gpu_addr_t       smap_mem;          /* per spline part (elements times instances): its record and kept neighbours (Lists.smap) */
@@ -872,28 +875,6 @@ struct md_render_view {
     size_t              fate_cap;
     uint32_t            total_roots, total_inst_work, inst_words, root_rec_cap;
     uint32_t            slot_cap, copy_off, copy_words, copy_rec_cap, total_copy_work, total_mol_work, bbox_off, bbox_slots;
-    /* Aggregates (md_render_batch_t.aggregate_px; agg_setup): per aggregating batch (a lead) its batch, its groups, its
-       words in agg_mem (md_render.slang's agg_*); drawn as Gaussian splats (splat_*) into a layer of their own */
-    uint32_t            agg_arr_cap, agg_n;
-    float               agg_px_max;        /* the largest aggregate_px of the leads */
-    uint32_t*           agg_src;
-    uint32_t*           agg_groups;
-    uint32_t*           agg_lead;          /* per batch of the caller's: UINT32_MAX none, its own index (aggregates of its
-                                              own: agg_src's), or the earlier one's whose groups and decisions it takes */
-    size_t*             agg_off;
-    md_gpu_addr_t       agg_mem;
-    size_t              agg_cap;
-    uint64_t            agg_layout;        /* of the sources and their groups: the memory zeroed when it changes */
-    bool                agg_valid;         /* agg_stats' of the groups and the colours as they are */
-    md_gpu_addr_t       splat_mem, splat_img;
-    size_t              splat_mem_cap, splat_img_cap;
-    md_gpu_addr_t       field_mem;         /* PROTOTYPE: the aggregates' density field, in place of their splats */
-    size_t              field_cap;
-    uint32_t            field_vox;         /* its voxels at most (0: none) */
-    uint32_t            field_groups;      /* the changes it holds: the leads' groups */
-    uint32_t            field_tab;         /* its table's bricks */
-    bool                splat_on;          /* the last raster drew splats (its lists' splat_img) */
-    bool                splat_binned;      /* this raster's splats binned (after phase 1) */
     md_gpu_addr_t       res_mem;           /* the residency's (RES_BYTES) */
     uint64_t            res_budget;        /* md_render_view_set_resident_budget's */
     bool                res_on;            /* this raster's batches have candidates (resident_px) */
@@ -994,14 +975,6 @@ void md_render_view_destroy(md_gpu_stream_t s, md_render_view_t v) {
     if (v->smap_mem) md_gpu_free(s, v->smap_mem);
     if (v->fate_mem) md_gpu_free(s, v->fate_mem);
     if (v->igrid_mem) md_gpu_free(s, v->igrid_mem);
-    if (v->agg_mem)   md_gpu_free(s, v->agg_mem);
-    if (v->agg_src)    md_free(a, v->agg_src, v->agg_arr_cap * sizeof(uint32_t));
-    if (v->agg_groups) md_free(a, v->agg_groups, v->agg_arr_cap * sizeof(uint32_t));
-    if (v->agg_lead)   md_free(a, v->agg_lead, v->agg_arr_cap * sizeof(uint32_t));
-    if (v->agg_off)    md_free(a, v->agg_off, v->agg_arr_cap * sizeof(size_t));
-    if (v->splat_mem)  md_gpu_free(s, v->splat_mem);
-    if (v->splat_img)  md_gpu_free(s, v->splat_img);
-    if (v->field_mem)  md_gpu_free(s, v->field_mem);
     if (v->list_mem)  md_gpu_free(s, v->list_mem);
     if (v->sect_mem)  md_gpu_free(s, v->sect_mem);
     if (v->counters)  md_gpu_free(s, v->counters);
@@ -1152,6 +1125,7 @@ static void canonical_geometry(md_render_batch_t* out, const md_render_batch_t* 
         out->style.spheres.radius_scale = b->style.spheres.radius_scale;
         out->style.spheres.radius_add   = b->style.spheres.radius_add;
         out->style.spheres.spline_index = b->style.spheres.spline_index;
+        out->style.spheres.splat        = b->style.spheres.splat;
     } else if (b->kind == MD_RENDER_CAPSULES) {
         const md_render_capsule_style_t* c = &b->style.capsules;
         out->style.capsules.radius       = c->radius;
@@ -1298,8 +1272,13 @@ static bool validate(const md_render_frame_t* f) {
                 MD_LOG_ERROR("md_render: batch %u: its fade's `in` band must end where `out` begins or nearer", i);
                 return false;
             }
-            if (b->fade.key && b->kind != MD_RENDER_SPHERES && b->kind != MD_RENDER_CAPSULES) {
+            const bool by_id = (b->fade.mode & MD_RENDER_FADE_BY_ID) != 0;
+            if (b->fade.key && !by_id && b->kind != MD_RENDER_SPHERES && b->kind != MD_RENDER_CAPSULES) {
                 MD_LOG_ERROR("md_render: batch %u: a fade's key is for spheres and capsules", i);
+                return false;
+            }
+            if (by_id && (!b->fade.key || !b->id || (b->kind != MD_RENDER_CAPSULES && b->kind != MD_RENDER_POLYGONS))) {
+                MD_LOG_ERROR("md_render: batch %u: a fade by id is for capsules and polygons with ids and a key", i);
                 return false;
             }
         }
@@ -1483,21 +1462,11 @@ static bool copies_composed(const md_render_batch_t* b) {
    many instances and no copies (a template's molecules), its instances in an order near in space (each group's
    bound small) */
 #define INST_GROUP 64u
-#define FIELD_BW (1024u + 32u)     /* PROTOTYPE: a field brick's words (md_render.slang's FIELD_BW) */
 static bool inst_grouped(const md_render_batch_t* b) {
     return !copy_n(b) && mol_count(b) >= 2u * INST_GROUP;
 }
 static uint32_t inst_groups(const md_render_batch_t* b) {
     return (mol_count(b) + INST_GROUP - 1u) / INST_GROUP;
-}
-/* An aggregating batch's words (md_render.slang's agg_*, G groups): per group its centre and bound, shape (float4
-   each), colour; then a bit per group */
-static size_t agg_bits_w(uint32_t G)    { return (9u * (size_t)G + 3u) & ~(size_t)3u; }
-/* (and the groups' hierarchy, md_render.slang's agg_node: levels of 8, 64, 512 groups a node, 24 words a node) */
-static size_t agg_words(uint32_t G) {
-    size_t w = (agg_bits_w(G) + ((size_t)G + 31u) / 32u + 3u) & ~(size_t)3u;
-    for (uint32_t l = 1; l <= 3; ++l) w += 24u * (((size_t)G + (1u << (3u * l)) - 1u) >> (3u * l));
-    return w;
 }
 /* Its groups are 64 consecutive instances in the order of the cells of a grid over them (inst_grid): 8^bits cells,
    at most its instances (about one each at their mean density over the bounds; a membrane's sheet fills a few) */
@@ -1544,6 +1513,11 @@ static uint64_t batch_work(const md_render_batch_t* b) {
     return (uint64_t)b->count * instance_count(b);
 }
 
+/* A batch of Gaussian splats (spheres.splat): accumulated along the rays (splat_resolve), not rastered */
+static bool splat_batch(const md_render_batch_t* b) {
+    return b->kind == MD_RENDER_SPHERES && b->style.spheres.splat > 0.0f && batch_work(b);
+}
+
 /* A batch drawn into the K-buffer (TRANSPARENCY) */
 static bool transparent(const md_render_batch_t* b) {
     return b->color.transparency > 0.0f && b->color.transparency < 1.0f && batch_work(b) &&
@@ -1584,6 +1558,7 @@ static void bounds_canonical(md_render_batch_t* x, const md_render_batch_t* a) {
 
 /* Each batch's first batch of the frame with the same cluster bounds (bounds_canonical equal), itself for the first,
    by a hash of the canonical form: frames of many batches (one per template and part) without comparing each pair */
+_Static_assert(sizeof(md_render_batch_t) % 8 == 0, "bounds_owners hashes a batch by words");
 static bool bounds_owners(md_allocator_i* a, uint32_t* owner, const md_render_frame_t* f) {
     const uint32_t n = f->batch_count;
     uint32_t cap = 16;
@@ -1597,9 +1572,13 @@ static bool bounds_owners(md_allocator_i* a, uint32_t* owner, const md_render_fr
         owner[i] = i;
         if (!batch_clusters(&f->batches[i])) continue;
         bounds_canonical(&canon[i], &f->batches[i]);
-        const uint8_t* p = (const uint8_t*)&canon[i];
+        /* by words (zeroed, padding too: canonical_geometry), mixed once at the end: a frame's hundreds of
+           batches (a replica's templates') a byte at a time were 0.7 ms */
+        uint64_t w[sizeof(md_render_batch_t) / 8];
+        memcpy(w, &canon[i], sizeof(w));
         uint64_t h = 1469598103934665603ull;
-        for (size_t k = 0; k < sizeof(md_render_batch_t); ++k) h = (h ^ p[k]) * 1099511628211ull;
+        for (size_t k = 0; k < MD_COUNTOF(w); ++k) h = (h ^ w[k]) * 0x9E3779B97F4A7C15ull;
+        h ^= h >> 31; h *= 0xBF58476D1CE4E5B9ull; h ^= h >> 29;
         hash[i] = h;
         uint32_t k = (uint32_t)(h ^ (h >> 32)) & (cap - 1);
         for (;;) {
@@ -1983,6 +1962,7 @@ static void fill_batch(gpu_batch_t* g, const md_render_batch_t* b, uint32_t n_in
         g->s0 = b->style.spheres.radius_scale;
         g->s1 = b->style.spheres.radius_add;
         if (b->style.spheres.spline_index && b->index) f |= F_SPL_INDEX;
+        if (b->style.spheres.splat > 0.0f) { f |= F_SPLAT; g->dash = b->style.spheres.splat; }
         if (p->point_color && b->color.mode == MD_RENDER_COLOR_POINTS) {   /* in the capsules' side's place (F_PT_COLOR) */
             g->cap_side = p->point_color;
             f |= F_SIDE;
@@ -2084,6 +2064,7 @@ static void fill_batch(gpu_batch_t* g, const md_render_batch_t* b, uint32_t n_in
             if (b->fade.mode & MD_RENDER_FADE_SHRINK) f |= F_FADE_SHRINK;
             if (b->fade.mode & MD_RENDER_FADE_THIN)   f |= F_FADE_THIN;
             if (b->fade.key) { f |= F_FADE_KEY; g->fade_key = b->fade.key; }
+            if (b->fade.key && (b->fade.mode & MD_RENDER_FADE_BY_ID)) f |= F_FADE_BY_ID;
         }
     }
     g->flags         = f;
@@ -2102,18 +2083,18 @@ static void fill_batch(gpu_batch_t* g, const md_render_batch_t* b, uint32_t n_in
 
 /* The previous transforms of batch i, as kept (xform_mats): those of the batch
    with its key at the last raster, when it had as many instances and copies;
-   otherwise NULL, its current ones. */
+   otherwise NULL, its current ones. Batch i of the frame is looked for at i
+   first: the batches mostly come in the same order (else, with thousands of
+   them, a search each was quadratic). */
 static const float* prev_transforms(const md_render_view_t v, const md_render_frame_t* prev_frame_scalars,
                                     const md_render_batch_t* prev_batches, const float* prev_xforms,
-                                    const uint32_t* prev_offset, const md_render_batch_t* b) {
+                                    const uint32_t* prev_offset, const md_render_batch_t* b, uint32_t i) {
     if (!prev_frame_scalars) return NULL;
-    for (uint32_t j = 0; j < prev_frame_scalars->batch_count; ++j) {
-        if (prev_batches[j].key == b->key) {
-            const uint32_t n = v->xform_n[j];
-            return n == xform_mats(b) && prev_batches[j].copy_count == copy_n(b) ? prev_xforms + prev_offset[j] : NULL;
-        }
-    }
-    return NULL;
+    const uint32_t n_prev = prev_frame_scalars->batch_count;
+    uint32_t j = i < n_prev && prev_batches[i].key == b->key ? i : UINT32_MAX;
+    for (uint32_t k = 0; k < n_prev && j == UINT32_MAX; ++k) if (prev_batches[k].key == b->key) j = k;
+    if (j == UINT32_MAX) return NULL;
+    return v->xform_n[j] == xform_mats(b) && prev_batches[j].copy_count == copy_n(b) ? prev_xforms + prev_offset[j] : NULL;
 }
 
 /* Whether a surface can have moved since the last raster, so the motion of
@@ -2134,7 +2115,7 @@ static bool surfaces_moved(const md_render_view_t v, const md_render_frame_t* f)
     uint32_t* owner = md_alloc(a, (f->batch_count + 1) * sizeof(uint32_t));
     bool moved = !prv || !owner;
     if (!moved) {
-        for (uint32_t i = 0; i < f->batch_count; ++i) prv[i] = prev_transforms(v, &v->last, v->batches, v->xforms, v->xform_offset, &f->batches[i]);
+        for (uint32_t i = 0; i < f->batch_count; ++i) prv[i] = prev_transforms(v, &v->last, v->batches, v->xforms, v->xform_offset, &f->batches[i], i);
         moved = !share_transforms(a, owner, f, prv);
         for (uint32_t i = 0; i < f->batch_count && !moved; ++i) {
             if (owner[i] != i) continue;
@@ -2165,10 +2146,6 @@ static void fade_band(float out_ab[2], const float band[2], float px, bool ortho
     out_ab[1] = (float)(-px * d0 * a);
 }
 
-/* PROTOTYPE: the density field in place of the splats (MDR_FIELD) */
-static bool field_on(void) { static int on = -1; if (on < 0) on = getenv("MDR_FIELD") != NULL; return on != 0; }
-static bool aggregates(const md_render_batch_t* b);
-static uint32_t agg_color_of(const md_render_frame_t* f, const md_render_view_t v, uint32_t lead);
 
 static void fade_bands(gpu_batch_t* g, const md_render_batch_t* b, const md_render_frame_t* f) {
     g->fade_out_a = g->fade_out_b = g->fade_in_a = g->fade_in_b = 0.0f;
@@ -2199,7 +2176,11 @@ static bool joints_resolve(md_gpu_stream_t s, md_render_view_t v, const md_rende
         const md_render_capsule_style_t* cs = &b->style.capsules;
         if (cs->dash_length > 0.0f || cs->offset != 0.0f || cs->flat || cs->tapered || cs->radius_px > 0.0f ||
             cs->radius_scale || b->fade.mode || v->table[i].opacity < 1.0f) continue;
-        for (uint32_t j = 0; j < f->batch_count; ++j) {
+        /* its spheres' batch by its key, looked for outward from it: emitted beside it (else, with thousands of
+           batches, a search each was quadratic) */
+        for (uint32_t d = 1; d < 2u * f->batch_count; ++d) {
+            const uint32_t j = (d & 1u) ? i - (d + 1u) / 2u : i + d / 2u;     /* i - 1, i + 1, i - 2, ... (wrapping past 0: skipped) */
+            if (j >= f->batch_count) continue;
             const md_render_batch_t* a = &f->batches[j];
             if (a->key != cs->joint_key || a->kind != MD_RENDER_SPHERES) continue;
             if (a->index || a->points.position != b->points.position || a->style.spheres.radius_scale != 0.0f ||
@@ -2287,9 +2268,10 @@ static void set_fields(gpu_batch_t* g, const md_render_batch_t* b, md_gpu_addr_t
     g->set_mask  = 0;
     if (batch_sets(b) < 2 || !coord_set || !set_delta) { g->kind &= ~KIND_COORD_SETS; return; }
     const md_gpu_addr_t lo = b->coord_set_base[0], hi = lo + b->coord_set_bytes;
-    const md_gpu_addr_t f[6] = { g->position, g->velocity, g->radius, g->spl_axis, g->cap_side, g->tri_normal };
-    const uint32_t bit[6] = { SM_POSITION, SM_VELOCITY, SM_RADIUS, SM_SPL_AXIS, SM_CAP_SIDE, SM_TRI_NORMAL };
-    for (int k = 0; k < 6; ++k) if (f[k] && f[k] >= lo && f[k] < hi) g->set_mask |= bit[k];
+    /* (the packed copy's too: without, a batch of packed points drew set 0, its template, for every instance) */
+    const md_gpu_addr_t f[9] = { g->position, g->velocity, g->radius, g->spl_axis, g->cap_side, g->tri_normal, g->pk_words, g->pk_box, g->pk_vbox };
+    const uint32_t bit[9] = { SM_POSITION, SM_VELOCITY, SM_RADIUS, SM_SPL_AXIS, SM_CAP_SIDE, SM_TRI_NORMAL, SM_PK_WORDS, SM_PK_BOX, SM_PK_VBOX };
+    for (int k = 0; k < 9; ++k) if (f[k] && f[k] >= lo && f[k] < hi) g->set_mask |= bit[k];
     g->set_count = batch_sets(b);
     g->coord_set = coord_set;
     g->set_delta = set_delta;
@@ -2376,7 +2358,7 @@ static bool upload_tables(md_gpu_stream_t s, md_render_view_t v, const md_render
         uint32_t* off   = md_alloc(a, (f->batch_count + 1) * sizeof(uint32_t));
         bool ok = prv && owner && off;
         if (ok) {
-            for (uint32_t i = 0; i < f->batch_count; ++i) prv[i] = prev_transforms(v, pf, v->batches, v->xforms, v->xform_offset, &f->batches[i]);
+            for (uint32_t i = 0; i < f->batch_count; ++i) prv[i] = prev_transforms(v, pf, v->batches, v->xforms, v->xform_offset, &f->batches[i], i);
             ok = share_transforms(a, owner, f, prv);
         }
         uint32_t floats = 0;
@@ -2440,7 +2422,7 @@ static bool upload_tables(md_gpu_stream_t s, md_render_view_t v, const md_render
     /* Words (uint) of fate_mem, each part's start a multiple of 4:
        - each instance's root word (fate, age): inst_words
        - cull_roots' slots, 64 a record of cull_copies': their inclusive prefixes of the clusters to test, their
-         instances (slot_cap each)
+         instances, their batches (slot_cap each)
        - the records of phase 2's clusters, a uint4 each (at most one per 64 cluster work items and one per 64 slots)
        - each copy's word, its group's prefix (copy_words each), cull_copies' records (at most one per 64 instances of
          the copies seen and one per 64 copies)
@@ -2450,7 +2432,7 @@ static bool upload_tables(md_gpu_stream_t s, md_render_view_t v, const md_render
     v->copy_rec_cap = (iwork + 63u) / 64u + (copy_work + 63u) / 64u + 2u;
     v->slot_cap     = 64u * v->copy_rec_cap;
     v->root_rec_cap = (uint32_t)((cwork_all + 63u) / 64u + v->copy_rec_cap + 2u);
-    v->copy_off     = v->inst_words + 2u * v->slot_cap + 4u * v->root_rec_cap;
+    v->copy_off     = v->inst_words + 3u * v->slot_cap + 4u * v->root_rec_cap;
     const uint32_t bbox_off_before = v->bbox_off;
     v->bbox_off     = v->copy_off + 2u * v->copy_words + 4u * v->copy_rec_cap;
     v->total_copy_work = copy_work;
@@ -2502,14 +2484,6 @@ static bool upload_tables(md_gpu_stream_t s, md_render_view_t v, const md_render
         }
         set_fields(&v->table[i], b, cs, sd);
         fade_bands(&v->table[i], b, f);
-        if (field_on() && !(b->fade.mode && b->fade.out[0] > 0.0f) && !f->depth_only && aggregates(b)) {
-            /* PROTOTYPE: the field's handover band, its atoms thinned across it as the field fades in (md_render.slang's
-               field_band: its numbers the device's, agg_stats mode 12; FIELD_FADE_MARK in fade_out_a marks the batches,
-               those without a far band of their own: a level handing over to a coarser one keeps its own) */
-            v->table[i].flags     |= F_FADE_OUT | F_FADE_THIN;
-            v->table[i].fade_out_a = -1.0e30f;
-            v->table[i].fade_out_b = 0.0f;
-        }
         gpu_batch_t* g = &v->table[i];
         g->work_offset         = work;
         g->spl_base            = swork;
@@ -2537,16 +2511,9 @@ static bool upload_tables(md_gpu_stream_t s, md_render_view_t v, const md_render
             g->roots  = v->table[j].roots;
             g->flags |= F_SHARED;
         }
-        for (uint32_t k = 0; k < v->agg_n; ++k) {
-            const md_gpu_addr_t d = v->agg_mem + v->agg_off[k];
-            if (v->agg_src[k] == i || (v->agg_lead[i] == v->agg_src[k] && v->agg_lead[i] != i)) {
-                g->agg_data = d;                        /* an aggregating batch: its groups' aggregates; a follower */
-                g->agg_px   = b->aggregate_px;          /* its lead's, whose groups and decisions it takes */
-                g->agg_lead = v->agg_src[k] == i ? 0u : v->agg_src[k] + 1u;
-                g->agg_color = v->agg_src[k] == i ? agg_color_of(f, v, i) : 0u;
-            }
-        }
         g->res_px = b->resident_px > 0.0f ? b->resident_px : 0.0f;
+        g->res_cost = b->resident_cost ? b->resident_cost : b->count;
+        g->res_first = b->resident_first;
         g->attr_span  = b->attr_offset ? b->attr_span : 0u;
         g->attr_first = b->attr_offset ? b->attr_first : 0u;
         /* its instances (one without transforms): culled whole first (cull_roots), their fates read by its clusters */
@@ -2679,6 +2646,9 @@ static void list_needs(uint64_t out[L_COUNT], const uint32_t* c) {
     out[L_MSW]   = (uint64_t)c[C_MSW1] + c[C_MSW2];
     out[L_MHW]   = (uint64_t)c[C_MHW1] + c[C_MHW2];
     out[L_MTR]   = c[C_MTR];
+    out[L_SPL]   = c[C_SPL];
+    out[L_SPR]   = c[C_SPL];
+    out[L_SPP]   = c[C_SPP];
 }
 
 /* The counts of the rasters whose stats have come back: the most each list
@@ -2766,18 +2736,20 @@ static bool tri_shared(md_render_view_t v) {
 /* msh: meshlets opaque, transparent (an entry each a phase); their triangle slots opaque, transparent (in work[4] and
    trw[2], though never in the element cull's lists but the state ones) */
 static bool ensure_lists(md_gpu_stream_t s, md_render_view_t v, const uint64_t work[HW_KINDS], uint64_t blocks_all, uint64_t blocks, bool compute,
-                         const uint64_t trw[3], const uint64_t msh[4], uint32_t kbuf_k) {
-    const uint64_t tot = work[0] + work[1];
+                         const uint64_t trw[3], const uint64_t msh[4], uint32_t kbuf_k, uint64_t spw) {
+    const uint64_t tot = work[0] + work[1] + work[2] + work[3];
     /* Cluster entries are 8 bytes, element entries 4 (a global work index).
        Triangles are never small */
     const uint64_t tiles = (uint64_t)((v->width + 7u) / 8u) * ((v->height + 7u) / 8u);
+    const uint32_t spt_w = (v->width + SPLAT_TILE - 1u) / SPLAT_TILE, spt_n = spt_w * ((v->height + SPLAT_TILE - 1u) / SPLAT_TILE);
     /* the cull's entries: blocks, phase 1's and phase 2's retests of the same */
     const uint64_t worst[L_COUNT] = { 2u * blocks_all, blocks_all, work[0], work[1], work[0], work[1], tot, work[2], work[2], work[3], work[3], work[2], 16u * work[2],
                                       (work[2] || work[3]) ? 2u * tiles : 0u, work[4] - msh[2], work[4], trw[0], trw[1], trw[2] - msh[3], 16u * work[2],
                                       compute ? 2u * blocks : 0u, compute ? 2u * blocks : 0u, work[2], compute ? 2u * blocks : 0u, 0, 0,
-                                      compute ? 2u * msh[0] : 0u, 2u * msh[0], msh[1] };
+                                      compute ? 2u * msh[0] : 0u, 2u * msh[0], msh[1],
+                                      spw, spw, 32u * spw, spw ? 3u * (uint64_t)spt_n + 1u : 0u };
     const uint32_t esize[L_COUNT] = { 16, 16, 4, 4, 4, 4, 4, 4, 4, 4, 4, 320, 4, 4, 4, 4, 4, 4, 4, 4, 16, 16, 4, 16, 12, 8,   /* SPLINE_RECORD float4; spline_pieces' 16 */
-                                      8, 8, 8 };
+                                      8, 8, 8, 4, SPLAT_REC, 4, 4 };
     const uint64_t npx = (uint64_t)v->width * v->height;
     uint64_t sizes[L_COUNT], mx[L_COUNT];
     for (int i = 0; i < L_COUNT; ++i) {
@@ -2800,6 +2772,10 @@ static bool ensure_lists(md_gpu_stream_t s, md_render_view_t v, const uint64_t w
     mx[L_HW2B] = mx[L_HW2];
     /* the triangles' index buffer and ids: an entry for each of hw4 (and its spare), then of tr4 */
     sizes[L_TRIX] = sizes[L_TRID] = mx[L_TRIX] = mx[L_TRID] = tri_shared(v) && (work[4] - msh[2] || trw[2] - msh[3]) ? sizes[L_HW4] + 1u + sizes[L_TR4] : 0u;
+    /* the splats' records go with their list; the tiles' arrays are the target's */
+    sizes[L_SPL] = sizes[L_SPR] = list_cap_for(worst[L_SPL], v->list_seen[L_SPL], esize[L_SPL] + esize[L_SPR], npx, 0xFFFFFFFEu, &mx[L_SPL]);
+    mx[L_SPR] = mx[L_SPL];
+    sizes[L_SPT] = mx[L_SPT] = worst[L_SPT];
     size_t need = 0;
     for (int i = 0; i < L_COUNT; ++i) need += (size_t)align_addr((sizes[i] + 1) * esize[i]);
     /* The lists' sizes have their headroom already (list_cap_for): their memory an eighth past them when it grows
@@ -2820,7 +2796,7 @@ static bool ensure_lists(md_gpu_stream_t s, md_render_view_t v, const uint64_t w
     md_gpu_addr_t o = v->list_mem;
     md_gpu_addr_t* dst[L_COUNT] = { &l.cvis, &l.cst, &l.hw0, &l.hw1, &l.st0, &l.st1, &l.small, &l.hw2, &l.st2, &l.hw3, &l.st3, &l.hw2b, &l.hw2g, &l.tiles, &l.hw4, &l.st4,
                                     &l.tr0, &l.tr1, &l.tr4, &l.hw2f, &l.cr, &l.crc, &l.hw2x, &l.crt, &l.tri_index, &l.tri_id,
-                                    &l.msw, &l.mhw, &l.mtr };
+                                    &l.msw, &l.mhw, &l.mtr, &l.spl, &l.spr, &l.spp, &l.spt };
     for (int i = 0; i < L_COUNT; ++i) {
         *dst[i] = o;
         o += align_addr((sizes[i] + 1) * esize[i]);
@@ -2845,65 +2821,30 @@ static bool ensure_lists(md_gpu_stream_t s, md_render_view_t v, const uint64_t w
         l.vis_cap = v->vis_cap;
     }
     const size_t px = (size_t)v->width * v->height;
-    /* the layer planes: the K-buffer's K, and the splats' one (agg_setup: aggregates this frame) */
-    const uint32_t layer_n = kbuf_k + (v->agg_n ? 1u : 0u);
+    /* the K-buffer and its K layer planes, and the splats' layer after them */
+    const uint32_t lay_k = kbuf_k + (spw ? 1u : 0u);
     if (kbuf_k) {
         if (!gpu_realloc_exact(s, &v->kbuf, &v->kbuf_cap, px * kbuf_k * 8u)) return false;
-    } else if (v->kbuf) {
-        md_gpu_free(s, v->kbuf);
+    } else {
+        if (v->kbuf) md_gpu_free(s, v->kbuf);
         v->kbuf = 0;
         v->kbuf_cap = 0;
     }
-    if (layer_n) {
-        if (!gpu_realloc_exact(s, &v->layer_mem, &v->layer_cap, px * layer_n * 12u)) return false;
-    } else if (v->layer_mem) {
-        md_gpu_free(s, v->layer_mem);
+    if (lay_k) {
+        if (!gpu_realloc_exact(s, &v->layer_mem, &v->layer_cap, px * lay_k * 12u)) return false;
+    } else {
+        if (v->layer_mem) md_gpu_free(s, v->layer_mem);
         v->layer_mem = 0;
         v->layer_cap = 0;
     }
-    l.layer_n = layer_n;
-    /* the splats (md_render.slang's splat_*): a record per group of the leads, the counts of the tiles' depth bins and
-       their blocks' sums, a splat's entries in its tiles (its extent in tiles at most splat_span each way: the
-       groups drawn so are under 1.25 aggregate_px across, a Gaussian's 3 sigma 1.5 times its ellipsoid's at most);
-       their layer per pixel */
-    v->splat_on = false;
-    if (v->agg_n) {
-        uint32_t groups = 0;
-        const float px_max = v->agg_px_max;
-        for (uint32_t k = 0; k < v->agg_n; ++k) groups += v->agg_groups[k];
-        const uint32_t tx = (v->width + SPLAT_TILE - 1u) / SPLAT_TILE, ty = (v->height + SPLAT_TILE - 1u) / SPLAT_TILE;
-        /* (a node's splat up to SPLAT_NODE_PX the threshold: md_render.slang's) */
-        const float    ext = SPLAT_NODE_PX * 1.25f * 1.5f * px_max / (float)SPLAT_TILE + 1.0f;
-        const uint32_t span = ext >= (float)SPLAT_SPAN_MAX ? SPLAT_SPAN_MAX : (uint32_t)ext + 1u;
-        const uint64_t nc = (uint64_t)tx * ty * SPLAT_BINS, nb = (nc + 1023u) / 1024u;
-        const uint64_t ecap = (uint64_t)groups * span * span;
-        const uint64_t words = 16u + 12u * (uint64_t)groups + ((nc + nb + 3u) & ~(uint64_t)3u) + ecap;
-        if (ecap < UINT32_MAX && gpu_realloc(s, &v->splat_mem, &v->splat_mem_cap, (size_t)words * 4u) &&
-            gpu_realloc_exact(s, &v->splat_img, &v->splat_img_cap, px * 20u)) {     /* (the field's: a fifth plane, field_fs') */
-            l.splat      = v->splat_mem;
-            l.splat_img  = v->splat_img;
-            l.splat_cap  = groups;
-            l.splat_ecap = (uint32_t)ecap;
-            l.splat_tx   = tx;
-            l.splat_ty   = ty;
-            l.splat_span = span;
-            v->splat_on  = true;
-            /* PROTOTYPE: the field in place of the splats (MDR_FIELD: its voxels, millions) */
-            /* (MDR_FIELD: its pool, millions of voxels; MDR_FIELD_RES: its grid's, millions, the bricks' table) */
-            const char* fe = getenv("MDR_FIELD");
-            const char* fr = getenv("MDR_FIELD_RES");
-            const uint32_t fv = fe ? (uint32_t)(atof(fe) * 1e6 / 512.0) : 0u;          /* pool bricks */
-            const uint32_t ft = (uint32_t)((fr ? atof(fr) : 64.0) * 1e6 / 512.0);       /* table bricks */
-            if (fv >= 8u && ft >= 8u) {
-                v->field_tab = ft;
-                const size_t fbytes = 128u + (((size_t)ft + 3u) & ~(size_t)3u) * 12u + (size_t)fv * FIELD_BW * 4u + (2u + 2u * (size_t)groups) * 4u;   /* (header, table, pool, changes) */
-                if (v->field_vox != fv || v->field_cap < fbytes) {
-                    if (gpu_realloc_exact(s, &v->field_mem, &v->field_cap, fbytes)) { v->field_vox = fv; v->agg_valid = false; }
-                }
-                if (v->field_vox == fv) { l.field = v->field_mem; v->field_groups = groups; }
-            }
-        }
-    }
+    v->lay_k = lay_k;
+    v->spt_w = spw ? spt_w : 0u;
+    v->spt_n = spw ? spt_n : 0u;
+    v->spt_mem = spw ? l.spt : 0;
+    l.lay_k  = lay_k;
+    l.spt_w  = v->spt_w;
+    l.spt_n  = v->spt_n;
+
     /* the residency's: candidates (cull_roots, phase 2) and the chosen (mode 3) */
     l.res = 0;
     l.res_cap = MD_RENDER_RESIDENT_CAP;
@@ -2926,9 +2867,9 @@ static bool ensure_lists(md_gpu_stream_t s, md_render_view_t v, const uint64_t w
         if (!gpu_realloc(s, &v->ctile_mem, &v->ctile_cap, (words + (size_t)tiles) * 4u)) return false;
         l.ctiles = v->ctile_mem;
     }
-    v->t.layers       = layer_n ? v->layer_mem : 0;
-    v->t.layer_count  = layer_n;
-    v->t.layer_stride = layer_n ? (uint32_t)px : 0;
+    v->t.layers       = lay_k ? v->layer_mem : 0;
+    v->t.layer_count  = lay_k;
+    v->t.layer_stride = lay_k ? (uint32_t)px : 0;
     if (!v->counters) v->counters = md_gpu_malloc(s, MD_GPU_MEM_DEVICE, C_COUNT * 4u).gpu;
     if (!v->lists_buf) v->lists_buf = md_gpu_malloc(s, MD_GPU_MEM_DEVICE, sizeof(gpu_lists_t) + sizeof(caps)).gpu;
     if (!v->counters || !v->lists_buf) return false;
@@ -3011,7 +2952,7 @@ static bool build_hiz(md_gpu_stream_t s, md_render_view_t v) {
     for (uint32_t L = 0; L < v->hiz_levels; ++L) {
         a.src     = L == 0 ? md_gpu_texture_sampled(v->t.depth) : md_gpu_texture_sampled(dst);
         a.src_mip = L == 0 ? 0 : L - 1;
-        a.mode    = L == 0 && v->splat_binned ? 1u : 0u;     /* level 0: the splats' occluding depth too */
+        a.mode    = 0u;
         a.src_w   = sw;
         a.src_h   = sh;
         a.dst     = md_gpu_texture_storage(dst, L);
@@ -3213,6 +3154,19 @@ static bool run_raster_kb(md_gpu_stream_t s, md_render_view_t v, const uint64_t 
     return true;
 }
 
+/* The splats the cull listed into the tiles: their records and counts, the tiles' starts, each splat in its tiles'
+   runs (splat_prep, splat_scan, splat_fill). Args.px: the groups striding the list. */
+static bool run_splat_bins(md_gpu_stream_t s, md_render_view_t v) {
+    md_render_ctx_t r = v->r;
+    if (!md_gpu_memset(s, v->spt_mem, 0, ((size_t)3u * v->spt_n + 1u) * 4u) || !md_gpu_memset(s, CTR(v, C_SPP), 0, 4u)) return false;
+    gpu_args_t a = base_args(v);
+    const uint32_t g = v->list_cap[L_SPL] / 64u + 1u;
+    a.px = g < 4096u ? g : 4096u;
+    return md_gpu_launch(s, r->k_splat_prep, md_gpu_grid(a.px, 1, 1), &a, sizeof(a)) &&
+           md_gpu_launch(s, r->k_splat_scan, md_gpu_grid(1, 1, 1), &a, sizeof(a)) &&
+           md_gpu_launch(s, r->k_splat_fill, md_gpu_grid(a.px, 1, 1), &a, sizeof(a));
+}
+
 /* The light kinds' kernel, then a kernel for each heavy kind the frame has:
    splines and polygons together held 255 registers on the 1060 and spilled.
    After a raster (rastered) the light kernel takes only what the raster did
@@ -3235,8 +3189,8 @@ static const char* run_resolve(md_gpu_stream_t s, md_render_view_t v, const md_r
     a.shaded = md_gpu_texture_sampled(v->t.color);
     a.mode   = rastered ? 0u : 1u;
     const char* last = NULL;
-    /* After a raster, polygons are shaded by it (polygon_fs), as spheres and capsules */
-    if (rastered) poly = false;
+    /* After a raster, polygons are shaded by it (polygon_fs), as spheres and capsules, but for the compute raster's */
+    if (rastered && !compute) poly = false;
     if (!rastered || tri || spl || poly) {
         md_gpu_grid_t g = md_gpu_grid_for(v->r->k_resolve, v->width, v->height, 1);
         if (!md_gpu_launch(s, v->r->k_resolve, g, &a, sizeof(a))) return NULL;
@@ -3258,6 +3212,7 @@ static const char* run_resolve(md_gpu_stream_t s, md_render_view_t v, const md_r
         const uint32_t groups = tiles < 4096u ? tiles : 4096u;
         gpu_args_t ah = a;
         ah.mode = groups;
+        ah.py   = rastered ? 1u : 0u;       /* (resolve_poly: whether a raster shaded its polygons) */
         if (spl) {
             PASS_DONE(last);
             if (!md_gpu_launch(s, v->r->k_resolve_heavy, md_gpu_grid(groups, 1, 1), &ah, sizeof(ah))) return NULL;
@@ -3269,9 +3224,17 @@ static const char* run_resolve(md_gpu_stream_t s, md_render_view_t v, const md_r
             last = "resolve polygons";
         }
     }
+    /* The splats' layer (splat_resolve) after every kind's resolve (its motion over theirs), before the K-buffer's,
+       which merges it (resolve_layers). Without a raster, their records anew (colours) from the raster's list. */
+    if (v->spt_n) {
+        if (last) PASS_DONE(last);
+        if (!rastered && !run_splat_bins(s, v)) return NULL;
+        if (!md_gpu_launch(s, v->r->k_splat_resolve, md_gpu_grid(v->spt_w, v->spt_n / v->spt_w, 1), &a, sizeof(a))) return NULL;
+        last = "splats";
+    }
     /* The layers last: where one makes more of the pixel than the opaque
        surface, the motion is the layer's (over every kind's resolve) */
-    if (v->kbuf_k || v->splat_on) {
+    if (v->kbuf_k) {
         if (last) PASS_DONE(last);
         if (!md_gpu_launch(s, v->r->k_resolve_layers, md_gpu_grid_for(v->r->k_resolve_layers, v->width, v->height, 1), &a, sizeof(a))) return NULL;
         last = "resolve layers";
@@ -3362,8 +3325,8 @@ static void record_stats(md_gpu_stream_t s, md_render_view_t v, const md_render_
     memcpy(v->stats[best].caps, v->list_cap, sizeof(v->list_cap));
 }
 
-void md_render_view_set_resident_budget(md_render_view_t v, uint64_t elements) {
-    if (v) v->res_budget = elements;
+void md_render_view_set_resident_budget(md_render_view_t v, uint64_t budget) {
+    if (v) v->res_budget = budget;
 }
 
 bool md_render_view_residents(md_render_view_t v, md_render_resident_t* out, uint32_t cap, uint32_t* out_count, uint32_t* out_raster) {
@@ -3435,7 +3398,8 @@ bool md_render_view_stats(md_render_view_t v, md_render_stats_t* out) {
             "state spheres", "state capsules", "small elements", "spline parts", "state spline parts", "polygons", "state polygons",
             "spline records", "spline boxes", "tiles", "triangles", "state triangles", "transparent spheres", "transparent capsules",
             "transparent triangles", "spline parts without sections", "small sphere blocks", "small capsule blocks", "spline parts without records",
-            "tiny element blocks", "triangle indices", "triangle ids", "small meshlets", "hardware meshlets", "transparent meshlets" };
+            "tiny element blocks", "triangle indices", "triangle ids", "small meshlets", "hardware meshlets", "transparent meshlets",
+            "splats", "splat records", "splat tile runs", "splat tiles" };
         _Static_assert(sizeof(names) / sizeof(names[0]) == L_COUNT, "md_render: a list without a name");
         for (int k = 0; k < L_COUNT; ++k) {
             const uint32_t cap = v->stats[best].caps[k];
@@ -3496,104 +3460,8 @@ static bool programs_use(md_render_ctx_t r, const md_render_frame_t* f) {
 
 static bool view_draw(md_gpu_stream_t s, md_render_view_t v, const md_render_frame_t* f, md_render_status_t* out);
 
-/* ---- Aggregates (md_render_batch_t.aggregate_px; md_render.slang's agg_* and splat_*): per aggregating batch (the
-   first over its instances: a lead; the others follow it) its groups' words in agg_mem; the groups cull_copies
-   decides are drawn as Gaussian splats (run_splats) into a layer of their own (targets.layers) */
-static bool aggregates(const md_render_batch_t* b) {
-    return b->aggregate_px > 0.0f && inst_grouped(b) && !transparent(b) && b->kind != MD_RENDER_TRIANGLES;
-}
-
-/* A lead's colour batch (slot + 1; 0 its own): of the batches over its instances, what is drawn where its aggregate
-   (the field) takes over, one without a far band of its own (a level of detail's coarsest, not the atoms or the cartoon
-   it stands in for: the cartoon's lipids by their heads, as it shows them), of those the most elements. Its area stays
-   the lead's (the most elements: the densest) */
-static uint32_t agg_color_of(const md_render_frame_t* f, const md_render_view_t v, uint32_t lead) {
-    uint32_t best = lead;
-    for (uint32_t j = lead; j < f->batch_count; ++j) {
-        if (v->agg_lead[j] != lead) continue;
-        const md_render_batch_t* bj = &f->batches[j];
-        const md_render_batch_t* bb = &f->batches[best];
-        const bool fj = !(bj->fade.mode && bj->fade.out[0] > 0.0f), fb = !(bb->fade.mode && bb->fade.out[0] > 0.0f);
-        if (fj && (!fb || bj->count > bb->count)) best = j;
-    }
-    return best == lead ? 0u : best + 1u;
-}
-
-/* The frame's aggregating batches and their memory. False: out of memory */
-static bool agg_setup(md_gpu_stream_t s, md_render_view_t v, const md_render_frame_t* f) {
-    v->agg_n = 0;
-    const bool on = g_root_cull && !f->depth_only && !(v->dbg_options & MD_RENDER_DEBUG_NO_OCCLUSION);
-    uint32_t n = 0;
-    for (uint32_t i = 0; on && i < f->batch_count; ++i) n += aggregates(&f->batches[i]) ? 1u : 0u;
-    if (!n) return true;
-    md_allocator_i* a = v->r->alloc;
-    const uint32_t need = f->batch_count;
-    if (need > v->agg_arr_cap) {
-        const uint32_t cap = need + need / 2u;
-        uint32_t* src = md_realloc(a, v->agg_src, v->agg_arr_cap * sizeof(uint32_t), cap * sizeof(uint32_t));
-        if (src) v->agg_src = src;
-        uint32_t* grp = src ? md_realloc(a, v->agg_groups, v->agg_arr_cap * sizeof(uint32_t), cap * sizeof(uint32_t)) : NULL;
-        if (grp) v->agg_groups = grp;
-        size_t* off = grp ? md_realloc(a, v->agg_off, v->agg_arr_cap * sizeof(size_t), cap * sizeof(size_t)) : NULL;
-        if (off) v->agg_off = off;
-        uint32_t* lead = off ? md_realloc(a, v->agg_lead, v->agg_arr_cap * sizeof(uint32_t), cap * sizeof(uint32_t)) : NULL;
-        if (!lead) return false;     /* (out of memory: what was reallocated is kept; the cap is the old one's, which
-                                         the arrays all hold at least) */
-        v->agg_lead = lead;
-        v->agg_arr_cap = cap;
-    }
-    n = 0;
-    for (uint32_t i = 0; i < f->batch_count; ++i) {
-        const md_render_batch_t* b = &f->batches[i];
-        v->agg_lead[i] = UINT32_MAX;
-        if (!aggregates(b)) continue;
-        v->agg_lead[i] = i;
-        for (uint32_t j = 0; j < i; ++j) {
-            const md_render_batch_t* o = &f->batches[j];
-            if (v->agg_lead[j] == j && o->transform == b->transform && o->transform_gpu == b->transform_gpu &&
-                o->transform_count == b->transform_count && o->coord_set == b->coord_set && o->coord_set_count == b->coord_set_count) {
-                v->agg_lead[i] = j;
-                break;
-            }
-        }
-        n += v->agg_lead[i] == i ? 1u : 0u;
-    }
-    /* each set's lead the batch of the most elements: its field deposit's area the densest's (a cartoon's lipid by its
-       tubes' points, not its head's one sphere); its colours agg_color_of's */
-    for (uint32_t i = 0; i < f->batch_count; ++i) {
-        if (v->agg_lead[i] != i) continue;
-        uint32_t best = i;
-        for (uint32_t j = i + 1; j < f->batch_count; ++j)
-            if (v->agg_lead[j] == i && f->batches[j].count > f->batches[best].count) best = j;
-        if (best == i) continue;
-        for (uint32_t j = i; j < f->batch_count; ++j) if (v->agg_lead[j] == i) v->agg_lead[j] = best;
-    }
-    size_t words = 0;
-    uint64_t layout = 1469598103934665603ull;
-    uint32_t k = 0;
-    for (uint32_t i = 0; i < f->batch_count; ++i) {
-        if (v->agg_lead[i] != i) continue;
-        const uint32_t G = inst_groups(&f->batches[i]);
-        v->agg_src[k] = i; v->agg_groups[k] = G; v->agg_off[k] = words * 4u;
-        v->agg_px_max = k == 0 || f->batches[i].aggregate_px > v->agg_px_max ? f->batches[i].aggregate_px : v->agg_px_max;
-        words += agg_words(G);
-        layout = (layout ^ ((uint64_t)i << 32 | G)) * 0x100000001B3ull;
-        k++;
-    }
-    const md_gpu_addr_t old = v->agg_mem;
-    if (!gpu_realloc(s, &v->agg_mem, &v->agg_cap, words * 4u)) return false;
-    if (v->agg_mem != old || layout != v->agg_layout) {          /* none drawn so yet: the bits clear */
-        if (!md_gpu_memset(s, v->agg_mem, 0, words * 4u)) return false;
-        v->agg_layout = layout;
-        v->agg_valid  = false;
-    }
-    v->agg_n = n;
-    return true;
-}
-
 /* The frame's coordinate sets hashed once (sets_hash: its comparisons hash each batch's several times), then drawn */
 bool md_render_view_draw(md_gpu_stream_t s, md_render_view_t v, const md_render_frame_t* f, md_render_status_t* out) {
-    if (v && f && s && !agg_setup(s, v, f)) return false;
     if (v && f && f->batch_count && f->batches) {
         if (f->batch_count > v->set_hash_cap) {
             uint64_t* h = md_realloc(v->r->alloc, v->set_hash, v->set_hash_cap * sizeof(uint64_t), f->batch_count * sizeof(uint64_t));
@@ -3611,90 +3479,6 @@ bool md_render_view_draw(md_gpu_stream_t s, md_render_view_t v, const md_render_
     g_sets_hashed.n = 0;
     g_sets_hashed.h = NULL;
     return ok;
-}
-
-/* The aggregated groups as Gaussian splats (md_render.slang's splat): projected (a thread a group), binned by tile and
-   depth (counted, the counts scanned, scattered) after phase 1, where they are all but opaque made phase 1's
-   pyramid's (mode 8); blended front to back a tile a group into their layer at the end (mode 7: blend) */
-static bool run_splats(md_gpu_stream_t s, md_render_view_t v, bool blend) {
-    const uint32_t tx = (v->width + SPLAT_TILE - 1u) / SPLAT_TILE, ty = (v->height + SPLAT_TILE - 1u) / SPLAT_TILE;
-    uint32_t groups = 0;
-    for (uint32_t k = 0; k < v->agg_n; ++k) groups += v->agg_groups[k];
-    const uint32_t nc = tx * ty * SPLAT_BINS, nb = (nc + 1023u) / 1024u;
-    const md_gpu_addr_t cnt = v->splat_mem + (16u + 12u * (md_gpu_addr_t)groups) * 4u;
-    gpu_args_t a = base_args(v);
-    a.src = md_gpu_texture_sampled(v->t.depth);
-    const uint32_t g_all = (v->total_copy_work + 255u) / 256u, g_spl = (groups + 255u) / 256u, g_tiles = tx * ty;
-    const uint32_t modes[7] = { 1, 2, 3, 4, 5, 6, 8 }, grids[7] = { g_all, g_spl, nb, 1, nb, g_spl, g_tiles };
-    if (v->field_vox && v->field_mem) {
-        /* PROTOTYPE: the field marched once, where the splats' occluders are (after phase 1's raster): its layer, its
-           occluders for the pyramid, its opaque depth for field_fs; the molecules drawn after it depth-tested against
-           it there and in the layers' resolve. Of the groups in it as the raster before decided (this raster's changes
-           come in cull_copies, after it): a group turning drawn as both a raster, as the splats were */
-        if (blend) return true;
-        if (!md_gpu_memset(s, v->field_mem + 24u * 4u, 0, 8u)) return false;     /* field_fs' draw: none unless the march sets it */
-        if (!md_gpu_launch(s, v->r->k_field_march, md_gpu_grid(g_tiles < 65535u ? g_tiles : 65535u, 1, 1), &a, sizeof(a))) return false;
-        PASS_DONE("field march");
-        return true;
-    }
-    if (blend) {
-        a.mode = 7;
-        if (!md_gpu_launch(s, v->r->k_splat, md_gpu_grid(g_tiles < 65535u ? g_tiles : 65535u, 1, 1), &a, sizeof(a))) return false;
-        PASS_DONE("splats");
-        return true;
-    }
-    if (!md_gpu_memset(s, v->splat_mem, 0, 64u) || !md_gpu_memset(s, cnt, 0, (size_t)nc * 4u)) return false;
-    for (uint32_t i = 0; i < 7; ++i) {
-        const uint32_t g = grids[i] == 0u ? 1u : grids[i] < 65535u ? grids[i] : 65535u;
-        a.mode = modes[i];
-        if (!md_gpu_launch(s, v->r->k_splat, md_gpu_grid(g, 1, 1), &a, sizeof(a))) return false;
-    }
-    PASS_DONE("splats1");
-    return true;
-}
-
-/* The groups' aggregates (agg_stats): a group each */
-static bool agg_run(md_gpu_stream_t s, md_render_view_t v) {
-    gpu_args_t a = base_args(v);
-    const bool field = v->field_vox != 0u && v->field_mem;
-    if (field) {    /* PROTOTYPE: the field's grid (mode 5) before the deposits (mode 1), its bricks after (mode 6) */
-        const char* fp = getenv("MDR_FIELD_PX");
-        const float fpx = fp ? (float)atof(fp) : 0.0f;
-        const char* fbe = getenv("MDR_FIELD_BAND");
-        const float fband = fbe ? (float)atof(fbe) : 1.25f;     /* the handover band: from a voxel fband x MDR_FIELD_PX across */
-        /* the size classes' (md_render.slang's FIELD_FQ): a molecule handed over where it is MDR_FIELD_MOL_PX pixels
-           across (0: off, the voxel's), a voxel then MDR_FIELD_VMAX pixels at most (MDR_FIELD_PX: none earlier than
-           the voxel's; more hands the small ones over sooner, a translucent haze the march steps through: 38 to 49 ms
-           of the mitochondrion whole at 6 pixels and twice MDR_FIELD_PX) */
-        const char* fmp = getenv("MDR_FIELD_MOL_PX");
-        const char* fvm = getenv("MDR_FIELD_VMAX");
-        const float molpx = fmp ? (float)atof(fmp) : 0.0f, vmax = fvm ? (float)atof(fvm) : fpx;
-        uint32_t hw[11] = { v->field_vox, 0u, v->field_groups, 0u, 0u, v->field_tab, 0u, 0u, 0u, 0u, 0u };     /* (header words 11..21) */
-        memcpy(&hw[3], &fpx, 4u);
-        memcpy(&hw[4], &fband, 4u);
-        memcpy(&hw[9], &molpx, 4u);
-        memcpy(&hw[10], &vmax, 4u);
-        if (!md_gpu_memset(s, v->field_mem, 0, v->field_cap) || !md_gpu_upload(s, v->field_mem + 44u, hw, 44u)) return false;
-        a.mode = 5;
-        if (!md_gpu_launch(s, v->r->k_agg_stats, md_gpu_grid(1, 1, 1), &a, sizeof(a))) return false;
-        const uint32_t gm = (v->total_mol_work + 63u) / 64u, gt = (v->field_tab + 63u) / 64u;
-        a.mode = 8;
-        if (!md_gpu_launch(s, v->r->k_agg_stats, md_gpu_grid(gm < 65535u ? (gm ? gm : 1u) : 65535u, 1, 1), &a, sizeof(a))) return false;
-        a.mode = 9;
-        if (!md_gpu_launch(s, v->r->k_agg_stats, md_gpu_grid(gt < 65535u ? gt : 65535u, 1, 1), &a, sizeof(a))) return false;
-    }
-    a.mode = 1;
-    const uint32_t g = v->total_copy_work < 65535u ? (v->total_copy_work ? v->total_copy_work : 1u) : 65535u;
-    if (!md_gpu_launch(s, v->r->k_agg_stats, md_gpu_grid(g, 1, 1), &a, sizeof(a))) return false;
-    /* the hierarchy, a level at a time (a thread a node, at its first group) */
-    const uint32_t gn = (v->total_copy_work + 63u) / 64u, gl = gn == 0u ? 1u : gn < 65535u ? gn : 65535u;
-    for (uint32_t m = 2; m <= 4; ++m) {
-        a.mode = m;
-        if (!md_gpu_launch(s, v->r->k_agg_stats, md_gpu_grid(gl, 1, 1), &a, sizeof(a))) return false;
-    }
-    PASS_DONE("aggregates");
-    v->agg_valid = true;
-    return true;
 }
 
 static bool view_draw(md_gpu_stream_t s, md_render_view_t v, const md_render_frame_t* f, md_render_status_t* out) {
@@ -3728,11 +3512,9 @@ static bool view_draw(md_gpu_stream_t s, md_render_view_t v, const md_render_fra
     bool sets_joints = false;
     const bool sets_only     = !geometry_same && geometry_sets_only(v, f, &sets_joints);     /* before the tables are this frame's */
     /* before remember(); not for the coordinate sets alone (molecules made resident: their own coordinates within
-       about their template's fit, the copies' bounds and aggregates as they were; a resident set growing a few a
+       about their template's fit, the copies' bounds as they were; a resident set growing a few a
        frame redid both every frame, 20 ms in the mitochondrion) */
     if ((!geometry_same && !sets_only) || !instance_xforms_unchanged(v, f)) v->bbox_valid = false;
-    if (!v->bbox_valid || !v->has_raster || f->content[MD_RENDER_CONTENT_APPEARANCE] != v->last.content[MD_RENDER_CONTENT_APPEARANCE])
-        v->agg_valid = false;      /* the aggregates' colours too */
     const bool state_changed = v->has_raster && f->content[MD_RENDER_CONTENT_STATE] != v->last.content[MD_RENDER_CONTENT_STATE];
     uint32_t samples = f->samples ? f->samples : 1u;
 
@@ -3742,7 +3524,6 @@ static bool view_draw(md_gpu_stream_t s, md_render_view_t v, const md_render_fra
     case CHANGE_RASTER:
         raster = resolve = mask = true;
         sample = 0;
-        v->settle = v->agg_n ? 3u : 0u;
         break;
     case CHANGE_APPEARANCE:
         resolve = mask = true;
@@ -3754,10 +3535,6 @@ static bool view_draw(md_gpu_stream_t s, md_render_view_t v, const md_render_fra
     case CHANGE_NONE:
         if (f->redraw && (f->jitter == MD_RENDER_JITTER_GIVEN || f->jitter == MD_RENDER_JITTER_NONE)) {
             raster = resolve = mask = true;     /* (its sample as it was: the same jitter) */
-        } else if (v->settle > 0u) {            /* (the samples begin again from the settled raster) */
-            raster = resolve = mask = true;
-            sample = 0;
-            v->settle -= 1u;
         } else if (f->jitter == MD_RENDER_JITTER_ALWAYS ||
             (f->jitter == MD_RENDER_JITTER_STATIC && v->sample + 1 < samples)) {
             raster = resolve = mask = true;
@@ -3829,7 +3606,7 @@ static bool view_draw(md_gpu_stream_t s, md_render_view_t v, const md_render_fra
         gv.hiz_h           = v->hiz_h;
         gv.hiz_levels      = v->hiz_levels;
         gv.occlusion       = occlusion ? 1u : 0u;
-        gv.compute_raster  = compute ? 1u : 0u;
+        gv.compute_raster  = compute ? 1u | ((v->dbg_options & MD_RENDER_DEBUG_NO_SPLINE_TUBES) ? 2u : 0u) : 0u;
         gv.small_px        = md_render_debug_small_px(v);
         gv.jitter_px       = fabsf(jx) > fabsf(jy) ? fabsf(jx) : fabsf(jy);
         gv.spl_stride_px   = g_spl_stride_px;
@@ -3886,6 +3663,7 @@ static bool view_draw(md_gpu_stream_t s, md_render_view_t v, const md_render_fra
         bool has_kind[HW_KINDS] = { false, false, false, false, false };
         uint64_t trw[3] = { 0, 0, 0 };       /* transparent: spheres, capsules, triangles */
         uint64_t msh[4] = { 0, 0, 0, 0 };    /* meshlets opaque, transparent; their triangle slots (ensure_lists) */
+        uint64_t spw = 0;                    /* splats */
         uint64_t blocks = 0;                 /* the clusters' blocks of 64 (raster_clusters): at most */
         uint64_t blocks_all = 0;             /* ... of every kind culled (the cull's entries) */
         for (uint32_t i = 0; i < f->batch_count; ++i) {
@@ -3902,6 +3680,7 @@ static bool view_draw(md_gpu_stream_t s, md_render_view_t v, const md_render_fra
                 msh[t ? 1 : 0] += (uint64_t)b->style.triangles.meshlets.meshlet_count * instance_count(b);
                 msh[t ? 3 : 2] += batch_work(b);
             }
+            if (splat_batch(b) && !f->depth_only) spw += batch_work(b);
         }
         const uint32_t kbuf_k = (trw[0] || trw[1] || trw[2]) ? (f->layers ? f->layers : 4u) : 0u;
         const bool spl = has_kind[2] || has_kind[3];   /* the heavy twins run */
@@ -3912,7 +3691,7 @@ static bool view_draw(md_gpu_stream_t s, md_render_view_t v, const md_render_fra
         if (!ensure_vis(s, v, f, gv.total_cluster_work, blocks_all)) return false;
         v->res_on = false;
         if (g_root_cull && occlusion) for (uint32_t i = 0; i < f->batch_count; ++i) v->res_on |= f->batches[i].resident_px > 0.0f;
-        if (!ensure_lists(s, v, work, blocks_all, blocks, compute, trw, msh, kbuf_k)) return false;
+        if (!ensure_lists(s, v, work, blocks_all, blocks, compute, trw, msh, kbuf_k, spw)) return false;
         v->msh_on  = msh[0] || msh[1];
         v->msh_tr  = msh[1] != 0;
         v->msh_trw = msh[3];
@@ -3963,8 +3742,7 @@ static bool view_draw(md_gpu_stream_t s, md_render_view_t v, const md_render_fra
         }
         v->bounds_valid = true;
         /* The copies' bounds (bound_copies), the grouped batches' instances in their grids' order first, for phase
-           2's copies' cull, and the aggregates of the groups (agg_stats), which phase 1 draws already. Kept while
-           the geometry and the instance transforms are: a template's millions of instances in groups bounded once */
+           2's copies' cull. Kept while the geometry and the instance transforms are: a template's millions of instances in groups bounded once */
         if (occlusion && gv.root_cull && !v->bbox_valid) {
             /* the grouped batches' instances in their grids' order first (inst_grid), their groups' words
                anew (each the youngest age of its instances') */
@@ -3983,20 +3761,10 @@ static bool view_draw(md_gpu_stream_t s, md_render_view_t v, const md_render_fra
                     !pass(s, v, r->k_inst_grid, 6, v->total_mol_work, 0)) return false;
                 PASS_DONE("instance grid");
             }
-            /* the aggregates of the groups (in the grid's order) before the copies' bounds: their batch's root is
-               agg_stats', which bound_copies reads */
-            if (v->agg_n && !agg_run(s, v)) return false;
             if (!md_gpu_memset(s, v->fate_mem + (md_gpu_addr_t)v->bbox_off * 4u, 0, (size_t)v->bbox_slots * 64u) ||
                 !pass(s, v, r->k_bound_copies, 2, v->total_mol_work, 0)) return false;
             v->bbox_valid = true;
         }
-        if (occlusion && gv.root_cull && v->agg_n && !v->agg_valid && !agg_run(s, v)) return false;
-        if (v->field_vox && v->field_mem && v->agg_n) {    /* PROTOTYPE: the field's band into its batches (mode 12) */
-            gpu_args_t a12 = base_args(v);
-            a12.mode = 12;
-            if (!md_gpu_launch(s, r->k_agg_stats, md_gpu_grid(1, 1, 1), &a12, sizeof(a12))) return false;
-        }
-
         /* Phase 1: the visible set's entries (cull_clusters), then the
            elements of those in the frustum in their masks; without
            occlusion, every cluster */
@@ -4010,7 +3778,6 @@ static bool view_draw(md_gpu_stream_t s, md_render_view_t v, const md_render_fra
             if (gv.root_cull && !pass(s, v, r->k_cull_roots, 1, v->total_inst_work, 0)) return false;
             if (!pass(s, v, r->k_cull_clusters, 1, gv.total_cluster_work, 0)) return false;
         }
-        v->splat_binned = false;
         if (!fin(s, v, 11)) return false;
         PASS_DONE("clusters1");
         if (!pass(s, v, r->k_cull, 1, 0, C_GRID_CVIS)) return false;
@@ -4034,10 +3801,6 @@ static bool view_draw(md_gpu_stream_t s, md_render_view_t v, const md_render_fra
                set's ages; what it did not hold and is visible now drawn and
                entered), then the set's entries again (their elements phase 1
                did not draw tested and drawn, the new masks) */
-            /* the splats binned (the groups as aggregates before this raster's cull), where all but opaque into the
-               pyramid's level 0 (hiz_reduce: what lies behind them culled) */
-            v->splat_binned = v->splat_on && run_splats(s, v, false);
-            if (v->splat_on && !v->splat_binned) return false;
             if (!build_hiz(s, v)) return false;
             PASS_DONE("hiz");
             /* the instances culled whole first (the frustum, phase 1's pyramid), their ages; the clusters of those
@@ -4047,16 +3810,7 @@ static bool view_draw(md_gpu_stream_t s, md_render_view_t v, const md_render_fra
                    ages), then the instances of those seen, then the clusters of the instances seen */
                 /* (their bounds made before phase 1, kept while the geometry and the instance transforms are: a
                    template's millions of instances in groups bounded once) */
-                /* PROTOTYPE (field): the groups that turn into aggregates or back (cull_copies) into it or out (after the
-                   occluders' march; before the blend's) */
-                const size_t fch = 128u + (((size_t)v->field_tab + 3u) & ~(size_t)3u) * 12u + (size_t)v->field_vox * FIELD_BW * 4u;
-                if (v->field_vox && v->field_mem && !md_gpu_memset(s, v->field_mem + fch, 0, 4u)) return false;
                 if (!pass(s, v, r->k_cull_copies, 2, v->total_copy_work, 0) || !fin(s, v, 42)) return false;
-                if (v->field_vox && v->field_mem) {
-                    gpu_args_t a7 = base_args(v);
-                    a7.mode = 7;
-                    if (!md_gpu_launch(s, r->k_agg_stats, md_gpu_grid(4096, 1, 1), &a7, sizeof(a7))) return false;
-                }
                 PASS_DONE("copies2");
                 if (!pass(s, v, r->k_cull_roots, 2, 0, C_GRID_COPY) || !fin(s, v, 41)) return false;
                 /* the resident set chosen of its candidates (one group): the largest that fit the budget */
@@ -4095,6 +3849,10 @@ static bool view_draw(md_gpu_stream_t s, md_render_view_t v, const md_render_fra
             if (trw[2] > v->msh_trw && tri_shared(v) && !run_triangles_index(s, v, 3)) return false;
             if (!run_raster_kb(s, v, trw)) return false;
             PASS_DONE("raster transparent");
+        }
+        if (v->spt_n) {
+            if (!run_splat_bins(s, v)) return false;
+            PASS_DONE("splat bins");
         }
         if (state_lists) {
             if (!run_state_lists(s, v, gv.total_cluster_work, spl)) return false;
@@ -4138,31 +3896,6 @@ static bool view_draw(md_gpu_stream_t s, md_render_view_t v, const md_render_fra
         PASS_DONE("state lists");
     }
 
-    if (resolve && !raster && v->agg_n && !v->agg_valid && v->bbox_valid && !agg_run(s, v)) return false;   /* their colours */
-    if (raster && v->splat_on && v->splat_binned && !run_splats(s, v, true)) return false;     /* (the raster's depth complete) */
-    if (raster && v->splat_on && v->splat_binned && v->field_vox && v->field_mem && v->r->field && !v->depth_only) {
-        /* PROTOTYPE: the field where opaque into the targets, as the compute raster's merge (field_fs) */
-        md_gpu_render_desc_t rd = {0};
-        rd.color_count      = 4;
-        rd.color[0].texture = v->t.id;
-        rd.color[1].texture = v->t.normal;
-        rd.color[2].texture = v->t.color;
-        rd.color[3].texture = v->t.motion;
-        for (int i = 0; i < 4; ++i) { rd.color[i].load = MD_GPU_LOAD; rd.color[i].store = MD_GPU_STORE; }
-        rd.depth.texture    = v->t.depth;
-        rd.depth.load       = MD_GPU_LOAD;
-        rd.depth.store      = MD_GPU_STORE;
-        rd.label            = "md_render.field";
-        if (!md_gpu_render_begin(s, &rd)) return false;
-        md_gpu_draw_state_t ds = {0};
-        ds.depth_compare = MD_GPU_COMPARE_GREATER_EQUAL;
-        ds.depth_write   = true;
-        md_gpu_set_draw_state(s, &ds);
-        gpu_args_t a = base_args(v);
-        md_gpu_draw_indirect(s, v->r->field, v->field_mem + 24u * 4u, 1, &a, sizeof(a));   /* (header words 24..27: the march's) */
-        if (!md_gpu_render_end(s)) return false;
-        PASS_DONE("field targets");
-    }
     if (resolve) {
         const char* last = run_resolve(s, v, f, raster, compute);
         if (!last) return false;
@@ -4634,7 +4367,7 @@ bool md_render_debug_kernel_info(md_render_ctx_t r, uint32_t i, const char** nam
         { "mask_visible", r->k_mask_visible }, { "export_targets", r->k_export }, { "pick", r->k_pick },
         { "refit_heavy", r->k_refit_heavy }, { "cull_heavy", r->k_cull_heavy }, { "resolve_heavy", r->k_resolve_heavy }, { "resolve_poly", r->k_resolve_poly }, { "spline_order", r->k_spline_order }, { "spline_records", r->k_spline_records }, { "spline_sections", r->k_spline_sections },
         { "refit_roots", r->k_refit_roots }, { "cull_roots", r->k_cull_roots },
-        { "bound_copies", r->k_bound_copies }, { "cull_copies", r->k_cull_copies }, { "inst_grid", r->k_inst_grid }, { "agg_stats", r->k_agg_stats }, { "splat", r->k_splat }, { "field_march", r->k_field_march },
+        { "bound_copies", r->k_bound_copies }, { "cull_copies", r->k_cull_copies }, { "inst_grid", r->k_inst_grid },
     };
     if (i >= sizeof(ks) / sizeof(ks[0])) return false;
     if (name) *name = ks[i].n;

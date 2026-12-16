@@ -575,6 +575,7 @@ static bool gro_load(md_system_t* sys, md_system_state_t* state, md_reader_i* sr
         md_attributes_commit_atom_column(&sys->attributes, velocity_id);
     }
     md_system_infer_particle_types_from_labels(sys, L.atom_names, ex);
+    md_system_infer_unnamed_elements(sys, state, ex);
     state->num_atoms = num_atoms;
     result = true;
 

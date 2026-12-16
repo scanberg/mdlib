@@ -1,6 +1,7 @@
 ﻿#include <core/md_vec_math.h>
 
 #include <svd3.h>
+#include <math.h>
 
 #define SWAP_INT(x, y) {int t = x; x = y; y = t;}
 
@@ -359,7 +360,45 @@ md_float3x3_t md_float3x3_cross_covariance_matrix_float4(const md_float4_t* cons
     };
 }
 
+// The rotation of M (a covariance) as its polar factor, in double: scaled Newton iterations (Higham), X <- (gX + (gX)^-T) / 2,
+// g = |det X|^(-1/3), to convergence. The fast SVD (svd3: float Jacobi on M^T M, which squares the conditioning) blurs
+// singular values close together against a large one: for a fibre 565 A long (26324 : 250 : 98) its rotation was 0.02
+// off about the fibre's own axis, 1 A at its surface. False where M is near singular or det M <= 0 (a reflection):
+// the SVD then
+static bool polar_rotation(const md_float3x3_t M, md_float3x3_t* out) {
+    double X[3][3];
+    double nrm = 0.0;
+    for (int i = 0; i < 3; ++i) for (int j = 0; j < 3; ++j) { X[i][j] = M.elem[i][j]; nrm = MD_MAX(nrm, fabs(X[i][j])); }
+    if (!(nrm > 0.0)) return false;
+    for (int it = 0; it < 64; ++it) {
+        const double c00 = X[1][1] * X[2][2] - X[1][2] * X[2][1], c01 = X[1][2] * X[2][0] - X[1][0] * X[2][2], c02 = X[1][0] * X[2][1] - X[1][1] * X[2][0];
+        const double c10 = X[0][2] * X[2][1] - X[0][1] * X[2][2], c11 = X[0][0] * X[2][2] - X[0][2] * X[2][0], c12 = X[0][1] * X[2][0] - X[0][0] * X[2][1];
+        const double c20 = X[0][1] * X[1][2] - X[0][2] * X[1][1], c21 = X[0][2] * X[1][0] - X[0][0] * X[1][2], c22 = X[0][0] * X[1][1] - X[0][1] * X[1][0];
+        const double det = X[0][0] * c00 + X[0][1] * c01 + X[0][2] * c02;
+        double xmax = 0.0;
+        for (int i = 0; i < 3; ++i) for (int j = 0; j < 3; ++j) xmax = MD_MAX(xmax, fabs(X[i][j]));
+        if (!(det > 1.0e-9 * xmax * xmax * xmax)) return false;
+        // X^-T = cofactors / det
+        const double C[3][3] = { {c00, c01, c02}, {c10, c11, c12}, {c20, c21, c22} };
+        const double g = 1.0 / cbrt(det), h = 0.5 / (g * det);
+        double diff = 0.0;
+        for (int i = 0; i < 3; ++i) for (int j = 0; j < 3; ++j) {
+            const double y = 0.5 * g * X[i][j] + h * C[i][j];
+            diff = MD_MAX(diff, fabs(y - X[i][j]));
+            X[i][j] = y;
+        }
+        if (diff < 1.0e-12) {
+            for (int i = 0; i < 3; ++i) for (int j = 0; j < 3; ++j) out->elem[i][j] = (float)X[i][j];
+            return true;
+        }
+    }
+    return false;
+}
+
 md_float3x3_t md_float3x3_extract_rotation(md_float3x3_t M) {
+    // (as the SVD's below gives it, V U^T: the polar factor's transpose)
+    md_float3x3_t P;
+    if (polar_rotation(M, &P)) return md_float3x3_transpose(P);
     md_float3x3_svd_t svd = md_float3x3_svd(M);
 
     md_float3x3_t Ut = md_float3x3_transpose(svd.U);

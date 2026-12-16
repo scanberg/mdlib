@@ -880,9 +880,9 @@ if (MD_ENABLE_GPU)
     TARGET    mdlib
     NAMESPACE md_shader
     SOURCE    ${CMAKE_CURRENT_SOURCE_DIR}/src/shaders/render/md_render.slang
-    ENTRIES   refit refit_heavy refit_roots cull_roots bound_copies cull_copies inst_grid agg_stats splat field_march_k cull_clusters cull cull_heavy finalize joints triangles_index raster_meshlets raster_small raster_clusters_spheres raster_clusters_tiny raster_clusters_capsules hiz_reduce resolve resolve_heavy resolve_poly resolve_small resolve_layers spline_order spline_records spline_sections mask_visible export_targets pick
+    ENTRIES   refit refit_heavy refit_roots cull_roots bound_copies cull_copies inst_grid cull_clusters cull cull_heavy finalize joints triangles_index raster_meshlets raster_small raster_clusters_spheres raster_clusters_tiny raster_clusters_capsules hiz_reduce resolve resolve_heavy resolve_poly resolve_small resolve_layers splat_prep splat_scan splat_fill splat_resolve spline_order spline_records spline_sections mask_visible export_targets pick
     VERTEX    sphere_vs capsule_vs spline_vs polygon_vs triangle_vs triangle_ix_vs meshlet_vs merge_vs
-    FRAGMENT  sphere_fs sphere_mask_fs sphere_kb_fs sphere_kb2_fs sphere_depth_fs capsule_fs capsule_mask_fs capsule_kb_fs capsule_kb2_fs capsule_depth_fs spline_fs spline_mask_fs spline_depth_fs spline_full_fs spline_full_depth_fs polygon_fs polygon_mask_fs polygon_depth_fs triangle_fs triangle_mask_fs triangle_kb_fs triangle_kb2_fs triangle_ix_fs triangle_kb_ix_fs triangle_kb2_ix_fs merge_fs merge_depth_fs field_fs
+    FRAGMENT  sphere_fs sphere_mask_fs sphere_kb_fs sphere_kb2_fs sphere_depth_fs capsule_fs capsule_mask_fs capsule_kb_fs capsule_kb2_fs capsule_depth_fs spline_fs spline_mask_fs spline_depth_fs spline_full_fs spline_full_depth_fs polygon_fs polygon_mask_fs polygon_depth_fs triangle_fs triangle_mask_fs triangle_kb_fs triangle_kb2_fs triangle_ix_fs triangle_kb_ix_fs triangle_kb2_ix_fs merge_fs merge_depth_fs
   )
   # md_compose: the scene from md_render's targets, the opaque surface under its occlusion and the
   # transparent layers (and volumes, to come) over it (md_compose.h)
@@ -919,7 +919,7 @@ if (MD_ENABLE_GPU)
     TARGET    mdlib
     NAMESPACE md_shader
     SOURCE    ${CMAKE_CURRENT_SOURCE_DIR}/src/shaders/render/md_render_mol.slang
-    ENTRIES   sol_clear sol_bounds sol_dims sol_count sol_scan sol_write sol_run_scan sol_place sol_offsets sol_mixed sol_gather sol_velocity points_of fr_gather1 fr_gather2 fr_gather4 fr_reorder fr_permute bb_support bb_orient bb_profile na_axis derive lod_points lod_colors bond_sides bond_partners slab_axes
+    ENTRIES   sol_clear sol_bounds sol_dims sol_count sol_scan sol_write sol_run_scan sol_place sol_offsets sol_mixed sol_gather sol_velocity points_of fr_gather1 fr_gather2 fr_gather4 fr_reorder fr_permute bb_support bb_orient bb_profile na_axis derive lod_points lod_points_wide lod_colors bond_sides bond_partners slab_axes
   )
   # md_gto.c includes one aggregate header rather than two.
   configure_file(${CMAKE_CURRENT_SOURCE_DIR}/src/shaders/gto_gpu_shaders.inl
