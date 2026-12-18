@@ -648,7 +648,10 @@ static uint32_t md_vk_memory_types(md_gpu_device_t dev, uint32_t type_bits, VkMe
     return n;
 }
 
-/* Device local memory of its own for `image`, bound. */
+/* Device local memory of its own for `image`, bound, and said to be its own (dedicated): it is anyway, and NVIDIA
+   binds a render target to memory not dedicated to it in up to seconds, whether or not it says it prefers dedicated
+   memory (a GTX 1060, driver 582: 0.5 to 1.8 s each for md_render's targets and a 16 x 16 one alike, against well
+   under a millisecond dedicated). */
 static bool md_vk_image_memory(md_gpu_device_t dev, VkImage image, VkDeviceMemory* out_mem, uint64_t* out_size) {
     VkMemoryRequirements req;
     vkGetImageMemoryRequirements(dev->device, image, &req);
@@ -656,7 +659,9 @@ static bool md_vk_image_memory(md_gpu_device_t dev, VkImage image, VkDeviceMemor
     uint32_t n = md_vk_memory_types(dev, req.memoryTypeBits, VK_MEMORY_PROPERTY_DEVICE_LOCAL_BIT, 0, 0, types);
     if (n == 0) n = md_vk_memory_types(dev, req.memoryTypeBits, 0, 0, 0, types);   /* UMA */
     if (n == 0) return md_gpu_fail("no memory type for an image");
-    VkMemoryAllocateInfo mai = {VK_STRUCTURE_TYPE_MEMORY_ALLOCATE_INFO};
+    VkMemoryDedicatedAllocateInfo ded = {VK_STRUCTURE_TYPE_MEMORY_DEDICATED_ALLOCATE_INFO};
+    ded.image = image;
+    VkMemoryAllocateInfo mai = {VK_STRUCTURE_TYPE_MEMORY_ALLOCATE_INFO, &ded};
     mai.allocationSize  = req.size;
     mai.memoryTypeIndex = types[0];
     if (!md_vk_check(vkAllocateMemory(dev->device, &mai, NULL, out_mem), "vkAllocateMemory (image)")) return false;

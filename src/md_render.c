@@ -3,6 +3,8 @@
 
 #include <core/md_allocator.h>
 #include <core/md_array.h>
+#include <core/md_executor.h>
+#include <core/md_format.h>
 #include <core/md_hash.h>
 #include <core/md_log.h>
 
@@ -536,6 +538,7 @@ struct md_render {
     bool              fragment_stores;     /* its two-pass fallback is */
     bool              primitive_id;        /* triangles share their vertices (triangles_index) */
     uint32_t          vendor_id;       /* the device's (spline_group_for) */
+    md_executor_t     executor;        /* the programs are made on (md_render_desc_t.executor); none: parallel_for NULL */
 };
 
 /* PIPE_VIS: the ids and the heavy kinds' normals; PIPE_SHADED: all four
@@ -605,49 +608,130 @@ static md_gpu_kernel_t kernel(md_gpu_device_t device, md_gpu_kernel_desc_t* kd, 
 
 static void programs_destroy(programs_t* p);
 
-/* The set of programs of ATTR_OFFSETS attr_offsets into r's fields in use (r->prog). The optional ones (the compute
-   raster, the K-buffer) as r's flags allow, which the first set made decides */
-static bool create_programs(md_render_ctx_t r, uint32_t attr_offsets) {
-    md_gpu_device_t device = r->dev;
-    const spec_t spec = { attr_offsets };
-    memset(&r->prog, 0, sizeof(r->prog));
+/* A program to make into its field of r->prog: a pipeline (vs, fs, kind, topology) or a kernel (kd) */
+typedef struct program_make_t {
+    md_gpu_pipeline_t*   pipe;
+    md_gpu_kernel_t*     kern;
+    md_gpu_shader_t      vs, fs;
     md_gpu_kernel_desc_t kd;
-    #define md_shader_md_render_no_fs_shader() ((md_gpu_shader_t){0})
-    #define MAKE_PIPE(name, vs, fs, kind, topo) \
-        r->name = make_pipeline(device, &spec, md_shader_md_render_##vs##_shader(), md_shader_md_render_##fs##_shader(), kind, "md_render." #name, MDR_TOPO_##topo);
-    #define MAKE_KERNEL(name, entry) kd = md_shader_md_render_##entry##_kernel(); r->name = kernel(device, &kd, &spec);
-    #define ANY_MISSING(name, ...) || !r->name
-    MDR_PIPELINES(MAKE_PIPE)
-    MDR_KERNELS(MAKE_KERNEL)
-    if (r->fragment_stores) {
-        MDR_PIPELINES_KB2(MAKE_PIPE)
-        if (false MDR_PIPELINES_KB2(ANY_MISSING)) r->fragment_stores = r->atomic_int64_fetch = false;
+    int                  kind;
+    md_gpu_topology_t    topology;
+    const char*          label;
+    bool                 required;     /* MDR_PIPELINES and MDR_KERNELS: without it, no md_render */
+    char                 error[192];   /* why it was not made: md_gpu_last_error is the failing thread's */
+} program_make_t;
+
+#define MDR_COUNT(...) + 1
+enum { MDR_PROGRAM_MAX = 0 MDR_PIPELINES(MDR_COUNT) MDR_PIPELINES_KB(MDR_COUNT) MDR_PIPELINES_KB2(MDR_COUNT)
+       MDR_PIPELINES_IX(MDR_COUNT) MDR_PIPELINES_IX_KB(MDR_COUNT) MDR_PIPELINES_IX_KB2(MDR_COUNT)
+       MDR_KERNELS(MDR_COUNT) MDR_KERNELS_I64(MDR_COUNT) };
+#undef MDR_COUNT
+
+typedef struct programs_make_t {
+    md_gpu_device_t device;
+    spec_t          spec;
+    uint32_t        count;
+    program_make_t  list[MDR_PROGRAM_MAX];
+} programs_make_t;
+
+/* A piece of the programs, on any thread: each writes only its own field and its own entry */
+static void programs_make_range(void* arg, uint32_t beg, uint32_t end, uint32_t thread_idx) {
+    (void)thread_idx;
+    programs_make_t* m = (programs_make_t*)arg;
+    for (uint32_t i = beg; i < end; ++i) {
+        program_make_t* p = &m->list[i];
+        bool made;
+        if (p->pipe) {
+            *p->pipe = make_pipeline(m->device, &m->spec, p->vs, p->fs, p->kind, p->label, p->topology);
+            made = *p->pipe != NULL;
+        } else {
+            *p->kern = kernel(m->device, &p->kd, &m->spec);
+            made = *p->kern != NULL;
+        }
+        if (!made) {
+            const char* e = md_gpu_last_error();
+            md_snprintf(p->error, sizeof(p->error), "%s", e ? e : "unknown error");
+        }
     }
-    if (r->atomic_int64_fetch) {        /* without it (and the fallback) no transparency */
-        MDR_PIPELINES_KB(MAKE_PIPE)
-        if (false MDR_PIPELINES_KB(ANY_MISSING)) r->atomic_int64_fetch = false;
-    }
-    if (r->primitive_id) {
-        MDR_PIPELINES_IX(MAKE_PIPE)
-        if (r->fragment_stores)    { MDR_PIPELINES_IX_KB2(MAKE_PIPE) }
-        if (r->atomic_int64_fetch) { MDR_PIPELINES_IX_KB(MAKE_PIPE) }
-        if ((false MDR_PIPELINES_IX(ANY_MISSING)) || (r->fragment_stores && (false MDR_PIPELINES_IX_KB2(ANY_MISSING))) ||
-            (r->atomic_int64_fetch && (false MDR_PIPELINES_IX_KB(ANY_MISSING)))) r->primitive_id = false;
-    }
-    if (r->atomic_int64) {
-        MDR_KERNELS_I64(MAKE_KERNEL)
-        if (false MDR_KERNELS_I64(ANY_MISSING)) r->atomic_int64 = false;
-    }
-    const bool missing = false MDR_PIPELINES(ANY_MISSING) MDR_KERNELS(ANY_MISSING);
-    #undef md_shader_md_render_no_fs_shader
-    #undef MAKE_PIPE
-    #undef MAKE_KERNEL
-    #undef ANY_MISSING
-    if (missing) {
-        MD_LOG_ERROR("md_render: pipeline or kernel creation failed: %s", md_gpu_last_error());
+}
+
+/* The set of programs of ATTR_OFFSETS attr_offsets into r's fields in use (r->prog). The optional ones (the compute
+   raster, the K-buffer) as r's flags allow, which the first set made decides.
+   Every program the flags may want is made at once, over r's executor: the time is the driver's compiler, from a
+   cold cache several seconds a program (a GTX 1060 and an i7-6700K: 62 s a set one at a time, 25 s over four threads;
+   warm 85 ms and 30 ms). The pipelines first, as they cost the most. Then the flags are settled as if they had
+   been made one after the other: a set that failed turns off what depends on it (the K-buffer on its fallback,
+   the triangles' index on either), whose programs were then made for nothing and are destroyed. */
+static bool create_programs(md_render_ctx_t r, uint32_t attr_offsets) {
+    memset(&r->prog, 0, sizeof(r->prog));
+    programs_make_t* m = (programs_make_t*)md_alloc(r->alloc, sizeof(programs_make_t));
+    if (!m) {
+        MD_LOG_ERROR("md_render: out of memory");
         return false;
     }
-    return true;
+    memset(m, 0, sizeof(*m));
+    m->device = r->dev;
+    m->spec.attr_offsets = attr_offsets;
+
+    #define md_shader_md_render_no_fs_shader() ((md_gpu_shader_t){0})
+    #define ADD_PIPE(name, vs_, fs_, kind_, topo_) { \
+        program_make_t* p = &m->list[m->count++]; \
+        p->pipe = &r->name; p->vs = md_shader_md_render_##vs_##_shader(); p->fs = md_shader_md_render_##fs_##_shader(); \
+        p->kind = kind_; p->topology = MDR_TOPO_##topo_; p->label = "md_render." #name; p->required = required; }
+    #define ADD_KERNEL(name, entry) { \
+        program_make_t* p = &m->list[m->count++]; \
+        p->kern = &r->name; p->kd = md_shader_md_render_##entry##_kernel(); \
+        p->label = p->kd.label ? p->kd.label : "md_render." #entry; p->required = required; }
+    bool required = true;
+    MDR_PIPELINES(ADD_PIPE)
+    required = false;
+    if (r->fragment_stores)    { MDR_PIPELINES_KB2(ADD_PIPE) }
+    if (r->atomic_int64_fetch) { MDR_PIPELINES_KB(ADD_PIPE) }   /* without it (and the fallback) no transparency */
+    if (r->primitive_id) {
+        MDR_PIPELINES_IX(ADD_PIPE)
+        if (r->fragment_stores)    { MDR_PIPELINES_IX_KB2(ADD_PIPE) }
+        if (r->atomic_int64_fetch) { MDR_PIPELINES_IX_KB(ADD_PIPE) }
+    }
+    required = true;
+    MDR_KERNELS(ADD_KERNEL)
+    required = false;
+    if (r->atomic_int64) { MDR_KERNELS_I64(ADD_KERNEL) }
+    #undef ADD_PIPE
+    #undef ADD_KERNEL
+    #undef md_shader_md_render_no_fs_shader
+    MD_ASSERT(m->count <= MDR_PROGRAM_MAX);
+
+    /* false: the executor stopped handing out pieces, and those never made are missing (error "") */
+    md_parallel_for(&r->executor, m->count, 1, programs_make_range, m);
+
+    #define ANY_MISSING(name, ...) || !r->name
+    #define DROP_PIPE(name, ...)   if (r->name) { md_gpu_pipeline_destroy(r->name); r->name = NULL; }
+    #define DROP_KERNEL(name, ...) if (r->name) { md_gpu_kernel_destroy(r->name); r->name = NULL; }
+    if (r->fragment_stores && (false MDR_PIPELINES_KB2(ANY_MISSING))) r->fragment_stores = r->atomic_int64_fetch = false;
+    if (r->atomic_int64_fetch && (false MDR_PIPELINES_KB(ANY_MISSING))) r->atomic_int64_fetch = false;
+    if (r->primitive_id && ((false MDR_PIPELINES_IX(ANY_MISSING)) ||
+                            (r->fragment_stores && (false MDR_PIPELINES_IX_KB2(ANY_MISSING))) ||
+                            (r->atomic_int64_fetch && (false MDR_PIPELINES_IX_KB(ANY_MISSING))))) r->primitive_id = false;
+    if (r->atomic_int64 && (false MDR_KERNELS_I64(ANY_MISSING))) r->atomic_int64 = false;
+    if (!r->fragment_stores)    { MDR_PIPELINES_KB2(DROP_PIPE) MDR_PIPELINES_IX_KB2(DROP_PIPE) }
+    if (!r->atomic_int64_fetch) { MDR_PIPELINES_KB(DROP_PIPE) MDR_PIPELINES_IX_KB(DROP_PIPE) }
+    if (!r->primitive_id)       { MDR_PIPELINES_IX(DROP_PIPE) MDR_PIPELINES_IX_KB(DROP_PIPE) MDR_PIPELINES_IX_KB2(DROP_PIPE) }
+    if (!r->atomic_int64)       { MDR_KERNELS_I64(DROP_KERNEL) }
+    #undef ANY_MISSING
+    #undef DROP_PIPE
+    #undef DROP_KERNEL
+
+    bool ok = true;
+    for (uint32_t i = 0; i < m->count && ok; ++i) {
+        const program_make_t* p = &m->list[i];
+        if (p->required && (p->pipe ? !*p->pipe : !*p->kern)) {
+            MD_LOG_ERROR("md_render: pipeline or kernel creation failed ('%s'): %s", p->label,
+                         p->error[0] ? p->error : "not made (the executor stopped)");
+            ok = false;
+        }
+    }
+    md_free(r->alloc, m, sizeof(programs_make_t));
+    return ok;
 }
 
 md_render_ctx_t md_render_create(md_gpu_device_t device, const md_render_desc_t* desc) {
@@ -672,6 +756,7 @@ md_render_ctx_t md_render_create(md_gpu_device_t device, const md_render_desc_t*
     r->fragment_stores    = info.fragment_stores;
     r->primitive_id       = info.fragment_primitive_id;
     r->vendor_id    = info.vendor_id;
+    if (desc && desc->executor) r->executor = *desc->executor;
     if (!create_programs(r, 0)) {
         programs_destroy(&r->prog);
         md_free(alloc, r, sizeof(struct md_render));

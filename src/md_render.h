@@ -155,9 +155,13 @@ typedef struct md_render* md_render_ctx_t;
 typedef struct md_render_desc_t {
     struct md_allocator_i* alloc;   /* host allocations; NULL: the default heap */
     const char*            label;
+    /* What the pipelines and kernels are compiled on, in parallel (md_executor.h): by md_render_create, and by
+       md_render_view_draw the first time a frame needs another set of them (ATTR_OFFSETS), so neither may be called
+       from a piece of its loops. Copied: it need not outlive the call. NULL: on the calling thread, one at a time */
+    const struct md_executor_t* executor;
 } md_render_desc_t;
 
-/* Synchronous and possibly slow (pipeline compilation): once, at start-up.
+/* Synchronous and possibly slow (pipeline compilation: from a cold driver cache up to a minute): once, at start-up.
    NULL on failure (logged), including a device without graphics support. */
 md_render_ctx_t md_render_create(md_gpu_device_t device, const md_render_desc_t* desc);
 

@@ -83,8 +83,9 @@ Threading
     that acquires from it: acquire may submit the stream that last acquired
     the same swapchain slot, and destroying a stream updates the surfaces it
     acquired from.
-  * Allocation (md_gpu_malloc / md_gpu_free), texture, sampler and kernel
-    creation/destruction are thread-safe. Temp scopes belong to their stream
+  * Allocation (md_gpu_malloc / md_gpu_free), texture, sampler, kernel and
+    pipeline creation/destruction are thread-safe (md_render compiles its
+    programs on several threads at once). Temp scopes belong to their stream
     and follow the stream's one-thread rule.
   * Host callbacks run inside md_gpu_device_poll(), on the thread calling it.
 */
