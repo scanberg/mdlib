@@ -23,6 +23,8 @@
 //                   iso_corners_list_f1v4 (one function), iso_gcorners_f* (a register-tiled GEMM, AO
 //                   values x C, the terms in the epilogue), iso_gcorners_w*/y256 (canonical sets of more
 //                   than 64 functions), iso_dcorners (densities as phi^T D phi)
+//   iso_comp_model  LOL and ELF of tiles: the corners' sides of the iso value from a model of the AOs over the brick,
+//                   the few it cannot decide left to the corners' kernel
 //   iso_flood_*     APPROXIMATE (densities with maxima at the atoms): seed and flood, so only the bricks a
 //                   surface reaches from a seed are evaluated in full
 //   iso_cells       Surface Nets vertex per cell, field and sheet; a brick's vertices are contiguous
@@ -1092,6 +1094,7 @@ void iso_corners_fill(uint3 gid : SV_GroupID, uint tid : SV_GroupIndex) {
 
 // A composite set, after iso_corners_fill: field 0's corners from its parts', then the parts' bits cleared
 // (their slots stay, unused), so that the cells, quads and vertices are field 0's only. A group per brick.
+// mode bit 32 (before iso_corners_fill, which then copies field 0's): only those iso_comp_model left undecided.
 [shader("compute")]
 [numthreads(128, 1, 1)]
 void iso_comp_corners(uint3 gid : SV_GroupID, uint tid : SV_GroupIndex) {
@@ -1099,7 +1102,9 @@ void iso_comp_corners(uint3 gid : SV_GroupID, uint tid : SV_GroupIndex) {
     uint b = node_index(gid);
     if (b >= a.count) return;                              // uniform per group
     uint mask = a.bricks[b].w;
-    if ((mask & 3u) != 0u && tid < 125u) {
+    bool want = (mask & 3u) != 0u && tid < 125u;
+    if ((a.mode & 32u) != 0u && want) want = a.corners[a.brick_slot[b] * 125u + tid] > 1.0e30;
+    if (want) {
         uint s0 = a.brick_slot[b];
         float4 p[COMP_MAX];
         [ForceUnroll] for (int i = 0; i < COMP_MAX; ++i) {
@@ -1293,6 +1298,8 @@ void iso_points(uint3 gid : SV_GroupID, uint tid : SV_GroupIndex) {
         uint op;
         mine = corner_owner_upto(brick, tid, op, upto) == INVALID;
     }
+    // mode bit 32: of a composite set, those iso_comp_model left undecided
+    if ((a.mode & 32u) != 0u && mine) mine = a.corners[a.brick_slot[b] * 125u + tid] > 1.0e30;
     uint n;
     uint at = iso_group_prefix(mine, tid, 128u, n);
     if ((a.mode & 2u) != 0u) {
@@ -2929,6 +2936,523 @@ void iso_octree_dform(uint3 gid : SV_GroupID, uint tid : SV_GroupIndex) {
         }
     }
     octree_emit(node, ni, tid);
+}
+
+// ------------------------------------------------------------------------------------------
+// The corner model (iso_comp_model): LOL and ELF of densities given as their tiles, the sides of the iso value that the
+// corners of a brick lie on, decided without evaluating them. Where the AOs are expanded about the brick's centre,
+//     phi_mu(c + d) = sum_k V_mu,k d^k + delta_mu,    |delta_mu| <= e_mu over the brick,    k to order 3 (20 terms),
+// rho, d rho / dx and tau at every corner are quadratic forms of one matrix M = V^T D V. D is positive semidefinite, so
+// sqrt(rho) is the length of phi in the norm of D, and 2 tau the squared length of its three derivatives: what the
+// remainders do to either is at most their own length (the triangle inequality),
+//     | sqrt(rho) - |V d^k|_D |  <=  sqrt(e^T |D| e),
+// and ELF's 2 (tau - |grad rho|^2 / (8 rho)) the squared length of the derivatives less their part along phi, bounded
+// the same way. A corner whose range lies on one side of the iso value is given the model's value there; the others
+// CM_UNDECIDED, which iso_points (mode bit 32) lists for iso_dloc_corners and iso_comp_corners evaluates.
+//
+// A primitive too steep for the expansion (its remainder above a threshold) is left out of V and evaluated at every
+// corner instead, its AO a row of M of its own: at most CM_S of them, the threshold raised until they fit. A brick that
+// more AOs reach than the kernel holds, or whose steep ones do not fit, is left undecided.
+//
+// A corner is decided by the one brick that owns it (corner_owner_upto), so the bricks that share it agree.
+// One group per brick, 64 threads: an AO a thread, the AOs in blocks of 64, the pairs of blocks once.
+// ------------------------------------------------------------------------------------------
+
+#define CM_G  64
+#define CM_P  20                         // terms of the expansion
+#define CM_S  44                         // steep AOs
+#define CM_N  (CM_P + CM_S)
+#define CM_LS 640                        // shells reaching a brick
+#define CM_AO 832                        // and AOs (their masks in the pool, 4 floats each)
+#define CM_PB 8                          // corners a pass
+static const float CM_UNDECIDED = 3.0e38;
+static const float4 CM_THR = float4(5.0e-3, 1.0e-2, 2.0e-2, 4.0e-2);     // remainder above which a primitive is steep
+
+static const uint3 CM_MI[CM_P] = {
+    uint3(0, 0, 0), uint3(1, 0, 0), uint3(0, 1, 0), uint3(0, 0, 1), uint3(2, 0, 0), uint3(1, 1, 0), uint3(1, 0, 1), uint3(0, 2, 0), uint3(0, 1, 1), uint3(0, 0, 2),
+    uint3(3, 0, 0), uint3(2, 1, 0), uint3(2, 0, 1), uint3(1, 2, 0), uint3(1, 1, 1), uint3(1, 0, 2), uint3(0, 3, 0), uint3(0, 2, 1), uint3(0, 1, 2), uint3(0, 0, 3) };
+static const uint CM_OFF[5] = { 0u, 1u, 4u, 10u, 20u };                  // the first term of each order
+
+GC_MEM4(CmPool, 128, 80)                                                 // 3328 floats
+groupshared float cm_M[CM_N * (CM_N + 1) / 2];                           // M, its upper triangle by columns, the diagonal halved
+groupshared uint  cm_ent[CM_LS];                                         // the shells reaching the brick, as d_ent
+groupshared uint  cm_nsh, cm_A, cm_ovf;
+groupshared uint  cm_ns[4];                                              // steep AOs by threshold
+groupshared uint4 cm_st[CM_S];                                           // steep AO: shell, component, its steep primitives, global AO
+groupshared uint  cm_own[125];
+groupshared float cm_pt[3 * 125];                                        // per own corner: rho, 2 tau, |grad rho|^2 of the first spin
+groupshared float cm_Ew[4 * 32];                                         // per wave: the remainders' sums
+groupshared float cm_E[2 * 4];                                           // per spin
+
+uint cm_tri(uint p, uint q) { return q * (q + 1u) / 2u + p; }            // p <= q
+uint cm_sh(uint i)  { return cm_ent[i] & ((1u << D_SHB) - 1u); }
+
+uint cm_find(uint la) {
+    uint lo = 0u, hi = min(cm_nsh, uint(CM_LS));
+    while (hi - lo > 1u) {
+        uint mid = (lo + hi) >> 1;
+        if ((cm_ent[mid] >> D_SHB) <= la) lo = mid; else hi = mid;
+    }
+    return lo;
+}
+
+void cm_list(float3 lo, float3 hi, uint tid) {
+    IsoArgs a = MD_ARGS;
+    uint nsh = 0u, nao = 0u;
+    for (uint s0 = 0u; s0 < a.num_shells; s0 += uint(CM_G)) {
+        IsoShell sh = a.shells[min(s0 + tid, a.num_shells - 1u)];
+        bool in = s0 + tid < a.num_shells && box_dist2(sh.c.xyz, lo, hi) <= sh.c.w;
+        uint tot;
+        uint pre = iso_group_prefix_sum(in ? (1u | (sh.info.y << 16)) : 0u, tid, uint(CM_G), tot);
+        if (in) {
+            uint at = nsh + (pre & 0xFFFFu);
+            if (at < uint(CM_LS)) cm_ent[at] = (s0 + tid) | (min(nao + (pre >> 16), D_LAO) << D_SHB);
+        }
+        nsh += tot & 0xFFFFu;
+        nao += tot >> 16;
+    }
+    if (tid == 0u) {
+        cm_nsh = nsh;
+        cm_A = nao;
+        cm_ovf = nsh > uint(CM_LS) || nao > uint(CM_AO) ? 1u : 0u;
+    }
+    GroupMemoryBarrierWithGroupSync();
+}
+
+// t^i exp(-al t^2) about x: its Taylor terms at the distance h (u[n] = f^(n)(x) h^n / n!), their magnitudes with the
+// bound of the degree 5 remainder over [x - h, x + h] last (Cramer's bound of the Hermite functions), and bounds of |f|
+// and h |f'| over it
+void cm_axis(uint i, float al, float x, float h, out float u[5], out float b[6], out float2 sup) {
+    u[0] = exp(-al * x * x);
+    float um = 0.0;
+    [ForceUnroll] for (int n = 0; n < 4; ++n) {
+        u[n + 1] = -2.0 * al * h * (x * u[n] + h * um) / float(n + 1);
+        um = u[n];
+    }
+    static const float isf[6] = { 1.0, 1.0865, 0.768272, 0.443562, 0.221781, 0.0991835 };     // 1.0865 / sqrt(n!) (n > 0)
+    float lo = max(abs(x) - h, 0.0), hi = abs(x) + h;
+    float e = exp(-0.5 * al * lo * lo), z = sqrt(2.0 * al) * h;
+    float S[6];
+    S[0] = e * e;
+    float zp = z;
+    [ForceUnroll] for (int n = 1; n < 6; ++n) { S[n] = isf[n] * zp * e; zp *= z; }
+    for (uint k = 0u; k < i; ++k) {
+        [ForceUnroll] for (int n = 4; n > 0; --n) u[n] = x * u[n] + h * u[n - 1];
+        u[0] *= x;
+        [ForceUnroll] for (int n = 5; n > 0; --n) S[n] = hi * S[n] + h * S[n - 1];
+        S[0] *= hi;
+    }
+    [ForceUnroll] for (int n = 0; n < 5; ++n) b[n] = abs(u[n]);
+    b[5] = S[5];
+    sup = float2(S[0], S[1]);
+}
+
+// The product of two axes' terms: the sums of degree 0 .. 3 (xyzw), and of all
+float4 cm_pair(float p[6], float q[6], out float all) {
+    float a = 0.0, b = 0.0;
+    [ForceUnroll] for (int k = 0; k < 6; ++k) { a += p[k]; b += q[k]; }
+    all = a * b;
+    return float4(p[0] * q[0], p[0] * q[1] + p[1] * q[0], p[0] * q[2] + p[1] * q[1] + p[2] * q[0], p[0] * q[3] + p[1] * q[2] + p[2] * q[1] + p[3] * q[0]);
+}
+
+// With the third axis' terms (their sum s): the sum of the degrees past 0, 1, 2, 3 (xyzw), and of all
+float4 cm_past(float p0, float p1, float p2, float p3, float s, float4 q, float qall, out float all) {
+    all = s * qall * 1.000002;           // the rounding of the differences
+    float4 c = float4(p0 * q.x, p0 * q.y + p1 * q.x, p0 * q.z + p1 * q.y + p2 * q.x, p0 * q.w + p1 * q.z + p2 * q.y + p3 * q.x);
+    return float4(all - c.x, all - c.x - c.y, all - c.x - c.y - c.z, all - c.x - c.y - c.z - c.w);
+}
+
+// An AO over the brick (centre cen, half edge hb, normalized): the expansion's terms at distance hb, V; the bounds of its
+// remainder and of its derivatives', e.x and e.y (the length of the three), and of the magnitudes of both, e.z and e.w. Without
+// its primitives in 'steep'. MASKS: only the steep ones at each threshold of CM_THR.
+void cm_ao<let MASKS : int>(uint s, uint n, float3 cen, float hb, uint steep, out float V[CM_P], out float4 e, out uint4 masks) {
+    IsoArgs a = MD_ARGS;
+    IsoShell sh = a.shells[s];
+    uint ao = sh.info2.x + n;
+    uint ijk = a.ao_ijk[ao];
+    uint3 ii = uint3(ijk & 0xFu, (ijk >> 4) & 0xFu, (ijk >> 8) & 0xFu);
+    float3 x = cen - sh.c.xyz;
+    float nrm = a.ao_nrm[ao];
+    [ForceUnroll] for (int k = 0; k < CM_P; ++k) V[k] = 0.0;
+    float e0 = 0.0, m0 = 0.0;
+    float3 e1 = float3(0.0), m1 = float3(0.0);
+    masks = uint4(0u);
+    for (uint q = 0u; q < sh.info.z; ++q) {
+        float2 pr = a.prims[sh.info.w + q];
+        float w = pr.y * nrm, aw = abs(w);
+        float ux[5], uy[5], uz[5], bx[6], by[6], bz[6];
+        float2 sx, sy, sz;
+        cm_axis(ii.x, pr.x, x.x, hb, ux, bx, sx);
+        cm_axis(ii.y, pr.x, x.y, hb, uy, by, sy);
+        cm_axis(ii.z, pr.x, x.z, hb, uz, bz, sz);
+        // the remainders by the order kept: r0 of the AO, r1 of its derivatives (a derivative's terms: (n + 1) b[n + 1])
+        float yz, xz, xy, t;
+        float4 pyz = cm_pair(by, bz, yz), pxz = cm_pair(bx, bz, xz), pxy = cm_pair(bx, by, xy);
+        float3 dsum = float3(bx[1] + 2.0 * bx[2] + 3.0 * bx[3] + 4.0 * bx[4] + 5.0 * bx[5],
+                             by[1] + 2.0 * by[2] + 3.0 * by[3] + 4.0 * by[4] + 5.0 * by[5],
+                             bz[1] + 2.0 * bz[2] + 3.0 * bz[3] + 4.0 * bz[4] + 5.0 * bz[5]);
+        float t0;
+        float4 r0 = cm_past(bx[0], bx[1], bx[2], bx[3], bx[0] + bx[1] + bx[2] + bx[3] + bx[4] + bx[5], pyz, yz, t0);
+        float3 t1;
+        float4 rx = cm_past(bx[1], 2.0 * bx[2], 3.0 * bx[3], 4.0 * bx[4], dsum.x, pyz, yz, t); t1.x = t;
+        float4 ry = cm_past(by[1], 2.0 * by[2], 3.0 * by[3], 4.0 * by[4], dsum.y, pxz, xz, t); t1.y = t;
+        float4 rz = cm_past(bz[1], 2.0 * bz[2], 3.0 * bz[3], 4.0 * bz[4], dsum.z, pxy, xy, t); t1.z = t;
+        float ih = 1.0 / hb;
+        // kept to order o (-1: not at all): the AO's remainder past o, its derivatives' past o - 1
+        float best = t0 + ih * (t1.x + t1.y + t1.z), b0 = t0;
+        float3 b1 = t1;
+        int o = -1;
+        float4 c = r0 + ih * float4(t1.x + t1.y + t1.z, rx.x + ry.x + rz.x, rx.y + ry.y + rz.y, rx.z + ry.z + rz.z);
+        if (c.x < best) { best = c.x; o = 0; b0 = r0.x; b1 = t1; }
+        if (c.y < best) { best = c.y; o = 1; b0 = r0.y; b1 = float3(rx.x, ry.x, rz.x); }
+        if (c.z < best) { best = c.z; o = 2; b0 = r0.z; b1 = float3(rx.y, ry.y, rz.y); }
+        if (c.w < best) { best = c.w; o = 3; b0 = r0.w; b1 = float3(rx.z, ry.z, rz.z); }
+        if (MASKS != 0) {
+            masks |= uint4(aw * best > CM_THR.x ? 1u : 0u, aw * best > CM_THR.y ? 1u : 0u, aw * best > CM_THR.z ? 1u : 0u, aw * best > CM_THR.w ? 1u : 0u) << q;
+            continue;
+        }
+        m0 += aw * sx.x * sy.x * sz.x;
+        m1 += aw * ih * float3(sx.y * sy.x * sz.x, sx.x * sy.y * sz.x, sx.x * sy.x * sz.y);
+        if (((steep >> q) & 1u) != 0u) continue;
+        e0 += aw * max(b0, 0.0);
+        e1 += aw * ih * max(b1, float3(0.0));
+        uint nt = CM_OFF[uint(o + 1)];
+        [ForceUnroll] for (int k = 0; k < CM_P; ++k) if (uint(k) < nt) V[k] += w * ux[CM_MI[k].x] * uy[CM_MI[k].y] * uz[CM_MI[k].z];
+    }
+    // the AO's own rounding: its exponentials' and the sums'
+    e = float4(e0 + 1.0e-5 * m0, length(e1) + 1.0e-5 * length(m1), m0, length(m1));
+}
+
+// Local AO la's steep primitives (cm_st)
+uint cm_steep_of(uint ao, uint ns) {
+    uint m = 0u;
+    for (uint k = 0u; k < ns; ++k) if (cm_st[k].w == ao) m = cm_st[k].z;
+    return m;
+}
+
+// Element (i, j) of a tile pool by the AOs' tiled indices
+float cm_d(float* D, uint* map, uint nt, uint fmt, uint ti, uint tj) {
+    uint lo = min(ti, tj), hi = max(ti, tj);
+    uint e = gto_dmat_entry(map, nt, fmt, lo >> 4, hi >> 4);
+    return e == GTO_DMAT_NONE ? 0.0 : D[e * 256u + (lo & 15u) * 16u + (hi & 15u)];
+}
+
+// The composite's range at a corner from each spin's rho, 2 tau and |grad rho|^2 of the model (v) and the remainders'
+// sums (E: e0 |D| e0, e1 |D| e1, and those of the magnitudes, whose share gam covers the sums' rounding); mid: its value
+float2 cm_range(IsoArgs a, float3 v[2], float4 E[2], float gam, out float mid) {
+    uint ns = min(a.comp_spins, 2u);
+    float f = ns == 1u ? 0.5 : 1.0, m = ns == 1u ? 2.0 : 1.0;             // a closed shell's totals: two spins of half of them
+    float rlo = 0.0, rhi = 0.0, rc = 0.0, D0lo = 0.0, D0hi = 0.0, D0c = 0.0, Tlo = 0.0, Thi = 0.0, Tc = 0.0;
+    const bool elf = a.comp_kind == 2u;
+    [ForceUnroll] for (int s = 0; s < 2; ++s) {
+        if (uint(s) >= ns) continue;
+        float rho = max(v[s].x, 0.0), t2 = max(v[s].y, 0.0), g2 = v[s].z;
+        float ea = sqrt(max(E[s].x, 0.0)) + 1.0e-6, eb = sqrt(max(E[s].y, 0.0)) + 1.0e-6;
+        float j0 = gam * E[s].z, j1 = gam * E[s].w;
+        float alo = max(sqrt(max(rho - j0, 0.0)) - ea, 0.0), ahi = sqrt(rho + j0) + ea;
+        float blo = max(sqrt(max(t2 - j1, 0.0)) - eb, 0.0), bhi = sqrt(t2 + j1) + eb;
+        rlo += alo * alo; rhi += ahi * ahi; rc += rho;
+        D0lo += m * COMP_CF * pow(f * alo * alo, 5.0 / 3.0);
+        D0hi += m * COMP_CF * pow(f * ahi * ahi, 5.0 / 3.0);
+        D0c  += m * COMP_CF * pow(f * rho, 5.0 / 3.0);
+        if (elf) {
+            float ex = 0.0, up = bhi, dn = 0.0;
+            if (rho > 1.0e-12) {
+                float c0 = sqrt(g2) / (2.0 * rho);
+                ex = max(t2 - g2 / (4.0 * rho), 0.0);
+                float jr = sqrt(j1) + c0 * sqrt(j0);                        // the rounding's share of ex, squared
+                up = min(sqrt(ex + jr * jr) + eb + c0 * ea, bhi);
+                if (alo > 0.0) dn = max(sqrt(max(ex - jr * jr, 0.0)) - eb - bhi / alo * ea, 0.0);
+            }
+            Tlo += 0.5 * dn * dn; Thi += 0.5 * up * up; Tc += 0.5 * ex;
+        } else {
+            Tlo += 0.5 * blo * blo; Thi += 0.5 * bhi * bhi; Tc += 0.5 * t2;
+        }
+    }
+    mid = 0.0;
+    if (rhi < a.comp_rho_min || !(D0hi > 0.0)) return float2(0.0, COMP_MARGIN);
+    const bool sure = rlo >= a.comp_rho_min && D0lo > 0.0;
+    float lo, hi;
+    if (elf) {
+        float dm = max(a.comp_d_min, 0.0);
+        float cl = (dm + Tlo) / D0hi, ch = sure ? (dm + Thi) / D0lo : 0.0, cc = D0c > 0.0 ? (dm + Tc) / D0c : 1.0e18;
+        hi = 1.0 / (1.0 + cl * cl);
+        lo = sure ? 1.0 / (1.0 + ch * ch) : 0.0;
+        mid = 1.0 / (1.0 + cc * cc);
+    } else {
+        hi = D0hi / (D0hi + Tlo);
+        lo = sure ? D0lo / (D0lo + Thi) : 0.0;
+        mid = D0c + Tc > 0.0 ? D0c / (D0c + Tc) : 0.0;
+    }
+    return float2(lo - COMP_MARGIN, hi + COMP_MARGIN);
+}
+
+[shader("compute")]
+[numthreads(CM_G, 1, 1)]
+void iso_comp_model(uint3 gid : SV_GroupID, uint tid : SV_GroupIndex) {
+    IsoArgs a = MD_ARGS;
+    uint bi = node_index(gid);
+    if (bi >= a.count) return;                             // uniform per group
+    uint4 brick = a.bricks[bi];
+    if ((brick.w & 1u) == 0u) return;                      // uniform
+    const uint slot = a.brick_slot[bi];                    // field 0's, the first
+
+    // the corners the brick owns; what it does not is copied later (iso_corners_fill), zero until then
+    uint own = 0u;
+    for (uint p0 = 0u; p0 < 125u; p0 += uint(CM_G)) {
+        uint p = p0 + tid, op;
+        bool mine = p < 125u;
+        if (mine) mine = corner_owner_upto(brick, p, op, 0u) == INVALID;
+        uint n;
+        uint at = iso_group_prefix(mine, tid, uint(CM_G), n);
+        if (mine) cm_own[min(own + at, 124u)] = p;
+        if (p < 125u) a.corners[slot * 125u + p] = mine ? CM_UNDECIDED : 0.0;
+        own += n;
+    }
+
+    const float h = a.origin_h.w, hb = 2.0 * h;
+    const float3 blo = corner_point(brick, 0u), bhi = corner_point(brick, 124u);
+    const float3 cen = 0.5 * (blo + bhi);
+    cm_list(blo, bhi, tid);
+    if (cm_ovf != 0u || own == 0u) return;                 // uniform: undecided
+    const uint A = cm_A, n = a.num_ao;
+    const uint nb = (A + uint(CM_G) - 1u) / uint(CM_G);
+
+    // the steep primitives of every AO at each threshold, then the lowest threshold whose steep AOs fit
+    float V[CM_P];
+    float4 e;
+    uint4 masks;
+    uint4 cnt = uint4(0u);
+    for (uint b = 0u; b < nb; ++b) {
+        uint la = b * uint(CM_G) + tid;
+        if (la >= A) continue;
+        uint ls = cm_find(la);
+        uint s = min(cm_sh(ls), a.num_shells - 1u);
+        cm_ao<1>(s, la - (cm_ent[ls] >> D_SHB), cen, hb, 0u, V, e, masks);
+        [ForceUnroll] for (int k = 0; k < 4; ++k) CmPool::st4c(la, uint(k), float(masks[k]));      // below 2^24: nprim <= 24
+        cnt += uint4(masks != uint4(0u));
+        if (a.shells[s].info.z > 24u) cnt += uint4(1000u);
+    }
+    if (tid == 0u) [ForceUnroll] for (int k = 0; k < 4; ++k) cm_ns[k] = 0u;
+    GroupMemoryBarrierWithGroupSync();
+    [ForceUnroll] for (int k = 0; k < 4; ++k) if (cnt[k] != 0u) InterlockedAdd(cm_ns[k], cnt[k]);
+    GroupMemoryBarrierWithGroupSync();
+    uint ti = 4u;
+    for (uint k = 4u; k-- > 0u;) if (cm_ns[k] <= uint(CM_S)) ti = k;
+    if (ti == 4u) return;                                  // uniform: undecided
+    uint S = 0u;
+    for (uint b = 0u; b < nb; ++b) {
+        uint la = b * uint(CM_G) + tid;
+        uint m = la < A ? uint(CmPool::ld(4u * min(la, uint(CM_AO) - 1u) + ti)) : 0u;
+        uint tot;
+        uint at = iso_group_prefix(m != 0u, tid, uint(CM_G), tot);
+        if (m != 0u) {
+            uint ls = cm_find(la);
+            uint s = min(cm_sh(ls), a.num_shells - 1u), c = la - (cm_ent[ls] >> D_SHB);
+            cm_st[min(S + at, uint(CM_S) - 1u)] = uint4(s, c, m, a.shells[s].info2.x + c);
+        }
+        S += tot;
+    }
+    GroupMemoryBarrierWithGroupSync();
+    const uint N = uint(CM_P) + S, NT = N * (N + 1u) / 2u;
+    const uint lanes = WaveGetLaneCount();
+    const uint wv = min(iso_wave_index(tid, lanes), 31u), nw = min(iso_num_waves(uint(CM_G), lanes), 32u);
+    const float gam = float(A + 64u) * 1.2e-7;
+    const uint ns = min(min(a.comp_spins, a.num_dmat), 2u);
+
+    for (uint u = 0u; u < ns; ++u) {
+        float* D = dmat_of(u);
+        for (uint i = tid; i < NT; i += uint(CM_G)) cm_M[i] = 0.0;
+        float4 Es = float4(0.0);
+        for (uint pb = 0u; pb < nb; ++pb) {
+            uint la = pb * uint(CM_G) + tid;
+            const bool on = la < A;
+            uint tm = 0u;
+            [ForceUnroll] for (int k = 0; k < CM_P; ++k) V[k] = 0.0;
+            e = float4(0.0);
+            if (on) {
+                uint ls = cm_find(la);
+                uint s = min(cm_sh(ls), a.num_shells - 1u), c = la - (cm_ent[ls] >> D_SHB);
+                uint ao = min(a.shells[s].info2.x + c, n - 1u);
+                tm = a.dm_tao[ao];
+                cm_ao<0>(s, c, cen, hb, cm_steep_of(ao, S), V, e, masks);
+            }
+            // T = D V over the pairs of AOs of this block and those after it, each pair once: M = V^T T + T^T V
+            float T[CM_P];
+            [ForceUnroll] for (int k = 0; k < CM_P; ++k) T[k] = 0.0;
+            float4 H = float4(0.0);
+            for (uint qb = pb; qb < nb; ++qb) {
+                float Vq[CM_P];
+                float4 eq = e;
+                uint tq = tm;
+                [ForceUnroll] for (int k = 0; k < CM_P; ++k) Vq[k] = V[k];
+                uint lq = qb * uint(CM_G) + tid;
+                if (qb != pb && lq < A) {
+                    uint ls = cm_find(lq);
+                    uint s = min(cm_sh(ls), a.num_shells - 1u), c = lq - (cm_ent[ls] >> D_SHB);
+                    uint ao = min(a.shells[s].info2.x + c, n - 1u);
+                    tq = a.dm_tao[ao];
+                    cm_ao<0>(s, c, cen, hb, cm_steep_of(ao, S), Vq, eq, masks);
+                }
+                GroupMemoryBarrierWithGroupSync();
+                if (lq < A) {
+                    [ForceUnroll] for (int k = 0; k < CM_P; ++k) CmPool::st4c(tid * 7u + uint(k >> 2), uint(k & 3), Vq[k]);
+                    [ForceUnroll] for (int k = 0; k < 4; ++k) CmPool::st4c(tid * 7u + 5u, uint(k), eq[k]);
+                    CmPool::st4c(tid * 7u + 6u, 0u, float(tq));            // a tiled index: below 2^24
+                }
+                GroupMemoryBarrierWithGroupSync();
+                // the pairs of AOs once each: of two blocks every one; within a block an AO with itself (half) and the half
+                // of the block after it, cyclically (the one opposite, met from both ends, half)
+                const uint qn = min(uint(CM_G), A - qb * uint(CM_G));
+                const bool dg = qb == pb;
+                const uint vn = dg ? qn / 2u + 1u : qn;
+                // four loads of D issued before any is used, as the octree's
+                for (uint v = 0u; v < vn; v += 4u) {
+                    float d[4];
+                    uint vv[4];
+                    [ForceUnroll] for (int j = 0; j < 4; ++j) {
+                        uint o = v + uint(j);
+                        vv[j] = dg ? (tid + min(o, vn - 1u)) % qn : min(o, qn - 1u);
+                        float x = cm_d(D, a.dm_map, a.dm_nt, a.dm_fmt, tm, uint(CmPool::ld(28u * vv[j] + 24u)));
+                        d[j] = !on || o >= vn ? 0.0 : dg && (o == 0u || 2u * o == qn) ? 0.5 * x : x;
+                    }
+                    [ForceUnroll] for (int j = 0; j < 4; ++j) {
+                        [ForceUnroll] for (int k = 0; k < CM_P / 4; ++k) {
+                            float4 q = CmPool::ld4(vv[j] * 7u + uint(k));
+                            [ForceUnroll] for (int c = 0; c < 4; ++c) T[4 * k + c] += d[j] * q[c];
+                        }
+                        H += abs(d[j]) * CmPool::ld4(vv[j] * 7u + 5u);
+                    }
+                }
+            }
+            Es += 2.0 * e * H;
+            // M's terms: the block's V and T a row per AO
+            GroupMemoryBarrierWithGroupSync();
+            [ForceUnroll] for (int k = 0; k < CM_P; ++k) {
+                CmPool::st4c(tid * 10u + uint(k >> 2), uint(k & 3), V[k]);
+                CmPool::st4c(tid * 10u + 5u + uint(k >> 2), uint(k & 3), T[k]);
+            }
+            GroupMemoryBarrierWithGroupSync();
+            const uint pn = min(uint(CM_G), A - pb * uint(CM_G));
+            for (uint i = tid; i < uint(CM_P * (CM_P + 1) / 2); i += uint(CM_G)) {
+                uint q = uint((sqrt(8.0 * float(i) + 1.0) - 1.0) * 0.5);
+                if (q * (q + 1u) / 2u > i) --q;
+                else if ((q + 1u) * (q + 2u) / 2u <= i) ++q;
+                uint p = i - q * (q + 1u) / 2u;
+                float x = 0.0;
+                for (uint v = 0u; v < pn; ++v) x += CmPool::ld(40u * v + p) * CmPool::ld(40u * v + 20u + q) + CmPool::ld(40u * v + q) * CmPool::ld(40u * v + 20u + p);
+                cm_M[i] += p == q ? 0.5 * x : x;
+            }
+            // the expansion against the steep AOs: T's rows the columns of D of CM_P of them at a time
+            for (uint s0 = 0u; s0 < S; s0 += uint(CM_P)) {
+                GroupMemoryBarrierWithGroupSync();
+                [ForceUnroll] for (int k = 0; k < CM_P; ++k) {
+                    uint q = min(s0 + uint(k), S - 1u);
+                    float x = cm_d(D, a.dm_map, a.dm_nt, a.dm_fmt, tm, a.dm_tao[min(cm_st[q].w, n - 1u)]);
+                    CmPool::st4c(tid * 10u + 5u + uint(k >> 2), uint(k & 3), on && s0 + uint(k) < S ? x : 0.0);
+                }
+                GroupMemoryBarrierWithGroupSync();
+                for (uint i = tid; i < uint(CM_P * CM_P); i += uint(CM_G)) {
+                    uint p = i % uint(CM_P), k = i / uint(CM_P);
+                    if (s0 + k >= S) break;
+                    float x = 0.0;
+                    for (uint v = 0u; v < pn; ++v) x += CmPool::ld(40u * v + p) * CmPool::ld(40u * v + 20u + k);
+                    cm_M[cm_tri(p, uint(CM_P) + s0 + k)] += x;
+                }
+            }
+        }
+        // the steep AOs against each other: D itself
+        for (uint i = tid; i < S * S; i += uint(CM_G)) {
+            uint p = i % S, q = i / S;
+            if (p > q) continue;
+            float x = cm_d(D, a.dm_map, a.dm_nt, a.dm_fmt, a.dm_tao[min(cm_st[p].w, n - 1u)], a.dm_tao[min(cm_st[q].w, n - 1u)]);
+            cm_M[cm_tri(uint(CM_P) + p, uint(CM_P) + q)] = p == q ? 0.5 * x : x;
+        }
+        float4 Ew = WaveActiveSum(Es);
+        if (WaveIsFirstLane()) [ForceUnroll] for (int k = 0; k < 4; ++k) cm_Ew[4u * wv + uint(k)] = Ew[k];
+        GroupMemoryBarrierWithGroupSync();
+        if (tid < 4u) {
+            float x = 0.0;
+            for (uint k = 0u; k < nw; ++k) x += cm_Ew[4u * k + tid];
+            cm_E[4u * u + tid] = x;
+        }
+
+        // the corners, CM_PB a pass, 8 threads each: W the terms (w: the AO's, xyz: its derivatives'), then W^T M W by rows
+        for (uint o0 = 0u; o0 < own; o0 += uint(CM_PB)) {
+            const uint j = tid / 8u, ln = tid % 8u, oj = min(o0 + j, own - 1u);
+            GroupMemoryBarrierWithGroupSync();
+            const uint pt = cm_own[min(oj, 124u)];
+            const float3 pos = corner_point(brick, pt);
+            const float3 t = (float3(uint3(pt % 5u, (pt / 5u) % 5u, pt / 25u)) - 2.0) * 0.5;       // in half edges: -1 .. 1
+            for (uint k = ln; k < N; k += 8u) {
+                float4 w;
+                if (k < uint(CM_P)) {
+                    uint3 m = CM_MI[k];
+                    float3 p = float3(ipow(t.x, m.x), ipow(t.y, m.y), ipow(t.z, m.z));
+                    float3 g = float3(m.x > 0u ? float(m.x) * ipow(t.x, m.x - 1u) : 0.0, m.y > 0u ? float(m.y) * ipow(t.y, m.y - 1u) : 0.0, m.z > 0u ? float(m.z) * ipow(t.z, m.z - 1u) : 0.0);
+                    w = float4(float3(g.x * p.y * p.z, p.x * g.y * p.z, p.x * p.y * g.z) / hb, p.x * p.y * p.z);
+                } else {
+                    uint4 st = cm_st[min(k - uint(CM_P), uint(CM_S) - 1u)];
+                    IsoShell sh = a.shells[min(st.x, a.num_shells - 1u)];
+                    uint ao = min(st.w, n - 1u), ijk = a.ao_ijk[ao];
+                    uint3 m = uint3(ijk & 0xFu, (ijk >> 4) & 0xFu, (ijk >> 8) & 0xFu);
+                    float3 d = pos - sh.c.xyz;
+                    float r2 = dot(d, d), R = 0.0, R1 = 0.0;
+                    for (uint q = 0u; q < sh.info.z; ++q) {
+                        if (((st.z >> q) & 1u) == 0u) continue;
+                        float2 pr = a.prims[sh.info.w + q];
+                        float x = pr.y * exp(-pr.x * r2);
+                        R += x;
+                        R1 -= 2.0 * pr.x * x;
+                    }
+                    float3 p = float3(ipow(d.x, m.x), ipow(d.y, m.y), ipow(d.z, m.z));
+                    float3 g = float3(m.x > 0u ? float(m.x) * ipow(d.x, m.x - 1u) : 0.0, m.y > 0u ? float(m.y) * ipow(d.y, m.y - 1u) : 0.0, m.z > 0u ? float(m.z) * ipow(d.z, m.z - 1u) : 0.0);
+                    float mo = p.x * p.y * p.z;
+                    w = a.ao_nrm[ao] * float4(float3(g.x * p.y * p.z, p.x * g.y * p.z, p.x * p.y * g.z) * R + mo * R1 * d, mo * R);
+                }
+                [ForceUnroll] for (int c = 0; c < 4; ++c) CmPool::st4c(j * uint(CM_N) + k, uint(c), w[c]);
+            }
+            GroupMemoryBarrierWithGroupSync();
+            float rho = 0.0, t2 = 0.0;
+            float3 g = float3(0.0);
+            for (uint p = ln; p < N; p += 8u) {
+                float4 wp = CmPool::ld4(j * uint(CM_N) + p), x = float4(0.0);
+                for (uint q = p; q < N; ++q) x += cm_M[cm_tri(p, q)] * CmPool::ld4(j * uint(CM_N) + q);
+                rho += 2.0 * wp.w * x.w;
+                t2  += 2.0 * dot(wp.xyz, x.xyz);
+                g   += 2.0 * (wp.w * x.xyz + wp.xyz * x.w);
+            }
+            GroupMemoryBarrierWithGroupSync();
+            CmPool::st(8u * tid, rho);
+            CmPool::st(8u * tid + 1u, t2);
+            [ForceUnroll] for (int c = 0; c < 3; ++c) CmPool::st(8u * tid + 2u + uint(c), g[c]);
+            GroupMemoryBarrierWithGroupSync();
+            if (ln == 0u && o0 + j < own) {
+                float r[5];
+                [ForceUnroll] for (int c = 0; c < 5; ++c) {
+                    r[c] = 0.0;
+                    [ForceUnroll] for (int l = 0; l < 8; ++l) r[c] += CmPool::ld(8u * (tid + uint(l)) + uint(c));
+                }
+                float3 v[2];
+                v[0] = float3(r[0], r[1], r[2] * r[2] + r[3] * r[3] + r[4] * r[4]);
+                v[1] = float3(0.0);
+                if (u + 1u < ns) {
+                    [ForceUnroll] for (int c = 0; c < 3; ++c) cm_pt[3u * oj + uint(c)] = v[0][c];
+                } else {
+                    float4 E[2];
+                    [ForceUnroll] for (int sp = 0; sp < 2; ++sp) E[sp] = float4(cm_E[4 * sp], cm_E[4 * sp + 1], cm_E[4 * sp + 2], cm_E[4 * sp + 3]);
+                    if (ns == 2u) { v[1] = v[0]; v[0] = float3(cm_pt[3u * oj], cm_pt[3u * oj + 1u], cm_pt[3u * oj + 2u]); }
+                    float mid;
+                    float2 rg = cm_range(a, v, E, gam, mid);
+                    float iso = a.fields[0].iso;
+                    // the model's value, on its side
+                    if (rg.x > iso)      a.corners[slot * 125u + pt] = max(mid, iso + 1.0e-6);
+                    else if (rg.y < iso) a.corners[slot * 125u + pt] = min(mid, iso - 1.0e-6);
+                }
+            }
+        }
+        GroupMemoryBarrierWithGroupSync();
+    }
 }
 
 #define EL_GROUP 128

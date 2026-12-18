@@ -9,6 +9,11 @@
 //   density   the set's creation, the meshes at --iso (two values, one set, as viamd's), and --points points evaluated
 //   elf       ELF of the same tiles (md_gto_iso_field_create_elf with tau NULL): creation, a mesh at --elf-iso (no
 //             points: a composite's set is for extraction only)
+//   lol       LOL of the same tiles, at --lol-iso
+//
+// ELF and LOL run with every corner evaluated and with the corner model (md_gto_iso_gpu_switches_t.corner_model), the two
+// in turn within each repetition, from one set: the meshes' time, then the corners' and the whole extraction's with the
+// stages timed (each waited for: longer than without), and whether the two meshes have as many vertices and triangles.
 //
 // Each runs once untimed (the kernels' creation, the driver's compilation), then --reps times, min and median shown.
 // The extraction settings are viamd's (iso_meshes.cpp: 8 projection and 3 relaxation iterations, cells of --cell).
@@ -18,8 +23,9 @@
 //   --cell <bohr>     the lattice's cell (default 0.20, viamd's Mid; Low 0.30, High 0.12)
 //   --iso <a,b>       the density's two isovalues (default 0.002,0.05)
 //   --elf-iso <v>     ELF's isovalue (default 0.8)
+//   --lol-iso <v>     LOL's isovalue (default 0.5)
 //   --points <n>      points evaluated (default 262144), uniform over the atoms' box and 3 bohr
-//   --only <kind>     density or elf (repeatable; default both)
+//   --only <kind>     density, elf or lol (repeatable; default all)
 //   --reps <n>        timed runs (default 3)
 //   --device <sel>    GPU adapter: an index from --list-devices or part of its name; --list-devices
 //   --data <dir>      test_data directory (default: the source tree's)
@@ -52,7 +58,7 @@
 #include <string.h>
 
 // Bumped with every change to this program's measurement or output
-#define MD_GTO_ISO_BENCH_REV "iso-bench r2 (the index's format printed; GTO_DMAT_INDEX=levels or table forces it)"
+#define MD_GTO_ISO_BENCH_REV "iso-bench r3 (LOL; ELF and LOL with the corner model off and on, their corners' time)"
 
 #define ANGSTROM_TO_BOHR 1.8897261246257702
 #define MAX_REPS 32
@@ -137,7 +143,7 @@ static void quiet_log(struct md_logger_o* inst, md_log_type_t type, const char* 
 static md_logger_i quiet_logger = { NULL, quiet_log };
 
 typedef struct opts_t {
-    double cell, iso[2], elf_iso;
+    double cell, iso[2], elf_iso, lol_iso;
     size_t points;
     int    reps;
 } opts_t;
@@ -190,9 +196,82 @@ static void bench_set(md_gpu_stream_t st, const src_t* s, const md_gto_iso_field
     free(grad);
 }
 
+// A composite of the tiles (ELF, LOL): its meshes with the corner model off and on, in turn
+static void bench_composite(md_gpu_stream_t st, const src_t* s, const md_gto_dmat_t* ht, md_gto_gpu_dmat_t up, bool elf, double iso, const opts_t* o) {
+    md_allocator_i* heap = md_get_heap_allocator();
+    const char* label = elf ? "ELF" : "LOL";
+    md_gto_iso_field_t* rho = md_gto_iso_field_create_dmat(&s->basis, s->xyz, 0, ht, true, heap);
+    md_gto_iso_field_t* f = !rho ? NULL : elf ? md_gto_iso_field_create_elf(rho, NULL, NULL, NULL, 1.0e-6, MD_QM_ELF_D_MIN, heap)
+                                              : md_gto_iso_field_create_lol(rho, NULL, NULL, NULL, 1.0e-6, heap);
+    if (!f) {
+        if (rho) md_gto_iso_field_destroy(rho);
+        fprintf(stderr, "  %s: no field\n", label);
+        return;
+    }
+    md_gto_iso_field_set_gpu_dmat(md_gto_iso_field_composite_density(f, 0), up);
+    const md_gto_iso_field_t* fl[1] = { f };
+    md_gto_iso_gpu_set_t* set = md_gto_iso_gpu_set_create(st, NULL, NULL, 0, fl, 1, heap);
+    md_gpu_stream_sync(st);
+    md_gto_iso_gpu_switches_t sw0;
+    md_gto_iso_gpu_switches(&sw0);
+    double t_mesh[2][MAX_REPS], t_corn[2][MAX_REPS], t_stage[2][MAX_REPS];
+    uint32_t nv[2] = {0}, nt[2] = {0}, open_edges[2] = {0};
+    bool ok = set != NULL;
+    for (int r = -1; r < o->reps && ok; ++r) {
+        for (int k = 0; k < 2 && ok; ++k) {
+            const int model = (k + (r & 1)) & 1;    // which goes first changes with the repetition
+            md_gto_iso_gpu_switches_t sw = sw0;
+            sw.corner_model = model == 1;
+            md_gto_iso_gpu_switches_set(&sw);
+            for (int staged = 0; staged < 2 && ok; ++staged) {
+                md_gto_iso_gpu_desc_t gd = { .cell_size = o->cell, .project_iterations = PROJECT_ITERATIONS, .relax_iterations = RELAX_ITERATIONS, .time_stages = staged == 1 };
+                gd.iso[0] = iso;
+                md_gto_iso_gpu_mesh_t m;
+                const md_tick_t t0 = md_tick_now();
+                ok = md_gto_iso_gpu_extract(st, set, &gd, &m);
+                const double t = ms_since(t0);
+                if (!ok) break;
+                nv[model] = m.vertex_count;
+                nt[model] = m.index_count / 3;
+                open_edges[model] = m.open_edges;
+                if (r >= 0) {
+                    if (staged) {
+                        t_stage[model][r] = t;
+                        t_corn[model][r] = 1.0e3 * m.seconds[MD_GTO_ISO_GPU_STAGE_CORNERS];
+                    } else {
+                        t_mesh[model][r] = t;
+                    }
+                }
+                md_gto_iso_gpu_mesh_free(st, &m);
+            }
+        }
+    }
+    md_gto_iso_gpu_switches_set(&sw0);
+    if (ok) {
+        double med[2][2];
+        for (int model = 0; model < 2; ++model) {
+            double a0, a1, b0, b1, c0, c1;
+            stats(t_mesh[model], o->reps, &a0, &a1);
+            stats(t_corn[model], o->reps, &b0, &b1);
+            stats(t_stage[model], o->reps, &c0, &c1);
+            med[model][0] = a1;
+            med[model][1] = b1;
+            printf("  %-3s %.2f corner model %-3s mesh %8.1f / %8.1f ms | stages timed: corners %8.1f / %8.1f of %8.1f / %8.1f ms | %u vertices, %u triangles, %u open edges\n",
+                   label, iso, model ? "on" : "off", a0, a1, b0, b1, c0, c1, nv[model], nt[model], open_edges[model]);
+        }
+        printf("           on / off: mesh %.2f, corners %.2f | the meshes %s\n", med[1][0] / med[0][0], med[1][1] / med[0][1],
+               nv[0] == nv[1] && nt[0] == nt[1] ? "alike" : "DIFFER in their counts");
+    } else {
+        fprintf(stderr, "  %s: %s\n", label, set ? "the extraction failed" : "no set");
+    }
+    if (set) md_gto_iso_gpu_set_destroy(st, set);
+    md_gto_iso_field_destroy(f);
+    md_gpu_stream_sync(st);
+}
+
 int main(int argc, char** argv) {
-    opts_t o = { .cell = 0.20, .iso = {0.002, 0.05}, .elf_iso = 0.8, .points = 262144, .reps = 3 };
-    bool run_density = false, run_elf = false, any_kind = false, verbose = false, list_devices = false;
+    opts_t o = { .cell = 0.20, .iso = {0.002, 0.05}, .elf_iso = 0.8, .lol_iso = 0.5, .points = 262144, .reps = 3 };
+    bool run_density = false, run_elf = false, run_lol = false, any_kind = false, verbose = false, list_devices = false;
     const char* device_sel = NULL;
     const char* data_dir = MD_BENCHMARK_DATA_DIR;
     const char* names[64];
@@ -204,13 +283,15 @@ int main(int argc, char** argv) {
             if (sscanf(argv[++i], "%lf,%lf", &o.iso[0], &o.iso[1]) != 2) { fprintf(stderr, "--iso a,b\n"); return 1; }
         }
         else if (!strcmp(a, "--elf-iso") && i + 1 < argc) o.elf_iso = atof(argv[++i]);
+        else if (!strcmp(a, "--lol-iso") && i + 1 < argc) o.lol_iso = atof(argv[++i]);
         else if (!strcmp(a, "--points") && i + 1 < argc) o.points = (size_t)atof(argv[++i]);
         else if (!strcmp(a, "--reps") && i + 1 < argc) o.reps = atoi(argv[++i]);
         else if (!strcmp(a, "--only") && i + 1 < argc) {
             const char* k = argv[++i];
             if      (!strcmp(k, "density")) run_density = true;
             else if (!strcmp(k, "elf"))     run_elf = true;
-            else { fprintf(stderr, "--only %s: density or elf\n", k); return 1; }
+            else if (!strcmp(k, "lol"))     run_lol = true;
+            else { fprintf(stderr, "--only %s: density, elf or lol\n", k); return 1; }
             any_kind = true;
         }
         else if (!strcmp(a, "--device") && i + 1 < argc) device_sel = argv[++i];
@@ -218,14 +299,14 @@ int main(int argc, char** argv) {
         else if (!strcmp(a, "--data") && i + 1 < argc) data_dir = argv[++i];
         else if (!strcmp(a, "--verbose")) verbose = true;
         else if (!strcmp(a, "-h") || !strcmp(a, "--help")) {
-            printf("usage: %s [--cell bohr] [--iso a,b] [--elf-iso v] [--points n] [--only density|elf]... [--reps n] "
+            printf("usage: %s [--cell bohr] [--iso a,b] [--elf-iso v] [--lol-iso v] [--points n] [--only density|elf|lol]... [--reps n] "
                    "[--device sel] [--list-devices] [--data dir] [--verbose] [file ...]\n", argv[0]);
             return 0;
         }
         else if (a[0] == '-') { fprintf(stderr, "unknown option %s (see --help)\n", a); return 1; }
         else if (num_names < 64) names[num_names++] = a;
     }
-    if (!any_kind) run_density = run_elf = true;
+    if (!any_kind) run_density = run_elf = run_lol = true;
     if (o.reps < 1) o.reps = 1;
     if (o.reps > MAX_REPS) o.reps = MAX_REPS;
     if (o.points < 1) o.points = 1;
@@ -321,19 +402,8 @@ int main(int argc, char** argv) {
                 md_gto_iso_field_destroy(f);
             } else fprintf(stderr, "  density: no field\n");
         }
-        if (run_elf) {
-            md_gto_iso_field_t* rho = md_gto_iso_field_create_dmat(&s.basis, s.xyz, 0, &ht, true, md_get_heap_allocator());
-            md_gto_iso_field_t* elf = rho ? md_gto_iso_field_create_elf(rho, NULL, NULL, NULL, 1.0e-6, MD_QM_ELF_D_MIN, md_get_heap_allocator()) : NULL;
-            if (elf) {
-                md_gto_iso_field_set_gpu_dmat(md_gto_iso_field_composite_density(elf, 0), up);
-                const md_gto_iso_field_t* fl[1] = { elf };
-                bench_set(st, &s, fl, 1, &o.elf_iso, pts, 0, &o, "ELF");
-                md_gto_iso_field_destroy(elf);
-            } else {
-                if (rho) md_gto_iso_field_destroy(rho);
-                fprintf(stderr, "  ELF: no field\n");
-            }
-        }
+        if (run_elf) bench_composite(st, &s, &ht, up, true, o.elf_iso, &o);
+        if (run_lol) bench_composite(st, &s, &ht, up, false, o.lol_iso, &o);
         printf("\n");
         free(pts);
         md_gto_gpu_dmat_destroy(st, up);
