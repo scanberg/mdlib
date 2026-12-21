@@ -48,10 +48,17 @@
 #   pd.fragment = md_shader_spheres_fs_main_shader();
 #
 # Each entry point is built by a single command, tools/md_gpu_build_shader.py:
-# one slangc run for both SPIR-V and MSL, the argument-struct check on the two,
-# the SPIR-V post-pass, the descriptor, and the binary embedded as C. Nothing
-# else in the target waits on that command, so every generator can run all of
-# them in parallel -- MSBuild included, since CMake 3.27 (policy CMP0147).
+# one slangc run for SPIR-V (and MSL on Metal), the argument-struct check, the
+# SPIR-V post-pass, the descriptor, and the binary embedded as C. Nothing else
+# in the target waits on that command, so every generator can run all of them
+# in parallel -- MSBuild included, since CMake 3.27 (policy CMP0147).
+#
+# A file with several entry points is parsed and checked once: a first command
+# precompiles it to a Slang module, and each entry point is compiled from that.
+# MSBuild does not order the commands of a project by their inputs and outputs,
+# so for Visual Studio the modules are a project of their own, <target>_slang_modules,
+# which the target depends on. Not with MD_GPU_SHADER_DEBUG_INFO, where the line
+# numbers are to be those of the file itself.
 
 include_guard(GLOBAL)
 
@@ -202,6 +209,35 @@ function(compile_gpu_shaders OUT_HEADER)
         set(USE_METALLIB ON)
     endif()
 
+    # The file as a Slang module, which its entry points are compiled from
+    list(LENGTH ALL_ENTRIES NUM_ENTRIES)
+    set(MODULE_ARGS "")
+    set(MODULE_DEPS "")
+    if (NUM_ENTRIES GREATER 1 AND NOT MD_GPU_SHADER_DEBUG_INFO)
+        set(MODULE ${GEN_DIR}/${STEM}.slang-module)
+        set(MODULE_ARGS --module ${MODULE})
+        add_custom_command(
+            OUTPUT  ${MODULE}
+            COMMAND ${SLANG_EXECUTABLE} ${ABS_SRC} -o ${MODULE}
+            DEPENDS ${ABS_SRC} ${MD_GPU_SHADER_DEPS} ${G2_DEPENDS}
+            DEPENDS_EXPLICIT_ONLY
+            COMMENT "slangc: ${STEM}.slang-module"
+            VERBATIM
+        )
+        if (CMAKE_GENERATOR MATCHES "Visual Studio")
+            # Not a dependency of the entry points' commands, which would add the module's command to this project too:
+            # they depend on the same sources, and this order is that of the projects.
+            set(MODULES_TARGET ${G2_TARGET}_slang_modules)
+            if (NOT TARGET ${MODULES_TARGET})
+                add_custom_target(${MODULES_TARGET})
+                add_dependencies(${G2_TARGET} ${MODULES_TARGET})
+            endif()
+            target_sources(${MODULES_TARGET} PRIVATE ${MODULE})
+        else()
+            set(MODULE_DEPS ${MODULE})
+        endif()
+    endif()
+
     set(DECLS "")
     set(DESCS "")
     foreach(ENTRY ${ALL_ENTRIES})
@@ -226,9 +262,16 @@ function(compile_gpu_shaders OUT_HEADER)
             --backend        ${MD_GPU_BACKEND}
             --stage          ${STAGE}
             --namespace      ${G2_NAMESPACE}
-            --spv ${SPV} --msl ${MSL} --desc ${DESC}
+            --spv ${SPV} --desc ${DESC}
+            ${MODULE_ARGS}
             ${MATH_ARGS})
-        set(BUILD_DEPS ${ABS_SRC} ${MD_GPU_SHADER_DEPS} ${G2_DEPENDS} ${SCRIPT_DEPS})
+        # MSL is generated where it is used
+        set(BUILD_OUTPUTS ${SPV} ${DESC})
+        if (MD_GPU_BACKEND STREQUAL "METAL")
+            list(APPEND BUILD_CMD --msl ${MSL})
+            list(APPEND BUILD_OUTPUTS ${MSL})
+        endif()
+        set(BUILD_DEPS ${ABS_SRC} ${MODULE_DEPS} ${MD_GPU_SHADER_DEPS} ${G2_DEPENDS} ${SCRIPT_DEPS})
         # DEPENDS_EXPLICIT_ONLY below: a shader build reads only its sources and
         # the scripts, never the output of another target. Without it Ninja would
         # hold every command back until all of the target's dependencies are
@@ -238,7 +281,7 @@ function(compile_gpu_shaders OUT_HEADER)
             set(AIR      ${GEN_DIR}/${STEM}_${ENTRY}.air)
             set(METALLIB ${GEN_DIR}/${STEM}_${ENTRY}.metallib)
             add_custom_command(
-                OUTPUT  ${SPV} ${MSL} ${DESC}
+                OUTPUT  ${BUILD_OUTPUTS}
                 COMMAND ${BUILD_CMD} ${ABS_SRC} ${ENTRY}
                 DEPENDS ${BUILD_DEPS}
                 DEPENDS_EXPLICIT_ONLY
@@ -257,7 +300,7 @@ function(compile_gpu_shaders OUT_HEADER)
             )
         else()
             add_custom_command(
-                OUTPUT  ${SPV} ${MSL} ${DESC} ${C_FILE}
+                OUTPUT  ${BUILD_OUTPUTS} ${C_FILE}
                 COMMAND ${BUILD_CMD} --embed ${C_FILE} ${ABS_SRC} ${ENTRY}
                 DEPENDS ${BUILD_DEPS}
                 DEPENDS_EXPLICIT_ONLY

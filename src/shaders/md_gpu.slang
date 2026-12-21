@@ -107,9 +107,9 @@
 // Use uint4 and ignore .w, or three scalars. Everywhere else -- locals,
 // groupshared, arithmetic -- 3-vectors are fine and cost nothing.
 //
-// This is enforced, not trusted: tools/check_gpu_arg_layout.py compiles each
-// kernel for both targets and rejects any argument struct containing a
-// 3-vector, or whose two layouts disagree at any member. If it passes, one C
+// This is enforced, not trusted: tools/check_gpu_arg_layout.py works out each
+// compiled kernel's layouts on both targets and rejects any argument struct
+// containing a 3-vector, or whose two layouts disagree at any member. If it passes, one C
 // mirror written with the md_gpu_* types is correct on every backend.
 
 // ---------------------------------------------------------------------------

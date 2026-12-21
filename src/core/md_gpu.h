@@ -180,8 +180,8 @@ static inline bool md_gpu_sync_is_valid(md_gpu_sync_t s) {
    to know nothing about which backend it was built against. The types declare
    the alignment they require, so C places them correctly on its own; the
    shader side is held to the same rule by tools/check_gpu_arg_layout.py, which
-   compiles every kernel for both targets and rejects any argument struct whose
-   two layouts disagree. A struct that violates the rule is a build error, not
+   works out both layouts for every compiled kernel and rejects any argument
+   struct where the two disagree. A struct that violates the rule is a build error, not
    a silently wrong number several launches downstream.
 
    NO THREE-COMPONENT VECTORS IN ARGUMENT STRUCTS
