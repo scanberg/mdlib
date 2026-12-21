@@ -24,6 +24,7 @@ void bench_infer(bench_t* b);
 void bench_iso(bench_t* b);
 void bench_load(bench_t* b);
 void bench_parse(bench_t* b);
+void bench_point_cloud(bench_t* b);
 void bench_spatial(bench_t* b);
 void bench_topo(bench_t* b);
 void bench_vial(bench_t* b);
@@ -34,18 +35,19 @@ static const struct {
     const char* what;
     void      (*fn)(bench_t*);  // NULL: not in this build
 } benchmarks[] = {
-    { "load",      "structure files into a system, over threads",                                 bench_load },
-    { "infer",     "the topology of a system (md_system_infer), over threads",                    bench_infer },
-    { "parse",     "numbers and lines of text",                                                   bench_parse },
-    { "xtc",       "decoding XTC trajectories, against xdrfile",                                  bench_xtc },
-    { "coords",    "what reads or writes the coordinates of a state, on a large system",          bench_coords },
-    { "spatial",   "md_spatial_acc: building it, and its queries",                                bench_spatial },
-    { "vial",      "VIAL scripts, against the same in v1",                                        bench_vial },
-    { "allocator", "the heap allocator",                                                          bench_allocator },
-    { "gto",       "densities, orbitals, ELF and LOL on a grid, on the GPU and the CPU",          bench_gto },
-    { "esp",       "the electrostatic potential of a density (md_gto_int)",                       bench_esp },
-    { "iso",       "isosurfaces of a density, ELF and LOL on the GPU",                            GPU_ONLY(bench_iso) },
-    { "topo",      "critical points of a density (md_topo), on the CPU and the GPU",              bench_topo },
+    { "load",        "structure files into a system, over threads",                        bench_load },
+    { "infer",       "the topology of a system (md_system_infer), over threads",           bench_infer },
+    { "parse",       "numbers and lines of text",                                          bench_parse },
+    { "xtc",         "decoding XTC trajectories, against xdrfile",                         bench_xtc },
+    { "coords",      "what reads or writes the coordinates of a state, on a large system", bench_coords },
+    { "spatial",     "md_spatial_acc: building it, and its queries",                       bench_spatial },
+    { "point_cloud", "a point cloud deposited and smoothed on the GPU",                    GPU_ONLY(bench_point_cloud) },
+    { "vial",        "VIAL scripts, against the same in v1",                               bench_vial },
+    { "allocator",   "the heap allocator",                                                 bench_allocator },
+    { "gto",         "densities, orbitals, ELF and LOL on a grid, on the GPU and the CPU", bench_gto },
+    { "esp",         "the electrostatic potential of a density (md_gto_int)",              bench_esp },
+    { "iso",         "isosurfaces of a density, ELF and LOL on the GPU",                   GPU_ONLY(bench_iso) },
+    { "topo",        "critical points of a density (md_topo), on the CPU and the GPU",     bench_topo },
 };
 
 static int print_devices(void) {
@@ -81,8 +83,8 @@ int main(int argc, char** argv) {
     if (!asked) fprintf(out, "error: %s: no such benchmark\n\n", argv[1]);
     fprintf(out, "md_benchmark <name> [options] [file ...]      (<name> --help: its options)\n\n");
     for (size_t i = 0; i < MD_COUNTOF(benchmarks); ++i) {
-        fprintf(out, "  %-10s %s%s\n", benchmarks[i].name, benchmarks[i].what, benchmarks[i].fn ? "" : " (needs MD_ENABLE_GPU=ON)");
+        fprintf(out, "  %-12s %s%s\n", benchmarks[i].name, benchmarks[i].what, benchmarks[i].fn ? "" : " (needs MD_ENABLE_GPU=ON)");
     }
-    fprintf(out, "\n  %-10s the GPUs --device chooses from\n", "devices");
+    fprintf(out, "\n  %-12s the GPUs --device chooses from\n", "devices");
     return asked ? 0 : 1;
 }

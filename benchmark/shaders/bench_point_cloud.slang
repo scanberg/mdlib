@@ -1,4 +1,4 @@
-// bench_point_cloud.slang: md_point_cloud_bench's kernels (bench_point_cloud.c). A point cloud's points
+// bench_point_cloud.slang: md_benchmark point_cloud's kernels (bench_point_cloud.c). A point cloud's points
 // (md_point_cloud.h) deposited on the GPU onto a grid, cloud in cell, in 32-bit fixed point, then smoothed by a
 // Gaussian along each axis: what the density window would do for every dataset it shows, in a grid shared by all.
 //

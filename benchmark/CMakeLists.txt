@@ -27,6 +27,7 @@ add_executable(md_benchmark
     bench_iso.c
     bench_load.c
     bench_parse.c
+    bench_point_cloud.c
     bench_spatial.c
     bench_topo.c
     bench_vial.c
@@ -40,3 +41,12 @@ target_link_options(md_benchmark PRIVATE ${MD_LINK_FLAGS} $<$<CONFIG:Debug>:${MD
 target_link_libraries(md_benchmark PRIVATE mdlib $<$<PLATFORM_ID:Windows>:psapi>)
 target_include_directories(md_benchmark PRIVATE ${CMAKE_CURRENT_BINARY_DIR} ../ext/xtc/)
 add_dependencies(md_benchmark md_bench_rev)
+
+if (MD_ENABLE_GPU)
+  compile_gpu_shaders(bench_point_cloud_shaders.inl
+    TARGET    md_benchmark
+    NAMESPACE md_shader
+    SOURCE    ${CMAKE_CURRENT_SOURCE_DIR}/shaders/bench_point_cloud.slang
+    ENTRIES   pc_count pc_max pc_scale pc_deposit pc_convert pc_smooth pc_smooth_z pc_smooth_xy
+  )
+endif()
