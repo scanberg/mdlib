@@ -68,8 +68,8 @@ hand, and md_gpu can reject a launch whose argument block has the wrong size.
 
 Usage
 -----
-The build does not run this script: tools/md_gpu_build_shader.py compiles each
-entry point once and calls check_entry() and descriptor_source() on the result.
+The build does not run this script: tools/md_gpu_build_shader.py compiles the
+entry points and calls check_entry() and descriptor_source() on the result.
 Run on its own, the script compiles the entry points of a file for both targets
 and checks them without building anything, also where the build is for Vulkan:
 
