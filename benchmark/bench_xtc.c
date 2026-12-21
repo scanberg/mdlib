@@ -1,343 +1,71 @@
-﻿#include "ubench.h"
+// md_benchmark xtc: decoding every frame of an XTC trajectory, by md_xtc (the frames read by their offsets) and by the
+// reference implementation, xdrfile. MB/s is of the decoded coordinates.
+//
+//   md_benchmark xtc [--only mdlib|xdrfile] [file ...]
+
+#include "bench.h"
 
 #include <md_xtc.h>
-#include <core/md_file.h>
-#include <core/md_log.h>
 #include <core/md_arena_allocator.h>
+#include <core/md_file.h>
 
 #include <xdrfile_xtc.h>
 
+#include <stdio.h>
 
-#define FULL_TEST 1
-
-static const md_str_t cat_path = MD_STR_INIT(MD_BENCHMARK_DATA_DIR "/catalyst.xtc");
-static const md_str_t amy_path = MD_STR_INIT(MD_BENCHMARK_DATA_DIR "/amyloid-pftaa.xtc");
-static const md_str_t asp_path = MD_STR_INIT(MD_BENCHMARK_DATA_DIR "/aspirin-phospholipase.xtc");
-static const md_str_t ion_path = MD_STR_INIT(MD_BENCHMARK_DATA_DIR "/ef.xtc");
-
-UBENCH_EX(xtc, xdr_catalyst) {
-    md_allocator_i* arena = md_vm_arena_create(MD_GIGABYTES(1));
+static void run_file(bench_t* b, const bench_file_t* f) {
+    int num_atoms = 0;
     md_file_t file = {0};
-
-    if (!md_file_open(&file, cat_path, MD_FILE_READ)) {
-        MD_LOG_ERROR("Bad");
+    if (read_xtc_natoms((char*)f->path.ptr, &num_atoms) != exdrOK || num_atoms <= 0 || !md_file_open(&file, f->path, MD_FILE_READ)) {
+        bench_error(b, "%s: not an XTC file", f->name);
         return;
     }
+    md_allocator_i* arena = md_vm_arena_create(MD_GIGABYTES(4));
+    md_array(int64_t) offsets = 0;
+    md_array(double)  times = 0;
+    const size_t num_frames = md_xtc_read_frame_offsets_and_times(file, &offsets, &times, arena);
+    const size_t num_bytes = num_frames * (size_t)num_atoms * 3 * sizeof(float);
+    float* xyz = md_vm_arena_push(arena, sizeof(float) * 3 * (size_t)num_atoms);
+    printf("%s: %d atoms, %zu frames\n", f->name, num_atoms, num_frames);
+    if (!num_frames) bench_error(b, "%s: no frames", f->name);
 
-    static const size_t num_frames = 501;
-    static const size_t num_atoms  = 1336;
+    md_array(uint8_t) data = 0;
+    while (num_frames && bench_next(b, "mdlib", num_bytes)) {
+        bool ok = true;
+        bench_start(b);
+        for (size_t i = 0; i < num_frames && ok; ++i) {
+            const size_t size = (size_t)(offsets[i + 1] - offsets[i]);
+            md_xtc_header_t header;
+            md_array_ensure(data, size + MD_XTC_DECODE_PADDING, arena);
+            ok = md_file_read_at(file, offsets[i], data, size) == size && md_xtc_decode_frame_data(data, size, &header, xyz, (size_t)num_atoms);
+        }
+        bench_stop(b);
+        if (!ok) bench_error(b, "%s: a frame could not be decoded", f->name);
+    }
 
-    size_t num_bytes = num_frames * num_atoms * 3 * sizeof(float);
-    //size_t num_bytes = md_file_size(file);
-    UBENCH_SET_BYTES(num_bytes);
-
-    md_file_close(&file);
-
-    XDRFILE* xdr = xdrfile_open(cat_path.ptr, "rb");
-    
-
-    int natoms, step;
-    float time, prec, box[3][3];
-
-    float* coords = md_vm_arena_push(arena, sizeof(float) * num_atoms * 3);
-    
-    UBENCH_DO_BENCHMARK() {
+    XDRFILE* xdr = xdrfile_open(f->path.ptr, "rb");
+    while (num_frames && xdr && bench_next(b, "xdrfile", num_bytes)) {
+        int natoms, step;
+        float time, prec, box[3][3];
+        bool ok = true;
+        bench_start(b);
         xdr_seek(xdr, 0, SEEK_SET);
-        for (size_t i = 0; i < num_frames; ++i) {
-            /* Read one frame of an open xtc file */
-            int res = read_xtc(xdr, &natoms, &step, &time, box, (rvec*)coords, &prec);
-			(void)res;
+        for (size_t i = 0; i < num_frames && ok; ++i) {
+            ok = read_xtc(xdr, &natoms, &step, &time, box, (rvec*)xyz, &prec) == exdrOK;
         }
+        bench_stop(b);
+        if (!ok) bench_error(b, "%s: a frame could not be decoded (xdrfile)", f->name);
     }
-
-    xdrfile_close(xdr);
-
-    md_vm_arena_destroy(arena);
-}
-
-#if FULL_TEST
-UBENCH_EX(xtc, xdr_amyloid) {
-    md_allocator_i* arena = md_vm_arena_create(MD_GIGABYTES(1));
-    md_file_t file = {0};
-
-    if (!md_file_open(&file, amy_path, MD_FILE_READ)) {
-        MD_LOG_ERROR("Bad");
-        return;
-    }
-
-    static const size_t num_frames = 2345;
-    static const size_t num_atoms  = 161742;
-
-    size_t num_bytes = num_frames * num_atoms * 3 * sizeof(float);
-    // size_t num_bytes = md_file_size(file);
-    UBENCH_SET_BYTES(num_bytes);
+    if (xdr) xdrfile_close(xdr);
+    printf("\n");
     md_file_close(&file);
-
-    XDRFILE* xdr = xdrfile_open(amy_path.ptr, "rb");
-    
-
-    int natoms, step;
-    float time, prec, box[3][3];
-
-    float* coords = md_vm_arena_push(arena, sizeof(float) * num_atoms * 3);
-    
-    UBENCH_DO_BENCHMARK() {
-        xdr_seek(xdr, 0, SEEK_SET);
-        for (size_t i = 0; i < num_frames; ++i) {
-            /* Read one frame of an open xtc file */
-            int res = read_xtc(xdr, &natoms, &step, &time, box, (rvec*)coords, &prec);
-            (void)res;
-        }
-    }
-
-    xdrfile_close(xdr);
-
     md_vm_arena_destroy(arena);
 }
 
-UBENCH_EX(xtc, xdr_aspirin) {
-    md_allocator_i* arena = md_vm_arena_create(MD_GIGABYTES(1));
-    md_file_t file = {0};
-
-    if (!md_file_open(&file, asp_path, MD_FILE_READ)) {
-        MD_LOG_ERROR("Bad");
-        return;
-    }
-
-    static const size_t num_frames = 601;
-    static const size_t num_atoms = 50515;
-
-    size_t num_bytes = num_frames * num_atoms * 3 * sizeof(float);
-    // size_t num_bytes = md_file_size(file);
-    UBENCH_SET_BYTES(num_bytes);
-    md_file_close(&file);
-
-    XDRFILE* xdr = xdrfile_open(asp_path.ptr, "rb");
-
-
-    int natoms, step;
-    float time, prec, box[3][3];
-
-    float* coords = md_vm_arena_push(arena, sizeof(float) * num_atoms * 3);
-    
-    UBENCH_DO_BENCHMARK() {
-        xdr_seek(xdr, 0, SEEK_SET);
-        for (size_t i = 0; i < num_frames; ++i) {
-            /* Read one frame of an open xtc file */
-            int res = read_xtc(xdr, &natoms, &step, &time, box, (rvec*)coords, &prec);
-            (void)res;
-        }
-    }
-
-    xdrfile_close(xdr);
-
-    md_vm_arena_destroy(arena);
+void bench_xtc(bench_t* b) {
+    // The last three are not in test_data (too large), and are run where they have been put there
+    static const char* defaults[] = { "catalyst.xtc", "amyloid-pftaa.xtc", "aspirin-phospholipase.xtc", "ef.xtc" };
+    bench_opt_files(b, "", defaults, MD_COUNTOF(defaults));
+    if (!bench_begin(b)) return;
+    for (int i = 0; i < b->num_files; ++i) run_file(b, &b->files[i]);
 }
-
-UBENCH_EX(xtc, xdr_ion_channel) {
-    md_allocator_i* arena = md_vm_arena_create(MD_GIGABYTES(1));
-    md_file_t file = {0};
-
-    if (!md_file_open(&file, ion_path, MD_FILE_READ)) {
-        MD_LOG_ERROR("Bad");
-        return;
-    }
-    
-    static const size_t num_frames = 1989;
-    static const size_t num_atoms  = 222387;
-
-    size_t num_bytes = num_frames * num_atoms * 3 * sizeof(float);
-    // size_t num_bytes = md_file_size(file);
-    UBENCH_SET_BYTES(num_bytes);
-    md_file_close(&file);
-
-    XDRFILE* xdr = xdrfile_open(ion_path.ptr, "rb");
-
-
-    int natoms, step;
-    float time, prec, box[3][3];
-
-    float* coords = md_vm_arena_push(arena, sizeof(float) * num_atoms * 3);
-    
-    UBENCH_DO_BENCHMARK() {
-        xdr_seek(xdr, 0, SEEK_SET);
-        for (size_t i = 0; i < num_frames; ++i) {
-            /* Read one frame of an open xtc file */
-            int res = read_xtc(xdr, &natoms, &step, &time, box, (rvec*)coords, &prec);
-            (void)res;
-        }
-    }
-
-    xdrfile_close(xdr);
-
-    md_vm_arena_destroy(arena);
-}
-#endif
-
-UBENCH_EX(xtc, xtc_catalyst) {
-    md_allocator_i* arena = md_vm_arena_create(MD_GIGABYTES(1));
-    md_file_t file = {0};
-
-    if (!md_file_open(&file, cat_path, MD_FILE_READ)) {
-        MD_LOG_ERROR("Bad");
-        return;
-    }
-
-    static const size_t num_frames = 501;
-    static const size_t num_atoms  = 1336;
-
-    size_t num_bytes = num_frames * num_atoms * 3 * sizeof(float);
-    // size_t num_bytes = md_file_size(file);
-    UBENCH_SET_BYTES(num_bytes);
-
-    md_array(int64_t) frame_offsets = 0;
-    md_array(double)  frame_times = 0;
-
-    if (!md_xtc_read_frame_offsets_and_times(file, &frame_offsets, &frame_times, arena)) {
-        MD_LOG_ERROR("Bad");
-        return;
-    }
-    
-    md_xtc_header_t xtc_header = {0};
-    float* coords = md_vm_arena_push(arena, sizeof(float) * num_atoms * 3);
-    md_array(uint8_t) frame_data = 0;
-    
-    UBENCH_DO_BENCHMARK() {
-        for (size_t i = 0; i < num_frames; ++i) {
-			md_file_offset_t frame_beg = frame_offsets[i];
-			md_file_offset_t frame_end = frame_offsets[i + 1];
-			size_t frame_size = frame_end - frame_beg;
-			md_array_ensure(frame_data, frame_size + MD_XTC_DECODE_PADDING, arena);
-			md_file_read_at(file, frame_beg, frame_data, frame_size);
-			md_xtc_decode_frame_data(frame_data, frame_size, &xtc_header, coords, num_atoms);
-        }
-    }
-
-    md_vm_arena_destroy(arena);
-}
-
-#if FULL_TEST
-UBENCH_EX(xtc, xtc_amyloid) {
-    md_allocator_i* arena = md_vm_arena_create(MD_GIGABYTES(1));
-    md_file_t file = {0};
-
-    if (!md_file_open(&file, amy_path, MD_FILE_READ)) {
-        MD_LOG_ERROR("Bad");
-        return;
-    }
-
-    static const size_t num_frames = 2345;
-    static const size_t num_atoms  = 161742;
-    size_t num_bytes = num_frames * num_atoms * 3 * sizeof(float);
-    // size_t num_bytes = md_file_size(file);
-    UBENCH_SET_BYTES(num_bytes);
-
-    md_array(int64_t) frame_offsets = 0;
-    md_array(double)  frame_times = 0;
-
-    if (!md_xtc_read_frame_offsets_and_times(file, &frame_offsets, &frame_times, arena)) {
-        MD_LOG_ERROR("Bad");
-        return;
-    }
-
-    md_xtc_header_t xtc_header = {0};
-    float* coords = md_vm_arena_push(arena, sizeof(float) * num_atoms * 3);
-    md_array(uint8_t) frame_data = 0;
-    
-    UBENCH_DO_BENCHMARK() {
-        for (size_t i = 0; i < num_frames; ++i) {
-			md_file_offset_t frame_beg = frame_offsets[i];
-			md_file_offset_t frame_end = frame_offsets[i + 1];
-			size_t frame_size = frame_end - frame_beg;
-			md_array_ensure(frame_data, frame_size + MD_XTC_DECODE_PADDING, arena);
-			md_file_read_at(file, frame_beg, frame_data, frame_size);
-			md_xtc_decode_frame_data(frame_data, frame_size, &xtc_header, coords, num_atoms);
-        }
-    }
-
-    md_vm_arena_destroy(arena);
-}
-
-UBENCH_EX(xtc, xtc_aspirin) {
-    md_allocator_i* arena = md_vm_arena_create(MD_GIGABYTES(1));
-    md_file_t file = {0};
-
-    if (!md_file_open(&file, asp_path, MD_FILE_READ)) {
-        MD_LOG_ERROR("Bad");
-        return;
-    }
-
-    static const size_t num_frames = 601;
-    static const size_t num_atoms  = 50515;
-    size_t num_bytes = num_frames * num_atoms * 3 * sizeof(float);
-    // size_t num_bytes = md_file_size(file);
-    UBENCH_SET_BYTES(num_bytes);
-
-    md_array(int64_t) frame_offsets = 0;
-    md_array(double)  frame_times = 0;
-
-    if (!md_xtc_read_frame_offsets_and_times(file, &frame_offsets, &frame_times, arena)) {
-        MD_LOG_ERROR("Bad");
-        return;
-    }
-
-    md_xtc_header_t xtc_header = {0};
-    float* coords = md_vm_arena_push(arena, sizeof(float) * num_atoms * 3);
-    md_array(uint8_t) frame_data = 0;
-    
-    UBENCH_DO_BENCHMARK() {
-        for (size_t i = 0; i < num_frames; ++i) {
-			md_file_offset_t frame_beg = frame_offsets[i];
-			md_file_offset_t frame_end = frame_offsets[i + 1];
-			size_t frame_size = frame_end - frame_beg;
-			md_array_ensure(frame_data, frame_size + MD_XTC_DECODE_PADDING, arena);
-			md_file_read_at(file, frame_beg, frame_data, frame_size);
-			md_xtc_decode_frame_data(frame_data, frame_size, &xtc_header, coords, num_atoms);
-        }
-    }
-
-    md_vm_arena_destroy(arena);
-}
-
-UBENCH_EX(xtc, xtc_ion_channel) {
-    md_allocator_i* arena = md_vm_arena_create(MD_GIGABYTES(1));
-    md_file_t file = {0};
-
-    if (!md_file_open(&file, ion_path, MD_FILE_READ)) {
-        MD_LOG_ERROR("Bad");
-        return;
-    }
-
-    static const size_t num_frames = 1989;
-    static const size_t num_atoms  = 222387;
-    size_t num_bytes = num_frames * num_atoms * 3 * sizeof(float);
-    // size_t num_bytes = md_file_size(file);
-    UBENCH_SET_BYTES(num_bytes);
-
-    md_array(int64_t) frame_offsets = 0;
-    md_array(double)  frame_times = 0;
-
-    if (!md_xtc_read_frame_offsets_and_times(file, &frame_offsets, &frame_times, arena)) {
-        MD_LOG_ERROR("Bad");
-        return;
-    }
-
-    md_xtc_header_t xtc_header = {0};
-    float* coords = md_vm_arena_push(arena, sizeof(float) * num_atoms * 3);
-    md_array(uint8_t) frame_data = 0;
-    
-    UBENCH_DO_BENCHMARK() {
-        for (size_t i = 0; i < num_frames; ++i) {
-			md_file_offset_t frame_beg = frame_offsets[i];
-			md_file_offset_t frame_end = frame_offsets[i + 1];
-			size_t frame_size = frame_end - frame_beg;
-			md_array_ensure(frame_data, frame_size + MD_XTC_DECODE_PADDING, arena);
-			md_file_read_at(file, frame_beg, frame_data, frame_size);
-			md_xtc_decode_frame_data(frame_data, frame_size, &xtc_header, coords, num_atoms);
-        }
-    }
-
-    md_vm_arena_destroy(arena);
-}
-
-#endif

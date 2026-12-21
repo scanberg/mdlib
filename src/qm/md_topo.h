@@ -149,7 +149,7 @@ typedef struct md_topo_gto_desc_t {
     const struct md_gto_dmat_t* dmat;    // D: the density's tiles over the basis (md_gto_dmat.h). The search certifies the
                                          // critical points of the density they hold; at viamd's cutoff (1e-6, margin 1)
                                          // a 1152 atom protein's are those of its whole matrix to 1e-11 Bohr
-                                         // (md_topo_gto_bench --tiles)
+                                         // (md_benchmark topo --tiles)
     struct md_gto_gpu_dmat* gpu_dmat;    // GPU sweep, optional: the same tiles on the device (md_gto_gpu_dmat_upload of dmat),
                                          // read in place, so that the density is in device memory once; complete on the
                                          // stream the search is given, unchanged until it returns. NULL: uploaded for the run
@@ -252,7 +252,7 @@ bool md_topo_compute_extremum_graph_gto(md_topo_extremum_graph_t* out_graph, md_
 //     |A_s - A_t| <= radius_far[s] + radius_far[t].
 // Every other pair enters only through the tail bounds, which take |D| over whole rows in setup. The GPU sweep's
 // D tiles are made with radius_far + region_margin (a superset of both). For measurements: how far the search
-// reads, beyond what the density's tiles keep (benchmark/bench_dmat_census.c).
+// reads, beyond what the density's tiles keep.
 typedef struct md_topo_gto_reach_t {
     uint32_t num_shells;
     double*  radius_local;       // [num_shells] bohr: the local radius (the rung chosen in setup)

@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-# Inputs for md_topo_gto_bench beyond test_data: RHF densities (pyscf) written as molden files, each molecule
+# Inputs for md_benchmark topo beyond test_data: RHF densities (pyscf) written as molden files, each molecule
 # axis-aligned and randomly rotated, so that results which depend on the cube lattice's alignment show up.
 #
 #   water        cc-pVDZ   3 attractors, 2 BCPs
@@ -9,11 +9,11 @@
 #
 # These are the inputs the simplification of the certified search was checked on (claude/topo-gto-simplify):
 # with every test that decided nothing on its own removed, each run gave the same critical points and edges,
-# bit for bit (the result hashes md_topo_gto_bench prints), on the CPU and on the GPU sweep.
+# bit for bit (the result hashes md_benchmark topo prints), on the CPU and on the GPU sweep.
 #
 #   python3 topo_gto_inputs.py <out dir>                 (pyscf; written with 2.6.2)
-#   md_topo_gto_bench <out dir>/*.molden
-#   md_topo_gto_bench --dump a <out dir>/cubane.molden   ... then on another build: --compare a.cpu.txt
+#   md_benchmark topo <out dir>/*.molden
+#   md_benchmark topo --dump a <out dir>/cubane.molden   ... then on another build: --compare a.cpu.txt
 
 import sys, os
 import numpy as np
