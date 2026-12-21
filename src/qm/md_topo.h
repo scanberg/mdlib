@@ -149,7 +149,7 @@ typedef struct md_topo_gto_desc_t {
     const struct md_gto_dmat_t* dmat;    // D: the density's tiles over the basis (md_gto_dmat.h). The search certifies the
                                          // critical points of the density they hold; at viamd's cutoff (1e-6, margin 1)
                                          // a 1152 atom protein's are those of its whole matrix to 1e-11 Bohr
-                                         // (md_topo_gto_bench --tiles)
+                                         // (md_benchmark topo --tiles)
     struct md_gto_gpu_dmat* gpu_dmat;    // GPU sweep, optional: the same tiles on the device (md_gto_gpu_dmat_upload of dmat),
                                          // read in place, so that the density is in device memory once; complete on the
                                          // stream the search is given, unchanged until it returns. NULL: uploaded for the run

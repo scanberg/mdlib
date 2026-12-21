@@ -654,7 +654,7 @@ void ao_main(uint3 gid : SV_GroupID, uint tid : SV_GroupIndex) {
 // to 165 (one group per SM, 8 warps); with 8 (64 accumulators) to exactly 128 (two, 16 warps), and the
 // GEMM took 38% less time on a 72-atom system (4913 -> 3029 ms; per batch -40%), far more than the 11%
 // fewer columns. It sits at the limit: one register more, from any change here or a ninth column group,
-// gives that back, and Vulkan offers no portable way to cap it. md_topo_gto_bench --profile prints the
+// gives that back, and Vulkan offers no portable way to cap it. md_benchmark topo --profile prints the
 // register count NVIDIA's driver reports. (The 3080 has the same 65536 per SM; Apple GPUs allocate
 // registers differently, and the M4 Pro gained less.)
 

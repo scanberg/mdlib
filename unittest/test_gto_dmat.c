@@ -25,10 +25,6 @@
 //   gto_dmat.density_pieces_match_launch  mol: the GEMM in pieces of a few blocks each (piece_work), as a launch
 //                                     and as a job polled over many polls, bitwise the launch in one piece; the
 //                                     job's progress reaches 1, and a job dropped midway lets the stream go on
-//   gto_dmat.benchmark                GTO_DMAT_FILE=<file in test_data/vlx> (protein.h5): the pattern, the
-//                                     build per frame (packing, upload, kernel), and a sub-volume through
-//                                     the dmat against the whole matrix's tiles; GTO_DMAT_REPS (5),
-//                                     GTO_DMAT_MARGIN (0), GTO_DMAT_GRID (32: voxels per edge, 0.4 bohr)
 
 #include "utest.h"
 #include "vlx_test_util.h"
@@ -559,88 +555,6 @@ UTEST(gto_dmat, upload_is_the_hosts_tiles_in_float) {
     dm_gpu_free(&g);
     dm_free(&s);
 }
-
-UTEST(gto_dmat, benchmark) {
-    const char* file = getenv("GTO_DMAT_FILE");
-    if (!file || !file[0]) UTEST_SKIP("set GTO_DMAT_FILE=<file in test_data/vlx>");
-    const int reps = getenv("GTO_DMAT_REPS") ? atoi(getenv("GTO_DMAT_REPS")) : 5;
-    const double margin = getenv("GTO_DMAT_MARGIN") ? atof(getenv("GTO_DMAT_MARGIN")) : 0.0;
-    const int gdim = getenv("GTO_DMAT_GRID") ? atoi(getenv("GTO_DMAT_GRID")) : 32;
-    dm_src_t s;
-    md_tick_t t0 = md_tick_now();
-    ASSERT_TRUE(dm_load(&s, file));
-    const double t_load = md_tick_to_seconds(md_tick_now() - t0);
-    const md_grid_t grid = dm_grid(&s, gdim, 0.4f);
-    dm_gpu_t g;
-    if (!dm_gpu_init(&g, &s, &grid)) { dm_gpu_free(&g); dm_free(&s); UTEST_SKIP("no GPU device"); }
-    md_gpu_device_info_t dinfo;
-    md_gpu_device_info(g.dev, &dinfo);
-    printf("\n  device: %s | %s: %zu atoms, %zu AOs, %zu occupied orbitals (loaded, and D in double on the CPU, in %.1f s) | margin %g bohr\n",
-           dinfo.name, file, s.num_atoms, s.num_ao, s.num_mo, t_load, margin);
-
-    t0 = md_tick_now();
-    md_gto_gpu_dmat_t dm = md_gto_gpu_dmat_create(g.s, &(md_gto_gpu_dmat_desc_t){
-        .basis = &s.basis, .atom_xyz = s.xyz, .cutoff = 1.0e-6, .margin = margin });
-    md_gpu_stream_sync(g.s);
-    const double t_create = md_tick_to_seconds(md_tick_now() - t0);
-    ASSERT_TRUE(dm != NULL);
-    md_gto_gpu_dmat_info_t info;
-    md_gto_gpu_dmat_info(&info, dm);
-    printf("  md_gto_gpu_dmat %s\n", info.revision);
-    printf("  pattern: %zu of %zu tile pairs (%.1f%%), %.1f MB on the device (the whole matrix's: %.1f MB); made in %.3f s\n",
-           info.num_tiles, info.num_tiles_total, 100.0 * (double)info.num_tiles / (double)info.num_tiles_total, (double)info.bytes / 1e6,
-           4.0 * 256.0 * (double)info.num_tiles_total / 1e6, t_create);
-
-    // the build per frame: host (packing and upload) and the kernel, separately
-    double tb[64], tk[64];
-    const int nr = reps < 1 ? 1 : (reps > 64 ? 64 : reps);
-    ASSERT_TRUE(md_gto_gpu_dmat_build(g.s, dm, s.rows, s.w, s.num_mo));   // warm up
-    md_gpu_stream_sync(g.s);
-    for (int i = 0; i < nr; ++i) {
-        t0 = md_tick_now();
-        ASSERT_TRUE(md_gto_gpu_dmat_build(g.s, dm, s.rows, s.w, s.num_mo));
-        const md_tick_t t1 = md_tick_now();
-        md_gpu_stream_sync(g.s);
-        tb[i] = md_tick_to_seconds(md_tick_now() - t0);
-        tk[i] = md_tick_to_seconds(md_tick_now() - t1);
-    }
-    for (int i = 1; i < nr; ++i) for (int j = i; j > 0 && tb[j] < tb[j - 1]; --j) { double x = tb[j]; tb[j] = tb[j - 1]; tb[j - 1] = x; x = tk[j]; tk[j] = tk[j - 1]; tk[j - 1] = x; }
-    const double fma = (double)info.num_tiles * 256.0 * (double)s.num_mo;
-    printf("  build from the orbitals (median of %d): %.1f ms, of it %.1f ms after the host returned (the kernel and the upload in flight);"
-           " %.3g multiply-adds, %.1f G/s overall; %.1f MB of orbitals\n",
-           nr, tb[nr / 2] * 1e3, tk[nr / 2] * 1e3, fma, fma / tb[nr / 2] / 1e9, 4.0 * (double)s.num_mo * (double)(16 * ((s.num_ao + 15) / 16)) / 1e6);
-    {   // the host's tiles of the same pattern, copied to the device (md_gto_gpu_dmat_upload): a new dmat, its tables too
-        md_gto_dmat_t ht;
-        ASSERT_TRUE(qm_test_dmat_from_matrix_at(&ht, &s.basis, s.xyz, 0, s.D, 1.0e-6, margin, md_get_heap_allocator()));
-        t0 = md_tick_now();
-        md_gto_gpu_dmat_t up = md_gto_gpu_dmat_upload(g.s, &ht);
-        md_gpu_stream_sync(g.s);
-        printf("  upload of the host's tiles (%.1f MB in float, with the pattern's tables): %.1f ms\n",
-               4.0 * 256.0 * (double)ht.num_tiles / 1e6, md_tick_to_seconds(md_tick_now() - t0) * 1e3);
-        ASSERT_TRUE(up != NULL);
-        md_gto_gpu_dmat_destroy(g.s, up);
-        md_gto_dmat_free(&ht);
-    }
-
-    // a sub-volume around the centre, the whole matrix's tiles against the dmat (from the orbitals)
-    ASSERT_TRUE(md_gto_gpu_dmat_build(g.s, dm, s.rows, s.w, s.num_mo));
-    float* ref = (float*)malloc(sizeof(float) * g.num_vox);
-    float* out = (float*)malloc(sizeof(float) * g.num_vox);
-    double tp = dm_eval(&g, NULL, ref);
-    tp = fmin(tp, dm_eval(&g, NULL, ref));
-    double td = dm_eval(&g, dm, out);
-    td = fmin(td, dm_eval(&g, dm, out));
-    double ref_max = 0.0;
-    const double rel = dm_rel_diff(out, ref, g.num_vox, &ref_max);
-    printf("  %d^3 voxels of 0.4 bohr (GEMM): whole %.1f ms, dmat %.1f ms; max |diff| / max |rho| = %.2e (max %.3g)\n",
-           gdim, tp * 1e3, td * 1e3, rel, ref_max);
-    EXPECT_LT(rel, 1.0e-4);
-    free(out); free(ref);
-    md_gto_gpu_dmat_destroy(g.s, dm);
-    dm_gpu_free(&g);
-    dm_free(&s);
-}
-
 
 // ---------------------------------------------------------------------------
 // ELF and LOL on a grid
