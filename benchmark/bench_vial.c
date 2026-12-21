@@ -107,7 +107,7 @@ static void run_pairs(bench_t* b, const md_system_t* sys, uint32_t num_frames, c
         bool ok = true;
         for (int r = 0; r < b->reps && ok; ++r) {
             md_allocator_i* a = md_arena_allocator_create(md_get_heap_allocator(), MD_MEGABYTES(4));
-            double mc1, me1, mc2, me2;
+            double mc1 = 0.0, me1 = 0.0, mc2 = 0.0, me2 = 0.0;
             // Every other rep runs v2 first, so neither gains from running second, in a warm cache
             ok = r % 2 ? run_v2(p->v2, sys, ex, a, &mc2, &me2) && run_v1(p->v1, sys, num_frames, a, &mc1, &me1)
                        : run_v1(p->v1, sys, num_frames, a, &mc1, &me1) && run_v2(p->v2, sys, ex, a, &mc2, &me2);

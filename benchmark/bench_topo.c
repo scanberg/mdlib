@@ -437,9 +437,9 @@ static bool run_file(bench_t* b, const bench_file_t* file, const opts_t* o, resu
                         bench_error(b, "--compare: %s could not be read", o->compare);
                     } else {
                         printf("       against %s (%u critical points; position tolerance 1e-4 Bohr, as written):\n", o->compare, ref.num_vertices);
-                        const uint32_t a = list_unmatched("there", &ref, g0, 1.0e-4, 40);
-                        const uint32_t b = list_unmatched("here", g0, &ref, 1.0e-4, 40);
-                        printf("         %u only there, %u only here\n", a, b);
+                        const uint32_t num_there = list_unmatched("there", &ref, g0, 1.0e-4, 40);
+                        const uint32_t num_here  = list_unmatched("here", g0, &ref, 1.0e-4, 40);
+                        printf("         %u only there, %u only here\n", num_there, num_here);
                         free(ref.vertices);
                         free(ref.types);
                     }
