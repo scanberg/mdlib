@@ -5574,6 +5574,121 @@ UTEST(gto_iso_gpu_lib, composite_of_tiles) {
     iso_gpu_free(&g);
 }
 
+// LOL and ELF of tiles with their corners decided by the model where it can (md_gto_iso_gpu_switches_t.corner_model)
+// against every corner evaluated: each corner on the same side of the iso value (but for those the evaluation's own error
+// of it decides), so the same cells; the meshes closed, with as many triangles, and as close to the surface. And that
+// the model decides most of them.
+UTEST(gto_iso_gpu_lib, corner_model_matches) {
+    iso_gpu_t g;
+    if (!iso_gpu_init(&g)) { iso_gpu_free(&g); UTEST_SKIP(iso_gpu_no_device()); }
+    md_gto_iso_gpu_initialize(g.dev);
+    md_allocator_i* heap = md_get_heap_allocator();
+    md_gto_iso_gpu_switches_t sw0;
+    md_gto_iso_gpu_switches(&sw0);
+    typedef struct { const char* file; int elf; double h, iso; bool open; } ccase_t;
+    static const ccase_t cases[] = {
+        {"h2o.h5",   0, 0.2,  0.6, false}, {"h2o.h5",   1, 0.2,  0.8, false},
+        {"h2o.h5",   0, 0.2,  0.6, true},  {"h2o.h5",   1, 0.2,  0.8, true},
+        {"amide.h5", 0, 0.2,  0.5, false}, {"amide.h5", 1, 0.2,  0.8, false},
+        {"amide.h5", 0, 0.3,  0.5, false}, {"amide.h5", 1, 0.3,  0.6, false},
+    };
+    for (size_t ci = 0; ci < sizeof(cases) / sizeof(cases[0]); ++ci) {
+        const ccase_t* c = &cases[ci];
+        iso_lol_src_t l;
+        ASSERT_TRUE(iso_lol_src_load_ex(&l, c->file, 1e-6, c->open));
+        const md_gto_iso_field_t* ref = c->elf ? l.elf : l.lol;
+        const md_str_t path = c->open ? MD_STR_LIT("orbital/alpha/density") : MD_STR_LIT("orbital/total/density");
+        double *rr = NULL, *rw = NULL;
+        size_t rna = 0;
+        const size_t rn = md_qm_density_orbitals(&rr, &rw, &rna, &l.s.t.sys, path, heap);
+        const int ns = c->open ? 2 : 1;
+        md_gto_dmat_t t[2];
+        md_gto_gpu_dmat_t up[2] = {NULL, NULL};
+        md_gto_iso_field_t* rho[2] = {NULL, NULL};
+        for (int sp = 0; sp < ns; ++sp) {
+            ASSERT_TRUE(md_gto_dmat_init(&t[sp], &(md_gto_dmat_desc_t){ .basis = &l.s.basis, .atom_xyz = l.s.xyz, .cutoff = 1.0e-6, .margin = 1.0 }, heap));
+            ASSERT_TRUE(md_gto_dmat_build(&t[sp], rr, rna, 1, rw, rn, NULL));
+            rho[sp] = md_gto_iso_field_create_dmat(&l.s.basis, l.s.xyz, 0, &t[sp], true, heap);
+            up[sp] = md_gto_gpu_dmat_upload(g.s, &t[sp]);
+            md_gto_iso_field_set_gpu_dmat(rho[sp], up[sp]);
+        }
+        md_gpu_stream_sync(g.s);
+        md_gto_iso_field_t* comp = c->elf ? md_gto_iso_field_create_elf(rho[0], NULL, rho[1], NULL, 1e-6, MD_QM_ELF_D_MIN, heap)
+                                          : md_gto_iso_field_create_lol(rho[0], NULL, rho[1], NULL, 1e-6, heap);
+        ASSERT_TRUE(comp != NULL);
+        const md_gto_iso_field_t* fl[1] = {comp};
+        md_gto_iso_gpu_set_t* set = md_gto_iso_gpu_set_create(g.s, NULL, NULL, 0, fl, 1, heap);
+        ASSERT_TRUE(set != NULL);
+        md_gto_iso_gpu_desc_t gd = {.cell_size = c->h, .project_iterations = 8, .relax_iterations = 3};
+        gd.iso[0] = c->iso;
+        isog_debug_t dbg[2] = {0};
+        uint64_t points[2] = {0};
+        uint32_t nv[2] = {0}, ni[2] = {0}, open_edges[2] = {0};
+        double worst[2] = {0}, mean[2] = {0};
+        for (int m = 0; m < 2; ++m) {
+            md_gto_iso_gpu_switches_t sw = sw0;
+            sw.corner_model = m == 1;
+            md_gto_iso_gpu_switches_set(&sw);
+            md_gto_iso_gpu_profile_t* prof = (md_gto_iso_gpu_profile_t*)calloc(1, sizeof(md_gto_iso_gpu_profile_t));
+            md_gto_iso_gpu_profile_set(prof);
+            isog_debug = &dbg[m];
+            md_gto_iso_gpu_mesh_t gm;
+            const bool ok = md_gto_iso_gpu_extract(g.s, set, &gd, &gm);
+            isog_debug = NULL;
+            md_gto_iso_gpu_profile_set(NULL);
+            points[m] = prof->corner_points;
+            free(prof);
+            ASSERT_TRUE(ok);
+            open_edges[m] = gm.open_edges;
+            md_gto_iso_mesh_t hm;
+            ASSERT_TRUE(md_gto_iso_gpu_mesh_read(g.s, &gm, 0, &hm, heap));
+            nv[m] = hm.sheet_vertex_count[0];
+            ni[m] = hm.sheet_index_count[0];
+            double* fv = (double*)malloc(sizeof(double) * (nv[m] + 1));
+            md_gto_iso_field_evaluate(ref, hm.position + 3 * (size_t)hm.sheet_vertex_offset[0], nv[m], 0, fv, NULL);
+            for (uint32_t i = 0; i < nv[m]; ++i) { worst[m] = fmax(worst[m], fabs(fv[i] - c->iso)); mean[m] += fabs(fv[i] - c->iso) / nv[m]; }
+            free(fv);
+            md_gto_iso_mesh_free(&hm);
+            md_gto_iso_gpu_mesh_free(g.s, &gm);
+        }
+        md_gto_iso_gpu_switches_set(&sw0);
+        // the bricks are the octree's, in the same order
+        long sides = 0, corners = 0;
+        double near = 0.0, err = 0.0;
+        ASSERT_EQ(dbg[0].num_bricks, dbg[1].num_bricks);
+        for (uint32_t b = 0; b < dbg[0].num_bricks; ++b) {
+            if (!(dbg[0].bricks[4 * b + 3] & 1u)) continue;
+            const float* c0 = dbg[0].corners + 125 * (size_t)dbg[0].slots[b];
+            const float* c1 = dbg[1].corners + 125 * (size_t)dbg[1].slots[b];
+            for (int k = 0; k < 125; ++k) {
+                corners++;
+                if ((c0[k] > c->iso) != (c1[k] > c->iso)) { sides++; near = fmax(near, fabs(c0[k] - c->iso)); }
+                if (fabs(c0[k] - c->iso) < 0.2) err = fmax(err, fabs((double)c1[k] - c0[k]));
+            }
+        }
+        printf("  %-8s %s%s h %.2f iso %.1f: %u bricks, corners on another side %ld of %ld (at most %.1e from the iso value), model's error near it %.1e | evaluated %llu -> %llu (%.1f%%) | "
+               "vertices %u %u, triangles %u %u, open edges %u %u | |f - iso| mean %.1e %.1e, max %.1e %.1e\n",
+               c->file, c->elf ? "ELF" : "LOL", c->open ? " (2 spins)" : "", c->h, c->iso, dbg[0].num_bricks, sides, corners, near, err, (unsigned long long)points[0], (unsigned long long)points[1],
+               100.0 * (double)points[1] / (double)points[0], nv[0], nv[1], ni[0] / 3, ni[1] / 3, open_edges[0], open_edges[1], mean[0], mean[1], worst[0], worst[1]);
+        EXPECT_LT(near, 1.0e-3);
+        EXPECT_EQ(open_edges[1], 0u);
+        EXPECT_GT(nv[0], 0u);
+        EXPECT_LE(fabs((double)nv[1] - nv[0]), 4.0 * sides);
+        EXPECT_LT(mean[1], 1.2 * mean[0] + 1.0e-5);
+        EXPECT_LT(points[1], points[0] / 2);
+        for (int m = 0; m < 2; ++m) { free(dbg[m].bricks); free(dbg[m].slots); free(dbg[m].corners); }
+        md_gto_iso_gpu_set_destroy(g.s, set);
+        md_gto_iso_field_destroy(comp);    // and its densities
+        for (int sp = 0; sp < ns; ++sp) { md_gto_gpu_dmat_destroy(g.s, up[sp]); md_gto_dmat_free(&t[sp]); }
+        md_free(heap, rr, sizeof(double) * rn * rna);
+        md_free(heap, rw, sizeof(double) * rn);
+        iso_lol_src_free(&l);
+    }
+    md_gto_iso_gpu_shutdown();
+    iso_gpu_free(&g);
+}
+
+
 // Slow (minutes on a software device: 1287 copies of amide, a mesh of 1.8M vertices): MD_UNITTEST_LARGE=1 runs it.
 UTEST(gto_iso_gpu_lib, dform_past_65535_shells) {
     if (!getenv("MD_UNITTEST_LARGE")) UTEST_SKIP("set MD_UNITTEST_LARGE=1 (1287 copies of amide past 65535 shells, a mesh of 1.8M vertices)");
