@@ -2116,6 +2116,27 @@ static md_gpu_kernel_t md_mtl_kernel_from_library(md_gpu_device_t dev, id<MTLLib
                                                                               options:MTLPipelineOptionBindingInfo
                                                                            reflection:&refl
                                                                                 error:&err];
+    const uint64_t threads = (uint64_t)group_size[0] * group_size[1] * group_size[2];
+    if (pso && threads > (uint64_t)pso.maxTotalThreadsPerThreadgroup) {
+        /* M1 and M2 divide a fixed register file among a group's threads, so the limit
+           falls with the registers the kernel was given. Told the group size, the compiler
+           keeps to the registers a group of that size can have. Not done for every kernel:
+           most fit, and would only get fewer registers. */
+        MD_LOG_DEBUG("md_gpu: kernel '%s' compiled again for %llu threads per group, its limit was %llu",
+                     label, (unsigned long long)threads, (unsigned long long)pso.maxTotalThreadsPerThreadgroup);
+        MTLComputePipelineDescriptor* desc = [[MTLComputePipelineDescriptor alloc] init];
+        desc.computeFunction = fn;
+        desc.maxTotalThreadsPerThreadgroup = (NSUInteger)threads;
+        id<MTLComputePipelineState> fit = [dev->device newComputePipelineStateWithDescriptor:desc
+                                                                                    options:MTLPipelineOptionBindingInfo
+                                                                                 reflection:&refl
+                                                                                      error:&err];
+        MD_MTL_DROP_NEW(desc);
+        if (fit) {
+            MD_MTL_DROP_NEW(pso);
+            pso = fit;
+        }
+    }
     MD_MTL_DROP_NEW(fn);   /* the pipeline keeps what it needs */
     if (!pso) {
         md_gpu_fail("kernel '%s': newComputePipelineStateWithFunction failed: %s", label,
@@ -2124,7 +2145,6 @@ static md_gpu_kernel_t md_mtl_kernel_from_library(md_gpu_device_t dev, id<MTLLib
     }
     MD_MTL_OWN(pso);
 
-    const uint64_t threads = (uint64_t)group_size[0] * group_size[1] * group_size[2];
     if (threads > (uint64_t)pso.maxTotalThreadsPerThreadgroup) {
         md_gpu_fail("kernel '%s': %llu threads per group exceeds this pipeline's limit of %llu",
                     label, (unsigned long long)threads, (unsigned long long)pso.maxTotalThreadsPerThreadgroup);
