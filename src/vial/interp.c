@@ -1291,6 +1291,7 @@ void vial_summarize(const vial_summary_t* s, int64_t f, const float* row, uint32
             if (m < 0) m += len;
             mean = (float)(beg + m);
             if (mean >= s->period_end) mean = s->period_beg;
+            if (R < VIAL_CIRCLE_CANCELS) mean = NAN;    // no mean direction
             const double pi = 3.141592653589793;
             double va = R > 0.0 ? -2.0 * log(R) : pi * pi;
             va = va < 0 ? 0 : va > pi * pi ? pi * pi : va;

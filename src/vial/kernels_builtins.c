@@ -943,6 +943,34 @@ static bool axes_of(vial_kctx_t* k, const vial_val_t* axis, const vial_val_t* a,
     return true;
 }
 
+// The circle that the periodic values of an op's first argument lie on; no width when they are not periodic
+typedef struct circle_t { double beg, end, width; } circle_t;
+
+static circle_t circle_of(const vial_kctx_t* k) {
+    circle_t c = {0};
+    if (!k->op || !k->op->num_args) return c;
+    const vial_type_t* t = &k->in->ir->values[k->in->ir->args[k->op->arg_beg]].type;
+    if (t->flags & VIAL_TYPE_PERIODIC) c = (circle_t){t->period_beg, t->period_end, (double)(t->period_end - t->period_beg)};
+    return c;
+}
+
+static inline double circle_radians(circle_t c, double v) { return (v - c.beg) / c.width * 2.0 * 3.141592653589793; }
+
+// The mean direction, in ]beg, end], of n values whose sines and cosines add up to sx and cx. Returns the length of their
+// mean vector, 0 where the values cancel and there is no mean direction
+static double circle_mean(circle_t c, double sx, double cx, double n, double* mean) {
+    const double R = sqrt(sx * sx + cx * cx) / n;
+    if (R < VIAL_CIRCLE_CANCELS) return 0.0;
+    double m = atan2(sx, cx) / (2.0 * 3.141592653589793) * c.width + c.beg;
+    while (m <= c.beg) m += c.width;
+    while (m > c.end) m -= c.width;
+    *mean = m;
+    return R;
+}
+
+// A difference of two values of the circle, by the shorter way round
+static inline double circle_short_way(circle_t c, double d) { return d - c.width * nearbyint(d / c.width); }
+
 typedef enum { R_SUM, R_MEAN, R_MIN, R_MAX, R_STD, R_VAR, R_ANY, R_ALL, R_ARGMIN, R_ARGMAX, R_PROD, R_MEDIAN, R_PERCENTILE } red_t;
 
 static int cmp_double(const void* a, const void* b) {
@@ -1007,10 +1035,8 @@ static bool k_reduce(vial_kctx_t* k, red_t red, const vial_val_t* a, const vial_
     size_t on = 1, rn = 1;
     for (uint8_t d = 0; d < ond; ++d) on *= odims[d];
     for (uint8_t d = 0; d < rnd; ++d) rn *= rdims[d];
-    const bool periodic = (red == R_MEAN || red == R_STD || red == R_VAR) && k->op && k->op->num_args &&
-                          (k->in->ir->values[k->in->ir->args[k->op->arg_beg]].type.flags & VIAL_TYPE_PERIODIC);
-    const vial_type_t* at = k->op && k->op->num_args ? &k->in->ir->values[k->in->ir->args[k->op->arg_beg]].type : NULL;
-    const double pw = periodic ? (double)(at->period_end - at->period_beg) : 0.0;
+    const circle_t circle = circle_of(k);
+    const bool periodic = (red == R_MEAN || red == R_STD || red == R_VAR) && circle.width > 0.0;
     const uint8_t odt = rt->dtype;
     vial_val_t o; if (!vial_k_make(k, odt, ond, odims, &o)) return false;
     // Sums of floats over the trailing dimensions with nothing missing: each output's inputs are rn in a row, so the
@@ -1050,7 +1076,7 @@ static bool k_reduce(vial_kctx_t* k, red_t red, const vial_val_t* a, const vial_
             switch (red) {
             case R_SUM: case R_MEAN: case R_STD: case R_VAR:
                 if (periodic) {
-                    const double rad = (v - at->period_beg) / pw * 2.0 * 3.141592653589793;
+                    const double rad = circle_radians(circle, v);
                     acc.lane_sin[lane] += sin(rad);
                     acc.lane_cos[lane] += cos(rad);
                 } else {
@@ -1080,15 +1106,10 @@ static bool k_reduce(vial_kctx_t* k, red_t red, const vial_val_t* a, const vial_
             if (!acc.count) { miss = true; break; }
             if (periodic) {
                 const double sx = tree8(acc.lane_sin), cx = tree8(acc.lane_cos);
-                const double R = sqrt(sx * sx + cx * cx) / (double)acc.count;
+                const double R = circle_mean(circle, sx, cx, (double)acc.count, &r);
                 if (R <= 0.0) { miss = true; break; }
-                if (red == R_MEAN) {
-                    double m = atan2(sx, cx) / (2.0 * 3.141592653589793) * pw + at->period_beg;
-                    while (m <= at->period_beg) m += pw;
-                    while (m > at->period_end) m -= pw;
-                    r = m;
-                } else {
-                    const double sd = sqrt(-2.0 * log(R > 1.0 ? 1.0 : R)) * pw / (2.0 * 3.141592653589793);
+                if (red != R_MEAN) {
+                    const double sd = sqrt(-2.0 * log(R > 1.0 ? 1.0 : R)) * circle.width / (2.0 * 3.141592653589793);
                     r = red == R_STD ? sd : sd * sd;
                 }
             } else {
@@ -3524,29 +3545,45 @@ static bool k_histogram(vial_kctx_t* k, const vial_val_t* x, const vial_val_t* b
     return true;
 }
 
-// A centred window of n frames that shrinks at the ends, so it stays centred
+// A series' value in its own precision: time() is a float64 and what keeps its frames is one too
+static inline void series_set(vial_val_t* o, size_t i, double v) {
+    if (o->dtype == VIAL_DT_FLOAT64) ((double*)o->data)[i] = v;
+    else ((float*)o->data)[i] = (float)v;
+}
+
+// A centred window of n frames that shrinks at the ends, so it stays centred. Of a periodic value the mean direction, as
+// mean() gives it: about 180 degrees an arithmetic one is about 0
 static bool k_smooth(vial_kctx_t* k, const vial_val_t* x, const vial_val_t* nv, vial_val_t* out) {
     if (!nv) return vial_rt_fail(k, "R0103", "a missing argument");
     if (!frames_in(k, x, "smooth")) return false;
     const int64_t n = (int64_t)num_at(nv, 0), h = n / 2;
     const uint32_t nf = x->dims[0];
     const size_t inner = nf ? vial_val_count(x) / nf : 0;
-    vial_val_t o; if (!vial_k_make(k, VIAL_DT_FLOAT, x->ndim, x->dims, &o)) return false;
+    const circle_t circle = circle_of(k);
+    vial_val_t o; if (!vial_k_make(k, x->dtype == VIAL_DT_FLOAT64 ? VIAL_DT_FLOAT64 : VIAL_DT_FLOAT, x->ndim, x->dims, &o)) return false;
     o.flags = VIAL_VAL_FRAMES;
     for (uint32_t f = 0; f < nf; ++f) {
         int64_t w = h;
         if (w > f) w = f;
         if (w > (int64_t)nf - 1 - f) w = (int64_t)nf - 1 - f;
         for (size_t e = 0; e < inner; ++e) {
-            double s = 0.0;
+            double s = 0.0, sx = 0.0, cx = 0.0;
             uint32_t cnt = 0;
             for (int64_t g = (int64_t)f - w; g <= (int64_t)f + w; ++g) {
                 const size_t at = (size_t)g * inner + e;
                 if (vial_val_is_missing(x, at)) continue;
-                s += num_at(x, at);
+                const double v = num_at(x, at);
+                if (circle.width > 0.0) {
+                    const double rad = circle_radians(circle, v);
+                    sx += sin(rad);
+                    cx += cos(rad);
+                } else {
+                    s += v;
+                }
                 cnt += 1;
             }
-            if (cnt) ((float*)o.data)[f * inner + e] = (float)(s / cnt);
+            double mean = cnt ? s / cnt : 0.0;
+            if (cnt && (circle.width <= 0.0 || circle_mean(circle, sx, cx, cnt, &mean) > 0.0)) series_set(&o, f * inner + e, mean);
             else vial_val_set_missing(&o, f * inner + e, k->alloc);
         }
     }
@@ -3554,20 +3591,27 @@ static bool k_smooth(vial_kctx_t* k, const vial_val_t* x, const vial_val_t* nv, 
     return true;
 }
 
-// Central differences over time(); one-sided at the ends
+// Central differences over time(); one-sided at the ends. A periodic value goes the short way round from each frame to
+// the next, so it may turn by up to half its period between two frames, and by a whole one over the two of a difference
 static bool k_derivative(vial_kctx_t* k, const vial_val_t* x, vial_val_t* out) {
     if (!frames_in(k, x, "derivative")) return false;
     const uint32_t nf = x->dims[0];
     const size_t inner = nf ? vial_val_count(x) / nf : 0;
-    vial_val_t o; if (!vial_k_make(k, VIAL_DT_FLOAT, x->ndim, x->dims, &o)) return false;
+    const circle_t circle = circle_of(k);
+    vial_val_t o; if (!vial_k_make(k, x->dtype == VIAL_DT_FLOAT64 ? VIAL_DT_FLOAT64 : VIAL_DT_FLOAT, x->ndim, x->dims, &o)) return false;
     o.flags = VIAL_VAL_FRAMES;
     const double* t = k->in->times;
     for (uint32_t f = 0; f < nf; ++f) {
         const uint32_t a = f > 0 ? f - 1 : 0, b = f + 1 < nf ? f + 1 : f;
         for (size_t e = 0; e < inner; ++e) {
-            const size_t ia = (size_t)a * inner + e, ib = (size_t)b * inner + e;
-            if (a == b || vial_val_is_missing(x, ia) || vial_val_is_missing(x, ib) || t[b] == t[a]) { vial_val_set_missing(&o, f * inner + e, k->alloc); continue; }
-            ((float*)o.data)[f * inner + e] = (float)((num_at(x, ib) - num_at(x, ia)) / (t[b] - t[a]));
+            const size_t ia = (size_t)a * inner + e, ib = (size_t)b * inner + e, im = (size_t)f * inner + e;
+            if (a == b || vial_val_is_missing(x, ia) || vial_val_is_missing(x, ib) || t[b] == t[a]) { vial_val_set_missing(&o, im, k->alloc); continue; }
+            double d = num_at(x, ib) - num_at(x, ia);
+            if (circle.width > 0.0) {
+                d = vial_val_is_missing(x, im) ? circle_short_way(circle, d) :
+                    circle_short_way(circle, num_at(x, im) - num_at(x, ia)) + circle_short_way(circle, num_at(x, ib) - num_at(x, im));
+            }
+            series_set(&o, im, d / (t[b] - t[a]));
         }
     }
     *out = o;

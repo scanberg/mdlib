@@ -593,7 +593,7 @@ static T infer_matmul(infer_t* x, vial_node_id id, const T* a, const T* b) {
     }
     T la = aa, lb = bb;
     la.ndim -= 2; lb.ndim -= 2;
-    T t = scalar(promote(a, b));
+    T t = scalar(VIAL_DT_FLOAT);     // whatever it takes: linear algebra is in 32 bits
     if (!broadcast(&la, &lb, &t)) {
         diag(x, "E0301", id, "`%s` and `%s` do not broadcast", tstr(a), tstr(b));
         return err();

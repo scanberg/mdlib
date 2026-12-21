@@ -695,12 +695,12 @@ static T call_over_frames(infer_t* x, vial_node_id call, md_str_t name, const ch
         t.stage = VIAL_STAGE_TRAJECTORY;
         t.flags |= VIAL_TYPE_PER_FRAME;
         t.pass = vx_pass(&v);
+        if (t.dtype != VIAL_DT_FLOAT64) t.dtype = VIAL_DT_FLOAT;    // the mean of ints is a float
         if (!smooth) {
             md_unit_t ps_unit;
             vial_unit_name(MD_STR_LIT("ps"), &ps_unit);
             if (v.unit_kind == VIAL_UNIT_KNOWN) t.unit = md_unit_div(v.unit, ps_unit);
             t.flags &= ~VIAL_TYPE_PERIODIC;
-            if (t.dtype != VIAL_DT_FLOAT64) t.dtype = VIAL_DT_FLOAT;
         }
         return t;
     }

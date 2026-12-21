@@ -44,6 +44,13 @@ static double value_at(const vial_val_t* v, size_t i) {
     }
 }
 
+// What reads a value goes by the type it was given, so a value of another dtype than its type's is a wrong one: NULL
+static const vial_val_t* of_its_type(const vial_ir_t* ir, vial_ssa_t id, const vial_val_t* v) {
+    if (!v || v->dtype == ir->values[id].type.dtype) return v;
+    printf("  the type has dtype %d and the value %d\n", (int)ir->values[id].type.dtype, (int)v->dtype);
+    return NULL;
+}
+
 // The value the script binds to x, evaluated on its own
 static const vial_val_t* evaluate_x(vial_interp_t* in, const char* script, md_allocator_i* alloc) {
     md_vial_program_t* prog = md_vial_compile(md_str_from_cstr(script), NULL, alloc);
@@ -52,7 +59,7 @@ static const vial_val_t* evaluate_x(vial_interp_t* in, const char* script, md_al
     const vial_ir_t* ir = md_vial__run_ir(prog);
     if (ir && vial_interp_init(in, ir, NULL, NULL, alloc) && vial_interp_static(in)) {
         for (size_t i = 0; i < md_array_size(ir->outputs); ++i) {
-            if (md_str_eq_cstr(ir->outputs[i].name, "x")) return vial_interp_value(in, ir->outputs[i].value);
+            if (md_str_eq_cstr(ir->outputs[i].name, "x")) return of_its_type(ir, ir->outputs[i].value, vial_interp_value(in, ir->outputs[i].value));
         }
     }
     for (size_t i = 0; i < num_diags; ++i) printf("  %.5s %.*s\n", diags[i].code, (int)diags[i].message.len, diags[i].message.ptr);
@@ -99,6 +106,63 @@ UTEST(vial_values, numpy) {
         }
         md_arena_allocator_destroy(alloc);
     }
+}
+
+// The same with its floats in 64 bits: time() is, and stays so beside a bare number. What works in 32 bits must say so
+UTEST(vial_values, numpy_in_64_bits) {
+    const md_system_t* sys = vial_test_system('P');
+    const md_system_state_t* st = vial_test_state('P');
+    ASSERT_TRUE(sys && st);
+    char prelude[4096];
+    size_t len = (size_t)snprintf(prelude, sizeof(prelude), "o = time() / 1 ps\n");
+    for (const char* p = vial_values_prelude; *p;) {
+        const size_t digits = strspn(p, "0123456789.");
+        const bool is_float = digits && memchr(p, '.', digits);
+        const int n = (int)MD_MAX(digits, 1);
+        const bool negative = is_float && prelude[len - 1] == '-';
+        len -= negative;
+        len += (size_t)snprintf(prelude + len, sizeof(prelude) - len, is_float ? (negative ? "(o - %.*s)" : "(o + %.*s)") : "%.*s", n, p);
+        ASSERT_LT(len, sizeof(prelude));
+        p += n;
+    }
+
+    const vial_frame_t frame = {.xyz = (const float*)st->xyz, .num_atoms = st->num_atoms, .cell = st->unitcell};     // at time 0
+    size_t tested = 0, unpublished = 0, in_64_bits = 0;
+    char script[8192];
+    for (size_t i = 0; i < MD_COUNTOF(vial_value_cases); ++i) {
+        const vial_value_case_t* c = &vial_value_cases[i];
+        md_allocator_i* alloc = md_arena_allocator_create(md_get_heap_allocator(), MD_MEGABYTES(1));
+        snprintf(script, sizeof(script), "%s%s", prelude, c->script);
+        md_vial_program_t* prog = md_vial_compile(md_str_from_cstr(script), &(md_vial_compile_desc_t){.sys = sys}, alloc);
+        const md_vial_diagnostic_t* diags;
+        if (md_vial_diagnostics(prog, &diags) == 1 && !strncmp(diags[0].code, "W0401", 5)) {    // a length that changes per frame is not published
+            unpublished += 1;
+            md_vial_program_free(prog);
+            md_arena_allocator_destroy(alloc);
+            continue;
+        }
+        const vial_ir_t* ir = md_vial__run_ir(prog);
+        vial_sys_t vsys;
+        vial_sys_init(&vsys, sys, alloc);
+        vial_interp_t in = {0};
+        bool ok = ir && vial_interp_init(&in, ir, &vsys, sys, alloc) && vial_interp_static(&in) && vial_interp_frame(&in, &frame);
+        EXPECT_TRUE(ok);
+        for (size_t k = 0; ok && k < md_array_size(ir->outputs); ++k) {
+            if (!md_str_eq_cstr(ir->outputs[k].name, "x")) continue;
+            const vial_val_t* v = of_its_type(ir, ir->outputs[k].value, vial_interp_value(&in, ir->outputs[k].value));
+            ok = v && matches(v, c);
+            EXPECT_TRUE(ok);
+            tested += 1;
+            in_64_bits += v && v->dtype == VIAL_DT_FLOAT64;
+        }
+        if (!ok) printf("  %s", c->script);
+        vial_interp_free(&in);
+        md_vial_program_free(prog);
+        md_arena_allocator_destroy(alloc);
+    }
+    EXPECT_EQ(MD_COUNTOF(vial_value_cases), tested + unpublished);
+    EXPECT_LT(unpublished, 5u);
+    EXPECT_GT(in_64_bits, 50u);
 }
 
 // ### MISSING VALUES ###
@@ -344,7 +408,12 @@ UTEST(vial_values, reductions_over_frames) {
     frames_end(&r);
 }
 
-// The mean and the spread of angles are those of directions
+// By the shorter way round, in degrees
+static double turn(double from, double to) {
+    return remainder(to - from, 360.0);
+}
+
+// The mean and the spread of angles are those of directions, and a change of one goes the shorter way round
 UTEST(vial_values, angles_over_frames) {
     const md_system_t* sys = vial_test_system('P');
     const size_t F = (size_t)vial_test_run('P');
@@ -358,7 +427,12 @@ UTEST(vial_values, angles_over_frames) {
         "sd   = std(om, axis='frame')\n"
         "va   = var(om, axis='frame')\n"
         "mpsi = mean(psi)\n"
-        "spsi = std(psi)\n", sys));
+        "spsi = std(psi)\n"
+        "t    = time()\n"
+        "sm   = smooth(om, 5)\n"
+        "dt   = derivative(om)\n"
+        "gap  = missing_where(frame() == 4, om)\n"
+        "dgap = derivative(gap)\n", sys));
     const double* om = published(&r, "om", F);
     const double* psi = published(&r, "psi", 8 * F);
     const double* mpsi = published(&r, "mpsi", F);
@@ -386,7 +460,79 @@ UTEST(vial_values, angles_over_frames) {
         EXPECT_NEAR(atan2(s, c) / rad, mpsi[f], 1.0e-3);
         EXPECT_NEAR(sqrt(-2.0 * log(sqrt(s * s + c * c))) / rad, spsi[f], 1.0e-3);
     }
+
+    const double* t = published(&r, "t", F);
+    const double* sm = published(&r, "sm", F);
+    const double* dt = published(&r, "dt", F);
+    const double* dgap = published(&r, "dgap", F);
+    ASSERT_TRUE(t && sm && dt && dgap);
+    size_t crossings = 0;
+    for (size_t f = 0; f < F; ++f) {
+        const size_t w = MD_MIN(MD_MIN(f, F - 1 - f), 2);
+        s = c = 0.0;
+        for (size_t g = f - w; g <= f + w; ++g) {
+            s += sin(om[g] * rad);
+            c += cos(om[g] * rad);
+        }
+        EXPECT_NEAR(0.0, turn(atan2(s, c) / rad, sm[f]), 1.0e-3);
+        EXPECT_TRUE(-180.0 < sm[f] && sm[f] <= 180.0);
+        EXPECT_GT(fabs(sm[f]), 120.0);
+
+        const size_t a = f ? f - 1 : 0, b = f + 1 < F ? f + 1 : f;
+        crossings += fabs(om[b] - om[a]) > 180.0;
+        EXPECT_NEAR((turn(om[a], om[f]) + turn(om[f], om[b])) / (t[b] - t[a]), dt[f], 1.0e-3);
+    }
+    EXPECT_GT(crossings, 0u);
+    // Without the frame between them, straight from the one before to the one after
+    EXPECT_NEAR(turn(om[3], om[5]) / (t[5] - t[3]), dgap[4], 1.0e-3);
     frames_end(&r);
+}
+
+// Angles that point in opposite directions have no mean direction, nor a spread
+UTEST(vial_values, opposite_angles) {
+    static const char* prelude =
+        "def turned(p):\n"
+        "    return dihedral([1.0, 0.0, 0.0], [0.0, 0.0, 0.0], [0.0, 0.0, 1.0], p)\n"
+        "a = turned([1.0, 0.0, 1.0])\n"        // 0
+        "b = turned([-1.0, 0.0, 1.0])\n"       // 180
+        "c = turned([0.6, 0.8, 1.0])\n"        // 53.13, either way
+        "d = turned([-0.6, -0.8, 1.0])\n";     // and its opposite
+    static const struct { const char* script; double value; } cases[] = {
+        {"x = a\n",                     0.0},
+        {"x = b\n",                     180.0},
+        {"x = mean([a, b])\n",          MISSING},
+        {"x = std([a, b])\n",           MISSING},
+        {"x = var([a, b])\n",           MISSING},
+        {"x = mean([c, d])\n",          MISSING},
+        {"x = mean([a, a, b])\n",       0.0},
+        {"x = mean([a, b, b])\n",       180.0},
+        {"x = std([a, a])\n",           0.0},
+        {"x = abs(mean([a, c]))\n",     26.565051},
+    };
+    char script[1024];
+    for (size_t i = 0; i < MD_COUNTOF(cases); ++i) {
+        md_allocator_i* alloc = md_arena_allocator_create(md_get_heap_allocator(), MD_MEGABYTES(1));
+        snprintf(script, sizeof(script), "%s%s", prelude, cases[i].script);
+        vial_interp_t in = {0};
+        const vial_val_t* v = evaluate_x(&in, script, alloc);
+        const bool missing = cases[i].value == MISSING;
+        const bool ok = v && vial_val_count(v) == 1 && vial_val_is_missing(v, 0) == missing && (missing || fabs(value_at(v, 0) - cases[i].value) < 1.0e-4);
+        EXPECT_TRUE(ok);
+        if (!ok) {
+            char buf[64] = "nothing";
+            if (v) vial_val_print(buf, sizeof(buf), v, 1);
+            printf("  %s  gives %s\n", cases[i].script, buf);
+        }
+        md_arena_allocator_destroy(alloc);
+    }
+
+    // As the summary of a population does
+    float mean[2], var[2], ext[4];
+    const vial_summary_t sum = {.mean = mean, .var = var, .ext = ext, .period_beg = -180.0f, .period_end = 180.0f};
+    vial_summarize(&sum, 0, (const float[]){0.0f, -180.0f}, 2);
+    vial_summarize(&sum, 1, (const float[]){170.0f, -170.0f}, 2);
+    EXPECT_TRUE(isnan(mean[0]));
+    EXPECT_NEAR(-180.0f, mean[1], 1.0e-3f);
 }
 
 // What keeps the frames: from the frames around each, or from those before it
@@ -410,6 +556,11 @@ UTEST(vial_values, series) {
         "top  = cumulative(d, op='max')\n"
         "bot  = cumulative(d, op='min')\n"
         "ew   = ema(d, 0.25)\n"
+        "n    = sum(dd < 7.0)\n"       // ints
+        "smn  = smooth(n, 3)\n"
+        "dtn  = derivative(n)\n"
+        "smt  = smooth(t, 3)\n"        // and 64 bits
+        "dtt  = derivative(t)\n"
         "p3   = filled(previous(d, 3), -1.0)\n", sys));
     const double* d = published(&r, "d", F);
     const double* dd = published(&r, "dd", 3 * F);
@@ -453,6 +604,24 @@ UTEST(vial_values, series) {
         EXPECT_TRUE(is_near(e, ew[f]));
         EXPECT_TRUE(is_near(f < 3 ? -1.0 : d[f - 3], p3[f]));
     }
+
+    const double* n = published(&r, "n", F);
+    const double* smn = published(&r, "smn", F);
+    const double* dtn = published(&r, "dtn", F);
+    const double* smt = published(&r, "smt", F);
+    const double* dtt = published(&r, "dtt", F);
+    ASSERT_TRUE(n && smn && dtn && smt && dtt);
+    size_t changes = 0;
+    for (size_t f = 0; f < F; ++f) {
+        const size_t a = f ? f - 1 : 0, b = f + 1 < F ? f + 1 : f;
+        const bool end = a == f || b == f;
+        EXPECT_TRUE(is_near(end ? n[f] : (n[a] + n[f] + n[b]) / 3.0, smn[f]));
+        EXPECT_TRUE(is_near((n[b] - n[a]) / (t[b] - t[a]), dtn[f]));
+        EXPECT_TRUE(is_near(end ? t[f] : (t[a] + t[f] + t[b]) / 3.0, smt[f]));
+        EXPECT_TRUE(is_near(1.0, dtt[f]));
+        changes += n[a] != n[b];
+    }
+    EXPECT_GT(changes, 0u);
 
     // Autocorrelation, of an array the sum over its elements, each about its own mean
     const double* ac = published(&r, "ac", 13);
@@ -516,7 +685,7 @@ static const vial_val_t* bound(on_system_t* r, const char* name, size_t count) {
     const vial_ir_t* ir = md_vial__run_ir(r->prog);
     for (size_t i = 0; i < md_array_size(ir->outputs); ++i) {
         if (!md_str_eq_cstr(ir->outputs[i].name, name)) continue;
-        const vial_val_t* v = vial_interp_value(&r->in, ir->outputs[i].value);
+        const vial_val_t* v = of_its_type(ir, ir->outputs[i].value, vial_interp_value(&r->in, ir->outputs[i].value));
         if (v && vial_val_count(v) == count) return v;
         printf("  %s: %zu elements, not %zu\n", name, v ? vial_val_count(v) : 0, count);
         return NULL;

@@ -186,6 +186,10 @@ typedef struct vial_summary_t {
     float   period_beg, period_end;
 } vial_summary_t;
 
+// The length of the mean vector of directions below which they cancel and have no mean: 0 and 180 degrees do to the
+// rounding of their sines, and two opposite angles in 32 bits to that of the angles
+#define VIAL_CIRCLE_CANCELS 1.0e-6
+
 // Summarizes the n values of frame f into s
 void vial_summarize(const vial_summary_t* s, int64_t f, const float* row, uint32_t n);
 

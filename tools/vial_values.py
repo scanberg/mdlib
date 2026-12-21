@@ -216,6 +216,8 @@ dot(P, [1.0, -2.0, 0.5])
 cross([1.0, 0.0, 0.0], [0.0, 1.0, 0.0])
 cross(P, P[::-1])
 cross(P, [1.0, -2.0, 0.5])
+dot(n, n)
+cross([1, 2, 3], [3, 4, 5])
 norm(v)
 norm(P)
 norm(P, axis=0)
@@ -230,6 +232,8 @@ P @ A
 A @ [1.0, 2.0, -1.0]
 [1.0, 2.0, -1.0] @ B
 v @ w
+n @ n
+[[1, 2], [3, 4]] @ [1, 1]
 trace(A)
 trace(B)
 det(A)
@@ -265,7 +269,8 @@ SHIMS = dict(
     float=lambda x: np.asarray(x, np.float64), int=lambda x: np.trunc(x).astype(np.int32), unitless=lambda x: x,
     diff=lambda a, axis=0: np.diff(a, axis=axis),           # over the first dimension, not the last
     cumsum=lambda a, axis=0: np.cumsum(a, axis=axis),
-    dot=lambda u, v: np.sum(np.multiply(u, v), axis=-1),    # NumPy's vecdot
+    dot=lambda u, v: np.sum(np.multiply(u, v), axis=-1, dtype=float),   # NumPy's vecdot, and a float of ints as `@` is
+    cross=lambda u, v: np.cross(u, v).astype(float), __matmul=lambda a, b: np.matmul(a, b).astype(float),
     norm=lambda v, axis=-1: np.linalg.norm(v, axis=axis),
     normalize=lambda v: v / np.linalg.norm(v, axis=-1, keepdims=True),
     argsort=lambda a, axis=-1: np.argsort(a, axis=axis, kind="stable"),
@@ -274,7 +279,7 @@ SHIMS = dict(
     trace=np.trace, det=np.linalg.det, inv=np.linalg.inv, solve=np.linalg.solve, eigh=np.linalg.eigh, pi=np.pi,
 )
 SAME = "abs floor ceil round clip sqrt exp log log10 where sum mean std var prod median percentile any all argmin argmax " \
-       "sort zeros ones full zeros_like ones_like linspace eye reshape cross".split()
+       "sort zeros ones full zeros_like ones_like linspace eye reshape".split()
 
 
 def array(x):
@@ -292,6 +297,9 @@ def literal(node):
         def visit_ListComp(self, n):
             self.generic_visit(n)
             return ast.Call(ast.Name("__array", ast.Load()), [n], [])
+        def visit_BinOp(self, n):
+            self.generic_visit(n)
+            return ast.Call(ast.Name("__matmul", ast.Load()), [n.left, n.right], []) if isinstance(n.op, ast.MatMult) else n
         def visit_BoolOp(self, n):
             self.generic_visit(n)
             f = "__and" if isinstance(n.op, ast.And) else "__or"

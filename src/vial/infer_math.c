@@ -492,7 +492,7 @@ static T call_math(infer_t* x, vial_node_id call, md_str_t name, const char* fna
         }
         T t;
         if (!broadcast_all(x, call, a, 2, &t)) return err();
-        t.dtype = vx_promote(&u, &v);
+        t.dtype = VIAL_DT_FLOAT;    // of ints too, and of time(): linear algebra is in 32 bits
         if (!cross) t.ndim -= 1;
         // Units multiply
         if (u.unit_kind == VIAL_UNIT_UNKNOWN || v.unit_kind == VIAL_UNIT_UNKNOWN) t.unit_kind = VIAL_UNIT_UNKNOWN;
@@ -511,7 +511,7 @@ static T call_math(infer_t* x, vial_node_id call, md_str_t name, const char* fna
             return err();
         }
         T t = v;
-        if (!is_float(t.dtype)) t.dtype = VIAL_DT_FLOAT;
+        t.dtype = VIAL_DT_FLOAT;
         t.flags &= ~VIAL_TYPE_PERIODIC;
         if (normalize) { no_unit(&t); return t; }
         int64_t axis = -1;
@@ -1010,7 +1010,7 @@ static T call_linalg(infer_t* x, vial_node_id call, md_str_t name, const char* f
         const T m = type_of(x, a);
         if (!square(x, call, fname, &m)) return err();
         T t = m;
-        if (!is_float(t.dtype)) t.dtype = VIAL_DT_FLOAT;
+        t.dtype = VIAL_DT_FLOAT;
         t.flags &= ~VIAL_TYPE_PERIODIC;
         if (md_str_eq(name, MD_STR_LIT("trace"))) { t.ndim -= 2; return t; }
         if (md_str_eq(name, MD_STR_LIT("det"))) {
@@ -1043,7 +1043,7 @@ static T call_linalg(infer_t* x, vial_node_id call, md_str_t name, const char* f
         const T m = type_of(x, a[0]), b = type_of(x, a[1]);
         if (!square(x, call, fname, &m)) return err();
         T t = b;
-        if (!is_float(t.dtype)) t.dtype = VIAL_DT_FLOAT;
+        t.dtype = VIAL_DT_FLOAT;
         if (has_unit(&m) || has_unit(&b)) {
             set_unit(&t, md_unit_div(b.unit_kind == VIAL_UNIT_KNOWN ? b.unit : md_unit_none(), m.unit_kind == VIAL_UNIT_KNOWN ? m.unit : md_unit_none()));
         }
