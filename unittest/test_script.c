@@ -1323,6 +1323,51 @@ UTEST_F(script, selection_big) {
     md_arena_allocator_destroy(alloc);
 }
 
+// polymer(), protein(): a strand is one set over a break of its chain, though each of its segments is a part. Chain A of
+// tubulin (4EB6) misses residues 39 to 45, so its strand is two parts and chain B's the third.
+UTEST_F(script, polymer_over_a_break) {
+    md_allocator_i* alloc = md_vm_arena_create(MD_GIGABYTES(1));
+    md_system_t sys = {.alloc = alloc};
+    md_system_state_t state = {.alloc = alloc};
+    ASSERT_TRUE(md_pdb_system_init_from_file(&sys, &state, MD_STR_LIT(MD_UNITTEST_DATA_DIR "/tubulin-A-B.pdb"), NULL));
+    ASSERT_TRUE(md_system_infer(&sys, &state, NULL));
+
+    ASSERT_EQ(2, md_system_strand_count(&sys));
+    ASSERT_EQ(0, md_system_part_strand(&sys, 0));
+    ASSERT_EQ(0, md_system_part_strand(&sys, 1));
+    ASSERT_EQ(1, md_system_part_strand(&sys, 2));
+    const md_urange_t seg[3] = {md_system_part_atom_range(&sys, 0), md_system_part_atom_range(&sys, 1), md_system_part_atom_range(&sys, 2)};
+    const md_urange_t strand[2] = {{seg[0].beg, seg[1].end}, seg[2]};
+
+    static const char* all[] = {"polymer()", "protein()"};
+    static const char* by_pos[][2] = {{"polymer(1)", "polymer(2)"}, {"protein(1)", "protein(2)"}};
+    for (size_t k = 0; k < MD_COUNTOF(all); ++k) {
+        data_t data = {0};
+        ASSERT_TRUE(eval_expression(&data, md_str_from_cstr(all[k]), &sys, alloc));
+        ASSERT_EQ(TYPE_ATOMSET, data.type.base_type);
+        ASSERT_EQ(2, type_info_array_len(data.type));
+        for (size_t i = 0; i < 2; ++i) {
+            const size_t size = strand[i].end - strand[i].beg;
+            const md_bitset_t set = ((const md_bitset_t*)data.ptr)[i];
+            EXPECT_EQ(size, md_bitset_count(set));
+            EXPECT_EQ(size, md_bitset_count_range(set, strand[i].beg, strand[i].end));
+
+            md_bitset_t one = {0};
+            ASSERT_TRUE(eval_selection(&one, md_str_from_cstr(by_pos[k][i]), &sys, alloc));
+            EXPECT_TRUE(md_bitset_equal(set, one));
+        }
+    }
+
+    // Within a context: the strand of a chain, whole, from an atom of either segment. part() has the segments
+    md_bitset_t bf = {0};
+    ASSERT_TRUE(eval_selection(&bf, MD_STR_LIT("polymer(1) in chain(\"A\")"), &sys, alloc));
+    EXPECT_EQ((size_t)(strand[0].end - strand[0].beg), md_bitset_count(bf));
+    ASSERT_TRUE(eval_selection(&bf, MD_STR_LIT("part(2)"), &sys, alloc));
+    EXPECT_EQ((size_t)(seg[1].end - seg[1].beg), md_bitset_count(bf));
+
+    md_vm_arena_destroy(alloc);
+}
+
 // ================================================================================================
 // within() with a search radius that reaches or exceeds the periodic cell.
 //
