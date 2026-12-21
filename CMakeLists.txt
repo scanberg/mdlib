@@ -120,8 +120,6 @@ set(MD_CORE_FILES
   src/core/md_platform.h
   src/core/md_reader.c
   src/core/md_reader.h
-  src/core/md_ring_allocator.c
-  src/core/md_ring_allocator.h
   src/core/md_simd.h
   src/core/md_sort.c
   src/core/md_sort.h

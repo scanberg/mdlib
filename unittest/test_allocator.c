@@ -4,7 +4,6 @@
 #include <core/md_allocator.h>
 #include <core/md_array.h>
 #include <core/md_arena_allocator.h>
-#include <core/md_ring_allocator.h>
 #include <core/md_os.h>
 
 #define COMMON_ALLOCATOR_TEST_BODY \
@@ -32,9 +31,6 @@
         EXPECT_EQ((uint64_t)mem % expected_alignment, 0ULL); \
         md_free(alloc, mem, size[i]); \
     }
-
-// Common buffer for allocators to use
-static char buf[MD_KILOBYTES(16)];
 
 // COMMON TESTS
 UTEST(allocator, default) {
@@ -73,11 +69,6 @@ UTEST(allocator, arena) {
     md_allocator_i* alloc = md_arena_allocator_create(md_get_heap_allocator(), MD_ARENA_ALLOCATOR_DEFAULT_PAGE_SIZE);
     COMMON_ALLOCATOR_TEST_BODY
     md_arena_allocator_destroy(alloc);
-}
-
-UTEST(allocator, ring_generic) {
-    md_allocator_i* alloc = md_ring_allocator_create(buf, sizeof(buf));
-    COMMON_ALLOCATOR_TEST_BODY
 }
 
 UTEST(allocator, arena_extended) {
@@ -293,23 +284,6 @@ UTEST(allocator, vm_arena_generic) {
     ASSERT_TRUE(alloc);
     COMMON_ALLOCATOR_TEST_BODY
     md_vm_arena_destroy(alloc);
-}
-
-UTEST(allocator, ring) {
-    md_allocator_i* ring = md_ring_allocator_create(buf, sizeof(buf));
-
-    for (uint32_t i = 0; i < 100000; ++i) {
-        uint32_t size = i % 20 + 1;
-        md_ring_allocator_push(ring, size);
-    }
-
-    for (uint32_t i = 0; i < 500; ++i) {
-        md_ring_allocator_pop(ring, sizeof(uint64_t));
-    }
-
-    for (uint32_t i = 0; i < 1000; ++i) {
-        md_ring_allocator_push_aligned(ring, sizeof(uint64_t), 32);
-    }
 }
 
 UTEST(allocator, temp) {
