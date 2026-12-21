@@ -898,7 +898,10 @@ md_gpu_sampler_t md_gpu_sampler(md_gpu_device_t device, const md_gpu_sampler_des
    addresses layers. A zero extent component means "to the end along that
    axis", so a zero-initialised region (or NULL) is the whole of mip 0. Buffer
    data is tightly packed, md_gpu_format_texel_size() bytes per texel; byte
-   counts are derived from the region and checked against the allocation. */
+   counts are derived from the region and checked against the allocation.
+
+   Depth textures are copied on MD_GPU_STREAM_GRAPHICS streams only: Vulkan
+   does not let a queue without graphics touch a depth aspect. */
 
 typedef struct md_gpu_tex_region_t {
     uint32_t offset[3];
