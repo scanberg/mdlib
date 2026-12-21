@@ -1854,8 +1854,8 @@ static bool named_set_of(md_vial_named_set_t* ns, md_str_t name, const vial_val_
     const uint32_t total = s->offset[count];
     memset(ns, 0, sizeof(*ns));
     ns->name = name;
-    ns->atoms = s->idx + s->offset[0];
     ns->num_atoms = total - s->offset[0];
+    ns->atoms = ns->num_atoms ? s->idx + s->offset[0] : NULL;     // empty sets have no idx
     if (copy) {
         uint32_t* at = md_alloc(arena, (ns->num_atoms ? ns->num_atoms : 1) * sizeof(uint32_t));
         if (ns->num_atoms) memcpy(at, ns->atoms, ns->num_atoms * sizeof(uint32_t));
