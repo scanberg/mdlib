@@ -255,9 +255,17 @@ def base_name(name):
 
 
 def normalise_member_type(base):
-    """Map Slang's generated matrix-storage wrapper onto a modelled type."""
+    """Map a type as Slang spells it in a struct onto a modelled type: its matrix
+    storage wrapper, and the packed vectors of MSL.
+
+    Slang 2026.24.2 declares the vectors of these structs packed_* (2026.8.1 did
+    not), which lay out as in SPIR-V. The C mirror still aligns them (md_gpu.h), so they are held
+    to the same rule: where the aligned offsets agree with SPIR-V, the packed ones
+    do as well."""
     if base.startswith('_MatrixStorage_float4x4'):
         return '_MatrixStorage_float4x4'
+    if base.startswith('packed_'):
+        return base[len('packed_'):]
     return base
 
 
