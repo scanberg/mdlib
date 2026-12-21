@@ -422,7 +422,7 @@ if (MD_ENABLE_GPU)
   list(APPEND MD_CORE_FILES src/core/md_gpu_pieces.c)
 
   include(cmake/ResolveSlang.cmake)
-  resolve_slang(VERSION 2026.8.1)
+  resolve_slang(VERSION 2026.24.2)
   message(STATUS "mdlib: GPU backend = ${MD_GPU_BACKEND}")
   if (MD_GPU_BACKEND STREQUAL "VULKAN")
     list(APPEND MD_DEFINES MD_GPU_BACKEND_VULKAN=1)

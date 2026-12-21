@@ -47,18 +47,17 @@
 #   pd.vertex   = md_shader_spheres_vs_main_shader();
 #   pd.fragment = md_shader_spheres_fs_main_shader();
 #
-# Each entry point is built by a single command, tools/md_gpu_build_shader.py:
-# one slangc run for SPIR-V (and MSL on Metal), the argument-struct check, the
-# SPIR-V post-pass, the descriptor, and the binary embedded as C. Nothing else
-# in the target waits on that command, so every generator can run all of them
-# in parallel -- MSBuild included, since CMake 3.27 (policy CMP0147).
+# The entry points of a file are built in batches of up to MD_GPU_SHADER_BATCH_SIZE,
+# each by a single command, tools/md_gpu_build_shader.py: Slang to SPIR-V (and MSL
+# on Metal), the argument-struct check, the SPIR-V post-pass, the descriptors, and
+# the binaries embedded as C. Nothing else in the target waits on that command, so
+# every generator can run all of them in parallel -- MSBuild included, since CMake
+# 3.27 (policy CMP0147).
 #
-# A file with several entry points is parsed and checked once: a first command
-# precompiles it to a Slang module, and each entry point is compiled from that.
-# MSBuild does not order the commands of a project by their inputs and outputs,
-# so for Visual Studio the modules are a project of their own, <target>_slang_modules,
-# which the target depends on. Not with MD_GPU_SHADER_DEBUG_INFO, where the line
-# numbers are to be those of the file itself.
+# A batch is compiled in one process, by the library that comes with slangc: starting
+# slangc and parsing the file for every entry point takes longer than compiling most
+# of them. Where Python cannot load that library the script runs slangc, with the
+# same result.
 
 include_guard(GLOBAL)
 
@@ -152,6 +151,10 @@ if (MD_GPU_SHADER_DEBUG_INFO)
     message(STATUS "md_gpu: shaders compiled with debug information (MD_GPU_SHADER_DEBUG_INFO)")
 endif()
 
+# Entry points compiled by one command. More of them share the start-up of the compiler, fewer spread better over the
+# cores. An edit rebuilds the same either way, as every entry point of a file depends on the whole file.
+set(MD_GPU_SHADER_BATCH_SIZE 12)
+
 function(compile_gpu_shaders OUT_HEADER)
     set(oneValueArgs TARGET NAMESPACE SOURCE)
     set(multiValueArgs ENTRIES VERTEX FRAGMENT DEPENDS)
@@ -209,37 +212,24 @@ function(compile_gpu_shaders OUT_HEADER)
         set(USE_METALLIB ON)
     endif()
 
-    # The file as a Slang module, which its entry points are compiled from
-    list(LENGTH ALL_ENTRIES NUM_ENTRIES)
-    set(MODULE_ARGS "")
-    set(MODULE_DEPS "")
-    if (NUM_ENTRIES GREATER 1 AND NOT MD_GPU_SHADER_DEBUG_INFO)
-        set(MODULE ${GEN_DIR}/${STEM}.slang-module)
-        set(MODULE_ARGS --module ${MODULE})
-        add_custom_command(
-            OUTPUT  ${MODULE}
-            COMMAND ${SLANG_EXECUTABLE} ${ABS_SRC} -o ${MODULE}
-            DEPENDS ${ABS_SRC} ${MD_GPU_SHADER_DEPS} ${G2_DEPENDS}
-            DEPENDS_EXPLICIT_ONLY
-            COMMENT "slangc: ${STEM}.slang-module"
-            VERBATIM
-        )
-        if (CMAKE_GENERATOR MATCHES "Visual Studio")
-            # Not a dependency of the entry points' commands, which would add the module's command to this project too:
-            # they depend on the same sources, and this order is that of the projects.
-            set(MODULES_TARGET ${G2_TARGET}_slang_modules)
-            if (NOT TARGET ${MODULES_TARGET})
-                add_custom_target(${MODULES_TARGET})
-                add_dependencies(${G2_TARGET} ${MODULES_TARGET})
-            endif()
-            target_sources(${MODULES_TARGET} PRIVATE ${MODULE})
-        else()
-            set(MODULE_DEPS ${MODULE})
-        endif()
+    set(EMBED_ARGS "")
+    if (NOT USE_METALLIB)
+        set(EMBED_ARGS --embed)
     endif()
+
+    # Dealt out in turn, as the costly entry points of a file tend to be next to each other
+    list(LENGTH ALL_ENTRIES NUM_ENTRIES)
+    math(EXPR NUM_BATCHES "(${NUM_ENTRIES} + ${MD_GPU_SHADER_BATCH_SIZE} - 1) / ${MD_GPU_SHADER_BATCH_SIZE}")
+    math(EXPR LAST_BATCH "${NUM_BATCHES} - 1")
+    foreach(B RANGE ${LAST_BATCH})
+        set(BATCH_${B}_ENTRIES "")      # <entry>:<stage>
+        set(BATCH_${B}_NAMES "")
+        set(BATCH_${B}_OUTPUTS "")
+    endforeach()
 
     set(DECLS "")
     set(DESCS "")
+    set(INDEX 0)
     foreach(ENTRY ${ALL_ENTRIES})
         if (ENTRY IN_LIST G2_ENTRIES)
             set(STAGE compute)
@@ -249,45 +239,25 @@ function(compile_gpu_shaders OUT_HEADER)
             set(STAGE fragment)
         endif()
 
-        # Must match the symbol md_gpu_build_shader.py and bin2c.py define.
+        # Must match the files and the symbol of md_gpu_build_shader.py.
         set(SYMBOL ${G2_NAMESPACE}_${STEM}_${ENTRY})
         set(SPV    ${GEN_DIR}/${STEM}_${ENTRY}.spv)
         set(MSL    ${GEN_DIR}/${STEM}_${ENTRY}.metal)
         set(DESC   ${GEN_DIR}/${STEM}_${ENTRY}_desc.inl)
         set(C_FILE ${GEN_DIR}/${SYMBOL}.c)
 
-        set(BUILD_CMD ${Python3_EXECUTABLE} ${BUILD_SCRIPT}
-            --slangc         ${SLANG_EXECUTABLE}
-            --bindless-space ${MD_GPU_BINDLESS_SPACE}
-            --backend        ${MD_GPU_BACKEND}
-            --stage          ${STAGE}
-            --namespace      ${G2_NAMESPACE}
-            --spv ${SPV} --desc ${DESC}
-            ${MODULE_ARGS}
-            ${MATH_ARGS})
-        # MSL is generated where it is used
-        set(BUILD_OUTPUTS ${SPV} ${DESC})
+        math(EXPR B "${INDEX} % ${NUM_BATCHES}")
+        math(EXPR INDEX "${INDEX} + 1")
+        list(APPEND BATCH_${B}_ENTRIES ${ENTRY}:${STAGE})
+        string(APPEND BATCH_${B}_NAMES " ${ENTRY}")
+        list(APPEND BATCH_${B}_OUTPUTS ${SPV} ${DESC})
         if (MD_GPU_BACKEND STREQUAL "METAL")
-            list(APPEND BUILD_CMD --msl ${MSL})
-            list(APPEND BUILD_OUTPUTS ${MSL})
+            list(APPEND BATCH_${B}_OUTPUTS ${MSL})      # generated where it is used
         endif()
-        set(BUILD_DEPS ${ABS_SRC} ${MODULE_DEPS} ${MD_GPU_SHADER_DEPS} ${G2_DEPENDS} ${SCRIPT_DEPS})
-        # DEPENDS_EXPLICIT_ONLY below: a shader build reads only its sources and
-        # the scripts, never the output of another target. Without it Ninja would
-        # hold every command back until all of the target's dependencies are
-        # built -- for md_unittest, all of mdlib.
 
         if (USE_METALLIB)
             set(AIR      ${GEN_DIR}/${STEM}_${ENTRY}.air)
             set(METALLIB ${GEN_DIR}/${STEM}_${ENTRY}.metallib)
-            add_custom_command(
-                OUTPUT  ${BUILD_OUTPUTS}
-                COMMAND ${BUILD_CMD} ${ABS_SRC} ${ENTRY}
-                DEPENDS ${BUILD_DEPS}
-                DEPENDS_EXPLICIT_ONLY
-                COMMENT "slangc: ${STEM}.slang [${ENTRY}]"
-                VERBATIM
-            )
             add_custom_command(
                 OUTPUT  ${METALLIB} ${C_FILE}
                 COMMAND ${MD_GPU_XCRUN_EXECUTABLE} -sdk macosx metal -c ${METAL_FLAGS} ${MSL} -o ${AIR}
@@ -299,14 +269,7 @@ function(compile_gpu_shaders OUT_HEADER)
                 VERBATIM
             )
         else()
-            add_custom_command(
-                OUTPUT  ${BUILD_OUTPUTS} ${C_FILE}
-                COMMAND ${BUILD_CMD} --embed ${C_FILE} ${ABS_SRC} ${ENTRY}
-                DEPENDS ${BUILD_DEPS}
-                DEPENDS_EXPLICIT_ONLY
-                COMMENT "slangc: ${STEM}.slang [${ENTRY}]"
-                VERBATIM
-            )
+            list(APPEND BATCH_${B}_OUTPUTS ${C_FILE})
         endif()
         target_sources(${G2_TARGET} PRIVATE ${C_FILE} ${DESC})
 
@@ -320,6 +283,30 @@ static inline size_t ${SYMBOL}_size(void) {
 
 ")
         string(APPEND DESCS "#include \"${STEM}_${ENTRY}_desc.inl\"\n")
+    endforeach()
+
+    foreach(B RANGE ${LAST_BATCH})
+        string(STRIP "${BATCH_${B}_NAMES}" NAMES)
+        # DEPENDS_EXPLICIT_ONLY: a shader build reads only its sources and the
+        # scripts, never the output of another target. Without it Ninja would
+        # hold every command back until all of the target's dependencies are
+        # built -- for md_unittest, all of mdlib.
+        add_custom_command(
+            OUTPUT  ${BATCH_${B}_OUTPUTS}
+            COMMAND ${Python3_EXECUTABLE} ${BUILD_SCRIPT}
+                    --slangc         ${SLANG_EXECUTABLE}
+                    --bindless-space ${MD_GPU_BINDLESS_SPACE}
+                    --backend        ${MD_GPU_BACKEND}
+                    --namespace      ${G2_NAMESPACE}
+                    --gen-dir        ${GEN_DIR}
+                    ${EMBED_ARGS}
+                    ${MATH_ARGS}
+                    ${ABS_SRC} ${BATCH_${B}_ENTRIES}
+            DEPENDS ${ABS_SRC} ${MD_GPU_SHADER_DEPS} ${G2_DEPENDS} ${SCRIPT_DEPS}
+            DEPENDS_EXPLICIT_ONLY
+            COMMENT "slang: ${STEM}.slang [${NAMES}]"
+            VERBATIM
+        )
     endforeach()
 
     # The code symbols, then the descriptors built on them. Written at configure
