@@ -274,6 +274,14 @@ uint32_t vial_ir_pairs(vial_ir_t* ir, md_allocator_i* alloc) {
         }
         const uint32_t no = def_op(ir, dist);
         if (no == VIAL_IR_NO_OP || strcmp(builtin_name(ir, &ir->ops[no]), "norm") || ir->ops[no].num_args < 1) continue;
+        // Of the vectors, [n][m][3], and not over another dimension
+        const vial_ssa_t norm_axis = arg_named(ir, &ir->ops[no], "axis");
+        if (norm_axis) {
+            const uint32_t ao = def_op(ir, norm_axis);
+            if (ao == VIAL_IR_NO_OP || ir->ops[ao].kind != VIAL_IR_CONST) continue;
+            const vial_val_t* c = &ir->consts[ir->ops[ao].aux];
+            if (c->dtype != VIAL_DT_INT || c->ndim || !c->data || (*(const int32_t*)c->data != -1 && *(const int32_t*)c->data != 2)) continue;
+        }
         const vial_ir_op_t* nop = &ir->ops[no];
         if (ir->values[dist].type.dtype != VIAL_DT_FLOAT || ir->values[dist].type.ndim != 2) continue;
         const vial_ssa_t disp = ir->args[nop->arg_beg];

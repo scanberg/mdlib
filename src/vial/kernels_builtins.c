@@ -1451,7 +1451,7 @@ static bool k_elementwise(vial_kctx_t* k, const char* name, const vial_val_t* co
     vial_val_t o; if (!vial_k_make(k, odt, nd, dims, &o)) return false;
     for (size_t i = 0; i < n; ++i) {
         double v[4] = {0};
-        bool miss = false;
+        bool missing[4] = {0}, miss = false;
         for (uint32_t q = 0; q < nx; ++q) {
             size_t rem = i, off = 0, s = 1;
             for (int d = nd - 1; d >= 0; --d) {
@@ -1461,12 +1461,15 @@ static bool k_elementwise(vial_kctx_t* k, const char* name, const vial_val_t* co
                 if (dd >= 0) { if (xs[q]->dims[dd] != 1) off += x * s; s *= xs[q]->dims[dd]; }
             }
             v[q] = num_at(xs[q], off);
-            miss = miss || vial_val_is_missing(xs[q], off);
+            missing[q] = vial_val_is_missing(xs[q], off);
+            miss = miss || missing[q];
         }
         double r;
         if (!strcmp(name, "where")) {
-            // Only the chosen side's missing counts
-            r = v[0] != 0.0 ? v[1] : v[2];
+            // Only the chosen side's missing counts, and the condition's
+            const int side = v[0] != 0.0 ? 1 : 2;
+            r = v[side];
+            miss = missing[0] || missing[side];
         } else if (!strcmp(name, "clip")) {
             r = v[0] < v[1] ? v[1] : v[0] > v[2] ? v[2] : v[0];
         } else if (!strcmp(name, "atan2")) {
@@ -1490,20 +1493,31 @@ static bool k_elementwise(vial_kctx_t* k, const char* name, const vial_val_t* co
     return true;
 }
 
-// norm and dot over the last dimension, in float with a fixed order
-static bool k_norm(vial_kctx_t* k, const vial_val_t* a, bool normalize, vial_val_t* out) {
+// The length over a dimension, the last unless axis= says otherwise, or v divided by it (over the last always). In float
+// with a fixed order, as dot below
+static bool k_norm(vial_kctx_t* k, const vial_val_t* a, const vial_val_t* axis, bool normalize, vial_val_t* out) {
     if (!a) return vial_rt_fail(k, "R0103", "a missing argument");
     const vial_val_t x = vial_val_as(a, VIAL_DT_FLOAT, k->alloc);
     if (!x.ndim) return vial_rt_fail(k, "R0103", "norm of a scalar");
-    const uint32_t m = x.dims[x.ndim - 1];
-    const size_t g = m ? vial_val_count(&x) / m : 0;
+    int64_t ax = axis && axis->dtype == VIAL_DT_INT ? *(const int32_t*)axis->data : -1;
+    if (ax < 0) ax += x.ndim;
+    if (ax < 0 || ax >= x.ndim) return vial_rt_fail(k, "R0103", "axis out of range");
+    const uint32_t m = x.dims[ax];
+    uint32_t dims[VIAL_MAX_DIMS];
+    uint8_t nd = 0;
+    size_t outer = 1, inner = 1;
+    for (uint8_t d = 0; d < x.ndim; ++d) {
+        if (d != ax || normalize) dims[nd++] = x.dims[d];
+        if (d < ax) outer *= x.dims[d];
+        if (d > ax) inner *= x.dims[d];
+    }
     vial_val_t o;
-    if (!vial_k_make(k, VIAL_DT_FLOAT, normalize ? x.ndim : x.ndim - 1, x.dims, &o)) return false;
-    if (m == 3 && !normalize && !x.missing) {
+    if (!vial_k_make(k, VIAL_DT_FLOAT, nd, dims, &o)) return false;
+    if (m == 3 && inner == 1 && !normalize && !x.missing) {
         // Lengths of vectors, the commonest: the sum below in the same order, ((0 + a) + b) + c being (a + b) + c
         const float* v = (const float*)x.data;
         float* O = (float*)o.data;
-        for (size_t i = 0; i < g; ++i) {
+        for (size_t i = 0; i < outer; ++i) {
             const float a0 = v[3 * i], a1 = v[3 * i + 1], a2 = v[3 * i + 2];
             O[i] = sqrtf((a0 * a0 + a1 * a1) + a2 * a2);
         }
@@ -1511,24 +1525,25 @@ static bool k_norm(vial_kctx_t* k, const vial_val_t* a, bool normalize, vial_val
         *out = o;
         return true;
     }
-    for (size_t i = 0; i < g; ++i) {
-        const float* v = (const float*)x.data + i * m;
+    for (size_t i = 0; i < outer * inner; ++i) {
+        const size_t beg = (i / inner) * m * inner + i % inner;     // of the vector, its components inner apart
+        const float* v = (const float*)x.data + beg;
         float s = 0.0f;
         bool miss = false;
-        for (uint32_t c = 0; c < m; ++c) s += v[c] * v[c];
-        for (uint32_t c = 0; x.missing && c < m; ++c) miss = miss || vial_val_is_missing(&x, i * m + c);
+        for (uint32_t c = 0; c < m; ++c) s += v[c * inner] * v[c * inner];
+        for (uint32_t c = 0; x.missing && c < m; ++c) miss = miss || vial_val_is_missing(&x, beg + c * inner);
         const float l = sqrtf(s);
         if (normalize) {
             for (uint32_t c = 0; c < m; ++c) {
-                ((float*)o.data)[i * m + c] = v[c] / l;
-                if (miss) vial_val_set_missing(&o, i * m + c, k->alloc);
+                ((float*)o.data)[beg + c] = v[c] / l;
+                if (miss) vial_val_set_missing(&o, beg + c, k->alloc);
             }
         } else {
             ((float*)o.data)[i] = l;
             if (miss) vial_val_set_missing(&o, i, k->alloc);
         }
     }
-    if (!normalize) o.origin = a->origin;
+    if (!normalize && ax == x.ndim - 1) o.origin = a->origin;
     *out = o;
     return true;
 }
@@ -3835,7 +3850,7 @@ bool vial_k_builtin(vial_kctx_t* k, const char* name, const vial_val_t* const* a
     }
     if (IS("mass") || IS("charge") || IS("bfactor") || IS("name") || IS("element") || IS("kind") || IS("type") || IS("hybridization") ||
         IS("aromatic") || IS("metallic") || IS("hydrogens") || IS("formal_charge")) return k_property(k, name, arg(&ba, "s", 0), out);
-    if (IS("norm") || IS("normalize")) return k_norm(k, arg(&ba, "v", 0), IS("normalize"), out);
+    if (IS("norm") || IS("normalize")) return k_norm(k, arg(&ba, "v", 0), IS("norm") ? arg(&ba, "axis", 1) : NULL, IS("normalize"), out);
     if (IS("dot") || IS("cross")) return k_dot_cross(k, arg(&ba, "u", 0), arg(&ba, "v", 1), IS("cross"), out);
     if (IS("sum") || IS("mean") || IS("std") || IS("var") || IS("any") || IS("all") || IS("argmin") || IS("argmax") ||
         IS("prod") || IS("median") || IS("percentile") || ((IS("min") || IS("max")) && !arg(&ba, "b", 1))) {
