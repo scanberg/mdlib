@@ -2,14 +2,16 @@ project(md_benchmark LANGUAGES C)
 
 # bench_rev.h: the mdlib commit the benchmarks are built from ("branch@hash", plus any locally changed files),
 # which each prints in its header, so every result says which source produced it (see bench_version.cmake).
-# A target, so that it runs on every build: at configure time it would go stale on a checkout, a commit or an edit,
-# none of which reconfigures, and a custom command reruns only when its listed DEPENDS change, which git state has
-# none of. The header is rewritten only when the text changes, so an unchanged checkout rebuilds nothing.
-add_custom_target(md_bench_rev
+# It is made on every build, as bench_rev_always, which it is said to output, never exists: at configure time it would go
+# stale on a checkout, a commit or an edit, none of which reconfigures, and git state is nothing a command can DEPEND on.
+# The header is rewritten only when the text changes, so an unchanged checkout rebuilds nothing.
+add_custom_command(OUTPUT bench_rev_always
+    BYPRODUCTS ${CMAKE_CURRENT_BINARY_DIR}/bench_rev.h
     COMMAND ${CMAKE_COMMAND} -DSRC=${CMAKE_CURRENT_SOURCE_DIR}/.. -DOUT=${CMAKE_CURRENT_BINARY_DIR}/bench_rev.h
             -P ${CMAKE_CURRENT_SOURCE_DIR}/bench_version.cmake
-    BYPRODUCTS ${CMAKE_CURRENT_BINARY_DIR}/bench_rev.h
+    COMMENT "bench_rev.h: the revision built from"
     VERBATIM)
+set_source_files_properties(bench_rev_always PROPERTIES SYMBOLIC TRUE)
 
 # Every benchmark is a function of the one executable: md_benchmark <name> [options] (benchmark.c lists them, bench.h is
 # what they are written with). What a build lacks (HDF5, the GPU) a benchmark finds out itself.
@@ -32,6 +34,7 @@ add_executable(md_benchmark
     bench_topo.c
     bench_vial.c
     bench_xtc.c
+    bench_rev_always
 )
 
 get_filename_component(MD_BENCHMARK_DATA_DIR ../test_data ABSOLUTE)
@@ -40,4 +43,3 @@ target_compile_options(md_benchmark PRIVATE ${MD_FLAGS} $<$<CONFIG:Debug>:${MD_F
 target_link_options(md_benchmark PRIVATE ${MD_LINK_FLAGS} $<$<CONFIG:Debug>:${MD_LINK_FLAGS_DEB}> $<$<CONFIG:Release>:${MD_LINK_FLAGS_REL}>)
 target_link_libraries(md_benchmark PRIVATE mdlib $<$<PLATFORM_ID:Windows>:psapi>)
 target_include_directories(md_benchmark PRIVATE ${CMAKE_CURRENT_BINARY_DIR} ../ext/xtc/)
-add_dependencies(md_benchmark md_bench_rev)
