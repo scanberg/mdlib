@@ -252,7 +252,7 @@ bool md_topo_compute_extremum_graph_gto(md_topo_extremum_graph_t* out_graph, md_
 //     |A_s - A_t| <= radius_far[s] + radius_far[t].
 // Every other pair enters only through the tail bounds, which take |D| over whole rows in setup. The GPU sweep's
 // D tiles are made with radius_far + region_margin (a superset of both). For measurements: how far the search
-// reads, beyond what the density's tiles keep (benchmark/bench_dmat_census.c).
+// reads, beyond what the density's tiles keep.
 typedef struct md_topo_gto_reach_t {
     uint32_t num_shells;
     double*  radius_local;       // [num_shells] bohr: the local radius (the rung chosen in setup)

@@ -20,7 +20,6 @@ set(SRC_FILES
     bench_pdb.c
     bench_xyz.c
     bench_str.c
-    bench_util.c
     bench_coords.c
     bench_lammps.c
 )
@@ -78,30 +77,6 @@ if (MD_ENABLE_HDF5 AND MD_ENABLE_GPU)
     target_link_libraries(md_gto_iso_bench PRIVATE mdlib)
     add_dependencies(md_gto_iso_bench md_bench_rev)
     target_include_directories(md_gto_iso_bench PRIVATE ${CMAKE_CURRENT_BINARY_DIR})
-endif()
-
-# What a density matrix kept in memory in 16 x 16 tiles would hold: the patterns of its consumers (the GPU density,
-# ELF/LOL, the certified topology, a D-weighted bound) and the ESP's error with D cut to them (see bench_dmat_census.c).
-# CPU only. Its own executable, which takes options.
-if (MD_ENABLE_HDF5)
-    add_executable(md_dmat_census_bench bench_dmat_census.c)
-    target_compile_definitions(md_dmat_census_bench PRIVATE MD_BENCHMARK_DATA_DIR=\"${CMAKE_CURRENT_SOURCE_DIR}/../test_data\" ${MD_DEFINES})
-    target_compile_options(md_dmat_census_bench PRIVATE ${MD_FLAGS} $<$<CONFIG:Debug>:${MD_FLAGS_DEB}> $<$<CONFIG:Release>:${MD_FLAGS_REL}>)
-    target_link_options(md_dmat_census_bench PRIVATE ${MD_LINK_FLAGS} $<$<CONFIG:Debug>:${MD_LINK_FLAGS_DEB}> $<$<CONFIG:Release>:${MD_LINK_FLAGS_REL}>)
-    target_link_libraries(md_dmat_census_bench PRIVATE mdlib)
-    add_dependencies(md_dmat_census_bench md_bench_rev)
-    target_include_directories(md_dmat_census_bench PRIVATE ${CMAKE_CURRENT_BINARY_DIR})
-
-    # What the cutoff of the one tile representation of the density matrix (md_gto_dmat_t) costs and loses: its
-    # tiles and build time, and rho, ELF and LOL from them against a negligible cutoff (see bench_dmat_cutoff.c).
-    # CPU only.
-    add_executable(md_dmat_cutoff_bench bench_dmat_cutoff.c)
-    target_compile_definitions(md_dmat_cutoff_bench PRIVATE MD_BENCHMARK_DATA_DIR=\"${CMAKE_CURRENT_SOURCE_DIR}/../test_data\" ${MD_DEFINES})
-    target_compile_options(md_dmat_cutoff_bench PRIVATE ${MD_FLAGS} $<$<CONFIG:Debug>:${MD_FLAGS_DEB}> $<$<CONFIG:Release>:${MD_FLAGS_REL}>)
-    target_link_options(md_dmat_cutoff_bench PRIVATE ${MD_LINK_FLAGS} $<$<CONFIG:Debug>:${MD_LINK_FLAGS_DEB}> $<$<CONFIG:Release>:${MD_LINK_FLAGS_REL}>)
-    target_link_libraries(md_dmat_cutoff_bench PRIVATE mdlib)
-    add_dependencies(md_dmat_cutoff_bench md_bench_rev)
-    target_include_directories(md_dmat_cutoff_bench PRIVATE ${CMAKE_CURRENT_BINARY_DIR})
 endif()
 
 # How structure files (PDB, GRO) load over threads: best and median per thread count, the speedup, and a hash of the
