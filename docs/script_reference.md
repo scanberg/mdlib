@@ -646,10 +646,10 @@ d = distance_pair(fragment("carboxylate"), fragment("ammonium"));   # salt bridg
 
 ### Selectors: by kind
 
-These return a `atomset[]` with one selection per [part](#part) of the kind: a strand of a polymer (with its caps and
-the modified residues bonded into it), a water. [`lipid`](#lipid) is one per lipid molecule, [`glycan`](#glycan) one per
-glycan tree. Within a context, the parts with an atom in it, whole. By position (`protein(2)`) the parts of the kind are
-counted as [`part`](#part) counts them, within a context those with an atom in it, each cut to it. Use them as the
+These return a `atomset[]` with one selection per strand of a polymer (with its caps and the modified residues bonded
+into it, whole over a gap, where each segment is a [part](#part) of its own) or per water. [`lipid`](#lipid) is one per lipid molecule, [`glycan`](#glycan) one per
+glycan tree. Within a context, those with an atom in it, whole. By position (`protein(2)`) the strands of the kind are
+counted in the order of their residues, within a context those with an atom in it, each cut to it. Use them as the
 right-hand side of `in`, or pass them where an atomset is accepted (an array of atomsets is then merged into one
 selection; [`rmsd`](#rmsd), [`plane`](#plane) and [`pucker`](#pucker) are the exceptions and give one value per
 selection). One selection per residue is [`residue`](#residue) of them: `residue(protein())`.
@@ -708,7 +708,7 @@ is no strand. For the nucleotides one by one, see [`nucleotide`](#nucleotide).
 
 ```mdscript
 dna = nucleic();
-strands = count(nucleic(), "part");                 # the strands of a duplex
+segments = count(nucleic(), "part");                # 2 for a duplex without gaps: a gap splits a strand in two parts
 ```
 
 ### water
@@ -923,10 +923,11 @@ its own. Where the system comes with a topology (a GROMACS `.tpr`, or a `.top` b
 molecules of the topology, as GROMACS has them, each of its molecule type: the two strands of a DNA duplex which
 martinize-dna writes as one molecule type are one molecule of two strands.
 
-A **part** is one polymer strand, one glycan tree, one ligand, one ion or one water: the parts the molecules are built
-of. A glycoprotein is one molecule of many parts, its strand and each of its glycans; a chain holds its strand and the
-ligands and waters filed under its id, each a part. A strand goes on over a gap and ends where the chemistry says the
-chain does; residues of no polymer are one part while each is bonded to one of it (the branches of a glycan). A bond
+A **part** is one segment of a polymer strand, one glycan tree, one ligand, one ion or one water: the parts the molecules are built
+of. A glycoprotein is one molecule of many parts, those of its strand and each of its glycans; a chain holds its strand and the
+ligands and waters filed under its id, each a part. A strand goes on over a gap (residues missing from a crystal
+structure) as two parts, its segments, and ends where the chemistry says the chain does: [`polymer`](#polymer) is the
+strand whole. Residues of no polymer are one part while each is bonded to one of it (the branches of a glycan). A bond
 from a side chain (a glycosylation, a disulfide) and a coordination bond join no parts.
 
 ### chain
@@ -994,7 +995,7 @@ part(sel: atomset[])   -> atomset[]     # grow to whole parts
 
 ```mdscript
 its_glycan = part(atom(19818));                # the glycan tree that atom 19818 is of
-strands = part(nucleic());                     # each strand of a duplex
+segments = part(nucleic());                    # each strand of a duplex, a strand with a gap as its segments
 n = count(all(), "part");
 ```
 
@@ -1011,7 +1012,7 @@ Both take two named arguments:
   covalent bonds only: a metal coordinated by another residue is a molecule of its own here even where a topology
   bonds it into one. `"residue"` (or `"component"`): within one residue, whose bonds to its
   neighbours are not part of the graph, so a residue pattern ends at the peptide bond. `"part"`: within one
-  [part](#part) (a strand of a polymer, a glycan tree, a ligand), the bonds leaving it (a glycosylation, a disulfide)
+  [part](#part) (a segment of a polymer strand, a glycan tree, a ligand), the bonds leaving it (a glycosylation, a disulfide)
   not followed. `"chain"`: within one [chain](#chain), all that the data gives its id, the bonds leaving it (a disulfide
   to another chain) not followed; atoms the data puts in no chain are not searched, and a system whose data gives no
   chain ids is a compile error.
