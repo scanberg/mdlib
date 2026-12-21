@@ -63,7 +63,7 @@ set (SRC_FILES
     test_filter.c
     test_vial_spec.c
     test_vial_parse.c
-    test_vial_fuzz.c
+    test_vial_robust.c
     test_vial_types.c
     test_vial_check.c
     test_vial_ir.c

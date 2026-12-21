@@ -1,7 +1,7 @@
 #pragma once
 
-// What the VIAL front end promises for any input at all, as one check. The built-in fuzzer (test_vial_fuzz.c) and
-// the libFuzzer target (fuzz_vial.c) both run it; it returns NULL when every promise holds and otherwise what broke.
+// What the VIAL front end promises for any input at all, as one check. The fuzzer (fuzz_vial.c) and the tests of fixed
+// inputs (test_vial_robust.c) both run it; it returns NULL when every promise holds and otherwise what broke.
 //
 // Tokens       spans in bounds and in order, the last one EOF; every byte no token covers is layout
 // Tree         node 0 NONE, the root a MODULE over the whole source, every child id valid and used once, children

@@ -33,7 +33,7 @@ option(MD_ENABLE_AVX2 "Enable AVX2 extensions" ${HAVE_AVX2_EXTENSIONS})
 option(MD_ENABLE_AVX512 "Enable AVX512 extensions" ${HAVE_AVX512_EXTENSIONS})
 cmake_dependent_option(MD_ENABLE_FMA "Enable FMA extensions" ON "HAVE_FMA_EXTENSIONS" OFF)
 option(MD_FORCE_ASSERTIONS "Force assertions" OFF)
-option(MD_VIAL_FUZZ "Build fuzz_vial, the libFuzzer target of the VIAL front end, with ASan and UBSan (clang)" OFF)
+option(MD_VIAL_FUZZ "Build fuzz_vial, the fuzzer of VIAL: libFuzzer with ASan and UBSan with clang, a mutator of its own elsewhere" OFF)
 # The readers of the HDF5 based formats come as one: they share the one dependency, and a build that
 # has HDF5 has no reason to leave any of them out. Compiled in, they define MD_HDF5.
 option(MD_ENABLE_HDF5 "Enable the HDF5 based readers: VeloxChem, TREXIO and H5MD (requires HDF5)" OFF)
@@ -665,25 +665,28 @@ if (MD_BENCHMARK)
   add_subdirectory(benchmark)
 endif()
 
-# The libFuzzer target of VIAL (unittest/fuzz_vial.c). It builds VIAL's sources on their own, instrumented, and takes
-# the rest from mdlib, uninstrumented: the loaders of the test structures, the system and the units. The linker takes
-# VIAL's symbols from the instrumented objects, as an archive member is only pulled in for a symbol still unresolved.
+# The fuzzer of VIAL (unittest/fuzz_vial.c), run by hand. With clang it builds VIAL's sources on their own, instrumented,
+# and takes the rest from mdlib, uninstrumented: the loaders of the test structures, the system and the units. The linker
+# takes VIAL's symbols from the instrumented objects, as an archive member is only pulled in for a symbol still unresolved.
+# Compilers without libFuzzer (MSVC, Apple's clang, GCC) get fuzz_vial_main.c instead.
 if (MD_VIAL_FUZZ)
-  if (NOT CMAKE_C_COMPILER_ID MATCHES "Clang")
-    message(FATAL_ERROR "MD_VIAL_FUZZ needs clang, for -fsanitize=fuzzer")
-  endif()
   find_package(Threads REQUIRED)
-  add_executable(fuzz_vial
-    unittest/fuzz_vial.c
-    src/vial/diag.c src/vial/lex.c src/vial/parse.c src/vial/units.c src/vial/types.c src/vial/builtins.c src/vial/check.c
-    src/vial/infer.c src/vial/infer_sets.c src/vial/infer_geom.c src/vial/infer_math.c src/vial/infer_defs.c src/vial/infer_comp.c src/vial/infer_vol.c src/vial/select.c src/vial/value.c src/vial/ir.c src/vial/emit.c src/vial/passes.c src/vial/interp.c src/vial/kernels.c src/vial/kernels_builtins.c src/vial/volume.c src/vial/eval.c src/vial/api.c
-  )
-  add_dependencies(fuzz_vial mdlib)
+  add_executable(fuzz_vial unittest/fuzz_vial.c)
   target_include_directories(fuzz_vial PRIVATE src unittest ext ext/xxhash gen)
-  target_compile_options(fuzz_vial PRIVATE -g -O1 -fno-omit-frame-pointer -fsanitize=fuzzer,address,undefined -fno-sanitize-recover=undefined)
-  target_link_options(fuzz_vial PRIVATE -fsanitize=fuzzer,address,undefined)
-  target_compile_definitions(fuzz_vial PRIVATE MD_UNITTEST_DATA_DIR=\"${PROJECT_SOURCE_DIR}/test_data\")
-  target_link_libraries(fuzz_vial PRIVATE mdlib m Threads::Threads)
+  target_compile_definitions(fuzz_vial PRIVATE MD_UNITTEST_DATA_DIR=\"${PROJECT_SOURCE_DIR}/test_data\" MD_UNITTEST_SOURCE_DIR=\"${PROJECT_SOURCE_DIR}/unittest\")
+  target_link_libraries(fuzz_vial PRIVATE mdlib Threads::Threads)
+  if (CMAKE_C_COMPILER_ID STREQUAL "Clang" AND NOT MSVC)
+    set(VIAL_FUZZ_FILES ${MD_SCRIPT_FILES})
+    list(FILTER VIAL_FUZZ_FILES INCLUDE REGEX "^src/vial/.*\\.c$")
+    target_sources(fuzz_vial PRIVATE ${VIAL_FUZZ_FILES})
+    add_dependencies(fuzz_vial mdlib)
+    target_compile_definitions(fuzz_vial PRIVATE ${MD_DEFINES})
+    target_compile_options(fuzz_vial PRIVATE ${MD_FLAGS} -g -O1 -fno-omit-frame-pointer -fsanitize=fuzzer,address,undefined -fno-sanitize-recover=undefined)
+    target_link_options(fuzz_vial PRIVATE -fsanitize=fuzzer,address,undefined)
+    target_link_libraries(fuzz_vial PRIVATE m)
+  else()
+    target_sources(fuzz_vial PRIVATE unittest/fuzz_vial_main.c)
+  endif()
 endif()
 
 # The basis sets have to sit beside the executables, because MD_VLX_BASIS_FOLDER is resolved

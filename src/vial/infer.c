@@ -1674,7 +1674,7 @@ static bool chain_link(infer_t* x, vial_node_id id) {
 // comes in another, a literal in nm, a product of two units, an attribute a file gives in nm, is scaled here, once,
 // where it comes to be. So nm / Å is 10 and no number of scale 10 passed off as one, and + never converts.
 // Apart from infer(), and never inlined into it: infer() recurses once per level of nesting, and what this needs on the
-// stack would be taken at every level (vial_fuzz.extremes: a thousand levels on a 1 MB stack).
+// stack would be taken at every level (vial_robust.extremes: a thousand levels on a 1 MB stack).
 static MD_NOINLINE bool infer_canonical(infer_t* x, vial_node_id id, T* out) {
     T t = *out;
     md_unit_t cu;
