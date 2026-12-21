@@ -32,16 +32,60 @@
         md_free(alloc, mem, size[i]); \
     }
 
+typedef struct block_t { uint8_t* ptr; size_t size; uint8_t fill; } block_t;
+
+static bool block_is_intact(const block_t* b, size_t size) {
+    for (size_t i = 0; i < size; ++i) if (b->ptr[i] != b->fill) return false;
+    return true;
+}
+
+// Blocks which live at the same time, each filled with a value of its own: allocated, grown, shrunk and freed in between,
+// none writes into another, and a block that is resized keeps what fits
+static void check_live_blocks(int* utest_result, md_allocator_i* alloc) {
+    enum { NUM = 300 };
+    block_t blocks[NUM];
+    uint32_t rng = 1;
+    for (int i = 0; i < NUM; ++i) {
+        rng = rng * 1664525u + 1013904223u;
+        blocks[i] = (block_t){ .size = (rng >> 16) % 700 + 1, .fill = (uint8_t)(i + 1) };
+        blocks[i].ptr = md_alloc(alloc, blocks[i].size);
+        ASSERT_TRUE(blocks[i].ptr != NULL);
+        if (blocks[i].size > 2) EXPECT_EQ(0u, (uintptr_t)blocks[i].ptr % 16);
+        md_memset(blocks[i].ptr, blocks[i].fill, blocks[i].size);
+    }
+    for (int round = 0; round < 1000; ++round) {
+        rng = rng * 1664525u + 1013904223u;
+        block_t* b = &blocks[(rng >> 8) % NUM];
+        const size_t size = (rng >> 20) % 1400 + 1;
+        ASSERT_TRUE(block_is_intact(b, b->size));
+        if (round % 4 == 0) {
+            md_free(alloc, b->ptr, b->size);
+            b->ptr = md_alloc(alloc, size);
+            ASSERT_TRUE(b->ptr != NULL);
+        } else {
+            b->ptr = md_realloc(alloc, b->ptr, b->size, size);
+            ASSERT_TRUE(b->ptr != NULL);
+            ASSERT_TRUE(block_is_intact(b, MD_MIN(b->size, size)));
+        }
+        b->size = size;
+        md_memset(b->ptr, b->fill, b->size);
+    }
+    for (int i = 0; i < NUM; ++i) ASSERT_TRUE(block_is_intact(&blocks[i], blocks[i].size));
+    for (int i = 0; i < NUM; ++i) md_free(alloc, blocks[i].ptr, blocks[i].size);
+}
+
 // COMMON TESTS
 UTEST(allocator, default) {
     md_allocator_i* alloc = md_get_heap_allocator();
     COMMON_ALLOCATOR_TEST_BODY
+    check_live_blocks(utest_result, alloc);
 }
 
 UTEST(allocator, default_temp) {
     md_temp_scope_t temp = md_temp_begin();
     md_allocator_i* alloc = md_temp_allocator(temp);
     COMMON_ALLOCATOR_TEST_BODY
+    check_live_blocks(utest_result, alloc);
     md_temp_end(temp);
 }
 
@@ -68,6 +112,7 @@ UTEST(allocator, temp_mark) {
 UTEST(allocator, arena) {
     md_allocator_i* alloc = md_arena_allocator_create(md_get_heap_allocator(), MD_ARENA_ALLOCATOR_DEFAULT_PAGE_SIZE);
     COMMON_ALLOCATOR_TEST_BODY
+    check_live_blocks(utest_result, alloc);
     md_arena_allocator_destroy(alloc);
 }
 
@@ -134,17 +179,25 @@ UTEST(allocator, vm_arena) {
     md_allocator_i* arena = md_vm_arena_create(MD_GIGABYTES(4));
     ASSERT_TRUE(arena);
 
+    uint8_t* end = NULL;
     for (uint32_t i = 0; i < 1000; ++i) {
         size_t size = rand() % 63 + 1;
-        void* mem = md_vm_arena_push(arena, size);
+        uint8_t* mem = md_vm_arena_push(arena, size);
+        ASSERT_TRUE(mem != NULL);
+        EXPECT_GE(mem, end);    // Past the one before
+        end = mem + size;
         md_memset(mem, 0, size);   // Important to touch memory in order to validate that it is writable
     }
 
     md_vm_arena_reset(arena);
 
+    uint8_t* first = NULL;
     for (uint32_t i = 0; i < 1000; ++i) {
         size_t size = rand() % 127 + 1;
-        void* mem = md_vm_arena_push_aligned(arena, size, 32);
+        uint8_t* mem = md_vm_arena_push_aligned(arena, size, 32);
+        EXPECT_EQ(0u, (uintptr_t)mem % 32);
+        if (!first) first = mem;
+        EXPECT_LE(mem, first + 32 * 1000);  // Popped again each time, so the arena does not grow by the sizes
         md_memset(mem, 0, size); // Important to touch memory in order to validate that it is writable
         md_vm_arena_pop(arena, size);
     }
@@ -256,6 +309,7 @@ UTEST(allocator, page_generic) {
     md_allocator_i* alloc = md_get_page_allocator();
     ASSERT_TRUE(alloc);
     COMMON_ALLOCATOR_TEST_BODY
+    check_live_blocks(utest_result, alloc);
 }
 
 // An arena over the page allocator: its pages mappings of their own, unmapped when it is reset or destroyed; a block
@@ -283,20 +337,27 @@ UTEST(allocator, vm_arena_generic) {
     md_allocator_i* alloc = md_vm_arena_create(MD_GIGABYTES(4));
     ASSERT_TRUE(alloc);
     COMMON_ALLOCATOR_TEST_BODY
+    check_live_blocks(utest_result, alloc);
     md_vm_arena_destroy(alloc);
 }
 
 UTEST(allocator, temp) {
     md_temp_scope_t temp = md_temp_begin();
-    md_allocator_i* arena = md_temp_allocator(temp);
+    uint8_t* end = NULL;
 
     for (uint32_t i = 0; i < 100000; ++i) {
         uint32_t size = i % 20 + 1;
-        md_temp_alloc(temp, size);
+        uint8_t* mem = md_temp_alloc(temp, size);
+        ASSERT_TRUE(mem != NULL);
+        ASSERT_GE(mem, end);    // Past the one before
+        end = mem + size;
     }
 
     for (uint32_t i = 0; i < 1000; ++i) {
-        md_temp_alloc_aligned(temp, sizeof(uint64_t), 32);
+        uint8_t* mem = md_temp_alloc_aligned(temp, sizeof(uint64_t), 32);
+        ASSERT_EQ(0u, (uintptr_t)mem % 32);
+        ASSERT_GE(mem, end);
+        end = mem + sizeof(uint64_t);
     }
 
     md_temp_end(temp);

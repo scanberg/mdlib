@@ -777,45 +777,33 @@ UTEST(spatial_hash, n2) {
             md_spatial_acc_for_each_internal_pair_within_cutoff(&sa, rad, spatial_acc_cutoff_callback, &usr_data);
 
             size_t sa_count = md_array_size(sa_pairs);
-            //EXPECT_EQ(bf_count, sa_count);
-            if (bf_count != sa_count) {
-                printf("wierd expected: %zu, but got: %zu, cutoff: %f\n", bf_count, sa_count, rad);
-                md_hashmap32_t map_sa = { .allocator = alloc };
-                md_hashmap32_t map_bf = { .allocator = alloc };
-
-                // populate reference hashmap with brute force pairs
-                for (size_t i = 0; i < bf_count; ++i) {
-                    uint64_t key = ((uint64_t)bf_pairs[i].i << 32) | bf_pairs[i].j;
-                    md_hashmap_add(&map_bf, key, 1);
-                }
-
-                for (size_t idx = 0; idx < sa_count; ++idx) {
-                    uint32_t i = MD_MIN(sa_pairs[idx].i, sa_pairs[idx].j);
-                    uint32_t j = MD_MAX(sa_pairs[idx].i, sa_pairs[idx].j);
-                    uint64_t key = ((uint64_t)i << 32) | j;
-                    md_hashmap_add(&map_sa, key, 1);
-
-                    if (!md_hashmap_get(&map_bf, key)) {
-                        printf("SA only pair: %u %u %f\n", i, j, sqrt(sa_pairs[idx].d2));
-                        double xi[3] = { x[i], y[i], z[i] };
-                        double xj[3] = { x[j], y[j], z[j] };
-                        double si[3], sj[3];
-                        cart_to_fract(si, xi, I);
-                        cart_to_fract(sj, xj, I);
-                        double dist_ref = sqrt(distance_ref_mic27(G, si, sj));
-                        printf("Reference distance: %f\n", dist_ref);
-                    }
-                }
-
-                for (size_t idx = 0; idx < bf_count; ++idx) {
-                    uint32_t i = bf_pairs[idx].i;
-                    uint32_t j = bf_pairs[idx].j;
-                    uint64_t key = ((uint64_t)i << 32) | j;
-                    if (!md_hashmap_get(&map_sa, key)) {
-                        printf("BF only pair: %u %u %f\n", i, j, sqrt(bf_pairs[idx].d2));
-                    }
-                }
+            // The same pairs, each once. One about at the cutoff may be in one and not in the other, which work in float and
+            // in double
+            md_hashmap32_t found = { .allocator = alloc };
+            size_t num_twice = 0, num_missing = 0, num_extra = 0;
+            for (size_t idx = 0; idx < sa_count; ++idx) {
+                const uint32_t i = MD_MIN(sa_pairs[idx].i, sa_pairs[idx].j);
+                const uint32_t j = MD_MAX(sa_pairs[idx].i, sa_pairs[idx].j);
+                const uint64_t key = ((uint64_t)i << 32) | j;
+                if (md_hashmap_get(&found, key)) num_twice += 1;
+                md_hashmap_add(&found, key, 0);
             }
+            for (size_t idx = 0; idx < bf_count; ++idx) {
+                const uint64_t key = ((uint64_t)bf_pairs[idx].i << 32) | bf_pairs[idx].j;
+                uint32_t* in_reference = md_hashmap_get(&found, key);
+                if (in_reference) *in_reference = 1;
+                else if (rad - sqrt(bf_pairs[idx].d2) > 1.0e-4) num_missing += 1;
+            }
+            for (size_t idx = 0; idx < sa_count; ++idx) {
+                const uint32_t i = MD_MIN(sa_pairs[idx].i, sa_pairs[idx].j);
+                const uint32_t j = MD_MAX(sa_pairs[idx].i, sa_pairs[idx].j);
+                const uint32_t* in_reference = md_hashmap_get(&found, ((uint64_t)i << 32) | j);
+                if (!*in_reference && rad - sqrt(sa_pairs[idx].d2) > 1.0e-4) num_extra += 1;
+            }
+            EXPECT_GT(bf_count, (size_t)TEST_COUNT);
+            EXPECT_EQ(0u, num_twice);
+            EXPECT_EQ(0u, num_missing);
+            EXPECT_EQ(0u, num_extra);
         }
 #undef TEST_COUNT
     }

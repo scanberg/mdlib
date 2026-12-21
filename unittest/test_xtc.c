@@ -335,10 +335,7 @@ UTEST(xtc, catalyst) {
         xdr_seek(xdr, frame_beg + xtc_header_size, SEEK_SET);
         int ncoord = xtc_header.natoms;
         float prec;
-        if (xdrfile_decompress_coord_float(ref, &ncoord, &prec, xdr) != xtc_header.natoms) {
-            MD_LOG_ERROR("Error reading coordinates from XDR file\n");
-            goto done;
-        }
+        ASSERT_EQ(xtc_header.natoms, xdrfile_decompress_coord_float(ref, &ncoord, &prec, xdr));
         ASSERT_EQ(ncoord, num_atoms);
 
         for (int j = 0; j < num_atoms; ++j) {
@@ -348,7 +345,6 @@ UTEST(xtc, catalyst) {
         }
     }
     
-done:
     md_temp_end(temp);
     md_file_close(&file);
     xdrfile_close(xdr);

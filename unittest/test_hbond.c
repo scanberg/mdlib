@@ -859,6 +859,65 @@ UTEST_F(hbond, selection_heavy_competition) {
     }
 }
 
+// Two molecules between which there would be a bond, had one of them not a stronger one elsewhere, in a box large enough
+// that what competes with them is a small part of it. Only the shell around them is looked at, and every competitor has to
+// be in it: one missed, and the bond that loses in the full system is reported. Pairs from all over the box, so across its
+// boundary too.
+UTEST_F(hbond, selection_shell_of_competitors) {
+    md_allocator_i* alloc = utest_fixture->alloc;
+    const md_system_t* sys = &utest_fixture->centered;
+    const md_system_state_t* st = &utest_fixture->centered_state;
+    md_hbond_params_t p = md_hbond_params_preset(MD_HBOND_PRESET_REALISTIC);
+    p.max_ha = 3.0f;
+    p.min_dha = 100.0f;
+    p.min_xah = 0.0f;
+    p.acc_capacity_mode = MD_HBOND_CAPACITY_FIXED;
+    p.acc_capacity_fixed = 1;
+    md_hbond_desc_t desc = { .params = &p };
+    md_hbond_set_t full;
+    ASSERT_TRUE(md_hbond_compute(&full, &desc, sys, st, alloc));
+
+    md_hbond_params_t p_all = p;
+    p_all.h_capacity = 0;
+    p_all.acc_capacity_mode = MD_HBOND_CAPACITY_UNLIMITED;
+    md_hbond_desc_t desc_all = { .params = &p_all };
+    md_hbond_set_t all;
+    ASSERT_TRUE(md_hbond_compute(&all, &desc_all, sys, st, alloc));
+
+    // The pairs which lose. Both sets are in the order of the hydrogen and then the acceptor
+    md_array(uint32_t) lost = 0;
+    size_t f = 0;
+    for (size_t k = 0; k < all.count; ++k) {
+        if (f < full.count && full.hydrogen[f] == all.hydrogen[k] && full.acceptor[f] == all.acceptor[k]) f += 1;
+        else md_array_push(lost, (uint32_t)k, alloc);
+    }
+    ASSERT_EQ(full.count, f);
+    const size_t num_lost = md_array_size(lost);
+    ASSERT_GT(num_lost, (size_t)1000);
+
+    size_t num_wrong = 0;
+    for (size_t l = 0; l < num_lost; l += num_lost / 100) {
+        const md_residue_idx_t rd = md_system_residue_find_by_atom_idx(sys, all.donor[lost[l]]);
+        const md_residue_idx_t ra = md_system_residue_find_by_atom_idx(sys, all.acceptor[lost[l]]);
+        ASSERT_TRUE(rd >= 0 && ra >= 0);
+        const md_urange_t d = md_system_residue_atom_range(sys, rd), a = md_system_residue_atom_range(sys, ra);
+        const md_bitset_t sel = md_bitset_or(md_bitset_range(d.beg, d.end), md_bitset_range(a.beg, a.end), alloc);
+        desc.set_a = &sel;
+        md_hbond_set_t set;
+        ASSERT_TRUE(md_hbond_compute(&set, &desc, sys, st, alloc));
+
+        size_t m = 0;
+        bool same = true;
+        for (size_t k = 0; k < full.count; ++k) {
+            if (!(md_bitset_test(sel, full.donor[k]) && md_bitset_test(sel, full.acceptor[k]))) continue;
+            if (m < set.count && set.hydrogen[m] == full.hydrogen[k] && set.acceptor[m] == full.acceptor[k]) m += 1;
+            else same = false;
+        }
+        num_wrong += !same || m != set.count;
+    }
+    EXPECT_EQ(0u, num_wrong);
+}
+
 // ### DETERMINISM ###
 
 UTEST_F(hbond, deterministic) {

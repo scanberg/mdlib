@@ -23,7 +23,6 @@ static inline bool comma_locale_enter(comma_locale_t* loc) {
         }
     }
     setlocale(LC_NUMERIC, loc->prev);
-    printf("  no decimal comma locale installed, nothing to check\n");
     return false;
 }
 

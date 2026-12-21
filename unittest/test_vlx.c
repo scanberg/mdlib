@@ -214,13 +214,14 @@ UTEST(vlx, minimal_example) {
 	md_gto_iso_field_evaluate(field, (const float*)points, num_points, sizeof(md_float3_t), vol_data, NULL);
 	md_gto_iso_field_destroy(field);
 
-	// An occupied orbital is not the zero function; this is what catches a coefficient row that
-	// came back empty rather than wrong.
-	double max_value = 0.0;
+	// The orbital is normalized, over the space of the grid but for its tails: the coefficients, the basis and the
+	// geometry have to belong together for that
+	double norm = 0.0;
 	for (size_t i = 0; i < num_points; ++i) {
-		max_value = MD_MAX(max_value, fabs(vol_data[i]));
+		norm += vol_data[i] * vol_data[i];
 	}
-	EXPECT_TRUE(max_value > 1.0e-6);
+	norm *= (double)step_size.x * step_size.y * step_size.z;
+	EXPECT_NEAR(1.0, norm, 1.0e-3);
 
 	qm_test_free(&t);
 }

@@ -52,9 +52,9 @@ UTEST(mmcif, 1fez) {
 
         EXPECT_EQ(7, md_atom_atomic_number(&sys.atom, 0));
         EXPECT_STREQ("N", md_str_ptr(md_atom_name(&sys.atom, 0)));
-        //EXPECT_STREQ("LYS", mol.atom.resname[0].buf);
-        //EXPECT_EQ(1, mol.atom.resid[0]);
-        //EXPECT_STREQ("A", mol.atom.chainid[0].buf);
+        EXPECT_TRUE(md_str_eq_cstr(md_system_residue_name(&sys, 0), "LYS"));
+        EXPECT_EQ(1, md_system_residue_seq_id(&sys, 0));
+        EXPECT_EQ(0, conn_atom(&sys, "A", 1, "N"));
 
         EXPECT_NEAR(52.489, sys_state.xyz[0].x, 0.001);
         EXPECT_NEAR(21.292, sys_state.xyz[0].y, 0.001);
@@ -79,9 +79,9 @@ UTEST(mmcif, 2or2) {
 
         EXPECT_EQ(7, md_atom_atomic_number(&sys.atom, 0));
         EXPECT_STREQ("N", md_str_ptr(md_atom_name(&sys.atom, 0)));
-        //EXPECT_STREQ("ALA", sys.atom.resname[0].buf);
-        //EXPECT_EQ(1, sys.atom.resid[0]);
-        //EXPECT_STREQ("A", sys.atom.chainid[0].buf);
+        EXPECT_TRUE(md_str_eq_cstr(md_system_residue_name(&sys, 0), "ALA"));
+        EXPECT_EQ(1, md_system_residue_seq_id(&sys, 0));
+        EXPECT_EQ(0, conn_atom(&sys, "A", 1, "N"));
         EXPECT_NEAR(58.157, sys_state.xyz[0].x, 0.001);
         EXPECT_NEAR(49.822, sys_state.xyz[0].y, 0.001);
         EXPECT_NEAR(80.569, sys_state.xyz[0].z, 0.001);
@@ -105,9 +105,9 @@ UTEST(mmcif, 8g7u) {
 
         EXPECT_EQ(7, md_atom_atomic_number(&sys.atom, 0));
         EXPECT_STREQ("N", md_str_ptr(md_atom_name(&sys.atom, 0)));
-        //EXPECT_STREQ("PHE", sys.atom.resname[0].buf);
-        //EXPECT_EQ(241, sys.atom.resid[0]);
-        //EXPECT_STREQ("A", sys.atom.chainid[0].buf);
+        EXPECT_TRUE(md_str_eq_cstr(md_system_residue_name(&sys, 0), "PHE"));
+        EXPECT_EQ(241, md_system_residue_seq_id(&sys, 0));
+        EXPECT_EQ(0, conn_atom(&sys, "A", 241, "N"));
         EXPECT_NEAR(77.862,  sys_state.xyz[0].x, 0.001);
         EXPECT_NEAR(105.453, sys_state.xyz[0].y, 0.001);
         EXPECT_NEAR(80.951,  sys_state.xyz[0].z, 0.001);

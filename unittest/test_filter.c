@@ -4,6 +4,7 @@
 #include <core/md_arena_allocator.h>
 #include <core/md_str.h>
 #include <core/md_bitset.h>
+#include <core/md_geom.h>
 #include <md_system.h>
 #include <md_gro.h>
 #include <md_pdb.h>
@@ -13,6 +14,8 @@
 #include <md_filter.h>
 #include <md_script.h>
 
+#include <float.h>
+#include <math.h>
 #include <string.h>
 
 // Whether the filter picks atoms, with why not in res.error
@@ -31,8 +34,35 @@ UTEST(filter, centered) {
     const md_filter_context_t fctx = {&sys, &state, NULL};
     md_filter_result_t res;
 
+    // The atoms of the residues of that name
+    md_bitmask_t ala = md_bitmask_create(0, (uint32_t)sys.atom.count, alloc);
+    for (size_t i = 0; i < sys.residue.count; ++i) {
+        const md_urange_t range = md_system_residue_atom_range(&sys, i);
+        if (md_str_eq_cstr(md_system_residue_name(&sys, i), "ALA")) md_bitmask_set_range(&ala, range.beg, range.end);
+    }
     EXPECT_TRUE(TEST("resname('ALA')"));
+    EXPECT_GT(md_bitset_count(bf), 0u);
+    EXPECT_TRUE(md_bitset_equal(md_bitmask_view(&ala), bf));
+
+    // The atoms within the distance of one of the residue's, across the boundary too, without the residue itself; those
+    // about on the limit either way
     EXPECT_TRUE(TEST("within(10, residue(1))"));
+    const md_urange_t first = md_system_residue_atom_range(&sys, 0);
+    size_t num_wrong = 0, num_near = 0;
+    EXPECT_EQ(0u, md_bitset_count_range(bf, first.beg, first.end));
+    for (size_t i = first.end; i < sys.atom.count; ++i) {
+        float min_d2 = FLT_MAX;
+        for (uint32_t j = first.beg; j < first.end; ++j) {
+            float d[3] = {state.xyz[i].x - state.xyz[j].x, state.xyz[i].y - state.xyz[j].y, state.xyz[i].z - state.xyz[j].z};
+            md_geom_min_image(d, 0, 1, &state.unitcell);
+            min_d2 = MD_MIN(min_d2, d[0] * d[0] + d[1] * d[1] + d[2] * d[2]);
+        }
+        const float dist = sqrtf(min_d2);
+        num_near += dist < 10.0f;
+        if (fabsf(dist - 10.0f) > 1.0e-3f && md_bitset_test(bf, (uint32_t)i) != (dist < 10.0f)) num_wrong += 1;
+    }
+    EXPECT_GT(num_near, (size_t)(first.end - first.beg));
+    EXPECT_EQ(0u, num_wrong);
     md_system_free(&sys);
 
     md_arena_allocator_destroy(alloc);

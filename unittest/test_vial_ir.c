@@ -5147,7 +5147,8 @@ UTEST(vial_ir, sdf_columns) {
         "m2  = mcs(residue[1:3], residue[1:3])\n"
         "s2  = sdf(m2, cb, 5.0)\n"
         "ct  = sdf(mcs(residue[1:5], residue[14:15]), cb, 5.0)\n"
-        "c1  = sdf(mcs(residue[1:5]), cb, 5.0)\n";
+        "c1  = sdf(mcs(residue[1:5]), cb, 5.0)\n"
+        "cf  = sdf(residue[1:5] and not particle(element='H'), cb, 5.0)\n";
     md_vial_program_t* prog = md_vial_compile(md_str_from_cstr(src), &(md_vial_compile_desc_t){.sys = sys, .run = MD_STR_LIT("run")}, alloc);
     const md_vial_diagnostic_t* dg;
     const size_t ndg = md_vial_diagnostics(prog, &dg);
@@ -5183,7 +5184,7 @@ UTEST(vial_ir, sdf_columns) {
     ASSERT_TRUE(md_point_cloud_grid(&g1, &p1, NULL) && md_point_cloud_grid(&g2, &p2, NULL));
     EXPECT_EQ(2 * g1.added, g2.added);
     // Four alike residues through one mcs: the same as the four fitted as they are, on their heavy atoms
-    EXPECT_LT(vial_ir__max_diff(at, "script/c1", "script/ct", NULL), 1e10);     // both exist; c1 has four rows, ct five
+    EXPECT_LT(vial_ir__max_diff(at, "script/c1", "script/cf", NULL), 1e-4);
     // A structure not alike, the last residue with its OXT, joins by the five heavy atoms it has in common
     size_t nct = 0;
     float* ct = vial_ir__cloud_grid(at, "script/ct", &nct);
