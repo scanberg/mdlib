@@ -3489,8 +3489,19 @@ static bool md_vk_record_texture_copy(md_gpu_stream_t s, md_gpu_texture_t t, VkB
     return true;
 }
 
+/* Vulkan copies a depth aspect only on a queue with graphics, which a COMPUTE stream's
+   need not have. Refused by the kind of stream, so that it does not depend on the device. */
+static bool md_vk_depth_copy_check(md_gpu_stream_t s, md_gpu_texture_t t, const char* what) {
+    if (t->fi.depth && s->kind != MD_GPU_STREAM_GRAPHICS) {
+        return md_gpu_fail("%s: depth texture '%s' copied in '%s', which is not a GRAPHICS stream; depth is copied on those only",
+                          what, t->label, s->label);
+    }
+    return true;
+}
+
 bool md_gpu_copy_to_texture(md_gpu_stream_t s, md_gpu_texture_t t, const md_gpu_tex_region_t* region, md_gpu_addr_t src) {
     if (!s || !t) return md_gpu_fail("md_gpu_copy_to_texture: null argument");
+    if (!md_vk_depth_copy_check(s, t, "md_gpu_copy_to_texture")) return false;
     md_vk_copy_region_t cr;
     if (!md_vk_resolve_region(t, region, &cr, "md_gpu_copy_to_texture")) return false;
     md_vk_span_t b;
@@ -3502,6 +3513,7 @@ bool md_gpu_copy_to_texture(md_gpu_stream_t s, md_gpu_texture_t t, const md_gpu_
 
 bool md_gpu_copy_from_texture(md_gpu_stream_t s, md_gpu_addr_t dst, md_gpu_texture_t t, const md_gpu_tex_region_t* region) {
     if (!s || !t) return md_gpu_fail("md_gpu_copy_from_texture: null argument");
+    if (!md_vk_depth_copy_check(s, t, "md_gpu_copy_from_texture")) return false;
     md_vk_copy_region_t cr;
     if (!md_vk_resolve_region(t, region, &cr, "md_gpu_copy_from_texture")) return false;
     md_vk_span_t b;
@@ -3513,6 +3525,7 @@ bool md_gpu_copy_from_texture(md_gpu_stream_t s, md_gpu_addr_t dst, md_gpu_textu
 
 bool md_gpu_upload_texture(md_gpu_stream_t s, md_gpu_texture_t t, const md_gpu_tex_region_t* region, const void* src, size_t size) {
     if (!s || !t || !src) return md_gpu_fail("md_gpu_upload_texture: null argument");
+    if (!md_vk_depth_copy_check(s, t, "md_gpu_upload_texture")) return false;
     if (s->upload_open) return md_gpu_fail("md_gpu_upload_texture: stream '%s' has an open upload", s->label);
     if (!md_vk_not_in_pass(s, "md_gpu_upload_texture")) return false;
     md_vk_copy_region_t cr;
@@ -3532,6 +3545,7 @@ bool md_gpu_copy_texture(md_gpu_stream_t s, md_gpu_texture_t dst, const md_gpu_t
                          md_gpu_texture_t src, const md_gpu_tex_region_t* src_region) {
     if (!s || !dst || !src) return md_gpu_fail("md_gpu_copy_texture: null argument");
     if (dst->device != s->device || src->device != s->device) return md_gpu_fail("md_gpu_copy_texture: texture from another device");
+    if (!md_vk_depth_copy_check(s, src, "md_gpu_copy_texture")) return false;
     if (dst->desc.format != src->desc.format) {
         return md_gpu_fail("md_gpu_copy_texture: formats differ ('%s' is %s, '%s' is %s); a converting copy is a draw or a kernel",
                           src->label, src->fi.name, dst->label, dst->fi.name);

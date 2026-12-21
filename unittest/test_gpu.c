@@ -1731,7 +1731,7 @@ UTEST(gpu, samplers_are_cached) {
     gpu_close(&f);
 }
 
-/* Render targets need no heap slot, and depth formats are accepted. */
+/* Render targets need no heap slot, and depth formats are accepted; depth is copied on GRAPHICS streams only. */
 UTEST(gpu, texture_render_targets) {
     gpu_fixture_t f;
     if (!gpu_open(&f)) UTEST_SKIP(gpu_no_device_reason());
@@ -1744,8 +1744,9 @@ UTEST(gpu, texture_render_targets) {
     EXPECT_EQ(0u, (unsigned)md_gpu_texture_storage(color, 0).handle);
     EXPECT_EQ(0u, (unsigned)md_gpu_texture_sampled(color).handle);
 
+    md_gpu_stream_t gfx = md_gpu_stream_default(f.dev, MD_GPU_STREAM_GRAPHICS);     /* NULL without graphics support */
     td.format = MD_GPU_FORMAT_D32_FLOAT; td.usage = MD_GPU_TEX_RENDER_TARGET | MD_GPU_TEX_SAMPLED;
-    md_gpu_texture_t depth = md_gpu_texture_create(f.compute, &td);
+    md_gpu_texture_t depth = md_gpu_texture_create(gfx ? gfx : f.compute, &td);
     ASSERT_TRUE(depth != NULL);
     EXPECT_TRUE(md_gpu_texture_sampled(depth).handle != 0);
 
@@ -1756,9 +1757,22 @@ UTEST(gpu, texture_render_targets) {
     ASSERT_TRUE(src && back);
     for (int i = 0; i < TEXELS; ++i) src[i] = (float)i / (float)TEXELS;
     ASSERT_EQ((size_t)(TEXELS * 4), md_gpu_texture_region_size(depth, NULL));
-    ASSERT_TRUE(md_gpu_upload_texture(f.compute, depth, NULL, src, TEXELS * sizeof(float)));
-    ASSERT_TRUE(gpu_read_tex(&f, f.compute, back, depth, NULL));
-    for (int i = 0; i < TEXELS; ++i) EXPECT_EQ(src[i], back[i]);
+    if (gfx) {
+        ASSERT_TRUE(md_gpu_upload_texture(gfx, depth, NULL, src, TEXELS * sizeof(float)));
+        ASSERT_TRUE(gpu_read_tex(&f, gfx, back, depth, NULL));
+        for (int i = 0; i < TEXELS; ++i) EXPECT_EQ(src[i], back[i]);
+    }
+
+    /* On any other stream every copy of it is refused, whatever the device's queues could do. */
+    md_gpu_addr_t buf = gpu_alloc(&f, f.compute, TEXELS * sizeof(float));
+    ASSERT_TRUE(buf != 0);
+    EXPECT_FALSE(md_gpu_upload_texture(f.compute, depth, NULL, src, TEXELS * sizeof(float)));
+    EXPECT_TRUE(strstr(md_gpu_last_error(), "GRAPHICS") != NULL);
+    EXPECT_FALSE(md_gpu_copy_to_texture(f.compute, depth, NULL, buf));
+    EXPECT_FALSE(md_gpu_copy_from_texture(f.compute, buf, depth, NULL));
+    EXPECT_FALSE(md_gpu_copy_from_texture(f.transfer, buf, depth, NULL));
+    EXPECT_FALSE(md_gpu_copy_texture(f.compute, depth, NULL, depth, NULL));
+    md_gpu_free(f.compute, buf);
     free(src); free(back);
 
     md_gpu_texture_destroy(color);
