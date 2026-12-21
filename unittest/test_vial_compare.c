@@ -40,8 +40,8 @@ static const vial_pair_t vial_pairs[] = {
     {"p = dihedral(5, 7, 9, 15);",                           "p = dihedral(particle[4], particle[6], particle[8], particle[14])", 1e-3},
     {"p = distance_min(residue(1), residue(5));",            "p = distance(residue[0], residue[4], between='closest')", 1e-4},
     {"p = distance_max(residue(1), residue(5));",            "p = distance(residue[0], residue[4], between='farthest')", 1e-4},
-    {"p = count(within(5.0, residue(3)));",                  "p = len(within(5.0, of=residue[2]) and not residue[2])", 0.0},
-    {"p = count(within(8.0, atom(1:10)));",                  "p = len(within(8.0, of=particle[0:10]) and not particle[0:10])", 0.0},
+    {"p = count(within(5.0, residue(3)));",                  "p = count(within(5.0, of=residue[2]) and not residue[2])", 0.0},
+    {"p = count(within(8.0, atom(1:10)));",                  "p = count(within(8.0, of=particle[0:10]) and not particle[0:10])", 0.0},
     {"p = angle(1, 50, 120);",                               "p = angle(particle[0], particle[49], particle[119])", 1e-3},
     {"p = distance_min(atom(1:20), atom(100:130));",         "p = distance(particle[0:20], particle[99:130], between='closest')", 1e-4},
     {"p = distance_max(atom(1:20), atom(100:130));",         "p = distance(particle[0:20], particle[99:130], between='farthest')", 1e-4},
@@ -230,8 +230,8 @@ UTEST(vial_compare, sdf_agrees_with_v1) {
     ASSERT_TRUE(ev1 && md_script_eval_frame_range(ev1, ir, sys, MD_STR_LIT("run"), 0, nf));
     const md_attribute_t* a1 = md_attributes_find(md_script_eval_attributes(ev1), MD_STR_LIT("script/p"));
     ASSERT_TRUE(a1 && a1->data);
-    // VIAL, at v1's 128 a side
-    const char* src = "p = sdf(residue[1:5], particle(name='O'), 6.0, samples=128 / 12)\n";
+    // VIAL, at v1's 128 a side, not smoothed as v1 is not (without sigma= each element is smoothed by its radius)
+    const char* src = "p = volume(sdf(residue[1:5], particle(name='O'), 6.0, samples=128 / 12, sigma=0))\n";
     md_vial_program_t* prog = md_vial_compile(md_str_from_cstr(src), &(md_vial_compile_desc_t){.sys = sys, .run = MD_STR_LIT("run")}, alloc);
     ASSERT_EQ(0u, (unsigned)md_vial_diagnostics(prog, NULL));
     md_vial_eval_t* ev2 = md_vial_eval_create(prog, &(md_vial_eval_desc_t){.sys = sys, .run = MD_STR_LIT("run"), .executor = test_executor_of_threads(4)}, alloc);

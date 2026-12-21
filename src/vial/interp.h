@@ -237,6 +237,7 @@ const struct vial_accum_t* vial_interp_accum(const vial_interp_t* in, vial_ssa_t
 
 // The same, when it is a volume; NULL otherwise
 const struct vial_volume_t* vial_interp_volume(const vial_interp_t* in, vial_ssa_t v);
+struct vial_volume_t* vial_interp_volume_rw(vial_interp_t* in, vial_ssa_t v);
 
 // After vial_interp_run: the value of a per-frame value at frame f, or of a trajectory value (f ignored); NULL when it
 // was not computed or not kept

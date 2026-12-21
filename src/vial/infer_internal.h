@@ -64,12 +64,17 @@ typedef struct infer_t {
     // loop's unrolling for a break
     uint8_t             loop_ctl;   // 0, VX_LOOP_BREAK or VX_LOOP_CONTINUE: set by the statement, read by the loop
     uint8_t             loop_depth; // the loops the statement being checked is in
+    uint8_t             callee_depth;   // the calls of a value whose callee is being inferred (not_callable): bounded, as each takes frames
     uint8_t             dyn_if;     // the ifs chosen per frame it is in: a break or continue there cannot be unrolled
+    // What is known of the point clouds' boxes, by a cloud type's ident - 1 (infer_vol.c)
+    struct vx_cloud_t*  clouds;     // md_array, in alloc
 } infer_t;
 
 enum { VX_LOOP_BREAK = 1, VX_LOOP_CONTINUE = 2 };
 
 vial_type_t     vx_infer(infer_t* x, vial_node_id id);
+// Whether a call makes a point cloud, sdf() or density(): what keeps VIAL_TYPE_POINT_CLOUD (infer_vol.c)
+bool            vx_makes_point_cloud(const infer_t* x, vial_node_id call);
 void            vx_diag_fix(infer_t* x, const char code[6], vial_node_id at, const char* fix, const char* fmt, ...);
 const char*     vx_tstr(const vial_type_t* t);
 void            vx_set_value(infer_t* x, vial_node_id id, vial_value_t v);
@@ -98,15 +103,6 @@ uint8_t vx_promote(const vial_type_t* a, const vial_type_t* b);    // NumPy 2's 
 uint8_t vx_operand_dtype(const vial_type_t* self, const vial_type_t* other);   // a bare float beside a float64 is one
 
 // infer_geom.c
-
-// A parameter of a built-in: its name, its kind (how much of an argument one call takes) and whether it must be given
-typedef struct vx_param_t {
-    const char* name;
-    uint8_t     kind;       // VX_KIND_*
-    bool        required;
-} vx_param_t;
-
-enum { VX_KIND_WHOLE = 0, VX_KIND_SET, VX_KIND_BODY, VX_KIND_POINT, VX_KIND_POINTS, VX_KIND_FLOAT, VX_KIND_INT, VX_KIND_BOOL };
 
 // What one call takes of an argument under a kind (core) and what it maps over (loop's dims); reports E0302, E0313
 bool vx_split(infer_t* x, vial_node_id node, const vial_type_t* a, uint8_t kind, const char* fname, const char* pname,
@@ -205,6 +201,9 @@ vial_type_t        vx_particle_at(infer_t* x, vial_node_id id, vial_node_id obj,
 // s[['N', 'CA', 'C']]: the named particles within each set, stacked along a new last dimension
 vial_type_t        vx_named_list(infer_t* x, vial_node_id id, vial_node_id on, vial_node_id in, const vial_type_t* a);
 vial_type_t        vx_particles_call(infer_t* x, vial_node_id call, vial_node_id view, const vial_type_t* a);
+vial_type_t        vx_view_call_at(infer_t* x, vial_node_id id, vial_node_id call, vial_node_id in, const vial_type_t* a);
+// A call of a view on an array of sets whose units a position picks one of: rs.ring(...)[i]
+bool               vx_is_view_call(const infer_t* x, vial_node_id n);
 const vial_sets_t* vx_named_particles(infer_t* x, md_str_t name);     // every particle of the name, NULL without a system
 
 // ### LOWERING (emit.c) ###
@@ -230,6 +229,8 @@ void        vx_record_bind(infer_t* x, vial_node_id call, const vx_param_t* para
 vial_ssa_t  vx_ssa(const infer_t* x, vial_node_id id);
 void        vx_set_ssa(infer_t* x, vial_node_id id, vial_ssa_t v);
 void        vx_emit(infer_t* x, vial_node_id id, const vial_type_t* t);    // the node's value, once it is typed
+// The node's value, lowered in the unit of type from, converted to unit to: times the factor, as a float
+void        vx_emit_scaled(infer_t* x, vial_node_id id, const vial_type_t* from, md_unit_t to);
 void        vx_lower_fail(infer_t* x, vial_node_id id, const char* what);
 md_vial_span_t vx_span(const infer_t* x, vial_node_id id);                  // in the script, for an op
 

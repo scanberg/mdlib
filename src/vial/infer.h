@@ -63,13 +63,11 @@ typedef struct vial_types_t {
     struct vx_sig_t* sigs;      // md_array, from the top level's
     // A line hover shows beside an expression's type: at()'s frame and its time
     struct vial_note_t* notes;  // md_array
-    // __all__: when the script binds it, exactly the names it lists are published
-    bool            has_all;
-    md_str_t*          all;        // md_array
 } vial_types_t;
 
-// Whether a top-level name is published: listed in __all__ when the script has one, else not starting with _
-bool vial_types_published(const vial_types_t* t, md_str_t name);
+// Whether a top-level name of this type is published: one that does not start with _, and whose length does not change
+// per frame unless it is a selection. t may be NULL, for the name alone.
+bool vial_types_published(md_str_t name, const vial_type_t* t);
 
 // Types the top-level statements of c's tree in order. Runs after vial_check_names.
 void vial_check_types(vial_check_t* c, vial_types_t* out);

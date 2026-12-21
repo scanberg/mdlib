@@ -143,16 +143,24 @@ enum {
     MD_VIAL_OUTPUT_TEMPORAL     = 1 << 0,   // a value per frame: frame stage, or over the trajectory keeping the frame
     MD_VIAL_OUTPUT_DISTRIBUTION = 1 << 1,   // a histogram over the frames, or an rdf; <path>/range holds its bins' range
     MD_VIAL_OUTPUT_PERIODIC     = 1 << 2,   // values that wrap, such as angles about an axis
-    // A volume over the frames, float[nx][ny][nz], k fastest: a density per Å³, published with <path>/origin [3] and
-    // <path>/basis [3][3] (Å, the corner of voxel [0][0][0] and one step along each index, in the volume's frame),
-    // <path>/bulk (the same density over the unit cell, NaN without one) and <path>/samples (what was added: frames,
-    // times structures for an sdf)
+    // A volume made of a point cloud, volume(cloud, ...): float[nx][ny][nz], k fastest, a density per Å³, published
+    // with <path>/origin [3] and <path>/basis [3][3] (Å, the corner of voxel [0][0][0] and one step along each index, in
+    // the volume's frame), <path>/bulk (the same density over the unit cell, NaN without one) and <path>/samples (what
+    // was added: frames, times structures for an sdf)
     MD_VIAL_OUTPUT_VOLUME       = 1 << 3,
-    MD_VIAL_OUTPUT_SDF          = 1 << 4,   // a volume in the frame of its structures, which drawing it places (md_vial_pose_t)
+    MD_VIAL_OUTPUT_SDF          = 1 << 4,   // of an sdf: in the frame of its structures, which drawing it places (md_vial_pose_t)
     // A matrix, to be shown as one: numbers of two dimensions that both run over selections (distances between each of
     // two sets of residues), or from a builtin that plots as a heatmap (contacts); not positions or components,
     // float[n][3]. Its rows' labels <path>/labels and its columns' <path>/column_labels where they are known. Truths per frame are kept as the frames each entry is true in (md_vial_eval_pairs), and have no <path>.
     MD_VIAL_OUTPUT_MATRIX       = 1 << 5,
+    // A point cloud, as sdf() and density() give (decided 12 December): the points added over the frames, quantized in
+    // the volume's box, which a volume is made from on demand (md_point_cloud.h; md_point_cloud_from_attributes reads
+    // them): <path>/points/codes U32 [n], each frame's offsets U64 [F + 1], bits U32 [4], the box origin F64 [3], axes
+    // F64 [3][3], pad F64 [3] and periodic U8 [1], the grid it makes by default, dims U32 [3] and sigma F64 [1], each
+    // frame's added U32 [F] and bulk F64 [F], cells F64 [F][3][3] over a cell, each point's weights F32 [n] where they
+    // have their own, and the groups STR [G] (elements) and group_weights F64 [G]. Its type is printed point_cloud[nx][ny]
+    // [nz] with the unit of that volume. No volume is published for it.
+    MD_VIAL_OUTPUT_POINT_CLOUD  = 1 << 6,
 };
 
 typedef struct md_vial_output_t {
@@ -224,6 +232,30 @@ size_t md_vial_builtin_names(md_str_t* out, size_t cap);
 
 // Whether a script, or a stored selection it reads, may bind name: an identifier that is no keyword and no built-in name
 bool md_vial_name_valid(md_str_t name);
+
+// What VIAL says of a name a script reads without binding it: a built-in function, a selector, a predefined set, a
+// property after a dot, or a def of the prelude. For a tooltip, a list of functions to pick from, and the reference's
+// index, which is generated from the same. A built-in's is declared once, with its parameters (src/vial/builtins.c); a
+// prelude def's is its header and its docstring (src/vial/prelude.vial).
+typedef struct md_vial_doc_t {
+    md_str_t name;
+    // How a script calls it, each of its forms: "within(r, of)", "angle(a, b, c)" and "angle(points)", "gyration(p:
+    // points, weights='mass')", "residue(id=, name=, kind=, ...)". Empty for what is not called, and the second for
+    // what has one form.
+    char     forms[2][224];
+    md_str_t result;    // what it gives, as the reference prints a type: "float[3] Å"; empty where it is not said
+    md_str_t doc;       // one line on what it is
+    md_str_t group;     // the heading the reference lists it under: "Geometry", "Prelude"
+} md_vial_doc_t;
+
+// Of a name. False when VIAL has no such name, or it starts with _.
+bool   md_vial_doc(md_str_t name, md_vial_doc_t* out);
+// Every name md_vial_doc knows, in the reference's order: how many there are, and up to cap of them into out, which
+// may be NULL
+size_t md_vial_doc_names(md_str_t* out, size_t cap);
+// Of the name at a byte offset of prog's source, where it reads a built-in or a def of the prelude and not a name
+// the script binds: for a tooltip on what the cursor is on. A def of the script's own gives its header and docstring.
+bool   md_vial_doc_at(const md_vial_program_t* prog, uint32_t offset, md_vial_doc_t* out);
 
 // The path attr() reads an attribute by, in a script evaluated over run: its name past "<run>/", empty when the
 // attribute is not one of the run's
@@ -349,9 +381,10 @@ size_t md_vial_eval_output_frames(const md_vial_eval_t* eval, md_str_t name, uin
 
 // An output over the trajectory, such as a histogram over the frames, computed again over chosen frames: those where
 // frames[f] is nonzero, from the per-frame values the evaluation kept, so nothing is evaluated again. What a plot
-// period shows (decided 31 October). An rdf keeps its counts per frame and is summed from them. A volume keeps nothing
-// per frame, nor does an rdf too long to keep, so its frames are read again, one after the other, with a reader of its
-// own: that takes as long as evaluating them did on one thread, and md_vial_eval_interrupt stops it (0 is returned).
+// period shows (decided 31 October). An rdf keeps its counts per frame and is summed from them; a volume is made from
+// its points (md_point_cloud_volume, as the volume is made over every frame). An rdf too long to keep has its frames
+// read again, one after the other, with a reader of its own: that takes as long as evaluating them did on one thread,
+// and md_vial_eval_interrupt stops it (0 is returned).
 // Into out as floats, NaN where missing; returns how many values it has, and writes them only when cap holds them all.
 // 0 when the run has not finished, or the output is not computed over the frames from per-frame values. Safe from any
 // thread once md_vial_eval_run has returned.

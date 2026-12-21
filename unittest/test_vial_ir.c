@@ -20,6 +20,9 @@
 
 #include "vial_test_systems.h"
 #include <core/md_pair_frames.h>
+#include <core/md_hash.h>
+#include <md_point_cloud.h>
+#include <md_element.h>
 
 // Phase 3: the array IR. Lowering, the passes and the interpreter are tested here; the reference's examples are in
 // test_vial_spec.c.
@@ -320,36 +323,132 @@ static vial_ssa_t vial_ir__output(const vial_ir_t* ir, const char* name) {
     return 0;
 }
 
-// __all__: exactly the names it lists are published; the others stay for hover, as _names do
-UTEST(vial_ir, all_publishes) {
+// What is published: every top-level name but one that starts with _, and but a value whose length changes per frame,
+// which has no series to be. Neither is an error, both are computed for what reads them, and hover shows them.
+UTEST(vial_ir, what_is_published) {
     md_allocator_i* alloc = md_arena_allocator_create(md_get_heap_allocator(), MD_MEGABYTES(4));
     const md_system_t* sys = vial_test_system('P');
     ASSERT_TRUE(sys != NULL);
-    const char* src = "ca = particle(name='CA')\nd = distance(ca[0], ca[14])\n_h = d * 2\nshown_too = _h + 1\n__all__ = ['d', '_h']\n";
-    md_vial_program_t* prog = md_vial_compile(md_str_from_cstr(src), &(md_vial_compile_desc_t){.sys = sys}, alloc);
-    ASSERT_EQ(0u, (unsigned)md_vial_diagnostics(prog, NULL));
+    const int64_t nf = vial_test_run('P');
+    ASSERT_GT(nf, 0);
+    const char* src = "ca = particle(name='CA')\nd = distance(ca[0], ca[14])\n_h = d * 2\nnear = residue(within(6.0, of=ca[7]))\n"
+                      "rows = distance(near.com, ca[7])\nfar = max(rows)\n";
+    md_vial_program_t* prog = md_vial_compile(md_str_from_cstr(src), &(md_vial_compile_desc_t){.sys = sys, .num_frames = (uint64_t)nf, .run = MD_STR_LIT("run")}, alloc);
+    const md_vial_diagnostic_t* dg;
+    const size_t nd = md_vial_diagnostics(prog, &dg);
+    size_t errors = 0;
+    bool told = false;
+    for (size_t i = 0; i < nd; ++i) {
+        errors += dg[i].severity == MD_VIAL_SEVERITY_ERROR;
+        told = told || !strncmp(dg[i].code, "W0401", 5);
+    }
+    EXPECT_EQ(0u, (unsigned)errors);
+    EXPECT_TRUE(told);
     const md_vial_output_t* o;
     const size_t n = md_vial_outputs(prog, &o);
-    bool d = false, h = false, s = false, ca = false, all = false;
+    bool d = false, h = false, near = false, rows = false, far = false;
     for (size_t i = 0; i < n; ++i) {
         d = d || md_str_eq(o[i].name, MD_STR_LIT("d"));
         h = h || md_str_eq(o[i].name, MD_STR_LIT("_h"));
-        s = s || md_str_eq(o[i].name, MD_STR_LIT("shown_too"));
-        ca = ca || md_str_eq(o[i].name, MD_STR_LIT("ca"));
-        all = all || md_str_eq(o[i].name, MD_STR_LIT("__all__"));
+        near = near || md_str_eq(o[i].name, MD_STR_LIT("near"));
+        rows = rows || md_str_eq(o[i].name, MD_STR_LIT("rows"));
+        far = far || md_str_eq(o[i].name, MD_STR_LIT("far"));
     }
     EXPECT_TRUE(d);
-    EXPECT_TRUE(h);         // listed, so published despite its _
-    EXPECT_FALSE(s);
-    EXPECT_FALSE(ca);
-    EXPECT_FALSE(all);
+    EXPECT_FALSE(h);
+    EXPECT_TRUE(near);      // a selection is a recipe, whatever its length
+    EXPECT_FALSE(rows);     // float[?]: no series
+    EXPECT_TRUE(far);       // reduced from it
     const vial_ir_t* ir = md_vial__run_ir(prog);
     ASSERT_TRUE(ir != NULL);
     for (size_t i = 0; i < md_array_size(ir->outputs); ++i) {
-        const bool listed = md_str_eq(ir->outputs[i].name, MD_STR_LIT("d")) || md_str_eq(ir->outputs[i].name, MD_STR_LIT("_h"));
-        EXPECT_EQ(!listed, ir->outputs[i].hidden);
+        const bool kept = md_str_eq(ir->outputs[i].name, MD_STR_LIT("_h")) || md_str_eq(ir->outputs[i].name, MD_STR_LIT("rows"));
+        EXPECT_EQ(kept, ir->outputs[i].hidden);
     }
+    // It evaluates, and what is reduced from the unpublished rows is there
+    md_vial_eval_t* e = md_vial_eval_create(prog, &(md_vial_eval_desc_t){.sys = sys, .run = MD_STR_LIT("run")}, alloc);
+    ASSERT_TRUE(e != NULL);
+    EXPECT_TRUE(md_vial_eval_run(e));
+    const md_attributes_t* at = md_vial_eval_attributes(e);
+    EXPECT_TRUE(md_attributes_find(at, MD_STR_LIT("script/far")) != NULL);
+    EXPECT_TRUE(md_attributes_find(at, MD_STR_LIT("script/rows")) == NULL);
+    md_vial_eval_free(e);
     md_vial_program_free(prog);
+    md_arena_allocator_destroy(alloc);
+}
+
+// fold(step, x, init, axis=0): one state along the first dimension of an array, within a frame, the state after each
+// element stacked. Against what reductions give: a running sum is cumsum, a running maximum ends at max. And rmsf, the
+// prelude's, against its definition.
+UTEST(vial_ir, fold_along_an_axis) {
+    const md_system_t* sys = vial_test_system('P');
+    ASSERT_TRUE(sys != NULL);
+    const int64_t nf = vial_test_run('P');
+    ASSERT_GT(nf, 2);
+    md_allocator_i* alloc = md_arena_allocator_create(md_get_heap_allocator(), MD_MEGABYTES(16));
+    const char* src =
+        "def add(s, v):\n    return s + v\n"
+        "def far(s, p):\n    return max(s, norm(p))\n"
+        "def in_a_row(n, h):\n    return where(h, n + 1, 0)\n"
+        "ca    = particle(name='CA').xyz\n"
+        "d     = norm(ca)\n"
+        "sums  = fold(add, d, init=0.0, axis=0)\n"
+        "e_sum = max(abs(sums - cumsum(d)))\n"
+        "tops  = fold(far, ca, init=0.0, axis=0)\n"
+        "e_max = abs(tops[-1] - max(d))\n"
+        "vec   = fold(add, ca, init=[0.0, 0.0, 0.0], axis=0)\n"
+        "e_vec = max(abs(vec[-1] - sum(ca, axis=0)))\n"
+        "row   = fold(in_a_row, d > 60.0, init=0, axis=0)\n"
+        "n_far = sum(d > 60.0)\n"
+        "ok    = max(row) <= n_far\n"
+        "four  = fold(add, [1.0, 2.0, 3.0, 4.0], init=0.0, axis=0)\n"
+        "fl    = rmsf(particle)\n"
+        "_p    = particle.xyz\n"
+        "_q    = fit(_p, at(_p, frame=0))\n"
+        "e_fl  = max(abs(fl - sqrt(sum(var(_q, axis='frame'), axis=1))))\n";
+    md_vial_program_t* prog = md_vial_compile(md_str_from_cstr(src), &(md_vial_compile_desc_t){.sys = sys, .num_frames = (uint64_t)nf, .run = MD_STR_LIT("run")}, alloc);
+    const md_vial_diagnostic_t* dg;
+    const size_t nd = md_vial_diagnostics(prog, &dg);
+    for (size_t i = 0; i < nd; ++i) printf("%.5s %.*s\n", dg[i].code, (int)dg[i].message.len, dg[i].message.ptr);
+    ASSERT_EQ(0u, (unsigned)nd);
+    md_vial_hover_t h;
+    ASSERT_TRUE(md_vial_hover(prog, (uint32_t)(strstr(src, "sums  =") - src), &h));
+    EXPECT_STREQ(u8"float[15] Å", h.type);
+    ASSERT_TRUE(md_vial_hover(prog, (uint32_t)(strstr(src, "vec   =") - src), &h));
+    EXPECT_STREQ(u8"float[15][3] Å", h.type);
+    ASSERT_TRUE(md_vial_hover(prog, (uint32_t)(strstr(src, "row   =") - src), &h));
+    EXPECT_STREQ("int[15]", h.type);
+    ASSERT_TRUE(md_vial_hover(prog, (uint32_t)(strstr(src, "four  =") - src), &h));
+    EXPECT_STREQ("float[4]", h.type);
+    md_vial_eval_t* e = md_vial_eval_create(prog, &(md_vial_eval_desc_t){.sys = sys, .run = MD_STR_LIT("run"), .executor = test_executor_of_threads(2)}, alloc);
+    ASSERT_TRUE(e != NULL);
+    ASSERT_TRUE(md_vial_eval_run(e));
+    const md_attributes_t* at = md_vial_eval_attributes(e);
+    const md_attribute_t* es = md_attributes_find(at, MD_STR_LIT("script/e_sum"));
+    const md_attribute_t* em = md_attributes_find(at, MD_STR_LIT("script/e_max"));
+    const md_attribute_t* ev = md_attributes_find(at, MD_STR_LIT("script/e_vec"));
+    const md_attribute_t* ok = md_attributes_find(at, MD_STR_LIT("script/ok"));
+    const md_attribute_t* f4 = md_attributes_find(at, MD_STR_LIT("script/four"));
+    const md_attribute_t* ef = md_attributes_find(at, MD_STR_LIT("script/e_fl"));
+    ASSERT_TRUE(es && em && ev && ok && f4 && ef && es->data && em->data && ev->data && ok->data && f4->data && ef->data);
+    for (int64_t f = 0; f < nf; ++f) {
+        EXPECT_NEAR(0.0f, ((const float*)es->data)[f], 2e-3f);      // sums of 15 distances of some 50 A, in another order
+        EXPECT_EQ(0.0f, ((const float*)em->data)[f]);
+        EXPECT_NEAR(0.0f, ((const float*)ev->data)[f], 2e-3f);
+        EXPECT_EQ(1, ((const uint8_t*)ok->data)[f]);
+    }
+    EXPECT_EQ(1.0f, ((const float*)f4->data)[0]);
+    EXPECT_EQ(3.0f, ((const float*)f4->data)[1]);
+    EXPECT_EQ(6.0f, ((const float*)f4->data)[2]);
+    EXPECT_EQ(10.0f, ((const float*)f4->data)[3]);
+    EXPECT_NEAR(0.0f, ((const float*)ef->data)[0], 1e-4f);
+    md_vial_eval_free(e);
+    md_vial_program_free(prog);
+    // Only the first dimension, or the frames
+    md_vial_program_t* bad = md_vial_compile(MD_STR_LIT("def add(s, v):\n    return s + v\nx = fold(add, particle.xyz, init=0.0, axis=1)\n"), &(md_vial_compile_desc_t){.sys = sys}, alloc);
+    ASSERT_EQ(1u, (unsigned)md_vial_diagnostics(bad, &dg));
+    EXPECT_EQ(0, strncmp(dg[0].code, "E0316", 5));
+    md_vial_program_free(bad);
     md_arena_allocator_destroy(alloc);
 }
 
@@ -683,7 +782,7 @@ UTEST(vial_ir, eval_threads) {
         "ends = distance(ca[0], ca[14])\n"
         "m    = mean(ends, axis='frame')\n"
         "dev  = ends - m\n"
-        "near = len(within(6.0, of=ca[0:3]))\n"
+        "near = count(within(6.0, of=ca[0:3]))\n"
         "cp   = distance(ca[0:5], ca[8:15], between='closest')\n"
         "big  = zeros(100) + ends\n"
         "acc  = cumulative(ends, op='sum')\n";
@@ -1985,7 +2084,7 @@ UTEST(vial_ir, hover_values) {
         ASSERT_TRUE(md_vial_expr_info(prog, AT("contacts(rs, cutoff", 1), &h));
         EXPECT_STREQ(u8"particle centres within 4.5 Å", h.note);
         ASSERT_TRUE(md_vial_expr_info(prog, AT("contacts(rs, surface", 1), &h));
-        EXPECT_STREQ("between van der Waals surfaces", h.note);
+        EXPECT_STREQ("van der Waals surfaces within 0.5 Å", h.note);
     }
     md_vial_draw_desc_t desc = {.prog = prog, .sys = sys, .run = MD_STR_LIT("run"), .frame = 3, .element = -1};
     md_vial_value_t v;
@@ -2671,6 +2770,8 @@ UTEST(vial_ir, attr_reads_the_run_per_frame) {
     ASSERT_NE(MD_ATTRIBUTE_INVALID, vial_ir__publish_f64(t, "run/t/obs/time", f1, MD_ATTRIBUTE_FLAG_TEMPORAL, md_unit_picosecond(), ot));
     ASSERT_NE(MD_ATTRIBUTE_INVALID, vial_ir__publish_f64(t, "run/t/obs/value", f1, MD_ATTRIBUTE_FLAG_TEMPORAL, md_unit_kelvin(), ov));
     ASSERT_NE(MD_ATTRIBUTE_INVALID, vial_ir__publish_f64(t, "run/t/obs/vec", f3, MD_ATTRIBUTE_FLAG_TEMPORAL, md_unit_none(), ow));
+    // A length a file gives in nm, as an energy file gives its box: read in VIAL's unit for a length
+    ASSERT_NE(MD_ATTRIBUTE_INVALID, vial_ir__publish_f64(t, "run/t/obs/len", f1, MD_ATTRIBUTE_FLAG_TEMPORAL, md_unit_nanometer(), ov));
     double* ov3 = md_alloc(alloc, R * sizeof(double));
     for (uint32_t r = 0; r < R; ++r) ov3[r] = 3.0 * ot[r];
     ASSERT_NE(MD_ATTRIBUTE_INVALID, vial_ir__publish_f64(t, "run/t/obs/value_b", f1, MD_ATTRIBUTE_FLAG_TEMPORAL, md_unit_kelvin(), ov3));
@@ -2695,7 +2796,7 @@ UTEST(vial_ir, attr_reads_the_run_per_frame) {
     ASSERT_NE(MD_ATTRIBUTE_INVALID, md_attributes_publish_atom_column(t, MD_STR_LIT("atom/q"), md_unit_elementary_charge(), 1, q0, N));
 
     const char* src = "v = attr('obs/value')\nw = attr('obs/vec')[2]\ns = attr('sparse/v')\nk = attr('k')[1]\n"
-                      "q = attr('q', of=particle[0:3])[2]\nvs = attr('obs/value*')\nvb = vs[1]\n";
+                      "q = attr('q', of=particle[0:3])[2]\nvs = attr('obs/value*')\nvb = vs[1]\nln = attr('obs/len')\nrl = attr('obs/len') / 1 nm\n";
     md_vial_program_t* prog = md_vial_compile(md_str_from_cstr(src), &(md_vial_compile_desc_t){.sys = &sys, .run = MD_STR_LIT("run/t")}, alloc);
     ASSERT_TRUE(prog != NULL);
     const md_vial_diagnostic_t* dg;
@@ -2709,6 +2810,10 @@ UTEST(vial_ir, attr_reads_the_run_per_frame) {
     EXPECT_TRUE(strstr(h.type, "missing") != NULL);
     ASSERT_TRUE(md_vial_hover(prog, (uint32_t)(strstr(src, "v = ") - src), &h));
     EXPECT_TRUE(strstr(h.type, "missing") == NULL);
+    ASSERT_TRUE(md_vial_hover(prog, (uint32_t)(strstr(src, "ln = ") - src), &h));
+    EXPECT_STREQ(u8"float Å", h.type);
+    ASSERT_TRUE(md_vial_hover(prog, (uint32_t)(strstr(src, "rl = ") - src), &h));
+    EXPECT_STREQ("float", h.type);
     md_vial_eval_t* e = md_vial_eval_create(prog, &(md_vial_eval_desc_t){.sys = &sys, .run = MD_STR_LIT("run/t"), .executor = test_executor_of_threads(2)}, alloc);
     ASSERT_TRUE(e != NULL);
     const bool ran = md_vial_eval_run(e);
@@ -2723,7 +2828,11 @@ UTEST(vial_ir, attr_reads_the_run_per_frame) {
     const md_attribute_t* aq = md_attributes_find(out, MD_STR_LIT("script/q"));
     const md_attribute_t* ak = md_attributes_find(out, MD_STR_LIT("script/k"));
     const md_attribute_t* ab = md_attributes_find(out, MD_STR_LIT("script/vb"));
+    const md_attribute_t* al = md_attributes_find(out, MD_STR_LIT("script/ln"));
+    const md_attribute_t* ar = md_attributes_find(out, MD_STR_LIT("script/rl"));
     ASSERT_TRUE(av && aw && as && aq && ak && ab && av->data && aw->data && as->data && aq->data && ak->data && ab->data);
+    ASSERT_TRUE(al && ar && al->data && ar->data);
+    EXPECT_TRUE(md_unit_equal(al->unit, md_unit_angstrom()));
     ASSERT_EQ(F, av->format.shape[0]);
     for (uint32_t f = 0; f < F; ++f) {
         EXPECT_NEAR(2.0 * ft[f], ((const float*)av->data)[f], 1e-3 * (1.0 + ft[f]));
@@ -2733,6 +2842,9 @@ UTEST(vial_ir, attr_reads_the_run_per_frame) {
         else EXPECT_TRUE(sv != sv);     // missing, published as NaN
         EXPECT_NEAR(100.0 * f + 2.0, ((const float*)aq->data)[f], 1e-3);
         EXPECT_NEAR(3.0 * ft[f], ((const float*)ab->data)[f], 1e-3 * (1.0 + ft[f]));
+        // 2 t nm is 20 t Å, and over 1 nm the number 2 t again
+        EXPECT_NEAR(20.0 * ft[f], ((const float*)al->data)[f], 1e-2 * (1.0 + ft[f]));
+        EXPECT_NEAR(2.0 * ft[f], ((const float*)ar->data)[f], 1e-3 * (1.0 + ft[f]));
     }
     EXPECT_NEAR(4.0, ((const float*)ak->data)[0], 1e-6);
     md_vial_eval_free(e);
@@ -3919,9 +4031,9 @@ UTEST(vial_ir, within_matches_matrix) {
     const char* src =
         "_e = distance(particle.xyz[:, None], particle[0:3].xyz)\n"
         "_f = distance(particle.xyz[:, None], particle(name='CA').xyz)\n"
-        "bad = abs(len(within(4.5, of=particle[0:3])) - sum(any(_e <= 4.5, axis=1)))"
-        " + abs(len(within(6.0, of=particle(name='CA'))) - sum(any(_f <= 6.0, axis=1)))"
-        " + abs(len(within(0.5, of=particle[0:3])) - sum(any(_e <= 0.5, axis=1)))\n";
+        "bad = abs(count(within(4.5, of=particle[0:3])) - sum(any(_e <= 4.5, axis=1)))"
+        " + abs(count(within(6.0, of=particle(name='CA'))) - sum(any(_f <= 6.0, axis=1)))"
+        " + abs(count(within(0.5, of=particle[0:3])) - sum(any(_e <= 0.5, axis=1)))\n";
     for (int plain = 0; plain < 2; ++plain) {
         vial_ir__run_t r;
         ASSERT_TRUE(vial_ir__start(&r, src, sys));
@@ -4143,8 +4255,8 @@ UTEST(vial_ir, at_in_a_def) {
     ASSERT_GT(vial_test_run('P'), 3);
     md_allocator_i* alloc = md_arena_allocator_create(md_get_heap_allocator(), MD_MEGABYTES(8));
     const char* src =
-        "def first_x(r: body):\n    return at(r.xyz, frame=0)[0, 0]\n"
-        "def drift(r: body):\n    return rmsd(r, at(r.xyz, frame=0))\n"
+        "def first_x(r: points):\n    return at(r.xyz, frame=0)[0, 0]\n"
+        "def drift(r: points):\n    return rmsd(r, at(r.xyz, frame=0))\n"
         "x0 = first_x(residue)\n"
         "x  = residue[1].xyz[0, 0]\n"
         "per_res = drift(residue)\n"
@@ -4184,8 +4296,18 @@ static double vial_ir__attr1(const md_attributes_t* at, const char* path, size_t
     return ((const double*)a->data)[i];
 }
 
-// sdf and density (decided 1 November): grids that follow what they cover, a density per Å³ that keeps the count it
-// was made from, and what places them published beside them
+// sdf and density (decided 1 November) are point clouds (decided 12 December): the points added over the frames, in
+// a box that follows what they cover, published as points; a volume is made of them on demand, a density per Å³ that
+// keeps the count it was made from, by volume() or wherever a float array is read
+static size_t vial_ir__cloud_volume(const md_attributes_t* at, const char* prefix, const md_point_cloud_volume_desc_t* desc, float** out,
+                                    md_point_cloud_grid_t* grid, md_allocator_i* alloc) {
+    md_point_cloud_t pc;
+    if (!md_point_cloud_from_attributes(&pc, at, prefix)) return 0;
+    const size_t nv = md_point_cloud_volume(NULL, 0, NULL, &pc, desc);
+    *out = md_alloc(alloc, nv * sizeof(float));
+    return md_point_cloud_volume(*out, nv, grid, &pc, desc);
+}
+
 UTEST(vial_ir, volumes) {
     const md_system_t* sys = vial_test_system('P');
     ASSERT_TRUE(sys != NULL);
@@ -4199,104 +4321,202 @@ UTEST(vial_ir, volumes) {
         "ds = density(particle(), box=((-100.0, -100.0, -100.0), (100.0, 100.0, 100.0)), samples=0.25, sigma=6.0)\n"
         "dc = density(particle(name='CA'), samples=1)\n"
         "dm = density(particle(name='CA'), samples=1, weights='mass')\n"
-        "n  = max(s)\n";
+        "n  = max(s)\n"
+        "s2 = s\n"
+        "vs = volume(s, samples=2, sigma=0.05 nm)\n"
+        "v0 = volume(s)\n"
+        "t  = s * 2.0\n"
+        "s0 = sdf(residue[1:5], particle(name='O'), 6.0, sigma=0)\n"
+        "dx = density(particle(name='O').xyz, samples=1)\n";
     md_vial_program_t* prog = md_vial_compile(md_str_from_cstr(src), &(md_vial_compile_desc_t){.sys = sys, .run = MD_STR_LIT("run")}, alloc);
     ASSERT_TRUE(prog != NULL);
     const md_vial_diagnostic_t* dg;
     const size_t ndg = md_vial_diagnostics(prog, &dg);
     for (size_t i = 0; i < ndg; ++i) printf("%.5s %.*s\n", dg[i].code, (int)dg[i].message.len, dg[i].message.ptr);
     ASSERT_EQ(0u, (unsigned)ndg);
-    // Types: 12 Å at 4 per Å is 48 a side; 12, 8 and 6 Å at 2 per Å are 24, 16 and 12, rounded up to 24, 16 and 16
+    // Types: the volume each makes by default. 12 Å at 4 per Å is 48 a side; 12, 8 and 6 Å at 2 per Å are 24, 16 and
+    // 12, rounded up to 24, 16 and 16. A name bound to a cloud is one; what is computed of one is its volume.
     const md_vial_output_t* os = vial_ir__pub(prog, "s");
     const md_vial_output_t* ow = vial_ir__pub(prog, "sw");
     const md_vial_output_t* od = vial_ir__pub(prog, "d");
     const md_vial_output_t* oc = vial_ir__pub(prog, "dc");
-    ASSERT_TRUE(os && ow && od && oc);
-    EXPECT_STREQ("float[48][48][48] count/Å³", os->type);
-    EXPECT_STREQ("float[24][16][16] u/Å³", ow->type);
-    EXPECT_STREQ("float[56][56][56] count/Å³", od->type);
     const md_vial_output_t* om = vial_ir__pub(prog, "dm");
-    ASSERT_TRUE(om != NULL);
-    EXPECT_STREQ(u8"float[n][n][n] u/Å³", om->type);     // weights='mass' as everywhere: the masses' unit per Å³
+    const md_vial_output_t* o2 = vial_ir__pub(prog, "s2");
+    const md_vial_output_t* ov = vial_ir__pub(prog, "vs");
+    const md_vial_output_t* o0 = vial_ir__pub(prog, "v0");
+    ASSERT_TRUE(os && ow && od && oc && om && o2 && ov && o0);
+    EXPECT_STREQ("point_cloud[48][48][48] count/Å³", os->type);
+    EXPECT_STREQ("point_cloud[24][16][16] u/Å³", ow->type);
+    EXPECT_STREQ("point_cloud[56][56][56] count/Å³", od->type);
+    EXPECT_STREQ(u8"point_cloud[n][n][n] u/Å³", om->type);    // weights='mass' as everywhere: the masses' unit per Å³
+    EXPECT_STREQ("point_cloud[48][48][48] count/Å³", o2->type);
+    EXPECT_STREQ("float[24][24][24] count/Å³", ov->type);
+    EXPECT_STREQ("float[48][48][48] count/Å³", o0->type);
+    EXPECT_TRUE(vial_ir__pub(prog, "t") == NULL);              // a volume computed of a cloud has nowhere to be placed
     EXPECT_EQ(MD_VIAL_STAGE_TRAJECTORY, os->stage);
-    EXPECT_EQ((uint32_t)(MD_VIAL_OUTPUT_VOLUME | MD_VIAL_OUTPUT_SDF), os->flags);
-    EXPECT_EQ((uint32_t)MD_VIAL_OUTPUT_VOLUME, od->flags);
-    EXPECT_EQ((uint32_t)MD_VIAL_OUTPUT_VOLUME, oc->flags);
+    EXPECT_EQ((uint32_t)(MD_VIAL_OUTPUT_POINT_CLOUD | MD_VIAL_OUTPUT_SDF), os->flags);
+    EXPECT_EQ((uint32_t)(MD_VIAL_OUTPUT_POINT_CLOUD | MD_VIAL_OUTPUT_SDF), o2->flags);
+    EXPECT_EQ((uint32_t)MD_VIAL_OUTPUT_POINT_CLOUD, od->flags);
+    EXPECT_EQ((uint32_t)MD_VIAL_OUTPUT_POINT_CLOUD, oc->flags);
+    EXPECT_EQ((uint32_t)(MD_VIAL_OUTPUT_VOLUME | MD_VIAL_OUTPUT_SDF), ov->flags);
 
     for (int threads = 1; threads <= 4; threads += 3) {
         md_vial_eval_t* e = md_vial_eval_create(prog, &(md_vial_eval_desc_t){.sys = sys, .run = MD_STR_LIT("run"), .executor = test_executor_of_threads((uint32_t)(threads))}, alloc);
         ASSERT_TRUE(e != NULL);
         ASSERT_TRUE(md_vial_eval_run(e));
         const md_attributes_t* at = md_vial_eval_attributes(e);
-        // The box holds every particle, so a density over it, by voxel volume, holds them all: cloud in cell keeps
-        // what it spreads, and so does smoothing away from the edges
-        const md_attribute_t* ad = md_attributes_find(at, MD_STR_LIT("script/d"));
-        const md_attribute_t* as = md_attributes_find(at, MD_STR_LIT("script/ds"));
-        ASSERT_TRUE(ad && as);
-        ASSERT_EQ(3u, ad->format.rank);
-        EXPECT_EQ(56u, ad->format.shape[0]);
-        const double step = vial_ir__attr1(at, "script/d/basis", 0);
+        // A cloud publishes its points, and no volume
+        EXPECT_TRUE(md_attributes_find(at, MD_STR_LIT("script/d")) == NULL);
+        EXPECT_TRUE(md_attributes_find(at, MD_STR_LIT("script/d/origin")) == NULL);
+        // The box holds every particle, so a volume over it, by voxel volume, holds them all: cloud in cell keeps what
+        // it spreads, and so does smoothing away from the edges
+        float *dv, *dsv;
+        md_point_cloud_grid_t g, gs;
+        ASSERT_EQ((size_t)56 * 56 * 56, vial_ir__cloud_volume(at, "script/d", NULL, &dv, &g, alloc));
+        ASSERT_EQ((size_t)56 * 56 * 56, vial_ir__cloud_volume(at, "script/ds", NULL, &dsv, &gs, alloc));
+        const double step = g.basis[0][0];
         EXPECT_NEAR(200.0 / 56.0, step, 1e-9);
-        EXPECT_EQ(0.0, vial_ir__attr1(at, "script/d/basis", 1));
-        EXPECT_EQ(-100.0, vial_ir__attr1(at, "script/d/origin", 0));
-        EXPECT_EQ((double)nf, vial_ir__attr1(at, "script/d/samples", 0));
+        EXPECT_EQ(0.0, g.basis[0][1]);
+        EXPECT_EQ(-100.0, g.origin[0]);
+        EXPECT_EQ((uint64_t)nf, g.added);
         double sum = 0, ssum = 0;
-        for (size_t i = 0; i < 56 * 56 * 56; ++i) { sum += ((const float*)ad->data)[i]; ssum += ((const float*)as->data)[i]; }
+        for (size_t i = 0; i < 56 * 56 * 56; ++i) { sum += dv[i]; ssum += dsv[i]; }
         EXPECT_NEAR((double)sys->atom.count, sum * step * step * step, 1e-2);
         EXPECT_NEAR((double)sys->atom.count, ssum * step * step * step, 1e-2);
         // The bulk density: the particles over the cell
         const double cellv = 46.645 * 96.666 * 48.362;
-        EXPECT_NEAR(sys->atom.count / cellv, vial_ir__attr1(at, "script/d/bulk", 0), 1e-6);
+        EXPECT_NEAR(sys->atom.count / cellv, g.bulk, 1e-6);
         // Over the cell: every CA in it, wrapped
-        const md_attribute_t* ac = md_attributes_find(at, MD_STR_LIT("script/dc"));
-        ASSERT_TRUE(ac != NULL);
-        const size_t nc = (size_t)ac->format.shape[0] * ac->format.shape[1] * ac->format.shape[2];
-        EXPECT_EQ(48u, ac->format.shape[0]);
-        EXPECT_EQ(104u, ac->format.shape[1]);
-        EXPECT_EQ(56u, ac->format.shape[2]);
+        float* cv;
+        md_point_cloud_grid_t gc;
+        const size_t nc = vial_ir__cloud_volume(at, "script/dc", NULL, &cv, &gc, alloc);
+        EXPECT_EQ(48u, gc.dims[0]);
+        EXPECT_EQ(104u, gc.dims[1]);
+        EXPECT_EQ(56u, gc.dims[2]);
+        ASSERT_EQ((size_t)48 * 104 * 56, nc);
         double csum = 0;
-        for (size_t i = 0; i < nc; ++i) csum += ((const float*)ac->data)[i];
+        for (size_t i = 0; i < nc; ++i) csum += cv[i];
         EXPECT_NEAR(15.0, csum * cellv / (double)nc, 1e-2);
-        EXPECT_NEAR(46.645 / 48, vial_ir__attr1(at, "script/dc/basis", 0), 1e-4);
-        EXPECT_NEAR(96.666 / 104, vial_ir__attr1(at, "script/dc/basis", 4), 1e-4);
-        // An sdf: four structures each frame, in their own frame, centred
-        const md_attribute_t* asd = md_attributes_find(at, MD_STR_LIT("script/s"));
-        ASSERT_TRUE(asd != NULL);
-        EXPECT_EQ(-6.0, vial_ir__attr1(at, "script/s/origin", 2));
-        EXPECT_EQ(0.25, vial_ir__attr1(at, "script/s/basis", 8));
-        EXPECT_EQ(4.0 * nf, vial_ir__attr1(at, "script/s/samples", 0));
+        EXPECT_NEAR(46.645 / 48, gc.basis[0][0], 1e-4);
+        EXPECT_NEAR(96.666 / 104, gc.basis[1][1], 1e-4);
+        // An sdf: four structures each frame, in their own frame, centred; its volume as max() reads it
+        md_point_cloud_t pc;
+        ASSERT_TRUE(md_point_cloud_from_attributes(&pc, at, "script/s"));
+        EXPECT_EQ(nf, pc.num_frames);
+        EXPECT_EQ(48u, pc.dims[0]);
+        EXPECT_EQ(1u, pc.num_groups);                   // every O
+        EXPECT_EQ(0u, pc.box.bits[3]);                  // 11:11:10
+        // No sigma= given: NaN, and the group smoothed by oxygen's van der Waals radius, 90% of a point within it
+        EXPECT_TRUE(isnan(pc.sigma));
+        ASSERT_TRUE(pc.group_sigmas != NULL);
+        const double sigma_o = (double)md_atomic_number_vdw_radius(8) / 2.5003;
+        EXPECT_NEAR(1.52 / 2.5003, sigma_o, 1e-6);
+        EXPECT_EQ(sigma_o, pc.group_sigmas[0]);
+        EXPECT_TRUE(pc.weights == NULL);
+        EXPECT_GT(pc.offsets[nf], (uint64_t)nf);
+        for (int64_t f = 0; f < nf; ++f) EXPECT_EQ(4u, pc.added[f]);
+        const size_t nv = 48 * 48 * 48;
+        float* sv = md_alloc(alloc, nv * sizeof(float));
+        md_point_cloud_grid_t sg;
+        ASSERT_EQ(nv, md_point_cloud_volume(sv, nv, &sg, &pc, NULL));
+        EXPECT_EQ(-6.0, sg.origin[2]);
+        EXPECT_EQ(0.25, sg.basis[2][2]);
+        EXPECT_EQ(4.0 * nf, (double)sg.added);
         double smax = 0, stot = 0;
-        for (size_t i = 0; i < 48 * 48 * 48; ++i) { smax = MD_MAX(smax, ((const float*)asd->data)[i]); stot += ((const float*)asd->data)[i]; }
+        for (size_t i = 0; i < nv; ++i) { smax = MD_MAX(smax, sv[i]); stot += sv[i]; }
         EXPECT_GT(stot, 0.0);
         const md_attribute_t* an = md_attributes_find(at, MD_STR_LIT("script/n"));
         ASSERT_TRUE(an != NULL);
         EXPECT_EQ((float)smax, ((const float*)an->data)[0]);
-        // Weighted by mass: an O weighs 16, so the volume is 16 times the count, where the grids are alike
-        const md_attribute_t* aw = md_attributes_find(at, MD_STR_LIT("script/sw"));
-        ASSERT_TRUE(aw != NULL);
-        double wtot = 0;
-        for (size_t i = 0; i < 24 * 16 * 16; ++i) wtot += ((const float*)aw->data)[i];
-        EXPECT_GT(wtot, 0.0);
+        // volume(s): the cloud's own volume, bit for bit, placed; on another grid, smoothed as asked (0.05 nm in Å)
+        const md_attribute_t* a0 = md_attributes_find(at, MD_STR_LIT("script/v0"));
+        ASSERT_TRUE(a0 != NULL);
+        EXPECT_EQ(0, memcmp(sv, a0->data, nv * sizeof(float)));
+        EXPECT_EQ(-6.0, vial_ir__attr1(at, "script/v0/origin", 2));
+        EXPECT_EQ(0.25, vial_ir__attr1(at, "script/v0/basis", 8));
+        EXPECT_EQ(4.0 * nf, vial_ir__attr1(at, "script/v0/samples", 0));
+        const md_attribute_t* avs = md_attributes_find(at, MD_STR_LIT("script/vs"));
+        ASSERT_TRUE(avs != NULL);
+        EXPECT_EQ(24u, avs->format.shape[0]);
+        EXPECT_EQ(0.5, vial_ir__attr1(at, "script/vs/basis", 0));
+        float* v2 = md_alloc(alloc, 24 * 24 * 24 * sizeof(float));
+        ASSERT_EQ((size_t)24 * 24 * 24, md_point_cloud_volume(v2, 24 * 24 * 24, NULL, &pc,
+                  &(md_point_cloud_volume_desc_t){.dims = {24, 24, 24}, .sigma_given = true, .sigma = 0.5}));
+        EXPECT_EQ(0, memcmp(v2, avs->data, 24 * 24 * 24 * sizeof(float)));
+        // volume(s) by default is smoothed by the group's own: the same as smoothed by oxygen's, given
+        float* vo = md_alloc(alloc, nv * sizeof(float));
+        ASSERT_EQ(nv, md_point_cloud_volume(vo, nv, NULL, &pc, &(md_point_cloud_volume_desc_t){.sigma_given = true, .sigma = sigma_o}));
+        EXPECT_EQ(0, memcmp(vo, a0->data, nv * sizeof(float)));
+        // sigma=0: none, for every group
+        md_point_cloud_t p0;
+        ASSERT_TRUE(md_point_cloud_from_attributes(&p0, at, "script/s0"));
+        EXPECT_EQ(0.0, p0.sigma);
+        // Given: that, whatever the groups'
+        md_point_cloud_t pds;
+        ASSERT_TRUE(md_point_cloud_from_attributes(&pds, at, "script/ds"));
+        EXPECT_EQ(6.0, pds.sigma);
+        // Positions of known particles, one group of none: smoothed by the mean radius of those its points are of, O's
+        md_point_cloud_t px;
+        ASSERT_TRUE(md_point_cloud_from_attributes(&px, at, "script/dx"));
+        EXPECT_EQ(1u, px.num_groups);
+        EXPECT_NEAR(sigma_o, px.group_sigmas[0], 1e-6);
+        // Weighted by numbers: each point keeps its own
+        md_point_cloud_t pw;
+        ASSERT_TRUE(md_point_cloud_from_attributes(&pw, at, "script/sw"));
+        EXPECT_TRUE(pw.weights != NULL);
+        // weights='mass' over the CAs: one group, of carbon, weighing its mass; the points keep no weights
+        md_point_cloud_t pm;
+        ASSERT_TRUE(md_point_cloud_from_attributes(&pm, at, "script/dm"));
+        EXPECT_EQ(1u, pm.num_groups);
+        EXPECT_TRUE(pm.weights == NULL);
+        EXPECT_NEAR(12.011, pm.group_weights[0], 1e-2);
+        EXPECT_TRUE(pm.box.periodic);
+        EXPECT_TRUE(pm.cells != NULL);
+        // Every particle: in groups by element; a group weighed twice is twice the volume
+        md_point_cloud_t pd;
+        ASSERT_TRUE(md_point_cloud_from_attributes(&pd, at, "script/d"));
+        EXPECT_GT(pd.num_groups, 2u);
+        // Each element's group by its own radius: as many distinct as there are elements, hydrogen's the narrowest
+        const md_attribute_t* agn = md_attributes_find(at, MD_STR_LIT("script/d/points/groups"));
+        ASSERT_TRUE(agn != NULL);
+        for (uint32_t k = 0; k < pd.num_groups; ++k) {
+            const md_str_t sym = md_attribute_str(at, agn, k);
+            const md_atomic_number_t z = md_atomic_number_from_symbol(sym, false);
+            ASSERT_GT((int)z, 0);
+            EXPECT_EQ((double)md_atomic_number_vdw_radius(z) / 2.5003, pd.group_sigmas[k]);
+        }
+        const size_t nd = 56 * 56 * 56;
+        float* d2 = md_alloc(alloc, nd * sizeof(float));
+        double twice[MD_POINT_CLOUD_MAX_GROUPS];
+        for (uint32_t k = 0; k < pd.num_groups; ++k) twice[k] = 2.0 * pd.group_weights[k];
+        ASSERT_EQ(nd, md_point_cloud_volume(d2, nd, NULL, &pd, &(md_point_cloud_volume_desc_t){.group_weights = twice}));
+        double s2 = 0;
+        for (size_t i = 0; i < nd; ++i) s2 += d2[i];
+        EXPECT_NEAR(2.0 * sum, s2, 1e-6 * s2);
 
-        // Over chosen frames: every frame is what was published; its size is known without reading a frame
+        // Over chosen frames (md_vial_eval_aggregate): from the points, nothing read again; every frame is the volume
         uint8_t* all = md_alloc(alloc, (size_t)nf);
         memset(all, 1, (size_t)nf);
-        const size_t nv = 48 * 48 * 48;
         EXPECT_EQ(nv, md_vial_eval_aggregate(e, MD_STR_LIT("s"), all, NULL, 0));
         float* over = md_alloc(alloc, nv * sizeof(float));
         ASSERT_EQ(nv, md_vial_eval_aggregate(e, MD_STR_LIT("s"), all, over, nv));
-        double maxdiff = 0;
-        for (size_t i = 0; i < nv; ++i) maxdiff = MD_MAX(maxdiff, fabs((double)over[i] - ((const float*)asd->data)[i]));
-        EXPECT_LT(maxdiff, 1e-5 * (smax + 1));
-        // The first frame alone is not the whole
+        EXPECT_EQ(0, memcmp(over, sv, nv * sizeof(float)));
         uint8_t* one = md_alloc(alloc, (size_t)nf);
         memset(one, 0, (size_t)nf);
         one[0] = 1;
         ASSERT_EQ(nv, md_vial_eval_aggregate(e, MD_STR_LIT("s"), one, over, nv));
+        ASSERT_EQ(nv, md_point_cloud_volume(sv, nv, NULL, &pc, &(md_point_cloud_volume_desc_t){.frames = one}));
+        EXPECT_EQ(0, memcmp(over, sv, nv * sizeof(float)));
         double osum = 0;
         for (size_t i = 0; i < nv; ++i) osum += over[i];
         EXPECT_GT(osum, 0.0);
         EXPECT_NE(osum, stot);
+        // The same bits on any number of threads
+        static uint64_t codes_hash, volume_hash;
+        const uint64_t ch = md_hash64(pc.codes, (size_t)pc.offsets[nf] * sizeof(uint32_t), 0);
+        const uint64_t vh = md_hash64(a0->data, nv * sizeof(float), 0);
+        if (threads == 1) { codes_hash = ch; volume_hash = vh; }
+        else { EXPECT_EQ(codes_hash, ch); EXPECT_EQ(volume_hash, vh); }
         md_vial_eval_free(e);
     }
 
@@ -4654,9 +4874,9 @@ UTEST(vial_ir, units_convert) {
         "l_nm = [d, 1 nm]\n"                                          "l_a = [d, 10.0]\n"
         "k_nm = concatenate((_qa, _qn))[5:, 0]\n"                     "k_a = _qa[:, 0]\n"
         "h_nm = histogram(d, axis='frame', bins=10, range=(0.0, 2 nm))\n"   "h_a = histogram(d, axis='frame', bins=10, range=(0.0, 20.0))\n"
-        "s_nm = sdf(residue[1:5], particle(name='O'), 0.6 nm, sigma=0.05 nm)\n"   "s_a = sdf(residue[1:5], particle(name='O'), 6.0, sigma=0.5)\n"
-        "dn_nm = density(particle, box=((0.0, 0.0, 0.0), (4 nm, 4 nm, 4 nm)), samples=1)\n"
-        "dn_a = density(particle, box=((0.0, 0.0, 0.0), (40.0, 40.0, 40.0)), samples=1)\n"
+        "s_nm = volume(sdf(residue[1:5], particle(name='O'), 0.6 nm, sigma=0.05 nm))\n"   "s_a = volume(sdf(residue[1:5], particle(name='O'), 6.0, sigma=0.5))\n"
+        "dn_nm = volume(density(particle, box=((0.0, 0.0, 0.0), (4 nm, 4 nm, 4 nm)), samples=1))\n"
+        "dn_a = volume(density(particle, box=((0.0, 0.0, 0.0), (40.0, 40.0, 40.0)), samples=1))\n"
         "fit_nm = fit(_qn, at(_qn, frame=0))\n"
         "sp = sphere(particle[0], 0.3 nm)\n";
     md_vial_program_t* prog = md_vial_compile(md_str_from_cstr(src), &(md_vial_compile_desc_t){.sys = sys, .run = MD_STR_LIT("run")}, alloc);
@@ -4780,6 +5000,9 @@ UTEST(vial_ir, volume_diagnostics) {
         {"v = sdf(residue[1:5], residue, 6.0)\n", "E0313"},                      // an array of sets is no target
         {"v = sdf(residue[1:5], particle(name='O'), 6.0, samples=0)\n", "E0313"},
         {"v = density(particle(), box=((0, 0, 0), (0, 10, 10)))\n", "E0313"},
+        {"s = sdf(residue[1:5], particle(name='O'), 6.0)\nv = volume(s * 2.0)\n", "E0313"},     // a volume is never a cloud again
+        {"v = volume(zeros(3))\n", "E0313"},
+        {"s = sdf(residue[1:5], particle(name='O'), 6.0)\nv = volume(s, samples=0)\n", "E0313"},
         {"x = 4.0\nv = sdf(residue[1:5], particle(name='O'), 6.0, ref=particle(name='O').xyz)\n", "E0313"},
     };
     for (size_t i = 0; i < MD_COUNTOF(cases); ++i) {
@@ -4860,15 +5083,25 @@ UTEST(vial_ir, mcs) {
     md_arena_allocator_destroy(alloc);
 }
 
+// The volume a point cloud published at path makes by default (heap, *n floats), or NULL
+static float* vial_ir__cloud_grid(const md_attributes_t* at, const char* path, size_t* n) {
+    md_point_cloud_t pc;
+    if (!md_point_cloud_from_attributes(&pc, at, path)) return NULL;
+    *n = md_point_cloud_volume(NULL, 0, NULL, &pc, NULL);
+    float* v = md_alloc(md_get_heap_allocator(), *n * sizeof(float));
+    if (v && md_point_cloud_volume(v, *n, NULL, &pc, NULL) != *n) { md_free(md_get_heap_allocator(), v, *n * sizeof(float)); return NULL; }
+    return v;
+}
+
 static double vial_ir__max_diff(const md_attributes_t* at, const char* p, const char* q, size_t* n_out) {
-    const md_attribute_t* a = md_attributes_find(at, md_str_from_cstr(p));
-    const md_attribute_t* b = md_attributes_find(at, md_str_from_cstr(q));
-    if (!a || !b || !a->data || !b->data) return INFINITY;
-    const size_t n = md_attribute_element_count(&a->format);
-    if (n != md_attribute_element_count(&b->format)) return INFINITY;
-    double d = 0;
-    for (size_t i = 0; i < n; ++i) d = MD_MAX(d, fabs((double)((const float*)a->data)[i] - ((const float*)b->data)[i]));
-    if (n_out) *n_out = n;
+    size_t n = 0, m = 0;
+    float* a = vial_ir__cloud_grid(at, p, &n);
+    float* b = vial_ir__cloud_grid(at, q, &m);
+    double d = (!a || !b || n != m) ? INFINITY : 0.0;
+    for (size_t i = 0; d < INFINITY && i < n; ++i) d = MD_MAX(d, fabs((double)a[i] - b[i]));
+    if (n_out && d < INFINITY) *n_out = n;
+    if (a) md_free(md_get_heap_allocator(), a, n * sizeof(float));
+    if (b) md_free(md_get_heap_allocator(), b, m * sizeof(float));
     return d;
 }
 
@@ -4918,15 +5151,23 @@ UTEST(vial_ir, sdf_columns) {
     EXPECT_LT(vial_ir__max_diff(at, "script/s", "script/rv", NULL), 2e-4);    // the fits sum in another order
     // The same structures twice through mcs over arrays: the same density per structure, twice as much added
     EXPECT_LT(vial_ir__max_diff(at, "script/s", "script/s2", NULL), 1e-4);
-    EXPECT_EQ(2 * vial_ir__attr1(at, "script/s/samples", 0), vial_ir__attr1(at, "script/s2/samples", 0));
+    md_point_cloud_t p1, p2;
+    ASSERT_TRUE(md_point_cloud_from_attributes(&p1, at, "script/s"));
+    ASSERT_TRUE(md_point_cloud_from_attributes(&p2, at, "script/s2"));
+    md_point_cloud_grid_t g1, g2;
+    ASSERT_TRUE(md_point_cloud_grid(&g1, &p1, NULL) && md_point_cloud_grid(&g2, &p2, NULL));
+    EXPECT_EQ(2 * g1.added, g2.added);
     // Four alike residues through one mcs: the same as the four fitted as they are, on their heavy atoms
     EXPECT_LT(vial_ir__max_diff(at, "script/c1", "script/ct", NULL), 1e10);     // both exist; c1 has four rows, ct five
     // A structure not alike, the last residue with its OXT, joins by the five heavy atoms it has in common
-    const md_attribute_t* act = md_attributes_find(at, MD_STR_LIT("script/ct"));
-    ASSERT_TRUE(act != NULL);
+    size_t nct = 0;
+    float* ct = vial_ir__cloud_grid(at, "script/ct", &nct);
+    ASSERT_TRUE(ct != NULL);
+    ASSERT_EQ((size_t)40 * 40 * 40, nct);
     double tot = 0;
-    for (size_t i = 0; i < 40 * 40 * 40; ++i) tot += ((const float*)act->data)[i];
+    for (size_t i = 0; i < nct; ++i) tot += ct[i];
     EXPECT_GT(tot, 0.0);
+    md_free(md_get_heap_allocator(), ct, nct * sizeof(float));
     // Drawn: every structure with its pose
     const uint32_t expr = md_vial_expr_at(prog, (uint32_t)(strstr(src, "sdf(mcs(residue[1:5], residue[14:15])") - src));
     md_vial_drawing_t dr;

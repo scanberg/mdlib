@@ -207,6 +207,8 @@ set(MD_ANALYSIS_FILES
   src/analysis/md_interaction.h
   src/analysis/md_mcs.c
   src/analysis/md_mcs.h
+  src/analysis/md_point_cloud.c
+  src/analysis/md_point_cloud.h
   src/analysis/md_pucker.c
   src/analysis/md_pucker.h
 )
@@ -883,6 +885,15 @@ if (MD_ENABLE_GPU)
               iso_dmat_rows iso_points_load iso_points_store
               iso_comp_corners iso_comp_vertices iso_dloc_corners iso_dloc_vertices iso_comp_model
     DEPENDS   ${CMAKE_CURRENT_SOURCE_DIR}/src/shaders/gto/gto_gemm_core.slang
+  )
+  # md_point_cloud_gpu: point clouds deposited into a field, a channel each, smoothed by each group's sigma
+  # (md_point_cloud_gpu.h)
+  target_sources(mdlib PRIVATE src/analysis/md_point_cloud_gpu.c src/analysis/md_point_cloud_gpu.h)
+  compile_gpu_shaders(md_point_cloud_shaders.inl
+    TARGET    mdlib
+    NAMESPACE md_shader
+    SOURCE    ${CMAKE_CURRENT_SOURCE_DIR}/src/shaders/analysis/md_point_cloud.slang
+    ENTRIES   pc_count pc_max pc_scale pc_deposit pc_convert pc_smooth pc_smooth_z pc_smooth_xy pc_accumulate pc_store
   )
   # md_gto.c includes one aggregate header rather than two.
   configure_file(${CMAKE_CURRENT_SOURCE_DIR}/src/shaders/gto_gpu_shaders.inl
