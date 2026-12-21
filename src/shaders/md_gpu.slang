@@ -167,9 +167,11 @@ export T getDescriptorFromHandle<T>(DescriptorHandle<T> handle) where T : IOpaqu
 // Direct draws (md_gpu_draw / md_gpu_draw_indexed) have no base vertex or base
 // instance, so SV_VertexID and SV_InstanceID are already draw-relative on
 // every backend. Indirect commands carry bases, and there the targets differ:
-// Slang's SPIR-V subtracts them, Metal's [[vertex_id]] / [[instance_id]]
-// include them. Shaders drawn indirectly pass the bases in and get the
-// draw-relative id everywhere:
+// Slang's SPIR-V subtracts them, but on Metal SV_VertexID is [[vertex_id]], which
+// includes the base. SV_InstanceID is draw-relative on Metal as well as of Slang
+// 2026.24.2 (2026.8.1 left the base in), so nothing is subtracted from it here.
+// Shaders drawn indirectly pass the bases in and get the draw-relative id
+// everywhere:
 //
 //     VOut vs_main(uint vid : SV_VertexID, uint iid : SV_InstanceID,
 //                  uint base_vertex : SV_StartVertexLocation,
@@ -190,10 +192,7 @@ uint md_draw_vertex(uint vid, uint base_vertex) {
 }
 
 uint md_draw_instance(uint iid, uint base_instance) {
-    __target_switch {
-    case metal: return iid - base_instance;
-    default:    return iid;
-    }
+    return iid;
 }
 
 #endif // MD_GPU_SLANG_INCLUDED
