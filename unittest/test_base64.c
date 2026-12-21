@@ -71,3 +71,45 @@ UTEST(base64, invalid_character) {
     int dec_len = md_base64_decode(dec_buf, enc, (int)strlen(enc));
     EXPECT_EQ(0, dec_len);
 }
+
+// Line breaks count for nothing, however many they are and wherever they are: as MIME (every 76 characters) and PEM (every
+// 64) have them, with a trailing one, and between any two characters
+UTEST(base64, line_breaks) {
+    char raw[256], enc[512], text[2048], dec[512];
+    for (size_t i = 0; i < sizeof(raw); ++i) raw[i] = (char)(i * 37 + 11);
+
+    static const char* breaks[] = {"\n", "\r\n"};
+    static const size_t widths[] = {1, 3, 4, 5, 64, 76};
+    for (size_t len = 1; len <= sizeof(raw); len += (len < 8) ? 1 : 31) {
+        const size_t enc_len = md_base64_encode(enc, raw, len);
+        for (size_t b = 0; b < MD_COUNTOF(breaks); ++b) {
+            for (size_t w = 0; w < MD_COUNTOF(widths); ++w) {
+                size_t n = 0;
+                for (size_t i = 0; i < enc_len; ++i) {
+                    text[n++] = enc[i];
+                    if ((i + 1) % widths[w] == 0 || i + 1 == enc_len) {
+                        for (const char* c = breaks[b]; *c; ++c) text[n++] = *c;
+                    }
+                }
+                memset(dec, 0x5A, sizeof(dec));
+                ASSERT_EQ(len, md_base64_decode(dec, text, n));
+                EXPECT_EQ(0, memcmp(raw, dec, len));
+                EXPECT_EQ(0x5A, dec[len]);      // nothing written past the end
+                EXPECT_GE(md_base64_decode_size_in_bytes(n), len);
+            }
+        }
+    }
+    EXPECT_EQ(0u, md_base64_decode(dec, "\r\n", 2));
+    EXPECT_EQ(0u, md_base64_decode(dec, "", 0));
+}
+
+// What is not Base64 gives nothing: a character of another alphabet, of 8 bits included, and padding that is not at the end
+UTEST(base64, refused) {
+    static const char* inputs[] = {"A", "AB", "ABC", "ABCDE", "AB!D", "AB D", "\xC3\x84\xC3\x96", "ABC\xC1", "=ABC", "A=BC", "AB=C", "A===", "====", "AB==CDEF", "ABCD="};
+    char dec[64];
+    for (size_t i = 0; i < MD_COUNTOF(inputs); ++i) {
+        const size_t len = md_base64_decode(dec, inputs[i], strlen(inputs[i]));
+        if (len) printf("'%s' was decoded\n", inputs[i]);
+        EXPECT_EQ(0u, len);
+    }
+}

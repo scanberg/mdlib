@@ -10,7 +10,7 @@
 // Modified interface to avoid malloc
 // Modified decode table to avoid malloc and also check for invalid characters
 
-static char encoding_table[64] = { 
+static const char encoding_table[64] = { 
     'A', 'B', 'C', 'D', 'E', 'F', 'G', 'H',
     'I', 'J', 'K', 'L', 'M', 'N', 'O', 'P',
     'Q', 'R', 'S', 'T', 'U', 'V', 'W', 'X',
@@ -20,7 +20,7 @@ static char encoding_table[64] = {
     'w', 'x', 'y', 'z', '0', '1', '2', '3',
     '4', '5', '6', '7', '8', '9', '+', '/'};
 
-static char decoding_table[] = {
+static const signed char decoding_table[] = {
     -1, -1, -1, -1, -1, -1, -1, -1, -1, -1, -1, -1, -1, -1, -1, -1,
     -1, -1, -1, -1, -1, -1, -1, -1, -1, -1, -1, -1, -1, -1, -1, -1,
     -1, -1, -1, -1, -1, -1, -1, -1, -1, -1, -1, 62, -1, 62, -1, 63,
@@ -30,8 +30,9 @@ static char decoding_table[] = {
     -1, 26, 27, 28, 29, 30, 31, 32, 33, 34, 35, 36, 37, 38, 39, 40,
     41, 42, 43, 44, 45, 46, 47, 48, 49, 50, 51, -1, -1, -1, -1, -1 };
 
-static inline char decode_character(char c) {
-    return decoding_table[c & 127];
+static inline int decode_character(char c) {
+    const unsigned char u = (unsigned char)c;
+    return u < 128 ? decoding_table[u] : -1;
 }
 
 static int mod_table[] = {0, 2, 1};
@@ -81,7 +82,7 @@ size_t md_base64_encode(char* output, const void* input, size_t input_length) {
     return output_length;
 }
 
-// Gives the length in bytes of the encoded string which is required to be the minimum buffer size supplied as 'output' into base64_decode
+// An upper bound of the decoded length, which is the minimum size of the buffer supplied as 'output' into base64_decode
 size_t md_base64_decode_size_in_bytes(size_t input_length) {
     return (input_length / 4) * 3;
 }
@@ -97,39 +98,45 @@ size_t md_base64_decode(void* output, const char *input, size_t input_length) {
         return 0;
     }
 
-    if (input_length == 0) {
-        return 0;
-    }
-
-    size_t output_length = md_base64_decode_size_in_bytes(input_length);
-
-    if (input[input_length - 1] == '=' || input[input_length - 1] == '.') output_length -= 1;
-    if (input[input_length - 2] == '=' || input[input_length - 2] == '.') output_length -= 1;
-
     char* out_bytes = (char*)output;
+    size_t output_length = 0;
+    uint32_t triple = 0;    // The bits of the characters read of a group of four
+    int num_read = 0;       // and how many they are, padding included
+    int num_pad  = 0;
 
-    for (size_t i = 0, j = 0; i < input_length;) {
-        // Read and and decode 4 bytes at a time
-        uint32_t byte[4];
-        for (size_t k = 0; k < 4; ++k, ++i) {
-            while (i < input_length && (input[i] == '\r' || input[i] == '\n')) i += 1;
-            if (i == input_length) {
-                MD_LOG_ERROR("Base64: Failed to read and decode 4 consecutive bytes in input");
-                return 0;
-            }
-            char c = decode_character(input[i]);
-            if (c < 0) {
-                MD_LOG_ERROR("Base64: Encountered invalid character in sequence.");
-                return 0;
-            }
-            byte[k] = (uint32_t)c;
+    // The length follows from the characters read, not from input_length, which counts the line breaks too
+    for (size_t i = 0; i < input_length; ++i) {
+        const char c = input[i];
+        if (c == '\r' || c == '\n') continue;
+
+        const int bits = decode_character(c);
+        if (bits < 0) {
+            MD_LOG_ERROR("Base64: Encountered invalid character in sequence.");
+            return 0;
+        }
+        if (c == '=') {
+            num_pad += 1;
+        }
+        // Padding fills the last one or two characters of the last group
+        if ((c == '=' && num_read < 2) || (c != '=' && num_pad > 0)) {
+            MD_LOG_ERROR("Base64: Encountered padding within the sequence.");
+            return 0;
         }
 
-        // Write 3 bytes
-        uint32_t triple = (byte[0] << 18) + (byte[1] << 12) + (byte[2] << 6) + byte[3];
-        if (j < output_length) out_bytes[j++] = (triple >> 16) & 0xFF;
-        if (j < output_length) out_bytes[j++] = (triple >>  8) & 0xFF;
-        if (j < output_length) out_bytes[j++] = (triple >>  0) & 0xFF;
+        triple = (triple << 6) | (uint32_t)bits;
+        num_read += 1;
+        if (num_read == 4) {
+            for (int k = 0; k < 3 - num_pad; ++k) {
+                out_bytes[output_length++] = (char)((triple >> (16 - 8 * k)) & 0xFF);
+            }
+            triple = 0;
+            num_read = 0;
+        }
+    }
+
+    if (num_read != 0) {
+        MD_LOG_ERROR("Base64: Failed to read and decode 4 consecutive bytes in input");
+        return 0;
     }
 
     return output_length;
