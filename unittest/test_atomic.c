@@ -69,12 +69,38 @@ UTEST(atomic, symbol_from_number) {
 
 UTEST(atomic, element_properties) {
     // Test that we can get basic properties
-    EXPECT_GT(md_atomic_number_mass(MD_Z_H), 0.0f);
-    EXPECT_GT(md_atomic_number_mass(MD_Z_C), 0.0f);
     EXPECT_GT(md_atomic_number_vdw_radius(MD_Z_H), 0.0f);
     EXPECT_GT(md_atomic_number_covalent_radius(MD_Z_C), 0.0f);
     EXPECT_GT(md_atomic_number_max_valence(MD_Z_C), 0);
     EXPECT_GT(md_atomic_number_cpk_color(MD_Z_C), 0);
+}
+
+// The masses against the standard atomic weights (CIAAW; the longest lived isotope where an element has none), by atomic
+// number, and back from the mass to the element
+UTEST(atomic, masses) {
+    static const float ref[] = {    // From hydrogen to fermium
+        1.008, 4.0026, 6.94, 9.01218, 10.81, 12.011, 14.007, 15.999, 18.9984, 20.1797,
+        22.9898, 24.305, 26.9815, 28.085, 30.9738, 32.06, 35.45, 39.95, 39.0983, 40.078,
+        44.9559, 47.867, 50.9415, 51.9961, 54.938, 55.845, 58.9332, 58.6934, 63.546, 65.38,
+        69.723, 72.63, 74.9216, 78.971, 79.904, 83.798, 85.4678, 87.62, 88.9058, 91.224,
+        92.9064, 95.95, 98, 101.07, 102.905, 106.42, 107.868, 112.414, 114.818, 118.71,
+        121.76, 127.6, 126.904, 131.293, 132.905, 137.327, 138.905, 140.116, 140.908, 144.242,
+        145, 150.36, 151.964, 157.25, 158.925, 162.5, 164.93, 167.259, 168.934, 173.045,
+        174.967, 178.486, 180.948, 183.84, 186.207, 190.23, 192.217, 195.084, 196.967, 200.592,
+        204.38, 207.2, 208.98, 209, 210, 222, 223, 226, 227, 232.038,
+        231.036, 238.029, 237, 244, 243, 247, 247, 251, 252, 257,
+    };
+    for (int z = 1; z <= (int)MD_COUNTOF(ref); ++z) {
+        const float mass = md_atomic_number_mass((md_atomic_number_t)z);
+        EXPECT_NEAR(ref[z - 1], mass, 0.04f);
+        // Curium and berkelium are both 247
+        const int expected = (z == MD_Z_Bk) ? MD_Z_Cm : z;
+        EXPECT_EQ(expected, (int)md_atomic_number_infer_from_mass(mass));
+    }
+    EXPECT_EQ(MD_Z_U,  md_atomic_number_infer_from_mass(238.029f));
+    EXPECT_EQ(MD_Z_Th, md_atomic_number_infer_from_mass(232.038f));
+    EXPECT_EQ(MD_Z_X,  md_atomic_number_infer_from_mass(0.0f));
+    EXPECT_EQ(MD_Z_X,  md_atomic_number_infer_from_mass(72.0f));     // A Martini bead
 }
 
 UTEST(atomic, inference_water) {
