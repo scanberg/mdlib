@@ -1088,8 +1088,8 @@ bool md_gpu_make_grid(md_gpu_stream_t stream, md_gpu_addr_t out_grid,
      0..instance_count-1. Direct draws have no base vertex or base instance:
      with vertex pulling those are pointer arithmetic in the argument struct.
      Indirect commands do carry them, because their layout is fixed by the
-     hardware, and there the backends disagree: Metal's ids include the
-     bases, Slang's SPIR-V subtracts them. Shaders drawn indirectly read ids
+     hardware, and there the backends disagree: Metal's SV_VertexID includes
+     the base, Slang's SPIR-V subtracts it. Shaders drawn indirectly read ids
      through md_draw_vertex() / md_draw_instance() from md_gpu.slang, which
      return the draw-relative id everywhere. SV_StartInstanceLocation is
      portable and is the way to give each indirect draw its own record: a
