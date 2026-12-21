@@ -123,7 +123,7 @@ also  = d < 12.0                                       # -> bool, frame: the sam
 in_nm = d / 1 nm                                       # -> float, frame: the distance in nanometres
 t_ns  = time() / 1 ns                                  # -> float64, frame
 flat  = cos(angle(ca[0], ca[1], ca[2]))                # -> float, frame: an angle carries its unit
-right = sin(90 deg)                                    # -> 1.0: a number without a unit would be radians
+right = sin(90)                                        # -> 1.0: a number without a unit is in degrees
 ```
 
 ## What is published

@@ -1364,11 +1364,10 @@ static bool k_math1(vial_kctx_t* k, const char* name, const vial_val_t* a, vial_
     if (!a) return vial_rt_fail(k, "R0103", "a missing argument");
     const uint8_t odt = k->type->dtype;
     const vial_type_t* at = k->op && k->op->num_args ? &k->in->ir->values[k->in->ir->args[k->op->arg_beg]].type : NULL;
-    // An angle in degrees is turned to radians for sin, cos and tan
+    // sin, cos and tan take an angle to radians: from its unit, or from degrees where it has none
     double scale = 1.0;
-    if (at && at->unit_kind == VIAL_UNIT_KNOWN && (!strcmp(name, "sin") || !strcmp(name, "cos") || !strcmp(name, "tan"))) {
-        double f;
-        if (md_unit_conversion_factor(&f, at->unit, md_unit_radian())) scale = f;
+    if (!strcmp(name, "sin") || !strcmp(name, "cos") || !strcmp(name, "tan")) {
+        if (!(at && at->unit_kind == VIAL_UNIT_KNOWN && md_unit_conversion_factor(&scale, at->unit, md_unit_radian()))) scale = 1.0 / DEG_PER_RAD;
     }
     const size_t n = vial_val_count(a);
     if (odt == VIAL_DT_INT) {

@@ -497,6 +497,31 @@ UTEST(vial_ir, more_builtins) {
     vial_ir__end(&r);
 }
 
+// The angles of sin, cos and tan: degrees without a unit, whatever the number came from, and otherwise the unit they carry.
+// asin, acos, atan and atan2 give degrees, so they give back what the others took
+UTEST(vial_ir, trigonometry) {
+    static const struct { const char* expr; double want; } cases[] = {
+        {"sin(90)", 1.0}, {"sin(-90)", -1.0}, {"sin(30)", 0.5}, {"cos(60.0)", 0.5}, {"cos(180)", -1.0}, {"tan(45)", 1.0},
+        {"sin(30 deg)", 0.5}, {"cos(60 deg)", 0.5}, {"tan(45 deg)", 1.0},
+        {"sin(0.5235987755982988 rad)", 0.5}, {"sin(pi / 6 * 1 rad)", 0.5}, {"sin(pi / 6)", 0.009138434}, {"sin(unitless(30 deg))", 0.5},
+        {"sum(sin([0, 30, 90]))", 1.5}, {"sum([sin(30 * i) for i in range(4)])", 2.3660254},
+        {"unitless(asin(0.5))", 30.0}, {"unitless(acos(0.5))", 60.0}, {"unitless(atan(1.0))", 45.0},
+        {"unitless(atan2(1.0, -1.0))", 135.0}, {"unitless(atan2(-1.0, -1.0))", -135.0},
+        {"sin(asin(0.25))", 0.25}, {"cos(acos(-0.75))", -0.75}, {"tan(atan(3.0))", 3.0},
+    };
+    for (size_t i = 0; i < MD_COUNTOF(cases); ++i) {
+        char src[128], buf[64];
+        snprintf(src, sizeof(src), "x = %s\n", cases[i].expr);
+        vial_ir__run_t r;
+        ASSERT_TRUE(vial_ir__start(&r, src, NULL));
+        ASSERT_TRUE(vial_interp_static(&r.in));
+        const double got = atof(vial_ir__out(&r, "x", buf, sizeof(buf)));
+        if (fabs(got - cases[i].want) > 1e-6 * fmax(1.0, fabs(cases[i].want))) printf("%s is %g, not %g\n", cases[i].expr, got, cases[i].want);
+        EXPECT_NEAR(cases[i].want, got, 1e-6 * fmax(1.0, fabs(cases[i].want)));
+        vial_ir__end(&r);
+    }
+}
+
 // weights= means the same everywhere: 'mass', None, or one number per point, so the array forms give what the words give
 UTEST(vial_ir, weights_uniform) {
     const md_system_t* sys = vial_test_system('P');

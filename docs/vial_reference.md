@@ -165,7 +165,7 @@ c : float[433][3] Å                                    frame
 - **One unit for each dimension.** VIAL holds every length in Å, every time in ps, every angle in degrees and every molar energy in kJ/mol, and what is made of them alike: Å/ps, Å³, 1/ps, kJ/(mol*Å). A value that comes in another unit is scaled once, where it comes to be: a literal, so `0.5 nm` is 5 Å and `10 ns` is 10000 ps; a product or a ratio; an attribute a file gives in nm. So two lengths always add and compare as they are, a ratio of two of them is a number, `1 nm / 1 Å` is 10 and `time() / 1 ns` the time in nanoseconds, and what a script publishes is in these units. Showing a value in another unit is the viewer's choice, not the script's.
 - What a simulation does not write in several units has no scale of VIAL's and stays in the unit it came in: a charge or a dipole (`e`, `'D'`), an energy of one particle (`'eV'`, `'hartree'`), a mass, a pressure. Between two of these of one dimension, `+`, `-`, comparisons and `in` convert the right to the left's unit, as a float: `1 'bar' + 1 'Pa'` is 1.00001 bar. Incompatible units give W0501, and the result's unit becomes unknown, so later steps do not warn again.
 - A bare number, and an array built by zeros, ones or full without unit=, takes the unit the operation expects, in VIAL's unit for it. That is the other operand's in `+`, `-`, comparisons, `min`, `max`, `where` and `clip`, so `dg < 12.0` is 12 Å and `0.5 nm + 2.0` is 7 Å; and the parameter's declared unit elsewhere, such as Å for a point, the radius of `within` and the `range` of a histogram. In `*` and `/` it has no unit.
-- Trigonometric functions take angles in any angle unit, and a number without a unit as radians, as Python's do: `sin(pi / 2)` is 1, and degrees are written `sin(90 deg)`. The angles VIAL gives, from `angle`, `dihedral` and `acos`, carry their unit, so `cos(angle(a, b, c))` needs no conversion. A literal past 2π, as `sin(90)`, is W0504. `exp`, `log` and the like take values without a unit; anything else gives W0501.
+- Trigonometric functions take angles in any angle unit, and a number without a unit as degrees, unlike Python's: `sin(90)` is 1. The angles VIAL gives, from `angle`, `dihedral` and `acos`, carry their unit, so `cos(angle(a, b, c))` needs no conversion. A formula in radians says so, `sin(pi / 2 * 1 rad)`: a float that has no unit because it is `pi` or because units cancelled, as in `sin(q * d)` with q in `'1/Å'`, is read as degrees too, with W0504. `exp`, `log` and the like take values without a unit; anything else gives W0501.
 - `unitless(x)` drops the unit on purpose, without a warning: the number in VIAL's unit, so `unitless(3 nm)` is 30.
 - A number followed by a unit is a quantity literal: `10 ns`, `0.5 nm`, `90 deg`, `1.5 kJ/mol`. The space is optional, `10ns`, and the quantity is one atom, so `t / 2 ps` is `t / (2 ps)` and `-10 ns` is minus ten nanoseconds.
 - The unit is one name from a fixed table, or for anything else a string in md_unit's notation, `0.0083145 'kJ/mol/K'` or `2 'kJ/(mol*nm^2)'`. A string that is not a unit is E0502. Two names of the table hold a slash, `kJ/mol` and `kcal/mol`, the energies of a simulation; after any other unit a slash divides, as it does anywhere, so `10 nm/t` divides by the variable `t` and `1.5 kJ/K` by a name `K`, which is E0201 with the string as its fix when nothing binds it. A unit name means a unit only right after a number, and Python's grammar gives a number followed by a name no other meaning, so `ps = ...` remains an ordinary variable while `10 ps` is ten picoseconds.
@@ -230,9 +230,10 @@ scaled = dg / 10.0                                       # -> float Å
 mixed = dg + angle(gtp, gdp, cv)                         # warning W0501 -> float ?
 sw    = 1 / (1 + exp((dg - 4.0) / 0.5))                  # warning W0501 -> float ?: exp of a length
 sw2   = 1 / (1 + exp(unitless(dg - 4.0) / 0.5))          # -> float
-s90   = sin(90 deg)                                      # -> 1.0
-srad  = sin(pi / 2)                                      # -> 1.0: a number without a unit is in radians
-sbare = sin(90)                                          # warning W0504 -> float: of 90 rad; 90 deg
+s90   = sin(90)                                          # -> 1.0: a number without a unit is in degrees
+sdeg  = sin(90 deg)                                      # -> 1.0
+srad  = sin(pi / 2 * 1 rad)                              # -> 1.0
+spi   = sin(pi / 2)                                      # warning W0504 -> float: of 1.57 degrees
 ```
 
 ## Stages
@@ -1116,7 +1117,7 @@ Reductions remove dimensions, math works elementwise, and the array functions sa
 | `where(c, a, b)` | a bool array and two values | elementwise choice |
 | `unitless(x)` | any unit | no unit, without a warning |
 | `float(x)`, `int(x)` | any | the same values as float or int, keeping the unit; int truncates toward zero |
-| `pi` | — | 3.1415927, a float: `2 * pi * r`, and `sin(pi / 2)` is 1 |
+| `pi` | — | 3.1415927, a float: `2 * pi * r`. Angles are degrees, so `sin(90)` needs no pi |
 
 ### Arrays
 
@@ -1711,9 +1712,9 @@ Every name a script reads without binding it, with how it is called, what it giv
 | `exp(x)` | `float` | e to the power of x, a value without a unit |
 | `log(x)` | `float` | the natural logarithm of a value without a unit |
 | `log10(x)` | `float` | the logarithm to base 10 of a value without a unit |
-| `sin(x)` | `float` | the sine of an angle; a number without a unit is in radians |
-| `cos(x)` | `float` | the cosine of an angle; a number without a unit is in radians |
-| `tan(x)` | `float` | the tangent of an angle; a number without a unit is in radians |
+| `sin(x)` | `float` | the sine of an angle; a number without a unit is in degrees |
+| `cos(x)` | `float` | the cosine of an angle; a number without a unit is in degrees |
+| `tan(x)` | `float` | the tangent of an angle; a number without a unit is in degrees |
 | `asin(x)` | `float °` | the angle whose sine is x |
 | `acos(x)` | `float °` | the angle whose cosine is x |
 | `atan(x)` | `float °` | the angle whose tangent is x |
@@ -1904,7 +1905,7 @@ Codes are stable: E for errors, W for warnings, R for errors found while evaluat
 | W0410 | A reduction of one value per frame without `axis=`, at the top level: it reduces nothing | `mean` of one value is the value itself: the frame is only reduced when named, mean(d, axis='frame') | `mean(d, axis='frame')` |
 | W0501 | Units that do not match | adds Å to degrees; the result's unit becomes unknown | `unitless(...)` |
 | E0502 | A unit string that md_unit cannot read | `'kJ/mool'` is not a unit |  |
-| W0504 | A literal past 2π without a unit in `sin`, `cos` or `tan` | a number without a unit is in radians, so this is `sin` of 90 rad; degrees are written 90 deg | `90 deg` |
+| W0504 | `pi`, or a float whose units cancelled, in `sin`, `cos` or `tan` | `sin` takes a number without a unit in degrees; for radians multiply it by 1 rad, or by 1 deg to say that degrees are meant | `(pi / 2) * 1 rad` |
 | W0601 | A selector that matches nothing in its scope, or a particle name no particle has; set algebra such as a and b never warns | `residue(id=250)` is not among this group's 241 particles | `residue('GTP')` for `residue['GTP']` |
 | W0602 | `particle(resid=...)` with an id in several chains | `resid=501` matches chains A and B; the merge would hide it | `chain='A'` |
 | W0603 | Groups with no values in `by=` | 15 residues have no values in `_z` | a narrower group |

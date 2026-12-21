@@ -54,7 +54,7 @@ static bool unit_sqrt(md_unit_t u, md_unit_t* out) {
 
 static bool is_angle_unit(const T* t) {
     if (t->unit_kind != VIAL_UNIT_KNOWN) return t->unit_kind == VIAL_UNIT_OPEN;
-    if (md_unit_is_none(t->unit)) return true;      // a number without a unit is in radians, as in Python
+    if (md_unit_is_none(t->unit)) return true;      // no unit: degrees, as every angle of VIAL
     md_unit_base_t b = t->unit.base;
     const int8_t angle = b.dim.angle;
     b.dim.angle = 0;
@@ -382,19 +382,19 @@ static T call_unary(infer_t* x, vial_node_id call, md_str_t name, const char* fn
             t.unit_kind = VIAL_UNIT_UNKNOWN;
             return t;
         }
-        // A number written without a unit is in radians: sin(90) is of 90 rad, which is seldom what was meant
-        if (a.unit_kind != VIAL_UNIT_KNOWN || md_unit_is_none(a.unit)) {
-            vial_node_id lit = arg;
-            if (lit && vx_kind(x, lit) == VIAL_N_UNARY) lit = vx_child(x, lit, 0);
-            const vial_value_t lv = lit && (vx_kind(x, lit) == VIAL_N_INT || vx_kind(x, lit) == VIAL_N_FLOAT) ? value(x, lit) : (vial_value_t){0};
-            const double mag = lv.kind == VIAL_VAL_INT ? (double)lv.i : lv.kind == VIAL_VAL_FLOAT ? lv.f : 0.0;
-            if (mag > 6.2831853 || mag < -6.2831853) {
-                char fix[96];
-                const md_str_t e = vx_text(x, arg);
-                snprintf(fix, sizeof(fix), "%.*s deg", (int)MD_MIN(e.len, 64), e.ptr);
-                vx_diag_fix(x, "W0504", arg, fix, "a number without a unit is in radians, so this is `%s` of %.*s rad; degrees are written %s",
-                    fname, (int)MD_MIN(e.len, 64), e.ptr, fix);
+        // A bare number is in degrees, as every angle of VIAL. A pure number that is not bare, pi or what is left where
+        // units cancel, q * r, is what mathematics and physics write in radians: it is read in degrees too, and said
+        if (a.unit_kind == VIAL_UNIT_KNOWN && md_unit_is_none(a.unit) && a.dtype != VIAL_DT_INT) {
+            const md_str_t e = vx_text(x, arg);
+            const bool atom = arg && (vx_kind(x, arg) == VIAL_N_NAME || vx_kind(x, arg) == VIAL_N_CALL);
+            const char* fix = "... * 1 rad";
+            char buf[96];
+            if (e.len <= 64 && md_str_find_char(e, '\n') == MD_STR_NPOS) {
+                snprintf(buf, sizeof(buf), atom ? "%.*s * 1 rad" : "(%.*s) * 1 rad", (int)e.len, e.ptr);
+                fix = buf;
             }
+            vx_diag_fix(x, "W0504", arg, fix, "`%s` takes a number without a unit in degrees; for radians multiply it by 1 rad, "
+                "or by 1 deg to say that degrees are meant", fname);
         }
         no_unit(&t);
         return t;

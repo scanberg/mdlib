@@ -39,7 +39,7 @@ What follows from it, deliberately:
 
 **`kJ/mol` and `kcal/mol` are unit names**, the only ones with a slash. The alternative, a string for every compound unit (`1.5 'kJ/mol'`), made the most common energy unit in the field the awkward one to write. Other compounds are written as strings.
 
-**Trigonometry takes radians for a bare number**, as Python's does, and an angle carries its unit so `sin(angle(a, b, c))` and `sin(90 deg)` are right without thought. Switching bare numbers to degrees was considered and rejected: `sin(pi / 2)` would silently be wrong. Instead W0504 flags a literal past 2π with no unit, which is nearly always degrees meant.
+**Trigonometry takes degrees for a bare number**, unlike Python's. A bare number takes the unit the operation expects, in VIAL's unit for it, and VIAL's angles are degrees: `phi < 90` and `sin(90)` read the number the same way, and `asin(1)` gives back what `sin` takes. Radians were the rule at first, which made these three functions the exception. The price is that a formula in radians, `sin(pi / 2)` or `sin(q * r) / (q * r)`, would silently be wrong. Its argument is not a bare number, though, but a pure one, `pi` or what is left where units cancel, so W0504 can say how it is read.
 
 ## Ranges, not a hierarchy
 
@@ -88,7 +88,8 @@ Things that used to compile and compute something other than what was meant:
 | calling a value, `d(3)` | nothing, silently | E0319, naming the binding when it hides a built-in |
 | `at(x, frame=0)` of a static `x` | `x` | W0409 |
 | `mean(series)` with no axis | `series` | W0410, offering `axis='frame'` |
-| `sin(90)` | sin of 90 rad | W0504 |
+| `sin(90)` | the sine of 90 rad | the sine of 90° |
+| `sin(pi / 2)` | the sine of π/2 rad | W0504, offering `(pi / 2) * 1 rad` |
 | `len(s)` of one set | the particle count, as `count` | E0313, offering `count(s)` |
 | a def passed to a def and called | never worked; the reference said it did | E0801 |
 

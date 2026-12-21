@@ -310,9 +310,13 @@ UTEST_F(vial_check, silent_mistakes) {
     EXPECT_DIAGS_ON(P, "ca = particle(name='CA')\nd = distance(ca[0], ca[1])\nm = mean(d)\n",
         "W0410 3: `mean` of one value is the value itself: the frame is only reduced when named, mean(d, axis='frame') | mean(d, axis='frame')\n");
     EXPECT_DIAGS_ON(P, "ca = particle(name='CA')\nd = distance(ca[0], ca[1])\nm = mean(d, axis='frame')\nx = max(ca.x)\n", "");
-    // Radians without a unit, as in Python; a literal past 2 pi is taken for degrees meant
-    EXPECT_DIAGS_ON(P, "s = sin(90)\n", "W0504 1: a number without a unit is in radians, so this is `sin` of 90 rad; degrees are written 90 deg | 90 deg\n");
-    EXPECT_DIAGS_ON(P, "s = sin(90 deg)\nt = cos(pi / 2)\nu = tan(0.5)\n", "");
+    // Degrees without a unit; pi and a float whose units cancelled, which are radians elsewhere, are said to be read so
+    EXPECT_DIAGS_ON(P, "s = sin(90)\nt = cos(90 deg)\nu = tan(0.5 rad)\nv = [sin(30 * i) for i in range(12)]\nw = cos(linspace(0, 360, 5))\n", "");
+#define W0504_SAYS "takes a number without a unit in degrees; for radians multiply it by 1 rad, or by 1 deg to say that degrees are meant"
+    EXPECT_DIAGS_ON(P, "s = sin(pi / 2)\n", "W0504 1: `sin` " W0504_SAYS " | (pi / 2) * 1 rad\n");
+    EXPECT_DIAGS_ON(P, "s = sin(pi / 2 * 1 rad)\nt = sin(pi / 2 * 1 deg)\n", "");
+    EXPECT_DIAGS_ON(P, "ca = particle(name='CA')\nqr = distance(ca[0], ca[1]) * 1.5 '1/Å'\ns = sin(qr) / qr\n", "W0504 3: `sin` " W0504_SAYS " | qr * 1 rad\n");
+#undef W0504_SAYS
     // A def's parameter given several sets: the annotation is the fix, not merging them
     EXPECT_DIAGS_ON(P, "def sp(r):\n    return max(r.z)\nb = sp(residue)\n",
         "E0318 2: `r` holds several sets, whose positions do not form one array; annotated `r: set`, the def is called once for each set\n");
