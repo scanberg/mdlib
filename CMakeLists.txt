@@ -105,8 +105,6 @@ set(MD_CORE_FILES
   src/core/md_label.h
   src/core/md_linalg.c
   src/core/md_linalg.h
-  src/core/md_linear_allocator.c
-  src/core/md_linear_allocator.h
   src/core/md_log.c
   src/core/md_log.h
   src/core/md_lru_cache.inl
@@ -139,8 +137,6 @@ set(MD_CORE_FILES
   src/core/md_vec.h
   src/core/md_vec_math.c
   src/core/md_vec_math.h
-  src/core/md_virtual_allocator.c
-  src/core/md_virtual_allocator.h
   src/core/md_writer.c
   src/core/md_writer.h
 )

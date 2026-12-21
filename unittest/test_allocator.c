@@ -4,8 +4,6 @@
 #include <core/md_allocator.h>
 #include <core/md_array.h>
 #include <core/md_arena_allocator.h>
-#include <core/md_virtual_allocator.h>
-#include <core/md_linear_allocator.h>
 #include <core/md_ring_allocator.h>
 #include <core/md_os.h>
 
@@ -75,11 +73,6 @@ UTEST(allocator, arena) {
     md_allocator_i* alloc = md_arena_allocator_create(md_get_heap_allocator(), MD_ARENA_ALLOCATOR_DEFAULT_PAGE_SIZE);
     COMMON_ALLOCATOR_TEST_BODY
     md_arena_allocator_destroy(alloc);
-}
-
-UTEST(allocator, linear_generic) {
-    md_allocator_i* alloc = md_linear_allocator_create(buf, sizeof(buf));
-    COMMON_ALLOCATOR_TEST_BODY
 }
 
 UTEST(allocator, ring_generic) {
@@ -300,37 +293,6 @@ UTEST(allocator, vm_arena_generic) {
     ASSERT_TRUE(alloc);
     COMMON_ALLOCATOR_TEST_BODY
     md_vm_arena_destroy(alloc);
-}
-
-
-UTEST(allocator, vm) {
-    md_vm_allocator_t vm;
-    md_vm_allocator_init(&vm, MD_GIGABYTES(64)); // Reserve ridiculous amounts of space
-    md_allocator_i alloc = md_vm_allocator_create_interface(&vm);
-
-    // Commit to smaller portion by allocating
-    for (uint32_t i = 0; i < 1000; ++i) {
-        md_alloc(&alloc, rand() % 63 + 1);
-    }
-
-    // Release reserved space
-    md_vm_allocator_free(&vm);
-}
-
-UTEST(allocator, linear) {
-    md_allocator_i* linear = md_linear_allocator_create(buf, sizeof(buf));
-
-    for (uint32_t i = 0; i < 1000; ++i) {
-        md_linear_allocator_push(linear, sizeof(uint64_t));
-    }
-
-    for (uint32_t i = 0; i < 500; ++i) {
-        md_linear_allocator_pop(linear, sizeof(uint64_t));
-    }
-
-    for (uint32_t i = 0; i < 1000; ++i) {
-        md_linear_allocator_push_aligned(linear, sizeof(uint64_t), 32);
-    }
 }
 
 UTEST(allocator, ring) {
