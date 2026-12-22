@@ -30,7 +30,7 @@ layout (std140) uniform Frame {
     float u_view_scale;         // Of world_to_view, 1 but for a view which scales
     float u_saturation;         // What the points flagged FLAG_DIMMED keep of their color
 };
-#define FRAME_BLOCK 1           // So the outputs (gbuffer.glsl, marks.glsl) do not declare what they take of it
+#define FRAME_BLOCK 1           // So the output (gbuffer.glsl) does not declare what it takes of it
 
 // Bits of u_has: which of the optional buffers of the batch there are. One which is absent is not bound, and what it holds
 // has the value md_gl.h gives it.

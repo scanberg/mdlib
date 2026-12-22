@@ -215,17 +215,13 @@ void md_gl_marks_end(void) {
     state_surfaces();
 }
 
-// ### OUTPUTS ###
+// ### OUTPUT ###
 
 md_str_t md_gl_gbuffer_glsl(void) {
     return MD_GL_SRC(gbuffer_glsl);
 }
 
-md_str_t md_gl_marks_glsl(void) {
-    return MD_GL_SRC(marks_glsl);
-}
-
-void md_gl_output_set_uniforms(uint32_t program, const md_gl_camera_t* camera) {
+void md_gl_gbuffer_set_uniforms(uint32_t program, const md_gl_camera_t* camera) {
     MD_ASSERT(camera && camera->view && camera->proj);
     const md_float4x4_t view = md_float4x4_load(camera->view);
     const md_float4x4_t proj = md_float4x4_load(camera->proj);
@@ -233,15 +229,12 @@ void md_gl_output_set_uniforms(uint32_t program, const md_gl_camera_t* camera) {
     const md_float4x4_t prev_proj = camera->prev_proj ? md_float4x4_load(camera->prev_proj) : proj;
 
     // As the frame block has them (frame_uniforms in md_gl.c)
-    const md_float4x4_t clip_to_view = md_float4x4_inverse(proj);
     const md_float4x4_t curr_view_to_prev_clip = md_float4x4_mul(md_float4x4_mul(prev_proj, prev_view), md_float4x4_inverse(view));
     const md_float2_t jitter      = md_gl_jitter_uv(&proj);
     const md_float2_t prev_jitter = md_gl_jitter_uv(&prev_proj);
 
     // One which the program does not have is at -1, which is ignored
     glUniformMatrix4fv(glGetUniformLocation(program, "u_view_to_clip"), 1, GL_FALSE, &proj.elem[0][0]);
-    glUniformMatrix4fv(glGetUniformLocation(program, "u_clip_to_view"), 1, GL_FALSE, &clip_to_view.elem[0][0]);
     glUniformMatrix4fv(glGetUniformLocation(program, "u_curr_view_to_prev_clip"), 1, GL_FALSE, &curr_view_to_prev_clip.elem[0][0]);
     glUniform4f(glGetUniformLocation(program, "u_jitter_uv"), jitter.x, jitter.y, prev_jitter.x, prev_jitter.y);
-    glUniform1i(glGetUniformLocation(program, "u_scene_depth"), MD_GL_MARKS_DEPTH_UNIT);
 }

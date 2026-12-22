@@ -302,7 +302,7 @@ static bool program_create(program_t* program, uint32_t kind, bool ortho, bool m
     const GLuint id = md_gl_program_create(&(md_gl_program_desc_t){
         .name = names[kind],
         .vert = {head, MD_GL_SRC(common_glsl), MD_GL_SRC(common_vert_glsl), polygon ? MD_GL_SRC(polygon_glsl) : vert, polygon ? vert : (md_str_t){0}},
-        .frag = {head, MD_GL_SRC(common_glsl), marks ? md_gl_marks_glsl() : md_gl_gbuffer_glsl(), MD_GL_SRC(common_frag_glsl), frag},
+        .frag = {head, MD_GL_SRC(common_glsl), marks ? MD_GL_SRC(marks_glsl) : md_gl_gbuffer_glsl(), MD_GL_SRC(common_frag_glsl), frag},
     });
     if (!id) return false;
 

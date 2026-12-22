@@ -344,6 +344,7 @@ set(MD_SCRIPT_FILES
 
 set(GL_SHADER_FILES
   src/shaders/gl/common.glsl
+  src/shaders/gl/marks.glsl
   src/shaders/gl/common_vert.glsl
   src/shaders/gl/common_frag.glsl
   src/shaders/gl/polygon.glsl
@@ -367,7 +368,6 @@ set(GL_SHADER_FILES
 
 set(GL_GBUFFER_SHADER_FILES
   src/shaders/gl/gbuffer.glsl
-  src/shaders/gl/marks.glsl
 )
 
 set(GL_POST_SHADER_FILES

@@ -4,7 +4,7 @@ layout(location = 1) out vec2 out_normal;
 layout(location = 2) out vec2 out_velocity;
 layout(location = 3) out uint out_pick;
 
-// Of the frame block in md_gl, else set by md_gl_output_set_uniforms
+// Of the frame block in md_gl, else set by md_gl_gbuffer_set_uniforms
 #ifndef FRAME_BLOCK
 uniform mat4 u_view_to_clip;
 uniform mat4 u_curr_view_to_prev_clip;

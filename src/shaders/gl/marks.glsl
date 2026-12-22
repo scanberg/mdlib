@@ -4,12 +4,6 @@ layout(location = 1) out vec4 out_group;
 
 uniform sampler2D u_scene_depth;    // on MD_GL_MARKS_DEPTH_UNIT
 
-// Of the frame block in md_gl, else set by md_gl_output_set_uniforms
-#ifndef FRAME_BLOCK
-uniform mat4 u_view_to_clip;
-uniform mat4 u_clip_to_view;
-#endif
-
 // In view is within a tolerance of the depth of the scene. That has the jitter and can be of another size, the marks neither: it is
 // up to about a pixel of the scene off, which on a surface at an angle to the view is a step in depth. The tolerance is that of
 // about two pixels.

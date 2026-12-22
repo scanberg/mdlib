@@ -102,21 +102,19 @@ void md_gl_marks_end(void);
 
 #define MD_GL_MARKS_DEPTH_UNIT 15
 
-// ### OUTPUTS ###
+// ### OUTPUT ###
 //
-// For a fragment shader of the caller's, a raycaster for example, which draws into the G-buffer or the marks as md_gl does. Goes
-// after its version, and declares all it needs: the outputs, their uniforms, and what the shader calls,
+// For a fragment shader of the caller's, a raycaster for example, which draws into the G-buffer as md_gl does. Goes after its
+// version, and declares all it needs: the outputs, their uniforms, and what the shader calls,
 //
 //   void write_gbuffer(vec3 view_coord, vec3 view_vel, vec3 view_normal, vec4 color, uint pick);
-//   void write_marks(vec3 view_coord, vec3 view_normal, bool selected, bool highlighted, uint group);
 //
-// view_vel is the displacement since the previous frame, group (0 to 7) what a highlight is colored by. Both have the uniform
-// u_view_to_clip (mat4), for a shader which writes its depth.
+// view_vel is the displacement since the previous frame. It has the uniform u_view_to_clip (mat4), for a shader which writes its
+// depth.
 md_str_t md_gl_gbuffer_glsl(void);
-md_str_t md_gl_marks_glsl(void);
 
 // Sets those uniforms of the program, which has to be in use, for what it draws with this camera
-void md_gl_output_set_uniforms(uint32_t program, const md_gl_camera_t* camera);
+void md_gl_gbuffer_set_uniforms(uint32_t program, const md_gl_camera_t* camera);
 
 #ifdef __cplusplus
 }
