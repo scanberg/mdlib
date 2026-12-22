@@ -7,40 +7,51 @@
 
 #define MAX_VALIDATION_SAMPLES 100
 
-UTEST(edr, pullout) {
-	md_edr_energies_t energies = {0};
-	bool result = md_edr_energies_parse_file(&energies, MD_STR_LIT(MD_UNITTEST_DATA_DIR "/inside-md-pullout.edr"), md_get_heap_allocator());
-	EXPECT_TRUE(result);
-
-	//EXPECT_TRUE(md_unit_equal(energies.units[0], unit_ki))
-	md_edr_energies_free(&energies);
+static const md_edr_energy_t* edr_term(const md_edr_energies_t* e, const char* name) {
+    for (size_t i = 0; i < e->num_energies; ++i) {
+        if (md_str_eq_cstr(e->energy[i].name, name)) return &e->energy[i];
+    }
+    return NULL;
 }
 
-UTEST(edr, orires) {
-	md_edr_energies_t energies = {0};
-	bool result = md_edr_energies_parse_file(&energies, MD_STR_LIT(MD_UNITTEST_DATA_DIR "/orires.edr"), md_get_heap_allocator());
-	EXPECT_TRUE(result);
+// What the files hold, and the terms in their units: what is written as a total is the sum of its two terms in every frame,
+// which it is only if the names go with the values and the frames with each other
+UTEST(edr, terms) {
+    static const struct { const char* path; size_t num_frames, num_terms; double last_time, digits; const char* first; } files[] = {
+        {MD_UNITTEST_DATA_DIR "/inside-md-pullout.edr", 3001, 104, 3000.0, 1.0e-6,  "G96Angle"},
+        {MD_UNITTEST_DATA_DIR "/orires.edr",               2,  39,    0.02, 1.0e-6,  "Bond"},
+        {MD_UNITTEST_DATA_DIR "/ener.edr",                51,  40,   10.0, 1.0e-6,  "LJ (SR)"},
+        {MD_UNITTEST_DATA_DIR "/dhdl.edr",               101,  37,    1.0, 1.0e-12, "Angle"},     // In double precision
+    };
+    static const char* units[][2] = {{"Potential", "kJ/mol"}, {"Kinetic En.", "kJ/mol"}, {"Total Energy", "kJ/mol"}, {"Temperature", "K"}, {"Pressure", "bar"}};
 
-	//EXPECT_TRUE(md_unit_equal(energies.units[0], unit_ki))
-	md_edr_energies_free(&energies);
-}
+    for (size_t f = 0; f < MD_COUNTOF(files); ++f) {
+        md_edr_energies_t e = {0};
+        ASSERT_TRUE(md_edr_energies_parse_file(&e, md_str_from_cstr(files[f].path), md_get_heap_allocator()));
+        ASSERT_EQ(files[f].num_frames, e.num_frames);
+        ASSERT_EQ(files[f].num_terms, e.num_energies);
+        EXPECT_NEAR(0.0, e.frame_time[0], 1.0e-9);
+        EXPECT_NEAR(files[f].last_time, e.frame_time[e.num_frames - 1], 1.0e-6);
+        EXPECT_TRUE(md_str_eq_cstr(e.energy[0].name, files[f].first));
 
-UTEST(edr, ener) {
-	md_edr_energies_t energies = {0};
-	bool result = md_edr_energies_parse_file(&energies, MD_STR_LIT(MD_UNITTEST_DATA_DIR "/ener.edr"), md_get_heap_allocator());
-	EXPECT_TRUE(result);
+        for (size_t u = 0; u < MD_COUNTOF(units); ++u) {
+            const md_edr_energy_t* term = edr_term(&e, units[u][0]);
+            ASSERT_TRUE(term != NULL);
+            char buf[32];
+            md_unit_print(buf, sizeof(buf), term->unit);
+            EXPECT_STREQ(units[u][1], buf);
+        }
 
-	//EXPECT_TRUE(md_unit_equal(energies.units[0], unit_ki))
-	md_edr_energies_free(&energies);
-}
-
-UTEST(edr, dhdl) {
-	md_edr_energies_t energies = {0};
-	bool result = md_edr_energies_parse_file(&energies, MD_STR_LIT(MD_UNITTEST_DATA_DIR "/dhdl.edr"), md_get_heap_allocator());
-	EXPECT_TRUE(result);
-
-	//EXPECT_TRUE(md_unit_equal(energies.units[0], unit_ki))
-	md_edr_energies_free(&energies);
+        const double* pot = edr_term(&e, "Potential")->values;
+        const double* kin = edr_term(&e, "Kinetic En.")->values;
+        const double* tot = edr_term(&e, "Total Energy")->values;
+        double max_error = 0.0;
+        for (size_t i = 0; i < e.num_frames; ++i) {
+            max_error = MD_MAX(max_error, fabs(pot[i] + kin[i] - tot[i]) / MD_MAX(fabs(pot[i]), fabs(kin[i])));
+        }
+        EXPECT_LT(max_error, files[f].digits);
+        md_edr_energies_free(&e);
+    }
 }
 
 UTEST(edr, comprehensive_validation) {
@@ -100,13 +111,6 @@ UTEST(edr, nonexistent_file) {
 
 static const md_attribute_t* edr_attr(const md_system_t* sys, const char* path) {
     return md_attributes_find(&sys->attributes, md_str_from_cstr(path));
-}
-
-static const md_edr_energy_t* edr_term(const md_edr_energies_t* e, const char* name) {
-    for (size_t i = 0; i < e->num_energies; ++i) {
-        if (md_str_eq_cstr(e->energy[i].name, name)) return &e->energy[i];
-    }
-    return NULL;
 }
 
 // Every term lands under <run>/edr along the file's own axis, tensors and vectors as one value, and

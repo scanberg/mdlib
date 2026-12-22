@@ -1,7 +1,7 @@
 #pragma once
 
-// What the VIAL front end promises for any input at all, as one check. The built-in fuzzer (test_vial_fuzz.c) and
-// the libFuzzer target (fuzz_vial.c) both run it; it returns NULL when every promise holds and otherwise what broke.
+// What the VIAL front end promises for any input at all, as one check. The fuzzer (fuzz_vial.c) and the tests of fixed
+// inputs (test_vial_robust.c) both run it; it returns NULL when every promise holds and otherwise what broke.
 //
 // Tokens       spans in bounds and in order, the last one EOF; every byte no token covers is layout
 // Tree         node 0 NONE, the root a MODULE over the whole source, every child id valid and used once, children
@@ -42,7 +42,8 @@ static inline bool vial_fuzz__checker_code(const char* code) {
     static const char* codes[] = {"E0201", "W0201", "E0305", "E0312", "E0701", "E0801", "E0802", "E0803",
                                   "E0301", "E0303", "E0304", "E0308", "E0319", "W0501",
                                   "E0202", "E0203", "E0204", "E0205", "E0206", "E0207", "E0208", "E0313", "E0316", "W0601", "W0602",
-                                  "E0302", "E0318", "W0608", "E0307", "E0309", "E0310", "E0311", "W0405", "W0603", "E0314", "W0607", "E0315", "E0317", "E0401", "E0403", "E0404", "E0405", "W0404", "W0406", "E0303", "E0306", "W0605", "E0320", "E0406", "W0407", "E0321", "W0408", "E0503", "W0609"};
+                                  "E0302", "E0318", "W0608", "E0307", "E0309", "E0310", "E0311", "W0405", "W0603", "E0314", "W0607", "E0315", "E0317", "E0401", "E0403", "E0404", "E0405", "W0404", "W0406", "E0303", "E0306", "W0605", "E0320", "E0406", "W0407", "E0321", "W0408", "W0609",
+                                  "W0401", "W0409", "W0410", "W0504", "W0610", "W0611", "W0612"};
     for (size_t i = 0; i < sizeof(codes) / sizeof(codes[0]); ++i) {
         if (memcmp(code, codes[i], 6) == 0) return true;
     }

@@ -48,6 +48,7 @@ set (SRC_FILES
     test_match.c
     test_smiles_write.c
     test_mcs.c
+    test_point_cloud.c
     test_ring.c
     test_lipid.c
     test_monomer.c
@@ -62,12 +63,12 @@ set (SRC_FILES
     test_filter.c
     test_vial_spec.c
     test_vial_parse.c
-    test_vial_fuzz.c
+    test_vial_robust.c
     test_vial_types.c
     test_vial_check.c
     test_vial_ir.c
+    test_vial_values.c
     test_vial_compare.c
-    test_vial_bench.c
     test_spatial_hash.c
     test_writer.c
     test_csv.c
@@ -97,7 +98,7 @@ if (MD_ENABLE_HDF5)
 endif()
 
 if (MD_ENABLE_GPU AND (MD_GPU_BACKEND STREQUAL "VULKAN" OR MD_GPU_BACKEND STREQUAL "METAL"))
-  set (SRC_FILES ${SRC_FILES} test_gpu.c test_gpu_tlsf.c test_gpu_render.c)
+  set (SRC_FILES ${SRC_FILES} test_gpu.c test_gpu_tlsf.c test_gpu_render.c test_point_cloud_gpu.c)
   # The kernels and shaders the GPU tests launch. They belong to the test
   # executable: nothing in mdlib uses them.
   compile_gpu_shaders(gpu_test_shaders.inl

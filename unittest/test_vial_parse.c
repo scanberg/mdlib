@@ -109,13 +109,15 @@ UTEST_F(vial_lex, units) {
     EXPECT_KINDS("10 ns", "INT:10 UNIT:ns NEWLINE EOF");
     EXPECT_KINDS("10ns", "INT:10 UNIT:ns NEWLINE EOF");
     EXPECT_KINDS("ns = 1", "NAME:ns = INT:1 NEWLINE EOF");
-    // A compound unit is written without spaces; each name after a slash is a unit md_unit knows
+    // A unit is one name of the table, the longest that fits: kJ/mol and kcal/mol are names of it, the only ones with
+    // a slash. No unit is put together from names when lexing: what follows a unit is an operator and a name
     EXPECT_KINDS("1.5 kJ/mol", "FLOAT:1.5 UNIT:kJ/mol NEWLINE EOF");
-    EXPECT_KINDS("2.0 kJ/mol/K", "FLOAT:2.0 UNIT:kJ/mol/K NEWLINE EOF");
+    EXPECT_KINDS("1.5 kcal/mol", "FLOAT:1.5 UNIT:kcal/mol NEWLINE EOF");
+    EXPECT_KINDS("2.0 kJ/mol/K", "FLOAT:2.0 UNIT:kJ/mol / NAME:K NEWLINE EOF");
     EXPECT_KINDS("1.5 kJ / mol", "FLOAT:1.5 UNIT:kJ / NAME:mol NEWLINE EOF");
     EXPECT_KINDS("1.5 kJ/mol*K", "FLOAT:1.5 UNIT:kJ/mol * NAME:K NEWLINE EOF");
     EXPECT_KINDS("1.0 kJ/mol..2.0 kJ/mol", "FLOAT:1.0 UNIT:kJ/mol .. FLOAT:2.0 UNIT:kJ/mol NEWLINE EOF");
-    // Not a unit, a unit that is called, indexed or read, a floor division: the unit ends at the slash
+    EXPECT_KINDS("10 nm/ps", "INT:10 UNIT:nm / NAME:ps NEWLINE EOF");
     EXPECT_KINDS("10 nm/t", "INT:10 UNIT:nm / NAME:t NEWLINE EOF");
     EXPECT_KINDS("10 nm/count(s)", "INT:10 UNIT:nm / NAME:count ( NAME:s ) NEWLINE EOF");
     EXPECT_KINDS("10 nm/s[0]", "INT:10 UNIT:nm / NAME:s [ INT:0 ] NEWLINE EOF");
@@ -129,8 +131,8 @@ UTEST_F(vial_lex, operators) {
     md_allocator_i* alloc = utest_fixture->alloc;
     EXPECT_KINDS("a @ b ** c // d", "NAME:a @ NAME:b ** NAME:c // NAME:d NEWLINE EOF");
     EXPECT_KINDS("x += 1", "NAME:x += INT:1 NEWLINE EOF");
-    EXPECT_KINDS("def f(a: body) -> float: pass",
-        "def NAME:f ( NAME:a : NAME:body ) -> NAME:float : pass NEWLINE EOF");
+    EXPECT_KINDS("def f(a: points) -> float: pass",
+        "def NAME:f ( NAME:a : NAME:points ) -> NAME:float : pass NEWLINE EOF");
     EXPECT_KINDS("2 < n <= 500 != m", "INT:2 < NAME:n <= INT:500 != NAME:m NEWLINE EOF");
 }
 

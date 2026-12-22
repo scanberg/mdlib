@@ -180,8 +180,8 @@ static inline bool md_gpu_sync_is_valid(md_gpu_sync_t s) {
    to know nothing about which backend it was built against. The types declare
    the alignment they require, so C places them correctly on its own; the
    shader side is held to the same rule by tools/check_gpu_arg_layout.py, which
-   compiles every kernel for both targets and rejects any argument struct whose
-   two layouts disagree. A struct that violates the rule is a build error, not
+   works out both layouts for every compiled kernel and rejects any argument
+   struct where the two disagree. A struct that violates the rule is a build error, not
    a silently wrong number several launches downstream.
 
    NO THREE-COMPONENT VECTORS IN ARGUMENT STRUCTS
@@ -489,6 +489,43 @@ void md_gpu_sync_wait(md_gpu_sync_t sync);
    than the last 256 of its stream, and where the queue cannot time (a Vulkan
    queue family without timestamps, a transfer-only stream). Never waits. */
 bool md_gpu_sync_gpu_seconds(md_gpu_sync_t sync, double* seconds);
+
+/* ---- Profiling --------------------------------------------------------------
+
+   A stream that profiles times on the GPU each operation it records: each
+   launch, render pass, copy and upload, named after it -- a kernel by its label
+   (md_gpu_kernel_desc_t.label, its entry point without one), a render pass by
+   its label, the rest by what they are ("copy", "upload", "clear") -- and
+   tagged with the stream's tag at the time (md_gpu_stream_profile_tag: the
+   caller's section, say). md_gpu_stream_profile_take hands the timings over
+   once their submission has completed. For finding where a frame's GPU time
+   goes, on devices the vendors' profilers no longer support among others.
+
+   Vulkan: a timestamp after each operation. An operation's time runs from the
+   end of the one before it in its command buffer (or the buffer's start) to
+   its own end: the barrier before it counts to it, and in EXPLICIT ordering,
+   where operations may overlap, it is the time it added. Metal: each
+   operation is a submission of its own while the stream profiles, timed from
+   its start to its end on the GPU, so the submissions' own cost counts to
+   small ones. Where the queue cannot time (md_gpu_device_info_t.timestamps)
+   nothing is timed. Profiling off, a stream records as it did before. */
+
+typedef struct md_gpu_timing_t {
+    char     name[48];
+    uint32_t tag;
+    double   seconds;
+} md_gpu_timing_t;
+
+void md_gpu_stream_profile(md_gpu_stream_t stream, bool on);
+
+/* Recorded with each operation that follows (0 at first) */
+void md_gpu_stream_profile_tag(md_gpu_stream_t stream, uint32_t tag);
+
+/* The timings of the operations not taken before whose submissions have
+   completed, oldest first, at most `cap` of them: how many were written to
+   `out`. Those of more than the last 4096 operations recorded are dropped.
+   Never waits. */
+size_t md_gpu_stream_profile_take(md_gpu_stream_t stream, md_gpu_timing_t* out, size_t cap);
 
 /* ---- Ordering ---------------------------------------------------------------
 
@@ -861,7 +898,10 @@ md_gpu_sampler_t md_gpu_sampler(md_gpu_device_t device, const md_gpu_sampler_des
    addresses layers. A zero extent component means "to the end along that
    axis", so a zero-initialised region (or NULL) is the whole of mip 0. Buffer
    data is tightly packed, md_gpu_format_texel_size() bytes per texel; byte
-   counts are derived from the region and checked against the allocation. */
+   counts are derived from the region and checked against the allocation.
+
+   Depth textures are copied on MD_GPU_STREAM_GRAPHICS streams only: Vulkan
+   does not let a queue without graphics touch a depth aspect. */
 
 typedef struct md_gpu_tex_region_t {
     uint32_t offset[3];
@@ -1051,8 +1091,8 @@ bool md_gpu_make_grid(md_gpu_stream_t stream, md_gpu_addr_t out_grid,
      0..instance_count-1. Direct draws have no base vertex or base instance:
      with vertex pulling those are pointer arithmetic in the argument struct.
      Indirect commands do carry them, because their layout is fixed by the
-     hardware, and there the backends disagree: Metal's ids include the
-     bases, Slang's SPIR-V subtracts them. Shaders drawn indirectly read ids
+     hardware, and there the backends disagree: Metal's SV_VertexID includes
+     the base, Slang's SPIR-V subtracts it. Shaders drawn indirectly read ids
      through md_draw_vertex() / md_draw_instance() from md_gpu.slang, which
      return the draw-relative id everywhere. SV_StartInstanceLocation is
      portable and is the way to give each indirect draw its own record: a

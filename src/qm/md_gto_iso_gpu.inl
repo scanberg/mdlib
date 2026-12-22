@@ -19,7 +19,7 @@
 // The D form's local lists keep a shell's index in 18 bits (gto_iso_gpu.slang, D_SHB)
 #define ISOG_DFORM_MAX_SHELLS ((1u << 18) - 1u)
 
-#define ISOG_REVISION "r62 (the tile pairs' index a table of every pair up to 65536 AOs (r58's), two levels past them: dm_fmt; r61's staging cache gone (no gain); r60: LOL and ELF of tiles under Windows' watchdog: their vertex projection in chunks of 8192 vertices every iteration, their corners in 8 times the chunks; r59: the tile pairs' index in two levels, gto_dmat_entry: linear in the tiles kept, not nt^2; iso_dmat_rows by the index's blocks; r58: the D form's matrices read where they are: given tiles and the given pattern not copied, per-matrix tile addresses in a table on the device; r57: the D form to 262143 shells: d_ent's shell in 18 bits, its local AO in 14; the per-item kernels past 4194240 items (vertices, quads, points): rows over y; r56: LOL and ELF of tiles in the D form: iso_dloc_corners, iso_dloc_vertices; r55: the D form past 65535 AOs; r54: densities given as their tiles alone, md_gto_iso_field_create_dmat: the D form only, from their tiles on the device; r53: the D form one kernel pair: eight waves, the lookups staged (r51's 3); r52: the octree D form's row AO clamped; r50: no factorization slack, densities as products only; r49: a density's tiles given with its field: read where they are as the set's only matrix, else copied; r47: the D form in tiles only)"
+#define ISOG_REVISION "r63 (LOL and ELF of tiles: the corners decided by a model of the AOs, as a switch, off: iso_comp_model, GTO_ISO_CORNER_MODEL; r62: the tile pairs' index a table of every pair up to 65536 AOs (r58's), two levels past them: dm_fmt; r61's staging cache gone (no gain); r60: LOL and ELF of tiles under Windows' watchdog: their vertex projection in chunks of 8192 vertices every iteration, their corners in 8 times the chunks; r59: the tile pairs' index in two levels, gto_dmat_entry: linear in the tiles kept, not nt^2; iso_dmat_rows by the index's blocks; r58: the D form's matrices read where they are: given tiles and the given pattern not copied, per-matrix tile addresses in a table on the device; r57: the D form to 262143 shells: d_ent's shell in 18 bits, its local AO in 14; the per-item kernels past 4194240 items (vertices, quads, points): rows over y; r56: LOL and ELF of tiles in the D form: iso_dloc_corners, iso_dloc_vertices; r55: the D form past 65535 AOs; r54: densities given as their tiles alone, md_gto_iso_field_create_dmat: the D form only, from their tiles on the device; r53: the D form one kernel pair: eight waves, the lookups staged (r51's 3); r52: the octree D form's row AO clamped; r50: no factorization slack, densities as products only; r49: a density's tiles given with its field: read where they are as the set's only matrix, else copied; r47: the D form in tiles only)"
 
 typedef struct isog_shell_t {        // mirrors IsoShell
     md_gpu_float4 c;
@@ -84,6 +84,7 @@ enum {
     ISOG_K_PLOAD, ISOG_K_PSTORE,
     ISOG_K_COMP_CORNERS, ISOG_K_COMP_VERTS,
     ISOG_K_DLOC_CORN, ISOG_K_DLOC_VERT,
+    ISOG_K_COMP_MODEL,
     ISOG_K_COUNT
 };
 
@@ -133,6 +134,11 @@ static int isog_dform = 0;
 //                             orbitals' small lobes, attachment and detachment densities' pieces between the
 //                             atoms at high iso values); 0 off (default 1)
 static int isog_flood = 1;
+//   GTO_ISO_CORNER_MODEL=1    LOL and ELF of tiles: the corners' sides of the iso value decided by a model of the AOs over
+//                             each brick (iso_comp_model), and only those it leaves undecided evaluated. The same
+//                             cells, the vertices' first positions from the model's values (default 0: every corner
+//                             evaluated; to be measured)
+static int isog_corner_model = 0;
 //   GTO_ISO_FLOOD_ATOMS=0     TEST: the flood without the atoms' bricks as seeds (default 1)
 static int isog_flood_atoms = 1;
 //   GTO_ISO_CHUNKS=n          TEST: the corner and vertex launches in n chunks, each followed by a progress marker
@@ -168,6 +174,8 @@ void md_gto_iso_gpu_initialize(md_gpu_device_t device) {
     e = getenv("GTO_ISO_FLOOD");
     if (e && e[0]) isog_flood = atoi(e);
     if (isog_flood < 0 || isog_flood > 2) isog_flood = 1;
+    e = getenv("GTO_ISO_CORNER_MODEL");
+    if (e && e[0]) isog_corner_model = atoi(e) != 0;
     e = getenv("GTO_ISO_FLOOD_ATOMS");
     if (e && e[0]) isog_flood_atoms = atoi(e);
     e = getenv("GTO_ISO_CHUNKS");
@@ -258,6 +266,7 @@ static bool isog_kernels_make(void) {
         md_shader_gto_iso_gpu_iso_comp_vertices_kernel(),
         md_shader_gto_iso_gpu_iso_dloc_corners_kernel(),
         md_shader_gto_iso_gpu_iso_dloc_vertices_kernel(),
+        md_shader_gto_iso_gpu_iso_comp_model_kernel(),
     };
     for (int i = 0; i < ISOG_K_COUNT; ++i) {
         if (!isog_k[i]) isog_k[i] = md_gpu_kernel_create(isog_device, &d[i]);
@@ -1379,6 +1388,7 @@ void md_gto_iso_gpu_switches(md_gto_iso_gpu_switches_t* out) {
     out->eval_eps_exp = isog_eval_eps_exp;
     out->dform = isog_dform != 0;
     out->flood = isog_flood;
+    out->corner_model = isog_corner_model != 0;
 }
 
 void md_gto_iso_gpu_switches_set(const md_gto_iso_gpu_switches_t* in) {
@@ -1386,13 +1396,14 @@ void md_gto_iso_gpu_switches_set(const md_gto_iso_gpu_switches_t* in) {
     if (in->eval_eps_exp >= 4 && in->eval_eps_exp <= 12) isog_eval_eps_exp = in->eval_eps_exp;
     isog_dform = in->dform;
     if (in->flood >= 0 && in->flood <= 2) isog_flood = in->flood;
+    isog_corner_model = in->corner_model;
 }
 
 // The revision and the switches the extraction runs with, as one line
 static const char* md_gto_iso_gpu_profile_variant(void) {
     // the switches first: the revision's history is long, and they must not be cut off with it
     static char buf[1024];
-    snprintf(buf, sizeof(buf), "dform %d flood %d eval_eps 1e-%d | %s", isog_dform, isog_flood, isog_eval_eps_exp, ISOG_REVISION);
+    snprintf(buf, sizeof(buf), "dform %d flood %d corner_model %d eval_eps 1e-%d | %s", isog_dform, isog_flood, isog_corner_model, isog_eval_eps_exp, ISOG_REVISION);
     return buf;
 }
 
@@ -2031,10 +2042,20 @@ static void isog_job_step(md_gto_iso_gpu_job_t* j) {
             const double* origin = j->origin;
             const md_gpu_uint4* bl = j->bl;
             md_gpu_memset(s, a.counters + sizeof(uint32_t) * 5, 0, sizeof(uint32_t));
+            // LOL and ELF of tiles, D positive semidefinite: the corners decided by the model first (iso_comp_model)
+            bool model = isog_corner_model != 0 && cdform && set->comp_kind != 0 && !flood;
+            for (uint32_t u = 0; u < set->num_dmat; ++u) model = model && set->d_psd[u];
+            if (model && !isog_have(ISOG_K_COMP_MODEL)) model = false;
+            if (model) {
+                isog_jlaunch(j, isog_k[ISOG_K_COMP_MODEL], a, nb, 0.2f, 0.45f);
+                isog_used(ISOG_K_COMP_MODEL);
+                isog_mark(s, "corners: model", nkept, 0);
+            }
             isog_args_t ap = a;
             // shared corners (mode 1): a brick's high-face corners from the neighbour that owns them
             ap.mode = 1u;
             if (flood) { ap.mode |= pass == 0 ? 16u : 8u; ap.level = pass; }
+            if (model) ap.mode |= 32u;
             // in the order of the bricks: the counts, their prefix sum, then the points at the offsets
             ap.mode |= 2u;
             MD_GPU_LAUNCH(s, isog_k[ISOG_K_POINTS], isog_groups(nb), ap);
@@ -2113,6 +2134,13 @@ static void isog_job_step(md_gto_iso_gpu_job_t* j) {
                 md_temp_end(temp);
                 isog_mark_skip(s, "corner groups' AOs");
             }
+            if (model) {    // those evaluated, before they are shared
+                isog_args_t am = a;
+                am.mode = 32u;
+                MD_GPU_LAUNCH(s, isog_k[ISOG_K_COMP_CORNERS], isog_groups(nb), am);
+                isog_used(ISOG_K_COMP_CORNERS);
+                isog_mark(s, "corners: composite", nb, 0);
+            }
             {   // the corners a brick shares with the neighbours that evaluated them
                 isog_args_t af = a;
                 af.mode = flood ? (pass == 0 ? 16u : 8u) : 0u;
@@ -2120,7 +2148,7 @@ static void isog_job_step(md_gto_iso_gpu_job_t* j) {
                 MD_GPU_LAUNCH(s, isog_k[ISOG_K_CORNERS_FILL], isog_groups(nb), af);
                 isog_mark(s, "corners: fill shared", nb, 0);
             }
-            if (set->comp_kind) {   // a composite: field 0's corners from its parts', whose bits are cleared
+            if (set->comp_kind && !model) {   // a composite: field 0's corners from its parts', whose bits are cleared
                 MD_GPU_LAUNCH(s, isog_k[ISOG_K_COMP_CORNERS], isog_groups(nb), a);
                 isog_used(ISOG_K_COMP_CORNERS);
                 isog_mark(s, "corners: composite", nb, 0);

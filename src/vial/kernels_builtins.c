@@ -24,6 +24,7 @@
 #include <md_pucker.h>
 #include <md_attributes.h>
 #include <md_element.h>
+#include <md_point_cloud.h>
 #include <core/md_geom.h>
 #include <core/md_simd.h>
 #include <core/md_spatial_acc.h>
@@ -942,6 +943,34 @@ static bool axes_of(vial_kctx_t* k, const vial_val_t* axis, const vial_val_t* a,
     return true;
 }
 
+// The circle that the periodic values of an op's first argument lie on; no width when they are not periodic
+typedef struct circle_t { double beg, end, width; } circle_t;
+
+static circle_t circle_of(const vial_kctx_t* k) {
+    circle_t c = {0};
+    if (!k->op || !k->op->num_args) return c;
+    const vial_type_t* t = &k->in->ir->values[k->in->ir->args[k->op->arg_beg]].type;
+    if (t->flags & VIAL_TYPE_PERIODIC) c = (circle_t){t->period_beg, t->period_end, (double)(t->period_end - t->period_beg)};
+    return c;
+}
+
+static inline double circle_radians(circle_t c, double v) { return (v - c.beg) / c.width * 2.0 * 3.141592653589793; }
+
+// The mean direction, in ]beg, end], of n values whose sines and cosines add up to sx and cx. Returns the length of their
+// mean vector, 0 where the values cancel and there is no mean direction
+static double circle_mean(circle_t c, double sx, double cx, double n, double* mean) {
+    const double R = sqrt(sx * sx + cx * cx) / n;
+    if (R < VIAL_CIRCLE_CANCELS) return 0.0;
+    double m = atan2(sx, cx) / (2.0 * 3.141592653589793) * c.width + c.beg;
+    while (m <= c.beg) m += c.width;
+    while (m > c.end) m -= c.width;
+    *mean = m;
+    return R;
+}
+
+// A difference of two values of the circle, by the shorter way round
+static inline double circle_short_way(circle_t c, double d) { return d - c.width * nearbyint(d / c.width); }
+
 typedef enum { R_SUM, R_MEAN, R_MIN, R_MAX, R_STD, R_VAR, R_ANY, R_ALL, R_ARGMIN, R_ARGMAX, R_PROD, R_MEDIAN, R_PERCENTILE } red_t;
 
 static int cmp_double(const void* a, const void* b) {
@@ -1006,10 +1035,8 @@ static bool k_reduce(vial_kctx_t* k, red_t red, const vial_val_t* a, const vial_
     size_t on = 1, rn = 1;
     for (uint8_t d = 0; d < ond; ++d) on *= odims[d];
     for (uint8_t d = 0; d < rnd; ++d) rn *= rdims[d];
-    const bool periodic = (red == R_MEAN || red == R_STD || red == R_VAR) && k->op && k->op->num_args &&
-                          (k->in->ir->values[k->in->ir->args[k->op->arg_beg]].type.flags & VIAL_TYPE_PERIODIC);
-    const vial_type_t* at = k->op && k->op->num_args ? &k->in->ir->values[k->in->ir->args[k->op->arg_beg]].type : NULL;
-    const double pw = periodic ? (double)(at->period_end - at->period_beg) : 0.0;
+    const circle_t circle = circle_of(k);
+    const bool periodic = (red == R_MEAN || red == R_STD || red == R_VAR) && circle.width > 0.0;
     const uint8_t odt = rt->dtype;
     vial_val_t o; if (!vial_k_make(k, odt, ond, odims, &o)) return false;
     // Sums of floats over the trailing dimensions with nothing missing: each output's inputs are rn in a row, so the
@@ -1049,7 +1076,7 @@ static bool k_reduce(vial_kctx_t* k, red_t red, const vial_val_t* a, const vial_
             switch (red) {
             case R_SUM: case R_MEAN: case R_STD: case R_VAR:
                 if (periodic) {
-                    const double rad = (v - at->period_beg) / pw * 2.0 * 3.141592653589793;
+                    const double rad = circle_radians(circle, v);
                     acc.lane_sin[lane] += sin(rad);
                     acc.lane_cos[lane] += cos(rad);
                 } else {
@@ -1079,15 +1106,10 @@ static bool k_reduce(vial_kctx_t* k, red_t red, const vial_val_t* a, const vial_
             if (!acc.count) { miss = true; break; }
             if (periodic) {
                 const double sx = tree8(acc.lane_sin), cx = tree8(acc.lane_cos);
-                const double R = sqrt(sx * sx + cx * cx) / (double)acc.count;
+                const double R = circle_mean(circle, sx, cx, (double)acc.count, &r);
                 if (R <= 0.0) { miss = true; break; }
-                if (red == R_MEAN) {
-                    double m = atan2(sx, cx) / (2.0 * 3.141592653589793) * pw + at->period_beg;
-                    while (m <= at->period_beg) m += pw;
-                    while (m > at->period_end) m -= pw;
-                    r = m;
-                } else {
-                    const double sd = sqrt(-2.0 * log(R > 1.0 ? 1.0 : R)) * pw / (2.0 * 3.141592653589793);
+                if (red != R_MEAN) {
+                    const double sd = sqrt(-2.0 * log(R > 1.0 ? 1.0 : R)) * circle.width / (2.0 * 3.141592653589793);
                     r = red == R_STD ? sd : sd * sd;
                 }
             } else {
@@ -1363,11 +1385,10 @@ static bool k_math1(vial_kctx_t* k, const char* name, const vial_val_t* a, vial_
     if (!a) return vial_rt_fail(k, "R0103", "a missing argument");
     const uint8_t odt = k->type->dtype;
     const vial_type_t* at = k->op && k->op->num_args ? &k->in->ir->values[k->in->ir->args[k->op->arg_beg]].type : NULL;
-    // An angle in degrees is turned to radians for sin, cos and tan
+    // sin, cos and tan take an angle to radians: from its unit, or from degrees where it has none
     double scale = 1.0;
-    if (at && at->unit_kind == VIAL_UNIT_KNOWN && (!strcmp(name, "sin") || !strcmp(name, "cos") || !strcmp(name, "tan"))) {
-        double f;
-        if (md_unit_conversion_factor(&f, at->unit, md_unit_radian())) scale = f;
+    if (!strcmp(name, "sin") || !strcmp(name, "cos") || !strcmp(name, "tan")) {
+        if (!(at && at->unit_kind == VIAL_UNIT_KNOWN && md_unit_conversion_factor(&scale, at->unit, md_unit_radian()))) scale = 1.0 / DEG_PER_RAD;
     }
     const size_t n = vial_val_count(a);
     if (odt == VIAL_DT_INT) {
@@ -1451,7 +1472,7 @@ static bool k_elementwise(vial_kctx_t* k, const char* name, const vial_val_t* co
     vial_val_t o; if (!vial_k_make(k, odt, nd, dims, &o)) return false;
     for (size_t i = 0; i < n; ++i) {
         double v[4] = {0};
-        bool miss = false;
+        bool missing[4] = {0}, miss = false;
         for (uint32_t q = 0; q < nx; ++q) {
             size_t rem = i, off = 0, s = 1;
             for (int d = nd - 1; d >= 0; --d) {
@@ -1461,12 +1482,15 @@ static bool k_elementwise(vial_kctx_t* k, const char* name, const vial_val_t* co
                 if (dd >= 0) { if (xs[q]->dims[dd] != 1) off += x * s; s *= xs[q]->dims[dd]; }
             }
             v[q] = num_at(xs[q], off);
-            miss = miss || vial_val_is_missing(xs[q], off);
+            missing[q] = vial_val_is_missing(xs[q], off);
+            miss = miss || missing[q];
         }
         double r;
         if (!strcmp(name, "where")) {
-            // Only the chosen side's missing counts
-            r = v[0] != 0.0 ? v[1] : v[2];
+            // Only the chosen side's missing counts, and the condition's
+            const int side = v[0] != 0.0 ? 1 : 2;
+            r = v[side];
+            miss = missing[0] || missing[side];
         } else if (!strcmp(name, "clip")) {
             r = v[0] < v[1] ? v[1] : v[0] > v[2] ? v[2] : v[0];
         } else if (!strcmp(name, "atan2")) {
@@ -1490,20 +1514,31 @@ static bool k_elementwise(vial_kctx_t* k, const char* name, const vial_val_t* co
     return true;
 }
 
-// norm and dot over the last dimension, in float with a fixed order
-static bool k_norm(vial_kctx_t* k, const vial_val_t* a, bool normalize, vial_val_t* out) {
+// The length over a dimension, the last unless axis= says otherwise, or v divided by it (over the last always). In float
+// with a fixed order, as dot below
+static bool k_norm(vial_kctx_t* k, const vial_val_t* a, const vial_val_t* axis, bool normalize, vial_val_t* out) {
     if (!a) return vial_rt_fail(k, "R0103", "a missing argument");
     const vial_val_t x = vial_val_as(a, VIAL_DT_FLOAT, k->alloc);
     if (!x.ndim) return vial_rt_fail(k, "R0103", "norm of a scalar");
-    const uint32_t m = x.dims[x.ndim - 1];
-    const size_t g = m ? vial_val_count(&x) / m : 0;
+    int64_t ax = axis && axis->dtype == VIAL_DT_INT ? *(const int32_t*)axis->data : -1;
+    if (ax < 0) ax += x.ndim;
+    if (ax < 0 || ax >= x.ndim) return vial_rt_fail(k, "R0103", "axis out of range");
+    const uint32_t m = x.dims[ax];
+    uint32_t dims[VIAL_MAX_DIMS];
+    uint8_t nd = 0;
+    size_t outer = 1, inner = 1;
+    for (uint8_t d = 0; d < x.ndim; ++d) {
+        if (d != ax || normalize) dims[nd++] = x.dims[d];
+        if (d < ax) outer *= x.dims[d];
+        if (d > ax) inner *= x.dims[d];
+    }
     vial_val_t o;
-    if (!vial_k_make(k, VIAL_DT_FLOAT, normalize ? x.ndim : x.ndim - 1, x.dims, &o)) return false;
-    if (m == 3 && !normalize && !x.missing) {
+    if (!vial_k_make(k, VIAL_DT_FLOAT, nd, dims, &o)) return false;
+    if (m == 3 && inner == 1 && !normalize && !x.missing) {
         // Lengths of vectors, the commonest: the sum below in the same order, ((0 + a) + b) + c being (a + b) + c
         const float* v = (const float*)x.data;
         float* O = (float*)o.data;
-        for (size_t i = 0; i < g; ++i) {
+        for (size_t i = 0; i < outer; ++i) {
             const float a0 = v[3 * i], a1 = v[3 * i + 1], a2 = v[3 * i + 2];
             O[i] = sqrtf((a0 * a0 + a1 * a1) + a2 * a2);
         }
@@ -1511,24 +1546,25 @@ static bool k_norm(vial_kctx_t* k, const vial_val_t* a, bool normalize, vial_val
         *out = o;
         return true;
     }
-    for (size_t i = 0; i < g; ++i) {
-        const float* v = (const float*)x.data + i * m;
+    for (size_t i = 0; i < outer * inner; ++i) {
+        const size_t beg = (i / inner) * m * inner + i % inner;     // of the vector, its components inner apart
+        const float* v = (const float*)x.data + beg;
         float s = 0.0f;
         bool miss = false;
-        for (uint32_t c = 0; c < m; ++c) s += v[c] * v[c];
-        for (uint32_t c = 0; x.missing && c < m; ++c) miss = miss || vial_val_is_missing(&x, i * m + c);
+        for (uint32_t c = 0; c < m; ++c) s += v[c * inner] * v[c * inner];
+        for (uint32_t c = 0; x.missing && c < m; ++c) miss = miss || vial_val_is_missing(&x, beg + c * inner);
         const float l = sqrtf(s);
         if (normalize) {
             for (uint32_t c = 0; c < m; ++c) {
-                ((float*)o.data)[i * m + c] = v[c] / l;
-                if (miss) vial_val_set_missing(&o, i * m + c, k->alloc);
+                ((float*)o.data)[beg + c] = v[c] / l;
+                if (miss) vial_val_set_missing(&o, beg + c, k->alloc);
             }
         } else {
             ((float*)o.data)[i] = l;
             if (miss) vial_val_set_missing(&o, i, k->alloc);
         }
     }
-    if (!normalize) o.origin = a->origin;
+    if (!normalize && ax == x.ndim - 1) o.origin = a->origin;
     *out = o;
     return true;
 }
@@ -2273,7 +2309,6 @@ static uint8_t core_rank(uint8_t kind, const vial_val_t* v) {
     switch (kind) {
     case VX_KIND_POINT:  return v->dtype == VIAL_DT_SET ? 0 : 1;
     case VX_KIND_POINTS: return v->dtype == VIAL_DT_SET ? 0 : (v->ndim >= 2 ? 2 : 1);
-    case VX_KIND_BODY:  return v->dtype == VIAL_DT_SET ? 0 : 1;
     case VX_KIND_SET: case VX_KIND_FLOAT: case VX_KIND_INT: case VX_KIND_BOOL: return 0;
     default:             return v->ndim;
     }
@@ -3510,29 +3545,45 @@ static bool k_histogram(vial_kctx_t* k, const vial_val_t* x, const vial_val_t* b
     return true;
 }
 
-// A centred window of n frames that shrinks at the ends, so it stays centred
+// A series' value in its own precision: time() is a float64 and what keeps its frames is one too
+static inline void series_set(vial_val_t* o, size_t i, double v) {
+    if (o->dtype == VIAL_DT_FLOAT64) ((double*)o->data)[i] = v;
+    else ((float*)o->data)[i] = (float)v;
+}
+
+// A centred window of n frames that shrinks at the ends, so it stays centred. Of a periodic value the mean direction, as
+// mean() gives it: about 180 degrees an arithmetic one is about 0
 static bool k_smooth(vial_kctx_t* k, const vial_val_t* x, const vial_val_t* nv, vial_val_t* out) {
     if (!nv) return vial_rt_fail(k, "R0103", "a missing argument");
     if (!frames_in(k, x, "smooth")) return false;
     const int64_t n = (int64_t)num_at(nv, 0), h = n / 2;
     const uint32_t nf = x->dims[0];
     const size_t inner = nf ? vial_val_count(x) / nf : 0;
-    vial_val_t o; if (!vial_k_make(k, VIAL_DT_FLOAT, x->ndim, x->dims, &o)) return false;
+    const circle_t circle = circle_of(k);
+    vial_val_t o; if (!vial_k_make(k, x->dtype == VIAL_DT_FLOAT64 ? VIAL_DT_FLOAT64 : VIAL_DT_FLOAT, x->ndim, x->dims, &o)) return false;
     o.flags = VIAL_VAL_FRAMES;
     for (uint32_t f = 0; f < nf; ++f) {
         int64_t w = h;
         if (w > f) w = f;
         if (w > (int64_t)nf - 1 - f) w = (int64_t)nf - 1 - f;
         for (size_t e = 0; e < inner; ++e) {
-            double s = 0.0;
+            double s = 0.0, sx = 0.0, cx = 0.0;
             uint32_t cnt = 0;
             for (int64_t g = (int64_t)f - w; g <= (int64_t)f + w; ++g) {
                 const size_t at = (size_t)g * inner + e;
                 if (vial_val_is_missing(x, at)) continue;
-                s += num_at(x, at);
+                const double v = num_at(x, at);
+                if (circle.width > 0.0) {
+                    const double rad = circle_radians(circle, v);
+                    sx += sin(rad);
+                    cx += cos(rad);
+                } else {
+                    s += v;
+                }
                 cnt += 1;
             }
-            if (cnt) ((float*)o.data)[f * inner + e] = (float)(s / cnt);
+            double mean = cnt ? s / cnt : 0.0;
+            if (cnt && (circle.width <= 0.0 || circle_mean(circle, sx, cx, cnt, &mean) > 0.0)) series_set(&o, f * inner + e, mean);
             else vial_val_set_missing(&o, f * inner + e, k->alloc);
         }
     }
@@ -3540,20 +3591,27 @@ static bool k_smooth(vial_kctx_t* k, const vial_val_t* x, const vial_val_t* nv, 
     return true;
 }
 
-// Central differences over time(); one-sided at the ends
+// Central differences over time(); one-sided at the ends. A periodic value goes the short way round from each frame to
+// the next, so it may turn by up to half its period between two frames, and by a whole one over the two of a difference
 static bool k_derivative(vial_kctx_t* k, const vial_val_t* x, vial_val_t* out) {
     if (!frames_in(k, x, "derivative")) return false;
     const uint32_t nf = x->dims[0];
     const size_t inner = nf ? vial_val_count(x) / nf : 0;
-    vial_val_t o; if (!vial_k_make(k, VIAL_DT_FLOAT, x->ndim, x->dims, &o)) return false;
+    const circle_t circle = circle_of(k);
+    vial_val_t o; if (!vial_k_make(k, x->dtype == VIAL_DT_FLOAT64 ? VIAL_DT_FLOAT64 : VIAL_DT_FLOAT, x->ndim, x->dims, &o)) return false;
     o.flags = VIAL_VAL_FRAMES;
     const double* t = k->in->times;
     for (uint32_t f = 0; f < nf; ++f) {
         const uint32_t a = f > 0 ? f - 1 : 0, b = f + 1 < nf ? f + 1 : f;
         for (size_t e = 0; e < inner; ++e) {
-            const size_t ia = (size_t)a * inner + e, ib = (size_t)b * inner + e;
-            if (a == b || vial_val_is_missing(x, ia) || vial_val_is_missing(x, ib) || t[b] == t[a]) { vial_val_set_missing(&o, f * inner + e, k->alloc); continue; }
-            ((float*)o.data)[f * inner + e] = (float)((num_at(x, ib) - num_at(x, ia)) / (t[b] - t[a]));
+            const size_t ia = (size_t)a * inner + e, ib = (size_t)b * inner + e, im = (size_t)f * inner + e;
+            if (a == b || vial_val_is_missing(x, ia) || vial_val_is_missing(x, ib) || t[b] == t[a]) { vial_val_set_missing(&o, im, k->alloc); continue; }
+            double d = num_at(x, ib) - num_at(x, ia);
+            if (circle.width > 0.0) {
+                d = vial_val_is_missing(x, im) ? circle_short_way(circle, d) :
+                    circle_short_way(circle, num_at(x, im) - num_at(x, ia)) + circle_short_way(circle, num_at(x, ib) - num_at(x, im));
+            }
+            series_set(&o, im, d / (t[b] - t[a]));
         }
     }
     *out = o;
@@ -3742,6 +3800,28 @@ static bool k_contacts(vial_kctx_t* k, const bargs_t* ba, vial_val_t* out) {
     return true;
 }
 
+// ### POINT CLOUDS ###
+
+// volume(cloud, samples=None, sigma=None): the cloud's volume (md_point_cloud.h) on a grid of samples per Å over its
+// box, as sdf() and density() work theirs out, smoothed by sigma; by default the cloud's own. Of what the run added:
+// the cloud is its accumulator's, which this interpreter holds once its sweep has ended.
+static bool k_volume(vial_kctx_t* k, vial_val_t* out) {
+    const md_point_cloud_t* pc = NULL;
+    md_point_cloud_volume_desc_t desc;
+    if (!vial_volume_op(k->in, (uint32_t)(k->op - k->in->ir->ops), &pc, &desc)) {
+        return vial_rt_fail(k, "R0103", "`volume` is made of the points a volume added over the frames, which this evaluation does not hold");
+    }
+    const size_t nv = md_point_cloud_volume(NULL, 0, NULL, pc, &desc);
+    if (!nv) return vial_rt_fail(k, "R0103", "a point cloud that makes no volume");
+    if (!vial_k_room(k, nv)) return false;
+    const uint32_t dims[3] = {desc.dims[0] ? desc.dims[0] : pc->dims[0], desc.dims[1] ? desc.dims[1] : pc->dims[1], desc.dims[2] ? desc.dims[2] : pc->dims[2]};
+    vial_val_t o;
+    if (!vial_k_make_zero(k, VIAL_DT_FLOAT, 3, dims, &o)) return false;
+    if (md_point_cloud_volume((float*)o.data, nv, NULL, pc, &desc) != nv) return vial_rt_fail(k, "R0105", "a volume of %zu voxels could not be made", nv);
+    *out = o;
+    return true;
+}
+
 // ### DISPATCH ###
 
 bool vial_k_builtin(vial_kctx_t* k, const char* name, const vial_val_t* const* args, const md_str_t* names, uint32_t n, vial_val_t* out) {
@@ -3784,6 +3864,7 @@ bool vial_k_builtin(vial_kctx_t* k, const char* name, const vial_val_t* const* a
         return k_covariance(k, x, axis, out);
     }
     if (IS("mcs")) return vial_k_mcs(k, args, names, n, NULL, out);
+    if (IS("volume")) return k_volume(k, out);
     if (vial_accum_builtin(name)) return vial_rt_fail(k, "R0103", "`%s` is added up over the frames, at the top level of a script", name);
     if (IS("histogram")) return k_histogram(k, arg(&ba, "x", 0), arg(&ba, "bins", 2), arg(&ba, "range", 3), arg(&ba, "density", 4), out);
     if (IS("smooth")) return k_smooth(k, arg(&ba, "x", 0), arg(&ba, "n", 1), out);
@@ -3813,7 +3894,7 @@ bool vial_k_builtin(vial_kctx_t* k, const char* name, const vial_val_t* const* a
     }
     if (IS("mass") || IS("charge") || IS("bfactor") || IS("name") || IS("element") || IS("kind") || IS("type") || IS("hybridization") ||
         IS("aromatic") || IS("metallic") || IS("hydrogens") || IS("formal_charge")) return k_property(k, name, arg(&ba, "s", 0), out);
-    if (IS("norm") || IS("normalize")) return k_norm(k, arg(&ba, "v", 0), IS("normalize"), out);
+    if (IS("norm") || IS("normalize")) return k_norm(k, arg(&ba, "v", 0), IS("norm") ? arg(&ba, "axis", 1) : NULL, IS("normalize"), out);
     if (IS("dot") || IS("cross")) return k_dot_cross(k, arg(&ba, "u", 0), arg(&ba, "v", 1), IS("cross"), out);
     if (IS("sum") || IS("mean") || IS("std") || IS("var") || IS("any") || IS("all") || IS("argmin") || IS("argmax") ||
         IS("prod") || IS("median") || IS("percentile") || ((IS("min") || IS("max")) && !arg(&ba, "b", 1))) {

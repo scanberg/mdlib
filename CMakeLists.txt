@@ -33,12 +33,10 @@ option(MD_ENABLE_AVX2 "Enable AVX2 extensions" ${HAVE_AVX2_EXTENSIONS})
 option(MD_ENABLE_AVX512 "Enable AVX512 extensions" ${HAVE_AVX512_EXTENSIONS})
 cmake_dependent_option(MD_ENABLE_FMA "Enable FMA extensions" ON "HAVE_FMA_EXTENSIONS" OFF)
 option(MD_FORCE_ASSERTIONS "Force assertions" OFF)
-option(MD_VIAL_FUZZ "Build fuzz_vial, the libFuzzer target of the VIAL front end, with ASan and UBSan (clang)" OFF)
+option(MD_VIAL_FUZZ "Build fuzz_vial, the fuzzer of VIAL: libFuzzer with ASan and UBSan with clang, a mutator of its own elsewhere" OFF)
 # The readers of the HDF5 based formats come as one: they share the one dependency, and a build that
 # has HDF5 has no reason to leave any of them out. Compiled in, they define MD_HDF5.
 option(MD_ENABLE_HDF5 "Enable the HDF5 based readers: VeloxChem, TREXIO and H5MD (requires HDF5)" OFF)
-set(MD_GL_BACKBONE_SEGMENT_COUNT "12" CACHE STRING "Segments per residue along the spline of the backbone representations (cartoon, ribbons, even)")
-set(MD_GL_BACKBONE_PROFILE_COUNT "16" CACHE STRING "Vertices around the cross section of the cartoon representation (even)")
 
 set(MD_FLAGS)
 set(MD_FLAGS_EXT)
@@ -52,7 +50,7 @@ set(MD_LINK_FLAGS_DEB)
 set(MD_LIBS)
 set(MD_PROPERTIES)
 
-set(MD_DEFINES MD_GL_BACKBONE_SEGMENT_COUNT=${MD_GL_BACKBONE_SEGMENT_COUNT} MD_GL_BACKBONE_PROFILE_COUNT=${MD_GL_BACKBONE_PROFILE_COUNT})
+set(MD_DEFINES)
 
 file(GLOB_RECURSE EXT_FILES ext/*)
 file(GLOB_RECURSE PROJ_FILES cmake/*)
@@ -105,8 +103,6 @@ set(MD_CORE_FILES
   src/core/md_label.h
   src/core/md_linalg.c
   src/core/md_linalg.h
-  src/core/md_linear_allocator.c
-  src/core/md_linear_allocator.h
   src/core/md_log.c
   src/core/md_log.h
   src/core/md_lru_cache.inl
@@ -122,8 +118,6 @@ set(MD_CORE_FILES
   src/core/md_platform.h
   src/core/md_reader.c
   src/core/md_reader.h
-  src/core/md_ring_allocator.c
-  src/core/md_ring_allocator.h
   src/core/md_simd.h
   src/core/md_sort.c
   src/core/md_sort.h
@@ -139,8 +133,6 @@ set(MD_CORE_FILES
   src/core/md_vec.h
   src/core/md_vec_math.c
   src/core/md_vec_math.h
-  src/core/md_virtual_allocator.c
-  src/core/md_virtual_allocator.h
   src/core/md_writer.c
   src/core/md_writer.h
 )
@@ -207,6 +199,8 @@ set(MD_ANALYSIS_FILES
   src/analysis/md_interaction.h
   src/analysis/md_mcs.c
   src/analysis/md_mcs.h
+  src/analysis/md_point_cloud.c
+  src/analysis/md_point_cloud.h
   src/analysis/md_pucker.c
   src/analysis/md_pucker.h
 )
@@ -286,6 +280,14 @@ set(MD_IO_FILES
 set(MD_GFX_FILES
   src/gfx/md_gl.c
   src/gfx/md_gl.h
+  src/gfx/md_gl_gbuffer.c
+  src/gfx/md_gl_gbuffer.h
+  src/gfx/md_gl_list.c
+  src/gfx/md_gl_list.h
+  src/gfx/md_gl_mol.c
+  src/gfx/md_gl_mol.h
+  src/gfx/md_gl_post.c
+  src/gfx/md_gl_post.h
   src/gfx/md_gl_util.c
   src/gfx/md_gl_util.h
 )
@@ -340,22 +342,63 @@ set(MD_SCRIPT_FILES
   src/vial/volume.h
 )
 
-set(GL_SHADER_FILES 
-  src/shaders/compute_spline_extract.vert
-  src/shaders/compute_spline_orient.vert
-  src/shaders/compute_spline_subdivide.vert
-  src/shaders/compute_velocity.vert
-  src/shaders/compute_derived.vert
-  src/shaders/backbone.vert
-  src/shaders/backbone.frag
-  src/shaders/bond.vert
-  src/shaders/bond.frag
-  src/shaders/ring.vert
-  src/shaders/ring.frag
-  src/shaders/slab.vert
-  src/shaders/slab.frag
-  src/shaders/spacefill.vert
-  src/shaders/spacefill.frag
+set(GL_SHADER_FILES
+  src/shaders/gl/common.glsl
+  src/shaders/gl/marks.glsl
+  src/shaders/gl/common_vert.glsl
+  src/shaders/gl/common_frag.glsl
+  src/shaders/gl/polygon.glsl
+  src/shaders/gl/sphere.vert
+  src/shaders/gl/sphere.frag
+  src/shaders/gl/stick.vert
+  src/shaders/gl/stick.frag
+  src/shaders/gl/circle.vert
+  src/shaders/gl/circle.frag
+  src/shaders/gl/slab.vert
+  src/shaders/gl/slab.frag
+  src/shaders/gl/spline.vert
+  src/shaders/gl/line.vert
+  src/shaders/gl/triangle.vert
+  src/shaders/gl/surface.frag
+  src/shaders/gl/spline_extract.vert
+  src/shaders/gl/spline_orient.vert
+  src/shaders/gl/spline_subdivide.vert
+  src/shaders/gl/velocity.vert
+)
+
+set(GL_GBUFFER_SHADER_FILES
+  src/shaders/gl/gbuffer.glsl
+)
+
+set(GL_POST_SHADER_FILES
+  src/shaders/post/quad.vert
+  src/shaders/post/ao.frag
+  src/shaders/post/ao_quality.frag
+  src/shaders/post/compose.frag
+  src/shaders/post/copy.frag
+  src/shaders/post/coverage.frag
+  src/shaders/post/depth_linear.frag
+  src/shaders/post/depth_mip.frag
+  src/shaders/post/display.frag
+  src/shaders/post/dof_composite.frag
+  src/shaders/post/dof_fill.frag
+  src/shaders/post/dof_gather.frag
+  src/shaders/post/dof_near.frag
+  src/shaders/post/dof_near_down.frag
+  src/shaders/post/dof_prepass.frag
+  src/shaders/post/dof_tile.frag
+  src/shaders/post/fxaa.frag
+  src/shaders/post/luma.frag
+  src/shaders/post/present.frag
+  src/shaders/post/shadow.frag
+  src/shaders/post/sharpen.frag
+  src/shaders/post/taa.frag
+  src/shaders/post/upscale.frag
+  src/shaders/post/velocity_neighbor_max.frag
+  src/shaders/post/velocity_tile_max.frag
+  src/shaders/post/visibility_blur.frag
+  src/shaders/post/visibility_temporal.frag
+  src/shaders/post/visibility_upsample.frag
 )
 
 set(TOPO_SLANG_FILES
@@ -420,7 +463,7 @@ if (MD_ENABLE_GPU)
   list(APPEND MD_CORE_FILES src/core/md_gpu_pieces.c)
 
   include(cmake/ResolveSlang.cmake)
-  resolve_slang(VERSION 2026.8.1)
+  resolve_slang(VERSION 2026.24.2)
   message(STATUS "mdlib: GPU backend = ${MD_GPU_BACKEND}")
   if (MD_GPU_BACKEND STREQUAL "VULKAN")
     list(APPEND MD_DEFINES MD_GPU_BACKEND_VULKAN=1)
@@ -488,7 +531,9 @@ if (MD_ENABLE_HDF5)
   list(APPEND MD_DEFINES MD_HDF5 MD_VLX_BASIS_FOLDER="${MD_VLX_BASIS_FOLDER}")
 endif()
 
-create_resources("${GL_SHADER_FILES}"   "gen/gl_shaders.inl")
+create_resources("${GL_SHADER_FILES}"         "gen/gl_shaders.inl")
+create_resources("${GL_GBUFFER_SHADER_FILES}" "gen/gl_gbuffer_shaders.inl")
+create_resources("${GL_POST_SHADER_FILES}"    "gen/gl_post_shaders.inl")
 create_resources("${CMAKE_CURRENT_SOURCE_DIR}/src/vial/prelude.vial" "gen/vial_prelude.inl")
 
 # Detect AppleClang vs other Clang
@@ -663,25 +708,28 @@ if (MD_BENCHMARK)
   add_subdirectory(benchmark)
 endif()
 
-# The libFuzzer target of VIAL (unittest/fuzz_vial.c). It builds VIAL's sources on their own, instrumented, and takes
-# the rest from mdlib, uninstrumented: the loaders of the test structures, the system and the units. The linker takes
-# VIAL's symbols from the instrumented objects, as an archive member is only pulled in for a symbol still unresolved.
+# The fuzzer of VIAL (unittest/fuzz_vial.c), run by hand. With clang it builds VIAL's sources on their own, instrumented,
+# and takes the rest from mdlib, uninstrumented: the loaders of the test structures, the system and the units. The linker
+# takes VIAL's symbols from the instrumented objects, as an archive member is only pulled in for a symbol still unresolved.
+# Compilers without libFuzzer (MSVC, Apple's clang, GCC) get fuzz_vial_main.c instead.
 if (MD_VIAL_FUZZ)
-  if (NOT CMAKE_C_COMPILER_ID MATCHES "Clang")
-    message(FATAL_ERROR "MD_VIAL_FUZZ needs clang, for -fsanitize=fuzzer")
-  endif()
   find_package(Threads REQUIRED)
-  add_executable(fuzz_vial
-    unittest/fuzz_vial.c
-    src/vial/diag.c src/vial/lex.c src/vial/parse.c src/vial/units.c src/vial/types.c src/vial/builtins.c src/vial/check.c
-    src/vial/infer.c src/vial/infer_sets.c src/vial/infer_geom.c src/vial/infer_math.c src/vial/infer_defs.c src/vial/infer_comp.c src/vial/infer_vol.c src/vial/select.c src/vial/value.c src/vial/ir.c src/vial/emit.c src/vial/passes.c src/vial/interp.c src/vial/kernels.c src/vial/kernels_builtins.c src/vial/volume.c src/vial/eval.c src/vial/api.c
-  )
-  add_dependencies(fuzz_vial mdlib)
+  add_executable(fuzz_vial unittest/fuzz_vial.c)
   target_include_directories(fuzz_vial PRIVATE src unittest ext ext/xxhash gen)
-  target_compile_options(fuzz_vial PRIVATE -g -O1 -fno-omit-frame-pointer -fsanitize=fuzzer,address,undefined -fno-sanitize-recover=undefined)
-  target_link_options(fuzz_vial PRIVATE -fsanitize=fuzzer,address,undefined)
-  target_compile_definitions(fuzz_vial PRIVATE MD_UNITTEST_DATA_DIR=\"${PROJECT_SOURCE_DIR}/test_data\")
-  target_link_libraries(fuzz_vial PRIVATE mdlib m Threads::Threads)
+  target_compile_definitions(fuzz_vial PRIVATE MD_UNITTEST_DATA_DIR=\"${PROJECT_SOURCE_DIR}/test_data\" MD_UNITTEST_SOURCE_DIR=\"${PROJECT_SOURCE_DIR}/unittest\")
+  target_link_libraries(fuzz_vial PRIVATE mdlib Threads::Threads)
+  if (CMAKE_C_COMPILER_ID STREQUAL "Clang" AND NOT MSVC)
+    set(VIAL_FUZZ_FILES ${MD_SCRIPT_FILES})
+    list(FILTER VIAL_FUZZ_FILES INCLUDE REGEX "^src/vial/.*\\.c$")
+    target_sources(fuzz_vial PRIVATE ${VIAL_FUZZ_FILES})
+    add_dependencies(fuzz_vial mdlib)
+    target_compile_definitions(fuzz_vial PRIVATE ${MD_DEFINES})
+    target_compile_options(fuzz_vial PRIVATE ${MD_FLAGS} -g -O1 -fno-omit-frame-pointer -fsanitize=fuzzer,address,undefined -fno-sanitize-recover=undefined)
+    target_link_options(fuzz_vial PRIVATE -fsanitize=fuzzer,address,undefined)
+    target_link_libraries(fuzz_vial PRIVATE m)
+  else()
+    target_sources(fuzz_vial PRIVATE unittest/fuzz_vial_main.c)
+  endif()
 endif()
 
 # The basis sets have to sit beside the executables, because MD_VLX_BASIS_FOLDER is resolved
@@ -707,7 +755,7 @@ if (MD_ENABLE_HDF5 AND NOT MD_HAS_PARENT AND (TARGET md_unittest OR TARGET md_be
   endforeach()
 endif()
 
-set(SHADER_FILES ${GL_SHADER_FILES} ${TOPO_SLANG_FILES} ${TOPO_GTO_SLANG_FILE} ${GTO_SLANG_FILES} ${GTO_LOC_CORE_SLANG_FILES}
+set(SHADER_FILES ${GL_SHADER_FILES} ${GL_GBUFFER_SHADER_FILES} ${GL_POST_SHADER_FILES} ${TOPO_SLANG_FILES} ${TOPO_GTO_SLANG_FILE} ${GTO_SLANG_FILES} ${GTO_LOC_CORE_SLANG_FILES}
     src/shaders/gto/gto_gemm_core.slang src/shaders/gto/eval_gto_density_core.slang src/shaders/gto/eval_gto_localization_core.slang
     src/shaders/gto/gto_common.slang src/shaders/gto/gto_gemm_args.slang
     src/shaders/gto/gto_dmat_common.slang src/shaders/gto/gto_dmat.slang
@@ -881,8 +929,17 @@ if (MD_ENABLE_GPU)
               iso_cells iso_quads iso_relax iso_newton iso_eval_orbital iso_project_list_f1
               iso_bucket_count iso_bucket_scan iso_bucket_vertices iso_bucket_triangles
               iso_dmat_rows iso_points_load iso_points_store
-              iso_comp_corners iso_comp_vertices iso_dloc_corners iso_dloc_vertices
+              iso_comp_corners iso_comp_vertices iso_dloc_corners iso_dloc_vertices iso_comp_model
     DEPENDS   ${CMAKE_CURRENT_SOURCE_DIR}/src/shaders/gto/gto_gemm_core.slang
+  )
+  # md_point_cloud_gpu: point clouds deposited into a field, a channel each, smoothed by each group's sigma
+  # (md_point_cloud_gpu.h)
+  target_sources(mdlib PRIVATE src/analysis/md_point_cloud_gpu.c src/analysis/md_point_cloud_gpu.h)
+  compile_gpu_shaders(md_point_cloud_shaders.inl
+    TARGET    mdlib
+    NAMESPACE md_shader
+    SOURCE    ${CMAKE_CURRENT_SOURCE_DIR}/src/shaders/analysis/md_point_cloud.slang
+    ENTRIES   pc_count pc_max pc_scale pc_deposit pc_convert pc_smooth pc_smooth_z pc_smooth_xy pc_accumulate pc_store
   )
   # md_gto.c includes one aggregate header rather than two.
   configure_file(${CMAKE_CURRENT_SOURCE_DIR}/src/shaders/gto_gpu_shaders.inl

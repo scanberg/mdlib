@@ -163,6 +163,7 @@ static bool ensure_scope_stack_capacity(thread_local_data_t* thread_data, size_t
     thread_data->capacity = new_capacity;
     return true;
 #else
+    (void)thread_data;
     (void)capacity;
     return true;
 #endif

@@ -777,45 +777,33 @@ UTEST(spatial_hash, n2) {
             md_spatial_acc_for_each_internal_pair_within_cutoff(&sa, rad, spatial_acc_cutoff_callback, &usr_data);
 
             size_t sa_count = md_array_size(sa_pairs);
-            //EXPECT_EQ(bf_count, sa_count);
-            if (bf_count != sa_count) {
-                printf("wierd expected: %zu, but got: %zu, cutoff: %f\n", bf_count, sa_count, rad);
-                md_hashmap32_t map_sa = { .allocator = alloc };
-                md_hashmap32_t map_bf = { .allocator = alloc };
-
-                // populate reference hashmap with brute force pairs
-                for (size_t i = 0; i < bf_count; ++i) {
-                    uint64_t key = ((uint64_t)bf_pairs[i].i << 32) | bf_pairs[i].j;
-                    md_hashmap_add(&map_bf, key, 1);
-                }
-
-                for (size_t idx = 0; idx < sa_count; ++idx) {
-                    uint32_t i = MD_MIN(sa_pairs[idx].i, sa_pairs[idx].j);
-                    uint32_t j = MD_MAX(sa_pairs[idx].i, sa_pairs[idx].j);
-                    uint64_t key = ((uint64_t)i << 32) | j;
-                    md_hashmap_add(&map_sa, key, 1);
-
-                    if (!md_hashmap_get(&map_bf, key)) {
-                        printf("SA only pair: %u %u %f\n", i, j, sqrt(sa_pairs[idx].d2));
-                        double xi[3] = { x[i], y[i], z[i] };
-                        double xj[3] = { x[j], y[j], z[j] };
-                        double si[3], sj[3];
-                        cart_to_fract(si, xi, I);
-                        cart_to_fract(sj, xj, I);
-                        double dist_ref = sqrt(distance_ref_mic27(G, si, sj));
-                        printf("Reference distance: %f\n", dist_ref);
-                    }
-                }
-
-                for (size_t idx = 0; idx < bf_count; ++idx) {
-                    uint32_t i = bf_pairs[idx].i;
-                    uint32_t j = bf_pairs[idx].j;
-                    uint64_t key = ((uint64_t)i << 32) | j;
-                    if (!md_hashmap_get(&map_sa, key)) {
-                        printf("BF only pair: %u %u %f\n", i, j, sqrt(bf_pairs[idx].d2));
-                    }
-                }
+            // The same pairs, each once. One about at the cutoff may be in one and not in the other, which work in float and
+            // in double
+            md_hashmap32_t found = { .allocator = alloc };
+            size_t num_twice = 0, num_missing = 0, num_extra = 0;
+            for (size_t idx = 0; idx < sa_count; ++idx) {
+                const uint32_t i = MD_MIN(sa_pairs[idx].i, sa_pairs[idx].j);
+                const uint32_t j = MD_MAX(sa_pairs[idx].i, sa_pairs[idx].j);
+                const uint64_t key = ((uint64_t)i << 32) | j;
+                if (md_hashmap_get(&found, key)) num_twice += 1;
+                md_hashmap_add(&found, key, 0);
             }
+            for (size_t idx = 0; idx < bf_count; ++idx) {
+                const uint64_t key = ((uint64_t)bf_pairs[idx].i << 32) | bf_pairs[idx].j;
+                uint32_t* in_reference = md_hashmap_get(&found, key);
+                if (in_reference) *in_reference = 1;
+                else if (rad - sqrt(bf_pairs[idx].d2) > 1.0e-4) num_missing += 1;
+            }
+            for (size_t idx = 0; idx < sa_count; ++idx) {
+                const uint32_t i = MD_MIN(sa_pairs[idx].i, sa_pairs[idx].j);
+                const uint32_t j = MD_MAX(sa_pairs[idx].i, sa_pairs[idx].j);
+                const uint32_t* in_reference = md_hashmap_get(&found, ((uint64_t)i << 32) | j);
+                if (!*in_reference && rad - sqrt(sa_pairs[idx].d2) > 1.0e-4) num_extra += 1;
+            }
+            EXPECT_GT(bf_count, (size_t)TEST_COUNT);
+            EXPECT_EQ(0u, num_twice);
+            EXPECT_EQ(0u, num_missing);
+            EXPECT_EQ(0u, num_extra);
         }
 #undef TEST_COUNT
     }
@@ -1617,96 +1605,6 @@ UTEST(spatial_acc_cells, aabb_beyond_thin_nonperiodic_layer) {
     free(x);
     free(y);
     free(z);
-}
-
-// ### BENCHMARK: THE CELL EXTENT FROM OCCUPANCY ###
-// Run on demand: MD_BENCH_SPATIAL=1 md_unittest --filter=spatial_acc_bench.*
-// Per system and cutoff: building with the estimate and with the cutoff as the cell extent, and an internal and an
-// external (within-like, 50 points) query on each. The fastest of MD_BENCH_SPATIAL_REPS (default 5).
-
-#define SPATIAL_BENCH_VERSION "spatial acc bench r4"
-
-static void bench_count_cb(const uint32_t* i, const uint32_t* j, const float* d2, size_t n, void* user) {
-    (void)i; (void)j; (void)d2;
-    *(size_t*)user += n;
-}
-
-static double bench_ms(md_tick_t t0) { return md_tick_to_nanoseconds(md_tick_now() - t0) * 1e-6; }
-
-static void bench_system(const char* name, const md_float3_t* xyz, size_t n, const md_unitcell_t* cell, double cutoff, int reps) {
-    const size_t ne = n < 50 ? n : 50;
-    double best[2][3];
-    double cell_ext[2] = {0, 0};
-    size_t pairs[2] = {0, 0};
-    for (int mode = 0; mode < 2; ++mode) {
-        for (int k = 0; k < 3; ++k) best[mode][k] = 1e30;
-        for (int r = 0; r < reps; ++r) {
-            md_spatial_acc_t acc = {.alloc = md_get_heap_allocator()};
-            md_tick_t t0 = md_tick_now();
-            md_spatial_acc_init(&acc, &(md_spatial_acc_desc_t){.xyz = (const float*)xyz, .stride = sizeof(md_float3_t), .idx = NULL, .count = n, .cutoff = cutoff, .unitcell = cell, .cell_ext = mode ? cutoff : 0.0});
-            const double ti = bench_ms(t0);
-            size_t np = 0;
-            t0 = md_tick_now();
-            md_spatial_acc_for_each_internal_pair_within_cutoff(&acc, cutoff, bench_count_cb, &np);
-            const double tq = bench_ms(t0);
-            size_t ne_pairs = 0;
-            t0 = md_tick_now();
-            md_spatial_acc_for_each_external_vs_internal_pair_within_cutoff(&acc, (const float*)(xyz + n / 2 - ne / 2), sizeof(md_float3_t), NULL, ne, cutoff, bench_count_cb, &ne_pairs, 0);
-            const double tx = bench_ms(t0);
-            if (ti < best[mode][0]) best[mode][0] = ti;
-            if (tq < best[mode][1]) best[mode][1] = tq;
-            if (tx < best[mode][2]) best[mode][2] = tx;
-            cell_ext[mode] = md_spatial_acc_cell_ext(&acc);
-            pairs[mode] = np;
-            md_spatial_acc_free(&acc);
-        }
-    }
-    printf("%s: %-22s %7zu %4.1f A | estimate: cell %5.2f build %8.3f internal %8.3f external %7.3f | cutoff: cell %5.2f build %8.3f internal %8.3f external %7.3f ms%s\n",
-        SPATIAL_BENCH_VERSION, name, n, cutoff, cell_ext[0], best[0][0], best[0][1], best[0][2], cell_ext[1], best[1][0], best[1][1], best[1][2],
-        pairs[0] == pairs[1] ? "" : "  PAIRS DIFFER");
-}
-
-UTEST(spatial_acc_bench, occupancy) {
-    if (!getenv("MD_BENCH_SPATIAL")) return;
-    const int reps = getenv("MD_BENCH_SPATIAL_REPS") ? atoi(getenv("MD_BENCH_SPATIAL_REPS")) : 5;
-    printf("%s\n", SPATIAL_BENCH_VERSION);
-    const char* files[] = {"catalyst.gro", "tryptophan-md.gro", "water.gro", "nucl-dna.gro", "inside-md-pullout.gro", "centered.gro"};
-    for (size_t f = 0; f < sizeof(files) / sizeof(files[0]); ++f) {
-        char path[512];
-        snprintf(path, sizeof(path), "%s/%s", MD_UNITTEST_DATA_DIR, files[f]);
-        md_allocator_i* arena = md_vm_arena_create(MD_GIGABYTES(1));
-        md_system_t sys = { .alloc = arena };
-        md_system_state_t st = { .alloc = arena };
-        if (!md_gro_system_init_from_file(&sys, &st, md_str_from_cstr(path), NULL)) {
-            md_vm_arena_destroy(arena);
-            continue;
-        }
-        // The box as its extent (its diagonal, in Angstrom)
-        float A[3][3];
-        md_unitcell_A_extract_float(A, &st.unitcell);
-        const md_unitcell_t cell = md_unitcell_from_extent(A[0][0], A[1][1], A[2][2]);
-        bench_system(files[f], st.xyz, sys.atom.count, &cell, 5.0, reps);
-        bench_system(files[f], st.xyz, sys.atom.count, &cell, 10.0, reps);
-        md_vm_arena_destroy(arena);
-    }
-    // Uniform random, dense (0.1 per A^3) and sparse (0.001 per A^3)
-    const size_t sizes[] = {1000, 4000, 16000, 64000};
-    srand(1);
-    for (int d = 0; d < 2; ++d) {
-        const double density = d ? 0.001 : 0.1;
-        for (size_t s = 0; s < sizeof(sizes) / sizeof(sizes[0]); ++s) {
-            const size_t n = sizes[s];
-            const double L = cbrt((double)n / density);
-            md_float3_t* xyz = (md_float3_t*)md_alloc(md_get_heap_allocator(), n * sizeof(md_float3_t));
-            for (size_t i = 0; i < n; ++i) xyz[i] = (md_float3_t){{(float)(L * rand() / RAND_MAX), (float)(L * rand() / RAND_MAX), (float)(L * rand() / RAND_MAX)}};
-            const md_unitcell_t cell = md_unitcell_from_extent(L, L, L);
-            char name[64];
-            snprintf(name, sizeof(name), "uniform %s", d ? "0.001/A3" : "0.1/A3");
-            bench_system(name, xyz, n, &cell, 5.0, reps);
-            if (L > 25.0) bench_system(name, xyz, n, &cell, 10.0, reps);
-            md_free(md_get_heap_allocator(), xyz, n * sizeof(md_float3_t));
-        }
-    }
 }
 
 // Fewer points than SPATIAL_ACC_OCCUPANCY_MIN_POINTS take the cutoff; a cell extent from the description is taken as

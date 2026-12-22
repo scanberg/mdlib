@@ -184,16 +184,37 @@ UTEST(os, thread) {
     EXPECT_EQ(5, number_of_the_beast);
 }
 
+static void try_lock_from_another_thread(void* user_data) {
+    void** args = (void**)user_data;
+    md_mutex_t* mutex = (md_mutex_t*)args[0];
+    bool* locked = (bool*)args[1];
+    *locked = md_mutex_try_lock(mutex);
+    if (*locked) md_mutex_unlock(mutex);
+}
+
+// Whether another thread gets the lock now. Another one, as the one that holds it may lock it again on Windows
+static bool is_free(md_mutex_t* mutex) {
+    bool locked = false;
+    void* args[2] = {mutex, &locked};
+    md_thread_join(md_thread_create(try_lock_from_another_thread, args));
+    return locked;
+}
+
 UTEST(os, mutex) {
     md_mutex_t mutex;
 
     EXPECT_TRUE(md_mutex_init(&mutex));
 
+    EXPECT_TRUE(is_free(&mutex));
     md_mutex_lock(&mutex);
+    EXPECT_FALSE(is_free(&mutex));
     md_mutex_unlock(&mutex);
+    EXPECT_TRUE(is_free(&mutex));
 
     EXPECT_TRUE(md_mutex_try_lock(&mutex));
+    EXPECT_FALSE(is_free(&mutex));
     md_mutex_unlock(&mutex);
+    EXPECT_TRUE(is_free(&mutex));
 
     md_mutex_destroy(&mutex);
 }
@@ -212,6 +233,12 @@ UTEST(os, semaphore) {
     EXPECT_TRUE(md_semaphore_try_aquire(&sema));
     EXPECT_TRUE(md_semaphore_try_aquire(&sema));
     EXPECT_TRUE(md_semaphore_try_aquire(&sema));
+
+    // All eight are taken; what is released can be taken again, once
+    EXPECT_FALSE(md_semaphore_try_aquire(&sema));
+    md_semaphore_release(&sema);
+    EXPECT_TRUE(md_semaphore_try_aquire(&sema));
+    EXPECT_FALSE(md_semaphore_try_aquire(&sema));
 
     md_semaphore_release(&sema);
     md_semaphore_release(&sema);

@@ -343,6 +343,22 @@ UTEST(gto, kernels_cancelled_through_the_executor) {
     free(D); free(w); free(C);
 }
 
+// The sign that takes the orbital on the grid to the one in the cube, whose sign as a whole is arbitrary: 1 or -1, from the
+// point where the cube's is largest. One sign for all of it, so a lobe of the wrong sign is a difference.
+static double orbital_sign(const float* gridf, const double* gridd, const md_cube_t* cube, const int dim[3]) {
+    double max = 0.0, sign = 1.0;
+    for (int ix = 0; ix < dim[0]; ++ix) for (int iy = 0; iy < dim[1]; ++iy) for (int iz = 0; iz < dim[2]; ++iz) {
+        const size_t grid_idx = (size_t)iz * dim[0] * dim[1] + iy * dim[0] + ix;
+        const double c = cube->data.val[(size_t)ix * dim[1] * dim[2] + iy * dim[2] + iz];
+        const double g = gridf ? (double)gridf[grid_idx] : gridd[grid_idx];
+        if (fabs(c) > max) {
+            max = fabs(c);
+            sign = c * g < 0.0 ? -1.0 : 1.0;
+        }
+    }
+    return sign;
+}
+
 // compares vlx file of specific orbital and compares it with a cube file, returns the abs max difference between the two
 static double compare_vlx_and_cube_cpu(const float* atom_xyz, const md_gto_basis_t* gto_basis, const double* ao_coeffs, const md_cube_t* cube) {
     md_temp_scope_t temp = md_temp_begin();
@@ -383,6 +399,7 @@ static double compare_vlx_and_cube_cpu(const float* atom_xyz, const md_gto_basis
     double grid_sum = 0.0;
     double cube_sum = 0.0;
 
+    const double sign = orbital_sign(NULL, grid_data, cube, grid.dim);
     double max_delta  = 0.0;
     int    max_idx[3] = {0};
 
@@ -396,7 +413,7 @@ static double compare_vlx_and_cube_cpu(const float* atom_xyz, const md_gto_basis
                 grid_sum += g_val;
                 cube_sum += c_val;
 
-                double delta = fabs(fabs(g_val) - fabs(c_val));
+                double delta = fabs(sign * g_val - c_val);
                 if (delta > max_delta) {
                     max_delta = delta;
                     max_idx[0] = ix;
@@ -546,6 +563,7 @@ static double compare_vlx_and_cube_gpu(md_gpu_device_t device, const float* atom
 
     double grid_sum = 0.0;
     double cube_sum = 0.0;
+    const double sign = orbital_sign(grid_data, NULL, cube, grid.dim);
     max_delta = 0.0;
     int    max_idx[3] = {0};
 
@@ -559,7 +577,7 @@ static double compare_vlx_and_cube_gpu(md_gpu_device_t device, const float* atom
                 grid_sum += g_val;
                 cube_sum += c_val;
 
-                double delta = fabs(fabs(g_val) - fabs(c_val));
+                double delta = fabs(sign * g_val - c_val);
                 if (delta > max_delta) {
                     max_delta = delta;
                     max_idx[0] = ix;

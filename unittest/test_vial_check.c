@@ -58,12 +58,8 @@ UTEST_F(vial_check, top_level_bindings) {
     EXPECT_DIAGS("x = 0\nc = True\nif c:\n    x = 1\n", "E0305 4: `x` is already bound on line 1\n");
     // A top-level loop's variable belongs to the loop
     EXPECT_DIAGS("for r in range(3):\n    q = r\nfor r in range(4):\n    q = r\n", "");
-    // __all__ lists the published names, as strings, each bound at top level
-    EXPECT_DIAGS("x = 1\ny = 2\n__all__ = ['x']\n", "");
-    EXPECT_DIAGS("__all__ = ['x']\nx = 1\n", "");
-    EXPECT_DIAGS("__all__ = ['x']\n", "E0201 1: `__all__` lists 'x', which the script does not bind at top level\n");
-    EXPECT_DIAGS("x = 1\n__all__ = [x]\n", "E0313 2: `__all__` lists names as strings: __all__ = ['d', 'rg']\n");
-    EXPECT_DIAGS("x = 1\n__all__ = 'x'\n", "E0313 2: `__all__` is a list of the published names, as strings: __all__ = ['d', 'rg']\n");
+    // __all__ once chose what is published; the _ a name starts with is the one way now
+    EXPECT_DIAGS("x = 1\ny = 2\n__all__ = ['x']\n", "E0803 3: `__all__` is not part of VIAL: every top-level name is published but one that starts with _\n");
 }
 
 UTEST_F(vial_check, visibility) {
@@ -107,7 +103,7 @@ UTEST_F(vial_check, unknown_names) {
 UTEST_F(vial_check, annotations) {
     EXPECT_DIAGS("def f(a: set, b: points, c: float = 1.0):\n    return a\n", "");
     EXPECT_DIAGS("def f(a: str):\n    return a\n",
-        "E0312 1: `str` is not a parameter kind; the kinds are set, body, point, points, float, int and bool\n");
+        "E0312 1: `str` is not a parameter kind; the kinds are set, point, points, float, int and bool\n");
     EXPECT_DIAGS("def f(a) -> float:\n    return a\n", "E0312 1: a def's result is not annotated; it is inferred at each call\n");
 }
 
@@ -117,7 +113,7 @@ UTEST_F(vial_check, quoted_source) {
     EXPECT_DIAGS("x = 2 'abcdefghijklmnopqrstuvwxyz\xC3\xA5\xC3\xA4\xC3\xB6" "abc'\n",
         "E0502 1: `'abcdefghijklmnopqrstuvwxyz\xC3\xA5\xC3\xA4…` is not a unit\n");
     EXPECT_DIAGS("def f(a: [1,\n         2]):\n    return a\n",
-        "E0312 1: `[1,…` is not a parameter kind; the kinds are set, body, point, points, float, int and bool\n");
+        "E0312 1: `[1,…` is not a parameter kind; the kinds are set, point, points, float, int and bool\n");
 }
 
 UTEST_F(vial_check, recursion) {
@@ -158,9 +154,9 @@ UTEST_F(vial_check, literals_and_units) {
     EXPECT_TYPE("big = 1_000_000\n", 1, "int, static = 1000000");
     EXPECT_TYPE("x = 0x1F\n", 1, "int, static = 31");
     EXPECT_TYPE("f = 2.5e-3\n", 1, "float, static = 0.0025");
-    EXPECT_TYPE("t = 10 ns\n", 1, "int ns, static = 10");
-    EXPECT_TYPE("d = 0.5 nm + 2.0\n", 1, "float nm, static = 2.5");
-    EXPECT_TYPE(u8"d = 0.5 nm + 3.0 Å\n", 1, "float nm, static = 0.8");
+    EXPECT_TYPE("t = 10 ns\n", 1, "int ps, static = 10000");
+    EXPECT_TYPE("d = 0.5 nm + 2.0\n", 1, "float Å, static = 7.0");
+    EXPECT_TYPE(u8"d = 0.5 nm + 3.0 Å\n", 1, "float Å, static = 8.0");
     EXPECT_TYPE(u8"c = 0.5 nm > 3.0 Å\n", 1, "bool, static = True");
     EXPECT_TYPE(u8"r = 3.0 Å / 2 ps\n", 1, u8"float Å/ps, static = 1.5");
     EXPECT_TYPE(u8"a = (3.0 Å)**2\n", 1, u8"float Å², static = 9.0");
@@ -176,33 +172,61 @@ UTEST_F(vial_check, literals_and_units) {
     EXPECT_DIAGS(u8"x = 1.0 Å + 90 deg\n", u8"W0501 1: adds ° to Å; the result's unit becomes unknown | unitless(...)\n");
     EXPECT_TYPE(u8"x = 1.0 Å + 90 deg\ny = x * 2.0\n", 2, "float ?, static");
     EXPECT_DIAGS("x = 'CA' + 1\n", "E0319 1: `+` takes numbers; this is str and int\n");
-    EXPECT_DIAGS("x = 2.0 ** 1 nm\n", "W0501 1: a power of nm; an exponent has no unit | unitless(...)\n");
+    EXPECT_DIAGS("x = 2.0 ** 1 nm\n", "W0501 1: a power of Å; an exponent has no unit | unitless(...)\n");
 }
 
 UTEST_F(vial_check, compound_units) {
-    // Written without spaces, a unit divides by the units after it
+    // The table has two names with a slash, the molar energies: one unit each, whatever mol is bound to
     EXPECT_TYPE("e = 1.5 kJ/mol\n", 1, "float kJ/mol, static = 1.5");
     EXPECT_TYPE("e = 1.5kJ/mol\n", 1, "float kJ/mol, static = 1.5");
-    EXPECT_TYPE("k = 2.0 kJ/mol/K\n", 1, "float kJ/(mol*K), static = 2.0");
-    EXPECT_TYPE("v = 0.5 nm/ps > 499.0 'm/s'\n", 1, "bool, static = True");
-    EXPECT_TYPE(u8"v = 2.0 Å/ps\n", 1, u8"float Å/ps, static = 2.0");
-    EXPECT_TYPE("v = 1.0 / 2 nm/ps < 0.6 'ps/nm'\n", 1, "bool, static = True");
+    EXPECT_TYPE("e = 1 kcal/mol\n", 1, "float kJ/mol, static = 4.184");
+    EXPECT_TYPE("mol = 2.0\ne = 1.5 kJ/mol\n", 2, "float kJ/mol, static = 1.5");
     EXPECT_TYPE("r = 1.5 kJ/mol in 1.0 kJ/mol..2.0 kJ/mol\n", 1, "bool, static");
-    // Not a unit after the slash, or a unit that is called: division, as before
-    EXPECT_TYPE("t = 4.0\nv = 10.0 nm/t\n", 2, "float nm, static = 2.5");
-    EXPECT_TYPE("n = 4\nv = 10.0 nm//n\n", 2, "float nm, static = 2.0");
-    // A divisor the script binds is refused: it divided by the name before
-    EXPECT_DIAGS("ps = 2.0\nv = 10 nm/ps\n",
-        "E0503 2: `ps` is a unit in `nm/ps`, and a name here: (10 nm)/ps divides by the name, 10 'nm/ps' is the unit | (10 nm)/ps\n");
-    EXPECT_DIAGS("def f(K):\n    return 1 kJ/mol/K\nx = f(2.0)\n",
-        "E0503 2: `K` is a unit in `kJ/mol/K`, and a name here: (1 kJ/mol)/K divides by the name, 1 'kJ/mol/K' is the unit | (1 kJ/mol)/K\n");
-    EXPECT_TYPE("ps = 2.0\nv = (10 nm)/ps\n", 2, "float nm, static = 5.0");
-    // Spaced, or joined by *: the fix writes the unit
-    EXPECT_DIAGS("e = 1.5 kJ / mol\n", "E0201 1: `mol` is a unit: write a compound unit without spaces, as 1.5 kJ/mol | 1.5 kJ/mol\n");
-    EXPECT_DIAGS("e = 1.5 kJ/mol*K\n",
-        "E0201 1: `K` is a unit: a unit after a number divides by others with /, and anything else is a string, so 1.5 kJ/mol/K | 1.5 kJ/mol/K\n");
+    // Any other compound unit is a string
+    EXPECT_TYPE("k = 2.0 'kJ/mol/K'\n", 1, "float kJ/(mol*K), static = 2.0");
+    EXPECT_TYPE(u8"v = 2.0 'Å/ps'\n", 1, u8"float Å/ps, static = 2.0");
+    EXPECT_TYPE("v = 0.5 'nm/ps' > 499.0 'm/s'\n", 1, "bool, static = True");
+    EXPECT_TYPE(u8"k = 2 'kJ/(mol*nm^2)'\n", 1, u8"float kJ/(mol*Å²), static = 0.02");
+    // A slash after any other unit divides, as it does anywhere: by a name the script binds, or by a number
+    EXPECT_TYPE("t = 4.0\nv = 10.0 nm/t\n", 2, u8"float Å, static = 25.0");
+    EXPECT_TYPE("n = 4\nv = 10.0 nm//n\n", 2, u8"float Å, static = 25.0");
+    EXPECT_TYPE("ps = 2.0\nv = 10 nm/ps\n", 2, u8"float Å, static = 50.0");
+    EXPECT_TYPE("def f(K):\n    return 1 kJ/mol/K\nx = f(2.0)\n", 3, "float kJ/mol, static = 0.5");
+    // By a unit that is no name here: the fix writes the string
+    EXPECT_DIAGS("e = 1.5 kJ / K\n",
+        "E0201 1: `K` is a unit, not a name: a unit after a number is one name, and a compound unit is a string, 1.5 'kJ/K' | 1.5 'kJ/K'\n");
+    EXPECT_DIAGS("e = 1.5 kJ/mol/K\n",
+        "E0201 1: `K` is a unit, not a name: a unit after a number is one name, and a compound unit is a string, 1.5 'kJ/mol/K' | 1.5 'kJ/mol/K'\n");
     EXPECT_DIAGS("e = 1.5 kJ*mol\n",
-        "E0201 1: `mol` is a unit: a unit after a number divides by others with /, and anything else is a string, so 1.5 'kJ*mol' | 1.5 'kJ*mol'\n");
+        "E0201 1: `mol` is a unit, not a name: a unit after a number is one name, and a compound unit is a string, 1.5 'kJ*mol' | 1.5 'kJ*mol'\n");
+    EXPECT_DIAGS("v = 10 nm/ps\n",
+        "E0201 1: `ps` is a unit, not a name: a unit after a number is one name, and a compound unit is a string, 10 'nm/ps' | 10 'nm/ps'\n");
+}
+
+// One scale for each dimension: a value in another unit is scaled where it comes to be, so a ratio of two units of one
+// dimension is a number, and nothing is truncated or converted later
+UTEST_F(vial_check, canonical_units) {
+    EXPECT_TYPE("h = 0.5 nm\n", 1, u8"float Å, static = 5.0");
+    EXPECT_TYPE("p = 1 nm\n", 1, u8"int Å, static = 10");
+    EXPECT_TYPE("o = 10 ns\n", 1, "int ps, static = 10000");
+    EXPECT_TYPE("r = 180 deg\n", 1, u8"int °, static = 180");
+    EXPECT_TYPE("a = 1 nm / 1 Å\n", 1, "float, static = 10.0");
+    EXPECT_TYPE("a = 1 ns / 1 ps\n", 1, "float, static = 1000.0");
+    EXPECT_TYPE("a = 1 kcal/mol / 1 kJ/mol\n", 1, "float, static = 4.184");
+    EXPECT_TYPE(u8"c = 1 nm + 5 Å\n", 1, u8"int Å, static = 15");
+    EXPECT_TYPE(u8"c = 5 Å + 1 nm\n", 1, u8"int Å, static = 15");
+    EXPECT_TYPE(u8"c = 1 nm * 1 Å\n", 1, u8"int Å², static = 10");
+    EXPECT_TYPE(u8"m = sqrt(1.0 nm * 10.0 Å)\n", 1, u8"float Å, static");
+    EXPECT_TYPE("e = exp(2.0 nm / 1 nm)\n", 1, "float, static");
+    // A number without a unit beside a quantity is in VIAL's unit for it
+    EXPECT_TYPE("d = 0.5 nm + 2.0\n", 1, u8"float Å, static = 7.0");
+    EXPECT_TYPE("u = unitless(3.0 nm)\n", 1, "float, static = 30.0");
+    // Per frame: time() in ns is a number, a thousandth of it in ps
+    EXPECT_TYPE("b = time() / 1 ns\n", 1, "float64, frame");
+    // What VIAL holds no scale for stays as written, and the right converts to the left's, never truncated
+    EXPECT_TYPE("u = 1 'eV'\n", 1, "int eV, static = 1");
+    EXPECT_TYPE("d = 1 'D'\n", 1, "int D, static = 1");
+    EXPECT_TYPE("n = 1 'bar' + 1 'Pa'\n", 1, "float bar, static = 1.00001");
 }
 
 // Folding never overflows: a result beyond 32 bits, or a float beyond an int, is typed and not folded
@@ -262,6 +286,53 @@ UTEST_F(vial_check, static_conditions) {
     if (strcmp(got_, want) != 0) printf("for:\n%s\ngot:\n%s\nwanted:\n%s\n", src, got_, want); \
     EXPECT_STREQ(want, got_); \
 } while (0)
+
+// What compiles and is not what was meant says so: a call of what is no function, at() of what no frame changes, a
+// reduction that reduces nothing, and degrees given to sin as a bare number
+UTEST_F(vial_check, silent_mistakes) {
+    const md_system_t* P = vial_test_system('P');
+    ASSERT_TRUE(P != NULL);
+    // A call of a value: once silent, so that the line and all that read it vanished
+    EXPECT_DIAGS_ON(P, "foo = 3.0\na = foo(1, 2)\nb = a + 1\n", "E0319 2: `foo` is float, not a function\n");
+    EXPECT_DIAGS_ON(P, "ca = particle(name='CA')\nangle = angle(ca[0], ca[1], ca[2])\na2 = angle(ca[1], ca[2], ca[3])\n",
+        "W0201 2: `angle` now names a variable; the built-in is hidden from here on\n"
+        "E0319 3: `angle` is float here, not a function: line 2 bound the name, which hides the built-in\n");
+    EXPECT_DIAGS_ON(P, "a = pi(1)\n", "E0319 1: `pi` is a value, not a function\n");
+    EXPECT_DIAGS_ON(P, "a = [1, 2](0)\n", "E0319 1: a call takes a function by its name; this is int\n");
+    EXPECT_DIAGS_ON(P, "def sq(v):\n    return v * v\ndef apply(f, v):\n    return f(v)\na = apply(sq, 3.0)\n",
+        "E0801 4: calling a def that came as an argument is not supported yet; `fold` takes one as its step\n");
+    // at() of a set is the set: rmsd against it compares each frame with itself
+    EXPECT_DIAGS_ON(P, "bb = particle(role='backbone')\nr = rmsd(bb, at(bb, frame=0))\n",
+        "W0409 2: a set is the same particles in every frame, so at() of it is the set; its positions at that frame are at(bb.xyz, ...) | bb.xyz\n");
+    EXPECT_DIAGS_ON(P, "bb = particle(role='backbone')\nr = rmsd(bb, at(bb.xyz, frame=0))\n", "");
+    EXPECT_DIAGS_ON(P, "n = 3\nm = at(n, frame=0)\n", "W0409 2: `n` does not change per frame, so at() of it is the value itself\n");
+    // The frame is only reduced when named
+    EXPECT_DIAGS_ON(P, "ca = particle(name='CA')\nd = distance(ca[0], ca[1])\nm = mean(d)\n",
+        "W0410 3: `mean` of one value is the value itself: the frame is only reduced when named, mean(d, axis='frame') | mean(d, axis='frame')\n");
+    EXPECT_DIAGS_ON(P, "ca = particle(name='CA')\nd = distance(ca[0], ca[1])\nm = mean(d, axis='frame')\nx = max(ca.x)\n", "");
+    // Degrees without a unit; pi and a float whose units cancelled, which are radians elsewhere, are said to be read so
+    EXPECT_DIAGS_ON(P, "s = sin(90)\nt = cos(90 deg)\nu = tan(0.5 rad)\nv = [sin(30 * i) for i in range(12)]\nw = cos(linspace(0, 360, 5))\n", "");
+#define W0504_SAYS "takes a number without a unit in degrees; for radians multiply it by 1 rad, or by 1 deg to say that degrees are meant"
+    EXPECT_DIAGS_ON(P, "s = sin(pi / 2)\n", "W0504 1: `sin` " W0504_SAYS " | (pi / 2) * 1 rad\n");
+    EXPECT_DIAGS_ON(P, "s = sin(pi / 2 * 1 rad)\nt = sin(pi / 2 * 1 deg)\n", "");
+    EXPECT_DIAGS_ON(P, "ca = particle(name='CA')\nqr = distance(ca[0], ca[1]) * 1.5 '1/Å'\ns = sin(qr) / qr\n", "W0504 3: `sin` " W0504_SAYS " | qr * 1 rad\n");
+#undef W0504_SAYS
+    // A def's parameter given several sets: the annotation is the fix, not merging them
+    EXPECT_DIAGS_ON(P, "def sp(r):\n    return max(r.z)\nb = sp(residue)\n",
+        "E0318 2: `r` holds several sets, whose positions do not form one array; annotated `r: set`, the def is called once for each set\n");
+    // len is how many sets, count how many particles: one set has no dimension to be the extent of
+    EXPECT_DIAGS_ON(P, "n = len(particle(name='CA'))\n",
+        "E0313 1: `len` is the extent of an array's first dimension, and one set has none: its particles are count(particle(name='CA')) | count(particle(name='CA'))\n");
+    EXPECT_TYPE_ON(P, "n = len(residue)\n", 1, "int, static = 15");
+    EXPECT_TYPE_ON(P, "n = count(particle(name='CA'))\n", 1, "int, static = 15");
+    // between= takes a group of points each: positions are one group, as a set's particles are
+    EXPECT_TYPE_ON(P, "d = distance(residue[0:3].com, residue[14], between='closest')\n", 1, u8"float Å, frame");
+    EXPECT_TYPE_ON(P, "d = distance(residue[0:3], residue[14], between='closest')\n", 1, u8"float[3] Å, frame");
+    EXPECT_DIAGS_ON(P, "def f(r: body):\n    return r.com\nc = f(residue[0])\n",
+        "E0312 1: `body` is not a parameter kind; the kinds are set, point, points, float, int and bool\n");
+    EXPECT_DIAGS_ON(P, "a = protein - backbone\n",
+        "E0319 1: sets combine with `and`, `or` and `not`, not `-`: what is in one and not the other is `a and not b` | and not\n");
+}
 
 // s['CA']: within each set of s, its particle of that name, so a point; a glob gives the particles that match
 UTEST_F(vial_check, particle_names) {
@@ -367,6 +438,33 @@ UTEST_F(vial_check, stacked_particles) {
 
 // A selector after a dot is that selector within each set: s.residue[0] the first residue of each set, s.atom[0] its
 // first atom, s.ring(kind='aromatic') its aromatic rings as one set
+// A chain id is a label the data files residues under, and a part is what the bonds make: neither is nested in the
+// other. A part, a strand or a molecule that holds residues of two chains is of both, not of its first residue's alone.
+UTEST_F(vial_check, units_are_not_nested_in_chains) {
+    md_system_t* T = (md_system_t*)vial_test_system('T');
+    ASSERT_TRUE(T != NULL && T->chain.res_chain != NULL);
+    EXPECT_TYPE_ON(T, "n = len(part(chain='B'))\n", 1, "int, static = 6");
+    EXPECT_TYPE_ON(T, "n = len(polymer(chain='B'))\n", 1, "int, static = 1");
+    EXPECT_TYPE_ON(T, "n = len(molecule(chain='B'))\n", 1, "int, static = 6");
+    // The last ten residues of chain A's strand, refiled under chain B: its second segment now holds residues of both
+    const md_urange_t seg = md_system_part_residue_range(T, 1);
+    ASSERT_GT(seg.end - seg.beg, 20u);
+    md_chain_idx_t saved[10];
+    const md_chain_idx_t a = T->chain.res_chain[seg.beg], b = T->chain.res_chain[md_system_part_residue_range(T, 2).beg];
+    ASSERT_TRUE(a != b && a >= 0 && b >= 0);
+    for (uint32_t i = 0; i < 10; ++i) { saved[i] = T->chain.res_chain[seg.end - 10 + i]; T->chain.res_chain[seg.end - 10 + i] = b; }
+    EXPECT_TYPE_ON(T, "n = len(part(chain='B'))\n", 1, "int, static = 7");         // and of chain A still
+    EXPECT_TYPE_ON(T, "n = len(part(chain='A' and 'B'))\n", 1, "int, static = 0"); // a residue is under one id; the part passes by any
+    EXPECT_TYPE_ON(T, "n = len(polymer(chain='B'))\n", 1, "int, static = 2");
+    EXPECT_TYPE_ON(T, "n = len(polymer(chain='A'))\n", 1, "int, static = 1");
+    EXPECT_TYPE_ON(T, "n = len(molecule(chain='B'))\n", 1, "int, static = 7");
+    // The selector within a set is by the particles shared, whatever holds what
+    EXPECT_TYPE_ON(T, "n = len(part[1].chain)\n", 1, "int, static = 2");
+    EXPECT_TYPE_ON(T, "n = len(chain('B').polymer)\n", 1, "int, static = 2");
+    for (uint32_t i = 0; i < 10; ++i) T->chain.res_chain[seg.end - 10 + i] = saved[i];
+    EXPECT_TYPE_ON(T, "n = len(part(chain='B'))\n", 1, "int, static = 6");
+}
+
 UTEST_F(vial_check, selector_views) {
     const md_system_t* T = vial_test_system('T');
     ASSERT_TRUE(T != NULL);
@@ -377,13 +475,26 @@ UTEST_F(vial_check, selector_views) {
     EXPECT_TYPE_ON(T, "r = residue('PHE').ring[0]\n", 1, "set[42], static");
     EXPECT_TYPE_ON(T, "n = count(residue('PHE').ring[0])\n", 1, "int[42], static");
     EXPECT_TYPE_ON(T, "a = residue('PHE').atom[0]\n", 1, "set[42], static");
-    EXPECT_TYPE_ON(T, "h = chain.residue(name='HIS')\n", 1, "set[3], static");
+    // One rule: x.sel(args)[i] is sel(scope=x, args)[i]. On one set the units; on an array their particles stack as one
+    // set per set, their units do not, and a position picks one of each
+    EXPECT_TYPE_ON(T, "h = chain.particle(resname='HIS')\n", 1, "set[3], static");
+    EXPECT_TYPE_ON(T, "h = chain[0].residue(name='HIS')\n", 1, "set[13], static");
+    EXPECT_TYPE_ON(T, "h = residue(scope=chain[0], name='HIS')\n", 1, "set[13], static");
+    EXPECT_TYPE_ON(T, "n = count(chain[0].residue(name='HIS')[0])\n", 1, "int, static = 10");
+    EXPECT_TYPE_ON(T, "r = residue('PHE').ring(kind='aromatic')[0]\n", 1, "set[42], static");
+    EXPECT_DIAGS_ON(T, "h = chain.residue(name='HIS')\n",
+        "E0319 1: `.residue(...)` on an array of sets is the residues within each, whose number differs from set to set; a position after it "
+        "picks one of each, .residue(...)[0], and their particles as one set per set are .particle(...) with the particle's keywords\n");
+    EXPECT_DIAGS_ON(T, "h = chain[0].residue(name='HIS', scope=protein)\n",
+        "E0202 1: the set before the dot is the scope: `s.residue(...)` is `residue(scope=s, ...)`, so it takes no scope=\n");
     EXPECT_TYPE_ON(T, "n = count(part(kind='peptide')[0].residue[0])\n", 1, "int, static = 8");
     EXPECT_TYPE_ON(T, "n = count(chain[0].particle(name='CA'))\n", 1, "int, static = 433");
-    EXPECT_TYPE_ON(T, "n = count(chain[0].residue('HIS'))\n", 1, "int, static = 130");
-    // Only within: a residue holds no chain; alone, a view is no value
-    EXPECT_DIAGS_ON(T, "c = residue.chain[0]\n",
-        "E0319 1: a residue holds no chain of its own; the chains that hold them are chain(residue) | chain(residue)\n");
+    EXPECT_TYPE_ON(T, "n = count(chain[0].residue('HIS'))\n", 1, "int[13], static");
+    EXPECT_TYPE_ON(T, "n = count(particle(chain[0].residue('HIS')))\n", 1, "int, static = 130");
+    // Nothing is nested in anything by rule: any selector within any set, the units that share particles with it
+    EXPECT_TYPE_ON(T, "c = residue.chain[0]\n", 1, "set[880], static");
+    EXPECT_TYPE_ON(T, "n = count(residue[0].chain[0])\n", 1, "int, static = 8");
+    // Alone, a view on an array is no value
     EXPECT_DIAGS_ON(T, "r = chain.residue\n",
         "E0319 1: `.residue` on an array of sets picks within each, as .residue[i] or .residue(name=...); the residues of them all are residue(chain) | residue(chain)\n");
     // Alone on one set: every unit within it, residue(scope=s)
@@ -553,10 +664,12 @@ UTEST_F(vial_check, selector_diagnostics) {
     EXPECT_TYPE_ON(T, "c = chain(id=['A', 'B'])\n", 1, "set[2], static");
     EXPECT_TYPE_ON(T, "c = chain\n", 1, "set[3], static");
     EXPECT_DIAGS_ON(T, "s = polymers\n", "E0201 1: `polymers` is not defined | polymer\n");
-    // What __all__ leaves out is not published, so it need not keep its shape (E0401)
-    EXPECT_DIAGS_ON(T, "near = residue(within(5.0, of=particle(resname='GTP')))\nd = distance(near.com, particle(name='MG'))\n__all__ = ['d']\n",
-        "E0401 2: `d` has a different length in each frame, so it cannot be published as a series; reduce it, or name it _d | _d\n");
-    EXPECT_DIAGS_ON(T, "near = residue(within(5.0, of=particle(resname='GTP')))\nd = distance(near.com, particle(name='MG'))\n__all__ = ['near']\n", "");
+    // A value whose length changes per frame is not published, and says so; it is no error, and what reads it runs
+    EXPECT_DIAGS_ON(T, "near = residue(within(5.0, of=particle(resname='GTP')))\nd = distance(near.com, particle(name='MG'))\nm = min(d)\n",
+        "W0401 2: `d` has a different length in each frame, so it is not published: a series needs one shape. Reduce it to publish it; "
+        "named _d, it says so itself | _d\n"
+        "W0405 3: `min` over an extent that may be empty is missing in the frames where it is\n");
+    EXPECT_DIAGS_ON(T, "near = residue(within(5.0, of=particle(resname='GTP')))\n_d = distance(near.com, particle(name='MG'))\n", "");
     EXPECT_TYPE_ON(P, "l = label(residue)[0]\n", 1, "str, static = 'ALA1'");
     EXPECT_TYPE_ON(P, "l = label(part)[0]\n", 1, "str, static = 'peptide1'");
 }
@@ -811,7 +924,7 @@ UTEST_F(vial_check, selectors_without_a_system) {
     EXPECT_TYPE("w = within(5.0, of=protein)\n", 1, "set, frame");
     EXPECT_TYPE("r = residue(within(5.0, of=protein))\n", 1, "set[?], frame");
     EXPECT_DIAGS("w = within(5.0, protein)\n", "E0203 1: `within` takes the radius as its one positional argument; of= is always written, of=protein | of=protein\n");
-    EXPECT_DIAGS("w = within(5.0 ns, of=protein)\n", "E0313 1: `within` takes a radius, one length; this is float ns\n");
+    EXPECT_DIAGS("w = within(5.0 ns, of=protein)\n", "E0313 1: `within` takes a radius, one length; this is float ps\n");
     // What the data gives is not known: a type is a string, and a B-factor may be missing
     EXPECT_TYPE("t = type(particle(name='CA'))\n", 1, "str[n], static");
     EXPECT_TYPE("b = bfactor(particle(name='CA'))\n", 1, u8"float[n] Å² | missing, static");
@@ -916,13 +1029,13 @@ UTEST_F(vial_check, math) {
     EXPECT_TYPE("d = sqrt(4.0 'Å^2')\n", 1, u8"float Å, static");
     EXPECT_TYPE("a = asin(0.5)\n", 1, u8"float °, static");
     EXPECT_TYPE("s = sin(30 deg)\n", 1, "float, static");
-    EXPECT_DIAGS("e = exp(2.0 nm)\n", "W0501 1: `exp` takes a value without a unit; this is float nm | unitless(...)\n");
+    EXPECT_DIAGS("e = exp(2.0 nm)\n", "W0501 1: `exp` takes a value without a unit; this is float Å | unitless(...)\n");
     EXPECT_TYPE("d = dot([1.0, 0.0, 0.0], [0.0, 1.0, 0.0])\n", 1, "float, static");
-    EXPECT_TYPE("c = cross([1.0, 0.0, 0.0] * 1 nm, [0.0, 1.0, 0.0])\n", 1, "float[3] nm, static");
-    EXPECT_TYPE("n = norm([[3.0, 4.0, 0.0]] * 1 nm)\n", 1, "float[1] nm, static");
+    EXPECT_TYPE("c = cross([1.0, 0.0, 0.0] * 1 nm, [0.0, 1.0, 0.0])\n", 1, "float[3] Å, static");
+    EXPECT_TYPE("n = norm([[3.0, 4.0, 0.0]] * 1 nm)\n", 1, "float[1] Å, static");
     EXPECT_TYPE("u = normalize([3.0, 4.0, 0.0] * 1 nm)\n", 1, "float[3], static");
     EXPECT_TYPE("w = where([True, False], [1.0, 2.0], 0.0)\n", 1, "float[2], static");
-    EXPECT_TYPE("u = unitless(3.0 nm)\n", 1, "float, static = 3.0");
+    EXPECT_TYPE("u = unitless(3.0 nm)\n", 1, "float, static = 30.0");
     EXPECT_TYPE("i = int(3.7)\n", 1, "int, static = 3");
     EXPECT_TYPE("a = atan2(1.0 nm, 2.0 nm)\n", 1, u8"float °, static");
 }
@@ -933,7 +1046,7 @@ UTEST_F(vial_check, building_and_joining) {
     EXPECT_TYPE_ON(T, "w = zeros(shape(residue(chain='A')))\n", 1, "float[442], static");
     EXPECT_TYPE_ON(T, "n = shape(residue(chain='A'))[0]\n", 1, "int, static = 442");
     EXPECT_TYPE("g = zeros((10, 3))\n", 1, "float[10][3], static");
-    EXPECT_TYPE("g = full(4, 2.0 nm)\n", 1, "float[4] nm, static");
+    EXPECT_TYPE("g = full(4, 2.0 nm)\n", 1, "float[4] Å, static");
     EXPECT_TYPE("g = ones(3, unit='kJ/mol')\n", 1, "float[3] kJ/mol, static");
     EXPECT_TYPE("r = linspace(0.0, 20.0, 81)\n", 1, "float[81], static");
     EXPECT_TYPE("r = arange(0, 10, 3)\n", 1, "float[4], static");
@@ -947,7 +1060,7 @@ UTEST_F(vial_check, building_and_joining) {
     EXPECT_TYPE_ON(T, "ab = concatenate([residue(id=1..4, chain='A'), residue(id=1..4, chain='B')])\n", 1, "set[8], static");
     EXPECT_TYPE_ON(T, "a, b = common(residue(chain='A', kind='amino_acid'), residue(chain='B', kind='amino_acid'), match='id')\n", 1,
         "set[424] and set[424], static");
-    EXPECT_TYPE("w, v = eigh(eye(3) * 1 nm)\n", 1, "float[3] nm and float[3][3], static");
+    EXPECT_TYPE("w, v = eigh(eye(3) * 1 nm)\n", 1, "float[3] Å and float[3][3], static");
     EXPECT_DIAGS("d = det(zeros((3, 2)))\n", "E0310 1: `det` needs a square matrix; this is `float[3][2]`\n");
     EXPECT_TYPE("m = missing_where([True, False], [1.0, 2.0])\n", 1, "float[2] | missing, static");
     EXPECT_TYPE("m = filled(missing_where([True, False], [1.0, 2.0]), 0.0)\n", 1, "float[2], static");
@@ -958,10 +1071,10 @@ UTEST_F(vial_check, building_and_joining) {
 UTEST_F(vial_check, defs) {
     const md_system_t* T = vial_test_system('T');
     ASSERT_TRUE(T != NULL);
-    EXPECT_TYPE("def twice(v):\n    return 2 * v\nd = twice(3.0 nm)\n", 3, "float nm, static = 6.0");
-    EXPECT_TYPE("def f(a, b=2.0):\n    return a + b\nd = f(1.0 nm)\n", 3, "float nm, static = 3.0");
-    EXPECT_TYPE("def f(a, b=2.0):\n    return a + b\nd = f(b=1 ns, a=2 ns)\ne = f(5 ns, 1 ns)\n", 3, "int ns, static = 3");
-    EXPECT_TYPE("def f(a, b=2.0):\n    return a + b\nd = f(b=1 ns, a=2 ns)\ne = f(5 ns, 1 ns)\n", 4, "int ns, static = 6");
+    EXPECT_TYPE("def twice(v):\n    return 2 * v\nd = twice(3.0 nm)\n", 3, "float Å, static = 60.0");
+    EXPECT_TYPE("def f(a, b=2.0):\n    return a + b\nd = f(1.0 nm)\n", 3, "float Å, static = 12.0");
+    EXPECT_TYPE("def f(a, b=2.0):\n    return a + b\nd = f(b=1 ns, a=2 ns)\ne = f(5 ns, 1 ns)\n", 3, "int ps, static = 3000");
+    EXPECT_TYPE("def f(a, b=2.0):\n    return a + b\nd = f(b=1 ns, a=2 ns)\ne = f(5 ns, 1 ns)\n", 4, "int ps, static = 6000");
     EXPECT_TYPE("def f(a, op='sum'):\n    if op == 'sum':\n        return a\n    return a > 0\nd = f(1.0)\ne = f(1.0, op='x')\n", 5, "float, static = 1.0");
     EXPECT_TYPE("def f(a, op='sum'):\n    if op == 'sum':\n        return a\n    return a > 0\nd = f(1.0)\ne = f(1.0, op='x')\n", 6, "bool, static = True");
     EXPECT_DIAGS("def f(op):\n    assert op in ('a', 'b'), \"op= takes 'a' or 'b'\"\n    return 1\nx = f('c')\n",
@@ -985,14 +1098,14 @@ UTEST_F(vial_check, prelude_defs) {
     EXPECT_TYPE_ON(T, "g = gyration(residue(chain='A', kind='amino_acid'))\n", 1, u8"float[433] Å, frame");
     EXPECT_TYPE_ON(T, "c = centroid(particle(resname='GTP'))\n", 1, u8"float[3] Å, frame");
     EXPECT_DIAGS_ON(T, "g = particle(resname='GTP')\nd = distance(g, particle(resname='GDP'))\n",
-        "E0302 2: `displacement` needs a point for a; `g` may hold several particles, so write .com for its centre or between='closest' | g.com\n"
-        "E0302 2: `displacement` needs a point for b; `particle(resname='GDP')` may hold several particles, so write .com for its centre"
+        "E0302 2: distance: `displacement` needs a point for a; `g` may hold several particles, so write .com for its centre or between='closest' | g.com\n"
+        "E0302 2: distance: `displacement` needs a point for b; `particle(resname='GDP')` may hold several particles, so write .com for its centre"
         " or between='closest' | particle(resname='GDP').com\n");
     EXPECT_DIAGS_ON(T, "g = particle(resname='GTP')\nd = distance(g, g, between='closest')\n",
-        "W0608 2: `closest_pair` pairs every point with itself, so the shortest distance is zero; distinct=True leaves those pairs out\n");
+        "W0608 2: distance: `closest_pair` pairs every point with itself, so the shortest distance is zero; distinct=True leaves those pairs out\n");
     EXPECT_DIAGS_ON(T, "d = distance(particle(name='MG'), particle(name='MG'), between='nearest')\n",
-        "E0314 1: between= takes 'closest' or 'farthest'\n");
-    EXPECT_DIAGS_ON(T, "g = gyration(protein, weights='charge')\n", "E0313 1: weights= takes 'mass', None, or one number per point, float[n]; this is str\n");
+        "E0314 1: distance: between= takes 'closest' or 'farthest'\n");
+    EXPECT_DIAGS_ON(T, "g = gyration(protein, weights='charge')\n", "E0313 1: gyration: weights= takes 'mass', None, or one number per point, float[n]; this is str\n");
 }
 
 UTEST_F(vial_check, comprehensions) {
@@ -1096,10 +1209,10 @@ UTEST_F(vial_check, fold_int_shape) {
 UTEST_F(vial_check, mapped_tuple) {
     const md_system_t* P = vial_test_system('P');
     ASSERT_TRUE(P != NULL);
-    EXPECT_DIAGS_ON(P, "def two(r: body):\n    return (r.com, gyration(r))\nt = two(residue)\n",
+    EXPECT_DIAGS_ON(P, "def two(r: points):\n    return (r.com, gyration(r))\nt = two(residue)\n",
         "E0801 3: `two` returns a tuple, and a def that does is not mapped over arrays yet: call it on one group, or return one value and call it "
         "once per value\n");
-    EXPECT_DIAGS_ON(P, "def two(r: body):\n    return (r.com, gyration(r))\nc, n = two(residue[0])\n", "");
+    EXPECT_DIAGS_ON(P, "def two(r: points):\n    return (r.com, gyration(r))\nc, n = two(residue[0])\n", "");
 }
 
 UTEST_F(vial_check, w0607) {
@@ -1163,7 +1276,7 @@ UTEST_F(vial_check, stages) {
     // A value per frame is never None, which its type says
     EXPECT_STREQ("", diags_frames(WITH("b = ends is None\n"), P, 0, utest_fixture->alloc));
     EXPECT_TYPE_ON(P, WITH("b = ends is not None\n"), 3, "bool, static = True");
-    EXPECT_STREQ("E0401 3\n", diags_frames(WITH("d = distance(within(3.0, of=ca[0]).xyz, ca[0])\n"), P, 0, utest_fixture->alloc));
+    EXPECT_STREQ("W0401 3\n", diags_frames(WITH("d = distance(within(3.0, of=ca[0]).xyz, ca[0])\n"), P, 0, utest_fixture->alloc));
     EXPECT_STREQ("", diags_frames(WITH("_d = distance(within(3.0, of=ca[0]).xyz, ca[0])\n"), P, 0, utest_fixture->alloc));
     EXPECT_STREQ("W0404 3\n", diags_frames(WITH("dm = distance(particle.xyz[:, None], particle.xyz)\n"), P, 1000, utest_fixture->alloc));
     EXPECT_STREQ("W0406 5\nW0406 6\n", diags_frames(WITH("a = ends - mean(ends, axis='frame')\nb = a - mean(a, axis='frame')\n"
@@ -1182,7 +1295,7 @@ UTEST_F(vial_check, drawings) {
     EXPECT_TYPE_ON(T, "a = arrow([0.0, 0.0, 0.0], direction=[0.0, 0.0, 1.0], length=5.0)\n", 1, "drawing, static");
     EXPECT_TYPE_ON(T, "h = highlight(residue(chain='A'))\n", 1, "drawing[442], static");
     EXPECT_TYPE_ON(T, "t = text(particle(name='MG'), 'MG')\n", 1, "drawing, frame");
-    EXPECT_TYPE_ON(T, "d = shown(2.0 nm, sphere([0.0, 0.0, 0.0], 1.0))\n", 1, "float nm, static = 2.0");
+    EXPECT_TYPE_ON(T, "d = shown(2.0 nm, sphere([0.0, 0.0, 0.0], 1.0))\n", 1, "float Å, static = 20.0");
     EXPECT_DIAGS_ON(T, "s = sphere(particle(name='MG'), 3.0 ps)\n", "E0313 1: `sphere` takes a length for r; this is float ps\n");
     EXPECT_DIAGS_ON(T, "a = arrow([0.0, 0.0, 0.0])\n", "E0204 1: `arrow` runs from a to b, or from a along direction= for length=\n");
     EXPECT_DIAGS_ON(T, "d = shown(2.0, 3.0)\n", "E0313 1: `shown` attaches a drawing, made by a primitive such as line(); this is float\n");
@@ -1265,7 +1378,7 @@ UTEST_F(vial_check, w0605) {
     EXPECT_DIAGS_ON(T, "a, b = common(residue(id=1..4, chain='A'), residue(id=1..4, chain='B'), match='id')\nd = distance(a.com, b.com)\n", "");
     EXPECT_DIAGS_ON(T, "g = particle(resname='GTP')\nd = distance(g[0:3].xyz, g[3:6].xyz)\n", "");
     EXPECT_DIAGS_ON(T, "d = distance(particle(name='CA', resid=1..4, chain='A').xyz, particle(name='CB', resid=1..4, chain='A').xyz)\n",
-        "W0605 1: dimensions of 4 that run over different units are paired by position: 0 is CA/MET1/A against CB/MET1/A;"
+        "W0605 1: distance: dimensions of 4 that run over different units are paired by position: 0 is CA/MET1/A against CB/MET1/A;"
         " common(a, b, match='id') pairs them by id\n");
 }
 
@@ -1322,17 +1435,17 @@ UTEST_F(vial_check, outputs_and_hover) {
     md_vial_program_free(prog);
 
     // A quantity known when compiling: its unit, where the type prints it, and its value as a number
-    const char* q = "v = 10 nm/ps\nm = [1.0 nm, 2.0 nm]\n";
+    const char* q = "v = 10 ns\nm = [1.0 nm, 2.0 nm]\n";
     prog = md_vial_compile(md_str_from_cstr(q), &desc, utest_fixture->alloc);
     ASSERT_TRUE(md_vial_hover(prog, 7, &hv));     // on the unit, which is the quantity's
-    EXPECT_STREQ("int km/s", hv.type);
+    EXPECT_STREQ("int ps", hv.type);    // in VIAL's unit for a time
     EXPECT_EQ(4u, hv.unit_at);
-    EXPECT_EQ(4u, hv.unit_len);
+    EXPECT_EQ(2u, hv.unit_len);
     EXPECT_TRUE(hv.has_number);
-    EXPECT_EQ(10.0, hv.number);
+    EXPECT_EQ(10000.0, hv.number);
     double f = 0.0;
-    EXPECT_TRUE(md_unit_conversion_factor(&f, hv.unit, md_unit_div(md_unit_meter(), md_unit_second())));
-    EXPECT_NEAR(1000.0, f, 1e-9);
+    EXPECT_TRUE(md_unit_conversion_factor(&f, hv.unit, md_unit_second()));
+    EXPECT_NEAR(1.0e-12, f, 1e-21);
     md_vial_program_free(prog);
 }
 

@@ -411,7 +411,7 @@ static int eval_map_pairs(vial_interp_t* in, const vial_ir_op_t* op, const vial_
         if (which < 0) return -1;
         const uint32_t ko = ir->values[v].op;
         if (ko == VIAL_IR_NO_OP || ir->ops[ko].kind != VIAL_IR_KIND || (ko != kinds[0] && (nk < 2 || ko != kinds[1]))) return -1;
-        if (ir->ops[ko].sub != VX_KIND_BODY && ir->ops[ko].sub != VX_KIND_POINTS) return -1;
+        if (ir->ops[ko].sub != VX_KIND_POINTS) return -1;
         par[which] = param_of(ir, ri, ir->args[ir->ops[ko].arg_beg]);
     }
     for (int w = 0; w < 2; ++w) {
@@ -443,6 +443,67 @@ static int eval_map_pairs(vial_interp_t* in, const vial_ir_op_t* op, const vial_
     if (!vial_k_pair_batch(&k, closest, av[par[0]]->sets, av[par[1]]->sets, ix[0], ix[1], count, &o)) return 0;
     *out = o;
     return 1;
+}
+
+// fold(step, x, init, axis=0): one state stepped along the first dimension of x, in order, and the state after each
+// element stacked along a new first dimension. A missing element is skipped unless skip=False: the step is not called,
+// and the state carried over.
+static bool eval_fold_along(vial_interp_t* in, const vial_ir_op_t* op, const vial_val_t* const* av, vial_val_t* out, md_allocator_i* alloc) {
+    vial_kctx_t k = {.in = in, .op = op, .type = &in->ir->values[op->result].type, .alloc = alloc, .map_index = -1};
+    const vial_val_t* x = av[0];
+    const vial_val_t* init = av[1];
+    if (!x || !init || x->ndim == 0) return vial_rt_fail(&k, "R0103", "a fold along a dimension of a value that has none");
+    const uint8_t dt = k.type->dtype;
+    const size_t es = vial_dtype_size(dt);
+    if (!es || init->ndim + 1 > VIAL_MAX_DIMS) return vial_rt_fail(&k, "R0103", "a fold along a dimension keeps a state of numbers");
+    const uint32_t n = x->dims[0];
+    vial_val_t state = vial_val_as(init, dt, alloc);
+    const size_t per = vial_val_count(&state);
+    uint32_t dims[VIAL_MAX_DIMS];
+    dims[0] = n;
+    for (uint8_t d = 0; d < state.ndim; ++d) dims[d + 1] = state.dims[d];
+    if (!vial_k_room(&k, (size_t)n * (per ? per : 1))) return false;
+    vial_val_t o;
+    if (!vial_k_make(&k, dt, (uint8_t)(state.ndim + 1), dims, &o)) return false;
+    const bool skip = (op->sub & VIAL_FOLD_SKIP) != 0;
+    size_t inner = 1;
+    for (uint8_t d = 1; d < x->ndim; ++d) inner *= x->dims[d];
+    md_allocator_i* scratch = map_scratch(in);
+    md_allocator_i* ea = scratch ? scratch : alloc;
+    in->map_depth += 1;
+    bool ok = true;
+    for (uint32_t i = 0; i < n && ok; ++i) {
+        if ((i & 255) == 0 && in->stop && md_atomic_load64(in->stop)) { in->interrupted = true; ok = false; break; }
+        const size_t mark = scratch ? md_vm_arena_get_pos(scratch) : 0;
+        bool x_missing = false;
+        for (size_t q = 0; q < inner && !x_missing; ++q) x_missing = vial_val_is_missing(x, (size_t)i * inner + q);
+        if (!(skip && x_missing)) {
+            vial_val_t params[2] = {state, element(x, 1, i, ea)};
+            vial_val_t next;
+            uint32_t ny = 0;
+            if (!eval_region(in, op->region[0], params, &next, 1, &ny, ea)) { ok = false; break; }
+            if (ny != 1) { ok = vial_rt_fail(&k, "R0103", "a fold's step gave no state"); break; }
+            const vial_val_t nx = vial_val_as(&next, dt, ea);
+            if (vial_val_count(&nx) != per) { ok = vial_rt_fail(&k, "R0103", "a fold's step gave a state of another shape"); break; }
+            // The state outlives the step's scratch: it is kept in the result's row, which the next step reads
+            if (per && nx.data) memcpy((uint8_t*)o.data + (size_t)i * per * es, nx.data, per * es);
+            for (size_t q = 0; q < per; ++q) if (vial_val_is_missing(&nx, q)) vial_val_set_missing(&o, (size_t)i * per + q, alloc);
+        } else {
+            if (per && state.data) memcpy((uint8_t*)o.data + (size_t)i * per * es, state.data, per * es);
+            for (size_t q = 0; q < per; ++q) if (vial_val_is_missing(&state, q)) vial_val_set_missing(&o, (size_t)i * per + q, alloc);
+        }
+        // The state for the next step: this row of the result
+        vial_val_t row = state;
+        row.data = (uint8_t*)o.data + (size_t)i * per * es;
+        row.missing = NULL;
+        for (size_t q = 0; q < per; ++q) if (vial_val_is_missing(&o, (size_t)i * per + q)) vial_val_set_missing(&row, q, alloc);
+        state = row;
+        if (scratch) md_vm_arena_set_pos_back(scratch, mark);
+    }
+    in->map_depth -= 1;
+    if (!ok) return false;
+    *out = o;
+    return true;
 }
 
 static bool eval_map(vial_interp_t* in, const vial_ir_op_t* op, const vial_val_t* const* av, vial_val_t* out, md_allocator_i* alloc) {
@@ -667,6 +728,7 @@ static bool eval_op_raw(vial_interp_t* in, uint32_t opi, md_allocator_i* alloc) 
         return eval_region(in, op->region[c ? 0 : 1], NULL, out, op->num_results, &ny, alloc);
     }
     case VIAL_IR_FOLD:
+        if (op->sub & VIAL_FOLD_AXIS) return eval_fold_along(in, op, av, out, alloc);
         return vial_rt_fail(&k, "R0103", "a fold is evaluated over the trajectory (vial_interp_run), not one frame alone");
     default:
         return vial_rt_fail(&k, "R0103", "%s is not evaluated yet", vial_ir_kind_str((vial_ir_kind_t)op->kind));
@@ -944,7 +1006,7 @@ void vial_interp_classify(vial_interp_t* in) {
             // that keeps the frame is computed frame by frame, a fold in order
             const char* bname = op->kind == VIAL_IR_BUILTIN ? vial_builtin_at(op->aux)->name : "";
             const bool window = (!strcmp(bname, "smooth") || !strcmp(bname, "derivative")) && reads_frames(ir, op);
-            cls = op->kind == VIAL_IR_FOLD ? VIAL_OP_PER_FRAME :
+            cls = op->kind == VIAL_IR_FOLD && !(op->sub & VIAL_FOLD_AXIS) ? VIAL_OP_PER_FRAME :
                   op->kind == VIAL_IR_BUILTIN && vial_accum_builtin(bname) ? VIAL_OP_ACCUM :
                   window ? VIAL_OP_ONCE :
                   (t->flags & VIAL_TYPE_PER_FRAME) ? VIAL_OP_PER_FRAME : VIAL_OP_ONCE;
@@ -1130,7 +1192,7 @@ static bool eval_fold(vial_interp_t* in, uint32_t opi) {
     }
     bool x_missing = false;
     for (size_t i = 0; i < vial_val_count(x); ++i) x_missing = x_missing || vial_val_is_missing(x, i);
-    const bool skip = op->sub != 0;
+    const bool skip = (op->sub & VIAL_FOLD_SKIP) != 0;
     if (!in->fold_has[r]) {
         // The initial state: init, taken from the first frame where it is present
         bool init_missing = false;
@@ -1229,6 +1291,7 @@ void vial_summarize(const vial_summary_t* s, int64_t f, const float* row, uint32
             if (m < 0) m += len;
             mean = (float)(beg + m);
             if (mean >= s->period_end) mean = s->period_beg;
+            if (R < VIAL_CIRCLE_CANCELS) mean = NAN;    // no mean direction
             const double pi = 3.141592653589793;
             double va = R > 0.0 ? -2.0 * log(R) : pi * pi;
             va = va < 0 ? 0 : va > pi * pi ? pi * pi : va;
@@ -1401,7 +1464,7 @@ static int run_frame(vial_interp_t* in, vial_interp_t* main, uint8_t sweep, int6
             }
         }
         bool done = false;
-        if (ready) done = op->kind == VIAL_IR_FOLD ? eval_fold(in, opi) : eval_op_pub(in, opi, in->temp);
+        if (ready) done = op->kind == VIAL_IR_FOLD && !(op->sub & VIAL_FOLD_AXIS) ? eval_fold(in, opi) : eval_op_pub(in, opi, in->temp);
         for (uint32_t q = 0; q < ns; ++q) in->vals[saved_ssa[q]] = *saved_vals[q];
         if (!done) { result = FRAME_FAILED; continue; }
         in->state[op->result] = 1;
@@ -1604,7 +1667,7 @@ bool vial_interp_run(vial_interp_t* in, int64_t num_frames) {
         const uint32_t opi = top->ops[i];
         if (!in->live[opi] || (in->op_class[opi] != VIAL_OP_PER_FRAME && in->op_class[opi] != VIAL_OP_ACCUM)) continue;
         has_frames[in->op_sweep[opi]] = 1;
-        if (ir->ops[opi].kind == VIAL_IR_FOLD) has_fold[in->op_sweep[opi]] = 1;
+        if (ir->ops[opi].kind == VIAL_IR_FOLD && !(ir->ops[opi].sub & VIAL_FOLD_AXIS)) has_fold[in->op_sweep[opi]] = 1;
     }
     int64_t sweeps_with_frames = 0;
     for (uint32_t sweep = 1; sweep <= max_sweep; ++sweep) sweeps_with_frames += has_frames[sweep];
@@ -1788,6 +1851,10 @@ const vial_accum_t* vial_interp_accum(const vial_interp_t* in, vial_ssa_t v) {
 
 const vial_volume_t* vial_interp_volume(const vial_interp_t* in, vial_ssa_t v) {
     return vial_accum_volume(vial_interp_accum(in, v));
+}
+
+vial_volume_t* vial_interp_volume_rw(vial_interp_t* in, vial_ssa_t v) {
+    return (vial_volume_t*)vial_accum_volume(vial_interp_accum(in, v));
 }
 
 bool vial_interp_accum_over(const vial_interp_t* in, vial_ssa_t v, const uint8_t* mask, bool (*load)(void* user, int64_t index, vial_frame_t* out),

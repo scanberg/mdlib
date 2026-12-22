@@ -1,13 +1,17 @@
-// libFuzzer target for VIAL: the front end and the checker, against T. Every input must keep the promises of vial_fuzz_check.h; a broken promise
-// aborts, which libFuzzer reports with the input. Built with -DMD_VIAL_FUZZ=ON (clang only), with ASan and UBSan:
+// The fuzzer of VIAL: the front end, the checker, evaluation and the editor's calls, against T. Every input must keep the
+// promises of vial_fuzz_check.h; a broken one aborts. It is run by hand, not with the unit tests: what it finds is fixed
+// and its input kept in test_vial_robust.c.
 //
-//   cmake -S . -B build_fuzz -G Ninja -DCMAKE_C_COMPILER=clang -DMD_VIAL_FUZZ=ON
+//   cmake -S . -B build_fuzz -G Ninja -DCMAKE_BUILD_TYPE=RelWithDebInfo -DMD_VIAL_FUZZ=ON
 //   ninja -C build_fuzz fuzz_vial
-//   python3 unittest/vial_fuzz_seeds.py build_fuzz/vial_seeds
-//   build_fuzz/bin/fuzz_vial -dict=unittest/vial_fuzz.dict -max_len=4096 -timeout=2 -max_total_time=3600 \
-//       build_fuzz/vial_corpus build_fuzz/vial_seeds
+//   build_fuzz/bin/fuzz_vial
 //
-// The built-in fuzzer in test_vial_fuzz.c runs the same check in every unittest run, for a few seconds.
+// That runs until something breaks, on any compiler, by the edits of fuzz_vial_main.c. With clang (-DCMAKE_C_COMPILER=clang,
+// not Apple's) it is libFuzzer that makes the inputs, guided by the code they reach, which finds more:
+//
+//   python3 unittest/vial_fuzz_seeds.py build_fuzz/vial_seeds && mkdir -p build_fuzz/vial_corpus
+//   build_fuzz/bin/fuzz_vial -dict=unittest/vial_fuzz.dict -max_len=4096 -timeout=10 -max_total_time=3600 \
+//       build_fuzz/vial_corpus build_fuzz/vial_seeds
 
 #include "vial_fuzz_check.h"
 #include "vial_test_systems.h"

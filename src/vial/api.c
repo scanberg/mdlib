@@ -75,12 +75,23 @@ static bool distribution_of(const vial_ir_t* ir, vial_ssa_t v) {
     return op != VIAL_IR_NO_OP && ir->ops[op].kind == VIAL_IR_BUILTIN && !strcmp(vial_builtin_at(ir->ops[op].aux)->name, "histogram");
 }
 
-// The volume op v is made by, sdf or density; NULL for another value
+// The point cloud op v is made by, sdf or density; NULL for another value
 static const char* volume_of(const vial_ir_t* ir, vial_ssa_t v) {
     const uint32_t op = ir->values[v].op;
     if (op == VIAL_IR_NO_OP || ir->ops[op].kind != VIAL_IR_BUILTIN) return NULL;
     const char* name = vial_builtin_at(ir->ops[op].aux)->name;
     return vial_volume_builtin(name) ? name : NULL;
+}
+
+// Of a volume made of a point cloud, volume(cloud, ...): the cloud's op, sdf or density; NULL for another value
+static const char* made_of(const vial_ir_t* ir, vial_ssa_t v) {
+    const uint32_t op = ir->values[v].op;
+    if (op == VIAL_IR_NO_OP || ir->ops[op].kind != VIAL_IR_BUILTIN || strcmp(vial_builtin_at(ir->ops[op].aux)->name, "volume")) return NULL;
+    for (uint32_t i = 0; i < ir->ops[op].num_args; ++i) {
+        const char* c = volume_of(ir, ir->args[ir->ops[op].arg_beg + i]);
+        if (c) return c;
+    }
+    return NULL;
 }
 
 // What is added up over the frames (accum.h), a volume or an rdf, is at the top level: one inside a map, as a
@@ -121,18 +132,20 @@ static void collect_outputs(md_vial_program_t* prog) {
             const vial_node_id nn = names[k];
             const md_vial_span_t sp = t->nodes[nn].span;
             const md_str_t name = {prog->src.ptr + sp.beg, sp.end - sp.beg};
-            if (!vial_types_published(&prog->types, name)) continue;
             const vial_type_t* ty = &prog->types.types[nn];
+            if (!vial_types_published(name, ty)) continue;
             const bool number = ty->dtype == VIAL_DT_BOOL || ty->dtype == VIAL_DT_INT || ty->dtype == VIAL_DT_FLOAT || ty->dtype == VIAL_DT_FLOAT64;
             const bool set = ty->dtype == VIAL_DT_SET;
             const vial_ssa_t rv = run_output(prog, name);
             const char* vol = rv ? volume_of(&prog->run_ir, rv) : NULL;
-            if (!(number && (ty->ndim <= 2 || (vol && ty->ndim == 3))) && !set) continue;
+            const char* made = rv && !vol ? made_of(&prog->run_ir, rv) : NULL;
+            if (!(number && (ty->ndim <= 2 || ((vol || made) && ty->ndim == 3))) && !set) continue;
             md_vial_output_t o = {.name = name, .span = sp, .stage = public_stage(ty), .pass = public_pass(ty), .selection = set};
             vial_type_print(o.type, sizeof(o.type), ty);
             if (o.stage == MD_VIAL_STAGE_FRAME || o.stage == MD_VIAL_STAGE_TRAJECTORY_PER_FRAME) o.flags |= MD_VIAL_OUTPUT_TEMPORAL;
             if (ty->period_end > ty->period_beg) o.flags |= MD_VIAL_OUTPUT_PERIODIC;
-            if (vol) o.flags |= MD_VIAL_OUTPUT_VOLUME | (!strcmp(vol, "sdf") ? MD_VIAL_OUTPUT_SDF : 0);
+            if (vol) o.flags |= MD_VIAL_OUTPUT_POINT_CLOUD | (!strcmp(vol, "sdf") ? MD_VIAL_OUTPUT_SDF : 0);
+            if (made) o.flags |= MD_VIAL_OUTPUT_VOLUME | (!strcmp(made, "sdf") ? MD_VIAL_OUTPUT_SDF : 0);
             if (rv && vial_value_is_matrix(&prog->run_ir, rv)) o.flags |= MD_VIAL_OUTPUT_MATRIX;
             if (rv) {
                 o.fingerprint = vial_ir_fingerprint(&prog->run_ir, rv, prog->check.sys, prog->check.run, memo);
@@ -592,6 +605,161 @@ bool md_vial_name_valid(md_str_t name) {
     return !is_keyword(name) && !vial_builtin_find(name) && !is_prelude_def(name);
 }
 
+// ### WHAT VIAL SAYS OF A NAME ###
+
+// A def's header and docstring in src, at the def that starts at i ("def name(...):"): the call as written, without
+// "def " and the colon, into form; the docstring's first line, the text between its quotes, in *doc
+static void def_doc(md_str_t src, size_t i, char* form, size_t cap, md_str_t* doc) {
+    size_t e = i + 4;
+    while (e < src.len && src.ptr[e] != '\n') ++e;
+    size_t h = e;
+    while (h > i + 4 && (src.ptr[h - 1] == ' ' || src.ptr[h - 1] == '\r')) --h;
+    if (h > i + 4 && src.ptr[h - 1] == ':') --h;
+    snprintf(form, cap, "%.*s", (int)MD_MIN(h - i - 4, cap - 1), src.ptr + i + 4);
+    *doc = (md_str_t){0};
+    size_t b = e < src.len ? e + 1 : e;
+    while (b < src.len && (src.ptr[b] == ' ' || src.ptr[b] == '\t')) ++b;
+    if (b + 6 <= src.len && !strncmp(src.ptr + b, "\"\"\"", 3)) {
+        size_t q = b + 3;
+        while (q + 2 < src.len && src.ptr[q] != '\n' && strncmp(src.ptr + q, "\"\"\"", 3)) ++q;
+        *doc = (md_str_t){src.ptr + b + 3, q - b - 3};
+    }
+}
+
+// Where the prelude defines name at its top level: the offset of its "def ", or SIZE_MAX
+static size_t prelude_def_at(md_str_t name) {
+    const md_str_t src = {(const char*)prelude_vial, prelude_vial_size - 1};
+    for (size_t i = 0; i + 4 + name.len < src.len; ++i) {
+        if ((i && src.ptr[i - 1] != '\n') || strncmp(src.ptr + i, "def ", 4)) continue;
+        if (!strncmp(src.ptr + i + 4, name.ptr, name.len) && src.ptr[i + 4 + name.len] == '(') return i;
+    }
+    return SIZE_MAX;
+}
+
+static uint8_t selector_level(md_str_t name);
+
+bool md_vial_doc(md_str_t name, md_vial_doc_t* out) {
+    if (!out || !name.len || name.ptr[0] == '_') return false;
+    memset(out, 0, sizeof(*out));
+    // The prelude's defs first: distance and gyration are its, and no built-in has their names
+    const size_t at = prelude_def_at(name);
+    if (at != SIZE_MAX) {
+        const md_str_t src = {(const char*)prelude_vial, prelude_vial_size - 1};
+        out->name = (md_str_t){src.ptr + at + 4, name.len};
+        def_doc(src, at, out->forms[0], sizeof(out->forms[0]), &out->doc);
+        out->group = MD_STR_LIT("Prelude");
+        return true;
+    }
+    const vial_builtin_t* b = vial_builtin_find(name);
+    if (!b) return false;
+    out->name = md_str_from_cstr(b->name);
+    out->result = b->result ? md_str_from_cstr(b->result) : (md_str_t){0};
+    out->doc = b->doc ? md_str_from_cstr(b->doc) : (md_str_t){0};
+    out->group = b->group ? md_str_from_cstr(b->group) : (md_str_t){0};
+    if (b->flags & VIAL_BUILTIN_SELECTOR) {
+        // A selector: the keywords of its level, each as it is written
+        const uint8_t lv = selector_level(name);
+        const bool kinded = md_str_eq(name, MD_STR_LIT("atom")) || md_str_eq(name, MD_STR_LIT("bead"));
+        size_t n = (size_t)snprintf(out->forms[0], sizeof(out->forms[0]), "%s(", b->name);
+        bool first = true;
+        for (uint8_t key = VIAL_KEY_NONE + 1; key < VIAL_KEY_COUNT && n + 24 < sizeof(out->forms[0]); ++key) {
+            if (key == VIAL_KEY_SERIAL || (key == VIAL_KEY_KIND && kinded) || !vial_select_takes(lv, key)) continue;
+            n += (size_t)snprintf(out->forms[0] + n, sizeof(out->forms[0]) - n, "%s%s=", first ? "" : ", ", vial_select_key_word(key));
+            first = false;
+        }
+        snprintf(out->forms[0] + n, sizeof(out->forms[0]) - n, ")");
+        return true;
+    }
+    if (b->flags & VIAL_BUILTIN_FUNC) {
+        for (uint32_t f = 0; f < 2; ++f) vial_builtin_signature(b, f, true, out->forms[f], sizeof(out->forms[f]));
+    }
+    return true;
+}
+
+size_t md_vial_doc_names(md_str_t* out, size_t cap) {
+    // The built-ins by the heading they are listed under, in the order the table first names each heading; then the prelude
+    size_t n = 0;
+    const size_t nb = vial_builtin_count();
+    for (size_t g = 0; g < nb; ++g) {
+        const char* group = vial_builtin_at(g)->group;
+        bool seen = false;
+        for (size_t k = 0; group && k < g && !seen; ++k) seen = vial_builtin_at(k)->group && !strcmp(vial_builtin_at(k)->group, group);
+        if (!group || seen) continue;
+        for (size_t i = g; i < nb; ++i) {
+            const vial_builtin_t* b = vial_builtin_at(i);
+            if (!b->group || strcmp(b->group, group)) continue;
+            if (out && n < cap) out[n] = md_str_from_cstr(b->name);
+            ++n;
+        }
+    }
+    md_str_t defs[64];
+    const size_t nd = MD_MIN(prelude_defs(defs, 64), 64);
+    for (size_t i = 0; i < nd; ++i) {
+        if (out && n < cap) out[n] = defs[i];
+        ++n;
+    }
+    return n;
+}
+
+bool md_vial_doc_at(const md_vial_program_t* prog, uint32_t offset, md_vial_doc_t* out) {
+    if (!prog || !out) return false;
+    const vial_tree_t* t = &prog->tree;
+    for (vial_node_id i = 1; i < md_array_size(t->nodes); ++i) {
+        const vial_node_t* nd = &t->nodes[i];
+        if (nd->kind != VIAL_N_NAME || offset < nd->span.beg || offset > nd->span.end) continue;
+        const md_str_t name = {prog->src.ptr + nd->span.beg, nd->span.end - nd->span.beg};
+        const vial_symbol_t* sym = vial_names_symbol(&prog->check.names, i);
+        if (sym && sym->kind == VIAL_SYM_DEF && !sym->in_prelude && sym->node) {
+            // The script's own def: its header and docstring, as the prelude's
+            vial_node_id d = sym->node;
+            if (d < md_array_size(t->nodes) && t->nodes[d].kind != VIAL_N_DEF && d < md_array_size(prog->check.names.parent)) d = prog->check.names.parent[d];
+            if (!d || d >= md_array_size(t->nodes) || t->nodes[d].kind != VIAL_N_DEF) return false;
+            memset(out, 0, sizeof(*out));
+            out->name = name;
+            def_doc(prog->src, t->nodes[d].span.beg, out->forms[0], sizeof(out->forms[0]), &out->doc);
+            return true;
+        }
+        if (sym && sym->kind != VIAL_SYM_BUILTIN && sym->kind != VIAL_SYM_PRELUDE) return false;   // a name the script binds
+        return md_vial_doc(name, out);
+    }
+    return false;
+}
+
+// The reference's index of functions, as markdown: a table under each heading, a row for each name md_vial_doc knows.
+// docs/vial_reference.md holds it between two markers, and the tests keep the two the same (vial_spec.index_matches).
+md_str_t md_vial__reference_index(md_allocator_i* alloc) {
+    char* buf = NULL;
+    #define OUT(...) do { char line_[1024]; const int w_ = snprintf(line_, sizeof(line_), __VA_ARGS__); \
+                          if (w_ > 0) md_array_push_array(buf, line_, (size_t)MD_MIN(w_, (int)sizeof(line_) - 1), alloc); } while (0)
+    md_str_t names[512];
+    const size_t n = MD_MIN(md_vial_doc_names(names, 512), 512);
+    md_str_t group = {0};
+    for (size_t i = 0; i < n; ++i) {
+        md_vial_doc_t d;
+        if (!md_vial_doc(names[i], &d)) continue;
+        if (!md_str_eq(d.group, group)) {
+            group = d.group;
+            OUT("%s### %.*s\n\n| Written | Gives | What it is |\n| --- | --- | --- |\n", i ? "\n" : "", (int)group.len, group.ptr);
+        }
+        // As written: its forms, or the name alone for what is not called. A | would end the cell.
+        char written[512];
+        if (d.forms[0][0] && d.forms[1][0]) snprintf(written, sizeof(written), "`%s`, `%s`", d.forms[0], d.forms[1]);
+        else if (d.forms[0][0]) snprintf(written, sizeof(written), "`%s`", d.forms[0]);
+        else snprintf(written, sizeof(written), "`%.*s`", (int)d.name.len, d.name.ptr);
+        char what[512];
+        size_t w = 0;
+        for (size_t k = 0; k < d.doc.len && w + 2 < sizeof(what); ++k) {
+            if (d.doc.ptr[k] == '|') what[w++] = '\\';
+            what[w++] = d.doc.ptr[k];
+        }
+        what[w] = '\0';
+        if (d.result.len) OUT("| %s | `%.*s` | %s |\n", written, (int)d.result.len, d.result.ptr, what);
+        else OUT("| %s |  | %s |\n", written, what);
+    }
+    #undef OUT
+    return (md_str_t){buf, md_array_size(buf)};
+}
+
 md_str_t md_vial_attr_path(md_str_t run, md_str_t name) {
     if (!run.len || name.len <= run.len + 1 || strncmp(name.ptr, run.ptr, run.len) || name.ptr[run.len] != '/') return (md_str_t){0};
     return (md_str_t){name.ptr + run.len + 1, name.len - run.len - 1};
@@ -694,6 +862,15 @@ static void call_params(cmpl_t* c, const md_vial_program_t* prog, vial_node_id c
     }
     // A def: the script's, or the prelude's
     const vial_symbol_t* sym = f ? vial_names_symbol(&prog->check.names, f) : NULL;
+    if (sym && sym->kind == VIAL_SYM_BUILTIN && sym->builtin) {
+        // A built-in whose call the check has not bound, one still being written: its parameters as the table has
+        // them, of every form
+        for (uint32_t k = 0; k < VIAL_BUILTIN_MAX_SIGS; ++k) {
+            const vial_sig_t* sg = &sym->builtin->sigs[k];
+            for (uint32_t q = 0; sg->params && q < sg->np; ++q) param_add(c, md_str_from_cstr(sg->params[q].name), given, ng);
+        }
+        return;
+    }
     if (!sym || (sym->kind != VIAL_SYM_DEF && sym->kind != VIAL_SYM_PRELUDE)) return;
     const vial_tree_t* dt = sym->in_prelude || sym->kind == VIAL_SYM_PRELUDE ? &prog->prelude : t;
     const md_str_t dsrc = dt == t ? prog->src : prog->prelude_src;

@@ -34,8 +34,7 @@ on one target only. Landing one on a 16-byte boundary fixes where it starts and
 nothing else. Use a 4-vector with an unused .w, or scalars.
 
 This script is what makes that a rule rather than a convention. For each entry
-point it takes the shader as compiled for both targets and rejects an argument
-struct if
+point it takes the argument structs of the compiled shader and rejects one if
 
   1. it contains a 3-component vector, or
   2. the SPIR-V and MSL layouts disagree at any member.
@@ -45,7 +44,10 @@ md_gpu_uint4 / md_gpu_float4x4 / ... -- which carry the required alignment and
 no #ifdef, so the header does not need to know which backend it was built for.
 
   * SPIR-V offsets come from OpMemberDecorate Offset in the compiled module.
-  * Metal offsets are computed from Slang's generated MSL.
+  * Metal offsets are computed from the members' types by the layout rules of
+    MSL. The types are read from Slang's generated MSL where there is any (a
+    Metal build), and otherwise from the SPIR-V, which has the same ones: a
+    Vulkan build does not generate MSL.
 
 The measured SPIR-V is also compared against the model, so a future Slang that
 changes its layout rules is caught here rather than in a wrong result several
@@ -66,10 +68,10 @@ hand, and md_gpu can reject a launch whose argument block has the wrong size.
 
 Usage
 -----
-The build does not run this script: tools/md_gpu_build_shader.py compiles each
-entry point once, for both targets in one slangc run, and calls check_entry()
-and descriptor_source() on the result. Run on its own, the script checks the
-entry points of a file without building anything:
+The build does not run this script: tools/md_gpu_build_shader.py compiles the
+entry points and calls check_entry() and descriptor_source() on the result.
+Run on its own, the script compiles the entry points of a file for both targets
+and checks them without building anything, also where the build is for Vulkan:
 
     python3 tools/check_gpu_arg_layout.py --slangc <path> <file.slang> <entry>...
         [--vertex <entry>...] [--fragment <entry>...]
@@ -148,6 +150,73 @@ def spirv_struct_offsets(blob):
     return out
 
 
+def spirv_arg_structs(blob):
+    """The argument structs as the SPIR-V declares them: ({name: fields}, root),
+    what msl_fields() and msl_root_arg_struct() give for the MSL. They are the
+    pointees of the pointers that are members of a struct; root is the one the
+    push constant block points to, None if there is none. A bindless handle is a
+    uint2 here, which lays out alike on both targets."""
+    words = struct.unpack('<%dI' % (len(blob) // 4), blob)
+    names, scalars, vectors, pointers, structs, push = {}, {}, {}, {}, {}, []
+    i = 5
+    while i < len(words):
+        op, count = words[i] & 0xFFFF, words[i] >> 16
+        if count == 0:
+            break
+        x = words[i + 1:i + count]
+        if op == 5:                                  # OpName
+            names[x[0]] = b''.join(struct.pack('<I', v) for v in x[1:]).split(b'\0')[0].decode('utf8', 'replace')
+        elif op == 21:                               # OpTypeInt width signed
+            scalars[x[0]] = {(16, 0): 'ushort', (16, 1): 'short', (32, 0): 'uint', (32, 1): 'int',
+                             (64, 0): 'ulong', (64, 1): 'long'}.get((x[1], x[2]))
+        elif op == 22:                               # OpTypeFloat width
+            scalars[x[0]] = {16: 'half', 32: 'float'}.get(x[1])
+        elif op == 23:                               # OpTypeVector component count
+            vectors[x[0]] = (x[1], x[2])
+        elif op == 32:                               # OpTypePointer storage type
+            pointers[x[0]] = (x[1], x[2])
+            if x[1] == 9:                            # PushConstant
+                push.append(x[2])
+        elif op == 30:                               # OpTypeStruct members...
+            structs[x[0]] = x[1:]
+        i += count
+
+    def pointee(ty):
+        """The struct a PhysicalStorageBuffer pointer points to, or None."""
+        storage, to = pointers.get(ty, (None, None))
+        return to if storage == 5349 and to in structs else None
+
+    def member_type(ty):
+        """The member's row in the layout tables, None if it has none."""
+        if ty in pointers:
+            return '*'
+        if ty in structs:
+            name = normalise_member_type(names.get(ty, ''))
+            return name if name in MSL_TYPES else None
+        if ty in vectors:
+            component, n = vectors[ty]
+            name = f"{scalars.get(component)}{n}"
+        else:
+            name = scalars.get(ty)
+        return name if name in MSL_TYPES else None
+
+    members = spirv_struct_offsets(blob)
+    out, root = {}, None
+    for sid, types in structs.items():
+        for ty in types:
+            target = pointee(ty)
+            if target is None:
+                continue
+            base = base_name(names.get(target, ''))
+            row  = [member_type(t) for t in structs[target]]
+            fields = [f for f, _ in members.get(base, [])]
+            known = None not in row and len(fields) == len(row)
+            out[base] = list(zip(fields, row)) if known else None
+            if sid in push and root is None:
+                root = base
+    return out, root
+
+
 def msl_structs(text):
     return dict(STRUCT_RE.findall(text))
 
@@ -186,9 +255,17 @@ def base_name(name):
 
 
 def normalise_member_type(base):
-    """Map Slang's generated matrix-storage wrapper onto a modelled type."""
+    """Map a type as Slang spells it in a struct onto a modelled type: its matrix
+    storage wrapper, and the packed vectors of MSL.
+
+    Slang 2026.24.2 declares the vectors of these structs packed_* (2026.8.1 did
+    not), which lay out as in SPIR-V. The C mirror still aligns them (md_gpu.h), so they are held
+    to the same rule: where the aligned offsets agree with SPIR-V, the packed ones
+    do as well."""
     if base.startswith('_MatrixStorage_float4x4'):
         return '_MatrixStorage_float4x4'
+    if base.startswith('packed_'):
+        return base[len('packed_'):]
     return base
 
 
@@ -295,11 +372,20 @@ def model_offsets(fields, table):
     return out
 
 
-def check_entry(src_name, entry, raster, spv, msl):
+def msl_arg_structs(text):
+    """The argument structs as the MSL declares them, see spirv_arg_structs()."""
+    structs = msl_structs(text)
+    out = {base_name(n): msl_fields(structs[n]) for n in msl_arg_struct_names(structs) if n in structs}
+    root = msl_root_arg_struct(text, structs)
+    return out, base_name(root) if root else None
+
+
+def check_entry(src_name, entry, raster, spv, msl=None):
     """Check the argument structs of one entry point.
 
     `spv` is the SPIR-V module and `msl` the MSL source that slangc produced
-    for the entry point; `raster` is true for a vertex or fragment stage.
+    for the entry point, or None where only SPIR-V was; `raster` is true for a
+    vertex or fragment stage.
 
     Returns (problems, group_size, args_size). group_size is the LocalSize
     (x, y, z), None for a raster stage; args_size is the size of the argument
@@ -307,24 +393,17 @@ def check_entry(src_name, entry, raster, spv, msl):
     """
     problems, checked, args_size = [], 0, 0
     spv_layout = spirv_struct_offsets(spv)
-    structs    = msl_structs(msl)
-    targets    = msl_arg_struct_names(structs)
+    arg_structs, root_args = msl_arg_structs(msl) if msl is not None else spirv_arg_structs(spv)
     local      = None if raster else spirv_local_size(spv)
     if not raster and local is None:
         return [f"{src_name}:{entry}: no LocalSize in the SPIR-V; is [numthreads] missing?"], None, 0
-    root_args = msl_root_arg_struct(msl, structs)
-    if not targets:
+    if not arg_structs:
         if not raster:            # a vertex or fragment stage may take no arguments
-            problems.append(f"{src_name}:{entry}: no argument struct found in the generated MSL")
+            problems.append(f"{src_name}:{entry}: no argument struct found in the compiled shader")
         return problems, local, 0
 
-    for mname in sorted(targets):
-        body = structs.get(mname)
-        if body is None:
-            continue
-        base   = base_name(mname)
-        fields = msl_fields(body)
-        s_off  = spv_layout.get(base)
+    for base, fields in sorted(arg_structs.items()):
+        s_off = spv_layout.get(base)
         if fields is None:
             problems.append(f"{src_name}:{entry}: {base} has a member type this check does "
                             f"not model; verify its layout by hand")
@@ -353,7 +432,7 @@ def check_entry(src_name, entry, raster, spv, msl):
         # changed its layout and every conclusion below is worthless.
         spv_model = model_offsets(fields, SCALAR_TYPES)
         msl_model = model_offsets(fields, MSL_TYPES)
-        if mname == root_args:
+        if base == root_args:
             args_size = model_size(fields, MSL_TYPES)
 
         if len(s_off) != len(spv_model):

@@ -440,6 +440,7 @@ UTEST(script, basic_expressions) {
     {
         data_t data = {0};
         bool result = eval_expression(&data, MD_STR_LIT("2 + 5"), &test_mol, arena);
+        EXPECT_TRUE(result);
         if (result) {
             EXPECT_EQ(data.type.base_type, TYPE_INT);
             EXPECT_EQ(as_int(data), 7);
@@ -721,7 +722,7 @@ UTEST(script, array) {
         if (c2) {
             EXPECT_EQ(c2->data->type.base_type, TYPE_FLOAT);
             EXPECT_EQ(c2->data->type.dim[0], 3);
-            EXPECT_EQ(c1->data->type.dim[1], 3);
+            EXPECT_EQ(c2->data->type.dim[1], 3);
         }
         if (c) {
             EXPECT_EQ(c->data->type.base_type,  TYPE_FLOAT);
@@ -940,7 +941,7 @@ UTEST(script, array_subscript) {
         identifier_t* xyz3 = get_identifier(ir, MD_STR_LIT("xyz3"));
         EXPECT_TRUE(xyz3);
         if (xyz3) {
-            EXPECT_TRUE(xyz1->data);
+            EXPECT_TRUE(xyz3->data);
             EXPECT_EQ(3, xyz3->data->type.dim[0]);
             EXPECT_EQ(0, xyz3->data->type.dim[1]);
 
@@ -1273,8 +1274,20 @@ UTEST_F(script, implicit_conversion) {
     
     EXPECT_TRUE(md_script_ir_compile_from_source(ir, MD_STR_LIT("sel = residue({1,2,3,4});"), mol, NULL));
 
+    // The integers as the ranges they are: the same as residue(1:4), the first four residues
+    md_bitset_t bf = {0}, ref = {0};
+    EXPECT_TRUE(eval_selection(&bf,  MD_STR_LIT("residue({1,2,3,4})"), mol, alloc));
+    EXPECT_TRUE(eval_selection(&ref, MD_STR_LIT("residue(1:4)"), mol, alloc));
+    EXPECT_TRUE(md_bitset_equal(bf, ref));
+    EXPECT_TRUE(md_bitset_equal(bf, md_bitset_range(0, md_system_residue_atom_range(mol, 3).end)));
+    EXPECT_TRUE(eval_selection(&bf,  MD_STR_LIT("residue({1,3})"), mol, alloc));
+    EXPECT_EQ(md_system_residue_atom_count(mol, 0) + md_system_residue_atom_count(mol, 2), md_bitset_count(bf));
+
     md_script_ir_clear(ir);
     EXPECT_TRUE(md_script_ir_compile_from_source(ir, MD_STR_LIT("v = sdf(polymer(:), resname(\"PFT\"), 50);"), mol, NULL));
+    const identifier_t* v = get_identifier(ir, MD_STR_LIT("v"));
+    ASSERT_TRUE(v && v->data);
+    EXPECT_TRUE(is_type_equivalent(v->data->type, (type_info_t)TI_VOLUME));
 
     md_arena_allocator_destroy(alloc);
 }
@@ -1320,7 +1333,70 @@ UTEST_F(script, selection_big) {
     md_bitset_t bf = {0};
     EXPECT_TRUE(eval_selection(&bf, MD_STR_LIT("atom(1:20) and element('O') in polymer(:)"), mol, alloc));
 
+    // In a context an index counts from its beginning: the oxygens among the first 20 atoms of each polymer
+    md_bitmask_t expected = md_bitmask_create(0, (uint32_t)mol->atom.count, alloc);
+    int32_t strand = -1;
+    int num_strands = 0;
+    for (size_t p = 0; p < mol->part.count; ++p) {
+        const int32_t s = md_system_part_strand(mol, p);
+        if (s < 0 || s == strand) continue;     // No polymer, or a later segment of the same one
+        strand = s;
+        num_strands += 1;
+        const uint32_t beg = md_system_part_atom_range(mol, p).beg;
+        for (uint32_t i = beg; i < beg + 20; ++i) {
+            if (md_atom_atomic_number(&mol->atom, i) == MD_Z_O) md_bitmask_set_bit(&expected, i);
+        }
+    }
+    EXPECT_GT(num_strands, 1);
+    EXPECT_GT(md_bitset_count(bf), 0u);
+    EXPECT_TRUE(md_bitset_equal(md_bitmask_view(&expected), bf));
+
     md_arena_allocator_destroy(alloc);
+}
+
+// polymer(), protein(): a strand is one set over a break of its chain, though each of its segments is a part. Chain A of
+// tubulin (4EB6) misses residues 39 to 45, so its strand is two parts and chain B's the third.
+UTEST_F(script, polymer_over_a_break) {
+    md_allocator_i* alloc = md_vm_arena_create(MD_GIGABYTES(1));
+    md_system_t sys = {.alloc = alloc};
+    md_system_state_t state = {.alloc = alloc};
+    ASSERT_TRUE(md_pdb_system_init_from_file(&sys, &state, MD_STR_LIT(MD_UNITTEST_DATA_DIR "/tubulin-A-B.pdb"), NULL));
+    ASSERT_TRUE(md_system_infer(&sys, &state, NULL));
+
+    ASSERT_EQ(2, md_system_strand_count(&sys));
+    ASSERT_EQ(0, md_system_part_strand(&sys, 0));
+    ASSERT_EQ(0, md_system_part_strand(&sys, 1));
+    ASSERT_EQ(1, md_system_part_strand(&sys, 2));
+    const md_urange_t seg[3] = {md_system_part_atom_range(&sys, 0), md_system_part_atom_range(&sys, 1), md_system_part_atom_range(&sys, 2)};
+    const md_urange_t strand[2] = {{seg[0].beg, seg[1].end}, seg[2]};
+
+    static const char* all[] = {"polymer()", "protein()"};
+    static const char* by_pos[][2] = {{"polymer(1)", "polymer(2)"}, {"protein(1)", "protein(2)"}};
+    for (size_t k = 0; k < MD_COUNTOF(all); ++k) {
+        data_t data = {0};
+        ASSERT_TRUE(eval_expression(&data, md_str_from_cstr(all[k]), &sys, alloc));
+        ASSERT_EQ(TYPE_ATOMSET, data.type.base_type);
+        ASSERT_EQ(2, type_info_array_len(data.type));
+        for (size_t i = 0; i < 2; ++i) {
+            const size_t size = strand[i].end - strand[i].beg;
+            const md_bitset_t set = ((const md_bitset_t*)data.ptr)[i];
+            EXPECT_EQ(size, md_bitset_count(set));
+            EXPECT_EQ(size, md_bitset_count_range(set, strand[i].beg, strand[i].end));
+
+            md_bitset_t one = {0};
+            ASSERT_TRUE(eval_selection(&one, md_str_from_cstr(by_pos[k][i]), &sys, alloc));
+            EXPECT_TRUE(md_bitset_equal(set, one));
+        }
+    }
+
+    // Within a context: the strand of a chain, whole, from an atom of either segment. part() has the segments
+    md_bitset_t bf = {0};
+    ASSERT_TRUE(eval_selection(&bf, MD_STR_LIT("polymer(1) in chain(\"A\")"), &sys, alloc));
+    EXPECT_EQ((size_t)(strand[0].end - strand[0].beg), md_bitset_count(bf));
+    ASSERT_TRUE(eval_selection(&bf, MD_STR_LIT("part(2)"), &sys, alloc));
+    EXPECT_EQ((size_t)(seg[1].end - seg[1].beg), md_bitset_count(bf));
+
+    md_vm_arena_destroy(alloc);
 }
 
 // ================================================================================================
@@ -1472,6 +1548,28 @@ UTEST_F(script, dynamic_length) {
         md_script_ir_compile_from_source(ir, src, mol, NULL);
         EXPECT_TRUE(md_script_ir_valid(ir));
     }
+
+    // How many residues that is depends on the coordinates: those with an atom of such a z, in full
+    static const struct { const char* expr; float beg, end; } cases[] = {
+        {"residue(within_z(1:50))",  1.0f,  50.0f},
+        {"residue(within_z(1:23))",  1.0f,  23.0f},
+    };
+    const md_filter_context_t fctx = {mol, &mol->reference, NULL};
+    size_t num_in[MD_COUNTOF(cases)] = {0};
+    for (size_t c = 0; c < MD_COUNTOF(cases); ++c) {
+        md_bitset_t bf = {0};
+        ASSERT_TRUE(md_filter(&bf, md_str_from_cstr(cases[c].expr), &fctx, alloc).success);
+        for (size_t r = 0; r < mol->residue.count; ++r) {
+            const md_urange_t range = md_system_residue_atom_range(mol, r);
+            bool in = false;
+            for (uint32_t i = range.beg; i < range.end; ++i) in |= cases[c].beg <= mol->reference.xyz[i].z && mol->reference.xyz[i].z <= cases[c].end;
+            num_in[c] += in;
+            EXPECT_EQ(in ? range.end - range.beg : 0u, md_bitset_count_range(bf, range.beg, range.end));
+        }
+    }
+    EXPECT_EQ(mol->residue.count, num_in[0]);
+    EXPECT_GT(num_in[1], 0u);
+    EXPECT_LT(num_in[1], mol->residue.count);
 
     md_arena_allocator_destroy(alloc);
 }

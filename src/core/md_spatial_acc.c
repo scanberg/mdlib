@@ -525,7 +525,7 @@ static void build_cells(md_spatial_acc_t* acc, const points_t* coords, md_spatia
 #define SPATIAL_ACC_MAX_CELL_SCALE   4.0
 #define SPATIAL_ACC_DEFAULT_CUTOFF   6.0     // For a description without a cutoff
 #define SPATIAL_ACC_OCCUPANCY_SAMPLES 16384
-// Fewer points than this take the cutoff as the cell extent without an estimate. Measured (spatial_acc_bench, r3,
+// Fewer points than this take the cutoff as the cell extent without an estimate. Measured (md_benchmark spatial,
 // release, x86-64 with AVX-512): for atomistic systems, dense at any cutoff, the estimate always picks the cutoff and
 // costs 30-50% of building the cells; for sparse points (uniform, 0.001 per A^3, 5 A) larger cells only break even
 // at 4000 points (build and one internal query: 0.66 ms either way) and win from about 16000 (2.6 against 2.8 ms;

@@ -18,7 +18,7 @@ caller's to tell.
 - What fails only when the caller is wrong (NULL, an index out of range, a mutex unlocked twice) asserts.
   `md_mutex_lock`, `md_semaphore_release`.
 - A computation that has nothing to do does nothing: no cell, nothing to wrap (`md_geom_pbc`). One that cannot do all
-  of its work does what it can and logs the rest (`md_gl_draw` of a representation it does not know).
+  of its work does what it can and logs the rest (`md_gl_mol_batches` of a representation it does not know).
 
 A `bool` that nobody can act on is noise: every caller has to decide whether to check it, and most do not, so the ones
 that matter are lost among them. `md_file_close` stays `bool`: closing a written file is where some file systems report

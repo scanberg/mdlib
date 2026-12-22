@@ -496,7 +496,7 @@ UTEST(gto_int, screening_error_is_bounded) {
 
 // The density's tiles as viamd makes them - from the orbitals, at its cutoff (1e-6, margin 1) - against the file's whole
 // matrix as tiles: the same distribution to rounding (the gaussians, and the potential at the reference points). On the
-// 1152 atom protein the tiles keep a fifth of the pairs and the distribution is the same too (bench_dmat_census.c).
+// 1152 atom protein the tiles keep a fifth of the pairs and the distribution is the same too.
 UTEST(gto_int, tiles_from_orbitals_match_the_matrix) {
     qm_test_t t = {0};
     int_test_qm_t m;

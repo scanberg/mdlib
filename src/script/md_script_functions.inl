@@ -935,7 +935,7 @@ static procedure_t procedures[] = {
     {MD_STR_INIT("smiles"),    TI_ATOMSET_ARR, 3, {TI_STRING, TI_STRING, TI_STRING},              _smiles, FLAG_QUERYABLE_LENGTH | FLAG_STATIC_VALIDATION},
     {MD_STR_INIT("match"),     TI_ATOMSET_ARR, 4, {TI_ATOMSET, TI_STRING, TI_STRING, TI_STRING}, _match,  FLAG_QUERYABLE_LENGTH | FLAG_STATIC_VALIDATION},
 
-    // Parts by their kind (md_part_kind_t), one set per part: the strands of a polymer, the waters
+    // By the kind of part (md_part_kind_t): one set per strand of a polymer, its segments joined, or per water
     {MD_STR_INIT("polymer"),   TI_ATOMSET_ARR, 0, {0},                _polymer,       FLAG_QUERYABLE_LENGTH},
     {MD_STR_INIT("polymer"),   TI_ATOMSET_ARR, 1, {TI_IRANGE_ARR},    _polymer_irng,  FLAG_QUERYABLE_LENGTH | FLAG_STATIC_VALIDATION},
     {MD_STR_INIT("protein"),   TI_ATOMSET_ARR, 0, {0},                _protein,       FLAG_QUERYABLE_LENGTH},
@@ -972,7 +972,7 @@ static procedure_t procedures[] = {
     // name or a kind ("amide", "phen*", "ring system"), in the context and cut to it
     {MD_STR_INIT("fragment"),     TI_ATOMSET_ARR,  0,  {0},                _fragment_all,     FLAG_QUERYABLE_LENGTH | FLAG_STATIC_VALIDATION},
     {MD_STR_INIT("fragment"),     TI_ATOMSET_ARR,  1,  {TI_STRING_ARR},    _fragment_name,    FLAG_QUERYABLE_LENGTH | FLAG_STATIC_VALIDATION},
-    // Parts (md_part_data_t): a strand, a glycan tree, a ligand, an ion, a water; by position, one set each
+    // Parts (md_part_data_t): a segment of a strand, a glycan tree, a ligand, an ion, a water; by position, one set each
     {MD_STR_INIT("part"),         TI_ATOMSET_ARR,  1,  {TI_IRANGE_ARR},    _part_irng,        FLAG_QUERYABLE_LENGTH | FLAG_STATIC_VALIDATION},
 
     // Dynamic selectors (depend on atomic position, therefore marked as dynamic which means the values cannot be determined at compile-time)
@@ -3709,7 +3709,7 @@ static int _ring(data_t* dst, data_t arg[], eval_context_t* ctx) {
 // ring(index, *, kind = none, size = none): rings by their 1-based position among those ring(kind = kind, size = size)
 // gives, in the order of md_system_t::ring: within a context the rings fully within it, as residue(index) counts the
 // residues of its context. So without a context or filters, ring(k) is the ring k - 1 of the system, which is what the
-// circle of an aromatic ring picks as (md_gl_picking_offset_t). An index before the first is an error; one past the
+// circle of an aromatic ring picks as (md_gl_rep_t::pick). An index before the first is an error; one past the
 // last is an error without a context, and selects nothing within one (a residue need not have a second ring).
 static int _ring_irng(data_t* dst, data_t arg[], eval_context_t* ctx) {
     MD_ASSERT(ctx && ctx->sys);
@@ -3810,10 +3810,10 @@ static int _select_residues_of_kind(data_t* dst, data_t arg[], eval_context_t* c
 }
 
 // ### PARTS BY KIND ###
-// polymer(), protein(), nucleic(), water(): one set per part of the kind (md_part_kind_t), a strand of a polymer with its
-// caps and modified residues, a water. Within a context the parts with an atom in it, whole, as glycan() takes them; by
-// position (protein(2)) the parts of the kind in the context, each cut to it, as part(2) counts them. A system whose parts
-// were not inferred has a set per residue of the kind instead, as lipid() has without its lipids.
+// polymer(), protein(), nucleic(), water(): one set per strand of the kind (md_part_kind_t), with its caps and modified
+// residues, or per water. A strand over a break is one set, though each of its segments is a part. Within a context those
+// with an atom in it, whole, as glycan() takes them; by position (protein(2)) those of the kind in the context, each cut to
+// it. A system whose parts were not inferred has a set per residue of the kind instead, as lipid() has without its lipids.
 
 typedef bool (*part_kind_pred_t)(md_part_kind_t kind);
 static bool part_kind_polymer(md_part_kind_t kind) { return md_part_kind_is_polymer(kind); }
@@ -3821,13 +3821,19 @@ static bool part_kind_peptide(md_part_kind_t kind) { return kind == MD_PART_KIND
 static bool part_kind_nucleic(md_part_kind_t kind) { return md_part_kind_is_nucleic_acid(kind); }
 static bool part_kind_water  (md_part_kind_t kind) { return kind == MD_PART_KIND_WATER; }
 
-// The parts of the kind with an atom in the context (all of them without one), in their order
-static md_array(int32_t) get_parts_of_kind(const md_system_t* sys, part_kind_pred_t pred, const md_bitset_t* bitfield, md_allocator_i* alloc) {
-    md_array(int32_t) arr = 0;
-    for (size_t p = 0; p < md_system_part_count(sys); ++p) {
+// The atoms of the parts of the kind, the segments of a strand joined over its breaks (md_part_data_t::strand): those with
+// an atom in the context (all of them without one), in their order
+static md_array(md_urange_t) get_parts_of_kind(const md_system_t* sys, part_kind_pred_t pred, const md_bitset_t* bitfield, md_allocator_i* alloc) {
+    md_array(md_urange_t) arr = 0;
+    const size_t num_parts = md_system_part_count(sys);
+    for (size_t p = 0; p < num_parts; ++p) {
         if (!pred(md_system_part_kind(sys, p))) continue;
-        const md_urange_t r = md_system_part_atom_range(sys, p);
-        if (!bitfield || md_bitset_count_range(*bitfield, r.beg, r.end)) md_array_push(arr, (int32_t)p, alloc);
+        md_urange_t r = md_system_part_atom_range(sys, p);
+        const int32_t strand = md_system_part_strand(sys, p);
+        while (strand >= 0 && p + 1 < num_parts && md_system_part_strand(sys, p + 1) == strand) {
+            r.end = md_system_part_atom_range(sys, ++p).end;
+        }
+        if (!bitfield || md_bitset_count_range(*bitfield, r.beg, r.end)) md_array_push(arr, r, alloc);
     }
     return arr;
 }
@@ -3847,15 +3853,14 @@ static int select_parts_of_kind(data_t* dst, data_t arg[], eval_context_t* ctx, 
         return _select_residues_of_kind(dst, arg, ctx, res_kind);
     }
 
-    md_array(int32_t) parts = get_parts_of_kind(sys, pred, ctx->mol_ctx, ctx->temp_alloc);
+    md_array(md_urange_t) parts = get_parts_of_kind(sys, pred, ctx->mol_ctx, ctx->temp_alloc);
     const int count = (int)md_array_size(parts);
     if (dst) {
         MD_ASSERT(!dst || dst->size == 0 || is_type_directly_compatible(dst->type, (type_info_t)TI_ATOMSET_ARR));
         if (!dst->ptr || type_info_array_len(dst->type) == 0) return 0;
         set_writer_t w = set_writer_begin(dst, ctx, false);
         for (int i = 0; i < count; ++i) {
-            const md_urange_t r = md_system_part_atom_range(sys, (size_t)parts[i]);
-            set_writer_push_range(&w, r.beg, r.end);
+            set_writer_push_range(&w, parts[i].beg, parts[i].end);
         }
         set_writer_end(&w);
         return 0;
@@ -3872,7 +3877,7 @@ static int select_parts_of_kind_irng(data_t* dst, data_t arg[], eval_context_t* 
         return -1;
     }
 
-    md_array(int32_t) parts = get_parts_of_kind(sys, pred, ctx->mol_ctx, ctx->temp_alloc);
+    md_array(md_urange_t) parts = get_parts_of_kind(sys, pred, ctx->mol_ctx, ctx->temp_alloc);
     md_array(int32_t) pos = 0;
     const int count = select_positions(dst ? &pos : NULL, as_irange_arr(arg[0]), element_count(arg[0]), (int64_t)md_array_size(parts), unit, !dst, ctx);
     if (count < 0) return count;
@@ -3881,7 +3886,7 @@ static int select_parts_of_kind_irng(data_t* dst, data_t arg[], eval_context_t* 
         if (!dst->ptr || type_info_array_len(dst->type) == 0) return 0;
         set_writer_t w = set_writer_begin(dst, ctx, true);
         for (int i = 0; i < count; ++i) {
-            const md_urange_t r = md_system_part_atom_range(sys, (size_t)parts[pos[i]]);
+            const md_urange_t r = parts[pos[i]];
             set_writer_push_range(&w, r.beg, r.end);
         }
         set_writer_end(&w);
@@ -4802,7 +4807,7 @@ static int _fill_fragment(data_t* dst, data_t arg[], eval_context_t* ctx) {
 }
 
 // ### PARTS ###
-// The parts of the system (md_part_data_t): a polymer strand, a glycan tree, a ligand, an ion, a water. Each is a run of
+// The parts of the system (md_part_data_t): a segment of a polymer strand, a glycan tree, a ligand, an ion, a water. Each is a run of
 // consecutive residues, so one range of atoms.
 
 // The parts with an atom in the context (all of them without one), in their order

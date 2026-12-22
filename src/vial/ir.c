@@ -83,7 +83,7 @@ void vial_ir_yield(vial_ir_t* ir, const vial_ssa_t* args, uint32_t n, md_vial_sp
 
 const char* vial_ir_kind_str(vial_ir_kind_t kind) {
     static const char* s[] = {"none", "const", "unary", "not", "binary", "fma", "compare", "logic", "setop", "convert",
-                              "index", "list", "tuple", "elem", "builtin", "call", "apply", "if", "for", "map", "kind", "fold", "pairs", "yield"};
+                              "index", "list", "tuple", "elem", "builtin", "call", "apply", "if", "map", "kind", "fold", "pairs", "yield"};
     return kind < VIAL_IR_KIND_COUNT ? s[kind] : "?";
 }
 
@@ -147,7 +147,7 @@ static void verify_op(verifier_t* v, uint32_t opi, bool last) {
     case VIAL_IR_IF:
         if (op->num_args != 1 || !op->region[0] || !op->region[1]) fail(v, "op %u: an if needs a condition and two regions", opi, 0);
         break;
-    case VIAL_IR_FOR: case VIAL_IR_MAP: case VIAL_IR_FOLD: case VIAL_IR_APPLY:
+    case VIAL_IR_MAP: case VIAL_IR_FOLD: case VIAL_IR_APPLY:
         if (!op->region[0]) fail(v, "op %u needs a region", opi, 0);
         break;
     default: break;
@@ -155,7 +155,7 @@ static void verify_op(verifier_t* v, uint32_t opi, bool last) {
     for (int k = 0; k < 2; ++k) {
         if (!op->region[k]) continue;
         if (ir->regions[op->region[k]].owner != opi) fail(v, "op %u: region %u has another owner", opi, op->region[k]);
-        const int expect = op->kind == VIAL_IR_FOR ? (int)op->num_args - 1 : op->kind == VIAL_IR_FOLD ? 1 : (int)op->num_results;
+        const int expect = op->kind == VIAL_IR_FOLD ? 1 : (int)op->num_results;
         verify_region(v, op->region[k], op->kind == VIAL_IR_MAP ? -1 : expect);
     }
     for (uint32_t i = 0; i < op->num_results; ++i) v->defined[op->result + i] = 1;
@@ -335,7 +335,7 @@ static void dump_op(dumper_t* d, uint32_t opi, int indent) {
         sb_fmt(d, ".%u", op->aux);
         break;
     case VIAL_IR_KIND: {
-        static const char* kinds[] = {"whole", "set", "body", "point", "points", "float", "int", "bool"};
+        static const char* kinds[] = {"whole", "set", "point", "points", "float", "int", "bool"};
         sb_fmt(d, "as %s ", op->sub == VIAL_KIND_EACH ? "each" : op->sub < 8 ? kinds[op->sub] : "?");
         dump_ssa(d, args[0]);
         break;

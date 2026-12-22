@@ -158,7 +158,7 @@ typedef struct md_gto_int_charges_desc_t {
     // GAUSSIAN PART: density_scale * sum_{mu,nu} D_{mu nu} phi_mu(r) phi_nu(r), D the density's tiles (md_gto_dmat.h),
     // a pair they do not keep adding nothing. Made over basis at atom_xyz; at viamd's cutoff (1e-6, margin 1) the
     // distribution of a 1152 atom protein is the same as of its whole matrix: the same gaussians, no change in the
-    // potential (bench_dmat_census.c), the threshold below dropping more than the tiles leave out.
+    // potential, the threshold below dropping more than the tiles leave out.
     // Optional: leave basis and dmat NULL for point charges only.
     const md_gto_basis_t* basis;
     const float*  atom_xyz;          // bohr, one position per atom the shells index

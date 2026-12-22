@@ -17,7 +17,7 @@
 UTEST(str, printf_ignores_the_locale) {
     comma_locale_t loc;
     if (!comma_locale_enter(&loc)) {
-        return;
+        UTEST_SKIP("no decimal comma locale installed");
     }
 
     char buf[128];

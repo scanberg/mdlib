@@ -1,33 +1,26 @@
-// md_parse_bench: what md_parse_f64 costs per number, by the shape the number is written in.
+// md_benchmark parse: what md_parse_f64 and md_parse_i64 cost per number, by the shape the number is written in, and what
+// reading a file line by line costs (md_reader.h).
 //
-//   md_parse_bench [--reps n] [--count n] [--seed n]
+//   md_benchmark parse [--count n] [--seed n] [--only fixed,lines,..] [file ...]
 //
-//   --reps <n>   timed passes over every set, the best and the median are reported (default 9)
-//   --count <n>  numbers in each set (default 1000000)
-//   --seed <n>   of the generator the numbers are drawn from (default 1)
-//
-// Each set is a million random numbers printed the way a format mdlib reads prints them, parsed one after another from
+// Each set is --count random numbers printed the way a format mdlib reads prints them, parsed one after another from
 // one buffer, so the lengths and the digits vary as they do in a file and the branch predictor cannot learn the input.
-// Each line is a set: best and median ns per number for md_parse_f64 and for strtod on the same text, the numbers that
-// differ from strtod in any bit (must be 0), and a hash of the bits md_parse_f64 gave. The hash depends only on the
-// input, so two builds with the same seed and count must print the same hashes: a change of md_parse that keeps them is
-// one that keeps every value. The header names the benchmark's revision (bumped with every change of it) and the mdlib
-// commit it was built from.
+// Each line is a set: best and median ns per number for mdlib's function and for the C library's (strtod, strtoll) on
+// the same text, the numbers the two differ in by any bit (must be 0), and a hash of what mdlib's gave. The hash depends
+// only on the input, so two builds with the same seed and count must print the same hashes: a change of md_parse that
+// keeps them is one that keeps every value.
 
-#include <core/md_parse.h>
+#include "bench.h"
+
+#include <core/md_allocator.h>
 #include <core/md_os.h>
-#include <core/md_str.h>
-#include "bench_rev.h"                    // MD_BENCH_SOURCE_REV, generated at build time by bench_version.cmake
+#include <core/md_parse.h>
+#include <core/md_reader.h>
 
+#include <math.h>
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
-#include <math.h>
-
-// The benchmark's own revision: bumped with every change of it, so that a result names the build it came from
-#define MD_PARSE_BENCH_REV "R1"
-
-#define MAX_REPS 64
 
 typedef enum {
     SET_FIXED3,     // "%.3f" in [-1000, 1000): pdb and gro coordinates
@@ -37,10 +30,11 @@ typedef enum {
     SET_ROUNDTRIP,  // "%.17g" of an arbitrary double: what a JSON writer emits
     SET_INT,        // "%d": an integer field read as a float (csv, a count)
     SET_MIXED,      // all of the above, interleaved at random
+    SET_I64,        // "%lld" of 1 to 15 digits, read as an integer: md_parse_i64, strtoll
     SET_COUNT
 } set_kind_t;
 
-static const char* set_name[SET_COUNT] = { "fixed %.3f", "fixed %.6f", "prmtop %.8E", "cube %.5E", "roundtrip %.17g", "int %d", "mixed" };
+static const char* set_name[SET_COUNT] = { "fixed %.3f", "fixed %.6f", "prmtop %.8E", "cube %.5E", "roundtrip %.17g", "int %d", "mixed", "integer %lld" };
 
 static uint64_t rng_state;
 static uint64_t rng_next(void) {
@@ -61,111 +55,125 @@ static int print_number(char* buf, size_t cap, set_kind_t kind) {
     case SET_CUBE:      return snprintf(buf, cap, "%.5E", rng_range(-1.0, 1.0) * pow(10.0, floor(rng_range(-12.0, 1.0))));
     case SET_ROUNDTRIP: return snprintf(buf, cap, "%.17g", rng_range(-1.0, 1.0) * pow(10.0, floor(rng_range(-20.0, 20.0))));
     case SET_INT:       return snprintf(buf, cap, "%d", (int)rng_range(-100000.0, 100000.0));
+    case SET_I64:       return snprintf(buf, cap, "%lld", (long long)(rng_range(-1.0, 1.0) * pow(10.0, floor(rng_range(1.0, 16.0)))));
     default:            return print_number(buf, cap, (set_kind_t)(rng_next() % SET_MIXED));
     }
 }
 
 typedef struct {
-    char*  text;    // the numbers, each terminated by a NUL so that strtod can read the same bytes
-    md_str_t* tok;     // views of them, without the NUL
-    size_t count;
+    char*     text;     // the numbers, each terminated by a NUL so that the C library can read the same bytes
+    md_str_t* tok;      // views of them, without the NUL
+    size_t    count;
 } number_set_t;
 
+#define STRIDE 32
+
 static void set_init(number_set_t* set, set_kind_t kind, size_t count) {
-    const size_t stride = 32;
-    set->text  = malloc(count * stride);
-    set->tok   = malloc(count * sizeof(md_str_t));
+    set->text  = md_alloc(md_get_heap_allocator(), count * STRIDE);
+    set->tok   = md_alloc(md_get_heap_allocator(), count * sizeof(md_str_t));
     set->count = count;
     char* c = set->text;
     for (size_t i = 0; i < count; ++i) {
-        const int n = print_number(c, stride, kind);
+        const int n = print_number(c, STRIDE, kind);
         set->tok[i] = (md_str_t){ c, (size_t)n };
         c += n + 1;
     }
 }
 
 static void set_free(number_set_t* set) {
-    free(set->text);
-    free(set->tok);
+    md_free(md_get_heap_allocator(), set->text, set->count * STRIDE);
+    md_free(md_get_heap_allocator(), set->tok, set->count * sizeof(md_str_t));
 }
 
-static uint64_t bits_of(double d) {
-    uint64_t b;
-    memcpy(&b, &d, sizeof(b));
-    return b;
-}
+typedef union {
+    double   f64;
+    int64_t  i64;
+    uint64_t bits;
+} value_t;
 
-static int cmp_double(const void* a, const void* b) {
-    const double x = *(const double*)a, y = *(const double*)b;
-    return (x > y) - (x < y);
-}
-
-static double parse_pass(const number_set_t* set, double* out) {
+static double pass_mdlib(const number_set_t* set, bool integers, value_t* out) {
     const md_tick_t t0 = md_tick_now();
-    for (size_t i = 0; i < set->count; ++i) {
-        md_parse_f64(&out[i], set->tok[i]);
-    }
-    const md_tick_t t1 = md_tick_now();
-    return md_tick_to_nanoseconds(t1 - t0) / (double)set->count;
+    if (integers) for (size_t i = 0; i < set->count; ++i) md_parse_i64(&out[i].i64, set->tok[i]);
+    else          for (size_t i = 0; i < set->count; ++i) md_parse_f64(&out[i].f64, set->tok[i]);
+    return bench_ms_since(t0);
 }
 
-static double strtod_pass(const number_set_t* set, double* out) {
+static double pass_libc(const number_set_t* set, bool integers, value_t* out) {
     const md_tick_t t0 = md_tick_now();
-    for (size_t i = 0; i < set->count; ++i) {
-        out[i] = strtod(set->tok[i].ptr, NULL);
-    }
-    const md_tick_t t1 = md_tick_now();
-    return md_tick_to_nanoseconds(t1 - t0) / (double)set->count;
+    if (integers) for (size_t i = 0; i < set->count; ++i) out[i].i64 = strtoll(set->tok[i].ptr, NULL, 10);
+    else          for (size_t i = 0; i < set->count; ++i) out[i].f64 = strtod(set->tok[i].ptr, NULL);
+    return bench_ms_since(t0);
 }
 
-int main(int argc, char** argv) {
-    int reps = 9;
-    size_t count = 1000000;
-    uint64_t seed = 1;
-    for (int i = 1; i < argc; ++i) {
-        if      (!strcmp(argv[i], "--reps")  && i + 1 < argc) reps  = atoi(argv[++i]);
-        else if (!strcmp(argv[i], "--count") && i + 1 < argc) count = (size_t)strtoull(argv[++i], NULL, 10);
-        else if (!strcmp(argv[i], "--seed")  && i + 1 < argc) seed  = strtoull(argv[++i], NULL, 10);
-        else {
-            fprintf(stderr, "usage: md_parse_bench [--reps n] [--count n] [--seed n]\n");
-            return 1;
-        }
-    }
-    if (reps < 1) reps = 1;
-    if (reps > MAX_REPS) reps = MAX_REPS;
-    if (count < 1) count = 1;
-
-    printf("md_parse_bench %s, mdlib %s\n", MD_PARSE_BENCH_REV, MD_BENCH_SOURCE_REV);
-    printf("%zu numbers per set, %d reps, seed %llu; ns per number\n\n", count, reps, (unsigned long long)seed);
-    printf("%-16s %10s %10s   %10s %10s   %8s   %s\n", "set", "parse best", "median", "strtod best", "median", "!=strtod", "hash");
-
-    double* a = malloc(count * sizeof(double));
-    double* b = malloc(count * sizeof(double));
+static void run_numbers(bench_t* b, size_t count, uint64_t seed) {
+    md_allocator_i* heap = md_get_heap_allocator();
+    value_t* a = md_alloc(heap, count * sizeof(value_t));
+    value_t* c = md_alloc(heap, count * sizeof(value_t));
+    const double ns = 1.0e6 / (double)count;    // per number, of a pass in ms
+    bool heading = false;
     for (int k = 0; k < SET_COUNT; ++k) {
+        if (!bench_want(b, set_name[k])) continue;
+        if (!heading) {
+            printf("%zu numbers per set, %d passes, seed %llu; ns per number\n", count, b->reps, (unsigned long long)seed);
+            printf("%-16s %10s %10s   %10s %10s   %8s   %s\n", "set", "mdlib best", "median", "libc best", "median", "differ", "hash");
+            heading = true;
+        }
+        const bool integers = k == SET_I64;
         rng_state = seed * 1000 + (uint64_t)k;
         number_set_t set;
         set_init(&set, (set_kind_t)k, count);
 
-        double tp[MAX_REPS], ts[MAX_REPS];
-        for (int r = 0; r < reps; ++r) {
-            tp[r] = parse_pass(&set, a);
-            ts[r] = strtod_pass(&set, b);
+        bench_times_t mdlib = {0}, libc = {0};
+        for (int r = -1; r < b->reps; ++r) {
+            const double tm = pass_mdlib(&set, integers, a);
+            const double tc = pass_libc(&set, integers, c);
+            if (r < 0) continue;
+            bench_add(b, &mdlib, tm);
+            bench_add(b, &libc, tc);
         }
-        qsort(tp, (size_t)reps, sizeof(double), cmp_double);
-        qsort(ts, (size_t)reps, sizeof(double), cmp_double);
 
-        size_t mismatch = 0;
-        uint64_t hash = UINT64_C(14695981039346656037);
+        size_t differ = 0;
+        uint64_t hash = UINT64_C(14695981039346656037);     // over whole values, not bytes
         for (size_t i = 0; i < count; ++i) {
-            const uint64_t x = bits_of(a[i]);
-            mismatch += x != bits_of(b[i]);
-            hash = (hash ^ x) * UINT64_C(1099511628211);
+            differ += a[i].bits != c[i].bits;
+            hash = (hash ^ a[i].bits) * UINT64_C(1099511628211);
         }
-        printf("%-16s %10.2f %10.2f   %10.2f %10.2f   %8zu   %016llx\n", set_name[k], tp[0], tp[reps / 2], ts[0], ts[reps / 2],
-               mismatch, (unsigned long long)hash);
+        printf("%-16s %10.2f %10.2f   %10.2f %10.2f   %8zu   %016llx\n", set_name[k], ns * bench_best(&mdlib), ns * bench_median(&mdlib),
+               ns * bench_best(&libc), ns * bench_median(&libc), differ, (unsigned long long)hash);
+        if (differ) bench_error(b, "%s: %zu numbers are not what the C library reads", set_name[k], differ);
         set_free(&set);
     }
-    free(a);
-    free(b);
-    return 0;
+    if (heading) printf("\n");
+    md_free(heap, a, count * sizeof(value_t));
+    md_free(heap, c, count * sizeof(value_t));
+}
+
+// The search for the line ends of a file, through a reader of its own buffer
+static void run_lines(bench_t* b, const bench_file_t* f) {
+    md_file_reader_t fr;
+    if (!md_file_reader_open(&fr, f->path, MD_MEGABYTES(1), md_get_heap_allocator())) {
+        bench_error(b, "%s: could not be opened", f->name);
+        return;
+    }
+    printf("%s\n", f->name);
+    while (bench_next(b, "lines", md_reader_size(&fr.r))) {
+        size_t num_lines = 0;
+        md_str_t line;
+        bench_start(b);
+        md_reader_rewind(&fr.r);
+        while (md_reader_extract_line(&fr.r, &line)) ++num_lines;
+        bench_stop(b);
+        bench_keep(&num_lines);
+    }
+    md_file_reader_close(&fr);
+}
+
+void bench_parse(bench_t* b) {
+    static const char* defaults[] = { "centered.gro" };
+    const int count = bench_opt_int(b, "--count", 1000000, "numbers in each set");
+    const int seed  = bench_opt_int(b, "--seed",  1,       "of the generator the numbers are drawn from");
+    bench_opt_files(b, "", defaults, MD_COUNTOF(defaults));
+    if (!bench_begin(b)) return;
+    run_numbers(b, (size_t)MD_MAX(count, 1), (uint64_t)seed);
+    for (int i = 0; i < b->num_files && bench_want(b, "lines"); ++i) run_lines(b, &b->files[i]);
 }

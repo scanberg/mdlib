@@ -117,7 +117,7 @@ static void diag_fix(resolver_t* r, const char code[6], vial_node_id at, const c
 }
 
 static bool is_kind_name(md_str_t s) {
-    static const char* kinds[] = {"set", "body", "point", "points", "float", "int", "bool"};
+    static const char* kinds[] = {"set", "point", "points", "float", "int", "bool"};
     for (size_t i = 0; i < MD_COUNTOF(kinds); ++i) if (md_str_eq(s, md_str_from_cstr(kinds[i]))) return true;
     return false;
 }
@@ -279,7 +279,7 @@ static void declare_def(resolver_t* r, vial_node_id def, uint32_t parent) {
             if (kind_of(r, ann) != VIAL_N_NAME || !is_kind_name(a)) {
                 char ex[VIAL_EXCERPT_MAX + 4];
                 const md_str_t e = vial_excerpt(ex, sizeof(ex), a);
-                diag_fix(r, "E0312", ann, "", "`%.*s` is not a parameter kind; the kinds are set, body, point, points, float, int and bool",
+                diag_fix(r, "E0312", ann, "", "`%.*s` is not a parameter kind; the kinds are set, point, points, float, int and bool",
                     (int)e.len, e.ptr);
             }
         }
@@ -425,31 +425,6 @@ static md_str_t suggest(resolver_t* r, uint32_t scope, md_str_t word, bool funct
     return best.name;
 }
 
-// 10 nm/ps where the script binds ps: before compound units this divided by the variable, so neither reading is
-// taken without saying. The fix keeps the division; a string keeps the unit.
-static void check_divisors(resolver_t* r, vial_node_id unit, uint32_t scope) {
-    if (node(r, unit)->sub != 0) return;
-    const md_str_t u = text(r, unit);
-    size_t i = 0;
-    while (i < u.len && u.ptr[i] != '/') ++i;
-    while (i < u.len) {
-        size_t e = i + 1;
-        while (e < u.len && u.ptr[e] != '/') ++e;
-        const md_str_t name = {u.ptr + i + 1, e - i - 1};
-        uint32_t late;
-        if (lookup(r, scope, name, &late)) {
-            const vial_node_id q = r->n->parent[unit];
-            const md_str_t num = text(r, child(r, q, 0));
-            char fix[160];
-            snprintf(fix, sizeof(fix), "(%.*s %.*s)/%.*s", (int)num.len, num.ptr, (int)i, u.ptr, (int)(u.len - i - 1), u.ptr + i + 1);
-            diag_fix(r, "E0503", q, fix, "`%.*s` is a unit in `%.*s`, and a name here: %s divides by the name, %.*s '%.*s' "
-                "is the unit", (int)name.len, name.ptr, (int)u.len, u.ptr, fix, (int)num.len, num.ptr, (int)u.len, u.ptr);
-            return;
-        }
-        i = e;
-    }
-}
-
 static void report_unknown(resolver_t* r, vial_node_id at, uint32_t scope, uint32_t late) {
     const md_str_t name = text(r, at);
     if (vial_diag_at(r->diags, r->t->nodes[at].span.beg)) return;   // the parser said more, as E0701 for residue(1:4)
@@ -487,29 +462,17 @@ static void report_unknown(resolver_t* r, vial_node_id at, uint32_t scope, uint3
         return;
     }
     const vial_node_id p = r->n->parent[at];
-    if (p && kind_of(r, p) == VIAL_N_BINARY && child(r, p, 1) == at && vial_unit_divisor(name, NULL)) {
-        // 1.5 kJ / mol and 1.5 kJ/mol*K: a quantity, then a unit it was meant to carry
+    md_unit_t named;
+    if (p && kind_of(r, p) == VIAL_N_BINARY && child(r, p, 1) == at && (vial_unit_name(name, NULL) || vial_unit_string(name, &named))) {
+        // 1.5 kJ / K and 1.5 kJ * K: a quantity, then a unit it was meant to carry. A compound unit is a string.
         const vial_node_id q = child(r, p, 0);
         const uint32_t op = node(r, p)->sub;
         if (kind_of(r, q) == VIAL_N_QUANTITY && node(r, child(r, q, 1))->sub == 0 && (op == VIAL_OP_SLASH || op == VIAL_OP_STAR)) {
-            const md_str_t qs = text(r, q);
+            const md_str_t ns = text(r, child(r, q, 0)), ut = text(r, child(r, q, 1));
             char fix[160];
-            if (op == VIAL_OP_SLASH) {
-                snprintf(fix, sizeof(fix), "%.*s/%.*s", (int)qs.len, qs.ptr, (int)name.len, name.ptr);
-                diag_fix(r, "E0201", p, fix, "`%.*s` is a unit: write a compound unit without spaces, as %s",
-                    (int)name.len, name.ptr, fix);
-                return;
-            }
-            const md_str_t ut = text(r, child(r, q, 1));
-            if (memchr(ut.ptr, '/', ut.len)) {
-                // kJ/mol*K would read as kJ*K/mol; what is meant is a divisor
-                snprintf(fix, sizeof(fix), "%.*s/%.*s", (int)qs.len, qs.ptr, (int)name.len, name.ptr);
-            } else {
-                const md_str_t ns = text(r, child(r, q, 0));
-                snprintf(fix, sizeof(fix), "%.*s '%.*s*%.*s'", (int)ns.len, ns.ptr, (int)ut.len, ut.ptr, (int)name.len, name.ptr);
-            }
-            diag_fix(r, "E0201", p, fix, "`%.*s` is a unit: a unit after a number divides by others with /, and "
-                "anything else is a string, so %s", (int)name.len, name.ptr, fix);
+            snprintf(fix, sizeof(fix), "%.*s '%.*s%c%.*s'", (int)ns.len, ns.ptr, (int)ut.len, ut.ptr, op == VIAL_OP_SLASH ? '/' : '*', (int)name.len, name.ptr);
+            diag_fix(r, "E0201", p, fix, "`%.*s` is a unit, not a name: a unit after a number is one name, and a compound unit is a string, %s",
+                (int)name.len, name.ptr, fix);
             return;
         }
     }
@@ -617,7 +580,6 @@ static void resolve(resolver_t* r, vial_node_id id, uint32_t scope) {
         resolve_comp(r, id, scope);
         return;
     case VIAL_N_UNIT:
-        check_divisors(r, id, scope);
         return;
     case VIAL_N_UNSUPPORTED:
     case VIAL_N_ERROR:

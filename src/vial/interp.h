@@ -186,6 +186,10 @@ typedef struct vial_summary_t {
     float   period_beg, period_end;
 } vial_summary_t;
 
+// The length of the mean vector of directions below which they cancel and have no mean: 0 and 180 degrees do to the
+// rounding of their sines, and two opposite angles in 32 bits to that of the angles
+#define VIAL_CIRCLE_CANCELS 1.0e-6
+
 // Summarizes the n values of frame f into s
 void vial_summarize(const vial_summary_t* s, int64_t f, const float* row, uint32_t n);
 
@@ -237,6 +241,7 @@ const struct vial_accum_t* vial_interp_accum(const vial_interp_t* in, vial_ssa_t
 
 // The same, when it is a volume; NULL otherwise
 const struct vial_volume_t* vial_interp_volume(const vial_interp_t* in, vial_ssa_t v);
+struct vial_volume_t* vial_interp_volume_rw(vial_interp_t* in, vial_ssa_t v);
 
 // After vial_interp_run: the value of a per-frame value at frame f, or of a trajectory value (f ignored); NULL when it
 // was not computed or not kept

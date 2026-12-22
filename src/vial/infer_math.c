@@ -54,7 +54,7 @@ static bool unit_sqrt(md_unit_t u, md_unit_t* out) {
 
 static bool is_angle_unit(const T* t) {
     if (t->unit_kind != VIAL_UNIT_KNOWN) return t->unit_kind == VIAL_UNIT_OPEN;
-    if (md_unit_is_none(t->unit)) return true;      // a bare number is in radians, as in Python
+    if (md_unit_is_none(t->unit)) return true;      // no unit: degrees, as every angle of VIAL
     md_unit_base_t b = t->unit.base;
     const int8_t angle = b.dim.angle;
     b.dim.angle = 0;
@@ -200,7 +200,7 @@ static T call_reduce(infer_t* x, vial_node_id call, int red, const char* fname) 
         num_pos += c && vx_kind(x, c) != VIAL_N_KWARG;
     }
     if ((red == RED_MIN || red == RED_MAX) && num_pos == 2) {
-        static const param_t two[] = {{"a", VX_KIND_WHOLE, true}, {"b", VX_KIND_WHOLE, true}};
+        const vx_param_t* const two = vial_builtin_params(fname, 2);
         vial_node_id args[2];
         if (!vx_bind(x, call, fname, two, 2, args)) return err();
         const T a = type_of(x, args[0]), b = type_of(x, args[1]);
@@ -219,8 +219,8 @@ static T call_reduce(infer_t* x, vial_node_id call, int red, const char* fname) 
         join_stage(&t, &b);
         return t;
     }
-    static const param_t params[] = {{"a", VX_KIND_WHOLE, true}, {"axis", VX_KIND_WHOLE, false}, {"by", VX_KIND_WHOLE, false}};
-    static const param_t pparams[] = {{"a", VX_KIND_WHOLE, true}, {"q", VX_KIND_WHOLE, true}, {"axis", VX_KIND_WHOLE, false}, {"by", VX_KIND_WHOLE, false}};
+    const vx_param_t* const params = vial_builtin_params(fname, 3);
+    const vx_param_t* const pparams = vial_builtin_params("percentile", 4);
     vial_node_id args[4];
     if (red == RED_PERCENTILE) {
         // percentile(a, q, ...): q is a number from 0 to 100, known when compiling; then as the others
@@ -251,6 +251,13 @@ static T call_reduce(infer_t* x, vial_node_id call, int red, const char* fname) 
     if (!is_number(&a)) {
         vx_diag_fix(x, "E0313", args[0], NULL, "`%s` takes numbers or bools; this is %s", fname, tstr(&a));
         return err();
+    }
+    // One value per frame, reduced over nothing: the frame is only reduced when named, so this is the value itself
+    if (!args[1] && !args[2] && !x->frame && a.ndim == 0 && a.stage != VIAL_STAGE_STATIC && red != RED_ARGMIN && red != RED_ARGMAX) {
+        char ex[VIAL_EXCERPT_MAX + 4], fix[VIAL_EXCERPT_MAX + 64];
+        const md_str_t e = vial_excerpt(ex, sizeof(ex), vx_text(x, args[0]));
+        snprintf(fix, sizeof(fix), "%s(%.*s, axis='frame')", fname, (int)e.len, e.ptr);
+        vx_diag_fix(x, "W0410", call, fix, "`%s` of one value is the value itself: the frame is only reduced when named, %s", fname, fix);
     }
     T t;
     if (args[2]) {
@@ -339,7 +346,7 @@ static T call_reduce(infer_t* x, vial_node_id call, int red, const char* fname) 
 // ### MATH ###
 
 static T call_unary(infer_t* x, vial_node_id call, md_str_t name, const char* fname) {
-    static const param_t params[] = {{"x", VX_KIND_WHOLE, true}};
+    const vx_param_t* const params = vial_builtin_params(fname, 1);
     vial_node_id arg;
     if (!vx_bind(x, call, fname, params, 1, &arg)) return err();
     const T a = type_of(x, arg);
@@ -374,6 +381,20 @@ static T call_unary(infer_t* x, vial_node_id call, md_str_t name, const char* fn
             vx_diag_fix(x, "W0501", call, "unitless(...)", "`%s` takes an angle; this is %s", fname, tstr(&a));
             t.unit_kind = VIAL_UNIT_UNKNOWN;
             return t;
+        }
+        // A bare number is in degrees, as every angle of VIAL. A pure number that is not bare, pi or what is left where
+        // units cancel, q * r, is what mathematics and physics write in radians: it is read in degrees too, and said
+        if (a.unit_kind == VIAL_UNIT_KNOWN && md_unit_is_none(a.unit) && a.dtype != VIAL_DT_INT) {
+            const md_str_t e = vx_text(x, arg);
+            const bool atom = arg && (vx_kind(x, arg) == VIAL_N_NAME || vx_kind(x, arg) == VIAL_N_CALL);
+            const char* fix = "... * 1 rad";
+            char buf[96];
+            if (e.len <= 64 && md_str_find_char(e, '\n') == MD_STR_NPOS) {
+                snprintf(buf, sizeof(buf), atom ? "%.*s * 1 rad" : "(%.*s) * 1 rad", (int)e.len, e.ptr);
+                fix = buf;
+            }
+            vx_diag_fix(x, "W0504", arg, fix, "`%s` takes a number without a unit in degrees; for radians multiply it by 1 rad, "
+                "or by 1 deg to say that degrees are meant", fname);
         }
         no_unit(&t);
         return t;
@@ -433,7 +454,7 @@ static bool last_is(const T* t, uint32_t n) {
 
 static T call_math(infer_t* x, vial_node_id call, md_str_t name, const char* fname) {
     if (md_str_eq(name, MD_STR_LIT("clip"))) {
-        static const param_t p[] = {{"x", VX_KIND_WHOLE, true}, {"lo", VX_KIND_WHOLE, true}, {"hi", VX_KIND_WHOLE, true}};
+        const vx_param_t* const p = vial_builtin_params(fname, 3);
         vial_node_id a[3];
         if (!vx_bind(x, call, fname, p, 3, a) || !all_typed(x, a, 3) || !all_numbers(x, fname, a, 3)) return err();
         T t;
@@ -446,7 +467,7 @@ static T call_math(infer_t* x, vial_node_id call, md_str_t name, const char* fna
         return t;
     }
     if (md_str_eq(name, MD_STR_LIT("atan2"))) {
-        static const param_t p[] = {{"y", VX_KIND_WHOLE, true}, {"x", VX_KIND_WHOLE, true}};
+        const vx_param_t* const p = vial_builtin_params(fname, 2);
         vial_node_id a[2];
         if (!vx_bind(x, call, fname, p, 2, a) || !all_typed(x, a, 2) || !all_numbers(x, fname, a, 2)) return err();
         T t;
@@ -460,7 +481,7 @@ static T call_math(infer_t* x, vial_node_id call, md_str_t name, const char* fna
     }
     if (md_str_eq(name, MD_STR_LIT("dot")) || md_str_eq(name, MD_STR_LIT("cross"))) {
         const bool cross = md_str_eq(name, MD_STR_LIT("cross"));
-        static const param_t p[] = {{"u", VX_KIND_WHOLE, true}, {"v", VX_KIND_WHOLE, true}};
+        const vx_param_t* const p = vial_builtin_params(fname, 2);
         vial_node_id a[2];
         if (!vx_bind(x, call, fname, p, 2, a) || !all_typed(x, a, 2) || !all_numbers(x, fname, a, 2)) return err();
         const T u = type_of(x, a[0]), v = type_of(x, a[1]);
@@ -471,7 +492,7 @@ static T call_math(infer_t* x, vial_node_id call, md_str_t name, const char* fna
         }
         T t;
         if (!broadcast_all(x, call, a, 2, &t)) return err();
-        t.dtype = vx_promote(&u, &v);
+        t.dtype = VIAL_DT_FLOAT;    // of ints too, and of time(): linear algebra is in 32 bits
         if (!cross) t.ndim -= 1;
         // Units multiply
         if (u.unit_kind == VIAL_UNIT_UNKNOWN || v.unit_kind == VIAL_UNIT_UNKNOWN) t.unit_kind = VIAL_UNIT_UNKNOWN;
@@ -481,7 +502,7 @@ static T call_math(infer_t* x, vial_node_id call, md_str_t name, const char* fna
     }
     if (md_str_eq(name, MD_STR_LIT("norm")) || md_str_eq(name, MD_STR_LIT("normalize"))) {
         const bool normalize = md_str_eq(name, MD_STR_LIT("normalize"));
-        static const param_t p[] = {{"v", VX_KIND_WHOLE, true}, {"axis", VX_KIND_WHOLE, false}};
+        const vx_param_t* const p = vial_builtin_params(fname, normalize ? 1 : 2);
         vial_node_id a[2];
         if (!vx_bind(x, call, fname, p, normalize ? 1 : 2, a) || !all_typed(x, a, normalize ? 1 : 2) || !all_numbers(x, fname, a, 1)) return err();
         const T v = type_of(x, a[0]);
@@ -490,7 +511,7 @@ static T call_math(infer_t* x, vial_node_id call, md_str_t name, const char* fna
             return err();
         }
         T t = v;
-        if (!is_float(t.dtype)) t.dtype = VIAL_DT_FLOAT;
+        t.dtype = VIAL_DT_FLOAT;
         t.flags &= ~VIAL_TYPE_PERIODIC;
         if (normalize) { no_unit(&t); return t; }
         int64_t axis = -1;
@@ -512,7 +533,7 @@ static T call_math(infer_t* x, vial_node_id call, md_str_t name, const char* fna
         return t;
     }
     if (md_str_eq(name, MD_STR_LIT("where"))) {
-        static const param_t p[] = {{"c", VX_KIND_WHOLE, true}, {"a", VX_KIND_WHOLE, true}, {"b", VX_KIND_WHOLE, true}};
+        const vx_param_t* const p = vial_builtin_params(fname, 3);
         vial_node_id a[3];
         if (!vx_bind(x, call, fname, p, 3, a) || !all_typed(x, a, 3)) return err();
         const T c = type_of(x, a[0]), va = type_of(x, a[1]), vb = type_of(x, a[2]);
@@ -531,7 +552,7 @@ static T call_math(infer_t* x, vial_node_id call, md_str_t name, const char* fna
         return t;
     }
     if (md_str_eq(name, MD_STR_LIT("unitless")) || md_str_eq(name, MD_STR_LIT("float")) || md_str_eq(name, MD_STR_LIT("int"))) {
-        static const param_t p[] = {{"x", VX_KIND_WHOLE, true}};
+        const vx_param_t* const p = vial_builtin_params(fname, 1);
         vial_node_id a;
         if (!vx_bind(x, call, fname, p, 1, &a) || !all_typed(x, &a, 1) || !all_numbers(x, fname, &a, 1)) return err();
         T t = type_of(x, a);
@@ -603,7 +624,7 @@ static bool elements(const T* t, uint64_t* n) {
 
 static T call_build(infer_t* x, vial_node_id call, md_str_t name, const char* fname) {
     if (md_str_eq(name, MD_STR_LIT("shape"))) {
-        static const param_t p[] = {{"a", VX_KIND_WHOLE, true}};
+        const vx_param_t* const p = vial_builtin_params(fname, 1);
         vial_node_id a;
         if (!vx_bind(x, call, fname, p, 1, &a) || !all_typed(x, &a, 1)) return err();
         const T at = type_of(x, a);
@@ -622,8 +643,8 @@ static T call_build(infer_t* x, vial_node_id call, md_str_t name, const char* fn
     }
     if (md_str_eq(name, MD_STR_LIT("zeros")) || md_str_eq(name, MD_STR_LIT("ones")) || md_str_eq(name, MD_STR_LIT("full"))) {
         const bool full = md_str_eq(name, MD_STR_LIT("full"));
-        static const param_t pz[] = {{"shape", VX_KIND_WHOLE, true}, {"unit", VX_KIND_WHOLE, false}};
-        static const param_t pf[] = {{"shape", VX_KIND_WHOLE, true}, {"value", VX_KIND_WHOLE, true}, {"unit", VX_KIND_WHOLE, false}};
+        const vx_param_t* const pz = vial_builtin_params("zeros", 2);
+        const vx_param_t* const pf = vial_builtin_params("full", 3);
         vial_node_id a[3] = {0};
         if (!vx_bind(x, call, fname, full ? pf : pz, full ? 3 : 2, a) || !all_typed(x, a, full ? 3 : 2)) return err();
         T t = vial_type_scalar(VIAL_DT_FLOAT);
@@ -652,7 +673,7 @@ static T call_build(infer_t* x, vial_node_id call, md_str_t name, const char* fn
         return t;
     }
     if (md_str_eq(name, MD_STR_LIT("zeros_like")) || md_str_eq(name, MD_STR_LIT("ones_like"))) {
-        static const param_t p[] = {{"x", VX_KIND_WHOLE, true}};
+        const vx_param_t* const p = vial_builtin_params(fname, 1);
         vial_node_id a;
         if (!vx_bind(x, call, fname, p, 1, &a) || !all_typed(x, &a, 1) || !all_numbers(x, fname, &a, 1)) return err();
         T t = type_of(x, a);
@@ -661,8 +682,8 @@ static T call_build(infer_t* x, vial_node_id call, md_str_t name, const char* fn
     }
     if (md_str_eq(name, MD_STR_LIT("linspace")) || md_str_eq(name, MD_STR_LIT("arange"))) {
         const bool lin = md_str_eq(name, MD_STR_LIT("linspace"));
-        static const param_t pl[] = {{"lo", VX_KIND_WHOLE, true}, {"hi", VX_KIND_WHOLE, true}, {"n", VX_KIND_WHOLE, true}};
-        static const param_t pa[] = {{"lo", VX_KIND_WHOLE, true}, {"hi", VX_KIND_WHOLE, true}, {"step", VX_KIND_WHOLE, false}};
+        const vx_param_t* const pl = vial_builtin_params("linspace", 3);
+        const vx_param_t* const pa = vial_builtin_params("arange", 3);
         vial_node_id a[3];
         if (!vx_bind(x, call, fname, lin ? pl : pa, 3, a) || !all_typed(x, a, 3) || !all_numbers(x, fname, a, 3)) return err();
         const T lo = type_of(x, a[0]), hi = type_of(x, a[1]);
@@ -692,7 +713,7 @@ static T call_build(infer_t* x, vial_node_id call, md_str_t name, const char* fn
         return t;
     }
     if (md_str_eq(name, MD_STR_LIT("eye"))) {
-        static const param_t p[] = {{"n", VX_KIND_WHOLE, true}};
+        const vx_param_t* const p = vial_builtin_params(fname, 1);
         vial_node_id a;
         if (!vx_bind(x, call, fname, p, 1, &a) || !all_typed(x, &a, 1)) return err();
         const vial_value_t v = value(x, a);
@@ -706,7 +727,7 @@ static T call_build(infer_t* x, vial_node_id call, md_str_t name, const char* fn
         return t;
     }
     if (md_str_eq(name, MD_STR_LIT("reshape"))) {
-        static const param_t p[] = {{"a", VX_KIND_WHOLE, true}, {"shape", VX_KIND_WHOLE, true}};
+        const vx_param_t* const p = vial_builtin_params(fname, 2);
         vial_node_id a[2];
         if (!vx_bind(x, call, fname, p, 2, a) || !all_typed(x, a, 2)) return err();
         const T src = type_of(x, a[0]);
@@ -740,7 +761,7 @@ static T call_build(infer_t* x, vial_node_id call, md_str_t name, const char* fn
         return t;
     }
     if (md_str_eq(name, MD_STR_LIT("flatten"))) {
-        static const param_t p[] = {{"a", VX_KIND_WHOLE, true}};
+        const vx_param_t* const p = vial_builtin_params(fname, 1);
         vial_node_id a;
         if (!vx_bind(x, call, fname, p, 1, &a) || !all_typed(x, &a, 1)) return err();
         const T src = type_of(x, a);
@@ -753,7 +774,7 @@ static T call_build(infer_t* x, vial_node_id call, md_str_t name, const char* fn
     }
     if (md_str_eq(name, MD_STR_LIT("cumsum")) || md_str_eq(name, MD_STR_LIT("sort")) || md_str_eq(name, MD_STR_LIT("argsort"))) {
         // Along one axis, keeping the shape: cumsum's default is the first, as diff's; sort's the last, as NumPy's
-        static const param_t p[] = {{"a", VX_KIND_WHOLE, true}, {"axis", VX_KIND_WHOLE, false}};
+        const vx_param_t* const p = vial_builtin_params(fname, 2);
         vial_node_id a[2];
         if (!vx_bind(x, call, fname, p, 2, a) || !all_typed(x, a, 2) || !all_numbers(x, fname, a, 1)) return err();
         const T src = type_of(x, a[0]);
@@ -787,7 +808,7 @@ static T call_build(infer_t* x, vial_node_id call, md_str_t name, const char* fn
         return t;
     }
     if (md_str_eq(name, MD_STR_LIT("diff"))) {
-        static const param_t p[] = {{"a", VX_KIND_WHOLE, true}, {"axis", VX_KIND_WHOLE, false}};
+        const vx_param_t* const p = vial_builtin_params(fname, 2);
         vial_node_id a[2];
         if (!vx_bind(x, call, fname, p, 2, a) || !all_typed(x, a, 2) || !all_numbers(x, fname, a, 1)) return err();
         const T src = type_of(x, a[0]);
@@ -954,7 +975,7 @@ static bool square(infer_t* x, vial_node_id at, const char* fname, const T* m) {
 
 static T call_linalg(infer_t* x, vial_node_id call, md_str_t name, const char* fname) {
     if (md_str_eq(name, MD_STR_LIT("covariance"))) {
-        static const param_t p[] = {{"x", VX_KIND_WHOLE, true}, {"axis", VX_KIND_WHOLE, false}};
+        const vx_param_t* const p = vial_builtin_params(fname, 2);
         vial_node_id a[2];
         if (!vx_bind(x, call, fname, p, 2, a) || !all_typed(x, a, 2) || !all_numbers(x, fname, a, 1)) return err();
         const T v = type_of(x, a[0]);
@@ -983,13 +1004,13 @@ static T call_linalg(infer_t* x, vial_node_id call, md_str_t name, const char* f
         return t;
     }
     if (md_str_eq(name, MD_STR_LIT("eigh")) || md_str_eq(name, MD_STR_LIT("trace")) || md_str_eq(name, MD_STR_LIT("det")) || md_str_eq(name, MD_STR_LIT("inv"))) {
-        static const param_t p[] = {{"m", VX_KIND_WHOLE, true}};
+        const vx_param_t* const p = vial_builtin_params(fname, 1);
         vial_node_id a;
         if (!vx_bind(x, call, fname, p, 1, &a) || !all_typed(x, &a, 1) || !all_numbers(x, fname, &a, 1)) return err();
         const T m = type_of(x, a);
         if (!square(x, call, fname, &m)) return err();
         T t = m;
-        if (!is_float(t.dtype)) t.dtype = VIAL_DT_FLOAT;
+        t.dtype = VIAL_DT_FLOAT;
         t.flags &= ~VIAL_TYPE_PERIODIC;
         if (md_str_eq(name, MD_STR_LIT("trace"))) { t.ndim -= 2; return t; }
         if (md_str_eq(name, MD_STR_LIT("det"))) {
@@ -1016,13 +1037,13 @@ static T call_linalg(infer_t* x, vial_node_id call, md_str_t name, const char* f
         return r;
     }
     if (md_str_eq(name, MD_STR_LIT("solve"))) {
-        static const param_t p[] = {{"m", VX_KIND_WHOLE, true}, {"b", VX_KIND_WHOLE, true}};
+        const vx_param_t* const p = vial_builtin_params(fname, 2);
         vial_node_id a[2];
         if (!vx_bind(x, call, fname, p, 2, a) || !all_typed(x, a, 2) || !all_numbers(x, fname, a, 2)) return err();
         const T m = type_of(x, a[0]), b = type_of(x, a[1]);
         if (!square(x, call, fname, &m)) return err();
         T t = b;
-        if (!is_float(t.dtype)) t.dtype = VIAL_DT_FLOAT;
+        t.dtype = VIAL_DT_FLOAT;
         if (has_unit(&m) || has_unit(&b)) {
             set_unit(&t, md_unit_div(b.unit_kind == VIAL_UNIT_KNOWN ? b.unit : md_unit_none(), m.unit_kind == VIAL_UNIT_KNOWN ? m.unit : md_unit_none()));
         }
@@ -1036,7 +1057,7 @@ static T call_linalg(infer_t* x, vial_node_id call, md_str_t name, const char* f
 
 static T call_missing(infer_t* x, vial_node_id call, md_str_t name, const char* fname) {
     if (md_str_eq(name, MD_STR_LIT("missing_where"))) {
-        static const param_t p[] = {{"c", VX_KIND_WHOLE, true}, {"x", VX_KIND_WHOLE, true}};
+        const vx_param_t* const p = vial_builtin_params(fname, 2);
         vial_node_id a[2];
         if (!vx_bind(x, call, fname, p, 2, a) || !all_typed(x, a, 2)) return err();
         const T c = type_of(x, a[0]), v = type_of(x, a[1]);
@@ -1049,7 +1070,7 @@ static T call_missing(infer_t* x, vial_node_id call, md_str_t name, const char* 
         return t;
     }
     if (md_str_eq(name, MD_STR_LIT("valid"))) {
-        static const param_t p[] = {{"x", VX_KIND_WHOLE, true}};
+        const vx_param_t* const p = vial_builtin_params(fname, 1);
         vial_node_id a;
         if (!vx_bind(x, call, fname, p, 1, &a) || !all_typed(x, &a, 1)) return err();
         T t = type_of(x, a);
@@ -1059,7 +1080,7 @@ static T call_missing(infer_t* x, vial_node_id call, md_str_t name, const char* 
         return t;
     }
     if (md_str_eq(name, MD_STR_LIT("filled"))) {
-        static const param_t p[] = {{"x", VX_KIND_WHOLE, true}, {"v", VX_KIND_WHOLE, true}};
+        const vx_param_t* const p = vial_builtin_params(fname, 2);
         vial_node_id a[2];
         if (!vx_bind(x, call, fname, p, 2, a) || !all_typed(x, a, 2)) return err();
         const T v = type_of(x, a[0]), f = type_of(x, a[1]);
@@ -1084,7 +1105,7 @@ static bool matches_by(const vial_sys_t* s, uint8_t level, uint32_t ua, uint32_t
 }
 
 static T call_common(infer_t* x, vial_node_id call) {
-    static const param_t p[] = {{"a", VX_KIND_WHOLE, true}, {"b", VX_KIND_WHOLE, true}, {"match", VX_KIND_WHOLE, false}};
+    const vx_param_t* const p = vial_builtin_params("common", 3);
     vial_node_id a[3];
     if (!vx_bind(x, call, "common", p, 3, a) || !all_typed(x, a, 3)) return err();
     const T ta = type_of(x, a[0]), tb = type_of(x, a[1]);

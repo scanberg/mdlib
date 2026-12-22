@@ -478,7 +478,7 @@ typedef enum md_gto_gpu_density_algo_t {
 // gemm_main: D and |D| times the AO channels, 64 x 256 tiles) on the core, staged, with a strided column map, |A|
 // column slots and full chunks unrolled (gemm_main's inner loop, beside it: MD_TOPO_GTO_GEMM=own). r12: the topology
 // GEMM's own loop retired (RTX 3080: the core's 115 registers to its 127, the GEMM's time the same or 5% less, the
-// critical points and edges bit for bit the same on every dataset of md_topo_gto_bench). r13: D only from a dmat's tiles
+// critical points and edges bit for bit the same on every dataset of md_benchmark topo). r13: D only from a dmat's tiles
 // (the packed triangle and the branch between the two gone from gto_d).
 #define MD_GTO_GPU_GEMM_CORE_REVISION "gemm-core r13 (a template: density, orbitals, ELF/LOL, dmat tiles on float chunks; the isosurface tiled, wide and D-form GEMMs staged, on float4 chunks read as float4s and written by float4 and component; the topology sweep's D and |D| GEMM staged, strided columns; D_b gather r2: the flat triangle; D from tiles only)"
 

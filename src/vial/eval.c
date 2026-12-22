@@ -10,6 +10,8 @@
 #include <md_run.h>
 #include <md_attributes.h>
 #include <md_edr.h>
+#include <md_element.h>
+#include <md_point_cloud.h>
 #include <core/md_allocator.h>
 #include <core/md_arena_allocator.h>
 #include <core/md_array.h>
@@ -498,7 +500,50 @@ static vial_summary_t* summary_attrs(md_vial_eval_t* e, md_str_t name, const via
 
 // What places a volume and reads it: <path>/origin and /basis, Å, in the volume's frame; /bulk, in the volume's unit;
 // /samples
-static void publish_volume(md_vial_eval_t* e, md_str_t name, const vial_volume_t* vol, md_unit_t unit) {
+// One array of a volume's points, <path>/points/<leaf>, copied in; nothing for none
+static void publish_points_array(md_vial_eval_t* e, md_str_t name, const char* leaf, md_attribute_type_t type, uint32_t rank,
+                                 const uint32_t* shape, const void* data, size_t bytes, md_unit_t unit) {
+    for (uint32_t r = 0; r < rank; ++r) if (!shape[r]) return;
+    char path[192];
+    snprintf(path, sizeof(path), "script/%.*s/points/%s", (int)name.len, name.ptr, leaf);
+    md_attribute_desc_t d = {.path = md_str_from_cstr(path), .unit = unit, .data = data, .byte_size = bytes,
+                             .format = {.type = type, .components = 1, .rank = rank}};
+    for (uint32_t r = 0; r < rank; ++r) d.format.shape[r] = shape[r];
+    md_attributes_replace(&e->attributes, &d);
+}
+
+// The points a volume was made from, as md_point_cloud_from_attributes reads them (md_point_cloud.h)
+static void publish_points(md_vial_eval_t* e, md_str_t name, const vial_volume_t* vol, md_unit_t unit) {
+    const md_point_cloud_t* pc = vial_volume_cloud(vol);
+    if (!pc) return;
+    md_unit_t length, none = md_unit_none();
+    vial_unit_name(MD_STR_LIT("angstrom"), &length);
+    const uint32_t nf = (uint32_t)pc->num_frames;
+    const uint64_t np = pc->offsets[nf];
+    const uint32_t s1 = 1, s3 = 3, s4 = 4, s33[2] = {3, 3}, snf1 = nf + 1, snp = (uint32_t)np, snf33[3] = {nf, 3, 3}, sg = pc->num_groups;
+    const uint8_t periodic = pc->box.periodic;
+    publish_points_array(e, name, "codes", MD_ATTRIBUTE_TYPE_U32, 1, &snp, pc->codes, np * sizeof(uint32_t), none);
+    publish_points_array(e, name, "offsets", MD_ATTRIBUTE_TYPE_U64, 1, &snf1, pc->offsets, (nf + 1) * sizeof(uint64_t), none);
+    publish_points_array(e, name, "bits", MD_ATTRIBUTE_TYPE_U32, 1, &s4, pc->box.bits, sizeof(pc->box.bits), none);
+    publish_points_array(e, name, "origin", MD_ATTRIBUTE_TYPE_F64, 1, &s3, pc->box.origin, sizeof(pc->box.origin), length);
+    publish_points_array(e, name, "axes", MD_ATTRIBUTE_TYPE_F64, 2, s33, pc->box.axes, sizeof(pc->box.axes), length);
+    publish_points_array(e, name, "pad", MD_ATTRIBUTE_TYPE_F64, 1, &s3, pc->box.pad, sizeof(pc->box.pad), none);
+    publish_points_array(e, name, "periodic", MD_ATTRIBUTE_TYPE_U8, 1, &s1, &periodic, 1, none);
+    publish_points_array(e, name, "dims", MD_ATTRIBUTE_TYPE_U32, 1, &s3, pc->dims, sizeof(pc->dims), none);
+    publish_points_array(e, name, "sigma", MD_ATTRIBUTE_TYPE_F64, 1, &s1, &pc->sigma, sizeof(double), length);
+    publish_points_array(e, name, "added", MD_ATTRIBUTE_TYPE_U32, 1, &nf, pc->added, nf * sizeof(uint32_t), none);
+    publish_points_array(e, name, "bulk", MD_ATTRIBUTE_TYPE_F64, 1, &nf, pc->bulk, nf * sizeof(double), unit);
+    if (pc->cells) publish_points_array(e, name, "cells", MD_ATTRIBUTE_TYPE_F64, 3, snf33, pc->cells, (size_t)nf * 9 * sizeof(double), length);
+    if (pc->weights) publish_points_array(e, name, "weights", MD_ATTRIBUTE_TYPE_F32, 1, &snp, pc->weights, np * sizeof(float), none);
+    publish_points_array(e, name, "group_weights", MD_ATTRIBUTE_TYPE_F64, 1, &sg, pc->group_weights, sg * sizeof(double), none);
+    publish_points_array(e, name, "group_sigmas", MD_ATTRIBUTE_TYPE_F64, 1, &sg, pc->group_sigmas, sg * sizeof(double), length);
+    md_str_t groups[MD_POINT_CLOUD_MAX_GROUPS];
+    for (uint32_t g = 0; g < sg; ++g) groups[g] = vol->group_of ? md_atomic_number_symbol(vol->group_z[g]) : MD_STR_LIT("");
+    publish_points_array(e, name, "groups", MD_ATTRIBUTE_TYPE_STR, 1, &sg, groups, sg * sizeof(md_str_t), none);
+}
+
+// Where a volume's voxels are, and what made it: <path>/origin, /basis, /bulk and /samples
+static void publish_volume(md_vial_eval_t* e, md_str_t name, const md_point_cloud_grid_t* g, md_unit_t unit) {
     md_unit_t length;
     vial_unit_name(MD_STR_LIT("angstrom"), &length);
     const struct { const char* leaf; uint32_t rank, shape0, shape1; md_unit_t unit; } a[4] = {
@@ -513,10 +558,10 @@ static void publish_volume(md_vial_eval_t* e, md_str_t name, const vial_volume_t
         double* dst = id ? md_attributes_data(&e->attributes, id, attr_type(VIAL_DT_FLOAT64)) : NULL;
         if (!dst) continue;
         switch (i) {
-        case 0: for (int q = 0; q < 3; ++q) dst[q] = vol->origin[q]; break;
-        case 1: for (int q = 0; q < 3; ++q) for (int c = 0; c < 3; ++c) dst[3 * q + c] = vol->basis[q][c]; break;
-        case 2: dst[0] = vial_volume_bulk(vol); break;
-        case 3: dst[0] = (double)vol->added; break;
+        case 0: for (int q = 0; q < 3; ++q) dst[q] = g->origin[q]; break;
+        case 1: for (int q = 0; q < 3; ++q) for (int c = 0; c < 3; ++c) dst[3 * q + c] = g->basis[q][c]; break;
+        case 2: dst[0] = g->bulk; break;
+        case 3: dst[0] = (double)g->added; break;
         }
     }
 }
@@ -532,8 +577,19 @@ static void publish(md_vial_eval_t* e) {
         if (o->hidden) continue;
         const vial_type_t* t = &ir->values[o->value].type;
         const md_attribute_type_t at = attr_type(t->dtype);
+        // A point cloud is published as its points; a volume made of one as a grid, placed
         const vial_volume_t* vol = vial_interp_volume(&e->in, o->value);
-        if (at == MD_ATTRIBUTE_TYPE_NONE || (t->ndim > 2 && !vol)) continue;
+        if (vol) {
+            const md_unit_t u = t->unit_kind == VIAL_UNIT_KNOWN ? t->unit : md_unit_none();
+            publish_points(e, o->name, vol, u);   // bulk: a density, as the volume is
+            continue;
+        }
+        const uint32_t vop = ir->values[o->value].op;
+        const md_point_cloud_t* vpc = NULL;
+        md_point_cloud_volume_desc_t vdesc;
+        md_point_cloud_grid_t vgrid;
+        const bool made = vop != VIAL_IR_NO_OP && vial_volume_op(&e->in, vop, &vpc, &vdesc) && md_point_cloud_grid(&vgrid, vpc, &vdesc);
+        if (at == MD_ATTRIBUTE_TYPE_NONE || (t->ndim > 2 && !made)) continue;
         if (eval_pairs_of(e, o->name)) continue;                          // kept as the frames each entry is true in
         const uint32_t op = ir->values[o->value].op;
         const bool per_frame = op != VIAL_IR_NO_OP && e->in.op_class && e->in.op_class[op] == VIAL_OP_PER_FRAME;
@@ -577,7 +633,7 @@ static void publish(md_vial_eval_t* e) {
             const vial_summary_t* sm = summary_attrs(e, o->name, t, (uint32_t)inner);
             for (int64_t f = 0; sm && f < nf; ++f) vial_summarize(sm, f, (const float*)dst + (size_t)f * inner, (uint32_t)inner);
         }
-        if (vol) publish_volume(e, o->name, vol, desc.unit);
+        if (made) publish_volume(e, o->name, &vgrid, desc.unit);
     }
 }
 
@@ -814,6 +870,11 @@ bool md_vial_eval_run(md_vial_eval_t* e) {
     if (!e->in.interrupted) {
         publish(e);
         publish_ranges(e);
+        // The points published are the only copy kept: a volume over other frames is made from them
+        for (size_t k = 0; k < md_array_size(e->ir->outputs); ++k) {
+            vial_volume_t* vol = vial_interp_volume_rw(&e->in, e->ir->outputs[k].value);
+            if (vol) vial_volume_drop_points(vol);
+        }
         md_atomic_fetch_add64(&e->done, 1);
     }
     return ok && !e->in.interrupted;
@@ -883,6 +944,15 @@ size_t md_vial_eval_aggregate(const md_vial_eval_t* e, md_str_t name, const uint
         if (!out || cap < nv) return nv;
         // An rdf whose counts are kept per frame is summed from them, and nothing is read again
         if (vial_rdf_over(vial_accum_rdf(acc), frames, out)) return nv;
+        // A volume is made from its points, published
+        if (vial_accum_volume(acc)) {
+            char prefix[192];
+            snprintf(prefix, sizeof(prefix), "script/%.*s", (int)name.len, name.ptr);
+            md_point_cloud_t pc;
+            if (md_point_cloud_from_attributes(&pc, &e->attributes, prefix)) {
+                return md_point_cloud_volume(out, cap, NULL, &pc, &(md_point_cloud_volume_desc_t){.frames = frames}) == nv ? nv : 0;
+            }
+        }
         md_allocator_i* arena = md_arena_allocator_create(md_get_heap_allocator(), MD_MEGABYTES(1));
         hover_frames_t h = {.sys = e->sys, .run = e->run, .times = e->times, .num_frames = e->num_frames, .alloc = arena, .state = {.alloc = arena}};
         md_system_state_init(&h.state, e->sys->atom.count);
@@ -1784,8 +1854,8 @@ static bool named_set_of(md_vial_named_set_t* ns, md_str_t name, const vial_val_
     const uint32_t total = s->offset[count];
     memset(ns, 0, sizeof(*ns));
     ns->name = name;
-    ns->atoms = s->idx + s->offset[0];
     ns->num_atoms = total - s->offset[0];
+    ns->atoms = ns->num_atoms ? s->idx + s->offset[0] : NULL;     // empty sets have no idx
     if (copy) {
         uint32_t* at = md_alloc(arena, (ns->num_atoms ? ns->num_atoms : 1) * sizeof(uint32_t));
         if (ns->num_atoms) memcpy(at, ns->atoms, ns->num_atoms * sizeof(uint32_t));

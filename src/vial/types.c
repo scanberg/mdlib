@@ -62,7 +62,8 @@ static void putf(out_t* o, const char* fmt, ...) {
 
 size_t vial_unit_print(char* buf, size_t cap, md_unit_t unit) {
     char raw[128];
-    const size_t n = md_unit_print(raw, sizeof(raw), unit);
+    size_t n = vial_unit_force_text(unit, raw, sizeof(raw));
+    if (!n) n = md_unit_print(raw, sizeof(raw), unit);
     out_t o = {buf, cap, 0};
     if (cap) buf[0] = '\0';
     // ⁰ to ⁹ as UTF-8 bytes, which every compiler keeps as they are
@@ -98,7 +99,7 @@ static void print_type(out_t* o, const vial_type_t* t) {
         puts_(o, ")");
         return;
     }
-    puts_(o, dtype_name((vial_dtype_t)t->dtype));
+    puts_(o, (t->flags & VIAL_TYPE_POINT_CLOUD) ? "point_cloud" : dtype_name((vial_dtype_t)t->dtype));
     for (uint8_t i = 0; i < t->ndim; ++i) print_extent(o, &t->dims[i]);
     const bool has_unit = t->dtype == VIAL_DT_FLOAT || t->dtype == VIAL_DT_FLOAT64 || t->dtype == VIAL_DT_INT;
     if (has_unit) {

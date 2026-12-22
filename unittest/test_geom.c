@@ -38,75 +38,56 @@ static void unpack_xyz(float* x, float* y, float* z, const md_float3_t* src, siz
     }
 }
 
+// Against another implementation (Theobald's, rmsd.h), which weighs every atom the same, so ours is given equal weights
 UTEST(geom, rmsd) {
     reference_systems_t refsys;
     reference_systems_load(&refsys);
     md_allocator_i* alloc = refsys.alloc;
     md_system_t* mol = &refsys.mol_ala;
-    ASSERT_TRUE(mol);
 
+    md_temp_scope_t temp = md_temp_begin_avoid(alloc);
     const size_t N = mol->atom.count;
     const size_t cap = MD_ALIGN_TO(N, 16);
-    md_float3_t* xyz[2] = {
-        md_alloc(alloc, cap * sizeof(md_float3_t)),
-        md_alloc(alloc, cap * sizeof(md_float3_t)),
-    };
-    double* xyz0 = md_alloc(alloc, N * 3 * sizeof(double));
-    double* xyz1 = md_alloc(alloc, N * 3 * sizeof(double));
+    float* w = md_temp_alloc_array(temp, float, N);
+    for (size_t i = 0; i < N; ++i) w[i] = 1.0f;
 
-    float* w = md_alloc(alloc, sizeof(float) * N);
-	md_atom_extract_masses(w, 0, mol->atom.count, &mol->atom);
-
-    {
-        const md_str_t paths[] = { MD_STR_INIT("atom/position") };
-        md_system_extract_t* ex = md_system_extract_begin(mol, MD_STR_LIT("run/ala"), paths, 1, md_get_heap_allocator());
-        ASSERT_TRUE(ex != NULL);
-        ASSERT_TRUE(md_system_extract_frame(ex, 0, &(md_system_state_t){ .xyz = xyz[0] }));
-        ASSERT_TRUE(md_system_extract_frame(ex, 1, &(md_system_state_t){ .xyz = xyz[1] }));
-        md_system_extract_end(ex);
+    md_float3_t* xyz[2];
+    md_float4_t* xyzw[2];
+    double*      ref[2];
+    for (int s = 0; s < 2; ++s) {
+        xyz[s]  = md_temp_alloc_array(temp, md_float3_t, cap);
+        xyzw[s] = md_temp_alloc_array(temp, md_float4_t, N);
+        ref[s]  = md_temp_alloc_array(temp, double, 3 * N);
     }
 
-    for (size_t i = 0; i < N; ++i) {
-        xyz0[i * 3 + 0] = xyz[0][i].x;
-        xyz0[i * 3 + 1] = xyz[0][i].y;
-        xyz0[i * 3 + 2] = xyz[0][i].z;
+    const md_str_t paths[] = { MD_STR_INIT("atom/position") };
+    md_system_extract_t* ex = md_system_extract_begin(mol, MD_STR_LIT("run/ala"), paths, 1, md_get_heap_allocator());
+    ASSERT_TRUE(ex != NULL);
 
-        xyz1[i * 3 + 0] = xyz[1][i].x;
-        xyz1[i * 3 + 1] = xyz[1][i].y;
-        xyz1[i * 3 + 2] = xyz[1][i].z;
+    // Of the first frame, to one close to it and to ones where the peptide has another shape
+    double max_rmsd = 0.0;
+    for (int64_t frame = 1; frame < 38; frame += 9) {
+        ASSERT_TRUE(md_system_extract_frame(ex, 0,     &(md_system_state_t){ .xyz = xyz[0] }));
+        ASSERT_TRUE(md_system_extract_frame(ex, frame, &(md_system_state_t){ .xyz = xyz[1] }));
+        md_float3_t com[2];
+        for (int s = 0; s < 2; ++s) {
+            for (size_t i = 0; i < N; ++i) {
+                xyzw[s][i] = md_float4_from_float3(xyz[s][i], w[i]);
+                for (int k = 0; k < 3; ++k) ref[s][3 * i + k] = xyz[s][i].elem[k];
+            }
+            com[s] = md_geom_com((const float*)xyz[s], 0, w, 0, 0, N, 0);
+        }
+        double ref_rmsd;    // Moves the coordinates it is given
+        fast_rmsd((double(*)[3])ref[0], (double(*)[3])ref[1], (int)N, &ref_rmsd);
+
+        const md_float4_t* const cxyzw[2] = { xyzw[0], xyzw[1] };
+        EXPECT_NEAR(ref_rmsd, md_geom_rmsd(cxyzw, 0, N, com), 1.0e-5);
+        max_rmsd = MD_MAX(max_rmsd, ref_rmsd);
     }
+    EXPECT_GT(max_rmsd, 1.0);
 
-    // Reference
-    double ref_rmsd;
-    fast_rmsd((double(*)[3])xyz0, (double(*)[3])xyz1, (int)N, &ref_rmsd);
-
-    // Our implementation
-    md_float4_t* xyzw[2] = {
-        md_alloc(alloc, N * sizeof(md_float4_t)),
-        md_alloc(alloc, N * sizeof(md_float4_t)),
-    };
-    for (size_t i = 0; i < N; ++i) {
-        xyzw[0][i] = md_float4_from_float3(xyz[0][i], w[i]);
-        xyzw[1][i] = md_float4_from_float3(xyz[1][i], w[i]);
-    }
-    const md_float4_t* const cxyzw[2] = { xyzw[0], xyzw[1] };
-
-    md_float3_t com[2] = {
-        md_geom_com((const float*)xyz[0], 0, w, 0, 0, N, 0),
-        md_geom_com((const float*)xyz[1], 0, w, 0, 0, N, 0),
-    };
-    double rmsd = md_geom_rmsd(cxyzw, 0, N, com);
-
-    EXPECT_LE(fabs(ref_rmsd - rmsd), 0.1);
-
-    md_free(alloc, xyzw[0], N * sizeof(md_float4_t));
-    md_free(alloc, xyzw[1], N * sizeof(md_float4_t));
-
-    md_free(alloc, xyz[0], cap * sizeof(md_float3_t));
-    md_free(alloc, xyz[1], cap * sizeof(md_float3_t));
-    md_free(alloc, xyz0, N * 3 * sizeof(double));
-    md_free(alloc, xyz1, N * 3 * sizeof(double));
-    md_free(alloc, w, N * sizeof(float));
+    md_system_extract_end(ex);
+    md_temp_end(temp);
     reference_systems_free(&refsys);
 }
 

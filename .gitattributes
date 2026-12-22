@@ -1,3 +1,7 @@
 # Golden outputs and inputs compared byte for byte, spans and all: kept as committed, with LF line endings, on every
 # platform (a Windows checkout would otherwise make them CRLF)
 unittest/vial_golden/** text eol=lf
+# Compared with the generated index of functions, markers and all, and with each other (vial_spec.index_matches,
+# vial_spec.prelude_matches)
+docs/vial_reference.md text eol=lf
+src/vial/prelude.vial text eol=lf

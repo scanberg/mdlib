@@ -372,37 +372,43 @@ UTEST(lammps, run_triclinic) {
     md_vm_arena_destroy(arena);
 }
 
-UTEST(lammps, comprehensive_data_validation) {
-    md_allocator_i* alloc = md_get_heap_allocator();
-    
-    // Test both cubic and triclinic data files comprehensively
-    md_str_t paths[] = {
-        MD_STR_INIT(MD_UNITTEST_DATA_DIR "/Water_Ethane_Cubic_Init.data"),
-        MD_STR_INIT(MD_UNITTEST_DATA_DIR "/Water_Ethane_Triclinic_Init.data")
+// Every atom of the system against its line in the file, read here by the C library: "id mol type q x y z nx ny nz"
+UTEST(lammps, atoms_are_the_files) {
+    static const char* const paths[] = {
+        MD_UNITTEST_DATA_DIR "/Water_Ethane_Cubic_Init.data",
+        MD_UNITTEST_DATA_DIR "/Water_Ethane_Triclinic_Init.data",
     };
-    
-    const char** atom_formats = md_lammps_atom_format_strings();
-    const char* atom_format = atom_formats[MD_LAMMPS_ATOM_FORMAT_FULL];
-    
+    static const size_t num_atoms[] = {7800, 7722};
+    static const md_atomic_number_t type_elements[] = {MD_Z_H, MD_Z_C, MD_Z_O, MD_Z_H};     // By the masses of the types
+
     for (int p = 0; p < 2; ++p) {
+        md_allocator_i* alloc = md_vm_arena_create(MD_GIGABYTES(1));
         md_system_t sys = { .alloc = alloc };
-        md_system_state_t sys_state = { .alloc = alloc };
-        ASSERT_TRUE(md_lammps_system_init_from_file(&sys, &sys_state, paths[p], &(md_load_desc_t){ .format = md_str_from_cstr(atom_format) }));
-        
-        EXPECT_GT(sys.atom.count, 0);
-        
-        // Validate coordinates are finite for a sample of atoms
-        for (int64_t i = 0; i < MD_MIN(MAX_VALIDATION_SAMPLES, sys.atom.count); ++i) {
-            EXPECT_FALSE(isnan(sys_state.xyz[i].x));
-            EXPECT_FALSE(isnan(sys_state.xyz[i].y));
-            EXPECT_FALSE(isnan(sys_state.xyz[i].z));
-            EXPECT_FALSE(isinf(sys_state.xyz[i].x));
-            EXPECT_FALSE(isinf(sys_state.xyz[i].y));
-            EXPECT_FALSE(isinf(sys_state.xyz[i].z));
+        md_system_state_t st = { .alloc = alloc };
+        const char* format = md_lammps_atom_format_strings()[MD_LAMMPS_ATOM_FORMAT_FULL];
+        ASSERT_TRUE(md_lammps_system_init_from_file(&sys, &st, md_str_from_cstr(paths[p]), &(md_load_desc_t){ .format = md_str_from_cstr(format) }));
+        ASSERT_EQ(num_atoms[p], sys.atom.count);
+
+        FILE* file = fopen(paths[p], "r");
+        ASSERT_TRUE(file != NULL);
+        char line[512];
+        while (fgets(line, sizeof(line), file) && strncmp(line, "Atoms", 5) != 0) {}
+        size_t num_read = 0;
+        while (num_read < num_atoms[p] && fgets(line, sizeof(line), file)) {
+            int id, mol, type;
+            double q, x, y, z;
+            if (sscanf(line, "%d %d %d %lf %lf %lf %lf", &id, &mol, &type, &q, &x, &y, &z) != 7) continue;
+            ASSERT_TRUE(0 < id && id <= (int)num_atoms[p] && 0 < type && type <= 4);
+            const size_t i = (size_t)id - 1;
+            ASSERT_NEAR(x, st.xyz[i].x, 1.0e-5);
+            ASSERT_NEAR(y, st.xyz[i].y, 1.0e-5);
+            ASSERT_NEAR(z, st.xyz[i].z, 1.0e-5);
+            ASSERT_EQ(type_elements[type - 1], md_atom_atomic_number(&sys.atom, i));
+            num_read += 1;
         }
-        
-        md_system_free(&sys);
-        md_system_state_free(&sys_state);
+        fclose(file);
+        EXPECT_EQ(num_atoms[p], num_read);
+        md_vm_arena_destroy(alloc);
     }
 }
 
