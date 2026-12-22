@@ -773,6 +773,9 @@ UTEST(vial_values, groups) {
         "each  = spread(per, residue)\n"
         "top   = max(m, by=residue)\n"
         "avg   = mean(m, by=residue)\n"
+        "mid   = median(m, by=residue)\n"
+        "p50   = percentile(m, 50, by=residue)\n"
+        "p100  = percentile(m, 100, by=residue)\n"
         "over  = concatenate((residue[0:3], residue[2:5]))\n"
         "vals  = [1.0, 2.0, 3.0, 5.0, 6.0, 7.0]\n"
         "mean3 = spread(vals, over, combine='mean')\n"
@@ -783,7 +786,8 @@ UTEST(vial_values, groups) {
     const size_t N5 = md_system_residue_atom_range(sys, 4).end;
     const vial_val_t* per = bound(&r, "per", R), *each = bound(&r, "each", N), *top = bound(&r, "top", R), *avg = bound(&r, "avg", R);
     const vial_val_t* mean3 = bound(&r, "mean3", N5), *max3 = bound(&r, "max3", N5), *fst3 = bound(&r, "fst3", N5);
-    ASSERT_TRUE(per && each && top && avg && mean3 && max3 && fst3);
+    const vial_val_t* mid = bound(&r, "mid", R), *p50 = bound(&r, "p50", R), *p100 = bound(&r, "p100", R);
+    ASSERT_TRUE(per && each && top && avg && mean3 && max3 && fst3 && mid && p50 && p100);
     for (size_t i = 0; i < R; ++i) {
         const md_urange_t range = md_system_residue_atom_range(sys, i);
         double sum = 0.0, max = 0.0;
@@ -795,6 +799,8 @@ UTEST(vial_values, groups) {
         EXPECT_NEAR(sum, value_at(per, i), 1.0e-3);
         EXPECT_NEAR(max, value_at(top, i), 1.0e-3);
         EXPECT_NEAR(sum / (range.end - range.beg), value_at(avg, i), 1.0e-3);
+        EXPECT_EQ(value_at(mid, i), value_at(p50, i));     // The same percentile of every group
+        EXPECT_EQ(value_at(top, i), value_at(p100, i));
         for (uint32_t a = range.beg; a < range.end; ++a) {
             EXPECT_NEAR(sum, value_at(each, a), 1.0e-3);
             if (i >= 5) continue;

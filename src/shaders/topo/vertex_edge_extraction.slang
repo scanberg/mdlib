@@ -120,6 +120,7 @@ void main(uint3 gid : SV_DispatchThreadID, uint local_id : SV_GroupIndex) {
                 // Uniqueness check
                 bool found = false;
                 for (uint ui = 0; ui < unique_count; ++ui) {
+                    #pragma warning(suppress: 41035)   // written up to its count
                     if (unique_targets[ui] == cp_idx) { found = true; break; }
                 }
                 if (!found) {

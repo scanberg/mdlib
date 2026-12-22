@@ -302,7 +302,7 @@ bool md_csv_system_supplement_from_file(struct md_system_t* sys, md_str_t filena
         char group_buf[256];
         char path_buf[4096];
         const size_t path_len = md_path_write_canonical(path_buf, sizeof(path_buf), filename);
-        const md_run_series_desc_t desc = {
+        const md_run_series_desc_t series_desc = {
             .group       = csv_group(group_buf, sizeof(group_buf), "csv", filename),
             .num_rows    = csv.num_values,
             .num_columns = C,
@@ -313,7 +313,7 @@ bool md_csv_system_supplement_from_file(struct md_system_t* sys, md_str_t filena
             .columns     = columns,
             .source_path = (md_str_t){ path_buf, path_len },
         };
-        result = md_run_publish_series(sys, run, &desc);
+        result = md_run_publish_series(sys, run, &series_desc);
     }
 
 done:

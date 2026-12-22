@@ -2520,7 +2520,7 @@ static int _name(data_t* dst, data_t arg[], eval_context_t* ctx) {
         md_bitmask_t b = result_mask(ctx);
 
         for (int64_t i = ctx_range.beg; i < ctx_range.end; ++i) {
-            if (ctx->mol_ctx && !md_bitset_test(*ctx->mol_ctx, i)) continue;
+            if (ctx->mol_ctx && !md_bitset_test(*ctx->mol_ctx, (uint32_t)i)) continue;
             
             md_str_t atom_id = md_atom_name(&ctx->sys->atom, i);
             for (size_t j = 0; j < num_str; ++j) {
@@ -2539,7 +2539,7 @@ static int _name(data_t* dst, data_t arg[], eval_context_t* ctx) {
             }
             bool match = false;
             for (int64_t i = ctx_range.beg; i < ctx_range.end; ++i) {
-                if (ctx->mol_ctx && !md_bitset_test(*ctx->mol_ctx, i)) continue;
+                if (ctx->mol_ctx && !md_bitset_test(*ctx->mol_ctx, (uint32_t)i)) continue;
                 md_str_t atom_id = md_atom_name(&ctx->sys->atom, i);
                 if (match_query(str[j], atom_id)) {
                     match = true;
@@ -2588,7 +2588,7 @@ static int _element_str(data_t* dst, data_t arg[], eval_context_t* ctx) {
         if (ctx_range.beg < ctx_range.end) md_bitmask_reserve(&b, (uint32_t)ctx_range.beg, (uint32_t)ctx_range.end);
 
         for (int64_t i = ctx_range.beg; i < ctx_range.end; ++i) {
-            if (ctx->mol_ctx && !md_bitset_test(*ctx->mol_ctx, i)) continue;
+            if (ctx->mol_ctx && !md_bitset_test(*ctx->mol_ctx, (uint32_t)i)) continue;
             md_atomic_number_t z = md_atom_atomic_number(&ctx->sys->atom, i);
 
             for (size_t j = 0; j < num_query_z; ++j) {
@@ -2633,7 +2633,7 @@ static int _element_irng(data_t* dst, data_t arg[], eval_context_t* ctx) {
         MD_ASSERT(!dst || is_type_directly_compatible(dst->type, (type_info_t)TI_ATOMSET));
         md_bitmask_t b = result_mask(ctx);
         for (int64_t i = ctx_range.beg; i < ctx_range.end; ++i) {
-            if (ctx->mol_ctx && !md_bitset_test(*ctx->mol_ctx, i)) continue;
+            if (ctx->mol_ctx && !md_bitset_test(*ctx->mol_ctx, (uint32_t)i)) continue;
             md_atomic_number_t z_i = md_atom_atomic_number(&ctx->sys->atom, i);
             for (size_t j = 0; j < num_ranges; ++j) {
                 const int64_t step = ranges[j].step > 0 ? ranges[j].step : 1;
@@ -2653,7 +2653,7 @@ static int _element_irng(data_t* dst, data_t arg[], eval_context_t* ctx) {
             bool match = false;
             const int64_t step = ranges[j].step > 0 ? ranges[j].step : 1;
             for (int64_t i = ctx_range.beg; i < ctx_range.end; ++i) {
-                if (ctx->mol_ctx && !md_bitset_test(*ctx->mol_ctx, i)) continue;
+                if (ctx->mol_ctx && !md_bitset_test(*ctx->mol_ctx, (uint32_t)i)) continue;
                 md_atomic_number_t z_i = md_atom_atomic_number(&ctx->sys->atom, i);
                 if (idx_in_range(z_i, ranges[j])) {
                     int64_t diff = (int64_t)z_i - (int64_t)ranges[j].beg;
@@ -6033,7 +6033,7 @@ static void plane_visualize(const plane_t* p, eval_context_t* ctx) {
     const int segments = 32;
     md_script_vis_vertex_t prev = vertex(md_float3_add(p->centroid, u), COLOR_WHITE);
     for (int i = 1; i <= segments; ++i) {
-        const float t = (float)i / (float)segments * 2.0f * MD_PI;
+        const float t = (float)((float)i / (float)segments * 2.0f * MD_PI);
         const md_float3_t x = md_float3_add(p->centroid, md_float3_add(md_float3_mul1(u, cosf(t)), md_float3_mul1(v, sinf(t))));
         md_script_vis_vertex_t cur = vertex(x, COLOR_WHITE);
         push_line(prev, cur, ctx->vis);
@@ -6226,7 +6226,7 @@ static int _plane_angle(data_t* dst, data_t arg[], eval_context_t* ctx) {
         if (ctx->backchannel) {
             ctx->backchannel->unit[0] = md_unit_none();
             ctx->backchannel->unit[1] = md_unit_radian();
-            ctx->backchannel->value_range = (frange_t){0, MD_PI / 2};
+            ctx->backchannel->value_range = (frange_t){0, (float)(MD_PI / 2)};
         }
         return (int)MD_MAX(na, nb);
     }
@@ -6460,7 +6460,7 @@ static int _pucker_phase(data_t* dst, data_t arg[], eval_context_t* ctx) {
     const pucker_rec_t* p = as_puckers(arg[0]);
     float* out = as_float_arr(*dst);
     const size_t n = MD_MIN(element_count(arg[0]), element_count(*dst));
-    for (size_t i = 0; i < n; ++i) out[i] = p ? MD_DEG_TO_RAD(p[i].cp.phi2) : 0.0f;
+    for (size_t i = 0; i < n; ++i) out[i] = p ? (float)MD_DEG_TO_RAD(p[i].cp.phi2) : 0.0f;
     return 0;
 }
 
@@ -6469,7 +6469,7 @@ static int _pucker_theta(data_t* dst, data_t arg[], eval_context_t* ctx) {
     const pucker_rec_t* p = as_puckers(arg[0]);
     float* out = as_float_arr(*dst);
     const size_t n = MD_MIN(element_count(arg[0]), element_count(*dst));
-    for (size_t i = 0; i < n; ++i) out[i] = p ? MD_DEG_TO_RAD(p[i].cp.theta) : 0.0f;
+    for (size_t i = 0; i < n; ++i) out[i] = p ? (float)MD_DEG_TO_RAD(p[i].cp.theta) : 0.0f;
     return 0;
 }
 
@@ -6478,7 +6478,7 @@ static int _pucker_pseudorotation(data_t* dst, data_t arg[], eval_context_t* ctx
     const pucker_rec_t* p = as_puckers(arg[0]);
     float* out = as_float_arr(*dst);
     const size_t n = MD_MIN(element_count(arg[0]), element_count(*dst));
-    for (size_t i = 0; i < n; ++i) out[i] = p ? MD_DEG_TO_RAD(p[i].pseudo_phase) : 0.0f;
+    for (size_t i = 0; i < n; ++i) out[i] = p ? (float)MD_DEG_TO_RAD(p[i].pseudo_phase) : 0.0f;
     return 0;
 }
 
@@ -7332,7 +7332,7 @@ static inline bool are_bitfields_equivalent(const md_bitset_t bitfields[], size_
         while (md_bitset_iter_next(&scan_it)) {
             const int64_t idx = scan_it.idx;
             const int64_t ref_idx = ref_bf->beg + (idx - bf->beg);
-            if (!md_bitset_test(*ref_bf, ref_idx)) {
+            if (!md_bitset_test(*ref_bf, (uint32_t)ref_idx)) {
                 return false;
             }
 
@@ -8585,8 +8585,9 @@ static void bondset_atoms_into(md_bitmask_t* b, const bondset_t* set, const md_s
     md_bitset_iter_t it = md_bitset_iter(set->bonds);
     while (md_bitset_iter_next(&it)) {
         if (it.idx >= total) break;
-        md_bitmask_set_bit(b, (uint32_t)md_bond_pair(&sys->bond, (md_bond_idx_t)(it.idx)).idx[0]);
-        md_bitmask_set_bit(b, (uint32_t)md_bond_pair(&sys->bond, (md_bond_idx_t)(it.idx)).idx[1]);
+        const md_atom_pair_t pair = md_bond_pair(&sys->bond, (md_bond_idx_t)it.idx);
+        md_bitmask_set_bit(b, (uint32_t)pair.idx[0]);
+        md_bitmask_set_bit(b, (uint32_t)pair.idx[1]);
     }
     for (uint32_t k = 0; k < set->num_extra; ++k) {
         md_bitmask_set_bit(b, (uint32_t)set->extra_pair[k].idx[0]);
@@ -8663,6 +8664,7 @@ static int _bond_length(data_t* dst, data_t arg[], eval_context_t* ctx) {
 // The logic of bond sets, on the union of each side and within the context. 'not' is the bonds of the system which are
 // not in the set: of the persistent bonds, as the bonds computed for a frame have no system to be the complement in.
 static int bond_logic(data_t* dst, data_t arg[], int num_args, char op, eval_context_t* ctx) {
+    (void)num_args;
     if (!dst) return 0;
     const md_system_t* sys = ctx->sys;
     const uint32_t total = bond_total(sys);

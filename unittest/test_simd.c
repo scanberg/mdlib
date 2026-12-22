@@ -72,8 +72,8 @@ float cephes_sinf( float xx )
         sign = -1;
         x = -xx;
     }
-    j = FOPI * x; /* integer part of x/(PI/4) */
-    y = j;
+    j = (unsigned long)(FOPI * x); /* integer part of x/(PI/4) */
+    y = (float)j;
     /* map zeros to origin */
     if( j & 1 )
     {
@@ -125,7 +125,7 @@ static uint32_t f32_to_bits(float x) {
 
 // okay...the name's goofy, but you get what I mean
 static uint32_t u32_abs(uint32_t x) {
-    return (int32_t)x >= 0 ? x : -x;
+    return (int32_t)x >= 0 ? x : ~x + 1;
 }
 
 static uint32_t f32_ulp_dist(float a, float b) {

@@ -732,7 +732,7 @@ bool vial_volume_add(vial_kctx_t* k, vial_volume_t* vol, const vial_val_t* const
             double rad[3];
             for (int q = 0; q < 3; ++q) {
                 rad[q] = 0.0;
-                for (int j = 0; j < 3; ++j) rad[q] += fabs(c.Q.elem[q][j]) * (vol->extent[j] + vol->basis[j][j]);
+                for (int l = 0; l < 3; ++l) rad[q] += fabs(c.Q.elem[q][l]) * (vol->extent[l] + vol->basis[l][l]);
             }
             md_spatial_acc_for_each_point_in_aabb(&acc, cen, rad, sdf_cb, &c);
         }

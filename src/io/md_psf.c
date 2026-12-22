@@ -349,8 +349,8 @@ bool md_psf_system_init_from_file(md_system_t* sys, md_system_state_t* state, md
     psf_data_t d;
     bool result = psf_read(&d, filename, md_temp_allocator(temp));
     if (result) {
-        const md_topology_desc_t desc = psf_desc(&d);
-        result = md_topology_system_init(sys, state, &desc);
+        const md_topology_desc_t topo_desc = psf_desc(&d);
+        result = md_topology_system_init(sys, state, &topo_desc);
     }
     md_temp_end(temp);
     return result;
@@ -363,8 +363,8 @@ bool md_psf_system_supplement_from_file(md_system_t* sys, md_str_t filename, con
     psf_data_t d;
     bool result = psf_read(&d, filename, md_temp_allocator(temp));
     if (result) {
-        const md_topology_desc_t desc = psf_desc(&d);
-        result = md_topology_system_supplement(sys, &desc, filename);
+        const md_topology_desc_t topo_desc = psf_desc(&d);
+        result = md_topology_system_supplement(sys, &topo_desc, filename);
     }
     md_temp_end(temp);
     return result;

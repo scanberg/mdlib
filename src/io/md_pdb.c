@@ -1081,7 +1081,7 @@ static void pdb_parse_lines(void* arg, uint32_t beg, uint32_t end, uint32_t thre
                     any_varies = true;
                     float first_value;
                     md_memcpy(&first_value, &col_first[k], sizeof(first_value));
-                    for (size_t i = piece->first_atom; i < atom; ++i) L->column[k][i] = first_value;
+                    for (size_t a = piece->first_atom; a < atom; ++a) L->column[k][a] = first_value;
                 }
                 L->column[k][atom] = col[k];
             }

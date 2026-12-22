@@ -291,7 +291,7 @@ static MD_FORCE_INLINE void solve_w(search_t* s, size_t d, int nd, const int W, 
         for (int j = 0; j < W; ++j) todo[j] = c[1 + W + j];
         for (int j = 0; j < W; ++j) {
             for (uint64_t t = todo[j]; t; t &= t - 1) {
-                const uint64_t bit = t & -t;
+                const uint64_t bit = t & (~t + 1);
                 const int w = j * 64 + (int)md_ctz64(t);
                 cls_at(s, b, W)[1 + W + j] &= ~bit;
                 reserve(s, s->top + 2 * (size_t)nd, W);

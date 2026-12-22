@@ -203,7 +203,7 @@ uint32_t vial_ir_contract(vial_ir_t* ir, md_allocator_i* alloc) {
 // of one particle each), become a VIAL_IR_PAIRS op of x, y and r. What the reduction reads stays in the IR; with no
 // other reader it is not live, and the matrix is never built.
 
-static const char* builtin_name(const vial_ir_t* ir, const vial_ir_op_t* op) {
+static const char* builtin_name(const vial_ir_op_t* op) {
     return op->kind == VIAL_IR_BUILTIN ? vial_builtin_at(op->aux)->name : "";
 }
 
@@ -233,7 +233,7 @@ uint32_t vial_ir_pairs(vial_ir_t* ir, md_allocator_i* alloc) {
     for (size_t i = 0; i < md_array_size(ir->ops); ++i) {
         vial_ir_op_t* op = &ir->ops[i];
         if (op->kind != VIAL_IR_BUILTIN) continue;
-        const char* name = builtin_name(ir, op);
+        const char* name = builtin_name(op);
         uint32_t red = 0;
         if (!strcmp(name, "min")) red = VIAL_PAIRS_MIN;
         else if (!strcmp(name, "max")) red = VIAL_PAIRS_MAX;
@@ -273,7 +273,7 @@ uint32_t vial_ir_pairs(vial_ir_t* ir, md_allocator_i* alloc) {
             test = c->sub;
         }
         const uint32_t no = def_op(ir, dist);
-        if (no == VIAL_IR_NO_OP || strcmp(builtin_name(ir, &ir->ops[no]), "norm") || ir->ops[no].num_args < 1) continue;
+        if (no == VIAL_IR_NO_OP || strcmp(builtin_name(&ir->ops[no]), "norm") || ir->ops[no].num_args < 1) continue;
         // Of the vectors, [n][m][3], and not over another dimension
         const vial_ssa_t norm_axis = arg_named(ir, &ir->ops[no], "axis");
         if (norm_axis) {
@@ -286,7 +286,7 @@ uint32_t vial_ir_pairs(vial_ir_t* ir, md_allocator_i* alloc) {
         if (ir->values[dist].type.dtype != VIAL_DT_FLOAT || ir->values[dist].type.ndim != 2) continue;
         const vial_ssa_t disp = ir->args[nop->arg_beg];
         const uint32_t dop = def_op(ir, disp);
-        if (dop == VIAL_IR_NO_OP || strcmp(builtin_name(ir, &ir->ops[dop]), "displacement")) continue;
+        if (dop == VIAL_IR_NO_OP || strcmp(builtin_name(&ir->ops[dop]), "displacement")) continue;
         const vial_ir_op_t* dp = &ir->ops[dop];
         const vial_ssa_t x = arg_named(ir, dp, "a") ? arg_named(ir, dp, "a") : ir->args[dp->arg_beg];
         const vial_ssa_t y = arg_named(ir, dp, "b");

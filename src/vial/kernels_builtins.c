@@ -2726,7 +2726,7 @@ bool vial_k_builtin_draw(vial_kctx_t* k, const char* name, const vial_val_t* con
                 for (size_t r = 0; r < rows; ++r) {
                     const size_t from = (r * np + (size_t)i) * 3;
                     md_memcpy((float*)pi->data + 3 * r, (const float*)p.data + from, 3 * sizeof(float));
-                    for (int c = 0; c < 3; ++c) if (vial_val_is_missing(&p, from + c)) vial_val_set_missing(pi, 3 * r + c, k->alloc);
+                    for (int d = 0; d < 3; ++d) if (vial_val_is_missing(&p, from + d)) vial_val_set_missing(pi, 3 * r + d, k->alloc);
                 }
                 a[i] = pi;
             }
@@ -2790,10 +2790,10 @@ static bool k_reduce_by(vial_kctx_t* k, red_t red, const vial_val_t* a, const vi
     t1.ndim = 0;
     k2.type = &t1;
     const size_t es = vial_dtype_size(a->dtype), os = vial_dtype_size(o.dtype);
-    for (uint32_t q = 0; q < g; ++q) {
+    for (uint32_t c = 0; c < g; ++c) {
         // The group's rows of a, in a's order
-        const uint32_t sz = vial_sets_size(by->sets, q);
-        const uint32_t* gi = vial_sets_items(by->sets, q);
+        const uint32_t sz = vial_sets_size(by->sets, c);
+        const uint32_t* gi = vial_sets_items(by->sets, c);
         uint32_t* rows = md_alloc(k->alloc, (n ? n : 1) * sizeof(uint32_t));
         uint32_t nr = 0;
         for (uint32_t r = 0; r < n; ++r) {
@@ -2811,8 +2811,8 @@ static bool k_reduce_by(vial_kctx_t* k, red_t red, const vial_val_t* a, const vi
         }
         vial_val_t one;
         if (!k_reduce(&k2, red, &sub, NULL, q, &one)) return false;
-        memcpy((uint8_t*)o.data + q * os, one.data, os);
-        if (vial_val_is_missing(&one, 0)) vial_val_set_missing(&o, q, k->alloc);
+        memcpy((uint8_t*)o.data + c * os, one.data, os);
+        if (vial_val_is_missing(&one, 0)) vial_val_set_missing(&o, c, k->alloc);
     }
     *out = o;
     return true;
@@ -3384,8 +3384,9 @@ static bool k_bond_changes(vial_kctx_t* k, const bargs_t* ba, bool formed, vial_
     } else {
         for (md_bitset_iter_t it = md_bitset_iter(d.broken); md_bitset_iter_next(&it);) {
             if (it.idx >= sys->bond.count) break;
-            md_array_push(pairs, (uint32_t)md_bond_pair(&sys->bond, (md_bond_idx_t)(it.idx)).idx[0], k->alloc);
-            md_array_push(pairs, (uint32_t)md_bond_pair(&sys->bond, (md_bond_idx_t)(it.idx)).idx[1], k->alloc);
+            const md_atom_pair_t pair = md_bond_pair(&sys->bond, (md_bond_idx_t)it.idx);
+            md_array_push(pairs, (uint32_t)pair.idx[0], k->alloc);
+            md_array_push(pairs, (uint32_t)pair.idx[1], k->alloc);
         }
     }
     const uint32_t n2 = (uint32_t)md_array_size(pairs);
@@ -3699,7 +3700,7 @@ static bool k_pucker(vial_kctx_t* k, const vial_val_t* r, bool pseudo, vial_val_
     vial_val_t* el = md_alloc(k->alloc, ne * sizeof(vial_val_t));
     for (uint32_t e = 0; e < ne; ++e) if (!vial_k_make(k, VIAL_DT_FLOAT, r->ndim, r->dims, &el[e])) return false;
     for (size_t i = 0; i < cnt; ++i) {
-        md_pucker_ring_t p;
+        md_pucker_ring_t p = {0};
         const bool ok = i < r->sets->count && frame_ring_pucker(k, r->sets->unit[i], &p);
         float v[3] = {0};
         bool has[3] = {false, false, false};

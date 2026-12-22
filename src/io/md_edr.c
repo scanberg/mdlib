@@ -1119,7 +1119,7 @@ bool md_edr_system_supplement_from_file(md_system_t* sys, md_str_t filename, con
 		char group_buf[512];
 		char path_buf[512];
 		const md_str_t group = edr_join(group_buf, sizeof(group_buf), run, "edr", 3);
-		const md_attribute_desc_t desc = {
+		const md_attribute_desc_t source_desc = {
 			.path   = edr_join(path_buf, sizeof(path_buf), group, "source", 6),
 			.format = { .type = MD_ATTRIBUTE_TYPE_STR, .components = 1, .rank = 0 },
 			.unit   = md_unit_none(),
@@ -1127,7 +1127,7 @@ bool md_edr_system_supplement_from_file(md_system_t* sys, md_str_t filename, con
 			.data   = &filename,
 			.byte_size = sizeof(md_str_t),
 		};
-		md_attributes_create(&sys->attributes, &desc);
+		md_attributes_create(&sys->attributes, &source_desc);
 	}
 	return result;
 }

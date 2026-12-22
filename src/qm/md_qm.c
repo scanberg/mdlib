@@ -569,6 +569,7 @@ size_t md_qm_compute_overlap(double* out, const md_gto_basis_t* basis, const md_
 static size_t qm_overlap_provider(void* dst, size_t cap, const md_attributes_t* table, const md_attribute_t* attr, const md_attribute_slice_t* slice, void* user_data, md_attribute_io_t* io) {
     (void)slice;  // one whole {A,A} matrix, not indexed by anything a slice could fix
     (void)user_data;
+    (void)io;
 
     const md_attribute_t* coord = md_attributes_find(table, MD_STR_LIT("qm/atom/coordinate"));
     if (!coord) {
@@ -906,8 +907,8 @@ size_t md_qm_density_factors(double** out_rows, double** out_weights, size_t* ou
 
 // The orbitals of an SCF density's channels (qm_density_channels) of nonzero weight, weighted wa and wb (the channels'
 // weights, or others over the same orbitals), into dm a block at a time: alpha's then beta's, in the order
-// md_qm_density_orbitals gives them. Returns the orbitals added; 0 when there are none (dm then not touched) or on
-// failure (logged as who).
+// md_qm_density_orbitals gives them. Returns the orbitals added; 0 when there are none (dm then not touched), on
+// failure (logged as who) or when cancelled through executor.
 static size_t qm_dmat_build_channels(struct md_gto_dmat_t* dm, const md_system_t* sys, const qm_density_channels_t* ch, const double* wa,
                                      const double* wb, size_t max_rows, const struct md_executor_t* executor, const char* who) {
     if (ch->na != dm->num_ao) {
@@ -923,7 +924,9 @@ static size_t qm_dmat_build_channels(struct md_gto_dmat_t* dm, const md_system_t
     const size_t cap = MD_MIN(rows_max, count);
     double* rows = (double*)md_alloc(heap, sizeof(double) * cap * ch->na);
     double* w    = (double*)md_alloc(heap, sizeof(double) * cap);
-    bool ok = rows && w && md_gto_dmat_clear(dm);
+    bool ok = rows && w;
+    if (!ok) MD_LOG_ERROR("%s: out of memory", who);
+    ok = ok && md_gto_dmat_clear(dm);
     for (int spin = 0; ok && spin < 2; ++spin) {
         const md_attribute_t* c = spin == 0 ? ch->ca : ch->cb;
         const double* weight    = spin == 0 ? wa : wb;
@@ -931,12 +934,12 @@ static size_t qm_dmat_build_channels(struct md_gto_dmat_t* dm, const md_system_t
         for (size_t k = 0; ok && c && k < nm;) {
             size_t n = 0;
             ok = qm_read_weighted_block(rows, w, &n, &k, &sys->attributes, c, weight, nm, ch->na, cap);
-            if (ok && n) ok = md_gto_dmat_add(dm, rows, ch->na, 1, w, n, executor);
+            if (!ok) MD_LOG_ERROR("%s: could not read the orbitals", who);
+            else if (n) ok = md_gto_dmat_add(dm, rows, ch->na, 1, w, n, executor);
         }
     }
     if (rows) md_free(heap, rows, sizeof(double) * cap * ch->na);
     if (w)    md_free(heap, w, sizeof(double) * cap);
-    if (!ok) MD_LOG_ERROR("%s: out of memory, a failed read or cancelled", who);
     return ok ? count : 0;
 }
 

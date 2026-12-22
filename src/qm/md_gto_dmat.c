@@ -310,6 +310,7 @@ bool md_gto_dmat_add(md_gto_dmat_t* dm, const double* coeff, size_t mo_stride, s
     double*   w    = dmat_alloc(heap, sizeof(double) * DMAT_CHUNK);
     uint32_t* kept = dmat_alloc(heap, sizeof(uint32_t) * DMAT_CHUNK);
     bool ok = P && w && kept;
+    if (!ok) MD_LOG_ERROR("md_gto_dmat_add: out of memory");
     size_t k = 0;
     while (ok && k < num_mo) {
         uint32_t kc = 0;
@@ -324,14 +325,12 @@ bool md_gto_dmat_add(md_gto_dmat_t* dm, const double* coeff, size_t mo_stride, s
         }
         dmat_build_t b = { dm, P, w, kc };
         ok = md_parallel_for(executor, dm->nt, 1, dmat_build_rows, &b);
+        if (!ok) MD_LOG_DEBUG("md_gto_dmat_add: cancelled");
     }
     dmat_free_array(heap, P, sizeof(double) * ntao * DMAT_CHUNK);
     dmat_free_array(heap, w, sizeof(double) * DMAT_CHUNK);
     dmat_free_array(heap, kept, sizeof(uint32_t) * DMAT_CHUNK);
-    if (!ok) {
-        MD_LOG_ERROR("md_gto_dmat_add: out of memory or cancelled");
-        return false;
-    }
+    if (!ok) return false;
     // A diagonal tile exactly symmetric, as D is: its upper triangle mirrored (the next add's lower triangle is
     // overwritten again, so the upper one alone decides)
     for (uint32_t I = 0; I < dm->nt; ++I) {

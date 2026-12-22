@@ -230,7 +230,8 @@ size_t md_qm_density_factors(double** out_rows, double** out_weights, size_t* ou
 // attribute, md_attribute_slice_rows) and added in turn (md_gto_dmat_add), so a system of 100k AOs never holds its
 // occupied fifth (16 GB); another density's factors (an excited state's: slice its state) are read as
 // md_qm_density_factors reads them. Over executor (NULL: the calling thread). Returns how many factors made it; 0 when
-// there are none (no such density, or a zero one: the tiles then not touched) or on failure (logged).
+// there are none (no such density, or a zero one: the tiles then not touched), on failure (logged) or when cancelled
+// through executor.
 size_t md_qm_density_dmat_build(struct md_gto_dmat_t* dm, const struct md_system_t* sys, md_str_t density_path,
                                 const struct md_attribute_slice_t* slice, size_t max_rows, const struct md_executor_t* executor);
 

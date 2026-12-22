@@ -433,9 +433,9 @@ bool md_amber_energy_system_supplement_from_file(md_system_t* sys, md_str_t file
     md_attributes_remove_prefix(attributes, group);
 
     {
-        md_attribute_desc_t desc = time_desc;
-        desc.path = amber_join(path_buf, sizeof(path_buf), group, "time");
-        if (!md_attributes_create(attributes, &desc)) goto fail;
+        md_attribute_desc_t axis_desc = time_desc;
+        axis_desc.path = amber_join(path_buf, sizeof(path_buf), group, "time");
+        if (!md_attributes_create(attributes, &axis_desc)) goto fail;
     }
     size_t published = 0;
     for (size_t i = 0; i < md_array_size(t.terms); ++i) {
@@ -446,7 +446,7 @@ bool md_amber_energy_system_supplement_from_file(md_system_t* sys, md_str_t file
             MD_LOG_INFO("Amber energy: '" MD_STR_FMT "' is left out, it is not in every record of '" MD_STR_FMT "'", MD_STR_ARG(term->name), MD_STR_ARG(filename));
             continue;
         }
-        const md_attribute_desc_t desc = {
+        const md_attribute_desc_t term_desc = {
             .path   = amber_join(path_buf, sizeof(path_buf), group, term->slug),
             .format = { .type = MD_ATTRIBUTE_TYPE_F64, .components = 1, .rank = 1, .shape = { (uint32_t)R } },
             .flags  = MD_ATTRIBUTE_FLAG_TEMPORAL,
@@ -455,14 +455,14 @@ bool md_amber_energy_system_supplement_from_file(md_system_t* sys, md_str_t file
             .data   = term->values,
             .byte_size = R * sizeof(double),
         };
-        if (md_str_empty(desc.path) || !md_attributes_create(attributes, &desc)) goto fail;
+        if (md_str_empty(term_desc.path) || !md_attributes_create(attributes, &term_desc)) goto fail;
         published += 1;
     }
     {
         char canonical[4096];
         const size_t len = md_path_write_canonical(canonical, sizeof(canonical), filename);
         const md_str_t source = len ? md_alloc_str(attributes->alloc, (md_str_t){canonical, len}) : md_alloc_str(attributes->alloc, filename);
-        const md_attribute_desc_t desc = {
+        const md_attribute_desc_t source_desc = {
             .path   = amber_join(path_buf, sizeof(path_buf), group, "source"),
             .format = { .type = MD_ATTRIBUTE_TYPE_STR, .components = 1, .rank = 0 },
             .unit   = md_unit_none(),
@@ -470,7 +470,7 @@ bool md_amber_energy_system_supplement_from_file(md_system_t* sys, md_str_t file
             .data   = &source,
             .byte_size = sizeof(md_str_t),
         };
-        if (!md_attributes_create(attributes, &desc)) goto fail;
+        if (!md_attributes_create(attributes, &source_desc)) goto fail;
     }
     MD_LOG_INFO("Amber energy: %zu terms of %zu records from '" MD_STR_FMT "'", published, R, MD_STR_ARG(filename));
     result = true;

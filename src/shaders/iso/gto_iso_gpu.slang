@@ -1559,7 +1559,7 @@ struct IsoGemmStager<let F : int, Mem : IGcMem, let VERT : int> : IGemmStager {
             float m[15];
             cart_monomials(l, d, m);
             float A = R, Bg = 0.0;
-            float g[15];
+            float g[15] = {};
             if (VERT != 0) {
                 cart_monomials_d(l, d, ax, g);
                 // channel 0: m R; channel 1 + ax: g R + m 2 d[ax] R1
@@ -1946,7 +1946,7 @@ void iso_wide_ao<let VERT : int, Mem : IGcMem, let CLIP : int>(int rb, uint l, u
     float m[15];
     cart_monomials(l, d, m);
     float Av = R, Bg = 0.0;
-    float g[15];
+    float g[15] = {};
     if (VERT != 0) {
         cart_monomials_d(l, d, ax, g);
         float da = ax == 0u ? d.x : (ax == 1u ? d.y : d.z);
@@ -2369,7 +2369,7 @@ void dq_phi<Mem : IGcMem>(uint buf, uint ns, uint j0, uint js, uint nvalid, floa
             continue;
         }
         float m[15];
-        float g[15];
+        float g[15] = {};
         float A = 0.0, Bg = 0.0;
         {
             float R = 0.0, R1 = 0.0;

@@ -62,7 +62,7 @@ bool vial_unit_string(md_str_t text, md_unit_t* unit) {
     for (size_t i = 0; i < text.len; ++i) {
         if (n + 2 >= sizeof(buf)) return false;
         if ((unsigned char)text.ptr[i] == 0xC2 && i + 1 < text.len && (unsigned char)text.ptr[i + 1] == 0xB5) {
-            buf[n++] = (char)0xCE; buf[n++] = (char)0xBC; ++i;
+            buf[n++] = '\xCE'; buf[n++] = '\xBC'; ++i;
         } else {
             buf[n++] = text.ptr[i];
         }

@@ -343,7 +343,7 @@ static T call_density(infer_t* x, vial_node_id call, const char* fname) {
 
 // mcs(a, b, by='element', least=0.5): known when compiling, from the topology; evaluation chooses among symmetric
 // mappings by frame 0's positions
-static T call_mcs(infer_t* x, vial_node_id call, const char* fname) {
+static T call_mcs(infer_t* x, vial_node_id call) {
     // mcs(*structures, match='element', least=0.5): every positional argument is a set or an array of sets, static
     const vx_param_t* const sig = vial_builtin_params("mcs", 3);
     vx_record_sig(x, call, sig, 3);
@@ -491,7 +491,7 @@ static T call_rdf(infer_t* x, vial_node_id call, const char* fname) {
 
 bool vx_call_volume(infer_t* x, vial_node_id call, const vial_builtin_t* b, T* out) {
     if (!strcmp(b->name, "rdf")) { *out = call_rdf(x, call, b->name); return true; }
-    if (!strcmp(b->name, "mcs")) { *out = call_mcs(x, call, b->name); return true; }
+    if (!strcmp(b->name, "mcs")) { *out = call_mcs(x, call); return true; }
     if (!strcmp(b->name, "sdf")) { *out = call_sdf(x, call, b->name); return true; }
     if (!strcmp(b->name, "density")) { *out = call_density(x, call, b->name); return true; }
     if (!strcmp(b->name, "volume")) { *out = call_volume(x, call, b->name); return true; }

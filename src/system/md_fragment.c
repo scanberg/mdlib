@@ -1190,15 +1190,15 @@ bool md_system_infer_fragments(md_system_t* sys) {
                     for (size_t q = 0; q < num_core; ++q) {
                         const uint32_t a = core[q];
                         uint32_t deg = 0;
-                        bool out = false;
+                        bool outside = false;
                         for (uint32_t e = c.nb_off[a]; e < c.nb_off[a + 1]; ++e) {
                             const uint32_t b = c.nb[e];
                             if (!frag_heavy(&c, b)) continue;
                             if (c.unit_of[b] == (int32_t)u) deg++;
-                            else out = true;
+                            else outside = true;
                         }
                         max_deg = MD_MAX(max_deg, deg);
-                        if (out && !attached) { attached = true; attach_deg = deg; }
+                        if (outside && !attached) { attached = true; attach_deg = deg; }
                     }
                     if (attached) {
                         const char* branched = NULL;

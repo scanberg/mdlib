@@ -243,7 +243,9 @@ void gemm_core<let CP : int, let CM : int, let CTX : int, let CTY : int, Mem : I
 
         for (uint k0 = k_first; k0 < nk; k0 += uint(GK)) {
             GroupMemoryBarrierWithGroupSync();   // the previous chunk consumed
+            #pragma warning(suppress: 41035)   // loaded above: here only if k_first < nk
             [ForceUnroll] for (int r = 0; r < PF_A; ++r) Mem::st(tid + uint(r) * uint(NT), pf_a[r]);
+            #pragma warning(suppress: 41035)   // loaded above: here only if k_first < nk
             [ForceUnroll] for (int r = 0; r < PF_B; ++r) Mem::st(uint(GK * CP) + tid + uint(r) * uint(NT), pf_b[r]);
             GroupMemoryBarrierWithGroupSync();
 

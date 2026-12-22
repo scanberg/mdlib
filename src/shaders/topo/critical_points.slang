@@ -191,6 +191,7 @@ void main(uint3 gid : SV_DispatchThreadID, uint gtid : SV_GroupIndex, uint3 grou
                 uint max_id = args.ascending[n_id];
                 bool found = false;
                 for (int j = 0; j < reachable_maxima_count; j++) {
+                    #pragma warning(suppress: 41035)   // written up to its count
                     if (reachable_maxima[j] == max_id) {
                         found = true;
                         break;
@@ -227,6 +228,7 @@ void main(uint3 gid : SV_DispatchThreadID, uint gtid : SV_GroupIndex, uint3 grou
                     uint min_id = args.descending[n_id];
                     bool found = false;
                     for (int j = 0; j < reachable_minima_count; j++) {
+                        #pragma warning(suppress: 41035)   // written up to its count
                         if (reachable_minima[j] == min_id) {
                             found = true;
                             break;

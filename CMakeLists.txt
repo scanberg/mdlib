@@ -648,7 +648,7 @@ elseif (COMPILER_TYPE STREQUAL "GCC")
 elseif ((COMPILER_TYPE STREQUAL "MSVC"))
     # The sources are UTF-8 (VIAL's units, Å and °, in strings and in the tests): MSVC reads them as the system's code
     # page without /utf-8
-    list(APPEND MD_FLAGS_EXT "/W2" "/utf-8")
+    list(APPEND MD_FLAGS_EXT "/W2" "/utf-8" "/wd4305")
     list(APPEND MD_FLAGS
       "/utf-8"
       "/W4"

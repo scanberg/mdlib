@@ -2088,7 +2088,7 @@ static T attr_of(infer_t* x, vial_node_id at, md_str_t name, vial_node_id on) {
     t.unit = a->unit;
     t.stage = temporal && s.stage < VIAL_STAGE_FRAME ? VIAL_STAGE_FRAME : s.stage;
     vial_type_push_dim(&t, vx_particle_extent(x, &s, on));
-    if (f->rank == (temporal ? 3 : 2)) vial_type_push_dim(&t, vial_extent_static(f->shape[temporal ? 1 : 0]));
+    if (f->rank == (temporal ? 3u : 2u)) vial_type_push_dim(&t, vial_extent_static(f->shape[temporal ? 1 : 0]));
     if (f->components > 1) vial_type_push_dim(&t, vial_extent_static(f->components));
     if (temporal) {
         // Per frame: missing at a frame its axis has no sample at; a NaN in it is a value, as from arithmetic

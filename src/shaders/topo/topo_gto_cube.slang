@@ -1503,7 +1503,7 @@ void trace_main(uint3 gid : SV_GroupID, uint tid : SV_GroupIndex) {
             nevals++;
             step = 1e-3;
         }
-        float3 k2, k3, k4, k5, k6, k7, xn;
+        float3 k2 = 0.0, k3 = 0.0, k4 = 0.0, k5 = 0.0, k6 = 0.0, k7 = 0.0, xn = 0.0;
         float rho = 0.0, gn = 0.0;
         if (!over) { over = tr_eval(slot, tid, o, x + step * (a21 * k1)); k2 = tr_unit(tr_val_s, sign); }
         if (!over) { over = tr_eval(slot, tid, o, x + step * (a31 * k1 + a32 * k2)); k3 = tr_unit(tr_val_s, sign); }

@@ -1219,12 +1219,12 @@ static void infer_bonds(md_bond_list_t* bond, const md_system_state_t* state, co
             const int ai = cand[i].atom_i;
             const int aj = cand[i].atom_j;
             if (is_metal(atomic_nr[ai]) == is_metal(atomic_nr[aj])) continue;
-            const int metal = is_metal(atomic_nr[ai]) ? ai : aj;
-            const int other = metal == ai ? aj : ai;
+            const int metal_idx = is_metal(atomic_nr[ai]) ? ai : aj;
+            const int other = metal_idx == ai ? aj : ai;
             if (vsite[other]) continue;
             const int z = atomic_nr[other];
             const float factor = z == C ? bond_k_carbon : is_metal_donor(z) ? bond_k_ligand : 0.0f;
-            if (cand[i].dist < factor * (atom_radius[ai] + atom_radius[aj])) contacts[metal] += 1;
+            if (cand[i].dist < factor * (atom_radius[ai] + atom_radius[aj])) contacts[metal_idx] += 1;
         }
         uint8_t* metallic = md_temp_alloc_array(temp_scope, uint8_t, num_atoms);
         md_array(bond_pair_t) metallic_pairs = 0;
@@ -1313,8 +1313,8 @@ static void infer_bonds(md_bond_list_t* bond, const md_system_state_t* state, co
                 const int y = temp_bond.explicit_pairs[b].idx[1];
                 bool exceeds = false;
                 if (md_bond_kind(temp_bond.explicit_flags[b]) == MD_BOND_KIND_COORDINATE) {
-                    const int metal = is_metal(atomic_nr[x]) ? x : y;
-                    exceeds = num_coord[metal] > max_coordination(atomic_nr[metal]);
+                    const int metal_idx = is_metal(atomic_nr[x]) ? x : y;
+                    exceeds = num_coord[metal_idx] > max_coordination(atomic_nr[metal_idx]);
                 } else {
                     const int mx = max_cov[x];
                     const int my = max_cov[y];
@@ -1339,8 +1339,8 @@ static void infer_bonds(md_bond_list_t* bond, const md_system_state_t* state, co
                     const int x = temp_bond.explicit_pairs[b].idx[0];
                     const int y = temp_bond.explicit_pairs[b].idx[1];
                     if (md_bond_kind(temp_bond.explicit_flags[b]) == MD_BOND_KIND_COORDINATE) {
-                        const int metal = is_metal(atomic_nr[x]) ? x : y;
-                        if (num_coord[metal] <= max_coordination(atomic_nr[metal])) continue;
+                        const int metal_idx = is_metal(atomic_nr[x]) ? x : y;
+                        if (num_coord[metal_idx] <= max_coordination(atomic_nr[metal_idx])) continue;
                         num_coord[x] -= 1;
                         num_coord[y] -= 1;
                     } else {

@@ -2609,7 +2609,7 @@ static void summarize_data(md_writer_i* w, data_t data, int subidx) {
     if (data.type.base_type == TYPE_FLOAT && md_unit_equal(data.unit[1], md_unit_radian())) {
         const size_t total = type_info_total_element_count(data.type);
         float* deg = md_temp_alloc(temp, sizeof(float) * MD_MAX(total, 1));
-        for (size_t i = 0; i < total; ++i) deg[i] = MD_RAD_TO_DEG(((const float*)data.ptr)[i]);
+        for (size_t i = 0; i < total; ++i) deg[i] = (float)MD_RAD_TO_DEG(((const float*)data.ptr)[i]);
         view.ptr = deg;
         view.unit[1] = md_unit_degree();
         data = view;
@@ -4379,6 +4379,7 @@ static void deduce_type_dim_from_types(type_info_t* type, const type_info_t* arg
 
 static bool deduce_type_dim_from_args(type_info_t* type, ast_node_t** args, size_t num_args, token_t token, eval_context_t* ctx) {
     MD_ASSERT(ctx);
+    (void)ctx;
     (void)token;
     MD_ASSERT(num_args <= MAX_SUPPORTED_PROC_ARGS);
 
@@ -6842,6 +6843,7 @@ static float* script_attr_storage(md_attributes_t* attributes, md_allocator_i* a
 // demand keeps them correct without anyone having to remember to rewrite them.
 static size_t script_bin_coord_provide(void* dst, size_t cap, const md_attributes_t* table, const md_attribute_t* attr, const md_attribute_slice_t* slice, void* user_data, md_attribute_io_t* io) {
     (void)table;
+    (void)io;
     const eval_property_t* prop = (const eval_property_t*)user_data;
     if (!prop || !prop->range || attr->format.rank != 1) {
         return 0;

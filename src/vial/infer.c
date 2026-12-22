@@ -429,7 +429,7 @@ static T infer_quantity(infer_t* x, vial_node_id id) {
     const vial_node_id num = child(x, id, 0), unit = child(x, id, 1);
     T t = infer(x, num);
     if (vial_type_is_error(&t)) return t;
-    md_unit_t u;
+    md_unit_t u = {0};
     const md_str_t ut = text(x, unit);
     bool ok;
     if (sub_of(x, unit) == 1) {
@@ -1685,7 +1685,7 @@ static MD_NOINLINE bool infer_canonical(infer_t* x, vial_node_id id, T* out) {
         if (t.dtype == VIAL_DT_INT) t.dtype = VIAL_DT_FLOAT;
         if (t.flags & VIAL_TYPE_PERIODIC) { t.period_beg *= (float)cf; t.period_end *= (float)cf; t.seam *= (float)cf; }
         const vial_value_t v = x->out->values[(id) - x->out->base];
-        double d;
+        double d = 0.0;
         const bool known = (v.kind == VIAL_VAL_INT || v.kind == VIAL_VAL_FLOAT) && val_num(&v, &d);
         x->out->types[(id) - x->out->base] = t;
         x->out->typed[(id) - x->out->base] = 1;

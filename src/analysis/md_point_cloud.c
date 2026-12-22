@@ -267,7 +267,7 @@ bool md_point_cloud_from_attributes(md_point_cloud_t* out, const md_attributes_t
     // Each group's own smoothing, of the same groups
     const double* gs = ng ? points_attr(at, prefix, "group_sigmas", MD_ATTRIBUTE_TYPE_F64, ng, NULL) : NULL;
     if (!bits || !origin || !axes || !pad || !periodic || !dims || !sigma || !offsets || no < 1 || !gw || !gs || !ng || ng > MD_POINT_CLOUD_MAX_GROUPS) return false;
-    if (bits[0] + bits[1] + bits[2] + bits[3] > 32 || (bits[3] < 8 && ng > (1u << bits[3]))) return false;
+    if (bits[0] + bits[1] + bits[2] + bits[3] > 32 || (bits[3] < 8 && ng > (1ull << bits[3]))) return false;
     const size_t nf = no - 1;
     const uint64_t np = offsets[nf];
     for (size_t f = 0; f < nf; ++f) if (offsets[f] > offsets[f + 1]) return false;

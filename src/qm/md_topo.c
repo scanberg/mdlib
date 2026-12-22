@@ -2647,9 +2647,9 @@ static void cpg_run_sweep_cpu(cpg_run_t* R) {
             } else if (CPG_KIND(k) == CPG_SPLIT) {
                 const cpg_box_t box = R->cur[bi];
                 const double hc = 0.5 * box.h;
-                for (int s = 0; s < 8; ++s) {
-                    if (!(k & (1u << (8 + s)))) { R->info.num_children_skipped++; continue; }
-                    cpg_box_t child = { { box.c[0] + ((s & 1) ? hc : -hc), box.c[1] + ((s & 2) ? hc : -hc), box.c[2] + ((s & 4) ? hc : -hc) }, hc };
+                for (int o = 0; o < 8; ++o) {
+                    if (!(k & (1u << (8 + o)))) { R->info.num_children_skipped++; continue; }
+                    cpg_box_t child = { { box.c[0] + ((o & 1) ? hc : -hc), box.c[1] + ((o & 2) ? hc : -hc), box.c[2] + ((o & 4) ? hc : -hc) }, hc };
                     md_array_push(R->nxt, child, heap);
                 }
             }

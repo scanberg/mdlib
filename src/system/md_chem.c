@@ -1169,9 +1169,9 @@ static void perceive_delocalized(chem_t* c, const uint8_t* atom_aromatic) {
         }
         // 1,3-dipoles: an sp N+ between two atoms, one of them negative (azide, diazo)
         if (z == MD_Z_N && c->charge[i] > 0 && c->heavy[i] == 2 && sigma(c, (uint32_t)i) == 2 && pi_sum(c, (uint32_t)i) == 2) {
-            bool neg = false;
-            for (uint32_t k = c->off[i]; k < c->off[i + 1]; ++k) neg |= c->charge[c->nbr[k]] < 0;
-            if (neg) {
+            bool negative = false;
+            for (uint32_t k = c->off[i]; k < c->off[i + 1]; ++k) negative |= c->charge[c->nbr[k]] < 0;
+            if (negative) {
                 for (uint32_t k = c->off[i]; k < c->off[i + 1]; ++k) c->delocalized[c->nbr_bond[k]] = 1;
                 continue;
             }
