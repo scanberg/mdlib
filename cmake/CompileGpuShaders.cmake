@@ -30,8 +30,8 @@
 # At least one of ENTRIES / VERTEX / FRAGMENT is required. Produces, for each
 # entry point, symbols
 #
-#   extern const uint8_t <prefix>_<stem>_<entry>_start[];
-#   extern const size_t  <prefix>_<stem>_<entry>_byte_size;
+#   extern const uint32_t <prefix>_<stem>_<entry>_start[];     # padded to whole words
+#   extern const size_t   <prefix>_<stem>_<entry>_byte_size;   # without the padding
 #
 # and, for a kernel or a raster stage respectively,
 #
@@ -275,7 +275,7 @@ function(compile_gpu_shaders OUT_HEADER)
 
         string(APPEND DECLS
 "// ${STEM}.slang [${ENTRY}]
-extern const uint8_t ${SYMBOL}_start[];
+extern const uint32_t ${SYMBOL}_start[];
 extern const size_t ${SYMBOL}_byte_size;
 static inline size_t ${SYMBOL}_size(void) {
     return ${SYMBOL}_byte_size;
