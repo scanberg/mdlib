@@ -337,6 +337,9 @@ static GLuint capture_program_create(const char* name, md_str_t src, const char*
     md_gl_program_desc_t desc = {
         .name = name,
         .vert = {MD_STR_LIT("#version 410 core\n#extension GL_ARB_shading_language_packing : enable\n"), src},
+        // Shades nothing, but has to be there: without one, the GL of macOS refuses the draw (GL_INVALID_OPERATION) while an
+        // integer color buffer is bound, as the picking of the G-buffer is, even though the rasterizer is off
+        .frag = {MD_STR_LIT("#version 410 core\nvoid main() {}\n")},
     };
     for (size_t i = 0; i < varying_count; ++i) {
         desc.varyings[i] = varyings[i];
