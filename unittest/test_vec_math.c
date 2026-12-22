@@ -185,3 +185,17 @@ UTEST(vec_math, extract_rotation_of_stretched_points) {
     EXPECT_NEAR(1.0f, Z.elem[0][0], 1.0e-6f);
     EXPECT_NEAR(0.0f, Z.elem[0][1], 1.0e-6f);
 }
+
+// q and -q are one orientation: between two of them it goes the short way for either sign, half way at t = 0.5
+UTEST(vec_math, quat_nlerp_goes_the_short_way_whatever_the_signs) {
+    const md_float3_t axis = md_float3_normalize(md_float3_set(0.3f, 1.0f, 0.2f));
+    const md_quat_t a   = md_quat_axis_angle(axis, 1.0f);
+    const md_quat_t b   = md_quat_axis_angle(axis, 1.7f);
+    const md_quat_t mid = md_quat_axis_angle(axis, 1.35f);
+    for (int s = -1; s <= 1; s += 2) {
+        const md_quat_t c = md_quat_mul1(b, (float)s);
+        EXPECT_NEAR(1.0f, fabsf(md_quat_dot(md_quat_nlerp(a, c, 0.0f), a)),   1.0e-6f);
+        EXPECT_NEAR(1.0f, fabsf(md_quat_dot(md_quat_nlerp(a, c, 0.5f), mid)), 1.0e-6f);
+        EXPECT_NEAR(1.0f, fabsf(md_quat_dot(md_quat_nlerp(a, c, 1.0f), b)),   1.0e-6f);
+    }
+}

@@ -931,7 +931,7 @@ static inline md_quat_t md_quat_nlerp(md_quat_t qa, md_quat_t qb, float t) {
     md_quat_t res;
 
     if (md_quat_dot(qa, qb) < 0.0f) {
-        qb = md_quat_conj(qb);
+        qb = md_quat_mul1(qb, -1.0f);
     }
     md_mm_store_ps(res.elem, md_mm_lerp_ps(md_mm_load_ps(qa.elem), md_mm_load_ps(qb.elem), t));
     return md_quat_normalize(res);
