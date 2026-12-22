@@ -40,6 +40,18 @@ UTEST(array, test) {
     md_array_free(arr, md_get_heap_allocator());
 }
 
+// Emptied, it still has its memory: the last element is then none, not the one before the first
+UTEST(array, last_of_emptied) {
+    uint32_t* arr = 0;
+    EXPECT_TRUE(md_array_last(arr) == NULL);
+    md_array_push(arr, 7u, md_get_heap_allocator());
+    ASSERT_TRUE(md_array_last(arr) == arr);
+    md_array_shrink(arr, 0);
+    EXPECT_TRUE(md_array_last(arr) == NULL);
+    EXPECT_EQ(0, (int)md_array_size(arr));
+    md_array_free(arr, md_get_heap_allocator());
+}
+
 MD_ARRAY_RAW_DEFINE_TYPE(test_u32_array_t, uint32_t);
 
 // The asserting operations must still do their work where MD_ASSERT expands to nothing (release builds).

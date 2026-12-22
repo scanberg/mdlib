@@ -37,8 +37,6 @@ option(MD_VIAL_FUZZ "Build fuzz_vial, the fuzzer of VIAL: libFuzzer with ASan an
 # The readers of the HDF5 based formats come as one: they share the one dependency, and a build that
 # has HDF5 has no reason to leave any of them out. Compiled in, they define MD_HDF5.
 option(MD_ENABLE_HDF5 "Enable the HDF5 based readers: VeloxChem, TREXIO and H5MD (requires HDF5)" OFF)
-set(MD_GL_BACKBONE_SEGMENT_COUNT "12" CACHE STRING "Segments per residue along the spline of the backbone representations (cartoon, ribbons, even)")
-set(MD_GL_BACKBONE_PROFILE_COUNT "16" CACHE STRING "Vertices around the cross section of the cartoon representation (even)")
 
 set(MD_FLAGS)
 set(MD_FLAGS_EXT)
@@ -52,7 +50,7 @@ set(MD_LINK_FLAGS_DEB)
 set(MD_LIBS)
 set(MD_PROPERTIES)
 
-set(MD_DEFINES MD_GL_BACKBONE_SEGMENT_COUNT=${MD_GL_BACKBONE_SEGMENT_COUNT} MD_GL_BACKBONE_PROFILE_COUNT=${MD_GL_BACKBONE_PROFILE_COUNT})
+set(MD_DEFINES)
 
 file(GLOB_RECURSE EXT_FILES ext/*)
 file(GLOB_RECURSE PROJ_FILES cmake/*)
@@ -282,6 +280,14 @@ set(MD_IO_FILES
 set(MD_GFX_FILES
   src/gfx/md_gl.c
   src/gfx/md_gl.h
+  src/gfx/md_gl_gbuffer.c
+  src/gfx/md_gl_gbuffer.h
+  src/gfx/md_gl_list.c
+  src/gfx/md_gl_list.h
+  src/gfx/md_gl_mol.c
+  src/gfx/md_gl_mol.h
+  src/gfx/md_gl_post.c
+  src/gfx/md_gl_post.h
   src/gfx/md_gl_util.c
   src/gfx/md_gl_util.h
 )
@@ -336,22 +342,63 @@ set(MD_SCRIPT_FILES
   src/vial/volume.h
 )
 
-set(GL_SHADER_FILES 
-  src/shaders/compute_spline_extract.vert
-  src/shaders/compute_spline_orient.vert
-  src/shaders/compute_spline_subdivide.vert
-  src/shaders/compute_velocity.vert
-  src/shaders/compute_derived.vert
-  src/shaders/backbone.vert
-  src/shaders/backbone.frag
-  src/shaders/bond.vert
-  src/shaders/bond.frag
-  src/shaders/ring.vert
-  src/shaders/ring.frag
-  src/shaders/slab.vert
-  src/shaders/slab.frag
-  src/shaders/spacefill.vert
-  src/shaders/spacefill.frag
+set(GL_SHADER_FILES
+  src/shaders/gl/common.glsl
+  src/shaders/gl/common_vert.glsl
+  src/shaders/gl/common_frag.glsl
+  src/shaders/gl/polygon.glsl
+  src/shaders/gl/sphere.vert
+  src/shaders/gl/sphere.frag
+  src/shaders/gl/stick.vert
+  src/shaders/gl/stick.frag
+  src/shaders/gl/circle.vert
+  src/shaders/gl/circle.frag
+  src/shaders/gl/slab.vert
+  src/shaders/gl/slab.frag
+  src/shaders/gl/spline.vert
+  src/shaders/gl/line.vert
+  src/shaders/gl/triangle.vert
+  src/shaders/gl/surface.frag
+  src/shaders/gl/spline_extract.vert
+  src/shaders/gl/spline_orient.vert
+  src/shaders/gl/spline_subdivide.vert
+  src/shaders/gl/velocity.vert
+)
+
+set(GL_GBUFFER_SHADER_FILES
+  src/shaders/gl/gbuffer.glsl
+  src/shaders/gl/marks.glsl
+)
+
+set(GL_POST_SHADER_FILES
+  src/shaders/post/quad.vert
+  src/shaders/post/ao.frag
+  src/shaders/post/ao_quality.frag
+  src/shaders/post/compose.frag
+  src/shaders/post/copy.frag
+  src/shaders/post/coverage.frag
+  src/shaders/post/depth_linear.frag
+  src/shaders/post/depth_mip.frag
+  src/shaders/post/display.frag
+  src/shaders/post/dof_composite.frag
+  src/shaders/post/dof_fill.frag
+  src/shaders/post/dof_gather.frag
+  src/shaders/post/dof_near.frag
+  src/shaders/post/dof_near_down.frag
+  src/shaders/post/dof_prepass.frag
+  src/shaders/post/dof_tile.frag
+  src/shaders/post/fxaa.frag
+  src/shaders/post/luma.frag
+  src/shaders/post/present.frag
+  src/shaders/post/shadow.frag
+  src/shaders/post/sharpen.frag
+  src/shaders/post/taa.frag
+  src/shaders/post/upscale.frag
+  src/shaders/post/velocity_neighbor_max.frag
+  src/shaders/post/velocity_tile_max.frag
+  src/shaders/post/visibility_blur.frag
+  src/shaders/post/visibility_temporal.frag
+  src/shaders/post/visibility_upsample.frag
 )
 
 set(TOPO_SLANG_FILES
@@ -484,7 +531,9 @@ if (MD_ENABLE_HDF5)
   list(APPEND MD_DEFINES MD_HDF5 MD_VLX_BASIS_FOLDER="${MD_VLX_BASIS_FOLDER}")
 endif()
 
-create_resources("${GL_SHADER_FILES}"   "gen/gl_shaders.inl")
+create_resources("${GL_SHADER_FILES}"         "gen/gl_shaders.inl")
+create_resources("${GL_GBUFFER_SHADER_FILES}" "gen/gl_gbuffer_shaders.inl")
+create_resources("${GL_POST_SHADER_FILES}"    "gen/gl_post_shaders.inl")
 create_resources("${CMAKE_CURRENT_SOURCE_DIR}/src/vial/prelude.vial" "gen/vial_prelude.inl")
 
 # Detect AppleClang vs other Clang
@@ -706,7 +755,7 @@ if (MD_ENABLE_HDF5 AND NOT MD_HAS_PARENT AND (TARGET md_unittest OR TARGET md_be
   endforeach()
 endif()
 
-set(SHADER_FILES ${GL_SHADER_FILES} ${TOPO_SLANG_FILES} ${TOPO_GTO_SLANG_FILE} ${GTO_SLANG_FILES} ${GTO_LOC_CORE_SLANG_FILES}
+set(SHADER_FILES ${GL_SHADER_FILES} ${GL_GBUFFER_SHADER_FILES} ${GL_POST_SHADER_FILES} ${TOPO_SLANG_FILES} ${TOPO_GTO_SLANG_FILE} ${GTO_SLANG_FILES} ${GTO_LOC_CORE_SLANG_FILES}
     src/shaders/gto/gto_gemm_core.slang src/shaders/gto/eval_gto_density_core.slang src/shaders/gto/eval_gto_localization_core.slang
     src/shaders/gto/gto_common.slang src/shaders/gto/gto_gemm_args.slang
     src/shaders/gto/gto_dmat_common.slang src/shaders/gto/gto_dmat.slang

@@ -28,7 +28,7 @@ typedef struct md_array_header_t {
 #define md_array_bytes(a)               (md_array_size(a) * sizeof(*(a)))
 #define md_array_beg(a)                 (a)
 #define md_array_end(a)                 ((a) ? (a + md_array_size(a)) : NULL)
-#define md_array_last(a)                ((a) ? md_array_end(a) - 1 : NULL)
+#define md_array_last(a)                (md_array_size(a) ? md_array_end(a) - 1 : NULL)   // NULL when empty, also once emptied (md_array_shrink)
 #define md_array_back(a)                ((a)[md_array_size(a) - 1])
 #define md_array_capacity(a)            ((a) ? md_array_header(a)->capacity : 0)
 #define md_array_needs_to_grow(a,n)     (md_array_capacity(a) < n)

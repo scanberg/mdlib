@@ -1,24 +1,41 @@
 #pragma once
 
-#include <core/md_str.h>
+// What md_gl.c and md_gl_post.c have in common. Not part of either API.
 
-typedef struct {
-	md_str_t src;
-	md_str_t marker;
-} md_gl_shader_src_injection_t;
+#include <stdint.h>
+#include <stdbool.h>
+
+#include <core/md_str.h>
+#include <core/md_vec.h>
 
 #ifdef __cplusplus
 extern "C" {
 #endif
 
-// Add markers for profiling
-void md_gl_debug_push(const char* lbl);
-void md_gl_debug_pop(void);
+// The GLSL a resource is baked as (create_resources), without the zero it ends with
+#define MD_GL_SRC(name) ((md_str_t){(const char*)name, name##_size - 1})
 
-bool md_gl_shader_compile(uint32_t shader, md_str_t src, const md_gl_shader_src_injection_t injections[], size_t num_injections);
+#define MD_GL_PROGRAM_MAX_SRC      8
+#define MD_GL_PROGRAM_MAX_VARYINGS 8
 
-bool md_gl_program_attach_and_link(uint32_t program, const uint32_t shaders[], size_t shader_count);
-bool md_gl_program_attach_and_link_transform_feedback(uint32_t program, const uint32_t shader[], size_t shader_count, const char* varying[], size_t varying_count, uint32_t capture_mode);
+// Each stage is the strings of it one after another, up to the first empty one: a prelude, what is shared, its own. The
+// first begins with the version. An error names the string by its number.
+typedef struct md_gl_program_desc_t {
+    const char* name;                                   // For errors, and debuggers
+    md_str_t    vert[MD_GL_PROGRAM_MAX_SRC];
+    md_str_t    frag[MD_GL_PROGRAM_MAX_SRC];            // None for one which is only captured
+    const char* varyings[MD_GL_PROGRAM_MAX_VARYINGS];   // Captured by transform feedback, interleaved
+} md_gl_program_desc_t;
+
+// 0 for one which does not compile or link, which is logged
+uint32_t md_gl_program_create(const md_gl_program_desc_t* desc);
+
+// How far a projection is off center, which is the jitter of the frame, as a fraction of the view
+md_float2_t md_gl_jitter_uv(const md_float4x4_t* proj);
+
+// Sections of a frame, for md_gl_set_profiler
+void md_gl_section_push(const char* label);
+void md_gl_section_pop(void);
 
 #ifdef __cplusplus
 }

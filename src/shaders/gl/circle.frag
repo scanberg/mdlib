@@ -1,8 +1,4 @@
-#version 330 core
-#extension GL_ARB_conservative_depth : enable
-#extension GL_ARB_shading_language_packing : enable
-
-// Aromatic rings raycast within the quads of ring.vert: a torus in the plane of the ring.
+// CIRCLES raycast within the quads of circle.vert: a torus in the plane of the ring.
 //
 // The ray is intersected analytically (the quartic of Inigo Quilez, torRoots), which is only accurate in float when
 // its coefficients are of order one: they grow with the fourth power of the distance of the origin from the torus, and
@@ -21,78 +17,31 @@
 // What remains is about one ray in 10^4 at r / R ~ 0.1 (one in 10^3 for the thinnest tubes), almost all of them
 // grazing the outline of a ring seen nearly edge on.
 //
-// The circle is colored by the atoms of the ring as a bond is by its two: the hit lies between two consecutive atoms in
-// angle about the normal, as along a bond between its ends (u_mode). It picks as the ring.
+// The circle is colored by the points of the ring as a stick is by its two: the hit lies between two consecutive points in
+// angle about the normal, as along a stick between its ends. It picks as the ring.
 //
-// A dashed circle (the circle of a ring of a fused aromatic system, ring.vert gives its dashes over each bond) is the
-// torus cut into dashes with flat ends: the gaps are centred on the atoms. All crossings of the ray with the torus are
+// A dashed circle (the circle of a ring of a fused aromatic system, circle.vert gives its dashes over each edge) is the
+// torus cut into dashes with flat ends: the gaps are centred on the points. All crossings of the ray with the torus are
 // found (the near and the far side of the circle), and in each stretch of the ray within the tube it either enters
 // within a dash or hits the flat end of the next dash along (dashed_tube_hit). The ends are planes through the axis of
 // the torus, intersected exactly. In the gaps nothing is drawn, so neither does the circle pick there.
 
-#ifndef ORTHO
-#define ORTHO 0
-#endif
+#define DASH_FILL 0.5   // Of each dash and its gap, the dash (as circle.vert)
 
-#define MODE_NEAREST 0
-#define MODE_SMOOTH  1
-#define MODE_UNIFORM 2
-
-#define PI 3.14159265358979
-
-#define RING_DASH_FILL 0.5  // Of each dash and its gap, the dash (as ring.vert)
-
-#ifndef GL_ARB_shading_language_packing
-vec4 unpackUnorm4x8(uint p) {
-    uvec4 iv = uvec4(p & 0xFFU, (p >> 8U) & 0xFFU, (p >> 16U) & 0xFFU, (p >> 24U) & 0xFFU);
-    return vec4(iv) * (1.0f / 255.0f);
-}
-#endif
-
-layout (std140) uniform ubo {
-    mat4 u_world_to_view;
-    mat4 u_world_to_view_normal;
-    mat4 u_world_to_clip;
-    mat4 u_view_to_clip;
-    mat4 u_view_to_world;
-    mat4 u_clip_to_view;
-    mat4 u_prev_world_to_clip;
-    mat4 u_curr_view_to_prev_clip;
-    vec4 u_jitter_uv;
-    uint u_atom_mask;
-    uint u_atom_base_index;
-    uint u_bond_base_index;
-    uint u_backbone_base_index;
-
-    float u_radius;
-    float u_max_d2;
-    int   u_mode;
-    float u_sharpness;
-    uint  u_uniform_color;
-    float u_spread;
-    uint  u_ring_base_index;
-};
-
-in Fragment {
+in VS_FS {
     flat vec3  center;
     flat vec3  normal;
     flat vec3  tangent;
     flat vec2  radii;
     flat vec4  angle[2];
     flat uvec4 color[2];
-    flat uvec2 count_picking;
-    flat vec3  view_vel;
-    flat uint  flags;
+    flat uint  count;
     flat uint  dashes;
+    flat uint  pick;
+    flat uint  flags;
+    flat vec3  view_vel;
     smooth vec3 view_pos;
-} in_frag;
-
-// The quad of ring.vert is in front of the ring, so the depth only increases
-#ifdef GL_ARB_conservative_depth
-layout (depth_greater) out float gl_FragDepth;
-#endif
-
-#pragma EXTRA_SRC
+} IN;
 
 // Ray (ro, rd) against the torus about the z axis of major radius tor.x and tube radius tor.y. rd is unit length.
 // Writes the t where the ray crosses the surface to t in increasing order (1e20 past them) and returns how many there
@@ -187,38 +136,38 @@ vec3 torNormal(in vec3 pos, in vec2 tor) {
     return normalize(pos * (dot(pos, pos) - tor.y * tor.y - tor.x * tor.x * vec3(1.0, 1.0, -1.0)));
 }
 
-float atom_angle(int k) {
-    return in_frag.angle[k / 4][k % 4];
+float point_angle(int k) {
+    return IN.angle[k / 4][k % 4];
 }
 
-vec4 atom_color(int k) {
-    return unpackUnorm4x8(in_frag.color[k / 4][k % 4]);
+vec4 point_color(int k) {
+    return unpackUnorm4x8(IN.color[k / 4][k % 4]);
 }
 
-// The angle about the normal of a point of the frame of the torus, in [0, 2 pi), increasing from 0 at the first atom
+// The angle about the normal of a point of the frame of the torus, in [0, 2 pi), increasing from 0 at the first point
 float ring_angle(vec2 p) {
     float phi = atan(p.y, p.x);
     return phi < 0.0 ? phi + 2.0 * PI : phi;
 }
 
-// Between atoms k and k + 1 (the bond k) at the angle phi, at seg_t from k: linear in the angle between theirs
+// Between points k and k + 1 (the edge k) at the angle phi, at seg_t from k: linear in the angle between theirs
 void ring_segment(float phi, int n, out int k, out float seg_t) {
     k = 0;
     for (int i = 1; i < n; ++i) {
-        if (atom_angle(i) <= phi) k = i;
+        if (point_angle(i) <= phi) k = i;
     }
-    float a0 = atom_angle(k);
-    float a1 = k + 1 < n ? atom_angle(k + 1) : 2.0 * PI;
+    float a0 = point_angle(k);
+    float a1 = k + 1 < n ? point_angle(k + 1) : 2.0 * PI;
     seg_t = a1 > a0 ? clamp((phi - a0) / (a1 - a0), 0.0, 1.0) : 0.0;
 }
 
-// DASHED CIRCLES: m dashes over each bond, between the angles of its atoms. Each m-th of the bond holds a dash of
-// RING_DASH_FILL of it with half of the gap on either side, so the gaps are centred on the atoms.
+// DASHED CIRCLES: m dashes over each edge, between the angles of its points. Each m-th of the edge holds a dash of
+// DASH_FILL of it with half of the gap on either side, so the gaps are centred on the points.
 
-// The angle where the dash after the gap at seg_t along bond k begins, going around the circle in the direction of s
+// The angle where the dash after the gap at seg_t along edge k begins, going around the circle in the direction of s
 // (increasing angle where s > 0): its flat end
 float next_dash_angle(int k, float seg_t, float m, float s, int n) {
-    float g = 0.5 * (1.0 - RING_DASH_FILL);
+    float g = 0.5 * (1.0 - DASH_FILL);
     float c = floor(seg_t * m);
     float w = seg_t * m - c;
     float e;
@@ -236,19 +185,19 @@ float next_dash_angle(int k, float seg_t, float m, float s, int n) {
             e = 1.0 - g / m;
         }
     }
-    float a0 = atom_angle(kk);
-    float a1 = kk + 1 < n ? atom_angle(kk + 1) : 2.0 * PI;
+    float a0 = point_angle(kk);
+    float a1 = kk + 1 < n ? point_angle(kk + 1) : 2.0 * PI;
     return a0 + (a1 - a0) * e;
 }
 
 bool in_dash(float seg_t, float m) {
-    float g = 0.5 * (1.0 - RING_DASH_FILL);
+    float g = 0.5 * (1.0 - DASH_FILL);
     float w = fract(seg_t * m);
     return g <= w && w <= 1.0 - g;
 }
 
 // The ray (lo, ld) within the tube from t_in to t_out against the dashes, in the frame of the torus. As
-// dashed_cylinder_intersect (bond.frag): if it enters within a dash it hits the side of the tube there (side), otherwise
+// dashed_cylinder_intersect (stick.frag): if it enters within a dash it hits the side of the tube there (side), otherwise
 // it enters in a gap and hits the flat end of the next dash in the direction it goes around the circle, if it reaches
 // that end before it leaves the tube (the end is a disc of the tube in a plane through the axis of the torus). The angle
 // about the axis only ever increases or decreases along a line, so no other dash comes first. Constant time.
@@ -295,22 +244,18 @@ bool dashed_tube_hit(vec3 lo, vec3 ld, vec2 tor, float t_in, float t_out, float 
 
 void main() {
     // The ray of the fragment, from its point on the quad, which is in front of the ring
-    vec3 ro = in_frag.view_pos;
-#if ORTHO
-    vec3 rd = vec3(0, 0, -1);
-#else
-    vec3 rd = normalize(in_frag.view_pos);
-#endif
+    vec3 ro = IN.view_pos;
+    vec3 rd = ray_direction(ro);
 
     // Frame of the torus (local -> view), scaled by 1 / R: the torus is (1, r / R)
-    vec3  nrm   = in_frag.normal;
-    vec3  tng   = in_frag.tangent;
+    vec3  nrm   = IN.normal;
+    vec3  tng   = IN.tangent;
     mat3  basis = mat3(tng, cross(nrm, tng), nrm);
-    float R     = in_frag.radii.x;
+    float R     = IN.radii.x;
     float inv_R = 1.0 / R;
-    vec2  tor   = vec2(1.0, in_frag.radii.y * inv_R);
+    vec2  tor   = vec2(1.0, IN.radii.y * inv_R);
 
-    vec3 lo = (ro - in_frag.center) * basis * inv_R;    // transpose(basis) * v: view -> local
+    vec3 lo = (ro - IN.center) * basis * inv_R;    // transpose(basis) * v: view -> local
     vec3 ld = rd * basis;                               // Still unit length
 
     // Re-origin on a sphere about the torus, a tube radius clear of it, so the quartic sees |lo| ~ 1 and k0 away from 0
@@ -329,12 +274,12 @@ void main() {
 
     float roots[4];
     int   count = torRoots(lo, ld, tor, roots);
-    int   n     = int(in_frag.count_picking.x);
+    int   n     = int(IN.count);
 
     float t = -1.0;
     bool  side = true;
     vec3  end_normal = vec3(0.0);
-    if (in_frag.dashes == 0u) {
+    if (IN.dashes == 0u) {
         // Solid: the nearest crossing ahead
         for (int i = 0; i < 4; ++i) {
             if (i < count && roots[i] > 0.0) {
@@ -344,7 +289,7 @@ void main() {
         }
     } else {
         // Dashed: through the tube where the ray is within it, the near side of the circle and then the far side
-        float m = float(in_frag.dashes);
+        float m = float(IN.dashes);
         for (int i = 0; i < 4; i += 2) {
             if (i + 1 >= count) break;
             if (dashed_tube_hit(lo, ld, tor, roots[i], roots[i + 1], m, n, t, end_normal, side)) break;
@@ -370,29 +315,14 @@ void main() {
         lp          = lo + ld * t;
         view_normal = basis * end_normal;
     }
-    vec3 view_coord = in_frag.center + basis * (lp * R);
+    vec3 view_coord = IN.center + basis * (lp * R);
 
-    vec4 clip_coord = u_view_to_clip * vec4(view_coord, 1);
-    gl_FragDepth = (clip_coord.z / clip_coord.w) * 0.5 + 0.5;
-
-    // Between atoms k and k + 1 in angle, at seg_t from k. The angles increase from 0 at the first atom.
+    // Between points k and k + 1 in angle, at seg_t from k. The angles increase from 0 at the first point.
     int   k;
     float seg_t;
     ring_segment(ring_angle(lp.xy), n, k, seg_t);
-    int   k1 = k + 1 < n ? k + 1 : 0;
+    vec4 color = color_between(point_color(k), point_color(k + 1 < n ? k + 1 : 0), seg_t);
 
-    vec4 color;
-    if (u_mode == MODE_NEAREST) {
-        color = atom_color(seg_t < 0.5 ? k : k1);
-    } else if (u_mode == MODE_SMOOTH) {
-        float s  = u_sharpness * u_sharpness;
-        float kk = mix(1.0, 32.0, s);
-        float pa = pow(seg_t, kk);
-        float pb = pow(1.0 - seg_t, kk);
-        color = mix(atom_color(k), atom_color(k1), pa / (pa + pb));
-    } else {
-        color = unpackUnorm4x8(u_uniform_color);
-    }
-
-    write_fragment(view_coord, in_frag.view_vel, view_normal, color, in_frag.count_picking.y, in_frag.flags);
+    write_depth(view_coord);
+    write_fragment(view_coord, IN.view_vel, view_normal, color, IN.pick, IN.flags);
 }

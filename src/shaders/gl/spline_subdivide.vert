@@ -1,13 +1,11 @@
-#version 330 core
-
-// Evaluates the rings (cross section frames) of the backbone spline, captured with transform feedback and drawn from by
-// backbone.vert, so the spline is evaluated once per ring instead of once per vertex.
+// SPLINES, pass 3 of 3, captured by transform feedback: the rings (cross section frames) spline.vert draws from, so that the
+// spline is evaluated once per ring instead of once per vertex.
 //
 // Drawn as u_segments points per control point (instanced): ring s of control point c lies on the B-spline segment
 // (c, next) at t = s / u_segments, its frame aligned to the support vector of c. The last control point of a chain has
 // no segment of its own, its ring 0 is the end of the segment (prev, c) and its remaining rings are unused.
 //
-// The support vectors are aligned using the relations decided by the orient pass (see compute_spline_orient.vert).
+// The support vectors are aligned using the relations decided by the orient pass (see spline_orient.vert).
 //
 // Ring record, 3 x uvec4 (u is the spline parameter, one unit per residue):
 // [0] position.xyz, velocity.x (f32)
@@ -16,19 +14,19 @@
 //
 // twist is the rotation of the frame around the tangent per unit u. ss holds the secondary structure fractions
 // (coil, helix, sheet), blended with a Catmull-Rom spline: they control the size of the cartoon profile. radius is that
-// of a tube (md_gl_mol_set_tubes), blended with the B-spline of the positions, 0 for a protein.
+// of a tube, blended with the B-spline of the positions, 0 for a protein.
 
 #define FLAG_FLIP_NEXT 16u
 
-// Must match backbone.vert
+// Must match spline.vert
 #define LENGTH_SCALE 16.0
 #define TWIST_SCALE 8.0
 #define SS_T_SCALE 4.0
-#define TUBE_RADIUS_MAX 8.0     // And md_gl.c, compute_spline_extract.vert
+#define TUBE_RADIUS_MAX 8.0     // And md_gl.c, spline_extract.vert
 #define RADIUS_T_SCALE 8.0
 
-uniform usamplerBuffer u_buf_control_points;    // Oriented control points, gl_control_point_t as 3 x uvec4
-uniform usamplerBuffer u_buf_neighbors;         // uvec4(prev, next, prev2, next2) per control point, clamped to the chain
+uniform usamplerBuffer u_points;        // RGBA32UI, 3 per control point, oriented (spline_orient.vert)
+uniform usamplerBuffer u_neighbors;     // RGBA32UI, (prev, next, prev2, next2), clamped to the chain
 uniform int u_segments;
 
 out uvec4 out_ring_0;
@@ -56,9 +54,9 @@ struct ControlPoint {
 
 ControlPoint load_cp(uint idx) {
     int base = int(idx) * 3;
-    uvec4 w0 = texelFetch(u_buf_control_points, base + 0);
-    uvec4 w1 = texelFetch(u_buf_control_points, base + 1);
-    uvec4 w2 = texelFetch(u_buf_control_points, base + 2);
+    uvec4 w0 = texelFetch(u_points, base + 0);
+    uvec4 w1 = texelFetch(u_points, base + 1);
+    uvec4 w2 = texelFetch(u_points, base + 2);
 
     ControlPoint cp;
     cp.position = uintBitsToFloat(w0.xyz);
@@ -111,7 +109,7 @@ vec3 any_perpendicular(vec3 v) {
 
 void main() {
     uint c = uint(gl_InstanceID);
-    uvec4 nb = texelFetch(u_buf_neighbors, int(c));
+    uvec4 nb = texelFetch(u_neighbors, int(c));
 
     // Segment (cp.y, cp.z) with its clamped neighbours cp.x and cp.w
     uvec4 cp;

@@ -1,22 +1,19 @@
-#version 330 core
-
-// Backbone representations (cartoon, ribbons and tubes) by vertex pulling.
+// SPLINES (cartoon, ribbon and tube) by vertex pulling.
 //
-// One instance is drawn per control point (one per residue), covering the part of the spline that belongs to its
-// residue: the spline parameter u in [-0.5, 0.5] around the control point. The instance is a tube of S + 1 rings of
-// P profile vertices, plus a cap at each end, triangulated by a static index buffer (built in md_gl.c).
-// A draw is a run of u_run_length control points, from u_cp_offset or (u_cp_list >= 0) those of the list there in
-// u_buf_list, for each of its instances of the molecule (INSTANCES in md_gl.c), instance-major in gl_InstanceID: the
-// mesh is taken into world space by the transform of the instance.
+// One instance is drawn per control point (one per residue), covering the part of the spline that belongs to it: the spline
+// parameter u in [-0.5, 0.5] around the control point. The instance is a tube of S + 1 rings of P profile vertices, plus a
+// cap at each end, triangulated by a static index buffer (mesh_create in md_gl.c). A draw is a run of control points
+// (u_run) for each of its copies, copy-major in gl_InstanceID.
 //
-// The rings are evaluated once per frame by compute_spline_subdivide.vert, R per control point: ring s of control
+// The rings are evaluated once after the points moved, by spline_subdivide.vert, R per control point: ring s of control
 // point c lies at u = s / R after c, in the frame of c. With stride = R / S, ring j of the instance of c is ring
 // (j + S / 2) * stride of the previous control point for j < S / 2 (brought into the frame of c), and ring
 // (j - S / 2) * stride of c otherwise. At the ends of a chain the rings beyond the end collapse onto it.
 //
 // Adjacent instances share the ring at u = +-0.5, which may be flipped between their frames: the profiles are point
 // symmetric and profile vertex k + P / 2 is the exact negation of vertex k, so the shared ring has the same set of
-// vertices and the tube is closed without cracks.
+// vertices and the tube is closed without cracks. It is closed by a cap where a chain ends and next to a control point which
+// is not shown.
 //
 // The surface normal is analytic: it includes the change of the profile size along the spline (transitions between
 // secondary structures) and the twist of the frame, so shading matches the actual surface.
@@ -24,75 +21,46 @@
 // The level of detail is chosen per chain (md_gl.c): a coarser mesh has fewer segments, which use every stride:th
 // ring, and fewer profile vertices. Chains do not share rings, so chains of different levels do not crack.
 //
-// The profile of the cartoon and of the tubes is a stadium (a 2D capsule): the segment from (-l, 0) to (l, 0) of the
+// PROFILES. That of the cartoon and of the tubes is a stadium (a 2D capsule): the segment from (-l, 0) to (l, 0) of the
 // frame (x = support, y = cross(z, x)) widened by a radius r, two half circles joined by flat sides that face +-y. A
-// circle is l = 0. The cartoon blends (l, r) by the secondary structure (coil: a circle, helix and sheet: flat bands of
-// the same width and thickness as the ellipses that came before), the tubes have the (l, r) of their control points.
-// The ribbons are a box.
-//
-// Tubes (md_gl_mol_set_tubes) are the backbone of a molecule of particles, each control point a particle: l and r are
-// those of the control points (times u_scale.x, and the r of a band, l > 0, times u_scale.y too), blended along the
-// spline. Their caps are round: the Minkowski sum of the segment and a half sphere of radius r (a half sphere for a
-// circle), D + 1 rings from the rim to the top, which is the segment itself moved out by r.
+// circle is l = 0. The cartoon blends (l, r) by the secondary structure (coil: a circle, helix and sheet: flat bands),
+// scaled by u_scale.xyz. A tube has the (l, r) of its control points, blended along the spline, times u_scale.x, and the r
+// of a band (l > 0) times u_scale.y too. Its caps are round: the Minkowski sum of the segment and a half sphere of radius r
+// (a half sphere for a circle), D + 1 rings from the rim to the top, which is the segment itself moved out by r.
+// The ribbon is a box of half extents u_scale.xy.
 
-#ifndef REP_RIBBONS
-#define REP_RIBBONS 0
-#endif
-
-#ifndef REP_TUBES
-#define REP_TUBES 0
+#define PROFILE_CARTOON 0
+#define PROFILE_RIBBON  1
+#define PROFILE_TUBE    2
+#ifndef PROFILE
+#define PROFILE PROFILE_CARTOON
 #endif
 
 #define FLAG_FLIP_NEXT 16u
-#define PI 3.14159265358979323846
 
-// Must match compute_spline_subdivide.vert
+// Must match spline_subdivide.vert
 #define LENGTH_SCALE 16.0
 #define TWIST_SCALE 8.0
 #define SS_T_SCALE 4.0
 #define TUBE_RADIUS_MAX 8.0
 #define RADIUS_T_SCALE 8.0
 
-layout (std140) uniform ubo {
-    mat4 u_world_to_view;
-    mat4 u_world_to_view_normal;
-    mat4 u_world_to_clip;
-    mat4 u_view_to_clip;
-    mat4 u_view_to_world;
-    mat4 u_clip_to_view;
-    mat4 u_prev_world_to_clip;
-    mat4 u_curr_view_to_prev_clip;
-    vec4 u_jitter_uv;
-    uint u_atom_mask;
-    uint u_atom_base_index;
-    uint u_bond_base_index;
-    uint u_backbone_base_index;
+uniform uvec2 u_run;                            // Of the control points: the first and how many
+uniform uvec4 u_mesh;                           // (S: segments per residue, P: profile vertex count, O: cap outline vertex count, K: ribbon face subdivisions or D: dome rings of a tube cap)
+uniform uvec2 u_rings;                          // (R: rings per control point in the ring buffer, stride = R / S)
 
-    vec4  u_scale;  // Cartoon: (coil, helix, sheet, -) scale. Ribbons: (half width, half thickness, -, -). Tubes: (radius scale, band radius scale, -, -)
-    uvec4 u_res;    // (S: segments per residue, P: profile vertex count, O: cap outline vertex count, K: ribbon face subdivisions or D: dome rings of a tube cap)
-    uvec4 u_rings;  // (R: rings per control point in the ring buffer, stride = R / S, -, -)
-};
+uniform usamplerBuffer u_spline_rings;          // Ring records (spline_subdivide.vert), 3 x uvec4, R per control point
+uniform usamplerBuffer u_spline_points;         // Oriented control points, 3 x uvec4 (spline_orient.vert)
+uniform usamplerBuffer u_spline_neighbors;      // uvec4(prev, next, prev2, next2) per control point, clamped to the chain
 
-#pragma INSTANCES
-
-uniform uint u_cp_offset;                       // First control point of the run
-uniform uint u_run_length;                      // Control points of the run
-uniform int  u_cp_list;                         // Or the control points of the run in u_buf_list from here, -1 for none
-
-uniform usamplerBuffer u_buf_rings;             // Ring records (compute_spline_subdivide.vert), 3 x uvec4, R per control point
-uniform usamplerBuffer u_buf_control_points;    // Oriented control points, gl_control_point_t as 3 x uvec4
-uniform usamplerBuffer u_buf_neighbors;         // uvec4(prev, next, prev2, next2) per control point, clamped to the chain
-uniform samplerBuffer  u_atom_color_buffer;
-uniform usamplerBuffer u_atom_flags_buffer;
-
-out Fragment {
+out VS_FS {
     smooth vec3 view_coord;
-    smooth vec3 view_velocity;
+    smooth vec3 view_vel;
     smooth vec4 color;
     smooth vec3 view_normal;
-    flat   uint picking_idx;
+    flat   uint pick;
     flat   uint flags;
-} out_frag;
+} OUT;
 
 float unpack_unorm8 (uint v) { return float(v & 0xFFu) * (1.0 / 255.0); }
 float unpack_snorm8 (uint v) { return clamp(float(int(v << 24u) >> 24) * (1.0 / 127.0), -1.0, 1.0); }
@@ -114,9 +82,9 @@ struct Ring {
 
 Ring load_ring(uint idx) {
     int base = int(idx) * 3;
-    uvec4 w0 = texelFetch(u_buf_rings, base + 0);
-    uvec4 w1 = texelFetch(u_buf_rings, base + 1);
-    uvec4 w2 = texelFetch(u_buf_rings, base + 2);
+    uvec4 w0 = texelFetch(u_spline_rings, base + 0);
+    uvec4 w1 = texelFetch(u_spline_rings, base + 1);
+    uvec4 w2 = texelFetch(u_spline_rings, base + 2);
 
     Ring r;
     r.position = uintBitsToFloat(w0.xyz);
@@ -132,18 +100,19 @@ Ring load_ring(uint idx) {
     return r;
 }
 
-uint load_atom_idx(uint cp_idx) {
-    return texelFetch(u_buf_control_points, int(cp_idx) * 3).w;
+uint load_flags(uint c) {
+    return (texelFetch(u_spline_points, int(c) * 3 + 2).x >> 24u) & 0xFFu;
 }
 
-uint load_flags(uint cp_idx) {
-    return (texelFetch(u_buf_control_points, int(cp_idx) * 3 + 2).x >> 24u) & 0xFFu;
+// Whether the point of control point c is shown
+bool cp_shown(uint c, out vec4 color, out uint flags) {
+    return point_shown(texelFetch(u_spline_points, int(c) * 3).w, color, flags);
 }
 
-bool atom_visible(uint atom_idx) {
-    uint flags = texelFetch(u_atom_flags_buffer, int(atom_idx)).x;
-    float alpha = texelFetch(u_atom_color_buffer, int(atom_idx)).a;
-    return (flags & u_atom_mask) == u_atom_mask && alpha > 0.0;
+bool cp_shown(uint c) {
+    vec4 color;
+    uint flags;
+    return cp_shown(c, color, flags);
 }
 
 // Profile vertex in the cross section plane of the frame (x, y = cross(z, x)).
@@ -156,12 +125,12 @@ struct ProfileVertex {
     vec2 pos_t;
 };
 
-#if REP_RIBBONS
+#if PROFILE == PROFILE_RIBBON
 // Box of half extents u_scale.xy, the wide faces are subdivided in K segments.
 // Vertices: bottom face K + 1 (-x to +x), right face 2, then the point reflection of these (top face, left face).
 // The corners are duplicated for flat normals.
 ProfileVertex profile_vertex(uint k, vec2 extent, vec2 extent_t) {
-    uint K = u_res.w;
+    uint K = u_mesh.w;
     uint half_count = K + 3u;
     float sgn = k < half_count ? 1.0 : -1.0;
     uint kk = k < half_count ? k : k - half_count;
@@ -184,7 +153,7 @@ ProfileVertex profile_vertex(uint k, vec2 extent, vec2 extent_t) {
 
 // Outline of the cap, counter clockwise: the bottom face, then the top face
 vec2 outline_vertex(uint m, vec2 extent) {
-    uint K = u_res.w;
+    uint K = u_mesh.w;
     uint half_count = K + 1u;
     float sgn = m < half_count ? 1.0 : -1.0;
     uint mm = m < half_count ? m : m - half_count;
@@ -203,7 +172,7 @@ vec2 outline_vertex(uint m, vec2 extent) {
 // The derivative of a vertex along the spline is taken at a fixed point of the outline: how the vertices slide along it
 // is along dir, which the normal does not see.
 ProfileVertex profile_vertex(uint k, vec2 extent, vec2 extent_t) {
-    uint  H    = u_res.y / 2u;
+    uint  H    = u_mesh.y / 2u;
     float sgn  = k < H ? 1.0 : -1.0;
     float u    = float(k < H ? k : k - H) / float(H);
     float l    = extent.x;
@@ -235,43 +204,25 @@ vec2 outline_vertex(uint m, vec2 extent) {
 
 #endif
 
-void emit_hidden() {
-    out_frag.view_coord    = vec3(0.0);
-    out_frag.view_velocity = vec3(0.0);
-    out_frag.color         = vec4(0.0);
-    out_frag.view_normal   = vec3(0.0, 0.0, 1.0);
-    out_frag.picking_idx   = 0u;
-    out_frag.flags         = 0u;
-    // Every vertex of a hidden primitive gets the same position outside of the clip volume
-    gl_Position = vec4(2.0, 2.0, 2.0, 1.0);
-}
-
 void main() {
-    uint S = u_res.x;
-    uint P = u_res.y;
-    uint O = u_res.z;
+    uint S = u_mesh.x;
+    uint P = u_mesh.y;
+    uint O = u_mesh.z;
     uint half_S = S / 2u;
-
     uint R = u_rings.x;
     uint stride = u_rings.y;
 
-    uint inst = uint(gl_InstanceID) / u_run_length;
-    uint k_cp = uint(gl_InstanceID) - inst * u_run_length;
-    uint c = u_cp_list >= 0 ? texelFetch(u_buf_list, u_cp_list + int(k_cp)).x : u_cp_offset + k_cp;
-    // A control point of a list may say that its neighbours are not drawn (of a subset, SUBSETS in md_gl.c): bit 31 the
-    // previous, bit 30 the next. The run of the list ends there, and is closed as next to a hidden residue.
-    bool prev_out = (c & 0x80000000u) != 0u;
-    bool next_out = (c & 0x40000000u) != 0u;
-    c &= 0x3FFFFFFFu;
-    instance_load(inst);
-    uint atom_idx = load_atom_idx(c);
+    uint copy = uint(gl_InstanceID) / u_run.y;
+    uint c    = u_run.x + uint(gl_InstanceID) - copy * u_run.y;
+    instance_load(copy);
 
-    uvec4 nb = texelFetch(u_buf_neighbors, int(c));
+    uvec4 nb = texelFetch(u_spline_neighbors, int(c));
     bool chain_beg = nb.x == c;
     bool chain_end = nb.y == c;
-
-    if ((chain_beg && chain_end) || !atom_visible(atom_idx)) {
-        emit_hidden();
+    vec4 color;
+    uint flags;
+    if ((chain_beg && chain_end) || !cp_shown(c, color, flags)) {
+        cull();
         return;
     }
 
@@ -285,18 +236,18 @@ void main() {
         k = vid - j * P;
     } else {
         uint cv = vid - tube_count;
-#if REP_TUBES
-        uint cap_size = (u_res.w + 1u) * O;
+#if PROFILE == PROFILE_TUBE
+        uint cap_size = (u_mesh.w + 1u) * O;
 #else
         uint cap_size = O + 1u;
 #endif
         cap = cv / cap_size;
         cap_vertex = cv - cap * cap_size;
         j = cap == 0u ? 0u : S;
-        // A cap closes the tube at the end of a chain or next to a hidden residue
-        bool open = cap == 0u ? (chain_beg || prev_out || !atom_visible(load_atom_idx(nb.x))) : (chain_end || next_out || !atom_visible(load_atom_idx(nb.y)));
+        // A cap closes the tube at the end of a chain or next to a hidden control point
+        bool open = cap == 0u ? (chain_beg || !cp_shown(nb.x)) : (chain_end || !cp_shown(nb.y));
         if (!open) {
-            emit_hidden();
+            cull();
             return;
         }
     }
@@ -319,10 +270,10 @@ void main() {
     vec3 z = r.z;
     vec3 y = cross(z, x);
 
-#if REP_RIBBONS
+#if PROFILE == PROFILE_RIBBON
     vec2 extent   = u_scale.xy;
     vec2 extent_t = vec2(0.0);
-#elif REP_TUBES
+#elif PROFILE == PROFILE_TUBE
     // (l, r): the half length of the flat sides in the y of the secondary structure, the radius, that of a band scaled
     vec2 band     = vec2(1.0, r.ss.y > 0.0 ? u_scale.y : 1.0) * u_scale.x;
     vec2 extent   = max(vec2(r.ss.y * TUBE_RADIUS_MAX, r.radius) * band, vec2(0.0, 1.0e-3));
@@ -349,10 +300,10 @@ void main() {
         normal   = x * n_local.x + y * n_local.y + z * n_local.z;
     } else {
         vec3 out_dir = cap == 0u ? -z : z;
-#if REP_TUBES
+#if PROFILE == PROFILE_TUBE
         // Ring d of the dome at the angle theta from the rim: each vertex of the rim moves towards the point of the segment
         // of the stadium it is r from, and out by r. The last ring is the segment moved out by r.
-        uint  D = u_res.w;
+        uint  D = u_mesh.w;
         uint  d = cap_vertex / O;
         ProfileVertex pv = profile_vertex(cap_vertex - d * O, extent, vec2(0.0));
         vec2  n2    = vec2(pv.dir.y, -pv.dir.x);    // Outward, unit
@@ -368,15 +319,14 @@ void main() {
 #endif
     }
 
-    vec4 view_coord = u_world_to_view * vec4(instance_point(position), 1.0);
-    out_frag.view_coord    = view_coord.xyz;
-    out_frag.view_velocity = vec3(u_world_to_view * vec4(instance_velocity(position, r.velocity), 0.0));
-    out_frag.color         = texelFetch(u_atom_color_buffer, int(atom_idx));
+    OUT.view_coord  = view_point(position);
+    OUT.view_vel    = view_velocity(position, r.velocity);
+    OUT.color       = color;
     // A rigid transform: its inverse transpose is itself
-    out_frag.view_normal   = mat3(u_world_to_view_normal) * instance_vector(normal);
-    // The instance is the part of the spline that belongs to one residue: it picks as that backbone segment (control
-    // point c is segment c), not as its CA, which other representations may show and pick as an atom of its own
-    out_frag.picking_idx   = u_backbone_base_index + c;
-    out_frag.flags         = texelFetch(u_atom_flags_buffer, int(atom_idx)).x;
-    gl_Position = u_view_to_clip * view_coord;
+    OUT.view_normal = mat3(u_world_to_view_normal) * instance_vector(normal);
+    // The instance is the part of the spline that belongs to one control point: it picks as that, not as the point it
+    // follows, which other batches may show and pick as a point of its own
+    OUT.pick        = u_pick_prims + c;
+    OUT.flags       = flags;
+    gl_Position     = u_view_to_clip * vec4(OUT.view_coord, 1.0);
 }

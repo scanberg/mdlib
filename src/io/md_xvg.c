@@ -327,8 +327,8 @@ static md_str_t xvg_group(char* buf, size_t cap, const char* kind, md_str_t file
     return (md_str_t){ buf, len };
 }
 
-bool md_xvg_system_supplement_from_file(struct md_system_t* sys, md_str_t filename, const md_load_desc_t* desc) {
-    const md_str_t run = desc ? desc->run : (md_str_t){0};
+bool md_xvg_system_supplement_from_file(struct md_system_t* sys, md_str_t filename, const md_load_desc_t* load_desc) {
+    const md_str_t run = load_desc ? load_desc->run : (md_str_t){0};
     MD_ASSERT(sys);
     md_temp_scope_t temp = md_temp_begin();
     md_allocator_i* alloc = md_temp_allocator(temp);

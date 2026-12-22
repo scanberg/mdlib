@@ -3709,7 +3709,7 @@ static int _ring(data_t* dst, data_t arg[], eval_context_t* ctx) {
 // ring(index, *, kind = none, size = none): rings by their 1-based position among those ring(kind = kind, size = size)
 // gives, in the order of md_system_t::ring: within a context the rings fully within it, as residue(index) counts the
 // residues of its context. So without a context or filters, ring(k) is the ring k - 1 of the system, which is what the
-// circle of an aromatic ring picks as (md_gl_picking_offset_t). An index before the first is an error; one past the
+// circle of an aromatic ring picks as (md_gl_rep_t::pick). An index before the first is an error; one past the
 // last is an error without a context, and selects nothing within one (a residue need not have a second ring).
 static int _ring_irng(data_t* dst, data_t arg[], eval_context_t* ctx) {
     MD_ASSERT(ctx && ctx->sys);

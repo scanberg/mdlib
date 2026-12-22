@@ -1,0 +1,175 @@
+#pragma once
+
+//  MD GL - Molecule Dynamics GL
+//  Copyright 2020 Robin Skånberg
+//
+//  LICENSE: see license file
+
+// Molecules, as batches of primitives: the high tier of md_gl.h. It draws nothing itself.
+//
+//   A MOLECULE         What there is to draw of a system, in buffers: its atoms, bonds, aromatic rings, backbone and the gaps
+//                      of its chains. Owned by the caller, made of the system once and moved with every frame.
+//   A REPRESENTATION   How it is shown: a type, its scales and options, the colors of the atoms, and where (in copies, a
+//                      part of it). A plain struct, made anew for every frame and free to throw away.
+//
+// md_gl_mol_batches translates the two to batches, which are drawn with md_gl_draw, with whatever else there is:
+//
+//   md_gl_mol_t mol;
+//   md_gl_mol_init(&mol, &sys, alloc);
+//   md_gl_mol_set_xyz(&mol, state.xyz, NULL);
+//
+//   md_gl_rep_t rep = { .type = MD_GL_REP_LICORICE, .stick = 1.0f, .bond_orders = true, .color = color };
+//   md_array(md_gl_batch_t) batches = 0;
+//   md_gl_mol_batches(&batches, &mol, &rep, frame_alloc);
+//   md_gl_draw(&(md_gl_frame_t){ .camera = { .view = view, .proj = proj }, .batches = batches, .batch_count = md_array_size(batches) });
+
+#include <md_gl.h>
+
+#include <md_backbone.h>
+#include <md_bond.h>
+
+struct md_system_t;
+struct md_chem_delta_t;
+
+#ifdef __cplusplus
+extern "C" {
+#endif
+
+// ### BONDS ###
+//
+// Sticks between atoms, each with a kind which its representation gives a style: those of a molecule, or a list of others.
+
+typedef struct md_gl_bonds_t {
+    md_gl_index_t  index;           // As of md_gl_sticks_t
+    md_gl_buffer_t style;
+    md_gl_buffer_t ref;
+} md_gl_bonds_t;
+
+// Bonds which are not of the molecule, or some of them on their own: hydrogen bonds and other interactions, those a filter picks
+// (md_gl_rep_t bonds). One with an atom which is not of the molecule is not drawn, and keeps its place: what it picks as.
+// flags: the kinds, which give their dashes. NULL: hydrogen bonds
+void md_gl_bonds_set (md_gl_bonds_t* bonds, const md_atom_pair_t* pairs, const md_bond_flags_t* flags, size_t count, size_t atom_count, struct md_allocator_i* alloc);
+void md_gl_bonds_free(md_gl_bonds_t* bonds);
+
+// ### MOLECULE ###
+
+typedef struct md_gl_mol_t {
+    struct md_allocator_i* alloc;
+    md_gl_points_t atoms;           // The caller may set their radii and flags. The colors are of a representation
+    md_gl_bonds_t  bonds;           // Then the dashed partners of those which are delocalized (partner_count)
+    uint32_t       partner_count;
+    md_gl_index_t  circles;         // Of the aromatic rings
+    md_gl_spline_t backbone;        // A control point per protein backbone segment
+    md_gl_bonds_t  trace_gaps;      // The gaps of the chains: between the ends of the backbone
+    md_gl_bonds_t  link_gaps;       // and between the atoms a bond would join
+} md_gl_mol_t;
+
+// Of a system: the atoms where it has them (its reference), their radii, its bonds and its chains
+void md_gl_mol_init(md_gl_mol_t* mol, const struct md_system_t* sys, struct md_allocator_i* alloc);
+void md_gl_mol_free(md_gl_mol_t* mol);
+
+// The atoms moved, [the number of atoms], with velocities as of md_gl_points_set_xyz
+void md_gl_mol_set_xyz(md_gl_mol_t* mol, const md_float3_t* xyz, const float pbc_ext[3]);
+
+// The bonds of the system changed. In a frame which has others than the system: delta, those broken and formed, and chem, the
+// chemistry of the region they reach (md_chem_perceive_delta). Either may be NULL: without chem the bonds formed are plain.
+// The bonds formed follow those of the system, and the rings of the region those of the system.
+//
+// Shown with their orders (md_gl_rep_t bond_orders):
+//   Double         Two thinner sticks in the plane of its surroundings, as planar as these are in the frame shown: where neither
+//                  end gives a plane the sticks turn towards lying perpendicular to the view
+//   Triple         Three thinner sticks, perpendicular to the view
+//   Aromatic       The sticks and a circle inside the ring. Solid where the ring holds a sextet of its own (benzene), dashed in
+//                  a fused system (MD_RING_FLAG_FUSED_AROMATIC: naphthalene, indole), whose sextets are not of particular rings
+//   Delocalized    The stick and a thin dashed line towards the next bond of the group (carboxylate, nitro, guanidinium). So is
+//                  an aromatic bond in no circle
+//   Of an unknown order a bond is single.
+void md_gl_mol_set_bonds(md_gl_mol_t* mol, const struct md_system_t* sys, const struct md_bond_delta_t* delta, const struct md_chem_delta_t* chem);
+
+// The chains of the system changed: its backbone, and the residues which break them. The backbone is coil until told
+// otherwise: md_gl_spline_set_cartoon(&mol->backbone, ...)
+void md_gl_mol_set_chains(md_gl_mol_t* mol, const struct md_system_t* sys);
+
+static inline md_gl_secondary_structure_t md_gl_secondary_structure_convert(md_secondary_structure_t ss) {
+    md_gl_secondary_structure_t out = {0, 0};
+    switch (ss) {
+    case MD_SECONDARY_STRUCTURE_HELIX_310:
+    case MD_SECONDARY_STRUCTURE_HELIX_ALPHA:
+    case MD_SECONDARY_STRUCTURE_HELIX_PI:
+        out.helix = 1.0f;
+        break;
+    case MD_SECONDARY_STRUCTURE_BETA_SHEET:
+    case MD_SECONDARY_STRUCTURE_BETA_BRIDGE:
+        out.sheet = 1.0f;
+        break;
+    default:
+        break;
+    }
+    return out;
+}
+
+// ### REPRESENTATION ###
+
+typedef enum md_gl_rep_type_t {
+    MD_GL_REP_SPACE_FILL = 0,
+    MD_GL_REP_LICORICE,
+    MD_GL_REP_BALL_AND_STICK,
+    MD_GL_REP_RIBBONS,
+    MD_GL_REP_CARTOON,
+    MD_GL_REP_BONDS,                // Only the bonds given with it
+} md_gl_rep_type_t;
+
+// BOND DASHES. A bond which is not covalent is dashed, in the style of its kind, so that the kinds are told apart and the
+// stronger reads as the stronger: the thicker, the more of its length covered, the longer its dashes (md_gl_mol.c has them).
+// Which of the bonds given with a representation are:
+typedef enum md_gl_dashes_t {
+    MD_GL_DASHES_BY_KIND = 0,       // Those which are not covalent
+    MD_GL_DASHES_NONE,
+    MD_GL_DASHES_ALL,               // The covalent ones too, in a style of their own
+} md_gl_dashes_t;
+
+typedef struct md_gl_rep_t {
+    md_gl_rep_type_t type;
+    md_gl_buffer_t   color;         // RGBA8 per atom. An atom of alpha 0 is not shown, nor is what it is part of
+
+    // Its size, 1 for the usual one
+    float ball;                     // SPACE_FILL: of the radii. BALL_AND_STICK: of 0.2 of them
+    float stick;                    // LICORICE, BALL_AND_STICK, BONDS: of 0.2 Å
+    float width, thickness;         // RIBBONS
+    float coil, sheet, helix;       // CARTOON
+
+    // LICORICE, BALL_AND_STICK, BONDS
+    md_gl_coloring_t coloring;
+    float max_bond_length;          // A longer one is across the periodic boundary, and is not drawn. 0: any
+    bool  bond_orders;              // Shown (md_gl_mol_set_bonds), or every bond single
+    bool  elastic_bonds;            // The springs of a force field, which are left out otherwise. Metallic bonds always are
+    bool  solid_coordinate_bonds;   // Not dashed
+
+    bool  chain_gaps;               // A dashed line where residues of a chain are missing
+
+    // Bonds which are not of the molecule, drawn along with it
+    const md_gl_bonds_t* bonds;
+    md_gl_dashes_t       dashes;
+
+    // Where
+    md_gl_copies_t        copies;
+    const md_gl_subset_t* subset;   // Only what is of these atoms. NULL: all
+
+    // What the elements pick as: each this + its index. UINT32_MAX for bonds: as their atoms
+    struct {
+        uint32_t atom;
+        uint32_t bond;              // Of the molecule. The quarters at either end are of the atoms
+        uint32_t ring;              // Of the system (md_system_t ring)
+        uint32_t segment;           // Of the protein backbone
+        uint32_t gap;               // The residue before it
+        uint32_t extra_bond;        // Of bonds
+    } pick;
+} md_gl_rep_t;
+
+// The batches of a representation of the molecule, pushed to an array (md_array.h). What they point to is allocated with alloc or
+// belongs to what is given here: they are for a draw right after.
+void md_gl_mol_batches(md_gl_batch_t** batches, md_gl_mol_t* mol, const md_gl_rep_t* rep, struct md_allocator_i* alloc);
+
+#ifdef __cplusplus
+}
+#endif

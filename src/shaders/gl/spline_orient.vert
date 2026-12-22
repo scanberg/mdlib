@@ -1,7 +1,4 @@
-#version 330 core
-#extension GL_ARB_shading_language_packing : enable
-
-// Orients the backbone control points.
+// SPLINES, pass 2 of 3, captured by transform feedback, a vertex per control point: their orientation.
 //
 // The support vector of control point i is the binormal of the spline's own Frenet frame at that point.
 // The subdivision evaluates a uniform cubic B-spline through the CA positions, whose first and second
@@ -21,42 +18,30 @@
 // which shows up as segments that suddenly rotate during playback. The decision is stored in
 // FLAG_FLIP_NEXT and consumed by the subdivision.
 //
-// A control point with FLAG_FIXED_FACE (the tubes of md_gl_mol_set_tubes with a particle to face, the backbone of a
-// nucleic acid facing its bases) takes no orientation from the curve: the flat faces of its profile face the direction
+// A control point with FLAG_FIXED_FACE (a tube with a point to face, the backbone of a nucleic acid facing its bases) takes no orientation from the curve: the flat faces of its profile face the direction
 // extracted for it, so the support (the long axis of the profile) is perpendicular to that and to the tangent. One with
-// FLAG_FIXED_SIDE (a tube with a particle for its side: the ring system of a sterol) has the support along the direction
+// FLAG_FIXED_SIDE (a tube with a point for its side: the ring system of a sterol) has the support along the direction
 // extracted for it, perpendicular to the tangent.
-
 //
 // A control point with FLAG_THROUGH is moved so that the B-spline passes (nearly) through it rather than near it: the
 // subdivision evaluates (P[i-1] + 4 P[i] + P[i+1]) / 6 at the control points, which shrinks a curve (a helix by 6% of
 // its radius at 36 degrees a step, more than half an Ångström for a nucleic acid). Two Jacobi steps towards the P that
-// make this the particle x, from P = x, bring that to about a tenth. They are linear, so the velocity takes them as well.
+// make this the point x, from P = x, bring that to about a tenth. They are linear, so the velocity takes them as well.
 
 #define FLAG_FLIP_NEXT  16u
 #define FLAG_FIXED_FACE 32u
 #define FLAG_THROUGH    64u
 #define FLAG_FIXED_SIDE 128u
 
-uniform usamplerBuffer u_buf_control_point_words;       // Extracted control points (gl_control_point_t as uint32 words)
-uniform usamplerBuffer u_buf_prev_control_point_words;  // Oriented control points of the previous computation
-uniform usamplerBuffer u_buf_neighbors;                 // uvec4(prev, next, prev2, next2), clamped to the chain
-uniform int   u_has_history = 0;                        // u_buf_prev_control_point_words holds valid data for this molecule
-uniform float u_flip_threshold = -0.64278760968;        // -sin(hysteresis angle), here 40 degrees
+uniform usamplerBuffer u_points;        // RGBA32UI, 3 per control point (spline_extract.vert)
+uniform usamplerBuffer u_points_prev;   // As oriented by the previous computation
+uniform usamplerBuffer u_neighbors;     // RGBA32UI, (prev, next, prev2, next2), clamped to the chain
+uniform bool  u_has_history;            // u_points_prev holds valid data
+uniform float u_flip_threshold;         // -sin(hysteresis angle)
 
-layout (location = 0) in vec3  in_position;
-layout (location = 1) in uint  in_atom_idx;
-layout (location = 2) in vec3  in_velocity;
-layout (location = 3) in float in_radius;
-layout (location = 4) in uint  in_secondary_structure_and_flags;
-layout (location = 5) in uvec3 in_support_and_tangent_vector;
-
-out vec3  out_position;
-out uint  out_atom_idx;
-out vec3  out_velocity;
-out float out_radius;
-out uint  out_secondary_structure_and_flags;
-out uvec3 out_support_and_tangent_vector;
+out uvec4 out_0;    // position, point
+out uvec4 out_1;    // velocity, radius
+out uvec4 out_2;    // profile | flags << 24, support and tangent as snorm16
 
 #ifndef GL_ARB_shading_language_packing
 uint packSnorm2x16(in vec2 v) {
@@ -70,40 +55,14 @@ vec2 unpackSnorm2x16(uint p) {
 }
 #endif
 
-vec3 load_position(uint cp_idx) {
-    int base = int(cp_idx * 12u);
-    return vec3(
-        uintBitsToFloat(texelFetch(u_buf_control_point_words, base + 0).r),
-        uintBitsToFloat(texelFetch(u_buf_control_point_words, base + 1).r),
-        uintBitsToFloat(texelFetch(u_buf_control_point_words, base + 2).r)
-    );
-}
+vec3 load_position(uint c) { return uintBitsToFloat(texelFetch(u_points, int(c) * 3 + 0).xyz); }
+vec3 load_velocity(uint c) { return uintBitsToFloat(texelFetch(u_points, int(c) * 3 + 1).xyz); }
+uint load_flags   (uint c) { return texelFetch(u_points, int(c) * 3 + 2).x >> 24u; }
 
-vec3 load_velocity(uint cp_idx) {
-    int base = int(cp_idx * 12u);
-    return vec3(
-        uintBitsToFloat(texelFetch(u_buf_control_point_words, base + 4).r),
-        uintBitsToFloat(texelFetch(u_buf_control_point_words, base + 5).r),
-        uintBitsToFloat(texelFetch(u_buf_control_point_words, base + 6).r)
-    );
-}
-
-// Normalized O - C written by the extraction pass
-vec3 load_carbonyl(uint cp_idx) {
-    int base = int(cp_idx * 12u);
-    vec2 xy = unpackSnorm2x16(texelFetch(u_buf_control_point_words, base +  9).r);
-    vec2 zw = unpackSnorm2x16(texelFetch(u_buf_control_point_words, base + 10).r);
-    return vec3(xy, zw.x);
-}
-
-uint load_flags(uint cp_idx) {
-    int base = int(cp_idx * 12u);
-    return (texelFetch(u_buf_control_point_words, base + 8).r >> 24u) & 0xFFu;
-}
-
-uint load_prev_flags(uint cp_idx) {
-    int base = int(cp_idx * 12u);
-    return (texelFetch(u_buf_prev_control_point_words, base + 8).r >> 24u) & 0xFFu;
+// The direction the extraction gives it, unit length: O - C of a residue
+vec3 load_direction(uint c) {
+    uvec4 w = texelFetch(u_points, int(c) * 3 + 2);
+    return vec3(unpackSnorm2x16(w.y), unpackSnorm2x16(w.z).x);
 }
 
 vec3 any_perpendicular(vec3 t) {
@@ -112,7 +71,7 @@ vec3 any_perpendicular(vec3 t) {
 }
 
 void frame_at(uint j, out vec3 tangent, out vec3 support) {
-    uvec4 nb = texelFetch(u_buf_neighbors, int(j));
+    uvec4 nb = texelFetch(u_neighbors, int(j));
 
     // Ends of a chain borrow the curvature of their neighbour
     uint a = nb.x, b = j, c = nb.y;
@@ -129,13 +88,13 @@ void frame_at(uint j, out vec3 tangent, out vec3 support) {
     tangent = t2 > 0.0 ? T * inversesqrt(t2) : vec3(0.0, 0.0, 1.0);
 
     if ((load_flags(j) & FLAG_FIXED_FACE) != 0u) {
-        vec3 s = cross(load_carbonyl(j), tangent);
+        vec3 s = cross(load_direction(j), tangent);
         float s2 = dot(s, s);
         support = s2 > 1.0e-6 ? s * inversesqrt(s2) : any_perpendicular(tangent);
         return;
     }
     if ((load_flags(j) & FLAG_FIXED_SIDE) != 0u) {
-        vec3 s = load_carbonyl(j);
+        vec3 s = load_direction(j);
         s -= tangent * dot(s, tangent);
         float s2 = dot(s, s);
         support = s2 > 1.0e-6 ? s * inversesqrt(s2) : any_perpendicular(tangent);
@@ -152,7 +111,7 @@ void frame_at(uint j, out vec3 tangent, out vec3 support) {
         return;
     }
 
-    vec3 oc = load_carbonyl(j);
+    vec3 oc = load_direction(j);
     oc -= tangent * dot(oc, tangent);
     float oc2 = dot(oc, oc);
     vec3 fallback = oc2 > 1.0e-6 ? oc * inversesqrt(oc2) : any_perpendicular(tangent);
@@ -168,18 +127,21 @@ void frame_at(uint j, out vec3 tangent, out vec3 support) {
 }
 
 void main() {
-    out_position = in_position;
-    out_atom_idx = in_atom_idx;
-    out_velocity = in_velocity;
-    out_radius = in_radius;
+    uint  c  = uint(gl_VertexID);
+    uvec4 w0 = texelFetch(u_points, int(c) * 3 + 0);
+    uvec4 w1 = texelFetch(u_points, int(c) * 3 + 1);
+    uvec4 w2 = texelFetch(u_points, int(c) * 3 + 2);
+    vec3  x  = uintBitsToFloat(w0.xyz);
+    vec3  v  = uintBitsToFloat(w1.xyz);
+    vec3  position = x;
+    vec3  velocity = v;
 
-    uint cp_idx = uint(gl_VertexID);
-    uvec4 nb = texelFetch(u_buf_neighbors, int(cp_idx));
+    uvec4 nb = texelFetch(u_neighbors, int(c));
 
     vec3 tangent, support;
-    frame_at(cp_idx, tangent, support);
+    frame_at(c, tangent, support);
 
-    uint flags = (in_secondary_structure_and_flags >> 24u) & ~FLAG_FLIP_NEXT;
+    uint flags = (w2.x >> 24u) & ~FLAG_FLIP_NEXT;
 
     if ((flags & FLAG_THROUGH) != 0u) {
         // P1[j] = (6 x[j] - x[j-1] - x[j+1]) / 4 at the neighbours, P2[i] = (6 x[i] - P1[i-1] - P1[i+1]) / 4, with the
@@ -188,22 +150,22 @@ void main() {
         vec3 xpp = load_position(nb.z),  xnn = load_position(nb.w);
         vec3 vp  = load_velocity(nb.x),  vn  = load_velocity(nb.y);
         vec3 vpp = load_velocity(nb.z),  vnn = load_velocity(nb.w);
-        vec3 p1p = (6.0 * xp - xpp - in_position) * 0.25;
-        vec3 p1n = (6.0 * xn - in_position - xnn) * 0.25;
-        vec3 v1p = (6.0 * vp - vpp - in_velocity) * 0.25;
-        vec3 v1n = (6.0 * vn - in_velocity - vnn) * 0.25;
-        out_position = (6.0 * in_position - p1p - p1n) * 0.25;
-        out_velocity = (6.0 * in_velocity - v1p - v1n) * 0.25;
+        vec3 p1p = (6.0 * xp - xpp - x) * 0.25;
+        vec3 p1n = (6.0 * xn - x - xnn) * 0.25;
+        vec3 v1p = (6.0 * vp - vpp - v) * 0.25;
+        vec3 v1n = (6.0 * vn - v - vnn) * 0.25;
+        position = (6.0 * x - p1p - p1n) * 0.25;
+        velocity = (6.0 * v - v1p - v1n) * 0.25;
     }
 
-    if (nb.y != cp_idx) {
+    if (nb.y != c) {
         vec3 next_tangent, next_support;
         frame_at(nb.y, next_tangent, next_support);
         float d = dot(support, next_support);
 
         bool flip = d < 0.0;
-        if (u_has_history != 0) {
-            bool prev_flip = (load_prev_flags(cp_idx) & FLAG_FLIP_NEXT) != 0u;
+        if (u_has_history) {
+            bool prev_flip = ((texelFetch(u_points_prev, int(c) * 3 + 2).x >> 24u) & FLAG_FLIP_NEXT) != 0u;
             float sigma = prev_flip ? -1.0 : 1.0;
             flip = (sigma * d < u_flip_threshold) ? !prev_flip : prev_flip;
         }
@@ -212,8 +174,8 @@ void main() {
         }
     }
 
-    out_secondary_structure_and_flags = (flags << 24u) | (in_secondary_structure_and_flags & 0x00FFFFFFu);
-    out_support_and_tangent_vector[0] = packSnorm2x16(support.xy);
-    out_support_and_tangent_vector[1] = packSnorm2x16(vec2(support.z, tangent.x));
-    out_support_and_tangent_vector[2] = packSnorm2x16(tangent.yz);
+    out_0 = uvec4(floatBitsToUint(position), w0.w);
+    out_1 = uvec4(floatBitsToUint(velocity), w1.w);
+    out_2 = uvec4((flags << 24u) | (w2.x & 0x00FFFFFFu),
+                  packSnorm2x16(support.xy), packSnorm2x16(vec2(support.z, tangent.x)), packSnorm2x16(tangent.yz));
 }

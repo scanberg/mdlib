@@ -1,0 +1,1110 @@
+/*-----------------------------------------------------------------------
+  Copyright (c) 2014, NVIDIA. All rights reserved.
+
+  Redistribution and use in source and binary forms, with or without
+  modification, are permitted provided that the following conditions
+  are met:
+   * Redistributions of source code must retain the above copyright
+     notice, this list of conditions and the following disclaimer.
+   * Neither the name of its contributors may be used to endorse
+     or promote products derived from this software without specific
+     prior written permission.
+
+  THIS SOFTWARE IS PROVIDED BY THE COPYRIGHT HOLDERS ``AS IS'' AND ANY
+  EXPRESS OR IMPLIED WARRANTIES, INCLUDING, BUT NOT LIMITED TO, THE
+  IMPLIED WARRANTIES OF MERCHANTABILITY AND FITNESS FOR A PARTICULAR
+  PURPOSE ARE DISCLAIMED.  IN NO EVENT SHALL THE COPYRIGHT OWNER OR
+  CONTRIBUTORS BE LIABLE FOR ANY DIRECT, INDIRECT, INCIDENTAL, SPECIAL,
+  EXEMPLARY, OR CONSEQUENTIAL DAMAGES (INCLUDING, BUT NOT LIMITED TO,
+  PROCUREMENT OF SUBSTITUTE GOODS OR SERVICES; LOSS OF USE, DATA, OR
+  PROFITS; OR BUSINESS INTERRUPTION) HOWEVER CAUSED AND ON ANY THEORY
+  OF LIABILITY, WHETHER IN CONTRACT, STRICT LIABILITY, OR TORT
+  (INCLUDING NEGLIGENCE OR OTHERWISE) ARISING IN ANY WAY OUT OF THE USE
+  OF THIS SOFTWARE, EVEN IF ADVISED OF THE POSSIBILITY OF SUCH DAMAGE.
+-----------------------------------------------------------------------*/
+
+// The depth linearization (post/depth_linear.frag) and proj_info are based on NVIDIA's gl_ssao sample and are covered by the
+// notice above
+
+#include <md_gl_post.h>
+#include <md_gl_util.h>
+
+#include <core/md_common.h>
+#include <core/md_log.h>
+#include <core/md_allocator.h>
+#include <core/md_vec_math.h>
+
+#include <GL/gl3w.h>
+
+#include <math.h>
+#include <string.h>
+
+#include <gl_post_shaders.inl>
+
+// Every pass is a triangle over the corner of the textures it draws into (target_set), which reads others (program_use). The
+// textures of md_gl_post_t can be larger than a view, which then has their corner.
+
+// ### CONSTANTS ###
+
+// The visibilities. None depends on the scale of the scene: the sampling range is in screen space and the occlusion test is
+// angular, so there is no radius in the world to tune.
+#define DEPTH_MAX_MIP    5          // Must match AO_MAX_MIP in ao.frag and ao_quality.frag
+#define AO_R_MIN         2.0f       // Smallest sampling distance in pixels
+#define AO_REACH         0.1f       // Largest, a fraction of the height of the view
+#define SHADOW_R_MIN     1.0f
+#define SHADOW_REACH     0.3f       // Further: a cavity is in the shadow of its rim as far below it as the slant of the light carries it
+#define SAMPLE_PATTERNS  16         // Of the frames of temporal ones
+
+// The depth of field, at half resolution
+#define DOF_TILE         8          // Pixels per side, must match TILE in the shaders
+#define DOF_MAX_COC      0.04f      // The circle of confusion is clamped to this fraction of the height of the view
+#define DOF_MAX_BANDS    8
+
+// The velocities, for motion blur: pixels per side of a tile
+#define VELOCITY_TILE    8
+
+#define MATERIAL_ROUGHNESS 0.4f
+#define MATERIAL_F0        0.04f
+
+// ### CONTEXT ###
+
+typedef enum {
+    PROGRAM_COPY,
+    PROGRAM_DEPTH_MIP,
+    PROGRAM_VELOCITY_TILE_MAX,
+    PROGRAM_VELOCITY_NEIGHBOR_MAX,
+    PROGRAM_DOF_PREPASS,
+    PROGRAM_DOF_TILE,
+    PROGRAM_DOF_GATHER,
+    PROGRAM_DOF_NEAR_DOWN,
+    PROGRAM_DOF_NEAR,
+    PROGRAM_DOF_FILL,
+    PROGRAM_DOF_COMPOSITE,
+    PROGRAM_COVERAGE,
+    PROGRAM_DISPLAY,
+    PROGRAM_LUMA,
+    PROGRAM_FXAA,
+    PROGRAM_TAA,                    // [+ upscale + 2 * motion blur]
+    PROGRAM_UPSCALE = PROGRAM_TAA + 4,
+    PROGRAM_SHARPEN,
+    PROGRAM_PRESENT,
+    PROGRAM_PRESENT_MARKS,
+
+    // [+ perspective]
+    PROGRAM_DEPTH_LINEAR,
+    PROGRAM_AO                  = PROGRAM_DEPTH_LINEAR + 2,
+    PROGRAM_AO_QUALITY          = PROGRAM_AO + 2,
+    PROGRAM_SHADOW              = PROGRAM_AO_QUALITY + 2,
+    PROGRAM_VISIBILITY_TEMPORAL = PROGRAM_SHADOW + 2,
+    PROGRAM_VISIBILITY_BLUR     = PROGRAM_VISIBILITY_TEMPORAL + 2,
+    PROGRAM_VISIBILITY_UPSAMPLE = PROGRAM_VISIBILITY_BLUR + 2,
+    PROGRAM_COMPOSE             = PROGRAM_VISIBILITY_UPSAMPLE + 2,
+    PROGRAM_COUNT               = PROGRAM_COMPOSE + 2,
+} program_t;
+
+// What was accumulated over the frames of a view: written to one texture while the other, of the last frame, is read
+typedef struct {
+    GLuint tex[2];
+    int    curr;                    // Which was written last
+    bool   valid;
+    int    width, height;           // Of the view it is of
+    int    source;                  // What it was made of
+    md_float4x4_t view, proj;
+} history_t;
+
+struct md_gl_post_t {
+    GLuint program[PROGRAM_COUNT];
+    GLuint vao;
+    GLuint fbo;
+    uint32_t attached;              // To the framebuffer, how many textures
+    float  time;                    // Seeds the noise
+
+    int width, height;              // The textures which are of the size of the G-buffer
+    int out_width, out_height;      // Those which are of the size of the image shown
+
+    GLuint depth;                   // R32F: linear, with DEPTH_MAX_MIP mips of a rotated grid
+    int    depth_levels;
+    GLuint hdr[2];                  // Ping-pong: shading, depth of field
+    GLuint ldr[2];                  // Ping-pong: everything after the display transform
+    GLuint out[2];                  // The same once it is upscaled
+    GLuint coverage[2];             // R8: of the geometry, sharp and through the depth of field
+    GLuint rgbl;                    // RGBA8: color and luma for FXAA
+    GLuint velocity[2];             // RG16F: the largest of each tile, and of the tiles about it
+    int    velocity_width, velocity_height;
+
+    struct {                        // RG16 (ambient occlusion, shadow): how much there is to see of the light
+        GLuint    half[2];          // Half res, ping-pong
+        GLuint    full;             // What is used
+        history_t history;          // Half res RGBA32F (the two, frame count, linear depth)
+        uint32_t  frame;            // Which sample pattern
+    } visibility;
+
+    history_t taa;                  // RGB10_A2, of the size of the image shown
+    int       taa_width, taa_height;
+
+    struct {
+        int    width, height;       // Half res
+        GLuint half_color;          // Half res RGBA16F: color + signed circle of confusion
+        GLuint far_layer;           // Half res RGBA16F: the far layer, filled
+        GLuint near_layer;          // Half res RGBA16F: the near layer, premultiplied
+        GLuint tile[2];             // Tile res RGBA16F: (max near, max far, min near circle), and of the tiles about it
+        GLuint src[3];              // Half res RGBA16F: near, far (mipmapped), circle (mipmapped)
+        GLuint far_pull;            // Half res RGBA16F, mipmapped: the far layer as gathered, with holes at the foreground
+        GLuint far_push;            // Quarter res RGBA16F, mipmapped: level i holds the filled far layer of level i + 1 of far_pull
+        int    pull_levels;
+        GLuint band_src;            // RGBA16F, level i: the source of near band i + 1
+        GLuint band_coc;            // R16F,    level i: its circle of confusion
+        GLuint band_acc;            // RGBA16F, level i: the near field of bands i + 1 and up
+        int    band_top;            // The coarsest near band
+        int    band_width, band_height;     // Of level 0 of the band textures (level 1 of the pyramid, padded)
+    } dof;
+};
+
+// What the passes know of the view
+typedef struct {
+    int  width, height;             // The G-buffer's part of its textures
+    int  out_width, out_height;     // The viewport
+    bool perspective;
+    md_float4x4_t view, proj, prev_view, prev_proj;
+    md_float2_t jitter, prev_jitter;            // In pixels of the G-buffer
+    md_float4_t proj_info, prev_proj_info;
+    float pixel_scale;              // The size of a pixel in the world: at depth 1 (perspective), or anywhere (orthographic)
+    float z_near, z_far;
+} view_t;
+
+// ### PROGRAMS ###
+
+#define MAX_SAMPLERS 5
+#define SAMPLERS(...) (const char* const[MAX_SAMPLERS]){__VA_ARGS__}
+
+static GLuint program_create(const char* name, md_str_t frag, const char* defines, const char* const samplers[MAX_SAMPLERS]) {
+    const md_str_t version = MD_STR_LIT("#version 410 core\n");
+    const GLuint program = md_gl_program_create(&(md_gl_program_desc_t){
+        .name = name,
+        .vert = {version, MD_GL_SRC(quad_vert)},
+        .frag = {version, md_str_from_cstr(defines), frag},
+    });
+    if (program) {
+        // The unit of a sampler is its place in the list, which is that of its texture in program_use
+        glUseProgram(program);
+        for (int i = 0; i < MAX_SAMPLERS && samplers[i]; ++i) {
+            glUniform1i(glGetUniformLocation(program, samplers[i]), i);
+        }
+        glUseProgram(0);
+    }
+    return program;
+}
+
+static bool programs_create(md_gl_post_t* post) {
+    GLuint* p = post->program;
+    p[PROGRAM_COPY]                  = program_create("copy",                  MD_GL_SRC(copy_frag),                  "\n", SAMPLERS("u_texture"));
+    p[PROGRAM_DEPTH_MIP]             = program_create("depth mip",             MD_GL_SRC(depth_mip_frag),             "\n", SAMPLERS("u_tex_linear_depth"));
+    p[PROGRAM_VELOCITY_TILE_MAX]     = program_create("velocity tile max",     MD_GL_SRC(velocity_tile_max_frag),     "#define TILE_SIZE " MD_STRINGIFY_VAL(VELOCITY_TILE) "\n", SAMPLERS("u_tex_vel", "u_tex_linear_depth"));
+    p[PROGRAM_VELOCITY_NEIGHBOR_MAX] = program_create("velocity neighbor max", MD_GL_SRC(velocity_neighbor_max_frag), "\n", SAMPLERS("u_tex_vel", "u_tex_linear_depth"));
+    p[PROGRAM_DOF_PREPASS]           = program_create("dof prepass",           MD_GL_SRC(dof_prepass_frag),           "\n", SAMPLERS("u_tex_color", "u_tex_linear_depth"));
+    p[PROGRAM_DOF_TILE]              = program_create("dof tile",              MD_GL_SRC(dof_tile_frag),              "\n", SAMPLERS("u_tex", "u_tex_near_src", "u_tex_coc_src"));
+    p[PROGRAM_DOF_GATHER]            = program_create("dof gather",            MD_GL_SRC(dof_gather_frag),            "\n", SAMPLERS("u_tex", "u_tex_tile", "u_tex_far_src", "u_tex_coc_src"));
+    p[PROGRAM_DOF_NEAR_DOWN]         = program_create("dof near down",         MD_GL_SRC(dof_near_down_frag),         "\n", SAMPLERS("u_tex_near_src", "u_tex_coc_src"));
+    p[PROGRAM_DOF_NEAR]              = program_create("dof near",              MD_GL_SRC(dof_near_frag),              "\n", SAMPLERS("u_tex_src", "u_tex_coc", "u_tex_up", "u_tex_tile"));
+    p[PROGRAM_DOF_FILL]              = program_create("dof fill",              MD_GL_SRC(dof_fill_frag),              "\n", SAMPLERS("u_tex_pull", "u_tex_coarse"));
+    p[PROGRAM_DOF_COMPOSITE]         = program_create("dof composite",         MD_GL_SRC(dof_composite_frag),         "\n", SAMPLERS("u_tex_color", "u_tex_linear_depth", "u_tex_far", "u_tex_near"));
+    p[PROGRAM_COVERAGE]              = program_create("coverage",              MD_GL_SRC(coverage_frag),              "\n", SAMPLERS("u_texture"));
+    p[PROGRAM_DISPLAY]               = program_create("display transform",     MD_GL_SRC(display_frag),               "\n", SAMPLERS("u_texture", "u_texture_coverage", "u_texture_iso"));
+    p[PROGRAM_LUMA]                  = program_create("luma",                  MD_GL_SRC(luma_frag),                  "\n", SAMPLERS("u_tex_rgba"));
+    p[PROGRAM_FXAA]                  = program_create("fxaa",                  MD_GL_SRC(fxaa_frag),                  "#define FXAA_PC 1\n#define FXAA_GLSL_130 1\n#define FXAA_QUALITY__PRESET 12\n", SAMPLERS("u_tex_rgbl"));
+    p[PROGRAM_UPSCALE]               = program_create("upscale",               MD_GL_SRC(upscale_frag),               "\n", SAMPLERS("u_tex"));
+    p[PROGRAM_SHARPEN]               = program_create("sharpen",               MD_GL_SRC(sharpen_frag),               "\n", SAMPLERS("u_tex"));
+    p[PROGRAM_PRESENT]               = program_create("present",               MD_GL_SRC(present_frag),               "\n", SAMPLERS("u_texture"));
+    p[PROGRAM_PRESENT_MARKS]         = program_create("present marks",         MD_GL_SRC(present_frag),               "#define MARKS 1\n", SAMPLERS("u_texture", "u_marks", "u_marks_group"));
+
+    static const char* const taa_defines[4] = {
+        "#define USE_MOTION_BLUR 0\n#define UPSCALE 0\n", "#define USE_MOTION_BLUR 0\n#define UPSCALE 1\n",
+        "#define USE_MOTION_BLUR 1\n#define UPSCALE 0\n", "#define USE_MOTION_BLUR 1\n#define UPSCALE 1\n",
+    };
+    for (int i = 0; i < 4; ++i) {
+        p[PROGRAM_TAA + i] = program_create("taa", MD_GL_SRC(taa_frag), taa_defines[i], SAMPLERS("u_tex_linear_depth", "u_tex_main", "u_tex_prev", "u_tex_vel", "u_tex_vel_neighbormax"));
+    }
+
+    static const char* const view_defines[2] = {"#define PERSPECTIVE 0\n", "#define PERSPECTIVE 1\n"};
+    for (int i = 0; i < 2; ++i) {
+        const char* d = view_defines[i];
+        p[PROGRAM_DEPTH_LINEAR        + i] = program_create("depth linear",        MD_GL_SRC(depth_linear_frag),        d, SAMPLERS("u_tex_depth"));
+        p[PROGRAM_AO                  + i] = program_create("ao",                  MD_GL_SRC(ao_frag),                  d, SAMPLERS("u_tex_linear_depth", "u_tex_normal"));
+        p[PROGRAM_AO_QUALITY          + i] = program_create("ao quality",          MD_GL_SRC(ao_quality_frag),          d, SAMPLERS("u_tex_linear_depth", "u_tex_normal"));
+        p[PROGRAM_SHADOW              + i] = program_create("shadow",              MD_GL_SRC(shadow_frag),              d, SAMPLERS("u_tex_linear_depth", "u_tex_normal"));
+        p[PROGRAM_VISIBILITY_TEMPORAL + i] = program_create("visibility temporal", MD_GL_SRC(visibility_temporal_frag), d, SAMPLERS("u_tex_visibility", "u_tex_linear_depth", "u_tex_normal", "u_tex_history", "u_tex_velocity"));
+        p[PROGRAM_VISIBILITY_BLUR     + i] = program_create("visibility blur",     MD_GL_SRC(visibility_blur_frag),     d, SAMPLERS("u_tex_visibility", "u_tex_linear_depth", "u_tex_normal"));
+        p[PROGRAM_VISIBILITY_UPSAMPLE + i] = program_create("visibility upsample", MD_GL_SRC(visibility_upsample_frag), d, SAMPLERS("u_tex_visibility", "u_tex_linear_depth"));
+        p[PROGRAM_COMPOSE             + i] = program_create("compose",             MD_GL_SRC(compose_frag),             d, SAMPLERS("u_texture_depth", "u_texture_color", "u_texture_normal", "u_texture_visibility"));
+    }
+
+    for (int i = 0; i < PROGRAM_COUNT; ++i) {
+        if (!p[i]) return false;
+    }
+    return true;
+}
+
+// ### PASSES ###
+
+// Textures for the two arguments they are passed by, the names and how many
+#define TEXTURES(...) (const GLuint[]){__VA_ARGS__}, (uint32_t)(sizeof((const GLuint[]){__VA_ARGS__}) / sizeof(GLuint))
+
+// The pass draws into a level of these textures, all of it or their corner
+static void target_set(md_gl_post_t* post, int width, int height, int level, const GLuint tex[], uint32_t count) {
+    static const GLenum buffers[] = {GL_COLOR_ATTACHMENT0, GL_COLOR_ATTACHMENT1, GL_COLOR_ATTACHMENT2, GL_COLOR_ATTACHMENT3};
+    MD_ASSERT(count <= MD_COUNTOF(buffers));
+    glBindFramebuffer(GL_DRAW_FRAMEBUFFER, post->fbo);
+    for (uint32_t i = 0; i < count; ++i) {
+        glFramebufferTexture2D(GL_DRAW_FRAMEBUFFER, buffers[i], GL_TEXTURE_2D, tex[i], level);
+    }
+    for (uint32_t i = count; i < post->attached; ++i) {
+        glFramebufferTexture2D(GL_DRAW_FRAMEBUFFER, buffers[i], GL_TEXTURE_2D, 0, 0);
+    }
+    post->attached = count;
+    glDrawBuffers((GLsizei)count, buffers);
+    glViewport(0, 0, width, height);
+}
+
+// The pass reads these textures: those of the samplers of the program, in order (programs_create)
+static GLuint program_use(const md_gl_post_t* post, int program, const GLuint tex[], uint32_t count) {
+    for (uint32_t i = 0; i < count; ++i) {
+        glActiveTexture(GL_TEXTURE0 + i);
+        glBindTexture(GL_TEXTURE_2D, tex[i]);
+    }
+    glUseProgram(post->program[program]);
+    return post->program[program];
+}
+
+static void set_int  (GLuint p, const char* name, int x)                            { glUniform1i(glGetUniformLocation(p, name), x); }
+static void set_float(GLuint p, const char* name, float x)                          { glUniform1f(glGetUniformLocation(p, name), x); }
+static void set_vec2 (GLuint p, const char* name, float x, float y)                 { glUniform2f(glGetUniformLocation(p, name), x, y); }
+static void set_vec3 (GLuint p, const char* name, const md_float3_t* v, int count)  { glUniform3fv(glGetUniformLocation(p, name), count, v->elem); }
+static void set_vec4 (GLuint p, const char* name, const md_float4_t* v, int count)  { glUniform4fv(glGetUniformLocation(p, name), count, v->elem); }
+static void set_mat4 (GLuint p, const char* name, const md_float4x4_t* m)           { glUniformMatrix4fv(glGetUniformLocation(p, name), 1, GL_FALSE, &m->elem[0][0]); }
+
+static void draw(void) {
+    glDrawArrays(GL_TRIANGLES, 0, 3);
+}
+
+// Restricts what is read of the texture bound to some of its levels, so that another can be drawn into
+static void texture_set_levels(int base, int max) {
+    glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_BASE_LEVEL, base);
+    glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_MAX_LEVEL,  max);
+}
+
+static void texture_make(GLuint* tex, GLint format, int width, int height, int levels, GLenum min_filter, GLenum mag_filter) {
+    if (!*tex) glGenTextures(1, tex);
+    glBindTexture(GL_TEXTURE_2D, *tex);
+    for (int level = 0; level < levels; ++level) {
+        // There is no data, but its format and type have to be ones which go with the internal format
+        glTexImage2D(GL_TEXTURE_2D, level, format, MD_MAX(width >> level, 1), MD_MAX(height >> level, 1), 0, GL_RGBA, GL_FLOAT, NULL);
+    }
+    texture_set_levels(0, levels - 1);
+    glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_MIN_FILTER, (GLint)min_filter);
+    glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_MAG_FILTER, (GLint)mag_filter);
+    glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_WRAP_S, GL_CLAMP_TO_EDGE);
+    glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_WRAP_T, GL_CLAMP_TO_EDGE);
+    glBindTexture(GL_TEXTURE_2D, 0);
+}
+
+static int mip_count(int width, int height) {
+    int levels = 1;
+    while ((width >> levels) > 0 || (height >> levels) > 0) ++levels;
+    return levels;
+}
+
+// The other one of a pair
+static inline GLuint other(const GLuint pair[2], GLuint tex) {
+    return pair[tex == pair[0]];
+}
+
+// ### TEXTURES ###
+
+static void visibility_make(md_gl_post_t* post, int width, int height) {
+    // Must have the dimensions of level 1 of the linear depth, which has the depths that go with it
+    const int w = MD_MAX(width / 2, 1);
+    const int h = MD_MAX(height / 2, 1);
+    for (int i = 0; i < 2; ++i) {
+        texture_make(&post->visibility.half[i], GL_RG16, w, h, 1, GL_NEAREST, GL_NEAREST);
+        // 32 bits, for the depth: the test of the history goes by it, which works at the scale of the footprint of a pixel. Half
+        // floats are as coarse as 1e-3 of their value, more than a footprint at 4K, and the jitter of the camera then moves depths
+        // from one to the next, frame by frame.
+        texture_make(&post->visibility.history.tex[i], GL_RGBA32F, w, h, 1, GL_NEAREST, GL_NEAREST);
+    }
+    texture_make(&post->visibility.full, GL_RG16, width, height, 1, GL_NEAREST, GL_NEAREST);
+    post->visibility.history.valid = false;
+}
+
+static void dof_make(md_gl_post_t* post, int width, int height) {
+    const int w = MD_MAX(width / 2, 1);
+    const int h = MD_MAX(height / 2, 1);
+    post->dof.width  = w;
+    post->dof.height = h;
+    texture_make(&post->dof.half_color, GL_RGBA16F, w, h, 1, GL_LINEAR, GL_LINEAR);
+    texture_make(&post->dof.far_layer,  GL_RGBA16F, w, h, 1, GL_LINEAR, GL_LINEAR);
+    texture_make(&post->dof.near_layer, GL_RGBA16F, w, h, 1, GL_LINEAR, GL_LINEAR);
+    for (int i = 0; i < 2; ++i) {
+        texture_make(&post->dof.tile[i], GL_RGBA16F, MD_DIV_UP(w, DOF_TILE), MD_DIV_UP(h, DOF_TILE), 1, GL_NEAREST, GL_NEAREST);
+    }
+    const int levels = mip_count(w, h);
+    texture_make(&post->dof.src[0], GL_RGBA16F, w, h, 1,      GL_NEAREST, GL_NEAREST);
+    texture_make(&post->dof.src[1], GL_RGBA16F, w, h, levels, GL_LINEAR_MIPMAP_LINEAR, GL_LINEAR);
+    texture_make(&post->dof.src[2], GL_RGBA16F, w, h, levels, GL_LINEAR_MIPMAP_LINEAR, GL_LINEAR);
+
+    // The push reads one level at a time, bilinear within it
+    texture_make(&post->dof.far_pull, GL_RGBA16F, w, h, levels, GL_LINEAR_MIPMAP_LINEAR, GL_LINEAR);
+    texture_make(&post->dof.far_push, GL_RGBA16F, MD_MAX(w / 2, 1), MD_MAX(h / 2, 1), mip_count(MD_MAX(w / 2, 1), MD_MAX(h / 2, 1)), GL_LINEAR, GL_LINEAR);
+    post->dof.pull_levels = levels;
+
+    // Near bands 1..top at the pyramid levels 1..top, padded to a multiple of the coarsest texel so that every level covers all
+    // of the view. The coarsest: band L holds circles of up to 2^(L + 1.5) half res pixels (dof_near.frag)
+    const float max_coc = DOF_MAX_COC * (float)height * 0.5f;
+    const int   top     = MD_CLAMP((int)ceilf(log2f(MD_MAX(max_coc, 1.0f)) - 1.5f), 1, DOF_MAX_BANDS - 1);
+    post->dof.band_top    = top;
+    post->dof.band_width  = MD_DIV_UP(w, 1 << top) << (top - 1);
+    post->dof.band_height = MD_DIV_UP(h, 1 << top) << (top - 1);
+    texture_make(&post->dof.band_src, GL_RGBA16F, post->dof.band_width, post->dof.band_height, top, GL_NEAREST_MIPMAP_NEAREST, GL_LINEAR);
+    texture_make(&post->dof.band_coc, GL_R16F,    post->dof.band_width, post->dof.band_height, top, GL_NEAREST_MIPMAP_NEAREST, GL_LINEAR);
+    texture_make(&post->dof.band_acc, GL_RGBA16F, post->dof.band_width, post->dof.band_height, top, GL_LINEAR_MIPMAP_NEAREST,  GL_LINEAR);
+}
+
+// For G-buffers of width x height, and images of out_width x out_height
+static void reserve(md_gl_post_t* post, int width, int height, int out_width, int out_height) {
+    if (width != post->width || height != post->height) {
+        // 32 bits: 16 cannot hold the far plane (1e5 > 65504), and are as coarse as the footprint of a pixel at high resolutions
+        post->depth_levels = MD_MIN(mip_count(width, height), DEPTH_MAX_MIP + 1);
+        texture_make(&post->depth, GL_R32F, width, height, post->depth_levels, GL_NEAREST_MIPMAP_NEAREST, GL_LINEAR);
+
+        // R11F_G11F_B10F is fine for linear radiance, but its mantissas of 6, 6 and 5 bits are too coarse for the values after the
+        // display transform (steps of 1/128 and 1/64 near white: visible bands, and the TAA can get stuck). Those are in RGB10_A2
+        for (int i = 0; i < 2; ++i) {
+            texture_make(&post->hdr[i],      GL_R11F_G11F_B10F, width, height, 1, GL_LINEAR, GL_LINEAR);
+            texture_make(&post->ldr[i],      GL_RGB10_A2,       width, height, 1, GL_LINEAR, GL_LINEAR);
+            texture_make(&post->coverage[i], GL_R8,             width, height, 1, GL_LINEAR, GL_LINEAR);
+        }
+        texture_make(&post->rgbl, GL_RGBA8, width, height, 1, GL_LINEAR, GL_LINEAR);
+
+        post->velocity_width  = MD_MAX(width  / VELOCITY_TILE, 1);
+        post->velocity_height = MD_MAX(height / VELOCITY_TILE, 1);
+        texture_make(&post->velocity[0], GL_RG16F, post->velocity_width, post->velocity_height, 1, GL_NEAREST, GL_NEAREST);
+        texture_make(&post->velocity[1], GL_RG16F, post->velocity_width, post->velocity_height, 1, GL_LINEAR, GL_LINEAR);
+
+        visibility_make(post, width, height);
+        dof_make(post, width, height);
+        post->width  = width;
+        post->height = height;
+    }
+    if (out_width != post->out_width || out_height != post->out_height) {
+        for (int i = 0; i < 2; ++i) {
+            texture_make(&post->out[i], GL_RGB10_A2, out_width, out_height, 1, GL_LINEAR, GL_LINEAR);
+        }
+        post->out_width  = out_width;
+        post->out_height = out_height;
+    }
+}
+
+md_gl_post_t* md_gl_post_create(void) {
+    md_gl_post_t* post = md_alloc(md_get_heap_allocator(), sizeof(md_gl_post_t));
+    md_memset(post, 0, sizeof(md_gl_post_t));
+    if (!programs_create(post)) {
+        md_gl_post_destroy(post);
+        return NULL;
+    }
+    glGenVertexArrays(1, &post->vao);
+    glGenFramebuffers(1, &post->fbo);
+    return post;
+}
+
+void md_gl_post_destroy(md_gl_post_t* post) {
+    if (!post) return;
+    for (int i = 0; i < PROGRAM_COUNT; ++i) {
+        glDeleteProgram(post->program[i]);
+    }
+    // Names of 0, of what was never made, are ignored
+    const GLuint textures[] = {
+        post->depth, post->hdr[0], post->hdr[1], post->ldr[0], post->ldr[1], post->out[0], post->out[1], post->coverage[0], post->coverage[1],
+        post->rgbl, post->velocity[0], post->velocity[1],
+        post->visibility.half[0], post->visibility.half[1], post->visibility.full, post->visibility.history.tex[0], post->visibility.history.tex[1],
+        post->taa.tex[0], post->taa.tex[1],
+        post->dof.half_color, post->dof.far_layer, post->dof.near_layer, post->dof.tile[0], post->dof.tile[1],
+        post->dof.src[0], post->dof.src[1], post->dof.src[2], post->dof.far_pull, post->dof.far_push,
+        post->dof.band_src, post->dof.band_coc, post->dof.band_acc,
+    };
+    glDeleteTextures((GLsizei)MD_COUNTOF(textures), textures);
+    glDeleteFramebuffers(1, &post->fbo);
+    glDeleteVertexArrays(1, &post->vao);
+    md_free(md_get_heap_allocator(), post, sizeof(md_gl_post_t));
+}
+
+// ### VIEW ###
+
+static inline bool is_perspective(const md_float4x4_t* proj) {
+    return proj->elem[2][3] != 0.0f;
+}
+
+// A position in view space is ((uv * xy + zw) * z, z) (perspective) or (uv * xy + zw, z) (orthographic), z the linear depth.
+// The offsets of x and y have the same sign. The original flips that of y, which only shows where the frustum is off center:
+// with the jitter it misplaced every position by twice that of y.
+static md_float4_t proj_info_make(const md_float4x4_t* proj) {
+    const float sx = 1.0f / proj->elem[0][0];
+    const float sy = 1.0f / proj->elem[1][1];
+    if (is_perspective(proj)) {
+        return (md_float4_t){2.0f * sx, 2.0f * sy, -(1.0f - proj->elem[2][0]) * sx, -(1.0f - proj->elem[2][1]) * sy};
+    }
+    return (md_float4_t){2.0f * sx, 2.0f * sy, -(1.0f + proj->elem[3][0]) * sx, -(1.0f + proj->elem[3][1]) * sy};
+}
+
+// The jitter of a projection in pixels
+static md_float2_t jitter_make(const md_float4x4_t* proj, int width, int height) {
+    const md_float2_t uv = md_gl_jitter_uv(proj);
+    return (md_float2_t){uv.x * (float)width, uv.y * (float)height};
+}
+
+static md_float4x4_t matrix_load(const float* m) {
+    md_float4x4_t r;
+    md_memcpy(&r, m, sizeof(r));
+    return r;
+}
+
+static view_t view_make(const md_gl_post_input_t* in, int out_width, int out_height) {
+    const md_gl_camera_t* c = &in->camera;
+    const int width  = in->gbuffer->width;
+    const int height = in->gbuffer->height;
+    view_t v = {
+        .width = width, .height = height, .out_width = out_width, .out_height = out_height,
+        .view = matrix_load(c->view), .proj = matrix_load(c->proj),
+        .prev_view = matrix_load(c->prev_view ? c->prev_view : c->view),
+        .prev_proj = matrix_load(c->prev_proj ? c->prev_proj : c->proj),
+    };
+    v.perspective    = is_perspective(&v.proj);
+    // As the depths were made: of a far plane far away there is little left in the projection, but what is lost of it is lost there
+    // too
+    const float a = v.proj.elem[2][2];
+    const float b = v.proj.elem[3][2];
+    v.z_near         = v.perspective ? b / (a - 1.0f) : (b + 1.0f) / a;
+    v.z_far          = v.perspective ? b / (a + 1.0f) : (b - 1.0f) / a;
+    v.jitter         = jitter_make(&v.proj, width, height);
+    v.prev_jitter    = jitter_make(&v.prev_proj, width, height);
+    v.proj_info      = proj_info_make(&v.proj);
+    v.prev_proj_info = proj_info_make(&v.prev_proj);
+    v.pixel_scale    = v.proj_info.y / (float)height;
+    return v;
+}
+
+// ### HISTORY ###
+
+// Written in the frame before of this very view, of its size and made of the same: another shows at once instead of blending into it
+static bool history_usable(const history_t* h, const view_t* v, int width, int height, int source) {
+    return h->valid && h->source == source && h->width == width && h->height == height &&
+        memcmp(&h->view, &v->prev_view, sizeof(md_float4x4_t)) == 0 &&
+        memcmp(&h->proj, &v->prev_proj, sizeof(md_float4x4_t)) == 0;
+}
+
+// The other one is what was just written
+static void history_swap(history_t* h, const view_t* v, int width, int height, int source) {
+    h->curr   ^= 1;
+    h->valid   = true;
+    h->width   = width;
+    h->height  = height;
+    h->source  = source;
+    h->view    = v->view;
+    h->proj    = v->proj;
+}
+
+// ### SHADING ###
+
+md_gl_lighting_t md_gl_lighting(md_gl_shading_mode_t mode) {
+    // Physical: the key light from the upper right, 55 degrees off the view axis, which models the shapes, and light from all
+    // around, nearly uniform: a sky a little brighter than the ground, which keeps a hint of up and down. The side away from the
+    // key light keeps about 0.37 of the lit side. A white surface facing the viewer:
+    //   key: 0.87 * cos(55 deg) = 0.50, environment: (0.59 + 0.49) / 2 = 0.54
+    // which, less what the specular reflection takes off the diffuse (Fresnel, about 3.5%), is a diffuse reflection of 1:
+    // reference white. The specular reflection adds about 0.02 (the neutral curve takes off 0.04). Facing the key light it is
+    // about 1.4.
+    // Basic: from the upper right too, but 27 degrees off the view axis, so the surfaces facing the viewer keep close to their
+    // full color. The radiances are not used.
+    const md_float3_t dir = mode == MD_GL_SHADING_BASIC ? (md_float3_t){0.3f, 0.4f, 1.0f} : (md_float3_t){1.0f, 1.0f, 1.0f};
+    return (md_gl_lighting_t){
+        .light_dir        = md_float3_normalize(dir),
+        .light_irradiance = md_float3_set1(0.87f * (float)MD_PI),
+        .sky_radiance     = md_float3_set1(0.59f),
+        .ground_radiance  = md_float3_set1(0.49f),
+    };
+}
+
+// The G-buffer lit: the visibilities are applied to the light they are of, that of the surroundings and that of the key light
+static void compose(md_gl_post_t* post, const view_t* v, const md_gl_gbuffer_t* g, const md_gl_shading_t* s, GLuint visibility, GLuint dst) {
+    md_gl_section_push("Compose");
+    const md_gl_lighting_t light = md_gl_lighting(s->mode);
+    const float env = MD_MAX(s->environment, 0.0f);
+    const md_float3_t sky    = md_float3_mul1(light.sky_radiance, env);
+    const md_float3_t ground = md_float3_mul1(light.ground_radiance, env);
+
+    target_set(post, v->width, v->height, 0, TEXTURES(dst));
+    const GLuint p = program_use(post, PROGRAM_COMPOSE + v->perspective, TEXTURES(post->depth, g->color, g->normal, visibility));
+    set_vec4 (p, "u_proj_info",       &v->proj_info, 1);
+    set_vec2 (p, "u_inv_viewport",    1.0f / (float)v->width, 1.0f / (float)v->height);
+    set_float(p, "u_linear_colors",   s->colors == MD_GL_COLORS_LINEAR ? 1.0f : 0.0f);
+    set_float(p, "u_light_strength",  MD_MAX(s->light, 0.0f));
+    set_vec3 (p, "u_light_dir",       &light.light_dir, 1);
+    set_vec3 (p, "u_dir_radiance",    &light.light_irradiance, 1);
+    set_vec3 (p, "u_sky_radiance",    &sky, 1);
+    set_vec3 (p, "u_ground_radiance", &ground, 1);
+    set_float(p, "u_roughness",       MATERIAL_ROUGHNESS);
+    set_float(p, "u_F0",              MATERIAL_F0);
+    set_float(p, "u_basic",           s->mode == MD_GL_SHADING_BASIC ? 1.0f : 0.0f);
+    set_float(p, "u_basic_ambient",   MD_CLAMP(s->ambient, 0.0f, 1.0f));
+    set_float(p, "u_basic_specular",  MD_MAX(s->specular, 0.0f));
+    draw();
+    md_gl_section_pop();
+}
+
+// ### DEPTH AND VELOCITY ###
+
+static void linearize_depth(md_gl_post_t* post, const view_t* v, GLuint depth, bool mips) {
+    md_gl_section_push("Linearize Depth");
+    target_set(post, v->width, v->height, 0, TEXTURES(post->depth));
+    const GLuint p = program_use(post, PROGRAM_DEPTH_LINEAR + v->perspective, TEXTURES(depth));
+    const md_float3_t clip_info = {v->z_near * v->z_far, v->z_near - v->z_far, v->z_far};
+    set_vec3(p, "u_clip_info", &clip_info, 1);
+    draw();
+    md_gl_section_pop();
+
+    if (!mips) return;
+    md_gl_section_push("Linear Depth Mipmaps");
+    for (int level = 1; level < post->depth_levels; ++level) {
+        // The texels which any pixel of the view is in, if they are there: a level is rounded down
+        const int w = MD_MIN(MD_DIV_UP(v->width,  1 << level), MD_MAX(post->width  >> level, 1));
+        const int h = MD_MIN(MD_DIV_UP(v->height, 1 << level), MD_MAX(post->height >> level, 1));
+        target_set(post, w, h, level, TEXTURES(post->depth));
+        const GLuint q = program_use(post, PROGRAM_DEPTH_MIP, TEXTURES(post->depth));
+        texture_set_levels(level - 1, level - 1);
+        set_int(q, "u_src_lod", 0);
+        draw();
+    }
+    texture_set_levels(0, post->depth_levels - 1);
+    md_gl_section_pop();
+}
+
+// The largest velocity about each tile, which is what the pixels it moves over are blurred by
+static void velocity_max(md_gl_post_t* post, GLuint velocity) {
+    md_gl_section_push("Velocity Max");
+    target_set(post, post->velocity_width, post->velocity_height, 0, TEXTURES(post->velocity[0]));
+    program_use(post, PROGRAM_VELOCITY_TILE_MAX, TEXTURES(velocity, post->depth));
+    draw();
+    target_set(post, post->velocity_width, post->velocity_height, 0, TEXTURES(post->velocity[1]));
+    const GLuint p = program_use(post, PROGRAM_VELOCITY_NEIGHBOR_MAX, TEXTURES(post->velocity[0], post->depth));
+    set_vec2(p, "u_tex_vel_texel_size", 1.0f / (float)post->velocity_width, 1.0f / (float)post->velocity_height);
+    draw();
+    md_gl_section_pop();
+}
+
+// ### OCCLUSION ###
+//
+// How much there is to see of the surroundings (the ambient occlusion) and of the key light (the shadow): the two channels of a
+// texture. Each has an estimator, which writes its own at half resolution. What follows only goes by the geometry, and does both:
+//   - temporal: accumulated in a history, reprojected by the velocities, of estimates whose pattern changes with the frame;
+//   - a separable bilateral blur;
+//   - a joint bilateral upsample to full resolution.
+
+// Of the pass that program does, with the uniforms all of them have
+static GLuint occlusion_program_use(const md_gl_post_t* post, const view_t* v, int program, const GLuint tex[], uint32_t count) {
+    const GLuint p = program_use(post, program + v->perspective, tex, count);
+    set_vec4 (p, "u_proj_info", &v->proj_info, 1);
+    set_vec2 (p, "u_full_res",  (float)v->width, (float)v->height);
+    set_float(p, "u_px_scale",  v->pixel_scale);
+    set_float(p, "u_z_max",     0.99f * v->z_far);      // What is behind it is the background, which is at z_far
+    return p;
+}
+
+// Writes to one channel of the target
+static GLuint estimator_use(const md_gl_post_t* post, const view_t* v, int program, int channel, GLuint normal, float r_min, float reach, int frame) {
+    glColorMask(channel == 0, channel == 1, false, false);
+    const GLuint p = occlusion_program_use(post, v, program, TEXTURES(post->depth, normal));
+    set_float(p, "u_r_min", r_min);
+    set_float(p, "u_r_max", MD_MAX(reach * (float)v->height, 2.0f * r_min));
+    set_int  (p, "u_frame", frame);
+    return p;
+}
+
+static inline bool use_ao    (const md_gl_post_settings_t* s) { return s->occlusion.ao.enabled; }
+static inline bool use_shadow(const md_gl_post_settings_t* s) { return s->occlusion.shadow.enabled && s->shading.light > 0.0f; }
+
+// The visibilities over the view, 1 of what is off
+static GLuint occlusion(md_gl_post_t* post, const view_t* v, const md_gl_gbuffer_t* g, const md_gl_post_settings_t* settings) {
+    static const float visible[4] = {1, 1, 1, 1};
+    const bool ao         = use_ao(settings);
+    const bool shadow     = use_shadow(settings);
+    const bool temporal   = settings->occlusion.temporal;
+    const int  ao_program = settings->occlusion.ao.mode == MD_GL_AO_QUALITY ? PROGRAM_AO_QUALITY : PROGRAM_AO;
+    const GLuint full = post->visibility.full;
+    if (!ao && !shadow) {
+        target_set(post, v->width, v->height, 0, TEXTURES(full));
+        glClearBufferfv(GL_COLOR, 0, visible);
+        return full;
+    }
+
+    const int half_w = MD_MAX(v->width / 2, 1);
+    const int half_h = MD_MAX(v->height / 2, 1);
+    const int frame  = temporal ? (int)(post->visibility.frame++ % SAMPLE_PATTERNS) : 0;
+    GLuint curr = post->visibility.half[0];
+
+    md_gl_section_push("Occlusion");
+    target_set(post, half_w, half_h, 0, TEXTURES(curr));
+    if (!ao || !shadow) {
+        glClearBufferfv(GL_COLOR, 0, visible);
+    }
+    if (ao) {
+        md_gl_section_push("AO");
+        const GLuint p = estimator_use(post, v, ao_program, 0, g->normal, AO_R_MIN, AO_REACH, frame);
+        set_float(p, "u_intensity", MD_MAX(settings->occlusion.ao.intensity, 0.0f));
+        draw();
+        md_gl_section_pop();
+    }
+    if (shadow) {
+        md_gl_section_push("Shadow");
+        const GLuint p = estimator_use(post, v, PROGRAM_SHADOW, 1, g->normal, SHADOW_R_MIN, SHADOW_REACH, frame);
+        md_float3_t light_dir = md_gl_lighting(settings->shading.mode).light_dir;
+        light_dir.z = -light_dir.z;     // The view space of the passes has z into the screen
+        set_vec3 (p, "u_light_dir",    &light_dir, 1);
+        set_float(p, "u_light_radius", MD_MAX((float)MD_DEG_TO_RAD(settings->occlusion.shadow.softness), 1.0e-3f));
+        draw();
+        md_gl_section_pop();
+    }
+    glColorMask(true, true, true, true);
+
+    if (temporal) {
+        md_gl_section_push("Temporal");
+        // From the view space of this frame to that of the last. That of the passes has z into the screen, that of OpenGL
+        // mirrored: S * M * S with S = diag(1, 1, -1, 1).
+        md_float4x4_t curr_to_prev = md_float4x4_mul(v->prev_view, md_float4x4_inverse(v->view));
+        for (int c = 0; c < 4; ++c) {
+            for (int r = 0; r < 4; ++r) {
+                if ((c == 2) != (r == 2)) curr_to_prev.elem[c][r] = -curr_to_prev.elem[c][r];
+            }
+        }
+        history_t* h = &post->visibility.history;
+        const int source = (ao ? ao_program : 0) + (shadow ? PROGRAM_COUNT : 0) + v->perspective;
+        const GLuint dst = other(post->visibility.half, curr);
+        target_set(post, half_w, half_h, 0, TEXTURES(h->tex[h->curr ^ 1], dst));
+        const GLuint p = occlusion_program_use(post, v, PROGRAM_VISIBILITY_TEMPORAL, TEXTURES(curr, post->depth, g->normal, h->tex[h->curr], g->velocity));
+        set_vec4 (p, "u_proj_info_prev", &v->prev_proj_info, 1);
+        set_mat4 (p, "u_curr_to_prev",   &curr_to_prev);
+        set_vec2 (p, "u_jitter_delta",   v->jitter.x - v->prev_jitter.x, v->jitter.y - v->prev_jitter.y);
+        set_int  (p, "u_history_valid",  history_usable(h, v, v->width, v->height, source));
+        draw();
+        history_swap(h, v, v->width, v->height, source);
+        curr = dst;
+        md_gl_section_pop();
+    }
+
+    md_gl_section_push("Blur");
+    for (int axis = 0; axis < 2; ++axis) {
+        const GLuint dst = other(post->visibility.half, curr);
+        target_set(post, half_w, half_h, 0, TEXTURES(dst));
+        const GLuint p = occlusion_program_use(post, v, PROGRAM_VISIBILITY_BLUR, TEXTURES(curr, post->depth, g->normal));
+        // The temporal filter averages every pixel over the whole pattern: the blur then only has to cover a period of it, for the
+        // frames right after a disocclusion
+        set_int(p, "u_radius", temporal ? 2 : 4);
+        glUniform2i(glGetUniformLocation(p, "u_dir"), axis == 0, axis == 1);
+        draw();
+        curr = dst;
+    }
+    md_gl_section_pop();
+
+    md_gl_section_push("Upsample");
+    target_set(post, v->width, v->height, 0, TEXTURES(full));
+    occlusion_program_use(post, v, PROGRAM_VISIBILITY_UPSAMPLE, TEXTURES(curr, post->depth));
+    draw();
+    md_gl_section_pop();
+    md_gl_section_pop();
+    return full;
+}
+
+// ### DEPTH OF FIELD ###
+//
+// At half resolution: a prepass (color, circle of confusion, the sources of the gathers), tiles, the far gather, the near bands,
+// the far layer filled behind the foreground, and a composite at full resolution. The circle of confusion is
+// aperture * (1 - focus / z), the aperture a fraction of the height of the view: the blur depends on neither the scale of the
+// scene nor the resolution. There is no noise in it for TAA to average.
+
+static void depth_of_field(md_gl_post_t* post, const view_t* v, float focus, float aperture, GLuint src, GLuint dst) {
+    const int   half_w  = MD_MAX(v->width / 2, 1);
+    const int   half_h  = MD_MAX(v->height / 2, 1);
+    const float max_coc = DOF_MAX_COC * (float)v->height;
+    aperture = MD_MAX(aperture, 0.0f) * (float)v->height;       // In pixels
+    focus    = MD_MAX(focus, 1.0e-3f);
+    GLuint p;
+
+    md_gl_section_push("DOF");
+
+    // The mips also average what is outside of the view, where the textures are larger: nothing that spreads
+    const GLfloat zero[4] = {0, 0, 0, 0};
+    target_set(post, half_w, half_h, 0, TEXTURES(post->dof.half_color, post->dof.src[0], post->dof.src[1], post->dof.src[2]));
+    for (int i = 1; i < 4; ++i) {
+        glClearBufferfv(GL_COLOR, i, zero);
+    }
+    p = program_use(post, PROGRAM_DOF_PREPASS, TEXTURES(src, post->depth));
+    set_float(p, "u_focus",       focus);
+    set_float(p, "u_aperture_px", aperture * 0.5f);
+    set_float(p, "u_max_coc_px",  max_coc * 0.5f);
+    draw();
+    glActiveTexture(GL_TEXTURE0);
+    for (int i = 1; i < 3; ++i) {
+        glBindTexture(GL_TEXTURE_2D, post->dof.src[i]);
+        glGenerateMipmap(GL_TEXTURE_2D);
+    }
+
+    // The largest and smallest circles of each tile, then of the tiles about it: as far as the foreground can spread
+    for (int pass = 0; pass < 2; ++pass) {
+        target_set(post, MD_DIV_UP(half_w, DOF_TILE), MD_DIV_UP(half_h, DOF_TILE), 0, TEXTURES(post->dof.tile[pass]));
+        p = program_use(post, PROGRAM_DOF_TILE, TEXTURES(pass == 0 ? post->dof.half_color : post->dof.tile[0], post->dof.src[0], post->dof.src[2]));
+        set_int(p, "u_reach_tiles", (int)ceilf(max_coc * 0.5f / (float)DOF_TILE));
+        set_int(p, "u_dilate",      pass);
+        draw();
+    }
+
+    // The far field, with holes where the center belongs to the foreground
+    target_set(post, half_w, half_h, 0, TEXTURES(post->dof.far_pull));
+    program_use(post, PROGRAM_DOF_GATHER, TEXTURES(post->dof.half_color, post->dof.tile[1], post->dof.src[1], post->dof.src[2]));
+    draw();
+
+    // The near field in bands of the circle of confusion, band L gathered at level L of a pyramid (dof_near.frag), which is
+    // level L - 1 of the band textures
+    const int top = post->dof.band_top;
+    for (int level = 1; level <= top; ++level) {
+        target_set(post, post->dof.band_width >> (level - 1), post->dof.band_height >> (level - 1), level - 1, TEXTURES(post->dof.band_src, post->dof.band_coc));
+        p = program_use(post, PROGRAM_DOF_NEAR_DOWN, TEXTURES(post->dof.src[0], post->dof.src[2]));
+        set_int(p, "u_top",   top);
+        set_int(p, "u_level", level);
+        draw();
+    }
+    // Each band is gathered and what is in the levels above added, the coarsest first. The last is the near layer
+    for (int level = top; level >= 0; --level) {
+        if (level > 0) {
+            target_set(post, post->dof.band_width >> (level - 1), post->dof.band_height >> (level - 1), level - 1, TEXTURES(post->dof.band_acc));
+            p = program_use(post, PROGRAM_DOF_NEAR, TEXTURES(post->dof.band_src, post->dof.band_coc, post->dof.band_acc, post->dof.tile[1]));
+        } else {
+            target_set(post, half_w, half_h, 0, TEXTURES(post->dof.near_layer));
+            p = program_use(post, PROGRAM_DOF_NEAR, TEXTURES(post->dof.src[0], post->dof.src[2], post->dof.band_acc, post->dof.tile[1]));
+        }
+        // The level above, or for the coarsest one which is not drawn into: it is not read
+        glActiveTexture(GL_TEXTURE2);
+        texture_set_levels(level < top ? level : 0, level < top ? level : 0);
+        set_int(p, "u_top",     top);
+        set_int(p, "u_level",   level);
+        set_int(p, "u_src_lod", MD_MAX(level - 1, 0));
+        set_int(p, "u_has_up",  level < top);
+        draw();
+    }
+    glActiveTexture(GL_TEXTURE2);
+    texture_set_levels(0, top - 1);
+
+    // The holes of the far layer filled from around them, by a pull (the mips) and a push. Level l of the push is level l - 1 of
+    // far_push, 0 the far layer itself
+    glActiveTexture(GL_TEXTURE0);
+    glBindTexture(GL_TEXTURE_2D, post->dof.far_pull);
+    glGenerateMipmap(GL_TEXTURE_2D);
+    const int last = post->dof.pull_levels - 1;
+    for (int level = last; level >= 0; --level) {
+        if (level > 0) {
+            target_set(post, MD_MAX(post->dof.width >> level, 1), MD_MAX(post->dof.height >> level, 1), level - 1, TEXTURES(post->dof.far_push));
+        } else {
+            target_set(post, half_w, half_h, 0, TEXTURES(post->dof.far_layer));
+        }
+        p = program_use(post, PROGRAM_DOF_FILL, TEXTURES(post->dof.far_pull, post->dof.far_push));
+        glActiveTexture(GL_TEXTURE1);
+        texture_set_levels(level < last ? level : 0, level < last ? level : 0);
+        set_int(p, "u_level", level);
+        set_int(p, "u_top",   level == last);
+        draw();
+    }
+    glActiveTexture(GL_TEXTURE1);
+    texture_set_levels(0, MD_MAX(last - 1, 0));
+
+    target_set(post, v->width, v->height, 0, TEXTURES(dst));
+    p = program_use(post, PROGRAM_DOF_COMPOSITE, TEXTURES(src, post->depth, post->dof.far_layer, post->dof.near_layer));
+    set_float(p, "u_focus",       focus);
+    set_float(p, "u_aperture_px", aperture);
+    set_float(p, "u_max_coc_px",  max_coc);
+    draw();
+
+    md_gl_section_pop();
+}
+
+// ### DISPLAY TRANSFORM ###
+
+static inline float srgb_decode(float x) {
+    x = MD_CLAMP(x, 0.0f, 1.0f);
+    return x <= 0.04045f ? x / 12.92f : powf((x + 0.055f) / 1.055f, 2.4f);
+}
+
+static void display_transform(md_gl_post_t* post, const view_t* v, const md_gl_post_settings_t* settings, GLuint src, GLuint coverage, GLuint radiance, GLuint dst) {
+    // Basic shading shows the colors as they are, and no tone mapping means no curve: either way there is only the encoding
+    static const int curves[MD_GL_CURVE_COUNT] = {
+        [MD_GL_CURVE_NEUTRAL] = 1, [MD_GL_CURVE_ACES] = 2, [MD_GL_CURVE_FILMIC] = 3,    // display.frag
+    };
+    const md_gl_tonemap_t* t = &settings->tonemap;
+    const bool  on       = t->enabled && settings->shading.mode != MD_GL_SHADING_BASIC;
+    const int   curve    = on && (uint32_t)t->curve < MD_GL_CURVE_COUNT ? curves[t->curve] : 0;
+    const float exposure = on ? MD_MAX(t->exposure, 1.0e-6f) : 1.0f;
+    const float gamma    = on ? MD_CLAMP(t->gamma, 0.1f, 10.0f) : 2.2f;
+
+    // What the encoding, with its gamma, shows as the background
+    md_float3_t background;
+    for (int i = 0; i < 3; ++i) {
+        background.elem[i] = srgb_decode(powf(MD_CLAMP(settings->background.elem[i], 0.0f, 1.0f), gamma / 2.2f));
+    }
+
+    md_gl_section_push("Display Transform");
+    target_set(post, v->width, v->height, 0, TEXTURES(dst));
+    const GLuint p = program_use(post, PROGRAM_DISPLAY, TEXTURES(src, coverage, radiance ? radiance : coverage));
+    set_int  (p, "u_use_iso",    radiance != 0);
+    set_vec3 (p, "u_background", &background, 1);
+    set_int  (p, "u_curve",      curve);
+    set_float(p, "u_exposure",   exposure);
+    set_float(p, "u_gamma",      gamma);
+    draw();
+    md_gl_section_pop();
+}
+
+// ### ANTI-ALIASING ###
+
+static void fxaa(md_gl_post_t* post, const view_t* v, GLuint src, GLuint dst) {
+    md_gl_section_push("FXAA");
+    target_set(post, v->width, v->height, 0, TEXTURES(post->rgbl));
+    program_use(post, PROGRAM_LUMA, TEXTURES(src));
+    draw();
+    target_set(post, v->width, v->height, 0, TEXTURES(dst));
+    const GLuint p = program_use(post, PROGRAM_FXAA, TEXTURES(post->rgbl));
+    set_vec2(p, "u_tc_scl",  (float)v->width / (float)post->width, (float)v->height / (float)post->height);
+    set_vec2(p, "u_rcp_res", 1.0f / (float)post->width, 1.0f / (float)post->height);
+    draw();
+    md_gl_section_pop();
+}
+
+// Into the history, and with the motion blur, which is only shown, into dst: both of the size of the image shown
+static void taa(md_gl_post_t* post, const view_t* v, const md_gl_post_settings_t* settings, GLuint velocity, GLuint src, GLuint dst) {
+    // Sampled over all of it, so it has the very size
+    if (post->taa_width != v->out_width || post->taa_height != v->out_height) {
+        for (int i = 0; i < 2; ++i) {
+            texture_make(&post->taa.tex[i], GL_RGB10_A2, v->out_width, v->out_height, 1, GL_LINEAR, GL_LINEAR);
+        }
+        post->taa_width  = v->out_width;
+        post->taa_height = v->out_height;
+        post->taa.valid  = false;
+    }
+
+    const bool  upscale = v->width != v->out_width || v->height != v->out_height;
+    const bool  blur    = settings->taa.motion_blur != 0.0f;
+    const bool  usable  = history_usable(&post->taa, v, v->out_width, v->out_height, PROGRAM_TAA);
+    const float w = (float)post->width;
+    const float h = (float)post->height;
+    const md_float4_t texel_size     = {1.0f / w, 1.0f / h, w, h};
+    const md_float4_t out_texel_size = {1.0f / (float)v->out_width, 1.0f / (float)v->out_height, (float)v->out_width, (float)v->out_height};
+    const md_float4_t jitter_uv      = {v->jitter.x / w, v->jitter.y / h, v->prev_jitter.x / w, v->prev_jitter.y / h};
+
+    md_gl_section_push("TAA");
+    target_set(post, v->out_width, v->out_height, 0, TEXTURES(post->taa.tex[post->taa.curr ^ 1], dst));
+    const GLuint p = program_use(post, PROGRAM_TAA + (upscale ? 1 : 0) + (blur ? 2 : 0), TEXTURES(post->depth, src, post->taa.tex[post->taa.curr], velocity, post->velocity[1]));
+    set_vec4 (p, "u_texel_size",     &texel_size, 1);
+    set_vec2 (p, "u_in_size",        (float)v->width, (float)v->height);
+    set_vec4 (p, "u_out_texel_size", &out_texel_size, 1);
+    set_vec4 (p, "u_jitter_uv",      &jitter_uv, 1);
+    set_float(p, "u_time",           post->time);
+    set_float(p, "u_feedback_min",   usable ? settings->taa.feedback_min : 0.0f);
+    set_float(p, "u_feedback_max",   usable ? settings->taa.feedback_max : 0.0f);
+    set_float(p, "u_motion_scale",   settings->taa.motion_blur);
+    set_vec2 (p, "u_pixel_size",     2.0f / (v->proj.elem[1][1] * (float)v->height), v->perspective ? 1.0f : 0.0f);
+    draw();
+    history_swap(&post->taa, v, v->out_width, v->out_height, PROGRAM_TAA);
+    md_gl_section_pop();
+}
+
+// ### PROCESS ###
+
+// What the passes change of the state of the caller's
+typedef struct {
+    GLint     fbo;
+    GLint     viewport[4];
+    GLboolean depth_test, blend, scissor_test;
+} gl_state_t;
+
+static gl_state_t state_begin(const md_gl_post_t* post) {
+    gl_state_t s = {
+        .depth_test   = glIsEnabled(GL_DEPTH_TEST),
+        .blend        = glIsEnabled(GL_BLEND),
+        .scissor_test = glIsEnabled(GL_SCISSOR_TEST),
+    };
+    glGetIntegerv(GL_DRAW_FRAMEBUFFER_BINDING, &s.fbo);
+    glGetIntegerv(GL_VIEWPORT, s.viewport);
+    glDisable(GL_DEPTH_TEST);
+    glDisable(GL_BLEND);
+    glDisable(GL_SCISSOR_TEST);
+    glBindVertexArray(post->vao);
+    return s;
+}
+
+static void state_bind_target(const gl_state_t* s) {
+    glBindFramebuffer(GL_DRAW_FRAMEBUFFER, (GLuint)s->fbo);
+    glViewport(s->viewport[0], s->viewport[1], s->viewport[2], s->viewport[3]);
+}
+
+static void state_end(const gl_state_t* s) {
+    if (s->depth_test)   glEnable(GL_DEPTH_TEST);
+    if (s->blend)        glEnable(GL_BLEND);
+    if (s->scissor_test) glEnable(GL_SCISSOR_TEST);
+    glBindVertexArray(0);
+    glUseProgram(0);
+    glActiveTexture(GL_TEXTURE0);
+}
+
+static void time_advance(md_gl_post_t* post) {
+    post->time += 0.01f;
+    if (post->time > 100.0f) post->time -= 100.0f;
+}
+
+// Dithered into the target of the caller, with the marks
+static void present(md_gl_post_t* post, const gl_state_t* s, GLuint image, const md_gl_marks_t* marks, const md_gl_marks_style_t* style) {
+    const bool marked = marks && marks->mask;
+    md_gl_section_push("Present");
+    state_bind_target(s);
+    const GLuint p = marked ?
+        program_use(post, PROGRAM_PRESENT_MARKS, TEXTURES(image, marks->mask, marks->group)) :
+        program_use(post, PROGRAM_PRESENT,       TEXTURES(image));
+    set_float(p, "u_time",   post->time);
+    set_vec2 (p, "u_origin", (float)s->viewport[0], (float)s->viewport[1]);
+    if (marked) {
+        set_vec4 (p, "u_visible",      style->visible, 2);
+        set_vec4 (p, "u_hidden",       style->hidden, 2);
+        set_vec4 (p, "u_outline",      style->outline, 2);
+        set_vec3 (p, "u_groups",       style->groups, (int)MD_COUNTOF(style->groups));
+        set_float(p, "u_highlight",    style->highlight);
+        set_int  (p, "u_outline_step", MD_MAX(style->outline_step, 1));
+    }
+    draw();
+    md_gl_section_pop();
+}
+
+void md_gl_post_present(md_gl_post_t* post, uint32_t image, const md_gl_marks_t* marks, const md_gl_marks_style_t* style) {
+    MD_ASSERT(post);
+    MD_ASSERT(image);
+    MD_ASSERT(style || !marks);
+    const gl_state_t state = state_begin(post);
+    time_advance(post);
+    present(post, &state, image, marks, style);
+    state_end(&state);
+}
+
+// A texture as it is, its first pixel at x, y of the target
+static void copy(md_gl_post_t* post, GLuint src, int x, int y) {
+    set_vec2(program_use(post, PROGRAM_COPY, TEXTURES(src)), "u_origin", (float)x, (float)y);
+    draw();
+}
+
+// A texture blended over an image, both premultiplied
+static void blend_over(md_gl_post_t* post, const char* label, int width, int height, GLuint src, GLuint dst) {
+    md_gl_section_push(label);
+    glEnable(GL_BLEND);
+    glBlendFunc(GL_ONE, GL_ONE_MINUS_SRC_ALPHA);
+    target_set(post, width, height, 0, TEXTURES(dst));
+    copy(post, src, 0, 0);
+    glDisable(GL_BLEND);
+    md_gl_section_pop();
+}
+
+void md_gl_post_process(md_gl_post_t* post, const md_gl_post_input_t* in, const md_gl_post_settings_t* settings) {
+    MD_ASSERT(post);
+    MD_ASSERT(in && in->gbuffer && in->gbuffer->fbo && in->camera.view && in->camera.proj);
+    MD_ASSERT(in->marks_style || !in->marks);
+    MD_ASSERT(settings);
+
+    const gl_state_t state = state_begin(post);
+    const int out_width  = state.viewport[2];
+    const int out_height = state.viewport[3];
+    const md_gl_gbuffer_t* g = in->gbuffer;
+    const view_t v = view_make(in, out_width, out_height);
+    const bool upscale = v.width != out_width || v.height != out_height;
+
+    // Shared by views of different sizes: here they only grow
+    if (v.width > post->width || v.height > post->height || out_width > post->out_width || out_height > post->out_height) {
+        reserve(post, MD_MAX(v.width, post->width), MD_MAX(v.height, post->height), MD_MAX(out_width, post->out_width), MD_MAX(out_height, post->out_height));
+    }
+    time_advance(post);
+
+    const bool use_taa = settings->taa.enabled;
+
+    linearize_depth(post, &v, g->depth, use_ao(settings) || use_shadow(settings));
+    if (use_taa && settings->taa.motion_blur != 0.0f) {
+        velocity_max(post, g->velocity);
+    }
+
+    // Radiance
+    const GLuint visibility = occlusion(post, &v, g, settings);
+    GLuint image = post->hdr[0];
+    compose(post, &v, g, &settings->shading, visibility, image);
+
+    // The coverage of the geometry, which puts the scene over the background: blurred as the colors are
+    GLuint coverage = post->coverage[0];
+    target_set(post, v.width, v.height, 0, TEXTURES(coverage));
+    program_use(post, PROGRAM_COVERAGE, TEXTURES(g->color));
+    draw();
+
+    if (settings->dof.enabled) {
+        depth_of_field(post, &v, settings->dof.focus_depth, settings->dof.aperture, image, post->hdr[1]);
+        depth_of_field(post, &v, settings->dof.focus_depth, settings->dof.aperture, coverage, post->coverage[1]);
+        image    = post->hdr[1];
+        coverage = post->coverage[1];
+    }
+    // It has no depth of its own for the depth of field, so it stays sharp
+    if (in->radiance) {
+        blend_over(post, "Radiance", v.width, v.height, in->radiance, image);
+    }
+
+    // Display colors
+    display_transform(post, &v, settings, image, coverage, in->radiance, post->ldr[0]);
+    image = post->ldr[0];
+    if (g->overlay) {
+        blend_over(post, "Overlay", v.width, v.height, g->overlay, image);
+    }
+    if (settings->fxaa) {
+        fxaa(post, &v, image, post->ldr[1]);
+        image = post->ldr[1];
+    }
+
+    // Of the size of the image shown
+    const GLuint* out = upscale ? post->out : post->ldr;
+    if (use_taa) {
+        const GLuint dst = other(out, image);
+        taa(post, &v, settings, g->velocity, image, dst);
+        image = dst;
+    } else if (upscale) {
+        // Each frame on its own
+        md_gl_section_push("Upscale");
+        target_set(post, out_width, out_height, 0, TEXTURES(out[0]));
+        const GLuint p = program_use(post, PROGRAM_UPSCALE, TEXTURES(image));
+        const md_float4_t texel = {1.0f / (float)post->width, 1.0f / (float)post->height, (float)post->width, (float)post->height};
+        set_vec4(p, "u_src_texel", &texel, 1);
+        set_vec2(p, "u_src_size",  (float)v.width, (float)v.height);
+        draw();
+        image = out[0];
+        md_gl_section_pop();
+    }
+    if (settings->sharpen > 0.0f) {
+        md_gl_section_push("Sharpen");
+        const GLuint dst = other(out, image);
+        target_set(post, out_width, out_height, 0, TEXTURES(dst));
+        set_float(program_use(post, PROGRAM_SHARPEN, TEXTURES(image)), "u_weight", settings->sharpen);
+        draw();
+        image = dst;
+        md_gl_section_pop();
+    }
+
+    if (settings->keep) {
+        state_bind_target(&state);
+        copy(post, image, state.viewport[0], state.viewport[1]);
+    } else {
+        present(post, &state, image, in->marks, in->marks_style);
+    }
+    state_end(&state);
+}
