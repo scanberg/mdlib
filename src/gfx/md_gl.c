@@ -10,6 +10,7 @@
 #include <core/md_array.h>
 #include <core/md_geom.h>
 #include <core/md_hash.h>
+#include <core/md_os.h>
 #include <core/md_vec_math.h>
 
 #include <float.h>      // FLT_MAX
@@ -196,6 +197,7 @@ static struct {
     program_t program[2][2][PROGRAM_COUNT];     // [into the marks][of an orthographic projection]
     GLuint vao;                 // Without attributes: core GL draws nothing without one
     GLuint quad_index;          // u16, BLOCK quads
+    GLuint quad_index_capture;  // The first triangle of each
     GLuint uniform_buffer;      // Of the last draw: a gl_frame_t, then a gl_batch_t for each batch
     GLint  uniform_align;
     md_gl_buffer_t instances;   // Of the last draw, F32X4, INSTANCE_TEXELS each
@@ -271,9 +273,9 @@ static void units_unbind(uint32_t count) {
 
 // ### CAPTURE ###
 
-// What the vertex shaders write, by transform feedback: of a quad all of it is the same in its vertices, but the position
+// What the vertex shaders write, by transform feedback: of a quad all of it is the same in its vertices, but the position, so that
+// one of its triangles tells it
 #define CAPTURE_EXTENT 1.0e6f       // Of the view everything is in, from the origin
-#define CAPTURE_VERTICES 6          // Of a quad
 #define CAPTURE_DASHES   4          // Of a dashed line, a multiple of it
 
 typedef struct { float clip[4]; float sphere[4]; float color[4]; } capture_sphere_t;
@@ -296,25 +298,44 @@ static const struct {
 };
 
 #define CAPTURE_BYTES (64u << 20)   // Read back at a time, about
+#define CAPTURE_PARTS 8             // It is read in, on a thread each,
+#define CAPTURE_PART_BYTES (1u << 20)   // which are not less than this
+
+// A draw, its vertices in a buffer
+typedef struct {
+    md_gl_batch_t batch;
+    GLuint buffer;
+    size_t buffer_size;
+    size_t vertices;
+    const char* data;               // While it is mapped
+} capture_draw_t;
+
+// The solids of a part of it
+typedef struct {
+    size_t beg, end;                // Bytes of all draws, one after the other
+    md_gl_solid_t* solids;
+    size_t count, capacity;
+} capture_part_t;
 
 static struct {
-    bool          active;           // Else draws
+    bool active;                    // Else draws
     md_gl_capture_desc_t desc;
     md_gl_capture_info_t info;
-    GLuint        buffer;           // What the vertices are read back from
-    size_t        buffer_size;
-    md_gl_solid_t solids[1024];     // Not given yet
-    size_t        count;
+    capture_draw_t* draws;          // Not read yet. Those there is room for keep their buffers
+    size_t draw_count, draw_capacity;
+    capture_part_t parts[CAPTURE_PARTS];
 } capture;
 
-static void capture_flush(void) {
-    if (capture.count > 0) capture.desc.fn(capture.desc.user, capture.solids, capture.count);
-    capture.count = 0;
-}
+static MD_THREAD_LOCAL capture_part_t* capture_part;    // Of the thread
 
 static void capture_push(md_gl_solid_t solid) {
-    if (capture.count == MD_COUNTOF(capture.solids)) capture_flush();
-    capture.solids[capture.count++] = solid;
+    capture_part_t* part = capture_part;
+    if (part->count == part->capacity) {
+        const size_t capacity = MD_MAX(2 * part->capacity, 1024);
+        part->solids   = md_realloc(md_get_heap_allocator(), part->solids, part->capacity * sizeof(md_gl_solid_t), capacity * sizeof(md_gl_solid_t));
+        part->capacity = capacity;
+    }
+    part->solids[part->count++] = solid;
 }
 
 static uint32_t capture_color(const float c[4]) {
@@ -455,7 +476,7 @@ static void capture_read(const md_gl_batch_t* batch, const char* data, size_t ve
         }
         return;
     }
-    for (size_t i = 0; i < vertices; i += CAPTURE_VERTICES) {
+    for (size_t i = 0; i < vertices; i += 3) {
         const char* v = data + i * size;
         if (capture_culled((const float*)v)) continue;
         switch (batch->kind) {
@@ -468,34 +489,103 @@ static void capture_read(const md_gl_batch_t* batch, const char* data, size_t ve
     }
 }
 
+static void capture_read_part(void* data) {
+    capture_part_t* part = (capture_part_t*)data;
+    capture_part = part;
+    size_t first = 0;
+    for (size_t i = 0; i < capture.draw_count && first < part->end; ++i) {
+        const capture_draw_t* draw = &capture.draws[i];
+        // By whole triangles: those which begin in it
+        const size_t size = 3 * capture_layout[draw->batch.kind].size, count = draw->vertices / 3;
+        const size_t beg = part->beg > first ? MD_DIV_UP(part->beg - first, size) : 0;
+        const size_t end = MD_MIN(MD_DIV_UP(part->end - first, size), count);
+        if (draw->data && beg < end) capture_read(&draw->batch, draw->data + beg * size, 3 * (end - beg));
+        first += count * size;
+    }
+    capture_part = NULL;
+}
+
+// The solids of the draws there are, in the order of these
+static void capture_give(void) {
+    size_t bytes = 0;
+    for (size_t i = 0; i < capture.draw_count; ++i) {
+        capture_draw_t* draw = &capture.draws[i];
+        const size_t size = draw->vertices * capture_layout[draw->batch.kind].size;
+        glBindBuffer(GL_TRANSFORM_FEEDBACK_BUFFER, draw->buffer);
+        draw->data = size ? glMapBufferRange(GL_TRANSFORM_FEEDBACK_BUFFER, 0, (GLsizeiptr)size, GL_MAP_READ_BIT) : NULL;
+        if (size && !draw->data) MD_LOG_ERROR("Could not read back what was captured (%zu vertices)", draw->vertices);
+        bytes += size;
+    }
+
+    const size_t parts = MD_CLAMP(bytes / CAPTURE_PART_BYTES, 1, CAPTURE_PARTS);
+    md_thread_t* threads[CAPTURE_PARTS] = {0};
+    for (size_t i = 0; i < parts; ++i) {
+        capture_part_t* part = &capture.parts[i];
+        part->beg   = bytes / parts * i;
+        part->end   = i + 1 < parts ? bytes / parts * (i + 1) : bytes;
+        part->count = 0;
+        if (i > 0) threads[i] = md_thread_create(capture_read_part, part);
+    }
+    capture_read_part(&capture.parts[0]);
+    for (size_t i = 0; i < parts; ++i) {
+        capture_part_t* part = &capture.parts[i];
+        if (threads[i]) md_thread_join(threads[i]); else if (i > 0) capture_read_part(part);
+        if (part->count > 0) capture.desc.fn(capture.desc.user, part->solids, part->count);
+    }
+
+    for (size_t i = 0; i < capture.draw_count; ++i) {
+        if (!capture.draws[i].data) continue;
+        glBindBuffer(GL_TRANSFORM_FEEDBACK_BUFFER, capture.draws[i].buffer);
+        glUnmapBuffer(GL_TRANSFORM_FEEDBACK_BUFFER);
+        capture.draws[i].data = NULL;
+    }
+    glBindBuffer(GL_TRANSFORM_FEEDBACK_BUFFER, 0);
+    capture.draw_count = 0;
+}
+
+static void capture_free(void) {
+    for (size_t i = 0; i < capture.draw_capacity; ++i) {
+        if (capture.draws[i].buffer) glDeleteBuffers(1, &capture.draws[i].buffer);
+    }
+    if (capture.draws) md_free(md_get_heap_allocator(), capture.draws, capture.draw_capacity * sizeof(capture_draw_t));
+    capture.draws = NULL;
+    capture.draw_count = capture.draw_capacity = 0;
+    for (size_t i = 0; i < CAPTURE_PARTS; ++i) {
+        capture_part_t* part = &capture.parts[i];
+        if (part->solids) md_free(md_get_heap_allocator(), part->solids, part->capacity * sizeof(md_gl_solid_t));
+        *part = (capture_part_t){0};
+    }
+}
+
 // The instanced draw of the bound indices, its vertices read back rather than drawn
 static void capture_solids(const md_gl_batch_t* batch, uint32_t index_count, uint32_t instances) {
-    const size_t size = capture_layout[batch->kind].size;
+    const size_t vertices = (size_t)index_count * instances, size = vertices * capture_layout[batch->kind].size;
     if (size == 0) return;
-    const size_t vertices = (size_t)index_count * instances;
-    const bool   quads    = batch->kind != MD_GL_SPLINES && batch->kind != MD_GL_TRIANGLES;
-    capture.info.count += vertices / (quads ? CAPTURE_VERTICES : 3);
+    capture.info.count += vertices / 3;
     if (!capture.desc.fn) return;
-    if (!capture.buffer) glGenBuffers(1, &capture.buffer);
-    glBindBuffer(GL_TRANSFORM_FEEDBACK_BUFFER, capture.buffer);
-    if (vertices * size > capture.buffer_size) {
-        capture.buffer_size = vertices * size;
-        glBufferData(GL_TRANSFORM_FEEDBACK_BUFFER, (GLsizeiptr)capture.buffer_size, NULL, GL_STREAM_READ);
+    if (capture.draw_count == capture.draw_capacity) {
+        const size_t capacity = MD_MAX(2 * capture.draw_capacity, 8);
+        capture.draws = md_realloc(md_get_heap_allocator(), capture.draws, capture.draw_capacity * sizeof(capture_draw_t), capacity * sizeof(capture_draw_t));
+        md_memset(capture.draws + capture.draw_capacity, 0, (capacity - capture.draw_capacity) * sizeof(capture_draw_t));
+        capture.draw_capacity = capacity;
     }
-    glBindBufferBase(GL_TRANSFORM_FEEDBACK_BUFFER, 0, capture.buffer);
+    capture_draw_t* draw = &capture.draws[capture.draw_count++];
+    draw->batch    = *batch;
+    draw->vertices = vertices;
+    if (!draw->buffer) glGenBuffers(1, &draw->buffer);
+    glBindBuffer(GL_TRANSFORM_FEEDBACK_BUFFER, draw->buffer);
+    if (size > draw->buffer_size) {
+        draw->buffer_size = size;
+        glBufferData(GL_TRANSFORM_FEEDBACK_BUFFER, (GLsizeiptr)size, NULL, GL_STREAM_READ);
+    }
+    glBindBufferBase(GL_TRANSFORM_FEEDBACK_BUFFER, 0, draw->buffer);
     glEnable(GL_RASTERIZER_DISCARD);
     glBeginTransformFeedback(GL_TRIANGLES);
     glDrawElementsInstanced(GL_TRIANGLES, (GLsizei)index_count, GL_UNSIGNED_SHORT, 0, (GLsizei)instances);
     glEndTransformFeedback();
     glDisable(GL_RASTERIZER_DISCARD);
-    const char* data = glMapBufferRange(GL_TRANSFORM_FEEDBACK_BUFFER, 0, (GLsizeiptr)(vertices * size), GL_MAP_READ_BIT);
-    if (data) {
-        capture_read(batch, data, vertices);
-        glUnmapBuffer(GL_TRANSFORM_FEEDBACK_BUFFER);
-    } else {
-        MD_LOG_ERROR("Could not read back what was captured (%zu vertices)", vertices);
-    }
     glBindBufferBase(GL_TRANSFORM_FEEDBACK_BUFFER, 0, 0);
+    if (!capture.desc.later) capture_give();
 }
 
 void md_gl_capture_begin(const md_gl_capture_desc_t* desc) {
@@ -503,7 +593,7 @@ void md_gl_capture_begin(const md_gl_capture_desc_t* desc) {
     capture.active = true;
     capture.desc = *desc;
     capture.info = (md_gl_capture_info_t){0};
-    capture.count = 0;
+    capture.draw_count = 0;
 }
 
 bool md_gl_capturing(void) {
@@ -512,12 +602,15 @@ bool md_gl_capturing(void) {
 
 md_gl_capture_info_t md_gl_capture_end(void) {
     MD_ASSERT(capture.active);
-    capture_flush();
-    if (capture.buffer) glDeleteBuffers(1, &capture.buffer);
-    capture.buffer = 0;
-    capture.buffer_size = 0;
     capture.active = false;
+    // What is read later comes in every frame, with the same buffers
+    if (capture.desc.fn && !capture.desc.later) capture_free();
     return capture.info;
+}
+
+void md_gl_capture_read(void) {
+    MD_ASSERT(!capture.active);
+    if (capture.draw_count > 0) capture_give();
 }
 
 // ### PROGRAMS ###
@@ -1246,6 +1339,11 @@ bool md_gl_initialize(void) {
     glGenBuffers(1, &ctx.quad_index);
     glBindBuffer(GL_ELEMENT_ARRAY_BUFFER, ctx.quad_index);
     glBufferData(GL_ELEMENT_ARRAY_BUFFER, sizeof(indices), indices, GL_STATIC_DRAW);
+    uint16_t first[BLOCK][3];
+    for (uint32_t q = 0; q < BLOCK; ++q) md_memcpy(first[q], indices[q], sizeof(first[q]));
+    glGenBuffers(1, &ctx.quad_index_capture);
+    glBindBuffer(GL_ELEMENT_ARRAY_BUFFER, ctx.quad_index_capture);
+    glBufferData(GL_ELEMENT_ARRAY_BUFFER, sizeof(first), first, GL_STATIC_DRAW);
     glBindBuffer(GL_ELEMENT_ARRAY_BUFFER, 0);
 
     uint32_t segments      = SPLINE_SEGMENTS;
@@ -1281,6 +1379,7 @@ bool md_gl_initialize(void) {
 
 void md_gl_shutdown(void) {
     if (!ctx.vao) return;
+    capture_free();
     for (size_t p = 0; p < MD_COUNTOF(ctx.spline_mesh); ++p) {
         for (uint32_t lod = 0; lod < SPLINE_LOD_COUNT; ++lod) {
             glDeleteBuffers(1, &ctx.spline_mesh[p][lod].index_buffer);
@@ -1302,6 +1401,7 @@ void md_gl_shutdown(void) {
     md_gl_buffer_free(&ctx.none[0]);
     md_gl_buffer_free(&ctx.none[1]);
     glDeleteBuffers(1, &ctx.quad_index);
+    glDeleteBuffers(1, &ctx.quad_index_capture);
     glDeleteBuffers(1, &ctx.uniform_buffer);
     glDeleteVertexArrays(1, &ctx.vao);
     md_memset(&ctx, 0, sizeof(ctx));
@@ -1907,8 +2007,8 @@ static void draw_batch(const program_t programs[PROGRAM_COUNT], const draw_t* dr
     if (batch->kind == MD_GL_SPLINES) {
         draw_splines(program, draw, front_face);
     } else {
-        glBindBuffer(GL_ELEMENT_ARRAY_BUFFER, ctx.quad_index);
-        draw_instances(program, batch, &draw->groups[0], BLOCK * 6, draw->uniforms.block_count);
+        glBindBuffer(GL_ELEMENT_ARRAY_BUFFER, capture.active ? ctx.quad_index_capture : ctx.quad_index);
+        draw_instances(program, batch, &draw->groups[0], BLOCK * (capture.active ? 3 : 6), draw->uniforms.block_count);
     }
 }
 

@@ -393,6 +393,7 @@ typedef struct md_gl_capture_desc_t {
     float error;
     float error_distance;
     float eye[3];
+    bool  later;                    // Not given to fn before md_gl_capture_read: until then the GPU goes on with what comes after
 } md_gl_capture_desc_t;
 
 typedef struct md_gl_capture_info_t {
@@ -402,9 +403,10 @@ typedef struct md_gl_capture_info_t {
 } md_gl_capture_info_t;
 
 // Between the two md_gl_draw draws nothing and gives what it would draw to fn, all copies, wherever its camera looks. Lines have
-// no volume and are left out. It waits for the GPU: not for every frame.
+// no volume and are left out. It waits for the GPU, once for each draw: for every frame only later.
 void md_gl_capture_begin(const md_gl_capture_desc_t* desc);
 md_gl_capture_info_t md_gl_capture_end(void);
+void md_gl_capture_read(void);
 bool md_gl_capturing(void);
 
 #ifdef __cplusplus
