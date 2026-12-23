@@ -391,7 +391,6 @@ set(GL_POST_SHADER_FILES
   src/shaders/post/luma.frag
   src/shaders/post/present.frag
   src/shaders/post/shadow.frag
-  src/shaders/post/sharpen.frag
   src/shaders/post/taa.frag
   src/shaders/post/upscale.frag
   src/shaders/post/velocity_neighbor_max.frag

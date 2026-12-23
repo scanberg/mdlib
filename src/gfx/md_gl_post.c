@@ -86,7 +86,6 @@ typedef enum {
     PROGRAM_FXAA,
     PROGRAM_TAA,                    // [+ upscale + 2 * motion blur]
     PROGRAM_UPSCALE = PROGRAM_TAA + 4,
-    PROGRAM_SHARPEN,
     PROGRAM_PRESENT,
     PROGRAM_PRESENT_MARKS,
 
@@ -213,7 +212,6 @@ static bool programs_create(md_gl_post_t* post) {
     p[PROGRAM_LUMA]                  = program_create("luma",                  MD_GL_SRC(luma_frag),                  "\n", SAMPLERS("u_tex_rgba"));
     p[PROGRAM_FXAA]                  = program_create("fxaa",                  MD_GL_SRC(fxaa_frag),                  "#define FXAA_PC 1\n#define FXAA_GLSL_130 1\n#define FXAA_QUALITY__PRESET 12\n", SAMPLERS("u_tex_rgbl"));
     p[PROGRAM_UPSCALE]               = program_create("upscale",               MD_GL_SRC(upscale_frag),               "\n", SAMPLERS("u_tex"));
-    p[PROGRAM_SHARPEN]               = program_create("sharpen",               MD_GL_SRC(sharpen_frag),               "\n", SAMPLERS("u_tex"));
     p[PROGRAM_PRESENT]               = program_create("present",               MD_GL_SRC(present_frag),               "\n", SAMPLERS("u_texture"));
     p[PROGRAM_PRESENT_MARKS]         = program_create("present marks",         MD_GL_SRC(present_frag),               "#define MARKS 1\n", SAMPLERS("u_texture", "u_marks", "u_marks_group"));
 
@@ -1091,15 +1089,6 @@ void md_gl_post_process(md_gl_post_t* post, const md_gl_post_input_t* in, const 
         set_vec2(p, "u_src_size",  (float)v.width, (float)v.height);
         draw();
         image = out[0];
-        md_gl_section_pop();
-    }
-    if (settings->sharpen > 0.0f) {
-        md_gl_section_push("Sharpen");
-        const GLuint dst = other(out, image);
-        target_set(post, out_width, out_height, 0, TEXTURES(dst));
-        set_float(program_use(post, PROGRAM_SHARPEN, TEXTURES(image)), "u_weight", settings->sharpen);
-        draw();
-        image = dst;
         md_gl_section_pop();
     }
 

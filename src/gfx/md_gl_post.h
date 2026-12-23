@@ -166,7 +166,6 @@ typedef struct md_gl_post_settings_t {
         float feedback_max;
         float motion_blur;          // How much of the motion of a frame it is blurred by, 0 for none
     } taa;
-    float sharpen;                  // 0 for none
 
     // The image is as it is made, to be presented later: without the marks and the dither to 8 bits (md_gl_post_present)
     bool keep;
