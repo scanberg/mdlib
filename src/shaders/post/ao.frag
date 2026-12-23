@@ -10,6 +10,10 @@
 // Cost is fixed per pixel: AO_NUM_SAMPLES point fetches from a rotated-grid depth mip chain, with the mip chosen so the
 // fetch footprint grows with the sample distance (McGuire et al. 2012, "Scalable Ambient Obscurance"). This keeps the
 // texture cache happy no matter how large the radius is on screen.
+//
+// The level is kept fine (AO_LOG_Q): a texel holds the depth of one pixel, so an occluder's edge is only found to within the
+// texel, the same texel for every frame and for all the pixels about it. That error does not average out: from texels of 8
+// and 16 pixels it shows as a grid of their size in the occlusion (as it does in the shadows, see shadow.frag).
 
 #ifndef PERSPECTIVE
 #define PERSPECTIVE 1
@@ -17,7 +21,7 @@
 #ifndef AO_NUM_SAMPLES
 #define AO_NUM_SAMPLES 16
 #endif
-#define AO_LOG_Q            3       // a sample at distance s px reads mip floor(log2(s)) - AO_LOG_Q (but at least 1)
+#define AO_LOG_Q            5       // a sample at distance s px reads mip floor(log2(s)) - AO_LOG_Q (but at least 1)
 #define AO_MAX_MIP          5
 #define AO_FALLOFF_SCALE    2.5     // occluders steeper than ~66 deg above a sample's own scale fade out
 #define AO_BIAS             0.05    // n.v bias against self occlusion from depth quantisation
@@ -81,12 +85,17 @@ void main() {
     // all) while each pixel steps through all 16 of them in 16 frames. The offset follows the bit-reversed frame index,
     // so any aligned run of 2^n frames visits evenly spaced rotations. A global rotation instead changes the whole set
     // at once, which shows up as blotches of blur-kernel size that a 3x3 TAA neighbourhood cannot tell from content.
+    //
+    // 16 pairs are few where only some of the directions meet an occluder, and only with their last samples: its edge is then
+    // seen as streaks, one for each distance sampled. So there are four sets of pairs, with rotations between those of one
+    // another and phases a quarter apart, which take turns frame by frame: 16 frames in a row still visit all 16 rotations,
+    // and 64 all pairs of all sets.
     const int BAYER[16] = int[16](0, 8, 2, 10, 12, 4, 14, 6, 3, 11, 1, 9, 15, 7, 13, 5);
     int   s   = int(bitfieldReverse(uint(u_frame & 15)) >> 28u);
     int   k   = (BAYER[(hp.y & 3) * 4 + (hp.x & 3)] + s) & 15;
-    float rk  = float(bitfieldReverse(uint(k)) >> 28u) / 16.0;
-    float rot = 6.2831853 * (float(k) + 0.5) / 16.0;
-    float jr  = fract(rk + 1.0 / 32.0);
+    int   set = (u_frame + (u_frame >> 4)) & 3;
+    float rot = 6.2831853 * (float(k) + (float(set) + 0.5) / 4.0) / 16.0;
+    float jr  = fract(float(bitfieldReverse(uint(k)) >> 28u) / 16.0 + float(bitfieldReverse(uint(set)) >> 30u) / 4.0 + 1.0 / 64.0);
     vec2  cs  = vec2(cos(rot), sin(rot));
 
     float log_ratio = log2(u_r_max / u_r_min);

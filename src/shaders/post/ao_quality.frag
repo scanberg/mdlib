@@ -20,6 +20,10 @@
 // Scale-free like ao.frag: steps are spaced log-uniformly in screen space between u_r_min and u_r_max, the assumed
 // thickness of a sample is proportional to its lateral distance, and the depth comes from the rotated-grid mip chain
 // with the footprint growing with the step distance (McGuire et al. 2012).
+//
+// The level is kept fine (AO_LOG_Q): a texel holds the depth of one pixel, so an occluder's edge is only found to within the
+// texel, the same texel for every frame and for all the pixels about it. That error does not average out: from texels of 8
+// and 16 pixels it shows as a grid of their size in the occlusion (as it does in the shadows, see shadow.frag).
 
 #ifndef PERSPECTIVE
 #define PERSPECTIVE 1
@@ -30,7 +34,7 @@
 #ifndef AO_NUM_STEPS
 #define AO_NUM_STEPS    8       // per side of a slice
 #endif
-#define AO_LOG_Q            3   // a step at distance s px reads mip floor(log2(s)) - AO_LOG_Q (but at least 1)
+#define AO_LOG_Q            5   // a step at distance s px reads mip floor(log2(s)) - AO_LOG_Q (but at least 1)
 #define AO_MAX_MIP          5
 #define AO_THICKNESS        2.0 // assumed thickness of an occluder, as a multiple of its lateral distance
 #define AO_POWER_SCALE      0.2 // output = visibility ^ (u_intensity * AO_POWER_SCALE): the default intensity (5) gives
@@ -105,12 +109,13 @@ void main() {
     float px_world = u_px_scale;
 #endif
 
-    // Same 4x4 interleaved (rotation, radial phase) pattern and per-frame permutation as ao.frag
+    // Same 4x4 interleaved (rotation, radial phase) pattern, per-frame permutation and sets as ao.frag
     const int BAYER[16] = int[16](0, 8, 2, 10, 12, 4, 14, 6, 3, 11, 1, 9, 15, 7, 13, 5);
     int   s_ofs = int(bitfieldReverse(uint(u_frame & 15)) >> 28u);
     int   k     = (BAYER[(hp.y & 3) * 4 + (hp.x & 3)] + s_ofs) & 15;
-    float rk    = float(bitfieldReverse(uint(k)) >> 28u) / 16.0;
-    float phi0  = PI * (float(k) + 0.5) / (16.0 * float(AO_NUM_SLICES));
+    int   set   = (u_frame + (u_frame >> 4)) & 3;
+    float rk    = fract(float(bitfieldReverse(uint(k)) >> 28u) / 16.0 + float(bitfieldReverse(uint(set)) >> 30u) / 4.0 + 1.0 / 64.0);
+    float phi0  = PI * (float(k) + (float(set) + 0.5) / 4.0) / (16.0 * float(AO_NUM_SLICES));
     vec2  d     = vec2(cos(phi0), sin(phi0));
     const float SLICE_STEP = PI / float(AO_NUM_SLICES);
     const vec2  slice_rot  = vec2(cos(SLICE_STEP), sin(SLICE_STEP));

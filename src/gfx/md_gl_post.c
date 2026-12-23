@@ -53,7 +53,7 @@
 #define AO_REACH         0.1f       // Largest, a fraction of the height of the view
 #define SHADOW_R_MIN     1.0f
 #define SHADOW_REACH     0.3f       // Further: a cavity is in the shadow of its rim as far below it as the slant of the light carries it
-#define SAMPLE_PATTERNS  16         // Of the frames of temporal ones
+#define SAMPLE_PATTERNS  64         // Of the frames of temporal ones: 16 permutations of the 4 sets of the ambient occlusion
 
 // The depth of field, at half resolution
 #define DOF_TILE         8          // Pixels per side, must match TILE in the shaders
