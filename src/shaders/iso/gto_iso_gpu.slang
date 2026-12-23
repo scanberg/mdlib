@@ -114,8 +114,8 @@ struct IsoArgs {
     uint4*    quads;
     uint*     counters;       // 0 vertices, 1 quads, 2 open edges, 3 overflow, 4 corner slots, 5 corner points evaluated,
                               // 6 flood: bricks of the next round, 7 dform list overflow, 8 bricks with a sheet bit
-    uint*     bucket;         // [0, 32) vertex counts, [32, 64) quad counts, [64, 96) vertex offsets,
-                              // [96, 128) quad offsets, [128, 160) vertex cursors, [160, 192) quad cursors
+    uint*     bucket;         // [0, 32) vertex counts, [32, 64) triangle counts, [64, 96) vertex offsets,
+                              // [96, 128) triangle offsets, [128, 160) vertex cursors, [160, 192) triangle cursors
     uint*     remap;          // old vertex -> bucketed vertex
     uint*     vdone;          // per vertex: converged, no more evaluations until it moves
     float4*   out_pos;
@@ -156,8 +156,10 @@ struct IsoArgs {
     float     comp_d_min;
     uint      comp_stride;
     uint      vfield;         // the vertex evaluators: 0 each vertex's own field (vinfo.z), else field vfield - 1 for all
-    uint      _pad5;
-    uint      _pad6;
+    float     split_tol;      // an edge is split where the surface lies further than this from its middle
+    uint      split_nv;       // the vertices before splitting, six edge slots each (edge_slot); 0: nothing is split
+    uint*     eslot;          // per edge slot: whether it is split, then (iso_scan) how many before it are
+    uint2*    eends;          // and the vertices of one that is
 };
 MD_SHADER_ARGS(IsoArgs);
 
@@ -3905,29 +3907,129 @@ void iso_relax(uint3 tid : SV_DispatchThreadID) {
 }
 
 // ------------------------------------------------------------------------------------------
+// Splitting the edges the surface strays from, once: an edge is split for all its triangles or for none, so the mesh
+// stays closed. An edge's id is its slot, no search: the vertices of a quad's side are in cells that share a face, and
+// the higher cell's vertex owns the slot of that axis (0 - 2); a diagonal's is one of the quad's highest cell (3 - 5, by
+// the axis of the lattice edge the quad is around)
+// ------------------------------------------------------------------------------------------
+
+int3 vertex_cell(uint v) {
+    IsoArgs a = MD_ARGS;
+    uint4 vi = a.vinfo[v];
+    return int3(a.bricks[vi.x].xyz * 4u) + int3(vi.y & 3u, (vi.y >> 2) & 3u, vi.y >> 4);
+}
+
+// How far the surface lies outside the middle of an edge, from the normals at its ends (exact for a circle)
+float edge_sag(uint p, uint q) {
+    IsoArgs a = MD_ARGS;
+    return dot(a.vpos[q].xyz - a.vpos[p].xyz, a.vnrm[q].xyz - a.vnrm[p].xyz) * 0.125;
+}
+
+// The slots of quad q's edges: xy, yz, zw, wx, and the diagonal xz
+void quad_slots(uint4 q, out uint e[5]) {
+    int3 c[4] = { vertex_cell(q.x), vertex_cell(q.y), vertex_cell(q.z), vertex_cell(q.w) };
+    uint v[4] = { q.x, q.y, q.z, q.w };
+    int3 top = max(c[0], c[2]);                 // the quad's highest cell: one of its corners
+    e[4] = 0u;
+    [ForceUnroll] for (int k = 0; k < 4; ++k) {
+        int n = (k + 1) & 3;
+        int3 d = c[n] - c[k];
+        e[k] = 6u * (d.x + d.y + d.z > 0 ? v[n] : v[k]) + (d.x != 0 ? 0u : d.y != 0 ? 1u : 2u);
+        if (all(c[k] == top)) e[4] = 6u * v[k];
+    }
+    int3 d = c[2] - c[0];
+    e[4] += 3u + (d.x == 0 ? 0u : d.y == 0 ? 1u : 2u);
+}
+
+// Normals more than 120 degrees apart are of two sheets that face each other over a gap, not of one that bends: split,
+// such an edge folds
+void split_test(uint e, uint p, uint q) {
+    IsoArgs a = MD_ARGS;
+    if (!(abs(edge_sag(p, q)) > a.split_tol) || dot(a.vnrm[p].xyz, a.vnrm[q].xyz) < -0.5) return;
+    a.eslot[e] = 1u;                            // the same from every quad of the edge
+    a.eends[e] = uint2(min(p, q), max(p, q));
+}
+
+// Per quad: turned so that xz is the diagonal the surface strays least from, then its edges tested
+[shader("compute")]
+[numthreads(64, 1, 1)]
+void iso_split_edges(uint3 tid : SV_DispatchThreadID) {
+    IsoArgs a = MD_ARGS;
+    uint i = item_1d(tid);
+    if (i >= min(a.counters[1], a.cap)) return;
+    uint4 q = a.quads[i];
+    if (abs(edge_sag(q.y, q.w)) < abs(edge_sag(q.x, q.z))) { q = q.yzwx; a.quads[i] = q; }
+    uint e[5];
+    quad_slots(q, e);
+    split_test(e[0], q.x, q.y);
+    split_test(e[1], q.y, q.z);
+    split_test(e[2], q.z, q.w);
+    split_test(e[3], q.w, q.x);
+    split_test(e[4], q.x, q.z);
+}
+
+// The new vertex of an edge slot, INVALID where it is not split
+uint split_vertex(uint e) {
+    IsoArgs a = MD_ARGS;
+    uint n = a.eslot[e];
+    return a.eslot[e + 1u] > n ? a.split_nv + n : INVALID;
+}
+
+// Per edge slot: the new vertex, where a circle through the edge's ends has its middle. Its normal comes with its projection
+[shader("compute")]
+[numthreads(64, 1, 1)]
+void iso_split_vertices(uint3 tid : SV_DispatchThreadID) {
+    IsoArgs a = MD_ARGS;
+    uint e = item_1d(tid);
+    if (e >= 6u * a.split_nv) return;
+    uint v = split_vertex(e);
+    if (v == INVALID) return;
+    uint p = a.eends[e].x, q = a.eends[e].y;
+    float3 n = normalize(a.vnrm[p].xyz + a.vnrm[q].xyz);
+    a.vpos[v] = float4(0.5 * (a.vpos[p].xyz + a.vpos[q].xyz) + edge_sag(p, q) * n, a.vpos[p].w);
+    a.vinfo[v] = a.vinfo[p];
+}
+
+// ------------------------------------------------------------------------------------------
 // Output: vertices and triangles regrouped per (field, sheet) bucket
 // ------------------------------------------------------------------------------------------
 
 uint vertex_bucket(uint v) { uint4 vi = MD_ARGS.vinfo[v]; return vi.z * 2u + vi.w; }
+
+// The new vertices of quad q's edges (quad_slots' order), all INVALID where nothing is split; returns its triangles
+uint quad_split(uint4 q, out uint m[5]) {
+    [ForceUnroll] for (int k = 0; k < 5; ++k) m[k] = INVALID;
+    if (MD_ARGS.split_nv == 0u) return 2u;
+    uint e[5];
+    quad_slots(q, e);
+    uint n = 2u;
+    [ForceUnroll] for (int k = 0; k < 5; ++k) {
+        m[k] = split_vertex(e[k]);
+        if (m[k] != INVALID) n += k == 4 ? 2u : 1u;      // the diagonal's are two triangles
+    }
+    return n;
+}
 
 [shader("compute")]
 [numthreads(64, 1, 1)]
 void iso_bucket_count(uint3 tid : SV_DispatchThreadID) {
     IsoArgs a = MD_ARGS;
     uint i = item_1d(tid);
-    uint nq = min(a.counters[1], a.cap);     // the quads made (cap: their room)
     if (i < a.count) InterlockedAdd(a.bucket[vertex_bucket(i)], 1u);
-    if (i < nq)      InterlockedAdd(a.bucket[32u + vertex_bucket(a.quads[i].x)], 1u);
+    if (i >= min(a.counters[1], a.cap)) return;      // the quads made (cap: their room)
+    uint4 q = a.quads[i];
+    uint m[5];
+    InterlockedAdd(a.bucket[32u + vertex_bucket(q.x)], quad_split(q, m));
 }
 
 [shader("compute")]
 [numthreads(1, 1, 1)]
 void iso_bucket_scan(uint3 tid : SV_DispatchThreadID) {
     IsoArgs a = MD_ARGS;
-    uint ov = 0u, oq = 0u;
+    uint ov = 0u, ot = 0u;
     for (uint k = 0u; k < 32u; ++k) {
         a.bucket[64u + k] = ov;  a.bucket[128u + k] = ov;  ov += a.bucket[k];
-        a.bucket[96u + k] = oq;  a.bucket[160u + k] = oq;  oq += a.bucket[32u + k];
+        a.bucket[96u + k] = ot;  a.bucket[160u + k] = ot;  ot += a.bucket[32u + k];
     }
 }
 
@@ -3944,7 +4046,44 @@ void iso_bucket_vertices(uint3 tid : SV_DispatchThreadID) {
     a.out_nrm[nv] = a.vnrm[v];
 }
 
-// Quads to triangles along the shorter diagonal, written into their bucket with bucketed indices.
+float edge_length2(uint p, uint q) {
+    IsoArgs a = MD_ARGS;
+    float3 d = a.vpos[p].xyz - a.vpos[q].xyz;
+    return dot(d, d);
+}
+
+void triangle_out(inout uint t, uint x, uint y, uint z) {
+    IsoArgs a = MD_ARGS;
+    a.out_idx[3u * t] = a.remap[x];  a.out_idx[3u * t + 1u] = a.remap[y];  a.out_idx[3u * t + 2u] = a.remap[z];
+    t++;
+}
+
+// Triangle v from t on, m the new vertices of its edges xy, yz, zx: one, two, three or four triangles
+void triangle_split_out(inout uint t, uint3 v, uint3 m) {
+    bool3 s = m != uint3(INVALID);
+    uint n = uint(s.x) + uint(s.y) + uint(s.z);
+    if (n == 0u) {
+        triangle_out(t, v.x, v.y, v.z);
+    } else if (n == 1u) {                       // turned to the split edge first
+        if (s.y) { v = v.yzx; m = m.yzx; } else if (s.z) { v = v.zxy; m = m.zxy; }
+        triangle_out(t, v.x, m.x, v.z);
+        triangle_out(t, m.x, v.y, v.z);
+    } else if (n == 2u) {                       // turned to the whole edge first: the far corner, and a quad along its shorter diagonal
+        if (!s.y) { v = v.yzx; m = m.yzx; } else if (!s.z) { v = v.zxy; m = m.zxy; }
+        triangle_out(t, v.z, m.z, m.y);
+        bool d = edge_length2(v.x, m.y) <= edge_length2(v.y, m.z);
+        triangle_out(t, v.x, v.y, d ? m.y : m.z);
+        triangle_out(t, d ? v.x : v.y, m.y, m.z);
+    } else {
+        triangle_out(t, v.x, m.x, m.z);
+        triangle_out(t, v.y, m.y, m.x);
+        triangle_out(t, v.z, m.z, m.y);
+        triangle_out(t, m.x, m.y, m.z);
+    }
+}
+
+// Quads to triangles, written into their bucket with bucketed indices: along the diagonal iso_split_edges turned them to,
+// else the shorter one
 [shader("compute")]
 [numthreads(64, 1, 1)]
 void iso_bucket_triangles(uint3 tid : SV_DispatchThreadID) {
@@ -3952,18 +4091,12 @@ void iso_bucket_triangles(uint3 tid : SV_DispatchThreadID) {
     uint i = item_1d(tid);
     if (i >= min(a.counters[1], a.cap)) return;
     uint4 q = a.quads[i];
-    uint nq;
-    InterlockedAdd(a.bucket[160u + vertex_bucket(q.x)], 1u, nq);
-    uint4 r = uint4(a.remap[q.x], a.remap[q.y], a.remap[q.z], a.remap[q.w]);
-    float3 p0 = a.vpos[q.x].xyz, p1 = a.vpos[q.y].xyz, p2 = a.vpos[q.z].xyz, p3 = a.vpos[q.w].xyz;
-    uint o = nq * 6u;
-    if (dot(p0 - p2, p0 - p2) <= dot(p1 - p3, p1 - p3)) {
-        a.out_idx[o + 0] = r.x; a.out_idx[o + 1] = r.y; a.out_idx[o + 2] = r.z;
-        a.out_idx[o + 3] = r.x; a.out_idx[o + 4] = r.z; a.out_idx[o + 5] = r.w;
-    } else {
-        a.out_idx[o + 0] = r.x; a.out_idx[o + 1] = r.y; a.out_idx[o + 2] = r.w;
-        a.out_idx[o + 3] = r.y; a.out_idx[o + 4] = r.z; a.out_idx[o + 5] = r.w;
-    }
+    if (a.split_nv == 0u && edge_length2(q.y, q.w) < edge_length2(q.x, q.z)) q = q.yzwx;
+    uint m[5], t;
+    uint n = quad_split(q, m);
+    InterlockedAdd(a.bucket[160u + vertex_bucket(q.x)], n, t);
+    triangle_split_out(t, q.xyz, uint3(m[0], m[1], m[4]));
+    triangle_split_out(t, q.xzw, uint3(m[4], m[2], m[3]));
 }
 
 // The D form's matrices in tiles: per matrix (gid.y) and AO mu, sum over nu of |D_mu nu| (dm_rows), and the octree's

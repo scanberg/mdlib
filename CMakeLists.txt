@@ -926,7 +926,7 @@ if (MD_ENABLE_GPU)
               iso_gcorners_w128 iso_gcorners_w192 iso_gcorners_y256 iso_geval_w128 iso_geval_w192 iso_geval_y256
               iso_dcorners iso_deval
               iso_flood_seed iso_flood_face iso_flood_finish iso_flood_atoms
-              iso_cells iso_quads iso_relax iso_newton iso_eval_orbital iso_project_list_f1
+              iso_cells iso_quads iso_relax iso_newton iso_eval_orbital iso_project_list_f1 iso_split_edges iso_split_vertices
               iso_bucket_count iso_bucket_scan iso_bucket_vertices iso_bucket_triangles
               iso_dmat_rows iso_points_load iso_points_store
               iso_comp_corners iso_comp_vertices iso_dloc_corners iso_dloc_vertices iso_comp_model

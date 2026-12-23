@@ -14,7 +14,8 @@
 // stages timed (each waited for: longer than without), and whether the two meshes have as many vertices and triangles.
 //
 // Each runs once untimed (the kernels' creation, the driver's compilation), then --reps times, best and median shown.
-// The extraction settings are viamd's (iso_meshes.cpp: 8 projection and 3 relaxation iterations, cells of --cell).
+// The extraction settings are viamd's (iso_meshes.cpp: 8 projection and 3 relaxation iterations, edges split where
+// the surface is 0.05 cells off, cells of --cell).
 //
 //   md_benchmark iso [--cell bohr] [--iso a,b] [--elf-iso v] [--lol-iso v] [--points n] [--only density,elf,lol] [file ...]
 //
@@ -37,6 +38,7 @@
 
 #define PROJECT_ITERATIONS 8    // viamd's (iso_meshes.cpp)
 #define RELAX_ITERATIONS   3
+#define SPLIT_CELLS        0.05
 
 typedef struct opts_t {
     double cell, iso[2], elf_iso, lol_iso;
@@ -60,7 +62,7 @@ static void run_set(bench_t* b, const bench_qm_t* q, const md_gto_iso_field_t* c
         md_gpu_stream_sync(st);
         const double ts = bench_ms_since(t0);
         if (!set) { ok = false; break; }
-        md_gto_iso_gpu_desc_t gd = { .cell_size = o->cell, .project_iterations = PROJECT_ITERATIONS, .relax_iterations = RELAX_ITERATIONS };
+        md_gto_iso_gpu_desc_t gd = { .cell_size = o->cell, .project_iterations = PROJECT_ITERATIONS, .relax_iterations = RELAX_ITERATIONS, .split_tol = SPLIT_CELLS * o->cell };
         for (uint32_t f = 0; f < nf; ++f) gd.iso[f] = iso[f];
         md_gto_iso_gpu_mesh_t m;
         t0 = md_tick_now();
@@ -124,7 +126,7 @@ static void run_composite(bench_t* b, const bench_qm_t* q, const md_gto_dmat_t* 
             sw.corner_model = model == 1;
             md_gto_iso_gpu_switches_set(&sw);
             for (int staged = 0; staged < 2 && ok; ++staged) {
-                md_gto_iso_gpu_desc_t gd = { .cell_size = o->cell, .project_iterations = PROJECT_ITERATIONS, .relax_iterations = RELAX_ITERATIONS, .time_stages = staged == 1 };
+                md_gto_iso_gpu_desc_t gd = { .cell_size = o->cell, .project_iterations = PROJECT_ITERATIONS, .relax_iterations = RELAX_ITERATIONS, .split_tol = SPLIT_CELLS * o->cell, .time_stages = staged == 1 };
                 gd.iso[0] = iso;
                 md_gto_iso_gpu_mesh_t m;
                 const md_tick_t t0 = md_tick_now();

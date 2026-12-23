@@ -214,7 +214,10 @@ typedef struct md_gto_iso_mesh_desc_t {
     // iso value is being dragged. For display quality: project 8, relax 3.
     uint32_t project_iterations;   // Newton steps onto the true surface (stops early when converged)
     uint32_t relax_iterations;     // tangential relaxation passes, each followed by a projection
-    uint32_t refine_passes;        // edge splits where the mesh strays from the surface (0-2)
+    // > 0: an edge is split where the surface lies further than this (bohr) from its middle, by the normals at its ends
+    // (nothing is evaluated for it), and the new vertices are projected: more triangles where the surface bends, and the
+    // mesh as closed as without. Once, not again on the halves. A piece the cells missed stays missed.
+    double   split_tol;
 } md_gto_iso_mesh_desc_t;
 
 // Triangles are counter-clockwise seen from outside, outside being away from |f| > iso; normals
@@ -310,6 +313,7 @@ typedef struct md_gto_iso_gpu_desc_t {
     uint32_t sheets[MD_GTO_ISO_GPU_MAX_FIELDS];       // per field, MD_GTO_ISO_SHEET_*, 0 = both
     uint32_t project_iterations;                      // as md_gto_iso_mesh_desc_t
     uint32_t relax_iterations;
+    double   split_tol;
     bool     time_stages;                             // wait for and time every stage (slower)
     bool     read_back;                               // jobs: also copy the mesh to the host (mesh.host_*)
 } md_gto_iso_gpu_desc_t;
@@ -320,6 +324,7 @@ enum {
     MD_GTO_ISO_GPU_STAGE_NETS,          // cells and quads
     MD_GTO_ISO_GPU_STAGE_PROJECT,
     MD_GTO_ISO_GPU_STAGE_RELAX,
+    MD_GTO_ISO_GPU_STAGE_SPLIT,         // and the new vertices' projection
     MD_GTO_ISO_GPU_STAGE_OUTPUT,        // regrouping, triangles, the final readback of the counts
     MD_GTO_ISO_GPU_STAGE_COUNT
 };

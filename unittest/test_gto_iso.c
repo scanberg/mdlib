@@ -11,7 +11,7 @@
 //   3. Surface Nets on the surviving leaves (all at one size h, so no cracks).
 //   4. Newton projection onto the true surface with the analytic gradient.
 //   5. Tangential relaxation + reprojection.
-//   6. Optional adaptive refinement: split edges whose midpoint is far from the surface.
+//   6. Optionally, edges split where the surface strays from them.
 //
 // The bound is the whole game. Too loose wastes refinement; too tight silently loses surface and
 // looks exactly like a correct result. So the tests here are built around catching that:
@@ -951,10 +951,9 @@ UTEST(gto_iso, mesh_pipeline) {
             EXPECT_EQ(met.euler, m_proj.euler);   // relaxation must not change topology
 
             t0 = md_tick_now();
-            int splits = 0;
-            for (int pass = 0; pass < 2; ++pass) splits += iso_mesh_refine(mm, &f, 0.02 * h, 20.0);
-            const double t_ref = iso_seconds_since(t0);
-            ISO_STAGE("refine", t_ref);
+            const int splits = iso_mesh_split(mm, &f, 0.05 * h, 8);
+            const double t_split = iso_seconds_since(t0);
+            ISO_STAGE("split", t_split);
             EXPECT_EQ(met.boundary_edges, 0);
             EXPECT_EQ(met.euler, m_proj.euler);
             t0 = md_tick_now();
@@ -962,8 +961,8 @@ UTEST(gto_iso, mesh_pipeline) {
             ISO_STAGE("relax2", iso_seconds_since(t0));
             EXPECT_EQ(met.euler, m_proj.euler);
             EXPECT_GT(met.orient_ok, 0.99);
-            printf("     times: project %.3fs  relax %.3fs  refine %.3fs (%d splits); worst deviation at %.3f bohr from an atom, |grad f| %.3g there\n",
-                t_proj, t_relax, t_ref, splits, iso_nearest_centre(&f, met.dev_where), met.dev_grad);
+            printf("     times: project %.3fs  relax %.3fs  split %.3fs (%d splits); worst deviation at %.3f bohr from an atom, |grad f| %.3g there\n",
+                t_proj, t_relax, t_split, splits, iso_nearest_centre(&f, met.dev_where), met.dev_grad);
 #undef ISO_STAGE
             if (obj) {
                 iso_mesh_write_obj(obj, mm, vbase, s == 0 ? "positive" : "negative");
@@ -1080,8 +1079,8 @@ UTEST(gto_iso, visual_dense_vs_mesh) {
             printf("\n  %s  h %.3f bohr\n", tc->name, h);
 
             iso_rng_t rng = {4242};
-            iso_err_t dense = {0}, mesh = {0}, mesh_ref = {0};
-            int tris = 0, tris_ref = 0;
+            iso_err_t dense = {0}, mesh = {0}, mesh_split = {0};
+            int tris = 0, tris_split = 0;
             for (int s = 0; s < 2; ++s) {
                 const int sheet = s == 0 ? 1 : -1;
                 // dense: points on the trilinear isosurface, 8 per crossing cell
@@ -1118,7 +1117,7 @@ UTEST(gto_iso, visual_dense_vs_mesh) {
                         iso_err_push(&dense, sqrt(iso_dist2(p, q)), iso_angle_deg(g, nt_true));
                     }
                 }
-                // mesh: the GPU path's stages (project, 3 relaxations), then optionally refined
+                // mesh: the GPU path's stages (project, 3 relaxations), then split
                 iso_mesh_t m;
                 iso_surface_nets(&m, &lat, cells, nc, sheet, tc->iso);
                 if (iso_mesh_nv(&m) == 0) { iso_mesh_free(&m); continue; }
@@ -1128,18 +1127,17 @@ UTEST(gto_iso, visual_dense_vs_mesh) {
                 iso_mesh_relax(&m, &f, 3, 0.5);
                 tris += iso_mesh_nt(&m);
                 iso_mesh_sample_errors(&mesh, &m, &f, &rng, 4);
-                for (int pass = 0; pass < 2; ++pass) iso_mesh_refine(&m, &f, 0.02 * h, 20.0);
-                iso_mesh_relax(&m, &f, 2, 0.5);
-                tris_ref += iso_mesh_nt(&m);
-                iso_mesh_sample_errors(&mesh_ref, &m, &f, &rng, 4);
+                iso_mesh_split(&m, &f, 0.05 * h, 8);
+                tris_split += iso_mesh_nt(&m);
+                iso_mesh_sample_errors(&mesh_split, &m, &f, &rng, 4);
                 iso_mesh_free(&m);
             }
             iso_err_print("dense raycast", &dense, h);
             char l1[64], l2[64];
             snprintf(l1, sizeof(l1), "mesh (%dk tri)", tris / 1000);
-            snprintf(l2, sizeof(l2), "refined (%dk)", tris_ref / 1000);
+            snprintf(l2, sizeof(l2), "split (%dk)", tris_split / 1000);
             iso_err_print(l1, &mesh, h);
-            iso_err_print(l2, &mesh_ref, h);
+            iso_err_print(l2, &mesh_split, h);
 
             free(cells);
             iso_map_free(&lat.corner_map);
@@ -1315,6 +1313,8 @@ UTEST(gto_iso_api, display_meshes_are_closed_and_on_the_surface) {
         t0 = md_tick_now();
         ASSERT_TRUE(md_gto_iso_mesh_extract(&q, cache, &(md_gto_iso_mesh_desc_t){.iso = iso, .project_iterations = 8, .relax_iterations = 3}, md_get_heap_allocator()));
         const double t_q = iso_seconds_since(t0);
+        md_gto_iso_mesh_t sp;
+        ASSERT_TRUE(md_gto_iso_mesh_extract(&sp, cache, &(md_gto_iso_mesh_desc_t){.iso = iso, .project_iterations = 8, .relax_iterations = 3, .split_tol = 0.05 * h}, md_get_heap_allocator()));
         printf("  %-13s h %.2f: cache %.3fs, raw mesh %.3fs, projected + relaxed %.3fs, %u vertices, %u triangles\n",
             tc->name, h, t_cache, t_raw, t_q, q.vertex_count, q.index_count / 3);
         EXPECT_EQ(raw.vertex_count, q.vertex_count);
@@ -1335,11 +1335,26 @@ UTEST(gto_iso_api, display_meshes_are_closed_and_on_the_surface) {
             EXPECT_GT(er.orient_ok, 0.99);
             EXPECT_GT(eq.orient_ok, 0.99);
             EXPECT_LT(eq.dev_rms, 0.05);
+
+            // split: the same surface, closer to it
+            iso_mesh_t ms;
+            iso_metrics_t es;
+            iso_api_sheet(&ms, &sp, s, iso, h);
+            iso_mesh_metrics(&es, &ms, &c.field->f);
+            printf("     sheet %c split    ", s == 0 ? '+' : '-'); iso_print_metrics("", &es);
+            EXPECT_GT(es.nv, eq.nv);
+            EXPECT_EQ(es.boundary_edges, 0);
+            EXPECT_EQ(es.euler, eq.euler);
+            EXPECT_EQ(es.components, eq.components);
+            EXPECT_GT(es.orient_ok, 0.99);
+            EXPECT_LT(es.dev_rms, eq.dev_rms);
+            iso_mesh_free(&ms);
             iso_mesh_free(&mr);
             iso_mesh_free(&mq);
         }
         md_gto_iso_mesh_free(&raw);
         md_gto_iso_mesh_free(&q);
+        md_gto_iso_mesh_free(&sp);
         md_gto_iso_cache_destroy(cache);
         iso_api_free(&c);
     }
@@ -3756,7 +3771,9 @@ UTEST(gto_iso_gpu_lib, job_matches_extract) {
         {ISO_D_SCF,   "amide_scf",   0.02},     // flooded (marked below): a readback per round
         {ISO_D_DIFF,  "amide_diff",  0.004},
     };
-    for (int ci = 0; ci < 3; ++ci) {
+    for (int k = 0; k < 6; ++k) {
+        const int ci = k / 2;
+        const bool split = k & 1;               // a readback more
         iso_dens_prod_t p;
         md_gto_iso_field_t* field = iso_gl_field(&s, cases[ci].kind, &p);
         ASSERT_TRUE(field != NULL);
@@ -3764,7 +3781,7 @@ UTEST(gto_iso_gpu_lib, job_matches_extract) {
         const md_gto_iso_field_t* fl[1] = {field};
         md_gto_iso_gpu_set_t* set = md_gto_iso_gpu_set_create(g.s, &s.basis, s.xyz, 0, fl, 1, md_get_heap_allocator());
         ASSERT_TRUE(set != NULL);
-        md_gto_iso_gpu_desc_t gd = {.cell_size = 0.2, .project_iterations = 8, .relax_iterations = 3};
+        md_gto_iso_gpu_desc_t gd = {.cell_size = 0.2, .project_iterations = 8, .relax_iterations = 3, .split_tol = split ? 0.01 : 0.0};
         gd.iso[0] = cases[ci].iso;
 
         md_gto_iso_gpu_mesh_t ref;
@@ -3805,7 +3822,7 @@ UTEST(gto_iso_gpu_lib, job_matches_extract) {
         EXPECT_EQ(md_gto_iso_gpu_job_progress(job), 1.0f);
         md_gto_iso_gpu_mesh_t jm;
         ASSERT_TRUE(md_gto_iso_gpu_job_end(job, &jm));
-        printf("  %-12s %6u vertices: %u polls\n", cases[ci].name, nv, polls);
+        printf("  %-12s%s %6u vertices: %u polls\n", cases[ci].name, split ? " split" : "", nv, polls);
         EXPECT_TRUE(polls > 0);
         ASSERT_EQ(jm.vertex_count, nv);
         ASSERT_EQ(jm.index_count, ni);
@@ -3872,7 +3889,7 @@ UTEST(gto_iso_gpu_lib, job_matches_extract) {
         }
 
         // ended early, at each of its first few waits: nothing kept
-        for (int stop = 0; stop < 4; ++stop) {
+        for (int stop = 0; stop < 6; ++stop) {
             md_gto_iso_gpu_job_t* jb = md_gto_iso_gpu_job_begin(g.s, set, &jd);
             ASSERT_TRUE(jb != NULL);
             for (int k = 0; k < stop; ++k) {
@@ -3905,6 +3922,149 @@ UTEST(gto_iso_gpu_lib, job_matches_extract) {
 
 // One field given twice at two iso values (a density at two thresholds): the copies share their functions
 // and each gives what it gives in a set of its own on the same lattice
+// Edges split (desc.split_tol) against the CPU's split (iso_mesh_split) of the mesh the GPU makes without: as many
+// vertices and triangles per field and sheet, the pieces it had, closed, not folded where two sheets come close, and
+// nearer to the surface, its new vertices as much on it as the others. Through every way the new vertices are projected: one orbital's, several fields' (at
+// several iso values), a flooded density's, LOL's and ELF's parts as products, and as tiles.
+UTEST(gto_iso_gpu_lib, split_matches_cpu) {
+    iso_gpu_t g;
+    if (!iso_gpu_init(&g)) { iso_gpu_free(&g); UTEST_SKIP(iso_gpu_no_device()); }
+    md_gto_iso_gpu_initialize(g.dev);
+    md_allocator_i* heap = md_get_heap_allocator();
+    const double h = 0.2, tol = 0.05 * h;
+    iso_lol_src_t l;
+    ASSERT_TRUE(iso_lol_src_load(&l, "amide.h5", 1e-6));
+    iso_dens_src_t* s = &l.s;
+    const size_t lumo = vlx_test_lumo_idx(&s->t, MD_STR_LIT("orbital/alpha/occupation"));
+    const double* homo = s->C + (lumo - 1) * s->num_ao;
+    static const char* names[] = {"orbital", "several", "density", "lol", "elf", "elf, tiles"};
+    for (int ci = 0; ci < (int)(sizeof(names) / sizeof(names[0])); ++ci) {
+
+        // the fields extracted, and the ones their surfaces are measured by
+        const md_gto_iso_field_t* fl[4] = {0};
+        const md_gto_iso_field_t* by[4] = {0};
+        md_gto_iso_field_t* own[4] = {0};
+        md_gto_dmat_t tiles = {0};
+        md_gto_gpu_dmat_t up = NULL;
+        int nf = 1;
+        md_gto_iso_gpu_desc_t gd = {.cell_size = h, .project_iterations = 8, .relax_iterations = 3};
+        if (ci <= 1) {
+            own[0] = md_gto_iso_field_create(&s->basis, s->xyz, 0, homo, heap);
+            fl[0] = own[0];
+            gd.iso[0] = 0.05;
+            if (ci == 1) {
+                own[1] = md_gto_iso_field_create(&s->basis, s->xyz, 0, homo + s->num_ao, heap);
+                own[2] = md_gto_iso_field_create_products(&s->basis, s->xyz, 0, homo, homo + s->num_ao, &(double){1.0}, 1, heap);
+                fl[1] = own[0]; gd.iso[1] = 0.02;
+                fl[2] = own[1]; gd.iso[2] = 0.05;
+                fl[3] = own[2]; gd.iso[3] = 0.002;
+                nf = 4;
+            }
+        } else if (ci == 2) {
+            fl[0] = l.rho;
+            md_gto_iso_field_set_maxima_at_atoms(l.rho, true);      // flooded
+            gd.iso[0] = 0.3;
+        } else if (ci <= 4) {
+            fl[0] = ci == 3 ? l.lol : l.elf;
+            gd.iso[0] = ci == 3 ? 0.6 : 0.8;
+        } else {
+            double *rr = NULL, *rw = NULL;
+            size_t rna = 0;
+            const size_t rn = md_qm_density_orbitals(&rr, &rw, &rna, &s->t.sys, MD_STR_LIT("orbital/total/density"), heap);
+            ASSERT_TRUE(md_gto_dmat_init(&tiles, &(md_gto_dmat_desc_t){ .basis = &s->basis, .atom_xyz = s->xyz, .cutoff = 1.0e-6, .margin = 1.0 }, heap));
+            ASSERT_TRUE(md_gto_dmat_build(&tiles, rr, rna, 1, rw, rn, NULL));
+            md_free(heap, rr, sizeof(double) * rn * rna);
+            md_free(heap, rw, sizeof(double) * rn);
+            up = md_gto_gpu_dmat_upload(g.s, &tiles);
+            md_gpu_stream_sync(g.s);
+            md_gto_iso_field_t* rho = md_gto_iso_field_create_dmat(&s->basis, s->xyz, 0, &tiles, true, heap);
+            ASSERT_TRUE(rho != NULL);
+            md_gto_iso_field_set_gpu_dmat(rho, up);
+            own[0] = md_gto_iso_field_create_elf(rho, NULL, NULL, NULL, 1e-6, MD_QM_ELF_D_MIN, heap);
+            fl[0] = own[0];
+            by[0] = l.elf;
+            gd.iso[0] = 0.8;
+        }
+        for (int k = 0; k < nf; ++k) {
+            ASSERT_TRUE(fl[k] != NULL);
+            if (!by[k]) by[k] = fl[k];
+        }
+        const bool comp = ci >= 3;
+        md_gto_iso_gpu_set_t* set = md_gto_iso_gpu_set_create(g.s, comp ? NULL : &s->basis, comp ? NULL : s->xyz, 0, fl, (uint32_t)nf, heap);
+        ASSERT_TRUE(set != NULL);
+        md_gto_iso_gpu_mesh_t gm[2];
+        ASSERT_TRUE(md_gto_iso_gpu_extract(g.s, set, &gd, &gm[0]));
+        gd.split_tol = tol;
+        ASSERT_TRUE(md_gto_iso_gpu_extract(g.s, set, &gd, &gm[1]));
+        printf("  %s: %u vertices, %u triangles; split %u and %u\n", names[ci], gm[0].vertex_count, gm[0].index_count / 3, gm[1].vertex_count, gm[1].index_count / 3);
+        EXPECT_GT(gm[1].vertex_count, gm[0].vertex_count);
+        EXPECT_EQ(gm[1].open_edges, 0u);
+        uint32_t nv = 0, ni = 0;
+        for (int k = 0; k < nf; ++k) {
+            md_gto_iso_mesh_t hm[2];
+            for (int i = 0; i < 2; ++i) ASSERT_TRUE(md_gto_iso_gpu_mesh_read(g.s, &gm[i], (uint32_t)k, &hm[i], heap));
+            nv += hm[1].vertex_count;
+            ni += hm[1].index_count;
+            const iso_field_t* f = &by[k]->f;
+            for (int sh = 0; sh < 2; ++sh) {
+                if (!hm[0].sheet_vertex_count[sh]) { EXPECT_EQ(hm[1].sheet_vertex_count[sh], 0u); continue; }
+                iso_mesh_t m[2];
+                iso_metrics_t e[2];
+                double off[2] = {0}, ang[2] = {0};      // the vertices: their distance from the surface, their normals' error
+                for (int i = 0; i < 2; ++i) {
+                    iso_api_sheet(&m[i], &hm[i], sh, gd.iso[k], h);
+                    iso_mesh_metrics(&e[i], &m[i], f);
+                    for (int v = 0; v < e[i].nv; ++v) {
+                        double val, gr[3];
+                        iso_eval(f, NULL, 0, m[i].pos + 3 * v, 1, &val, gr, NULL);
+                        for (int a = 0; a < 3; ++a) gr[a] *= -m[i].sheet;
+                        off[i] = fmax(off[i], fabs(m[i].sheet * val - m[i].iso) / fmax(sqrt(gr[0] * gr[0] + gr[1] * gr[1] + gr[2] * gr[2]), 1e-300));
+                        ang[i] = fmax(ang[i], iso_angle_deg(m[i].nrm + 3 * v, gr));
+                    }
+                    printf("     field %d sheet %c %-6s", k, sh == 0 ? '+' : '-', i ? "split" : ""); iso_print_metrics("", &e[i]);
+                    printf("       vertices off the surface by up to %.5f bohr, normals by %.2f deg\n", off[i], ang[i]);
+                }
+                EXPECT_EQ(e[1].boundary_edges, 0);
+                EXPECT_EQ(e[1].euler, e[0].euler);
+                EXPECT_EQ(e[1].components, e[0].components);
+                EXPECT_LE((1.0 - e[1].orient_ok) * e[1].nt, 2.0 * (1.0 - e[0].orient_ok) * e[0].nt + 5.5);     // no folds
+                EXPECT_LE(e[1].nonmanifold_edges, e[0].nonmanifold_edges);
+                EXPECT_LT(e[1].dev_rms, e[0].dev_rms);
+                EXPECT_LT(off[1], 1.5 * off[0] + 1.0e-2 * h);
+                EXPECT_LT(ang[1], 1.5 * ang[0] + 0.5);
+                // the CPU's from the mesh without: its quads are its triangles two by two
+                for (int q = 0; q < e[0].nt / 2; ++q) {
+                    const uint32_t* t0 = m[0].tri + 6 * q;
+                    const uint32_t qv[4] = {t0[0], t0[1], t0[2], t0[5]};
+                    EXPECT_TRUE(t0[3] == t0[0] && t0[4] == t0[2]);
+                    md_array_push_array(m[0].quad, qv, 4, heap);
+                }
+                const int splits = iso_mesh_split(&m[0], f, tol, 8);
+                printf("       split on the CPU: %d vertices, %d triangles\n", iso_mesh_nv(&m[0]), iso_mesh_nt(&m[0]));
+                // edges within rounding of the tolerance may fall either way
+                EXPECT_LE(fabs((double)iso_mesh_nv(&m[0]) - e[1].nv), 1.0 + 0.002 * splits);
+                EXPECT_LE(fabs((double)iso_mesh_nt(&m[0]) - e[1].nt), 4.0 + 0.004 * splits);
+                iso_mesh_free(&m[0]);
+                iso_mesh_free(&m[1]);
+            }
+            for (int i = 0; i < 2; ++i) md_gto_iso_mesh_free(&hm[i]);
+        }
+        EXPECT_EQ(nv, gm[1].vertex_count);
+        EXPECT_EQ(ni, gm[1].index_count);
+        for (int i = 0; i < 2; ++i) md_gto_iso_gpu_mesh_free(g.s, &gm[i]);
+        md_gto_iso_gpu_set_destroy(g.s, set);
+        for (int k = 0; k < 4; ++k) md_gto_iso_field_destroy(own[k]);
+        if (up) {
+            md_gto_gpu_dmat_destroy(g.s, up);
+            md_gto_dmat_free(&tiles);
+        }
+        md_gto_iso_field_set_maxima_at_atoms(l.rho, false);
+    }
+    iso_lol_src_free(&l);
+    md_gto_iso_gpu_shutdown();
+    iso_gpu_free(&g);
+}
+
 UTEST(gto_iso_gpu_lib, repeated_field_shares_functions) {
     iso_gpu_t g;
     if (!iso_gpu_init(&g)) { iso_gpu_free(&g); UTEST_SKIP(iso_gpu_no_device()); }
@@ -6188,7 +6348,7 @@ UTEST(gto_iso_gpu_lib, large_density) {
         static char text[1 << 16];
         // GTO_ISO_LARGE_STAGES=1: this extraction by stage too (desc.time_stages: a wait after each), and two more after it
         const bool stages = getenv("GTO_ISO_LARGE_STAGES") && atoi(getenv("GTO_ISO_LARGE_STAGES")) != 0;
-        static const char* stn[MD_GTO_ISO_GPU_STAGE_COUNT] = {"octree", "corners", "nets", "project", "relax", "output"};
+        static const char* stn[MD_GTO_ISO_GPU_STAGE_COUNT] = {"octree", "corners", "nets", "project", "relax", "split", "output"};
         md_gto_iso_gpu_profile_set(getenv("GTO_ISO_LARGE_PROFILE") ? &prof : NULL);
         md_gto_iso_gpu_desc_t gd0 = gd;
         gd0.time_stages = stages;

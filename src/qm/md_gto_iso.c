@@ -2340,46 +2340,55 @@ static void iso_mesh_relax(iso_mesh_t* m, const iso_field_t* f, int iterations, 
     free(np); free(off); free(adj);
 }
 
-// Adaptive refinement: split every edge whose projected midpoint lies further than tol from the
-// chord midpoint, or whose end normals differ by more than max_angle. Red-green: a triangle with
-// 1, 2 or 3 split edges becomes 2, 3 or 4 triangles, so the result is conforming without
-// propagation. New vertices are projected.
-static int iso_mesh_refine(iso_mesh_t* m, const iso_field_t* f, double tol, double max_angle_deg) {
-    md_allocator_i* heap = md_get_heap_allocator();
-    const double cos_max = cos(max_angle_deg * 3.14159265358979 / 180.0);
-    const int nt = iso_mesh_nt(m);
-    iso_map_t mid;
-    iso_map_init(&mid, (uint32_t)(nt * 2));
-    iso_map_t tested;
-    iso_map_init(&tested, (uint32_t)(nt * 2));
-    int splits = 0;
+// How far the surface lies outside the middle of an edge, from the normals at its ends (exact for a circle)
+static double iso_mesh_edge_sag(const iso_mesh_t* m, uint32_t a, uint32_t b) {
+    double s = 0.0;
+    for (int k = 0; k < 3; ++k) s += (m->pos[3 * b + k] - m->pos[3 * a + k]) * (m->nrm[3 * b + k] - m->nrm[3 * a + k]);
+    return 0.125 * s;
+}
 
+// Splits every edge the surface strays from by more than tol, once, and projects the new vertices (iterations Newton
+// steps). Red-green: a triangle with 1, 2 or 3 split edges becomes 2, 3 or 4 triangles, so the result is conforming
+// without propagation. Not where the normals are more than 120 degrees apart: those are of two sheets that face each
+// other over a gap, not of one that bends, and split, such an edge folds. The triangles must be the quads'
+// (iso_mesh_triangulate); they are laid along the diagonal the surface strays least from first. Returns the
+// vertices added.
+static int iso_mesh_split(iso_mesh_t* m, const iso_field_t* f, double tol, int iterations) {
+    md_allocator_i* heap = md_get_heap_allocator();
+    const int nt = iso_mesh_nt(m);
+    for (int i = 0; i < nt / 2; ++i) {
+        const uint32_t* q = m->quad + 4 * i;
+        const int o = fabs(iso_mesh_edge_sag(m, q[1], q[3])) < fabs(iso_mesh_edge_sag(m, q[0], q[2]));
+        const uint32_t t[6] = {q[o], q[o + 1], q[o + 2], q[o], q[o + 2], q[(o + 3) & 3]};
+        memcpy(m->tri + 6 * i, t, sizeof(t));
+    }
+
+    iso_map_t mid;      // per split edge: its new vertex
+    iso_map_init(&mid, (uint32_t)(nt * 2));
+    int splits = 0;
     for (int t = 0; t < nt; ++t) {
         for (int e = 0; e < 3; ++e) {
             uint32_t a = m->tri[3 * t + e], b = m->tri[3 * t + (e + 1) % 3];
             if (a > b) { uint32_t x = a; a = b; b = x; }
             const uint64_t key = ((uint64_t)a << 32) | b;
+            const double sag = iso_mesh_edge_sag(m, a, b);
             uint32_t dummy;
-            if (iso_map_get(&tested, key, &dummy)) continue;
-            iso_map_put(&tested, key, 1);
-            double p[3], n[3];
-            for (int k = 0; k < 3; ++k) p[k] = 0.5 * (m->pos[3 * a + k] + m->pos[3 * b + k]);
-            const double chord[3] = {p[0], p[1], p[2]};
-            const double r = iso_project_point(f, p, m->sheet, m->iso, 0.5 * m->h, 6, n);
+            if (!(fabs(sag) > tol) || iso_map_get(&mid, key, &dummy)) continue;
             const double* na = m->nrm + 3 * a;
             const double* nb = m->nrm + 3 * b;
-            const double cosab = na[0] * nb[0] + na[1] * nb[1] + na[2] * nb[2];
-            if (sqrt(iso_dist2(p, chord)) > tol || cosab < cos_max) {
-                const uint32_t vi = (uint32_t)iso_mesh_nv(m);
-                md_array_push_array(m->pos, p, 3, heap);
-                md_array_push_array(m->nrm, n, 3, heap);
-                md_array_push(m->res, r, heap);
-                iso_map_put(&mid, key, vi);
-                splits++;
-            }
+            if (na[0] * nb[0] + na[1] * nb[1] + na[2] * nb[2] < -0.5) continue;
+            double p[3], n[3];
+            for (int k = 0; k < 3; ++k) n[k] = na[k] + nb[k];
+            const double l = sqrt(n[0] * n[0] + n[1] * n[1] + n[2] * n[2]);     // 1 at least
+            for (int k = 0; k < 3; ++k) p[k] = 0.5 * (m->pos[3 * a + k] + m->pos[3 * b + k]) + sag * n[k] / l;     // the circle's middle
+            const double r = iso_project_point(f, p, m->sheet, m->iso, 0.5 * m->h, iterations, n);
+            iso_map_put(&mid, key, (uint32_t)iso_mesh_nv(m));
+            md_array_push_array(m->pos, p, 3, heap);
+            md_array_push_array(m->nrm, n, 3, heap);
+            md_array_push(m->res, r, heap);
+            splits++;
         }
     }
-    iso_map_free(&tested);
     if (!splits) { iso_map_free(&mid); return 0; }
 
     uint32_t* tri = NULL;
@@ -3045,9 +3054,7 @@ bool md_gto_iso_mesh_extract(md_gto_iso_mesh_t* out, const md_gto_iso_cache_t* c
         iso_mesh_project(&m[s], c->f, (int)desc->project_iterations);   // 0: normals only
         iso_mesh_triangulate(&m[s]);
         if (desc->relax_iterations) iso_mesh_relax(&m[s], c->f, (int)desc->relax_iterations, 0.5);
-        for (uint32_t p = 0; p < desc->refine_passes; ++p) {
-            if (!iso_mesh_refine(&m[s], c->f, 0.02 * c->h, 20.0)) break;
-        }
+        if (desc->split_tol > 0.0) iso_mesh_split(&m[s], c->f, desc->split_tol, (int)desc->project_iterations);
     }
     free(cells);
 

@@ -135,7 +135,7 @@ struct md_gl_post_t {
     struct {                        // RG16 (ambient occlusion, shadow): how much there is to see of the light
         GLuint    half[2];          // Half res, ping-pong
         GLuint    full;             // What is used
-        history_t history;          // Half res RGBA32F (the two, frame count, linear depth)
+        history_t history;          // Half res RG32UI (the two, frame count, normal, linear depth), packed by visibility_temporal.frag
         uint32_t  frame;            // Which sample pattern
     } visibility;
 
@@ -233,8 +233,8 @@ static bool programs_create(md_gl_post_t* post) {
         p[PROGRAM_AO_QUALITY          + i] = program_create("ao quality",          MD_GL_SRC(ao_quality_frag),          d, SAMPLERS("u_tex_linear_depth", "u_tex_normal"));
         p[PROGRAM_SHADOW              + i] = program_create("shadow",              MD_GL_SRC(shadow_frag),              d, SAMPLERS("u_tex_linear_depth", "u_tex_normal"));
         p[PROGRAM_VISIBILITY_TEMPORAL + i] = program_create("visibility temporal", MD_GL_SRC(visibility_temporal_frag), d, SAMPLERS("u_tex_visibility", "u_tex_linear_depth", "u_tex_normal", "u_tex_history", "u_tex_velocity"));
-        p[PROGRAM_VISIBILITY_BLUR     + i] = program_create("visibility blur",     MD_GL_SRC(visibility_blur_frag),     d, SAMPLERS("u_tex_visibility", "u_tex_linear_depth", "u_tex_normal"));
-        p[PROGRAM_VISIBILITY_UPSAMPLE + i] = program_create("visibility upsample", MD_GL_SRC(visibility_upsample_frag), d, SAMPLERS("u_tex_visibility", "u_tex_linear_depth"));
+        p[PROGRAM_VISIBILITY_BLUR     + i] = program_create("visibility blur",     MD_GL_SRC(visibility_blur_frag),     d, SAMPLERS("u_tex_visibility", "u_tex_linear_depth", "u_tex_normal", "u_tex_history"));
+        p[PROGRAM_VISIBILITY_UPSAMPLE + i] = program_create("visibility upsample", MD_GL_SRC(visibility_upsample_frag), d, SAMPLERS("u_tex_visibility", "u_tex_linear_depth", "u_tex_normal"));
         p[PROGRAM_COMPOSE             + i] = program_create("compose",             MD_GL_SRC(compose_frag),             d, SAMPLERS("u_texture_depth", "u_texture_color", "u_texture_normal", "u_texture_visibility"));
     }
 
@@ -295,9 +295,11 @@ static void texture_set_levels(int base, int max) {
 static void texture_make(GLuint* tex, GLint format, int width, int height, int levels, GLenum min_filter, GLenum mag_filter) {
     if (!*tex) glGenTextures(1, tex);
     glBindTexture(GL_TEXTURE_2D, *tex);
+    const bool integer = format == GL_RG32UI;
     for (int level = 0; level < levels; ++level) {
         // There is no data, but its format and type have to be ones which go with the internal format
-        glTexImage2D(GL_TEXTURE_2D, level, format, MD_MAX(width >> level, 1), MD_MAX(height >> level, 1), 0, GL_RGBA, GL_FLOAT, NULL);
+        glTexImage2D(GL_TEXTURE_2D, level, format, MD_MAX(width >> level, 1), MD_MAX(height >> level, 1), 0,
+            integer ? GL_RGBA_INTEGER : GL_RGBA, integer ? GL_UNSIGNED_INT : GL_FLOAT, NULL);
     }
     texture_set_levels(0, levels - 1);
     glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_MIN_FILTER, (GLint)min_filter);
@@ -326,10 +328,7 @@ static void visibility_make(md_gl_post_t* post, int width, int height) {
     const int h = MD_MAX(height / 2, 1);
     for (int i = 0; i < 2; ++i) {
         texture_make(&post->visibility.half[i], GL_RG16, w, h, 1, GL_NEAREST, GL_NEAREST);
-        // 32 bits, for the depth: the test of the history goes by it, which works at the scale of the footprint of a pixel. Half
-        // floats are as coarse as 1e-3 of their value, more than a footprint at 4K, and the jitter of the camera then moves depths
-        // from one to the next, frame by frame.
-        texture_make(&post->visibility.history.tex[i], GL_RGBA32F, w, h, 1, GL_NEAREST, GL_NEAREST);
+        texture_make(&post->visibility.history.tex[i], GL_RG32UI, w, h, 1, GL_NEAREST, GL_NEAREST);
     }
     texture_make(&post->visibility.full, GL_RG16, width, height, 1, GL_NEAREST, GL_NEAREST);
     post->visibility.history.valid = false;
@@ -602,9 +601,10 @@ static void velocity_max(md_gl_post_t* post, GLuint velocity) {
 // ### OCCLUSION ###
 //
 // How much there is to see of the surroundings (the ambient occlusion) and of the key light (the shadow): the two channels of a
-// texture. Each has an estimator, which writes its own at half resolution. What follows only goes by the geometry, and does both:
+// texture. Each has an estimator, which writes its own at half resolution. What follows only goes by the geometry, and does both.
+// All of it takes only what is on the same surface, by depth and by normal:
 //   - temporal: accumulated in a history, reprojected by the velocities, of estimates whose pattern changes with the frame;
-//   - a separable bilateral blur;
+//   - a separable bilateral blur, less of it the more frames are accumulated;
 //   - a joint bilateral upsample to full resolution.
 
 // Of the pass that program does, with the uniforms all of them have
@@ -702,10 +702,9 @@ static GLuint occlusion(md_gl_post_t* post, const view_t* v, const md_gl_gbuffer
     for (int axis = 0; axis < 2; ++axis) {
         const GLuint dst = other(post->visibility.half, curr);
         target_set(post, half_w, half_h, 0, TEXTURES(dst));
-        const GLuint p = occlusion_program_use(post, v, PROGRAM_VISIBILITY_BLUR, TEXTURES(curr, post->depth, g->normal));
-        // The temporal filter averages every pixel over the whole pattern: the blur then only has to cover a period of it, for the
-        // frames right after a disocclusion
-        set_int(p, "u_radius", temporal ? 2 : 4);
+        const history_t* h = &post->visibility.history;
+        const GLuint p = occlusion_program_use(post, v, PROGRAM_VISIBILITY_BLUR, TEXTURES(curr, post->depth, g->normal, h->tex[h->curr]));
+        set_int(p, "u_temporal", temporal);
         glUniform2i(glGetUniformLocation(p, "u_dir"), axis == 0, axis == 1);
         draw();
         curr = dst;
@@ -714,7 +713,7 @@ static GLuint occlusion(md_gl_post_t* post, const view_t* v, const md_gl_gbuffer
 
     md_gl_section_push("Upsample");
     target_set(post, v->width, v->height, 0, TEXTURES(full));
-    occlusion_program_use(post, v, PROGRAM_VISIBILITY_UPSAMPLE, TEXTURES(curr, post->depth));
+    occlusion_program_use(post, v, PROGRAM_VISIBILITY_UPSAMPLE, TEXTURES(curr, post->depth, g->normal));
     draw();
     md_gl_section_pop();
     md_gl_section_pop();
