@@ -21,8 +21,12 @@
 //   3 filmic:  John Hable's Uncharted 2 curve, with its own published input scale (2) and white point (11.2)
 
 uniform sampler2D u_texture;            // premultiplied radiance of the scene
-uniform sampler2D u_texture_coverage;   // r: coverage of the geometry (blurred by the depth of field when it is on)
-uniform sampler2D u_texture_iso;        // a: coverage of the isosurfaces (premultiplied radiance, added after DOF)
+uniform sampler2D u_texture_coverage;   // r: coverage of the geometry, as the depth of field has blurred it, or the colors of the
+                                        // geometry (u_covers_color): covered where they have alpha
+uniform sampler2D u_texture_iso;        // of the isosurfaces, over the scene: premultiplied radiance and coverage. After DOF
+uniform sampler2D u_texture_overlay;    // display colors, over the image as it is shown (premultiplied)
+uniform int   u_covers_color = 0;
+uniform int   u_use_overlay = 0;
 uniform int   u_use_iso = 0;
 uniform vec3  u_background = vec3(1.0); // display referred linear: what the encoding shows as the colour picked
 uniform int   u_curve = 1;
@@ -98,13 +102,23 @@ vec3 curve(vec3 x) {
 void main() {
     ivec2 px = ivec2(gl_FragCoord.xy);
     vec3  L  = texelFetch(u_texture, px, 0).rgb;
-    float a_geom = clamp(texelFetch(u_texture_coverage, px, 0).r, 0.0, 1.0);
-    float a_iso  = (u_use_iso != 0) ? clamp(texelFetch(u_texture_iso, px, 0).a, 0.0, 1.0) : 0.0;
+    vec4  geom   = texelFetch(u_texture_coverage, px, 0);
+    float a_geom = (u_covers_color != 0) ? (geom.a > 0.0 ? 1.0 : 0.0) : clamp(geom.r, 0.0, 1.0);
+    float a_iso  = 0.0;
+    if (u_use_iso != 0) {
+        vec4 iso = texelFetch(u_texture_iso, px, 0);
+        L     = iso.rgb + L * (1.0 - iso.a);
+        a_iso = clamp(iso.a, 0.0, 1.0);
+    }
     float a = 1.0 - (1.0 - a_geom) * (1.0 - a_iso);
 
     vec3 scene = (a > 1.0e-4) ? curve(max(L * (u_exposure / a), vec3(0.0))) : vec3(0.0);
     vec3 color = clamp(scene, 0.0, 1.0) * a + u_background * (1.0 - a);
 
     color = pow(linear_to_srgb(color), vec3(2.2 / u_gamma));
+    if (u_use_overlay != 0) {
+        vec4 over = texelFetch(u_texture_overlay, px, 0);
+        color = over.rgb + color * (1.0 - over.a);
+    }
     out_frag = vec4(color, 1.0);
 }

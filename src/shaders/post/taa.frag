@@ -691,11 +691,15 @@ void main() {
 
 	// The velocity is the frame's uv: in its textures' uv for the steps along it
 	vec2 vel_tex = ss_vel * u_in_size * u_texel_size.xy;
+	// Only where any of it is seen: with full trust none is
+	vec4 color_motion = color_temporal;
+	if (trust < 1.0) {
 	#if UNJITTER_COLORSAMPLES
-	vec4 color_motion = sample_color_motion(u_tex_main, tex_uv(g_px - u_jitter_uv.xy * u_texel_size.zw), vel_tex);
+	color_motion = sample_color_motion(u_tex_main, tex_uv(g_px - u_jitter_uv.xy * u_texel_size.zw), vel_tex);
 	#else
-	vec4 color_motion = sample_color_motion(u_tex_main, tex_uv(g_px), vel_tex);
+	color_motion = sample_color_motion(u_tex_main, tex_uv(g_px), vel_tex);
 	#endif
+	}
 
 	vec4 to_screen = resolve_color(mix(color_motion, color_temporal, trust));
 #else

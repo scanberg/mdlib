@@ -7,6 +7,11 @@ uniform sampler2D u_tex_linear_depth;
 #define TILE_SIZE 20
 #endif
 
+// Every so many texels along either side are read: neighbours move alike, and reading all took most of the time of the motion blur
+#ifndef STRIDE
+#define STRIDE 2
+#endif
+
 #ifndef MAX_BLUR_PX
 #define MAX_BLUR_PX 48
 #endif
@@ -18,8 +23,8 @@ void main() {
     ivec2 tileBase = ivec2(gl_FragCoord.xy) * TILE_SIZE; // output is width/TILE_SIZE
 
     float minD = 1e30;
-    for (int j = 0; j < TILE_SIZE; ++j)
-    for (int i = 0; i < TILE_SIZE; ++i) {
+    for (int j = STRIDE / 2; j < TILE_SIZE; j += STRIDE)
+    for (int i = STRIDE / 2; i < TILE_SIZE; i += STRIDE) {
         ivec2 p = tileBase + ivec2(i,j);
         float d = texelFetch(u_tex_linear_depth, p, 0).x;
         if (d < minD) minD = d;
@@ -30,8 +35,8 @@ void main() {
 
     vec2 mv = vec2(0);
     float mv2 = 0;
-    for (int j = 0; j < TILE_SIZE; ++j)
-    for (int i = 0; i < TILE_SIZE; ++i) {
+    for (int j = STRIDE / 2; j < TILE_SIZE; j += STRIDE)
+    for (int i = STRIDE / 2; i < TILE_SIZE; i += STRIDE) {
         ivec2 p = tileBase + ivec2(i,j);
         float d = texelFetch(u_tex_linear_depth, p, 0).x;
         if (d > minD + depthEps) continue; // reject farther stuff

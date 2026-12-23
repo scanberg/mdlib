@@ -208,7 +208,7 @@ static bool programs_create(md_gl_post_t* post) {
     p[PROGRAM_DOF_FILL]              = program_create("dof fill",              MD_GL_SRC(dof_fill_frag),              "\n", SAMPLERS("u_tex_pull", "u_tex_coarse"));
     p[PROGRAM_DOF_COMPOSITE]         = program_create("dof composite",         MD_GL_SRC(dof_composite_frag),         "\n", SAMPLERS("u_tex_color", "u_tex_linear_depth", "u_tex_far", "u_tex_near"));
     p[PROGRAM_COVERAGE]              = program_create("coverage",              MD_GL_SRC(coverage_frag),              "\n", SAMPLERS("u_texture"));
-    p[PROGRAM_DISPLAY]               = program_create("display transform",     MD_GL_SRC(display_frag),               "\n", SAMPLERS("u_texture", "u_texture_coverage", "u_texture_iso"));
+    p[PROGRAM_DISPLAY]               = program_create("display transform",     MD_GL_SRC(display_frag),               "\n", SAMPLERS("u_texture", "u_texture_coverage", "u_texture_iso", "u_texture_overlay"));
     p[PROGRAM_LUMA]                  = program_create("luma",                  MD_GL_SRC(luma_frag),                  "\n", SAMPLERS("u_tex_rgba"));
     p[PROGRAM_FXAA]                  = program_create("fxaa",                  MD_GL_SRC(fxaa_frag),                  "#define FXAA_PC 1\n#define FXAA_GLSL_130 1\n#define FXAA_QUALITY__PRESET 12\n", SAMPLERS("u_tex_rgbl"));
     p[PROGRAM_UPSCALE]               = program_create("upscale",               MD_GL_SRC(upscale_frag),               "\n", SAMPLERS("u_tex"));
@@ -840,7 +840,9 @@ static inline float srgb_decode(float x) {
     return x <= 0.04045f ? x / 12.92f : powf((x + 0.055f) / 1.055f, 2.4f);
 }
 
-static void display_transform(md_gl_post_t* post, const view_t* v, const md_gl_post_settings_t* settings, GLuint src, GLuint coverage, GLuint radiance, GLuint dst) {
+// With what goes over the scene (radiance) and over the image as it is shown (overlay), or 0: in passes of their own either would
+// take as long as this one. coverage: 0 where the geometry is as sharp as its colors
+static void display_transform(md_gl_post_t* post, const view_t* v, const md_gl_post_settings_t* settings, GLuint src, GLuint coverage, GLuint color, GLuint radiance, GLuint overlay, GLuint dst) {
     // Basic shading shows the colors as they are, and no tone mapping means no curve: either way there is only the encoding
     static const int curves[MD_GL_CURVE_COUNT] = {
         [MD_GL_CURVE_NEUTRAL] = 1, [MD_GL_CURVE_ACES] = 2, [MD_GL_CURVE_FILMIC] = 3,    // display.frag
@@ -859,8 +861,10 @@ static void display_transform(md_gl_post_t* post, const view_t* v, const md_gl_p
 
     md_gl_section_push("Display Transform");
     target_set(post, v->width, v->height, 0, TEXTURES(dst));
-    const GLuint p = program_use(post, PROGRAM_DISPLAY, TEXTURES(src, coverage, radiance ? radiance : coverage));
+    const GLuint p = program_use(post, PROGRAM_DISPLAY, TEXTURES(src, coverage ? coverage : color, radiance ? radiance : color, overlay ? overlay : color));
+    set_int  (p, "u_covers_color", coverage == 0);
     set_int  (p, "u_use_iso",    radiance != 0);
+    set_int  (p, "u_use_overlay", overlay != 0);
     set_vec3 (p, "u_background", &background, 1);
     set_int  (p, "u_curve",      curve);
     set_float(p, "u_exposure",   exposure);
@@ -1003,17 +1007,6 @@ static void copy(md_gl_post_t* post, GLuint src, int x, int y) {
     draw();
 }
 
-// A texture blended over an image, both premultiplied
-static void blend_over(md_gl_post_t* post, const char* label, int width, int height, GLuint src, GLuint dst) {
-    md_gl_section_push(label);
-    glEnable(GL_BLEND);
-    glBlendFunc(GL_ONE, GL_ONE_MINUS_SRC_ALPHA);
-    target_set(post, width, height, 0, TEXTURES(dst));
-    copy(post, src, 0, 0);
-    glDisable(GL_BLEND);
-    md_gl_section_pop();
-}
-
 void md_gl_post_process(md_gl_post_t* post, const md_gl_post_input_t* in, const md_gl_post_settings_t* settings) {
     MD_ASSERT(post);
     MD_ASSERT(in && in->gbuffer && in->gbuffer->fbo && in->camera.view && in->camera.proj);
@@ -1045,29 +1038,22 @@ void md_gl_post_process(md_gl_post_t* post, const md_gl_post_input_t* in, const 
     GLuint image = post->hdr[0];
     compose(post, &v, in, &settings->shading, visibility, image);
 
-    // The coverage of the geometry, which puts the scene over the background: blurred as the colors are
-    GLuint coverage = post->coverage[0];
-    target_set(post, v.width, v.height, 0, TEXTURES(coverage));
-    program_use(post, PROGRAM_COVERAGE, TEXTURES(g->color));
-    draw();
-
+    GLuint coverage = 0;
     if (settings->dof.enabled) {
+        // The coverage of the geometry, which puts the scene over the background: blurred as the colors are
+        coverage = post->coverage[0];
+        target_set(post, v.width, v.height, 0, TEXTURES(coverage));
+        program_use(post, PROGRAM_COVERAGE, TEXTURES(g->color));
+        draw();
         depth_of_field(post, &v, settings->dof.focus_depth, settings->dof.aperture, image, post->hdr[1]);
         depth_of_field(post, &v, settings->dof.focus_depth, settings->dof.aperture, coverage, post->coverage[1]);
         image    = post->hdr[1];
         coverage = post->coverage[1];
     }
-    // It has no depth of its own for the depth of field, so it stays sharp
-    if (in->radiance) {
-        blend_over(post, "Radiance", v.width, v.height, in->radiance, image);
-    }
 
-    // Display colors
-    display_transform(post, &v, settings, image, coverage, in->radiance, post->ldr[0]);
+    // Display colors. The radiance has no depth of its own for the depth of field, so it stays sharp
+    display_transform(post, &v, settings, image, coverage, g->color, in->radiance, g->overlay, post->ldr[0]);
     image = post->ldr[0];
-    if (g->overlay) {
-        blend_over(post, "Overlay", v.width, v.height, g->overlay, image);
-    }
     if (settings->fxaa) {
         fxaa(post, &v, image, post->ldr[1]);
         image = post->ldr[1];
