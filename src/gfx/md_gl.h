@@ -370,6 +370,28 @@ void md_gl_draw(const md_gl_frame_t* frame);
 // MD_GL_FLAG_HIGHLIGHTED: the batches can be those the scene is drawn with.
 void md_gl_draw_marks(const md_gl_frame_t* frame);
 
+// ### CAPTURE ###
+
+// What is drawn, as solids in the space of the points (the world), for what needs all of it and not only what is in view: ray
+// tracing. They come from the vertex shaders which draw them, so that a new way of showing, coloring or copying needs nothing here.
+typedef struct md_gl_solid_t {
+    float    p0[3];
+    float    radius;                // > 0: a sphere about p0. < 0: a capsule from p0 to p1, of -radius. 0: a triangle
+    float    p1[3];
+    uint32_t color0;                // RGBA8, as the points have it (md_gl_colors_t). Of a capsule: of the half at p0
+    float    p2[3];
+    uint32_t color1;                // Of a capsule: of the half at p1. Else as color0
+} md_gl_solid_t;
+
+typedef void (*md_gl_capture_fn)(void* user, const md_gl_solid_t* solids, size_t count);
+
+// Between the two md_gl_draw draws nothing and gives what it would draw to fn, all copies, wherever its camera looks. Splines as
+// finely as they are drawn at so many pixels per unit of length. Lines have no volume and are left out. It waits for the GPU:
+// not for every frame.
+void md_gl_capture_begin(float pixels_per_unit, md_gl_capture_fn fn, void* user);
+void md_gl_capture_end(void);
+bool md_gl_capturing(void);
+
 #ifdef __cplusplus
 }
 #endif

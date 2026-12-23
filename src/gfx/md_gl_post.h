@@ -119,6 +119,12 @@ typedef struct md_gl_post_input_t {
     md_gl_camera_t camera;          // It was drawn with. The views rigid, the projections with a near and a far plane
     // Blended over the surfaces, of the size of the G-buffer: that of the G-buffer or another, 0 for none
     uint32_t radiance;
+    // The light at the surfaces as found elsewhere (ray traced), textures of the size of the G-buffer. Each takes the place of what
+    // is found in screen space by a share from 0 to 1, so that it can come in as it converges. 0 for none
+    struct {
+        uint32_t light;             // RGB: the irradiance of all but the key light, over pi. A: its share, instead of the environment's
+        uint32_t visibility;        // R: of the surroundings (ambient occlusion), G: of the key light (shadow). B and A: the share of each
+    } traced;
     // Put over the finished image, of the size of the viewport, and how. NULL for none
     const md_gl_marks_t* marks;
     const md_gl_marks_style_t* marks_style;

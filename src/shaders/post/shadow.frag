@@ -50,7 +50,6 @@ uniform vec2  u_full_res;
 uniform float u_px_scale;
 uniform float u_r_min;
 uniform float u_r_max;
-uniform float u_world_max;
 uniform float u_z_max;
 uniform int   u_frame;
 uniform vec3  u_light_dir;      // toward the light, normalized, in the view space of these passes (z into the screen)
@@ -158,8 +157,7 @@ void main() {
     float bias    = SH_BIAS_PX * px_world;
 
     // Steps at s_i = r_min * ratio^(i + phase)
-    float r_max = u_world_max > 0.0 ? clamp(u_world_max / px_world, 2.0 * u_r_min, 0.5 * u_full_res.y) : u_r_max;
-    float log_ratio  = log2(r_max / u_r_min);
+    float log_ratio  = log2(u_r_max / u_r_min);
     float step_ratio = exp2(log_ratio / float(SH_NUM_STEPS));
     float s          = u_r_min * exp2(rk * log_ratio / float(SH_NUM_STEPS));
 

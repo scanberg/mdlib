@@ -268,6 +268,240 @@ static void units_unbind(uint32_t count) {
     }
 }
 
+// ### CAPTURE ###
+
+// What the vertex shaders write, by transform feedback: of a quad all of it is the same in its vertices, but the position
+#define CAPTURE_EXTENT 1.0e6f       // Of the view everything is in, from the origin
+#define CAPTURE_VERTICES 6          // Of a quad
+
+typedef struct { float clip[4]; float sphere[4]; float color[4]; } capture_sphere_t;
+typedef struct { float clip[4]; float pa[3], pb[3]; float radius; int32_t shape; float side[3]; float sub[2]; uint32_t dash_count; float dash[4]; float color[2][4]; } capture_stick_t;
+typedef struct { float clip[4]; float center[3], normal[3], tangent[3]; float radii[2]; uint32_t count, dashes; uint32_t color[8]; } capture_circle_t;
+typedef struct { float clip[4]; float center[3], normal[3], tangent[3]; float corner[8][2]; uint32_t count; float color[4]; } capture_slab_t;
+typedef struct { float clip[4]; float pos[3]; float color[4]; } capture_vertex_t;
+
+static const struct {
+    size_t      size;               // Of a vertex, 0: not captured
+    const char* varyings[MD_GL_PROGRAM_MAX_VARYINGS];
+} capture_layout[] = {
+    [MD_GL_SPHERES]   = {sizeof(capture_sphere_t), {"gl_Position", "VS_FS.view_sphere", "VS_FS.color"}},
+    [MD_GL_STICKS]    = {sizeof(capture_stick_t),  {"gl_Position", "VS_FS.pa", "VS_FS.pb", "VS_FS.radius", "VS_FS.shape", "VS_FS.side", "VS_FS.sub", "VS_FS.dash_count", "VS_FS.dash", "VS_FS.color"}},
+    [MD_GL_CIRCLES]   = {sizeof(capture_circle_t), {"gl_Position", "VS_FS.center", "VS_FS.normal", "VS_FS.tangent", "VS_FS.radii", "VS_FS.count", "VS_FS.dashes", "VS_FS.color"}},
+    [MD_GL_SLABS]     = {sizeof(capture_slab_t),   {"gl_Position", "VS_FS.center", "VS_FS.normal", "VS_FS.tangent", "VS_FS.corner", "VS_FS.count", "VS_FS.color"}},
+    [MD_GL_SPLINES]   = {sizeof(capture_vertex_t), {"gl_Position", "VS_FS.view_coord", "VS_FS.color"}},
+    [MD_GL_LINES]     = {0},
+    [MD_GL_TRIANGLES] = {sizeof(capture_vertex_t), {"gl_Position", "VS_FS.view_coord", "VS_FS.color"}},
+};
+
+static struct {
+    md_gl_capture_fn fn;            // NULL: draws
+    void*         user;
+    float         pixels_per_unit;
+    md_gl_solid_t solids[1024];     // Not given yet
+    size_t        count;
+} capture;
+
+static void capture_flush(void) {
+    if (capture.count > 0) capture.fn(capture.user, capture.solids, capture.count);
+    capture.count = 0;
+}
+
+static void capture_push(md_gl_solid_t solid) {
+    if (capture.count == MD_COUNTOF(capture.solids)) capture_flush();
+    capture.solids[capture.count++] = solid;
+}
+
+static uint32_t capture_color(const float c[4]) {
+    uint32_t rgba = 0;
+    for (int i = 0; i < 4; ++i) rgba |= (uint32_t)(MD_CLAMP(c[i], 0.0f, 1.0f) * 255.0f + 0.5f) << (8 * i);
+    return rgba;
+}
+
+static void capture_sphere(md_float3_t p, float radius, uint32_t color) {
+    if (!(radius > 0.0f)) return;
+    capture_push((md_gl_solid_t){.p0 = {p.x, p.y, p.z}, .radius = radius, .p1 = {p.x, p.y, p.z}, .color0 = color, .p2 = {p.x, p.y, p.z}, .color1 = color});
+}
+
+static void capture_capsule(md_float3_t a, md_float3_t b, float radius, uint32_t color_a, uint32_t color_b) {
+    if (!(radius > 0.0f)) return;
+    const md_float3_t d = md_float3_sub(b, a);
+    if (md_float3_dot(d, d) < 1.0e-10f) {
+        capture_sphere(a, radius, color_a);
+        return;
+    }
+    capture_push((md_gl_solid_t){.p0 = {a.x, a.y, a.z}, .radius = -radius, .p1 = {b.x, b.y, b.z}, .color0 = color_a, .p2 = {b.x, b.y, b.z}, .color1 = color_b});
+}
+
+static void capture_triangle(md_float3_t a, md_float3_t b, md_float3_t c, uint32_t color) {
+    const md_float3_t n = md_float3_cross(md_float3_sub(b, a), md_float3_sub(c, a));
+    if (!(md_float3_dot(n, n) > 1.0e-14f)) return;
+    capture_push((md_gl_solid_t){.p0 = {a.x, a.y, a.z}, .p1 = {b.x, b.y, b.z}, .color0 = color, .p2 = {c.x, c.y, c.z}, .color1 = color});
+}
+
+static md_float3_t capture_along(md_float3_t a, md_float3_t d, float t) {
+    return md_float3_add(a, md_float3_mul1(d, t));
+}
+
+// The shapes of stick.vert. Ends that are flat become round, of the same reach
+static void capture_stick(const capture_stick_t* s) {
+    enum { ROUND, CYLINDER, DOUBLE, TRIPLE, PARTNER, GAP, CONE, DASHED };
+    const md_float3_t pa = md_float3_load(s->pa), pb = md_float3_load(s->pb), d = md_float3_sub(pb, pa);
+    const uint32_t ca = capture_color(s->color[0]), cb = capture_color(s->color[1]);
+
+    switch (s->shape) {
+    case ROUND:
+        capture_capsule(pa, pb, s->radius, ca, cb);
+        return;
+    case DOUBLE:
+    case TRIPLE: {
+        const md_float3_t o = md_float3_mul1(md_float3_load(s->side), s->sub[0]);
+        capture_capsule(md_float3_sub(pa, o), md_float3_sub(pb, o), s->sub[1], ca, cb);
+        capture_capsule(md_float3_add(pa, o), md_float3_add(pb, o), s->sub[1], ca, cb);
+        if (s->shape == TRIPLE) capture_capsule(pa, pb, s->sub[1], ca, cb);
+        capture_sphere(pa, s->radius, ca);
+        capture_sphere(pb, s->radius, cb);
+        return;
+    }
+    case CONE: {        // Roughly: as a row of spheres
+        const int n = 12;
+        for (int i = 0; i <= n; ++i) {
+            const float t = (float)i / (float)n;
+            capture_sphere(capture_along(pa, d, t), s->sub[0] + (s->sub[1] - s->sub[0]) * t, t < 0.5f ? ca : cb);
+        }
+        return;
+    }
+    default: break;
+    }
+
+    // Dashes, one for all of it where it is solid
+    if (s->shape == DASHED) {
+        capture_sphere(pa, s->radius, ca);
+        capture_sphere(pb, s->radius, cb);
+    }
+    const float radius = s->dash[0], fill = s->dash[1], beg = s->dash[2], end = 1.0f - s->dash[3];
+    const float length = md_float3_length(d);
+    if (s->dash_count == 0 || s->dash_count > 4096 || !(length > 0.0f)) return;
+    const float period = (end - beg) / ((float)s->dash_count - 1.0f + fill);
+    const float inset  = MD_MIN(radius / length, 0.45f * period * fill);
+    for (uint32_t i = 0; i < s->dash_count; ++i) {
+        const float t0 = beg + (float)i * period + inset;
+        const float t1 = beg + (float)i * period + period * fill - inset;
+        const uint32_t c = t0 + t1 < 1.0f ? ca : cb;
+        const bool solid = s->dash_count == 1;
+        capture_capsule(capture_along(pa, d, t0), capture_along(pa, d, t1), radius, solid ? ca : c, solid ? cb : c);
+    }
+}
+
+// A torus as a ring of capsules
+static void capture_circle(const capture_circle_t* s) {
+    if (s->count == 0 || s->count > 8 || s->dashes > 8) return;
+    const md_float3_t c = md_float3_load(s->center), x = md_float3_load(s->tangent), y = md_float3_cross(md_float3_load(s->normal), x);
+    const uint32_t n    = s->dashes ? s->count * s->dashes : 18;
+    const float    step = 2.0f * (float)MD_PI / (float)n;
+    const float    half = s->dashes ? 0.25f : 0.5f;
+    for (uint32_t i = 0; i < n; ++i) {
+        const float a0 = ((float)i + 0.5f - half) * step, a1 = ((float)i + 0.5f + half) * step;
+        const uint32_t color = s->color[(i * s->count) / n];
+        capture_capsule(md_float3_add(c, md_float3_mul1(md_float3_add(md_float3_mul1(x, cosf(a0)), md_float3_mul1(y, sinf(a0))), s->radii[0])),
+                        md_float3_add(c, md_float3_mul1(md_float3_add(md_float3_mul1(x, cosf(a1)), md_float3_mul1(y, sinf(a1))), s->radii[0])), s->radii[1], color, color);
+    }
+}
+
+// The rim as capsules, the plate as its two faces
+static void capture_slab(const capture_slab_t* s, const md_gl_batch_t* batch) {
+    if (s->count < 2 || s->count > 8) return;
+    const md_float3_t c = md_float3_load(s->center), z = md_float3_load(s->normal), x = md_float3_load(s->tangent), y = md_float3_cross(z, x);
+    const uint32_t color = capture_color(s->color);
+    const float radius = batch->slabs.radius;
+    const md_float3_t up = md_float3_mul1(z, radius * MD_CLAMP(batch->slabs.plate, 0.0f, 1.0f));
+    md_float3_t p[8];
+    for (uint32_t i = 0; i < s->count; ++i) {
+        p[i] = md_float3_add(c, md_float3_add(md_float3_mul1(x, s->corner[i][0]), md_float3_mul1(y, s->corner[i][1])));
+    }
+    for (uint32_t i = 0; i < (s->count == 2 ? 1 : s->count); ++i) {
+        capture_capsule(p[i], p[(i + 1) % s->count], radius, color, color);
+    }
+    for (uint32_t i = 1; i + 1 < s->count; ++i) {
+        capture_triangle(md_float3_add(p[0], up), md_float3_add(p[i], up), md_float3_add(p[i + 1], up), color);
+        capture_triangle(md_float3_sub(p[0], up), md_float3_sub(p[i], up), md_float3_sub(p[i + 1], up), color);
+    }
+}
+
+// Not shown: cull() of common_vert.glsl. Everything else is inside the view
+static bool capture_culled(const float clip[4]) {
+    return clip[0] == 2.0f && clip[1] == 2.0f && clip[2] == 2.0f;
+}
+
+static void capture_read(const md_gl_batch_t* batch, const char* data, size_t vertices) {
+    const size_t size = capture_layout[batch->kind].size;
+    if (batch->kind == MD_GL_SPLINES || batch->kind == MD_GL_TRIANGLES) {
+        const capture_vertex_t* v = (const capture_vertex_t*)data;
+        for (size_t i = 0; i + 2 < vertices; i += 3) {
+            if (capture_culled(v[i].clip)) continue;
+            float color[4];
+            for (int k = 0; k < 4; ++k) color[k] = (v[i].color[k] + v[i + 1].color[k] + v[i + 2].color[k]) / 3.0f;
+            capture_triangle(md_float3_load(v[i].pos), md_float3_load(v[i + 1].pos), md_float3_load(v[i + 2].pos), capture_color(color));
+        }
+        return;
+    }
+    for (size_t i = 0; i < vertices; i += CAPTURE_VERTICES) {
+        const char* v = data + i * size;
+        if (capture_culled((const float*)v)) continue;
+        switch (batch->kind) {
+        case MD_GL_SPHERES: { const capture_sphere_t* s = (const capture_sphere_t*)v; capture_sphere(md_float3_load(s->sphere), s->sphere[3], capture_color(s->color)); break; }
+        case MD_GL_STICKS:  capture_stick((const capture_stick_t*)v); break;
+        case MD_GL_CIRCLES: capture_circle((const capture_circle_t*)v); break;
+        case MD_GL_SLABS:   capture_slab((const capture_slab_t*)v, batch); break;
+        default: break;
+        }
+    }
+}
+
+// The instanced draw of the bound indices, its vertices read back rather than drawn
+static void capture_solids(const md_gl_batch_t* batch, uint32_t index_count, uint32_t instances) {
+    const size_t size = capture_layout[batch->kind].size;
+    if (size == 0) return;
+    const size_t vertices = (size_t)index_count * instances;
+    GLuint buffer = 0;
+    glGenBuffers(1, &buffer);
+    glBindBuffer(GL_TRANSFORM_FEEDBACK_BUFFER, buffer);
+    glBufferData(GL_TRANSFORM_FEEDBACK_BUFFER, (GLsizeiptr)(vertices * size), NULL, GL_STREAM_READ);
+    glBindBufferBase(GL_TRANSFORM_FEEDBACK_BUFFER, 0, buffer);
+    glEnable(GL_RASTERIZER_DISCARD);
+    glBeginTransformFeedback(GL_TRIANGLES);
+    glDrawElementsInstanced(GL_TRIANGLES, (GLsizei)index_count, GL_UNSIGNED_SHORT, 0, (GLsizei)instances);
+    glEndTransformFeedback();
+    glDisable(GL_RASTERIZER_DISCARD);
+    const char* data = glMapBufferRange(GL_TRANSFORM_FEEDBACK_BUFFER, 0, (GLsizeiptr)(vertices * size), GL_MAP_READ_BIT);
+    if (data) {
+        capture_read(batch, data, vertices);
+        glUnmapBuffer(GL_TRANSFORM_FEEDBACK_BUFFER);
+    } else {
+        MD_LOG_ERROR("Could not read back what was captured (%zu vertices)", vertices);
+    }
+    glBindBufferBase(GL_TRANSFORM_FEEDBACK_BUFFER, 0, 0);
+    glDeleteBuffers(1, &buffer);
+}
+
+void md_gl_capture_begin(float pixels_per_unit, md_gl_capture_fn fn, void* user) {
+    MD_ASSERT(fn && !capture.fn);
+    capture.fn = fn;
+    capture.user = user;
+    capture.pixels_per_unit = pixels_per_unit;
+    capture.count = 0;
+}
+
+bool md_gl_capturing(void) {
+    return capture.fn != NULL;
+}
+
+void md_gl_capture_end(void) {
+    MD_ASSERT(capture.fn);
+    capture_flush();
+    capture.fn = NULL;
+    capture.user = NULL;
+}
+
 // ### PROGRAMS ###
 
 static void program_set_unit(GLuint program, const char* name, uint32_t unit) {
@@ -275,22 +509,21 @@ static void program_set_unit(GLuint program, const char* name, uint32_t unit) {
     if (loc != -1) glUniform1i(loc, (GLint)unit);
 }
 
-// PROTO: what the vertex shaders make of the batches, captured instead of drawn (orthographic programs only)
-typedef void (*md_gl_capture_fn)(void* user, const md_gl_batch_t* batch, const float* data, size_t vertices, size_t stride);
-md_gl_capture_fn md_gl_capture = NULL;
-void* md_gl_capture_user = NULL;
-static const md_gl_batch_t* capture_batch = NULL;
-static uint32_t capture_kind = 0;
-static const char* const capture_varyings[9][12] = {
-    {"gl_Position", "VS_FS.view_sphere", "VS_FS.color"},
-    {"gl_Position", "VS_FS.pa", "VS_FS.pb", "VS_FS.radius", "VS_FS.shape", "VS_FS.side", "VS_FS.sub", "VS_FS.dash_count", "VS_FS.dash", "VS_FS.color"},
-    {"gl_Position", "VS_FS.center", "VS_FS.normal", "VS_FS.tangent", "VS_FS.radii", "VS_FS.count", "VS_FS.dashes", "VS_FS.color"},
-    {"gl_Position", "VS_FS.center", "VS_FS.normal", "VS_FS.tangent", "VS_FS.corner", "VS_FS.count", "VS_FS.color"},
-    {0},
-    {"gl_Position", "VS_FS.view_coord", "VS_FS.color"}, {"gl_Position", "VS_FS.view_coord", "VS_FS.color"},
-    {"gl_Position", "VS_FS.view_coord", "VS_FS.color"}, {"gl_Position", "VS_FS.view_coord", "VS_FS.color"},
-};
-static const uint32_t capture_stride[9] = {12, 30, 25, 34, 0, 11, 11, 11, 11};
+// The varyings of a program are as long as the struct they are read back as
+static bool capture_layout_valid(GLuint program, md_gl_prim_t kind) {
+    GLint count = 0;
+    glGetProgramiv(program, GL_TRANSFORM_FEEDBACK_VARYINGS, &count);
+    size_t size = 0;
+    for (GLint i = 0; i < count; ++i) {
+        char    name[64];
+        GLsizei length = 0;
+        GLenum  type = 0;
+        glGetTransformFeedbackVarying(program, (GLuint)i, sizeof(name), NULL, &length, &type, name);
+        const uint32_t components = type == GL_FLOAT_VEC4 || type == GL_UNSIGNED_INT_VEC4 ? 4 : type == GL_FLOAT_VEC3 ? 3 : type == GL_FLOAT_VEC2 ? 2 : 1;
+        size += (size_t)length * components * 4;
+    }
+    return size == capture_layout[kind].size;
+}
 
 static bool program_create(program_t* program, uint32_t kind, bool ortho, bool marks) {
     static const char* names[PROGRAM_COUNT] = {"sphere", "stick", "circle", "slab", "line", "triangle", "cartoon", "ribbon", "tube"};
@@ -316,14 +549,23 @@ static bool program_create(program_t* program, uint32_t kind, bool ortho, bool m
                              MD_GL_FLAG_HIGHLIGHTED, MD_GL_FLAG_SELECTED, MD_GL_FLAG_DIMMED, MD_GL_FLAG_GROUP_SHIFT);
     const md_str_t head = {defines, (size_t)len};
 
+    static const md_gl_prim_t prims[PROGRAM_COUNT] = {MD_GL_SPHERES, MD_GL_STICKS, MD_GL_CIRCLES, MD_GL_SLABS, MD_GL_LINES, MD_GL_TRIANGLES, MD_GL_SPLINES, MD_GL_SPLINES, MD_GL_SPLINES};
+    const md_gl_prim_t prim = prims[kind];
+    const bool captures = ortho && !marks && capture_layout[prim].size > 0;     // md_gl_capture_begin
+
     md_gl_program_desc_t desc = {
         .name = names[kind],
         .vert = {head, MD_GL_SRC(common_glsl), MD_GL_SRC(common_vert_glsl), polygon ? MD_GL_SRC(polygon_glsl) : vert, polygon ? vert : (md_str_t){0}},
         .frag = {head, MD_GL_SRC(common_glsl), marks ? MD_GL_SRC(marks_glsl) : md_gl_gbuffer_glsl(), MD_GL_SRC(common_frag_glsl), frag},
     };
-    if (ortho && !marks) for (int i = 0; i < 12; ++i) desc.varyings[i] = capture_varyings[kind][i];
+    if (captures) md_memcpy(desc.varyings, capture_layout[prim].varyings, sizeof(desc.varyings));
     const GLuint id = md_gl_program_create(&desc);
     if (!id) return false;
+    if (captures && !capture_layout_valid(id, prim)) {
+        MD_LOG_ERROR("What the '%s' program gives is not what is read back", names[kind]);
+        glDeleteProgram(id);
+        return false;
+    }
 
     *program = (program_t){
         .id            = id,
@@ -1485,29 +1727,13 @@ static void draw_add_copies(draw_t* draw, md_array(md_float4_t)* instances, cons
 
 // Draws per_copy instances of the bound indices for each copy of a group. gl_InstanceID is a signed int: the copies in as
 // few draws as keep it within that.
-static void draw_instances(const program_t* program, const group_t* group, uint32_t index_count, uint32_t per_copy) {
+static void draw_instances(const program_t* program, const md_gl_batch_t* batch, const group_t* group, uint32_t index_count, uint32_t per_copy) {
     const uint32_t per_draw = MD_MAX(1u, (uint32_t)(INT32_MAX / per_copy));
     for (uint32_t i = 0; i < group->inst_count; i += per_draw) {
         const uint32_t n = MD_MIN(per_draw, group->inst_count - i);
         glUniform1i(program->instance_base, (GLint)(group->inst_base + i));
-        if (md_gl_capture) {
-            const uint32_t stride = capture_stride[capture_kind];
-            if (!stride) continue;
-            const size_t vertices = (size_t)index_count * per_copy * n;
-            GLuint buf; glGenBuffers(1, &buf);
-            glBindBuffer(GL_TRANSFORM_FEEDBACK_BUFFER, buf);
-            glBufferData(GL_TRANSFORM_FEEDBACK_BUFFER, (GLsizeiptr)(vertices * stride * 4), NULL, GL_STREAM_READ);
-            glBindBufferBase(GL_TRANSFORM_FEEDBACK_BUFFER, 0, buf);
-            glEnable(GL_RASTERIZER_DISCARD);
-            glBeginTransformFeedback(GL_TRIANGLES);
-            glDrawElementsInstanced(GL_TRIANGLES, (GLsizei)index_count, GL_UNSIGNED_SHORT, 0, (GLsizei)(per_copy * n));
-            glEndTransformFeedback();
-            glDisable(GL_RASTERIZER_DISCARD);
-            const float* data = glMapBufferRange(GL_TRANSFORM_FEEDBACK_BUFFER, 0, (GLsizeiptr)(vertices * stride * 4), GL_MAP_READ_BIT);
-            if (data) md_gl_capture(md_gl_capture_user, capture_batch, data, vertices, stride);
-            glUnmapBuffer(GL_TRANSFORM_FEEDBACK_BUFFER);
-            glBindBufferBase(GL_TRANSFORM_FEEDBACK_BUFFER, 0, 0);
-            glDeleteBuffers(1, &buf);
+        if (capture.fn) {
+            capture_solids(batch, index_count, per_copy * n);
             continue;
         }
         glDrawElementsInstanced(GL_TRIANGLES, (GLsizei)index_count, GL_UNSIGNED_SHORT, 0, (GLsizei)(per_copy * n));
@@ -1555,7 +1781,7 @@ static void draw_splines(const program_t* program, const draw_t* draw, GLint fro
                         stop = MD_MIN(end, (blocks[block] + 1) * BLOCK);
                     }
                     glUniform2ui(program->run, beg, stop - beg);
-                    draw_instances(program, group, mesh->index_count, stop - beg);
+                    draw_instances(program, batch, group, mesh->index_count, stop - beg);
                     beg = stop;
                 }
             }
@@ -1604,7 +1830,6 @@ static void draw_batch(const program_t programs[PROGRAM_COUNT], const draw_t* dr
         break;
     }
     const program_t* program = &programs[kind];
-    capture_kind = kind; capture_batch = batch;
 
     glUseProgram(program->id);
     unit_bind(UNIT_POINT_XYZ,      points->xyz,      false);
@@ -1623,7 +1848,7 @@ static void draw_batch(const program_t programs[PROGRAM_COUNT], const draw_t* dr
         draw_splines(program, draw, front_face);
     } else {
         glBindBuffer(GL_ELEMENT_ARRAY_BUFFER, ctx.quad_index);
-        draw_instances(program, &draw->groups[0], BLOCK * 6, draw->uniforms.block_count);
+        draw_instances(program, batch, &draw->groups[0], BLOCK * 6, draw->uniforms.block_count);
     }
 }
 
@@ -1638,13 +1863,27 @@ static void frame_draw(const md_gl_frame_t* frame, bool marks) {
         return;
     }
 
+    if (marks && capture.fn) return;
+
     md_gl_section_push(marks ? "MD GL MARKS" : "MD GL DRAW");
     md_temp_scope_t temp = md_temp_begin();
     md_allocator_i* alloc = md_temp_allocator(temp);
 
     GLint viewport[4] = {0};
     glGetIntegerv(GL_VIEWPORT, viewport);
-    const float half_height = (float)viewport[3] * 0.5f;
+    float half_height = (float)viewport[3] * 0.5f;
+
+    // A capture is of a view of its own: along z, all in it, its view space the world
+    md_gl_frame_t captured;
+    md_float4x4_t capture_view = md_float4x4_ident(), capture_proj = md_float4x4_ident();
+    if (capture.fn) {
+        capture_proj.elem[0][0] = capture_proj.elem[1][1] = 1.0f / CAPTURE_EXTENT;
+        capture_proj.elem[2][2] = -1.0f / CAPTURE_EXTENT;
+        captured = *frame;
+        captured.camera = (md_gl_camera_t){.view = &capture_view.elem[0][0], .proj = &capture_proj.elem[0][0]};
+        half_height = capture.pixels_per_unit * CAPTURE_EXTENT;
+        frame = &captured;
+    }
 
     // What there is to draw, of all batches: the copies in view, the lists of blocks, the uniforms. The splines are evaluated
     // here, those whose points moved since they were last drawn.

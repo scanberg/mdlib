@@ -16,12 +16,10 @@ uniform sampler2D u_texture_depth;
 uniform sampler2D u_texture_color;
 uniform sampler2D u_texture_normal;
 uniform sampler2D u_texture_visibility;    // of the surroundings (ambient occlusion) and of the key light (shadow)
-
-uniform sampler2D u_texture_gi;      // PROTO: the light from all around at the surface, bounces and all, over pi
-uniform float u_gi;
-uniform sampler2D u_texture_rt;      // (surroundings, key light, how much of it counts: for the key light, for the surroundings)
-uniform float u_rt;
-vec4 gi = vec4(0.0);
+uniform sampler2D u_texture_traced_light;       // of all but the key light: the irradiance over pi, and its share
+uniform sampler2D u_texture_traced_visibility;  // of the surroundings, of the key light, and the share of each
+uniform float u_traced_light;               // 1: there is one
+uniform float u_traced_visibility;
 
 out vec4 out_frag;
 
@@ -131,7 +129,9 @@ float specular_occlusion(float N_dot_V, float ao, float roughness) {
     return clamp(pow(N_dot_V + ao, exp2(-16.0 * roughness - 1.0)) - 1.0 + ao, 0.0, 1.0);    // roughness: alpha
 }
 
-vec3 shade(vec3 color, vec3 V, vec3 N, float ao, float shadow) {
+// traced: the light of the surroundings with all that surfaces pass on of it and of the key light, over pi, and how much of it
+// takes the place of the environment behind the ambient occlusion
+vec3 shade(vec3 color, vec3 V, vec3 N, float ao, float shadow, vec4 traced) {
     vec3  L = normalize(u_light_dir);
     vec3  H = normalize(L + V);
     float H_dot_V = clamp(dot(H, V), 0.0, 1.0);
@@ -161,7 +161,7 @@ vec3 shade(vec3 color, vec3 V, vec3 N, float ao, float shadow) {
         vec2  ab = EnvBRDFApprox(N_dot_V, roughness);
         float Fe = F0 * ab.x + ab.y;
         vec3  R  = reflect(-V, N);
-        Lo += (1.0 - Fe) * albedo * mix(environment_irradiance(N) * ao, gi.rgb, gi.a) + Fe * environment_radiance(R, roughness) * specular_occlusion(N_dot_V, ao, roughness * roughness);
+        Lo += (1.0 - Fe) * albedo * mix(environment_irradiance(N) * ao, traced.rgb, traced.a) + Fe * environment_radiance(R, roughness) * specular_occlusion(N_dot_V, ao, roughness * roughness);
     }
 
     return Lo;
@@ -213,10 +213,13 @@ void main() {
         vec3 V = vec3(0, 0, 1);     // every ray runs along the view axis
 #endif
         vec2 visibility = texelFetch(u_texture_visibility, pixel, 0).rg;
-        if (u_gi > 0.5) gi = texelFetch(u_texture_gi, pixel, 0);
-        if (u_rt > 0.5) { vec4 r = texelFetch(u_texture_rt, pixel, 0); visibility = mix(visibility, r.xy, r.wz); }
+        vec4 traced = u_traced_light > 0.5 ? texelFetch(u_texture_traced_light, pixel, 0) : vec4(0.0);
+        if (u_traced_visibility > 0.5) {
+            vec4 t = texelFetch(u_texture_traced_visibility, pixel, 0);
+            visibility = mix(visibility, t.rg, t.ba);
+        }
         // Basic: the occlusion darkens all of it, as the depth cue it is there
-        color.rgb = (u_basic > 0.5) ? shade_basic(color.rgb, V, N, visibility.y) * visibility.x : shade(color.rgb, V, N, visibility.x, visibility.y);
+        color.rgb = (u_basic > 0.5) ? shade_basic(color.rgb, V, N, visibility.y) * visibility.x : shade(color.rgb, V, N, visibility.x, visibility.y, traced);
         result = color.rgb;
     }
 
