@@ -1,4 +1,4 @@
-// Part of the half-res depth of field: prepass -> tiles -> gather (far) / near bands -> fill -> composite.
+// Part of the half-res depth of field: prepass -> tiles -> gather (far) / near bands -> composite.
 //
 // u_dilate = 0: per TILE x TILE block of half-res pixels:
 //               .r largest near-field |CoC| (in front of the focus plane), .g largest far-field CoC,

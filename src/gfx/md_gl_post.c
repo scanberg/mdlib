@@ -78,9 +78,7 @@ typedef enum {
     PROGRAM_DOF_GATHER,
     PROGRAM_DOF_NEAR_DOWN,
     PROGRAM_DOF_NEAR,
-    PROGRAM_DOF_FILL,
     PROGRAM_DOF_COMPOSITE,
-    PROGRAM_COVERAGE,
     PROGRAM_DISPLAY,
     PROGRAM_LUMA,
     PROGRAM_FXAA,
@@ -126,7 +124,7 @@ struct md_gl_post_t {
     GLuint hdr[2];                  // Ping-pong: shading, depth of field
     GLuint ldr[2];                  // Ping-pong: everything after the display transform
     GLuint out[2];                  // The same once it is upscaled
-    GLuint coverage[2];             // R8: of the geometry, sharp and through the depth of field
+    GLuint coverage;                // R8: of the geometry, through the depth of field
     GLuint rgbl;                    // RGBA8: color and luma for FXAA
     GLuint velocity[2];             // RG16F: the largest of each tile, and of the tiles about it
     int    velocity_width, velocity_height;
@@ -143,17 +141,16 @@ struct md_gl_post_t {
 
     struct {
         int    width, height;       // Half res
-        GLuint half_color;          // Half res RGBA16F: color + signed circle of confusion
-        GLuint far_layer;           // Half res RGBA16F: the far layer, filled
+        GLuint half_color;          // Half res RGBA16F: color + signed circle of confusion (mipmapped)
+        GLuint far_layer;           // Half res RGBA16F: the far layer, and what is behind the foreground
         GLuint near_layer;          // Half res RGBA16F: the near layer, premultiplied
+        GLuint half_cover, far_cover, near_cover;   // Half res R8, R8, R16F: the coverage of the geometry in them (the first mipmapped)
         GLuint tile[2];             // Tile res RGBA16F: (max near, max far, min near circle), and of the tiles about it
         GLuint src[3];              // Half res RGBA16F: near, far (mipmapped), circle (mipmapped)
-        GLuint far_pull;            // Half res RGBA16F, mipmapped: the far layer as gathered, with holes at the foreground
-        GLuint far_push;            // Quarter res RGBA16F, mipmapped: level i holds the filled far layer of level i + 1 of far_pull
-        int    pull_levels;
         GLuint band_src;            // RGBA16F, level i: the source of near band i + 1
-        GLuint band_coc;            // R16F,    level i: its circle of confusion
+        GLuint band_coc;            // RG16F,   level i: its circle of confusion, its coverage
         GLuint band_acc;            // RGBA16F, level i: the near field of bands i + 1 and up
+        GLuint band_acc_cover;      // R16F,    level i: its coverage
         int    band_top;            // The coarsest near band
         int    band_width, band_height;     // Of level 0 of the band textures (level 1 of the pyramid, padded)
     } dof;
@@ -173,7 +170,7 @@ typedef struct {
 
 // ### PROGRAMS ###
 
-#define MAX_SAMPLERS 6
+#define MAX_SAMPLERS 7
 #define SAMPLERS(...) (const char* const[MAX_SAMPLERS]){__VA_ARGS__}
 
 static GLuint program_create(const char* name, md_str_t frag, const char* defines, const char* const samplers[MAX_SAMPLERS]) {
@@ -200,14 +197,12 @@ static bool programs_create(md_gl_post_t* post) {
     p[PROGRAM_DEPTH_MIP]             = program_create("depth mip",             MD_GL_SRC(depth_mip_frag),             "\n", SAMPLERS("u_tex_linear_depth"));
     p[PROGRAM_VELOCITY_TILE_MAX]     = program_create("velocity tile max",     MD_GL_SRC(velocity_tile_max_frag),     "#define TILE_SIZE " MD_STRINGIFY_VAL(VELOCITY_TILE) "\n", SAMPLERS("u_tex_vel", "u_tex_linear_depth"));
     p[PROGRAM_VELOCITY_NEIGHBOR_MAX] = program_create("velocity neighbor max", MD_GL_SRC(velocity_neighbor_max_frag), "\n", SAMPLERS("u_tex_vel", "u_tex_linear_depth"));
-    p[PROGRAM_DOF_PREPASS]           = program_create("dof prepass",           MD_GL_SRC(dof_prepass_frag),           "\n", SAMPLERS("u_tex_color", "u_tex_linear_depth"));
+    p[PROGRAM_DOF_PREPASS]           = program_create("dof prepass",           MD_GL_SRC(dof_prepass_frag),           "\n", SAMPLERS("u_tex_color", "u_tex_linear_depth", "u_tex_albedo"));
     p[PROGRAM_DOF_TILE]              = program_create("dof tile",              MD_GL_SRC(dof_tile_frag),              "\n", SAMPLERS("u_tex", "u_tex_near_src", "u_tex_coc_src"));
-    p[PROGRAM_DOF_GATHER]            = program_create("dof gather",            MD_GL_SRC(dof_gather_frag),            "\n", SAMPLERS("u_tex", "u_tex_tile", "u_tex_far_src", "u_tex_coc_src"));
+    p[PROGRAM_DOF_GATHER]            = program_create("dof gather",            MD_GL_SRC(dof_gather_frag),            "\n", SAMPLERS("u_tex", "u_tex_tile", "u_tex_far_src", "u_tex_coc_src", "u_tex_cover"));
     p[PROGRAM_DOF_NEAR_DOWN]         = program_create("dof near down",         MD_GL_SRC(dof_near_down_frag),         "\n", SAMPLERS("u_tex_near_src", "u_tex_coc_src"));
-    p[PROGRAM_DOF_NEAR]              = program_create("dof near",              MD_GL_SRC(dof_near_frag),              "\n", SAMPLERS("u_tex_src", "u_tex_coc", "u_tex_up", "u_tex_tile"));
-    p[PROGRAM_DOF_FILL]              = program_create("dof fill",              MD_GL_SRC(dof_fill_frag),              "\n", SAMPLERS("u_tex_pull", "u_tex_coarse"));
-    p[PROGRAM_DOF_COMPOSITE]         = program_create("dof composite",         MD_GL_SRC(dof_composite_frag),         "\n", SAMPLERS("u_tex_color", "u_tex_linear_depth", "u_tex_far", "u_tex_near"));
-    p[PROGRAM_COVERAGE]              = program_create("coverage",              MD_GL_SRC(coverage_frag),              "\n", SAMPLERS("u_texture"));
+    p[PROGRAM_DOF_NEAR]              = program_create("dof near",              MD_GL_SRC(dof_near_frag),              "\n", SAMPLERS("u_tex_src", "u_tex_coc", "u_tex_up", "u_tex_up_cover", "u_tex_tile"));
+    p[PROGRAM_DOF_COMPOSITE]         = program_create("dof composite",         MD_GL_SRC(dof_composite_frag),         "\n", SAMPLERS("u_tex_color", "u_tex_linear_depth", "u_tex_far", "u_tex_near", "u_tex_albedo", "u_tex_far_cover", "u_tex_near_cover"));
     p[PROGRAM_DISPLAY]               = program_create("display transform",     MD_GL_SRC(display_frag),               "\n", SAMPLERS("u_texture", "u_texture_coverage", "u_texture_iso", "u_texture_overlay"));
     p[PROGRAM_LUMA]                  = program_create("luma",                  MD_GL_SRC(luma_frag),                  "\n", SAMPLERS("u_tex_rgba"));
     p[PROGRAM_FXAA]                  = program_create("fxaa",                  MD_GL_SRC(fxaa_frag),                  "#define FXAA_PC 1\n#define FXAA_GLSL_130 1\n#define FXAA_QUALITY__PRESET 12\n", SAMPLERS("u_tex_rgbl"));
@@ -249,7 +244,7 @@ static bool programs_create(md_gl_post_t* post) {
 
 // The pass draws into a level of these textures, all of it or their corner
 static void target_set(md_gl_post_t* post, int width, int height, int level, const GLuint tex[], uint32_t count) {
-    static const GLenum buffers[] = {GL_COLOR_ATTACHMENT0, GL_COLOR_ATTACHMENT1, GL_COLOR_ATTACHMENT2, GL_COLOR_ATTACHMENT3};
+    static const GLenum buffers[] = {GL_COLOR_ATTACHMENT0, GL_COLOR_ATTACHMENT1, GL_COLOR_ATTACHMENT2, GL_COLOR_ATTACHMENT3, GL_COLOR_ATTACHMENT4};
     MD_ASSERT(count <= MD_COUNTOF(buffers));
     glBindFramebuffer(GL_DRAW_FRAMEBUFFER, post->fbo);
     for (uint32_t i = 0; i < count; ++i) {
@@ -337,21 +332,19 @@ static void dof_make(md_gl_post_t* post, int width, int height) {
     const int h = MD_MAX(height / 2, 1);
     post->dof.width  = w;
     post->dof.height = h;
-    texture_make(&post->dof.half_color, GL_RGBA16F, w, h, 1, GL_LINEAR, GL_LINEAR);
+    const int levels = mip_count(w, h);
+    texture_make(&post->dof.half_color, GL_RGBA16F, w, h, levels, GL_LINEAR_MIPMAP_LINEAR, GL_LINEAR);
     texture_make(&post->dof.far_layer,  GL_RGBA16F, w, h, 1, GL_LINEAR, GL_LINEAR);
     texture_make(&post->dof.near_layer, GL_RGBA16F, w, h, 1, GL_LINEAR, GL_LINEAR);
+    texture_make(&post->dof.half_cover, GL_R8,      w, h, levels, GL_LINEAR_MIPMAP_LINEAR, GL_LINEAR);
+    texture_make(&post->dof.far_cover,  GL_R8,      w, h, 1, GL_LINEAR, GL_LINEAR);
+    texture_make(&post->dof.near_cover, GL_R16F,    w, h, 1, GL_LINEAR, GL_LINEAR);
     for (int i = 0; i < 2; ++i) {
         texture_make(&post->dof.tile[i], GL_RGBA16F, MD_DIV_UP(w, DOF_TILE), MD_DIV_UP(h, DOF_TILE), 1, GL_NEAREST, GL_NEAREST);
     }
-    const int levels = mip_count(w, h);
     texture_make(&post->dof.src[0], GL_RGBA16F, w, h, 1,      GL_NEAREST, GL_NEAREST);
     texture_make(&post->dof.src[1], GL_RGBA16F, w, h, levels, GL_LINEAR_MIPMAP_LINEAR, GL_LINEAR);
     texture_make(&post->dof.src[2], GL_RGBA16F, w, h, levels, GL_LINEAR_MIPMAP_LINEAR, GL_LINEAR);
-
-    // The push reads one level at a time, bilinear within it
-    texture_make(&post->dof.far_pull, GL_RGBA16F, w, h, levels, GL_LINEAR_MIPMAP_LINEAR, GL_LINEAR);
-    texture_make(&post->dof.far_push, GL_RGBA16F, MD_MAX(w / 2, 1), MD_MAX(h / 2, 1), mip_count(MD_MAX(w / 2, 1), MD_MAX(h / 2, 1)), GL_LINEAR, GL_LINEAR);
-    post->dof.pull_levels = levels;
 
     // Near bands 1..top at the pyramid levels 1..top, padded to a multiple of the coarsest texel so that every level covers all
     // of the view. The coarsest: band L holds circles of up to 2^(L + 1.5) half res pixels (dof_near.frag)
@@ -361,8 +354,9 @@ static void dof_make(md_gl_post_t* post, int width, int height) {
     post->dof.band_width  = MD_DIV_UP(w, 1 << top) << (top - 1);
     post->dof.band_height = MD_DIV_UP(h, 1 << top) << (top - 1);
     texture_make(&post->dof.band_src, GL_RGBA16F, post->dof.band_width, post->dof.band_height, top, GL_NEAREST_MIPMAP_NEAREST, GL_LINEAR);
-    texture_make(&post->dof.band_coc, GL_R16F,    post->dof.band_width, post->dof.band_height, top, GL_NEAREST_MIPMAP_NEAREST, GL_LINEAR);
+    texture_make(&post->dof.band_coc, GL_RG16F,   post->dof.band_width, post->dof.band_height, top, GL_NEAREST_MIPMAP_NEAREST, GL_LINEAR);
     texture_make(&post->dof.band_acc, GL_RGBA16F, post->dof.band_width, post->dof.band_height, top, GL_LINEAR_MIPMAP_NEAREST,  GL_LINEAR);
+    texture_make(&post->dof.band_acc_cover, GL_R16F, post->dof.band_width, post->dof.band_height, top, GL_LINEAR_MIPMAP_NEAREST, GL_LINEAR);
 }
 
 // For G-buffers of width x height, and images of out_width x out_height
@@ -377,8 +371,8 @@ static void reserve(md_gl_post_t* post, int width, int height, int out_width, in
         for (int i = 0; i < 2; ++i) {
             texture_make(&post->hdr[i],      GL_R11F_G11F_B10F, width, height, 1, GL_LINEAR, GL_LINEAR);
             texture_make(&post->ldr[i],      GL_RGB10_A2,       width, height, 1, GL_LINEAR, GL_LINEAR);
-            texture_make(&post->coverage[i], GL_R8,             width, height, 1, GL_LINEAR, GL_LINEAR);
         }
+        texture_make(&post->coverage, GL_R8, width, height, 1, GL_NEAREST, GL_NEAREST);
         texture_make(&post->rgbl, GL_RGBA8, width, height, 1, GL_LINEAR, GL_LINEAR);
 
         post->velocity_width  = MD_MAX(width  / VELOCITY_TILE, 1);
@@ -419,12 +413,12 @@ void md_gl_post_destroy(md_gl_post_t* post) {
     }
     // Names of 0, of what was never made, are ignored
     const GLuint textures[] = {
-        post->depth, post->hdr[0], post->hdr[1], post->ldr[0], post->ldr[1], post->out[0], post->out[1], post->coverage[0], post->coverage[1],
+        post->depth, post->hdr[0], post->hdr[1], post->ldr[0], post->ldr[1], post->out[0], post->out[1], post->coverage,
         post->rgbl, post->velocity[0], post->velocity[1],
         post->visibility.half[0], post->visibility.half[1], post->visibility.full, post->visibility.history.tex[0], post->visibility.history.tex[1],
         post->taa.tex[0], post->taa.tex[1],
-        post->dof.half_color, post->dof.far_layer, post->dof.near_layer, post->dof.tile[0], post->dof.tile[1],
-        post->dof.src[0], post->dof.src[1], post->dof.src[2], post->dof.far_pull, post->dof.far_push,
+        post->dof.half_color, post->dof.far_layer, post->dof.near_layer, post->dof.half_cover, post->dof.far_cover, post->dof.near_cover, post->dof.band_acc_cover, post->dof.tile[0], post->dof.tile[1],
+        post->dof.src[0], post->dof.src[1], post->dof.src[2],
         post->dof.band_src, post->dof.band_coc, post->dof.band_acc,
     };
     glDeleteTextures((GLsizei)MD_COUNTOF(textures), textures);
@@ -725,11 +719,12 @@ static GLuint occlusion(md_gl_post_t* post, const view_t* v, const md_gl_gbuffer
 // ### DEPTH OF FIELD ###
 //
 // At half resolution: a prepass (color, circle of confusion, the sources of the gathers), tiles, the far gather, the near bands,
-// the far layer filled behind the foreground, and a composite at full resolution. The circle of confusion is
+// and a composite at full resolution. The circle of confusion is
 // aperture * (1 - focus / z), the aperture a fraction of the height of the view: the blur depends on neither the scale of the
 // scene nor the resolution. There is no noise in it for TAA to average.
+// The coverage of the geometry (albedo: the colors of the G-buffer), which puts it over the background, is blurred as its colors are.
 
-static void depth_of_field(md_gl_post_t* post, const view_t* v, float focus, float aperture, GLuint src, GLuint dst) {
+static void depth_of_field(md_gl_post_t* post, const view_t* v, float focus, float aperture, GLuint src, GLuint albedo, GLuint dst, GLuint dst_coverage) {
     const int   half_w  = MD_MAX(v->width / 2, 1);
     const int   half_h  = MD_MAX(v->height / 2, 1);
     const float max_coc = DOF_MAX_COC * (float)v->height;
@@ -739,23 +734,31 @@ static void depth_of_field(md_gl_post_t* post, const view_t* v, float focus, flo
 
     md_gl_section_push("DOF");
 
+    md_gl_section_push("Prepass");
     // The mips also average what is outside of the view, where the textures are larger: nothing that spreads
     const GLfloat zero[4] = {0, 0, 0, 0};
-    target_set(post, half_w, half_h, 0, TEXTURES(post->dof.half_color, post->dof.src[0], post->dof.src[1], post->dof.src[2]));
-    for (int i = 1; i < 4; ++i) {
+    target_set(post, half_w, half_h, 0, TEXTURES(post->dof.half_color, post->dof.src[0], post->dof.src[1], post->dof.src[2], post->dof.half_cover));
+    const GLfloat nearest[4] = {0, 0, 0, -max_coc};
+    glClearBufferfv(GL_COLOR, 0, nearest);
+    for (int i = 1; i < 5; ++i) {
         glClearBufferfv(GL_COLOR, i, zero);
     }
-    p = program_use(post, PROGRAM_DOF_PREPASS, TEXTURES(src, post->depth));
+    p = program_use(post, PROGRAM_DOF_PREPASS, TEXTURES(src, post->depth, albedo));
     set_float(p, "u_focus",       focus);
     set_float(p, "u_aperture_px", aperture * 0.5f);
     set_float(p, "u_max_coc_px",  max_coc * 0.5f);
     draw();
+    md_gl_section_pop();
+    md_gl_section_push("Mips");
     glActiveTexture(GL_TEXTURE0);
-    for (int i = 1; i < 3; ++i) {
-        glBindTexture(GL_TEXTURE_2D, post->dof.src[i]);
+    const GLuint mipmapped[4] = {post->dof.half_color, post->dof.half_cover, post->dof.src[1], post->dof.src[2]};
+    for (int i = 0; i < 4; ++i) {
+        glBindTexture(GL_TEXTURE_2D, mipmapped[i]);
         glGenerateMipmap(GL_TEXTURE_2D);
     }
 
+    md_gl_section_pop();
+    md_gl_section_push("Tiles");
     // The largest and smallest circles of each tile, then of the tiles about it: as far as the foreground can spread
     for (int pass = 0; pass < 2; ++pass) {
         target_set(post, MD_DIV_UP(half_w, DOF_TILE), MD_DIV_UP(half_h, DOF_TILE), 0, TEXTURES(post->dof.tile[pass]));
@@ -765,11 +768,15 @@ static void depth_of_field(md_gl_post_t* post, const view_t* v, float focus, flo
         draw();
     }
 
-    // The far field, with holes where the center belongs to the foreground
-    target_set(post, half_w, half_h, 0, TEXTURES(post->dof.far_pull));
-    program_use(post, PROGRAM_DOF_GATHER, TEXTURES(post->dof.half_color, post->dof.tile[1], post->dof.src[1], post->dof.src[2]));
+    md_gl_section_pop();
+    md_gl_section_push("Far");
+    // The far field, and what is behind the foreground
+    target_set(post, half_w, half_h, 0, TEXTURES(post->dof.far_layer, post->dof.far_cover));
+    program_use(post, PROGRAM_DOF_GATHER, TEXTURES(post->dof.half_color, post->dof.tile[1], post->dof.src[1], post->dof.src[2], post->dof.half_cover));
     draw();
 
+    md_gl_section_pop();
+    md_gl_section_push("Near");
     // The near field in bands of the circle of confusion, band L gathered at level L of a pyramid (dof_near.frag), which is
     // level L - 1 of the band textures
     const int top = post->dof.band_top;
@@ -783,53 +790,38 @@ static void depth_of_field(md_gl_post_t* post, const view_t* v, float focus, flo
     // Each band is gathered and what is in the levels above added, the coarsest first. The last is the near layer
     for (int level = top; level >= 0; --level) {
         if (level > 0) {
-            target_set(post, post->dof.band_width >> (level - 1), post->dof.band_height >> (level - 1), level - 1, TEXTURES(post->dof.band_acc));
-            p = program_use(post, PROGRAM_DOF_NEAR, TEXTURES(post->dof.band_src, post->dof.band_coc, post->dof.band_acc, post->dof.tile[1]));
+            target_set(post, post->dof.band_width >> (level - 1), post->dof.band_height >> (level - 1), level - 1, TEXTURES(post->dof.band_acc, post->dof.band_acc_cover));
+            p = program_use(post, PROGRAM_DOF_NEAR, TEXTURES(post->dof.band_src, post->dof.band_coc, post->dof.band_acc, post->dof.band_acc_cover, post->dof.tile[1]));
         } else {
-            target_set(post, half_w, half_h, 0, TEXTURES(post->dof.near_layer));
-            p = program_use(post, PROGRAM_DOF_NEAR, TEXTURES(post->dof.src[0], post->dof.src[2], post->dof.band_acc, post->dof.tile[1]));
+            target_set(post, half_w, half_h, 0, TEXTURES(post->dof.near_layer, post->dof.near_cover));
+            p = program_use(post, PROGRAM_DOF_NEAR, TEXTURES(post->dof.src[0], post->dof.src[2], post->dof.band_acc, post->dof.band_acc_cover, post->dof.tile[1]));
         }
         // The level above, or for the coarsest one which is not drawn into: it is not read
-        glActiveTexture(GL_TEXTURE2);
-        texture_set_levels(level < top ? level : 0, level < top ? level : 0);
+        for (int i = 0; i < 2; ++i) {
+            glActiveTexture(GL_TEXTURE2 + i);
+            texture_set_levels(level < top ? level : 0, level < top ? level : 0);
+        }
         set_int(p, "u_top",     top);
         set_int(p, "u_level",   level);
         set_int(p, "u_src_lod", MD_MAX(level - 1, 0));
         set_int(p, "u_has_up",  level < top);
         draw();
     }
-    glActiveTexture(GL_TEXTURE2);
-    texture_set_levels(0, top - 1);
-
-    // The holes of the far layer filled from around them, by a pull (the mips) and a push. Level l of the push is level l - 1 of
-    // far_push, 0 the far layer itself
-    glActiveTexture(GL_TEXTURE0);
-    glBindTexture(GL_TEXTURE_2D, post->dof.far_pull);
-    glGenerateMipmap(GL_TEXTURE_2D);
-    const int last = post->dof.pull_levels - 1;
-    for (int level = last; level >= 0; --level) {
-        if (level > 0) {
-            target_set(post, MD_MAX(post->dof.width >> level, 1), MD_MAX(post->dof.height >> level, 1), level - 1, TEXTURES(post->dof.far_push));
-        } else {
-            target_set(post, half_w, half_h, 0, TEXTURES(post->dof.far_layer));
-        }
-        p = program_use(post, PROGRAM_DOF_FILL, TEXTURES(post->dof.far_pull, post->dof.far_push));
-        glActiveTexture(GL_TEXTURE1);
-        texture_set_levels(level < last ? level : 0, level < last ? level : 0);
-        set_int(p, "u_level", level);
-        set_int(p, "u_top",   level == last);
-        draw();
+    for (int i = 0; i < 2; ++i) {
+        glActiveTexture(GL_TEXTURE2 + i);
+        texture_set_levels(0, top - 1);
     }
-    glActiveTexture(GL_TEXTURE1);
-    texture_set_levels(0, MD_MAX(last - 1, 0));
 
-    target_set(post, v->width, v->height, 0, TEXTURES(dst));
-    p = program_use(post, PROGRAM_DOF_COMPOSITE, TEXTURES(src, post->depth, post->dof.far_layer, post->dof.near_layer));
+    md_gl_section_pop();
+    md_gl_section_push("Composite");
+    target_set(post, v->width, v->height, 0, TEXTURES(dst, dst_coverage));
+    p = program_use(post, PROGRAM_DOF_COMPOSITE, TEXTURES(src, post->depth, post->dof.far_layer, post->dof.near_layer, albedo, post->dof.far_cover, post->dof.near_cover));
     set_float(p, "u_focus",       focus);
     set_float(p, "u_aperture_px", aperture);
     set_float(p, "u_max_coc_px",  max_coc);
     draw();
 
+    md_gl_section_pop();
     md_gl_section_pop();
 }
 
@@ -1040,15 +1032,9 @@ void md_gl_post_process(md_gl_post_t* post, const md_gl_post_input_t* in, const 
 
     GLuint coverage = 0;
     if (settings->dof.enabled) {
-        // The coverage of the geometry, which puts the scene over the background: blurred as the colors are
-        coverage = post->coverage[0];
-        target_set(post, v.width, v.height, 0, TEXTURES(coverage));
-        program_use(post, PROGRAM_COVERAGE, TEXTURES(g->color));
-        draw();
-        depth_of_field(post, &v, settings->dof.focus_depth, settings->dof.aperture, image, post->hdr[1]);
-        depth_of_field(post, &v, settings->dof.focus_depth, settings->dof.aperture, coverage, post->coverage[1]);
+        depth_of_field(post, &v, settings->dof.focus_depth, settings->dof.aperture, image, g->color, post->hdr[1], post->coverage);
         image    = post->hdr[1];
-        coverage = post->coverage[1];
+        coverage = post->coverage;
     }
 
     // Display colors. The radiance has no depth of its own for the depth of field, so it stays sharp

@@ -376,12 +376,10 @@ set(GL_POST_SHADER_FILES
   src/shaders/post/ao_quality.frag
   src/shaders/post/compose.frag
   src/shaders/post/copy.frag
-  src/shaders/post/coverage.frag
   src/shaders/post/depth_linear.frag
   src/shaders/post/depth_mip.frag
   src/shaders/post/display.frag
   src/shaders/post/dof_composite.frag
-  src/shaders/post/dof_fill.frag
   src/shaders/post/dof_gather.frag
   src/shaders/post/dof_near.frag
   src/shaders/post/dof_near_down.frag
