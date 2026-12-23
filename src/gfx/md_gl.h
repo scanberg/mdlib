@@ -385,11 +385,26 @@ typedef struct md_gl_solid_t {
 
 typedef void (*md_gl_capture_fn)(void* user, const md_gl_solid_t* solids, size_t count);
 
-// Between the two md_gl_draw draws nothing and gives what it would draw to fn, all copies, wherever its camera looks. Splines as
-// finely as they are drawn at so many pixels per unit of length. Lines have no volume and are left out. It waits for the GPU:
-// not for every frame.
-void md_gl_capture_begin(float pixels_per_unit, md_gl_capture_fn fn, void* user);
-void md_gl_capture_end(void);
+typedef struct md_gl_capture_desc_t {
+    md_gl_capture_fn fn;            // NULL: only counts, without the GPU
+    void* user;
+    // The splines, each chain as coarse as it may be: how far its surface may be from where it should, and by how much more per
+    // unit of length it is away from the eye. The finest where that is not enough
+    float error;
+    float error_distance;
+    float eye[3];
+} md_gl_capture_desc_t;
+
+typedef struct md_gl_capture_info_t {
+    size_t   count;                 // Solids, at the most
+    float    error;                 // The largest of the splines
+    uint64_t detail;                // Another one when the splines are not as coarse as they were
+} md_gl_capture_info_t;
+
+// Between the two md_gl_draw draws nothing and gives what it would draw to fn, all copies, wherever its camera looks. Lines have
+// no volume and are left out. It waits for the GPU: not for every frame.
+void md_gl_capture_begin(const md_gl_capture_desc_t* desc);
+md_gl_capture_info_t md_gl_capture_end(void);
 bool md_gl_capturing(void);
 
 #ifdef __cplusplus

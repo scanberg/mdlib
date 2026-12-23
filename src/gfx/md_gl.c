@@ -9,6 +9,7 @@
 #include <core/md_arena_allocator.h>
 #include <core/md_array.h>
 #include <core/md_geom.h>
+#include <core/md_hash.h>
 #include <core/md_vec_math.h>
 
 #include <float.h>      // FLT_MAX
@@ -293,16 +294,20 @@ static const struct {
     [MD_GL_TRIANGLES] = {sizeof(capture_vertex_t), {"gl_Position", "VS_FS.view_coord", "VS_FS.color"}},
 };
 
+#define CAPTURE_BYTES (64u << 20)   // Read back at a time, about
+
 static struct {
-    md_gl_capture_fn fn;            // NULL: draws
-    void*         user;
-    float         pixels_per_unit;
+    bool          active;           // Else draws
+    md_gl_capture_desc_t desc;
+    md_gl_capture_info_t info;
+    GLuint        buffer;           // What the vertices are read back from
+    size_t        buffer_size;
     md_gl_solid_t solids[1024];     // Not given yet
     size_t        count;
 } capture;
 
 static void capture_flush(void) {
-    if (capture.count > 0) capture.fn(capture.user, capture.solids, capture.count);
+    if (capture.count > 0) capture.desc.fn(capture.desc.user, capture.solids, capture.count);
     capture.count = 0;
 }
 
@@ -462,11 +467,16 @@ static void capture_solids(const md_gl_batch_t* batch, uint32_t index_count, uin
     const size_t size = capture_layout[batch->kind].size;
     if (size == 0) return;
     const size_t vertices = (size_t)index_count * instances;
-    GLuint buffer = 0;
-    glGenBuffers(1, &buffer);
-    glBindBuffer(GL_TRANSFORM_FEEDBACK_BUFFER, buffer);
-    glBufferData(GL_TRANSFORM_FEEDBACK_BUFFER, (GLsizeiptr)(vertices * size), NULL, GL_STREAM_READ);
-    glBindBufferBase(GL_TRANSFORM_FEEDBACK_BUFFER, 0, buffer);
+    const bool   quads    = batch->kind != MD_GL_SPLINES && batch->kind != MD_GL_TRIANGLES;
+    capture.info.count += vertices / (quads ? CAPTURE_VERTICES : 3);
+    if (!capture.desc.fn) return;
+    if (!capture.buffer) glGenBuffers(1, &capture.buffer);
+    glBindBuffer(GL_TRANSFORM_FEEDBACK_BUFFER, capture.buffer);
+    if (vertices * size > capture.buffer_size) {
+        capture.buffer_size = vertices * size;
+        glBufferData(GL_TRANSFORM_FEEDBACK_BUFFER, (GLsizeiptr)capture.buffer_size, NULL, GL_STREAM_READ);
+    }
+    glBindBufferBase(GL_TRANSFORM_FEEDBACK_BUFFER, 0, capture.buffer);
     glEnable(GL_RASTERIZER_DISCARD);
     glBeginTransformFeedback(GL_TRIANGLES);
     glDrawElementsInstanced(GL_TRIANGLES, (GLsizei)index_count, GL_UNSIGNED_SHORT, 0, (GLsizei)instances);
@@ -480,26 +490,28 @@ static void capture_solids(const md_gl_batch_t* batch, uint32_t index_count, uin
         MD_LOG_ERROR("Could not read back what was captured (%zu vertices)", vertices);
     }
     glBindBufferBase(GL_TRANSFORM_FEEDBACK_BUFFER, 0, 0);
-    glDeleteBuffers(1, &buffer);
 }
 
-void md_gl_capture_begin(float pixels_per_unit, md_gl_capture_fn fn, void* user) {
-    MD_ASSERT(fn && !capture.fn);
-    capture.fn = fn;
-    capture.user = user;
-    capture.pixels_per_unit = pixels_per_unit;
+void md_gl_capture_begin(const md_gl_capture_desc_t* desc) {
+    MD_ASSERT(desc && !capture.active);
+    capture.active = true;
+    capture.desc = *desc;
+    capture.info = (md_gl_capture_info_t){0};
     capture.count = 0;
 }
 
 bool md_gl_capturing(void) {
-    return capture.fn != NULL;
+    return capture.active;
 }
 
-void md_gl_capture_end(void) {
-    MD_ASSERT(capture.fn);
+md_gl_capture_info_t md_gl_capture_end(void) {
+    MD_ASSERT(capture.active);
     capture_flush();
-    capture.fn = NULL;
-    capture.user = NULL;
+    if (capture.buffer) glDeleteBuffers(1, &capture.buffer);
+    capture.buffer = 0;
+    capture.buffer_size = 0;
+    capture.active = false;
+    return capture.info;
 }
 
 // ### PROGRAMS ###
@@ -1298,6 +1310,10 @@ typedef struct {
     md_float4_t row_w;
     float  w_scale;
     float  pixel_scale;
+    // Or, of a capture, from where it is seen, and how far the splines are off at each level of detail
+    bool        captured;
+    md_float3_t eye;
+    float       error[SPLINE_LOD_COUNT];
 } view_t;
 
 static view_t view_make(const md_float4x4_t* to_clip, float viewport_half_height) {
@@ -1357,6 +1373,29 @@ static uint8_t spline_lod_at(const view_t* view, const spline_mesh_t meshes[SPLI
     return 0;
 }
 
+// How far the triangles of the levels of detail are from the surface they stand for: along the curve, that of an arc of so
+// many Ångström (an alpha helix has a radius of 2.3), and around the round of the profile
+static void spline_errors(float error[SPLINE_LOD_COUNT], const md_gl_batch_t* batch, const spline_mesh_t meshes[SPLINE_LOD_COUNT]) {
+    const float  CURVE_RADIUS = 2.0f;
+    const float* s = batch->splines.scale;
+    const float  round = batch->splines.profile == MD_GL_PROFILE_CARTOON ? 0.2f * MD_MAX(s[0], s[1]) :
+                         batch->splines.profile == MD_GL_PROFILE_TUBE    ? batch->splines.spline->max_extent * s[0] : 0.0f;
+    for (uint32_t lod = 0; lod < SPLINE_LOD_COUNT; ++lod) {
+        const float length = SPLINE_POINT_DISTANCE / (float)meshes[lod].segments;
+        error[lod] = length * length / (8.0f * CURVE_RADIUS) + round * (1.0f - cosf((float)MD_PI / (float)meshes[lod].profile_count));
+    }
+}
+
+// That of the sphere about c at what of it is closest (side -1) or farthest (side 1)
+static uint8_t spline_lod_of(const view_t* view, const spline_mesh_t meshes[SPLINE_LOD_COUNT], md_float4_t c, float radius, float side) {
+    if (!view->captured) return spline_lod_at(view, meshes, md_float4_dot(view->row_w, c) + side * radius * view->w_scale);
+    const float distance = MD_MAX(md_float3_distance(md_float3_from_float4(c), view->eye) + side * radius, 0.0f);
+    const float error    = capture.desc.error + capture.desc.error_distance * distance;
+    uint32_t lod = SPLINE_LOD_COUNT - 1;
+    while (lod > 0 && view->error[lod] > error) --lod;
+    return (uint8_t)lod;
+}
+
 static inline uint32_t spline_chain_size(const md_gl_spline_t* spline, uint32_t c) {
     return spline->chain_offset[c + 1] - spline->chain_offset[c];
 }
@@ -1379,7 +1418,7 @@ static void spline_chain_lod(uint8_t* chain_lod, const md_gl_spline_t* spline, c
         for (int i = 0; i < 6 && !culled; ++i) {
             culled = md_float4_dot(view->plane[i], center) < -radius;
         }
-        chain_lod[c] = culled ? SPLINE_LOD_CULLED : spline_lod_at(view, meshes, md_float4_dot(view->row_w, center) - radius * view->w_scale);
+        chain_lod[c] = culled ? SPLINE_LOD_CULLED : spline_lod_of(view, meshes, center, radius, -1.0f);
     }
 }
 
@@ -1392,9 +1431,8 @@ static int spline_uniform_lod(const md_gl_spline_t* spline, const spline_mesh_t 
     for (int i = 0; i < 6; ++i) {
         if (md_float4_dot(view->plane[i], center) < radius) return -1;
     }
-    const float w = md_float4_dot(view->row_w, center);
-    const uint8_t lod_near = spline_lod_at(view, meshes, w - radius * view->w_scale);
-    const uint8_t lod_far  = spline_lod_at(view, meshes, w + radius * view->w_scale);
+    const uint8_t lod_near = spline_lod_of(view, meshes, center, radius, -1.0f);
+    const uint8_t lod_far  = spline_lod_of(view, meshes, center, radius,  1.0f);
     return lod_near == lod_far ? lod_near : -1;
 }
 
@@ -1651,7 +1689,12 @@ static uint32_t spline_groups(group_t* groups, uint32_t* member, const uint32_t*
     for (uint32_t v = 0; v < visible_count; ++v) {
         const md_float4x4_t T       = copy_transform(transforms, visible[v]);
         const md_float4x4_t to_clip = md_float4x4_mul(*world_to_clip, T);
-        const view_t view = view_make(&to_clip, viewport_half_height);
+        view_t view = view_make(&to_clip, viewport_half_height);
+        if (capture.active) {
+            view.captured = true;
+            view.eye = md_float3_from_float4(md_float4x4_mul_float4(md_float4x4_inverse(T), md_float4_from_float3(md_float3_load(capture.desc.eye), 1.0f)));
+            spline_errors(view.error, batch, meshes);
+        }
 
         uint8_t* lod;
         const int u = spline_uniform_lod(spline, meshes, extent, &view);
@@ -1666,6 +1709,12 @@ static uint32_t spline_groups(group_t* groups, uint32_t* member, const uint32_t*
                 uniform[u] = lod;
             } else {
                 spline_chain_lod(lod, spline, meshes, extent, &view);
+            }
+        }
+        if (capture.active) {
+            capture.info.detail = md_hash64(lod, spline->chain_count, capture.info.detail);
+            for (uint32_t c = 0; c < spline->chain_count; ++c) {
+                if (lod[c] != SPLINE_LOD_CULLED) capture.info.error = MD_MAX(capture.info.error, view.error[lod[c]]);
             }
         }
         const bool mirrored = md_float3x3_determinant(md_float3x3_from_float4x4(T)) < 0.0f;
@@ -1728,11 +1777,12 @@ static void draw_add_copies(draw_t* draw, md_array(md_float4_t)* instances, cons
 // Draws per_copy instances of the bound indices for each copy of a group. gl_InstanceID is a signed int: the copies in as
 // few draws as keep it within that.
 static void draw_instances(const program_t* program, const md_gl_batch_t* batch, const group_t* group, uint32_t index_count, uint32_t per_copy) {
-    const uint32_t per_draw = MD_MAX(1u, (uint32_t)(INT32_MAX / per_copy));
+    uint32_t per_draw = MD_MAX(1u, (uint32_t)(INT32_MAX / per_copy));
+    if (capture.active) per_draw = (uint32_t)MD_CLAMP(CAPTURE_BYTES / (MD_MAX(capture_layout[batch->kind].size, 1) * index_count * per_copy), 1, per_draw);
     for (uint32_t i = 0; i < group->inst_count; i += per_draw) {
         const uint32_t n = MD_MIN(per_draw, group->inst_count - i);
         glUniform1i(program->instance_base, (GLint)(group->inst_base + i));
-        if (capture.fn) {
+        if (capture.active) {
             capture_solids(batch, index_count, per_copy * n);
             continue;
         }
@@ -1780,9 +1830,13 @@ static void draw_splines(const program_t* program, const draw_t* draw, GLint fro
                         while (block + 1 < draw->block_count && blocks[block + 1] == blocks[block] + 1 && blocks[block + 1] * BLOCK < end) ++block;
                         stop = MD_MIN(end, (blocks[block] + 1) * BLOCK);
                     }
-                    glUniform2ui(program->run, beg, stop - beg);
-                    draw_instances(program, batch, group, mesh->index_count, stop - beg);
-                    beg = stop;
+                    const uint32_t most = capture.active ? (uint32_t)MD_MAX(CAPTURE_BYTES / (sizeof(capture_vertex_t) * mesh->index_count), 1) : UINT32_MAX;
+                    while (beg < stop) {
+                        const uint32_t count = MD_MIN(stop - beg, most);
+                        glUniform2ui(program->run, beg, count);
+                        draw_instances(program, batch, group, mesh->index_count, count);
+                        beg += count;
+                    }
                 }
             }
         }
@@ -1863,7 +1917,7 @@ static void frame_draw(const md_gl_frame_t* frame, bool marks) {
         return;
     }
 
-    if (marks && capture.fn) return;
+    if (marks && capture.active) return;
 
     md_gl_section_push(marks ? "MD GL MARKS" : "MD GL DRAW");
     md_temp_scope_t temp = md_temp_begin();
@@ -1876,12 +1930,11 @@ static void frame_draw(const md_gl_frame_t* frame, bool marks) {
     // A capture is of a view of its own: along z, all in it, its view space the world
     md_gl_frame_t captured;
     md_float4x4_t capture_view = md_float4x4_ident(), capture_proj = md_float4x4_ident();
-    if (capture.fn) {
+    if (capture.active) {
         capture_proj.elem[0][0] = capture_proj.elem[1][1] = 1.0f / CAPTURE_EXTENT;
         capture_proj.elem[2][2] = -1.0f / CAPTURE_EXTENT;
         captured = *frame;
         captured.camera = (md_gl_camera_t){.view = &capture_view.elem[0][0], .proj = &capture_proj.elem[0][0]};
-        half_height = capture.pixels_per_unit * CAPTURE_EXTENT;
         frame = &captured;
     }
 
