@@ -16,7 +16,7 @@ extern "C" {
 #define MD_GL_SRC(name) ((md_str_t){(const char*)name, name##_size - 1})
 
 #define MD_GL_PROGRAM_MAX_SRC      8
-#define MD_GL_PROGRAM_MAX_VARYINGS 8
+#define MD_GL_PROGRAM_MAX_VARYINGS 16
 
 // Each stage is the strings of it one after another, up to the first empty one: a prelude, what is shared, its own. The
 // first begins with the version. An error names the string by its number.

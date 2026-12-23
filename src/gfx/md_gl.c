@@ -275,6 +275,23 @@ static void program_set_unit(GLuint program, const char* name, uint32_t unit) {
     if (loc != -1) glUniform1i(loc, (GLint)unit);
 }
 
+// PROTO: what the vertex shaders make of the batches, captured instead of drawn (orthographic programs only)
+typedef void (*md_gl_capture_fn)(void* user, const md_gl_batch_t* batch, const float* data, size_t vertices, size_t stride);
+md_gl_capture_fn md_gl_capture = NULL;
+void* md_gl_capture_user = NULL;
+static const md_gl_batch_t* capture_batch = NULL;
+static uint32_t capture_kind = 0;
+static const char* const capture_varyings[9][12] = {
+    {"gl_Position", "VS_FS.view_sphere", "VS_FS.color"},
+    {"gl_Position", "VS_FS.pa", "VS_FS.pb", "VS_FS.radius", "VS_FS.shape", "VS_FS.side", "VS_FS.sub", "VS_FS.dash_count", "VS_FS.dash", "VS_FS.color"},
+    {"gl_Position", "VS_FS.center", "VS_FS.normal", "VS_FS.tangent", "VS_FS.radii", "VS_FS.count", "VS_FS.dashes", "VS_FS.color"},
+    {"gl_Position", "VS_FS.center", "VS_FS.normal", "VS_FS.tangent", "VS_FS.corner", "VS_FS.count", "VS_FS.color"},
+    {0},
+    {"gl_Position", "VS_FS.view_coord", "VS_FS.color"}, {"gl_Position", "VS_FS.view_coord", "VS_FS.color"},
+    {"gl_Position", "VS_FS.view_coord", "VS_FS.color"}, {"gl_Position", "VS_FS.view_coord", "VS_FS.color"},
+};
+static const uint32_t capture_stride[9] = {12, 30, 25, 34, 0, 11, 11, 11, 11};
+
 static bool program_create(program_t* program, uint32_t kind, bool ortho, bool marks) {
     static const char* names[PROGRAM_COUNT] = {"sphere", "stick", "circle", "slab", "line", "triangle", "cartoon", "ribbon", "tube"};
     const bool spline  = kind >= PROGRAM_SPLINE;
@@ -299,11 +316,13 @@ static bool program_create(program_t* program, uint32_t kind, bool ortho, bool m
                              MD_GL_FLAG_HIGHLIGHTED, MD_GL_FLAG_SELECTED, MD_GL_FLAG_DIMMED, MD_GL_FLAG_GROUP_SHIFT);
     const md_str_t head = {defines, (size_t)len};
 
-    const GLuint id = md_gl_program_create(&(md_gl_program_desc_t){
+    md_gl_program_desc_t desc = {
         .name = names[kind],
         .vert = {head, MD_GL_SRC(common_glsl), MD_GL_SRC(common_vert_glsl), polygon ? MD_GL_SRC(polygon_glsl) : vert, polygon ? vert : (md_str_t){0}},
         .frag = {head, MD_GL_SRC(common_glsl), marks ? MD_GL_SRC(marks_glsl) : md_gl_gbuffer_glsl(), MD_GL_SRC(common_frag_glsl), frag},
-    });
+    };
+    if (ortho && !marks) for (int i = 0; i < 12; ++i) desc.varyings[i] = capture_varyings[kind][i];
+    const GLuint id = md_gl_program_create(&desc);
     if (!id) return false;
 
     *program = (program_t){
@@ -1471,6 +1490,26 @@ static void draw_instances(const program_t* program, const group_t* group, uint3
     for (uint32_t i = 0; i < group->inst_count; i += per_draw) {
         const uint32_t n = MD_MIN(per_draw, group->inst_count - i);
         glUniform1i(program->instance_base, (GLint)(group->inst_base + i));
+        if (md_gl_capture) {
+            const uint32_t stride = capture_stride[capture_kind];
+            if (!stride) continue;
+            const size_t vertices = (size_t)index_count * per_copy * n;
+            GLuint buf; glGenBuffers(1, &buf);
+            glBindBuffer(GL_TRANSFORM_FEEDBACK_BUFFER, buf);
+            glBufferData(GL_TRANSFORM_FEEDBACK_BUFFER, (GLsizeiptr)(vertices * stride * 4), NULL, GL_STREAM_READ);
+            glBindBufferBase(GL_TRANSFORM_FEEDBACK_BUFFER, 0, buf);
+            glEnable(GL_RASTERIZER_DISCARD);
+            glBeginTransformFeedback(GL_TRIANGLES);
+            glDrawElementsInstanced(GL_TRIANGLES, (GLsizei)index_count, GL_UNSIGNED_SHORT, 0, (GLsizei)(per_copy * n));
+            glEndTransformFeedback();
+            glDisable(GL_RASTERIZER_DISCARD);
+            const float* data = glMapBufferRange(GL_TRANSFORM_FEEDBACK_BUFFER, 0, (GLsizeiptr)(vertices * stride * 4), GL_MAP_READ_BIT);
+            if (data) md_gl_capture(md_gl_capture_user, capture_batch, data, vertices, stride);
+            glUnmapBuffer(GL_TRANSFORM_FEEDBACK_BUFFER);
+            glBindBufferBase(GL_TRANSFORM_FEEDBACK_BUFFER, 0, 0);
+            glDeleteBuffers(1, &buf);
+            continue;
+        }
         glDrawElementsInstanced(GL_TRIANGLES, (GLsizei)index_count, GL_UNSIGNED_SHORT, 0, (GLsizei)(per_copy * n));
     }
 }
@@ -1565,6 +1604,7 @@ static void draw_batch(const program_t programs[PROGRAM_COUNT], const draw_t* dr
         break;
     }
     const program_t* program = &programs[kind];
+    capture_kind = kind; capture_batch = batch;
 
     glUseProgram(program->id);
     unit_bind(UNIT_POINT_XYZ,      points->xyz,      false);

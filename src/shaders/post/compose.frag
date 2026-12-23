@@ -17,6 +17,12 @@ uniform sampler2D u_texture_color;
 uniform sampler2D u_texture_normal;
 uniform sampler2D u_texture_visibility;    // of the surroundings (ambient occlusion) and of the key light (shadow)
 
+uniform sampler2D u_texture_gi;      // PROTO: the light from all around at the surface, bounces and all, over pi
+uniform float u_gi;
+uniform sampler2D u_texture_rt;      // (surroundings, key light, how much of it counts: for the key light, for the surroundings)
+uniform float u_rt;
+vec4 gi = vec4(0.0);
+
 out vec4 out_frag;
 
 #ifndef PERSPECTIVE
@@ -155,7 +161,7 @@ vec3 shade(vec3 color, vec3 V, vec3 N, float ao, float shadow) {
         vec2  ab = EnvBRDFApprox(N_dot_V, roughness);
         float Fe = F0 * ab.x + ab.y;
         vec3  R  = reflect(-V, N);
-        Lo += (1.0 - Fe) * albedo * environment_irradiance(N) * ao + Fe * environment_radiance(R, roughness) * specular_occlusion(N_dot_V, ao, roughness * roughness);
+        Lo += (1.0 - Fe) * albedo * mix(environment_irradiance(N) * ao, gi.rgb, gi.a) + Fe * environment_radiance(R, roughness) * specular_occlusion(N_dot_V, ao, roughness * roughness);
     }
 
     return Lo;
@@ -207,6 +213,8 @@ void main() {
         vec3 V = vec3(0, 0, 1);     // every ray runs along the view axis
 #endif
         vec2 visibility = texelFetch(u_texture_visibility, pixel, 0).rg;
+        if (u_gi > 0.5) gi = texelFetch(u_texture_gi, pixel, 0);
+        if (u_rt > 0.5) { vec4 r = texelFetch(u_texture_rt, pixel, 0); visibility = mix(visibility, r.xy, r.wz); }
         // Basic: the occlusion darkens all of it, as the depth cue it is there
         color.rgb = (u_basic > 0.5) ? shade_basic(color.rgb, V, N, visibility.y) * visibility.x : shade(color.rgb, V, N, visibility.x, visibility.y);
         result = color.rgb;

@@ -1,3 +1,6 @@
+#include <stdio.h>
+#include <stdlib.h>
+#include <string.h>
 /*-----------------------------------------------------------------------
   Copyright (c) 2014, NVIDIA. All rights reserved.
 
@@ -174,11 +177,18 @@ typedef struct {
 
 // ### PROGRAMS ###
 
-#define MAX_SAMPLERS 5
+#define MAX_SAMPLERS 6
 #define SAMPLERS(...) (const char* const[MAX_SAMPLERS]){__VA_ARGS__}
 
+uint32_t md_gl_post_gi_in = 0, md_gl_post_rt_in = 0; uint32_t md_gl_post_vis_in = 0, md_gl_post_vis_out = 0, md_gl_post_vis_mul = 0; float md_gl_post_world_max = 0;   // PROTO
 static GLuint program_create(const char* name, md_str_t frag, const char* defines, const char* const samplers[MAX_SAMPLERS]) {
     const md_str_t version = MD_STR_LIT("#version 410 core\n");
+    if (getenv("AO_SHADER_DIR")) {  // DIAG
+        char path[1024]; snprintf(path, sizeof(path), "%s/%s.frag", getenv("AO_SHADER_DIR"), name);
+        for (char* c = path + strlen(getenv("AO_SHADER_DIR")); *c; ++c) if (*c == ' ') *c = '_';
+        FILE* f = fopen(path, "rb");
+        if (f) { char* diag = calloc(1, 1 << 20); fread(diag, 1, (1 << 20) - 1, f); fclose(f); frag = md_str_from_cstr(diag); }
+    }
     const GLuint program = md_gl_program_create(&(md_gl_program_desc_t){
         .name = name,
         .vert = {version, MD_GL_SRC(quad_vert)},
@@ -235,7 +245,7 @@ static bool programs_create(md_gl_post_t* post) {
         p[PROGRAM_VISIBILITY_TEMPORAL + i] = program_create("visibility temporal", MD_GL_SRC(visibility_temporal_frag), d, SAMPLERS("u_tex_visibility", "u_tex_linear_depth", "u_tex_normal", "u_tex_history", "u_tex_velocity"));
         p[PROGRAM_VISIBILITY_BLUR     + i] = program_create("visibility blur",     MD_GL_SRC(visibility_blur_frag),     d, SAMPLERS("u_tex_visibility", "u_tex_linear_depth", "u_tex_normal", "u_tex_history"));
         p[PROGRAM_VISIBILITY_UPSAMPLE + i] = program_create("visibility upsample", MD_GL_SRC(visibility_upsample_frag), d, SAMPLERS("u_tex_visibility", "u_tex_linear_depth", "u_tex_normal"));
-        p[PROGRAM_COMPOSE             + i] = program_create("compose",             MD_GL_SRC(compose_frag),             d, SAMPLERS("u_texture_depth", "u_texture_color", "u_texture_normal", "u_texture_visibility"));
+        p[PROGRAM_COMPOSE             + i] = program_create("compose",             MD_GL_SRC(compose_frag),             d, SAMPLERS("u_texture_depth", "u_texture_color", "u_texture_normal", "u_texture_visibility", "u_texture_gi", "u_texture_rt"));
     }
 
     for (int i = 0; i < PROGRAM_COUNT; ++i) {
@@ -540,7 +550,9 @@ static void compose(md_gl_post_t* post, const view_t* v, const md_gl_gbuffer_t* 
     const md_float3_t ground = md_float3_mul1(light.ground_radiance, env);
 
     target_set(post, v->width, v->height, 0, TEXTURES(dst));
-    const GLuint p = program_use(post, PROGRAM_COMPOSE + v->perspective, TEXTURES(post->depth, g->color, g->normal, visibility));
+    const GLuint p = program_use(post, PROGRAM_COMPOSE + v->perspective, TEXTURES(post->depth, g->color, g->normal, visibility, md_gl_post_gi_in ? md_gl_post_gi_in : visibility, md_gl_post_rt_in ? md_gl_post_rt_in : visibility));
+    set_float(p, "u_rt", md_gl_post_rt_in ? 1.0f : 0.0f);
+    set_float(p, "u_gi", md_gl_post_gi_in ? 1.0f : 0.0f);
     set_vec4 (p, "u_proj_info",       &v->proj_info, 1);
     set_vec2 (p, "u_inv_viewport",    1.0f / (float)v->width, 1.0f / (float)v->height);
     set_float(p, "u_linear_colors",   s->colors == MD_GL_COLORS_LINEAR ? 1.0f : 0.0f);
@@ -624,6 +636,7 @@ static GLuint estimator_use(const md_gl_post_t* post, const view_t* v, int progr
     set_float(p, "u_r_min", r_min);
     set_float(p, "u_r_max", MD_MAX(reach * (float)v->height, 2.0f * r_min));
     set_int  (p, "u_frame", frame);
+    set_float(p, "u_world_max", md_gl_post_world_max);
     return p;
 }
 
@@ -1039,7 +1052,9 @@ void md_gl_post_process(md_gl_post_t* post, const md_gl_post_input_t* in, const 
     }
 
     // Radiance
-    const GLuint visibility = occlusion(post, &v, g, settings);
+    const GLuint visibility = md_gl_post_vis_in ? md_gl_post_vis_in : occlusion(post, &v, g, settings);
+    md_gl_post_vis_out = visibility;
+    if (md_gl_post_vis_mul && !md_gl_post_vis_in) { target_set(post, v.width, v.height, 0, TEXTURES(visibility)); glEnable(GL_BLEND); glBlendFunc(GL_DST_COLOR, GL_ZERO); program_use(post, PROGRAM_COPY, TEXTURES(md_gl_post_vis_mul)); draw(); glDisable(GL_BLEND); }
     GLuint image = post->hdr[0];
     compose(post, &v, g, &settings->shading, visibility, image);
 
