@@ -46,5 +46,5 @@ void main() {
         if (v2 > mv2) { mv = v; mv2 = v2; }
     }
 
-    out_max_tile_vel = vec4(mv, 0.0, 0.0);
+    out_max_tile_vel = vec4(mv, minD, 0.0);     // With how near it is, for velocity_neighbor_max.frag
 }

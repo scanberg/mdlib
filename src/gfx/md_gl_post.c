@@ -126,7 +126,7 @@ struct md_gl_post_t {
     GLuint out[2];                  // The same once it is upscaled
     GLuint coverage;                // R8: of the geometry, through the depth of field
     GLuint rgbl;                    // RGBA8: color and luma for FXAA
-    GLuint velocity[2];             // RG16F: the largest of each tile, and of the tiles about it
+    GLuint velocity[2];             // the largest of each tile, with its depth, and of the tiles about it
     int    velocity_width, velocity_height;
 
     struct {                        // RG16 (ambient occlusion, shadow): how much there is to see of the light
@@ -196,7 +196,7 @@ static bool programs_create(md_gl_post_t* post) {
     p[PROGRAM_COPY]                  = program_create("copy",                  MD_GL_SRC(copy_frag),                  "\n", SAMPLERS("u_texture"));
     p[PROGRAM_DEPTH_MIP]             = program_create("depth mip",             MD_GL_SRC(depth_mip_frag),             "\n", SAMPLERS("u_tex_linear_depth"));
     p[PROGRAM_VELOCITY_TILE_MAX]     = program_create("velocity tile max",     MD_GL_SRC(velocity_tile_max_frag),     "#define TILE_SIZE " MD_STRINGIFY_VAL(VELOCITY_TILE) "\n", SAMPLERS("u_tex_vel", "u_tex_linear_depth"));
-    p[PROGRAM_VELOCITY_NEIGHBOR_MAX] = program_create("velocity neighbor max", MD_GL_SRC(velocity_neighbor_max_frag), "\n", SAMPLERS("u_tex_vel", "u_tex_linear_depth"));
+    p[PROGRAM_VELOCITY_NEIGHBOR_MAX] = program_create("velocity neighbor max", MD_GL_SRC(velocity_neighbor_max_frag), "\n", SAMPLERS("u_tex_vel"));
     p[PROGRAM_DOF_PREPASS]           = program_create("dof prepass",           MD_GL_SRC(dof_prepass_frag),           "\n", SAMPLERS("u_tex_color", "u_tex_linear_depth", "u_tex_albedo"));
     p[PROGRAM_DOF_TILE]              = program_create("dof tile",              MD_GL_SRC(dof_tile_frag),              "\n", SAMPLERS("u_tex", "u_tex_near_src", "u_tex_coc_src"));
     p[PROGRAM_DOF_GATHER]            = program_create("dof gather",            MD_GL_SRC(dof_gather_frag),            "\n", SAMPLERS("u_tex", "u_tex_tile", "u_tex_far_src", "u_tex_coc_src", "u_tex_cover"));
@@ -377,7 +377,7 @@ static void reserve(md_gl_post_t* post, int width, int height, int out_width, in
 
         post->velocity_width  = MD_MAX(width  / VELOCITY_TILE, 1);
         post->velocity_height = MD_MAX(height / VELOCITY_TILE, 1);
-        texture_make(&post->velocity[0], GL_RG16F, post->velocity_width, post->velocity_height, 1, GL_NEAREST, GL_NEAREST);
+        texture_make(&post->velocity[0], GL_RGBA16F, post->velocity_width, post->velocity_height, 1, GL_NEAREST, GL_NEAREST);
         texture_make(&post->velocity[1], GL_RG16F, post->velocity_width, post->velocity_height, 1, GL_LINEAR, GL_LINEAR);
 
         visibility_make(post, width, height);
@@ -588,8 +588,7 @@ static void velocity_max(md_gl_post_t* post, GLuint velocity) {
     program_use(post, PROGRAM_VELOCITY_TILE_MAX, TEXTURES(velocity, post->depth));
     draw();
     target_set(post, post->velocity_width, post->velocity_height, 0, TEXTURES(post->velocity[1]));
-    const GLuint p = program_use(post, PROGRAM_VELOCITY_NEIGHBOR_MAX, TEXTURES(post->velocity[0], post->depth));
-    set_vec2(p, "u_tex_vel_texel_size", 1.0f / (float)post->velocity_width, 1.0f / (float)post->velocity_height);
+    program_use(post, PROGRAM_VELOCITY_NEIGHBOR_MAX, TEXTURES(post->velocity[0]));
     draw();
     md_gl_section_pop();
 }
