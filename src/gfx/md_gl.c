@@ -308,6 +308,7 @@ typedef struct {
     size_t buffer_size;
     size_t vertices;
     const char* data;               // While it is mapped
+    size_t ends[CAPTURE_PARTS];     // How many solids each of the parts it is read in has with those of this
 } capture_draw_t;
 
 // The solids of a part of it
@@ -493,16 +494,36 @@ static void capture_read_part(void* data) {
     capture_part_t* part = (capture_part_t*)data;
     capture_part = part;
     size_t first = 0;
-    for (size_t i = 0; i < capture.draw_count && first < part->end; ++i) {
-        const capture_draw_t* draw = &capture.draws[i];
+    for (size_t i = 0; i < capture.draw_count; ++i) {
+        capture_draw_t* draw = &capture.draws[i];
         // By whole triangles: those which begin in it
         const size_t size = 3 * capture_layout[draw->batch.kind].size, count = draw->vertices / 3;
         const size_t beg = part->beg > first ? MD_DIV_UP(part->beg - first, size) : 0;
-        const size_t end = MD_MIN(MD_DIV_UP(part->end - first, size), count);
+        const size_t end = part->end > first ? MD_MIN(MD_DIV_UP(part->end - first, size), count) : 0;
         if (draw->data && beg < end) capture_read(&draw->batch, draw->data + beg * size, 3 * (end - beg));
+        draw->ends[part - capture.parts] = part->count;
         first += count * size;
     }
     capture_part = NULL;
+}
+
+// Whether a batch is given once, with its copies
+static bool capture_once(const md_gl_batch_t* batch) {
+    return capture.active && capture.desc.copies && batch->copies.transforms && batch->copies.count > 1;
+}
+
+// Those of a part, by the copies they are in
+static void capture_give_part(size_t p) {
+    const capture_part_t* part = &capture.parts[p];
+    size_t given = 0;
+    for (size_t i = 0; i < capture.draw_count; ++i) {
+        const md_gl_copies_t* copies = &capture.draws[i].batch.copies;
+        const md_gl_copies_t* next   = i + 1 < capture.draw_count ? &capture.draws[i + 1].batch.copies : NULL;
+        const size_t end = capture.draws[i].ends[p];
+        if (next && next->transforms == copies->transforms && next->count == copies->count) continue;
+        if (end > given) capture.desc.fn(capture.desc.user, part->solids + given, end - given, copies->count ? copies : NULL);
+        given = end;
+    }
 }
 
 // The solids of the draws there are, in the order of these
@@ -530,7 +551,7 @@ static void capture_give(void) {
     for (size_t i = 0; i < parts; ++i) {
         capture_part_t* part = &capture.parts[i];
         if (threads[i]) md_thread_join(threads[i]); else if (i > 0) capture_read_part(part);
-        if (part->count > 0) capture.desc.fn(capture.desc.user, part->solids, part->count);
+        capture_give_part(i);
     }
 
     for (size_t i = 0; i < capture.draw_count; ++i) {
@@ -571,6 +592,7 @@ static void capture_solids(const md_gl_batch_t* batch, uint32_t index_count, uin
     }
     capture_draw_t* draw = &capture.draws[capture.draw_count++];
     draw->batch    = *batch;
+    if (!capture_once(batch)) draw->batch.copies = (md_gl_copies_t){0};
     draw->vertices = vertices;
     if (!draw->buffer) glGenBuffers(1, &draw->buffer);
     glBindBuffer(GL_TRANSFORM_FEEDBACK_BUFFER, draw->buffer);
@@ -1817,12 +1839,6 @@ static uint32_t spline_groups(group_t* groups, uint32_t* member, const uint32_t*
                 spline_chain_lod(lod, spline, meshes, extent, &view);
             }
         }
-        if (capture.active) {
-            capture.info.detail = md_hash64(lod, spline->chain_count, capture.info.detail);
-            for (uint32_t c = 0; c < spline->chain_count; ++c) {
-                if (lod[c] != SPLINE_LOD_CULLED) capture.info.error = MD_MAX(capture.info.error, view.error[lod[c]]);
-            }
-        }
         const bool mirrored = md_float3x3_determinant(md_float3x3_from_float4x4(T)) < 0.0f;
 
         uint32_t g = 0;
@@ -1835,6 +1851,31 @@ static uint32_t spline_groups(group_t* groups, uint32_t* member, const uint32_t*
     return group_count;
 }
 
+// Of a capture: one group for all copies, each chain as fine as any of them has it
+static uint32_t spline_groups_join(group_t* groups, uint32_t group_count, uint32_t chain_count, md_allocator_i* alloc) {
+    uint8_t* lod = md_alloc(alloc, chain_count);
+    for (uint32_t c = 0; c < chain_count; ++c) {
+        lod[c] = groups[0].chain_lod[c];
+        for (uint32_t g = 1; g < group_count; ++g) lod[c] = MD_MIN(lod[c], groups[g].chain_lod[c]);
+    }
+    groups[0] = (group_t){.chain_lod = lod};
+    return 1;
+}
+
+// What a capture tells of the splines of a batch
+static void capture_note_splines(const md_gl_batch_t* batch, const group_t* groups, uint32_t group_count, const uint32_t* member, uint32_t member_count) {
+    const uint32_t chain_count = batch->splines.spline->chain_count;
+    float error[SPLINE_LOD_COUNT];
+    spline_errors(error, batch, ctx.spline_mesh[batch->splines.profile]);
+    for (uint32_t g = 0; g < group_count; ++g) {
+        capture.info.detail = md_hash64(groups[g].chain_lod, chain_count, capture.info.detail);
+        for (uint32_t c = 0; c < chain_count; ++c) {
+            if (groups[g].chain_lod[c] != SPLINE_LOD_CULLED) capture.info.error = MD_MAX(capture.info.error, error[groups[g].chain_lod[c]]);
+        }
+    }
+    capture.info.detail = md_hash64(member, member_count * sizeof(uint32_t), capture.info.detail);
+}
+
 // The copies of the batch of a draw which are in view, pushed to the instances group by group
 static void draw_add_copies(draw_t* draw, md_array(md_float4_t)* instances, const view_t* view, const md_float4x4_t* world_to_clip, float viewport_half_height, md_allocator_i* alloc) {
     const md_gl_batch_t*  batch  = draw->batch;
@@ -1843,6 +1884,7 @@ static void draw_add_copies(draw_t* draw, md_array(md_float4_t)* instances, cons
     const uint32_t count  = copied ? copies->count : 1;
     const float*   curr   = copied ? copies->transforms : NULL;
     const float*   prev   = copied && copies->prev_transforms ? copies->prev_transforms : curr;
+    const bool     once   = capture_once(batch);
 
     const md_float3_t* box = batch->subset && box_known(batch->subset->box) ? batch->subset->box : batch->points.box;
     const bool  bounded = box_known(box);
@@ -1861,12 +1903,24 @@ static void draw_add_copies(draw_t* draw, md_array(md_float4_t)* instances, cons
     draw->groups = md_alloc(alloc, visible_count * sizeof(group_t));
     if (batch->kind == MD_GL_SPLINES) {
         draw->group_count = spline_groups(draw->groups, member, visible, visible_count, curr, batch, world_to_clip, viewport_half_height, alloc);
+        if (once) {
+            draw->group_count = spline_groups_join(draw->groups, draw->group_count, batch->splines.spline->chain_count, alloc);
+            md_memset(member, 0, visible_count * sizeof(uint32_t));
+        }
+        if (capture.active) capture_note_splines(batch, draw->groups, draw->group_count, member, visible_count);
     } else {
         draw->group_count = 1;
         draw->groups[0] = (group_t){0};
         md_memset(member, 0, visible_count * sizeof(uint32_t));
     }
 
+    if (once) {
+        const md_float4x4_t T = md_float4x4_ident();
+        draw->groups[0].inst_base  = (uint32_t)(md_array_size(*instances) / INSTANCE_TEXELS);
+        draw->groups[0].inst_count = 1;
+        instance_push(instances, &T, &T, alloc);
+        return;
+    }
     for (uint32_t g = 0; g < draw->group_count; ++g) {
         group_t* group = &draw->groups[g];
         group->inst_base = (uint32_t)(md_array_size(*instances) / INSTANCE_TEXELS);

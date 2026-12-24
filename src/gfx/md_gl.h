@@ -383,7 +383,8 @@ typedef struct md_gl_solid_t {
     uint32_t color1;                // Of a capsule: of the half at p1. Else as color0
 } md_gl_solid_t;
 
-typedef void (*md_gl_capture_fn)(void* user, const md_gl_solid_t* solids, size_t count);
+// copies: those they are in, each a transform from where they are given (md_gl_capture_desc_t copies). NULL: they are where they are
+typedef void (*md_gl_capture_fn)(void* user, const md_gl_solid_t* solids, size_t count, const md_gl_copies_t* copies);
 
 typedef struct md_gl_capture_desc_t {
     md_gl_capture_fn fn;            // NULL: only counts, without the GPU
@@ -393,7 +394,10 @@ typedef struct md_gl_capture_desc_t {
     float error;
     float error_distance;
     float eye[3];
-    bool  later;                    // Not given to fn before md_gl_capture_read: until then the GPU goes on with what comes after
+    bool  copies;                   // What is drawn in more than one copy is given once, with these, and its splines as fine as the copy
+                                    // has them that needs the most. Else all of them are, each where it is
+    bool  later;                    // Not given to fn before md_gl_capture_read: until then the GPU goes on with what comes after. The
+                                    // transforms of the copies are read then too
 } md_gl_capture_desc_t;
 
 typedef struct md_gl_capture_info_t {
@@ -402,7 +406,7 @@ typedef struct md_gl_capture_info_t {
     uint64_t detail;                // Another one when the splines are not as coarse as they were
 } md_gl_capture_info_t;
 
-// Between the two md_gl_draw draws nothing and gives what it would draw to fn, all copies, wherever its camera looks. Lines have
+// Between the two md_gl_draw draws nothing and gives what it would draw to fn, in all copies, wherever its camera looks. Lines have
 // no volume and are left out. It waits for the GPU, once for each draw: for every frame only later.
 void md_gl_capture_begin(const md_gl_capture_desc_t* desc);
 md_gl_capture_info_t md_gl_capture_end(void);
