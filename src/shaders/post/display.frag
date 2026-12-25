@@ -30,6 +30,7 @@ uniform int   u_use_overlay = 0;
 uniform int   u_use_iso = 0;
 uniform vec3  u_background = vec3(1.0); // display referred linear: what the encoding shows as the colour picked
 uniform int   u_curve = 1;
+uniform int   u_matte = 0;               // How much is hidden of the background goes into alpha
 uniform float u_exposure = 1.0;
 uniform float u_gamma = 2.2;
 
@@ -99,6 +100,10 @@ vec3 curve(vec3 x) {
     return x;
 }
 
+vec3 encode(vec3 light) {
+    return pow(linear_to_srgb(light), vec3(2.2 / u_gamma));
+}
+
 void main() {
     ivec2 px = ivec2(gl_FragCoord.xy);
     vec3  L  = texelFetch(u_texture, px, 0).rgb;
@@ -113,12 +118,22 @@ void main() {
     float a = 1.0 - (1.0 - a_geom) * (1.0 - a_iso);
 
     vec3 scene = (a > 1.0e-4) ? curve(max(L * (u_exposure / a), vec3(0.0))) : vec3(0.0);
-    vec3 color = clamp(scene, 0.0, 1.0) * a + u_background * (1.0 - a);
-
-    color = pow(linear_to_srgb(color), vec3(2.2 / u_gamma));
+    scene = clamp(scene, 0.0, 1.0);
+    vec3  color = encode(scene * a + u_background * (1.0 - a));
+    float hides = 1.0;
+    if (u_matte != 0) {
+        // The image is put over others by the values shown, not as light. Where a surface lets light through it is to look the same all
+        // the same: what comes through is what is seen over white less what is over black, the mean of the channels as there is but one
+        // alpha. The edge of what is out of focus is a mix of its color with what is behind it, as such edges are: as light it would
+        // be brighter than either over some
+        vec3 iso = scene * a_iso;
+        color = mix(encode(iso + u_background * (1.0 - a_iso)), encode(scene), a_geom);
+        hides = 1.0 - (1.0 - a_geom) * dot(encode(iso + (1.0 - a_iso)) - encode(iso), vec3(1.0 / 3.0));
+    }
     if (u_use_overlay != 0) {
         vec4 over = texelFetch(u_texture_overlay, px, 0);
         color = over.rgb + color * (1.0 - over.a);
+        hides = over.a   + hides * (1.0 - over.a);
     }
-    out_frag = vec4(color, 1.0);
+    out_frag = vec4(color, hides);
 }

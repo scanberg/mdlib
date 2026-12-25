@@ -123,6 +123,7 @@ struct md_gl_post_t {
     int    depth_levels;
     GLuint hdr[2];                  // Ping-pong: shading, depth of field
     GLuint ldr[2];                  // Ping-pong: everything after the display transform
+    bool   matte;                   // They have an alpha of more than 2 bits (settings)
     GLuint out[2];                  // The same once it is upscaled
     GLuint coverage;                // R8: of the geometry, through the depth of field
     GLuint rgbl;                    // RGBA8: color and luma for FXAA
@@ -359,6 +360,11 @@ static void dof_make(md_gl_post_t* post, int width, int height) {
     texture_make(&post->dof.band_acc_cover, GL_R16F, post->dof.band_width, post->dof.band_height, top, GL_LINEAR_MIPMAP_NEAREST, GL_LINEAR);
 }
 
+// Of the images after the display transform
+static GLint display_format(const md_gl_post_t* post) {
+    return post->matte ? GL_RGBA16F : GL_RGB10_A2;
+}
+
 // For G-buffers of width x height, and images of out_width x out_height
 static void reserve(md_gl_post_t* post, int width, int height, int out_width, int out_height) {
     if (width != post->width || height != post->height) {
@@ -370,7 +376,7 @@ static void reserve(md_gl_post_t* post, int width, int height, int out_width, in
         // display transform (steps of 1/128 and 1/64 near white: visible bands, and the TAA can get stuck). Those are in RGB10_A2
         for (int i = 0; i < 2; ++i) {
             texture_make(&post->hdr[i],      GL_R11F_G11F_B10F, width, height, 1, GL_LINEAR, GL_LINEAR);
-            texture_make(&post->ldr[i],      GL_RGB10_A2,       width, height, 1, GL_LINEAR, GL_LINEAR);
+            texture_make(&post->ldr[i],      display_format(post), width, height, 1, GL_LINEAR, GL_LINEAR);
         }
         texture_make(&post->coverage, GL_R8, width, height, 1, GL_NEAREST, GL_NEAREST);
         texture_make(&post->rgbl, GL_RGBA8, width, height, 1, GL_LINEAR, GL_LINEAR);
@@ -387,7 +393,7 @@ static void reserve(md_gl_post_t* post, int width, int height, int out_width, in
     }
     if (out_width != post->out_width || out_height != post->out_height) {
         for (int i = 0; i < 2; ++i) {
-            texture_make(&post->out[i], GL_RGB10_A2, out_width, out_height, 1, GL_LINEAR, GL_LINEAR);
+            texture_make(&post->out[i], display_format(post), out_width, out_height, 1, GL_LINEAR, GL_LINEAR);
         }
         post->out_width  = out_width;
         post->out_height = out_height;
@@ -857,6 +863,7 @@ static void display_transform(md_gl_post_t* post, const view_t* v, const md_gl_p
     set_int  (p, "u_use_iso",    radiance != 0);
     set_int  (p, "u_use_overlay", overlay != 0);
     set_vec3 (p, "u_background", &background, 1);
+    set_int  (p, "u_matte",      settings->matte);
     set_int  (p, "u_curve",      curve);
     set_float(p, "u_exposure",   exposure);
     set_float(p, "u_gamma",      gamma);
@@ -884,7 +891,7 @@ static void taa(md_gl_post_t* post, const view_t* v, const md_gl_post_settings_t
     // Sampled over all of it, so it has the very size
     if (post->taa_width != v->out_width || post->taa_height != v->out_height) {
         for (int i = 0; i < 2; ++i) {
-            texture_make(&post->taa.tex[i], GL_RGB10_A2, v->out_width, v->out_height, 1, GL_LINEAR, GL_LINEAR);
+            texture_make(&post->taa.tex[i], display_format(post), v->out_width, v->out_height, 1, GL_LINEAR, GL_LINEAR);
         }
         post->taa_width  = v->out_width;
         post->taa_height = v->out_height;
@@ -961,7 +968,7 @@ static void time_advance(md_gl_post_t* post) {
 }
 
 // Dithered into the target of the caller, with the marks
-static void present(md_gl_post_t* post, const gl_state_t* s, GLuint image, const md_gl_marks_t* marks, const md_gl_marks_style_t* style) {
+static void present(md_gl_post_t* post, const gl_state_t* s, GLuint image, const md_gl_marks_t* marks, const md_gl_marks_style_t* style, const md_float3_t* matte_background) {
     const bool marked = marks && marks->mask;
     md_gl_section_push("Present");
     state_bind_target(s);
@@ -969,6 +976,8 @@ static void present(md_gl_post_t* post, const gl_state_t* s, GLuint image, const
         program_use(post, PROGRAM_PRESENT_MARKS, TEXTURES(image, marks->mask, marks->group)) :
         program_use(post, PROGRAM_PRESENT,       TEXTURES(image));
     set_float(p, "u_time",   post->time);
+    set_int  (p, "u_matte",  matte_background != NULL);
+    if (matte_background) set_vec3(p, "u_background", matte_background, 1);
     set_vec2 (p, "u_origin", (float)s->viewport[0], (float)s->viewport[1]);
     if (marked) {
         set_vec4 (p, "u_visible",      style->visible, 2);
@@ -982,13 +991,13 @@ static void present(md_gl_post_t* post, const gl_state_t* s, GLuint image, const
     md_gl_section_pop();
 }
 
-void md_gl_post_present(md_gl_post_t* post, uint32_t image, const md_gl_marks_t* marks, const md_gl_marks_style_t* style) {
+void md_gl_post_present(md_gl_post_t* post, uint32_t image, const md_gl_marks_t* marks, const md_gl_marks_style_t* style, const md_float3_t* matte_background) {
     MD_ASSERT(post);
     MD_ASSERT(image);
     MD_ASSERT(style || !marks);
     const gl_state_t state = state_begin(post);
     time_advance(post);
-    present(post, &state, image, marks, style);
+    present(post, &state, image, marks, style, matte_background);
     state_end(&state);
 }
 
@@ -1010,6 +1019,13 @@ void md_gl_post_process(md_gl_post_t* post, const md_gl_post_input_t* in, const 
     const md_gl_gbuffer_t* g = in->gbuffer;
     const view_t v = view_make(in, out_width, out_height);
     const bool upscale = v.width != out_width || v.height != out_height;
+
+    if (settings->matte != post->matte) {
+        // All of them again, of the very size
+        post->matte = settings->matte;
+        post->width = post->height = post->out_width = post->out_height = 0;
+        post->taa_width = post->taa_height = 0;
+    }
 
     // Shared by views of different sizes: here they only grow
     if (v.width > post->width || v.height > post->height || out_width > post->out_width || out_height > post->out_height) {
@@ -1067,7 +1083,7 @@ void md_gl_post_process(md_gl_post_t* post, const md_gl_post_input_t* in, const 
         state_bind_target(&state);
         copy(post, image, state.viewport[0], state.viewport[1]);
     } else {
-        present(post, &state, image, in->marks, in->marks_style);
+        present(post, &state, image, in->marks, in->marks_style, settings->matte ? &settings->background : NULL);
     }
     state_end(&state);
 }

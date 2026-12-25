@@ -11,6 +11,8 @@
 
 uniform sampler2D u_texture;
 uniform float u_time;
+uniform int   u_matte = 0;          // the image without its background, which alpha has how much is hidden of
+uniform vec3  u_background;         // as it is shown
 uniform vec2  u_origin;             // the viewport's corner in the target: the textures' first pixel
 
 out vec4 out_frag;
@@ -86,12 +88,18 @@ void main() {
         }
         for (int i = 0; i < 2; ++i) {
             float k = i == 0 ? 1.0 : u_highlight;
-            c.rgb = mix(c.rgb, visible[i],  u_visible[i].a * vis[i] * k);
-            c.rgb = mix(c.rgb, hidden_c[i], u_hidden[i].a * hidden[i] * k);
-            c.rgb = mix(c.rgb, outline[i],  u_outline[i].a * edge[i] * k);
+            c = mix(c, vec4(visible[i],  1.0), u_visible[i].a * vis[i] * k);
+            c = mix(c, vec4(hidden_c[i], 1.0), u_hidden[i].a * hidden[i] * k);
+            c = mix(c, vec4(outline[i],  1.0), u_outline[i].a * edge[i] * k);
         }
     }
 #endif
+
+    if (u_matte != 0) {
+        // What gives the image as it was when put over that background. Not premultiplied, as PNG has it
+        c.a   = clamp(c.a, 0.0, 1.0);
+        c.rgb = c.a > 0.5 / 255.0 ? clamp((c.rgb - u_background * (1.0 - c.a)) / c.a, 0.0, 1.0) : vec3(0.0);
+    }
 
     vec2 p = px + u_time * 61.0;
     float d = hash(p) + hash(p + vec2(17.31, 41.17)) - 1.0;   // triangular in [-1, 1]
