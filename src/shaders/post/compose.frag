@@ -64,7 +64,7 @@ vec3 srgb_to_linear(vec3 c) {
 // Physically based shading: a simplified Cook-Torrance model (GGX, Smith-Schlick, Schlick Fresnel) of a
 // dielectric whose albedo is the colour, decoded from sRGB to linear. Lit by a key light and an environment
 // of two uniform hemispheres split at the horizon of the view, the sky above and the ground below:
-//  - the key light: diffuse (1 - F) albedo / pi * E N.L, specular D G F / (4 N.V N.L) * E N.L
+//  - the key light: diffuse k (1 - F) albedo / pi * E N.L (k: diffuse_share), specular D G F / (4 N.V N.L) * E N.L
 //  - the environment, diffuse: the exact irradiance of the two hemispheres, pi * mix(ground, sky, (1 + N.y) / 2)
 //  - the environment, specular: the radiance about the reflected direction, the horizon blurred by the
 //    roughness, times the directional albedo of the specular lobe (the split sum, from Karis' analytic fit).
@@ -99,6 +99,15 @@ float GeometrySmith(float NdotV, float NdotL, float roughness) {
     float ggx2  = GeometrySchlickGGX(NdotV, roughness);
     float ggx1  = GeometrySchlickGGX(NdotL, roughness);
     return ggx1 * ggx2;
+}
+
+// How much of the key light that is not mirrored (1 - F) the diffuse part gets. What the specular lobe reflects in all is more
+// than F takes away where a smooth surface is seen or lit at a slant: a white one would reflect up to 1.2% more than it receives
+// at a roughness of 0.4, and 3% at 0.3. With this it is at most all of it, from every direction (fitted to the lobe integrated
+// over the hemisphere, F0 0.04, roughness 0.2 to 1).
+float diffuse_share(float roughness) {
+    float d = max(0.58 - roughness, 0.0);
+    return 1.0 - 0.42 * d * d;
 }
 
 // The directional albedo of the specular lobe, F0 * x + y: Karis, "Physically Based Shading on Mobile" (2014)
@@ -153,7 +162,7 @@ vec3 shade(vec3 color, vec3 V, vec3 N, float ao, float shadow, vec4 traced) {
         float numerator   = NDF * G * F;
         float denominator = 4.0 * N_dot_V * N_dot_L + 0.0001;
         vec3 specular     = vec3(numerator / denominator);
-        Lo += ((1.0 - F) * albedo * ONE_OVER_PI + specular) * (u_dir_radiance * u_light_strength) * (N_dot_L * shadow);
+        Lo += (diffuse_share(roughness) * (1.0 - F) * albedo * ONE_OVER_PI + specular) * (u_dir_radiance * u_light_strength) * (N_dot_L * shadow);
     }
 
     // Environment
