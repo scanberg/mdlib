@@ -276,7 +276,6 @@ static void units_unbind(uint32_t count) {
 // What the vertex shaders write, by transform feedback: of a quad all of it is the same in its vertices, but the position, so that
 // one of its triangles tells it
 #define CAPTURE_EXTENT 1.0e6f       // Of the view everything is in, from the origin
-#define CAPTURE_DASHES   4          // Of a dashed line, a multiple of it
 
 typedef struct { float clip[4]; float sphere[4]; float color[4]; } capture_sphere_t;
 typedef struct { float clip[4]; float pa[3], pb[3]; float radius; int32_t shape; float side[3]; float sub[2]; uint32_t dash_count; float dash[4]; float color[2][4]; } capture_stick_t;
@@ -408,12 +407,7 @@ static void capture_stick(const capture_stick_t* s) {
     }
     const float radius = s->dash[0], fill = s->dash[1], beg = s->dash[2], end = 1.0f - s->dash[3];
     const float length = md_float3_length(d);
-    // Their number changes with the length, but for a solid one: made up to one that seldom does with some of no size, as what is captured
-    // again to follow the points is to be of as many solids
-    const uint32_t count = s->dash_count > 4096 || !(length > 0.0f) ? 0 : s->dash_count;
-    const uint32_t made_up = count == 1 ? 1 : (MD_MAX(count, 1u) + CAPTURE_DASHES - 1) / CAPTURE_DASHES * CAPTURE_DASHES;
-    for (uint32_t i = count; i < made_up; ++i) capture_sphere(pa, 1.0e-4f, ca);
-    if (count == 0) return;
+    if (s->dash_count == 0 || s->dash_count > 4096 || !(length > 0.0f)) return;
     const float period = (end - beg) / ((float)s->dash_count - 1.0f + fill);
     const float inset  = MD_MIN(radius / length, 0.45f * period * fill);
     for (uint32_t i = 0; i < s->dash_count; ++i) {
