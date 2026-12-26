@@ -1,6 +1,6 @@
 // gto_common.slang
 // Helpers shared by the shell-based GTO kernels
-// (eval_gto_density_gemm*.slang, eval_gto_mo_shell.slang, eval_gto_mo_gemm.slang).
+// (eval_gto_density_gemm*.slang, eval_gto_orbital.slang, eval_gto_mo_shell.slang).
 //
 // Basis data on the device, per contracted shell (see md_gto.c, md_gto_gpu_basis_create):
 //   shell_atom_idx[s]  : parent atom
@@ -99,6 +99,16 @@ float3 gto_apply_op_grad(float value, float3 g, float prev, float3 prev_g, uint 
 
 bool gto_op_reads_prev(uint operation) {
     return (operation & OP_ACCUM_MASK) != OP_SET;
+}
+
+// The direction of a gradient in 32 bits as RGB10A2 is, x in the low bits (GL_UNSIGNED_INT_2_10_10_10_REV):
+// round((c / 2 + 1 / 2) 1023) per component, alpha 3 where the gradient is not 0, else 0 (and the components 512)
+uint gto_pack_normal(float3 g) {
+    const float  m  = max(abs(g.x), max(abs(g.y), abs(g.z)));     // scaled by it first: |g|^2 neither under- nor overflows
+    const bool   ok = m > 0.0f && m < 3.4e38f;                      // finite and not 0
+    const float3 n  = ok ? normalize(g / m) : float3(0.0f);
+    const uint3  q  = uint3(clamp(round((n * 0.5f + 0.5f) * 1023.0f), 0.0f, 1023.0f));
+    return q.x | (q.y << 10u) | (q.z << 20u) | ((ok ? 3u : 0u) << 30u);
 }
 
 // Squared distance from point p to the AABB [mn, mx].

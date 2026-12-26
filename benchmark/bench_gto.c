@@ -3,12 +3,12 @@
 //
 //   density    Phi, then a symmetric GEMM on the shared GEMM core (gto_gemm_core.slang)
 //   elf, lol   Phi with gradients, a symmetric GEMM of four rows a voxel per spin on the core, then the finish
-//   orbitals   the sum of psi^2 of the --orbitals highest occupied: MD_GTO_GPU_ORBITAL_ALGO_SHELL (8 a pass), _GEMM
-//              (Phi, then Phi x C on the core)
+//   orbital    one orbital, the highest occupied or --orbital under it (md_gto_gpu_orbital_launch): alone, and with the
+//              normals an isosurface of its volume is shaded with; each by the kernels before too (MD_GTO_ORBITAL=old)
 //   dmat       the density matrix's tiles built from the density's orbitals (md_gto_gpu_dmat_build, on the core): the GPU
 //              time of the build's submission (the orbitals' upload and the kernel), and the wall time, packing included
 //   (cpu)      16^3 voxels of the grid's middle, the densest part, in double: the density from its tiles
-//              (md_gto_dmat_evaluate) and the highest occupied orbital (md_gto_iso_field_evaluate), on one thread each
+//              (md_gto_dmat_evaluate) and the orbital (md_gto_iso_field_evaluate), on one thread each
 //
 // On the GPU through a dmat (md_gto_gpu_dmat, margin 1 bohr), ELF and LOL with rho_min 0 and MD_QM_ELF_D_MIN, the
 // density's basis at 1e-6 and ELF's at 1e-7 (viamd's ES_LOCALIZATION_CUTOFF). Each configuration runs once untimed (the
@@ -19,8 +19,8 @@
 // MD_GTO_GEMM_PROFILE=1 (with --verbose) splits each GEMM run into its passes (count+plan, phi+dgather, gemm), each
 // waited for: the totals are then not the normal ones.
 //
-//   md_benchmark gto [--h bohr] [--margin bohr] [--plane] [--spins 1|2] [--orbitals n] [--cutoff-density x]
-//                    [--cutoff-elf x] [--only density,elf,lol,orbitals,dmat,cpu] [file ...]
+//   md_benchmark gto [--h bohr] [--margin bohr] [--plane] [--spins 1|2] [--orbital n] [--cutoff-density x]
+//                    [--cutoff-elf x] [--only density,elf,lol,orbital,dmat,cpu] [file ...]
 //
 //   --plane          also a grid of one layer through the centre (the 2D kernels, as viamd's slices)
 //   --spins 2        ELF and LOL from two spins (D/2 each: the same values, the open-shell path's cost)
@@ -48,11 +48,10 @@
 typedef struct src_t {
     bench_qm_t q;
     double*    D;               // the density [num_ao][num_ao]
-    double*    mo;              // the orbitals' run: num_mo rows of num_ao coefficients, the highest occupied (alpha)
-    size_t     num_mo;
+    double*    mo;              // the orbital's num_ao coefficients (alpha); NULL without any
 } src_t;
 
-static bool src_load(bench_t* b, src_t* s, const bench_file_t* f, size_t want_mo) {
+static bool src_load(bench_t* b, src_t* s, const bench_file_t* f, size_t below) {
     md_memset(s, 0, sizeof(*s));
     if (!bench_qm_load(b, &s->q, f)) return false;
     size_t nd = 0;
@@ -62,21 +61,7 @@ static bool src_load(bench_t* b, src_t* s, const bench_file_t* f, size_t want_mo
         bench_qm_free(&s->q);
         return false;
     }
-    const md_attributes_t* attr = &s->q.sys.attributes;
-    const md_attribute_t* mo  = md_attributes_find(attr, MD_STR_LIT("orbital/alpha/coefficient"));
-    const md_attribute_t* occ = md_attributes_find(attr, MD_STR_LIT("orbital/alpha/occupation"));
-    if (mo && occ && want_mo > 0) {
-        const size_t num = md_attribute_value_count(&occ->format);
-        double* o = md_alloc(s->q.arena, sizeof(double) * num);
-        md_attribute_extract_f64(o, num, attr, occ, md_attribute_slice_all(), md_unit_none());
-        size_t homo = 0;
-        for (size_t i = num; i-- > 0;) if (o[i] > 0.0) { homo = i; break; }
-        s->num_mo = MD_MIN(want_mo, homo + 1);
-        s->mo = md_alloc(s->q.arena, sizeof(double) * s->num_mo * s->q.num_ao);
-        for (size_t k = 0; k < s->num_mo; ++k) {
-            md_attribute_extract_f64(s->mo + k * s->q.num_ao, s->q.num_ao, attr, mo, md_attribute_slice_1((uint32_t)(homo + 1 - s->num_mo + k)), md_unit_none());
-        }
-    }
+    bench_qm_orbitals(&s->mo, &s->q, below, 1);
     return true;
 }
 
@@ -108,8 +93,8 @@ static void run_cpu(bench_t* b, const src_t* s, const md_grid_t* grid, double cu
         }
         md_gto_dmat_free(&dm);
     }
-    if (s->num_mo && bench_want(b, "orbital (cpu)")) {
-        md_gto_iso_field_t* field = md_gto_iso_field_create(&s->q.basis, s->q.xyz, 0, s->mo + (s->num_mo - 1) * s->q.num_ao, heap);
+    if (s->mo && bench_want(b, "orbital (cpu)")) {
+        md_gto_iso_field_t* field = md_gto_iso_field_create(&s->q.basis, s->q.xyz, 0, s->mo, heap);
         while (bench_next(b, "orbital (cpu)", 0)) {
             if (!field) {
                 bench_error(b, "orbital (cpu): no field");
@@ -133,8 +118,10 @@ typedef struct gpu_t {
     md_gto_gpu_basis_t basis;
     md_gpu_addr_t      atoms;
     md_gto_gpu_dmat_t  dmat[2];
-    md_gpu_addr_t      coeff;       // the orbitals' run
+    const float*       xyz;         // the orbital's: the host's
+    const double*      coeff;
     md_gpu_texture_t   tex;
+    md_gpu_texture_t   normals;
     md_gpu_mem_t       rb;
     md_grid_t          grid;
     size_t             n;
@@ -143,7 +130,7 @@ typedef struct gpu_t {
 static void gpu_free(gpu_t* g) {
     if (!g->st) return;
     for (int k = 0; k < 2; ++k) if (g->dmat[k]) md_gto_gpu_dmat_destroy(g->st, g->dmat[k]);
-    if (g->coeff) md_gpu_free(g->st, g->coeff);
+    if (g->normals) md_gpu_texture_destroy(g->normals);
     if (g->tex) md_gpu_texture_destroy(g->tex);
     if (g->rb.gpu) md_gpu_free(g->st, g->rb.gpu);
     if (g->atoms) md_gpu_free(g->st, g->atoms);
@@ -152,7 +139,7 @@ static void gpu_free(gpu_t* g) {
     md_memset(g, 0, sizeof(*g));
 }
 
-static bool gpu_init(gpu_t* g, md_gpu_stream_t st, const src_t* s, const md_grid_t* grid, double cutoff, int spins, bool orbitals) {
+static bool gpu_init(gpu_t* g, md_gpu_stream_t st, const src_t* s, const md_grid_t* grid, double cutoff, int spins, bool orbital) {
     md_allocator_i* heap = md_get_heap_allocator();
     md_memset(g, 0, sizeof(*g));
     g->st = st;
@@ -164,16 +151,9 @@ static bool gpu_init(gpu_t* g, md_gpu_stream_t st, const src_t* s, const md_grid
     float* p = (float*)md_gpu_upload_begin(st, g->atoms, md_gto_gpu_atom_buffer_size(s->q.num_atoms));
     md_gto_gpu_atom_pack(p, s->q.xyz, 0, s->q.num_atoms);
     md_gpu_upload_end(st);
-    if (orbitals) {
-        const size_t nc = md_gto_gpu_basis_num_cgtos(g->basis);
-        g->coeff = md_gpu_malloc(st, MD_GPU_MEM_DEVICE, md_gto_gpu_coeff_size_mo(s->num_mo, nc)).gpu;
-        if (!g->coeff || !s->num_mo) return false;
-        const double** rows = md_alloc(heap, sizeof(double*) * s->num_mo);
-        for (size_t k = 0; k < s->num_mo; ++k) rows[k] = s->mo + k * s->q.num_ao;
-        float* c = (float*)md_gpu_upload_begin(st, g->coeff, md_gto_gpu_coeff_size_mo(s->num_mo, nc));
-        md_gto_gpu_coeff_pack_mo(c, rows, NULL, s->num_mo, nc);
-        md_gpu_upload_end(st);
-        md_free(heap, rows, sizeof(double*) * s->num_mo);
+    if (orbital) {
+        g->xyz = s->q.xyz;
+        g->coeff = s->mo;
         spins = 0;      // no matrices
     }
     const size_t num_d = s->q.num_ao * s->q.num_ao;
@@ -193,17 +173,24 @@ static bool gpu_init(gpu_t* g, md_gpu_stream_t st, const src_t* s, const md_grid
         .type = MD_GPU_TEX_3D, .format = MD_GPU_FORMAT_R32_FLOAT, .usage = MD_GPU_TEX_STORAGE,
         .width = (uint32_t)grid->dim[0], .height = (uint32_t)grid->dim[1], .depth_or_layers = (uint32_t)grid->dim[2],
     });
+    if (orbital) {
+        g->normals = md_gpu_texture_create(st, &(md_gpu_texture_desc_t){
+            .type = MD_GPU_TEX_3D, .format = MD_GPU_FORMAT_R32_UINT, .usage = MD_GPU_TEX_STORAGE,
+            .width = (uint32_t)grid->dim[0], .height = (uint32_t)grid->dim[1], .depth_or_layers = (uint32_t)grid->dim[2],
+        });
+        if (!g->normals) return false;
+    }
     g->rb = md_gpu_malloc(st, MD_GPU_MEM_HOST_READ, sizeof(float) * g->n);
     md_gpu_stream_sync(st);
     return g->tex && g->rb.cpu;
 }
 
-typedef enum { KIND_DENSITY, KIND_ELF, KIND_LOL, KIND_ORBITALS, KIND_DMAT, KIND_COUNT } kind_t;
-static const char* kind_name[KIND_COUNT] = { "density", "elf", "lol", "orbitals", "dmat" };
+typedef enum { KIND_DENSITY, KIND_ELF, KIND_LOL, KIND_ORBITAL, KIND_DMAT, KIND_COUNT } kind_t;
+static const char* kind_name[KIND_COUNT] = { "density", "elf", "lol", "orbital", "dmat" };
 
 // The CPU's values at CHECK_SAMPLES voxels spread over a grid (sample k at voxel (k + 1/2) n / CHECK_SAMPLES), in
 // double from the AOs with no cutoff (qm_test_ao_at): the total density, ELF and LOL as the GPU's are launched (two
-// equal spins, rho_min 0, MD_QM_ELF_D_MIN), and the orbitals' run. An AO whose value and gradient are all below
+// equal spins, rho_min 0, MD_QM_ELF_D_MIN), and the orbital. An AO whose value and gradient are all below
 // 1e-12 there is left out of the sums (far below float). What every GPU output is checked against.
 #define CHECK_SAMPLES 128
 typedef struct check_t {
@@ -252,19 +239,14 @@ static void check_init(check_t* c, const src_t* s, const md_grid_t* grid) {
         c->val[KIND_ELF][k] = md_qm_elf(0.5 * r, g2, 0.5 * t, 0.5 * r, g2, 0.5 * t, 0.0, MD_QM_ELF_D_MIN);
         c->val[KIND_LOL][k] = md_qm_lol(0.5 * r, 0.5 * t, 0.5 * r, 0.5 * t, 0.0);
         double o = 0.0;
-        for (size_t mo = 0; mo < s->num_mo; ++mo) {
-            const double* cm = s->mo + mo * na;
-            double psi = 0.0;
-            for (size_t ii = 0; ii < m; ++ii) psi += cm[sig[ii]] * ao[sig[ii]];
-            o += psi * psi;
-        }
-        c->val[KIND_ORBITALS][k] = o;
+        for (size_t ii = 0; ii < m && s->mo; ++ii) o += s->mo[sig[ii]] * ao[sig[ii]];
+        c->val[KIND_ORBITAL][k] = o;
     }
     md_free(heap, sig, sizeof(size_t) * na);
     md_free(heap, ao, sizeof(double) * 4 * na);
 }
 
-// out (the whole grid) against the CPU at the samples: max |gpu - cpu| / max |cpu| for the density and the orbitals,
+// out (the whole grid) against the CPU at the samples: max |gpu - cpu| / max |cpu| for the density and the orbital,
 // max |gpu - cpu| for ELF and LOL; and the NaNs over the whole grid
 static void check_print(char* buf, size_t cap, const check_t* c, kind_t kind, const float* out, size_t n) {
     size_t nan = 0;
@@ -278,16 +260,22 @@ static void check_print(char* buf, size_t cap, const check_t* c, kind_t kind, co
     else snprintf(buf, cap, "cpu at %d voxels: max |diff| / max %.2e", c->num, m > 0.0 ? d / m : d);
     if (nan) snprintf(buf + strlen(buf), cap - strlen(buf), ", %zu NaN", nan);
 }
-// One evaluation of kind with algorithm (density: md_gto_gpu_density_algo_t, orbitals: md_gto_gpu_orbital_algo_t, else
+// The orbital's: whether with the normals, and by the kernels before eval_gto_orbital.slang
+enum { ORBITAL_NORMALS = 1, ORBITAL_OLD = 2 };
+
+// One evaluation of kind with algorithm (density: md_gto_gpu_density_algo_t, orbital: ORBITAL_*, else
 // md_gto_gpu_localization_algo_t)
-static void launch(gpu_t* g, kind_t kind, int algo, int spins, size_t num_mo) {
-    if (kind == KIND_ORBITALS) {
+static void launch(gpu_t* g, kind_t kind, int algo, int spins) {
+    if (kind == KIND_ORBITAL) {
         md_gto_gpu_orbital_desc_t desc = {
-            .basis = g->basis, .atom_xyz = g->atoms, .coeff = g->coeff, .out_tex = g->tex, .grid = &g->grid,
-            .sample_offset = {0.5f, 0.5f, 0.5f}, .num_orbitals = num_mo, .eval_mode = MD_GTO_EVAL_MODE_PSI_SQUARED,
-            .op = MD_GTO_OP_SET, .algorithm = (md_gto_gpu_orbital_algo_t)algo,
+            .basis = g->basis, .atom_xyz = g->xyz, .coeff = g->coeff, .out_tex = g->tex, .grid = &g->grid,
+            .out_normals = (algo & ORBITAL_NORMALS) ? g->normals : NULL, .sample_offset = {0.5f, 0.5f, 0.5f},
         };
+        const char* env = md_os_env_get("MD_GTO_ORBITAL");
+        const bool was_old = env && strcmp(env, "old") == 0;
+        md_os_env_set("MD_GTO_ORBITAL", (algo & ORBITAL_OLD) ? "old" : NULL);
         md_gto_gpu_orbital_launch(g->st, &desc);
+        md_os_env_set("MD_GTO_ORBITAL", was_old ? "old" : NULL);
     } else if (kind == KIND_DENSITY) {
         md_gto_gpu_density_desc_t desc = {
             .basis = g->basis, .atom_xyz = g->atoms, .dmat = g->dmat[0], .out_tex = g->tex, .grid = &g->grid,
@@ -348,8 +336,10 @@ static void run_grid(bench_t* b, const src_t* s, const md_grid_t* grid, const ch
         { KIND_DENSITY,  MD_GTO_GPU_DENSITY_ALGO_GEMM,      "gemm (core)" },
         { KIND_ELF,      MD_GTO_GPU_LOCALIZATION_ALGO_GEMM, "gemm (core)" },
         { KIND_LOL,      MD_GTO_GPU_LOCALIZATION_ALGO_GEMM, "gemm (core)" },
-        { KIND_ORBITALS, MD_GTO_GPU_ORBITAL_ALGO_SHELL,     "shell" },
-        { KIND_ORBITALS, MD_GTO_GPU_ORBITAL_ALGO_GEMM,      "gemm (core)" },
+        { KIND_ORBITAL,  ORBITAL_OLD,                       "old" },
+        { KIND_ORBITAL,  0,                                 "new" },
+        { KIND_ORBITAL,  ORBITAL_OLD | ORBITAL_NORMALS,     "old, normals" },
+        { KIND_ORBITAL,  ORBITAL_NORMALS,                   "new, normals" },
     };
     md_gpu_stream_t st = b->gpu;
     md_allocator_i* heap = md_get_heap_allocator();
@@ -361,23 +351,23 @@ static void run_grid(bench_t* b, const src_t* s, const md_grid_t* grid, const ch
     printf("    (the CPU's values at %d voxels: %.1f s)\n", chk.num, bench_ms_since(tc) * 1.0e-3);
     float* out = md_alloc(heap, sizeof(float) * n);
     for (int kind = 0; kind < KIND_COUNT; ++kind) {
-        if (!bench_want(b, kind_name[kind]) || (kind == KIND_ORBITALS && !s->num_mo)) continue;
+        if (!bench_want(b, kind_name[kind]) || (kind == KIND_ORBITAL && !s->mo)) continue;
         const int spins = kind == KIND_DENSITY ? 1 : o->spins;
         gpu_t g;
-        if (!gpu_init(&g, st, s, grid, (kind == KIND_ELF || kind == KIND_LOL) ? o->cutoff_elf : o->cutoff_density, spins, kind == KIND_ORBITALS)) {
+        if (!gpu_init(&g, st, s, grid, (kind == KIND_ELF || kind == KIND_LOL) ? o->cutoff_elf : o->cutoff_density, spins, kind == KIND_ORBITAL)) {
             bench_error(b, "%s: could not set up the evaluation", kind_name[kind]);
             gpu_free(&g);
             continue;
         }
         if (kind == KIND_DMAT) run_dmat(b, &g, s);
-        if (kind == KIND_ORBITALS) printf("    (orbitals: the sum of psi^2 of the %zu highest occupied)\n", s->num_mo);
         double base_ms = 0.0;
         for (size_t i = 0; i < MD_COUNTOF(runs); ++i) {
             if ((int)runs[i].kind != kind) continue;
+            if (kind == KIND_ORBITAL && (runs[i].algo & ORBITAL_NORMALS) && grid->dim[2] == 1) continue;    // a plane has none
             bench_times_t t = {0};
             for (int r = -1; r < b->reps; ++r) {     // the first untimed: the kernels, the driver's compilation
                 const md_tick_t t0 = md_tick_now();
-                launch(&g, runs[i].kind, runs[i].algo, spins, s->num_mo);
+                launch(&g, runs[i].kind, runs[i].algo, spins);
                 md_gpu_stream_sync(st);
                 if (r >= 0) bench_add(b, &t, bench_ms_since(t0));
             }
@@ -400,10 +390,10 @@ void bench_gto(bench_t* b) {
     static const char* defaults[] = { "mol.h5", "protein.h5" };
     const double h       = bench_opt_f64(b, "--h",        0.25, "the grid's spacing, bohr");
     const double margin  = bench_opt_f64(b, "--margin",   4.0,  "the grid's reach past the atoms, bohr");
-    const int orbitals   = bench_opt_int(b, "--orbitals", 32,   "of the orbitals' run");
+    const int orbital    = bench_opt_int(b, "--orbital",  0,    "the orbital: how many under the highest occupied");
     const int spins      = bench_opt_int(b, "--spins",    1,    "2: ELF and LOL from two spins, D/2 each");
     const bool plane     = bench_opt_flag(b, "--plane",         "also one layer through the centre");
-    const double cutoff_density = bench_opt_f64(b, "--cutoff-density", 1.0e-6, "of the density and the orbitals");
+    const double cutoff_density = bench_opt_f64(b, "--cutoff-density", 1.0e-6, "of the density and the orbital");
     const double cutoff_elf     = bench_opt_f64(b, "--cutoff-elf",     1.0e-7, "of ELF and LOL");
     if (spins != 1 && spins != 2) bench_error(b, "--spins %d: 1 or 2", spins);
     bench_opt_gpu(b);
@@ -416,19 +406,19 @@ void bench_gto(bench_t* b) {
         md_gto_gpu_initialize(md_gpu_stream_device(b->gpu));
         md_gto_gpu_dmat_info_t ri;
         md_gto_gpu_dmat_info(&ri, NULL);    // the revision is the build's, with or without a dmat
-        printf("%s\n%s\n%s\ntiles %s\n", MD_GTO_GPU_GEMM_CORE_REVISION, MD_GTO_GPU_GEMM_PIECES_REVISION, MD_GTO_GPU_PLANE_REVISION, ri.revision ? ri.revision : "?");
+        printf("%s\n%s\n%s\n%s\ntiles %s\n", MD_GTO_GPU_ORBITAL_REVISION, MD_GTO_GPU_GEMM_CORE_REVISION, MD_GTO_GPU_GEMM_PIECES_REVISION, MD_GTO_GPU_PLANE_REVISION, ri.revision ? ri.revision : "?");
         if (md_os_env_get("MD_GTO_GEMM_PROFILE")) printf("MD_GTO_GEMM_PROFILE is set: every GEMM pass is waited for, so the GEMM totals are slower than normal\n");
     }
 #else
     (void)plane;
     (void)cutoff_elf;
 #endif
-    printf("cutoffs: density and orbitals %.0e, ELF/LOL %.0e | ELF/LOL rho_min 0, d_min %.0e, %d spin%s | dmat, margin 1 bohr\n\n",
+    printf("cutoffs: density and orbital %.0e, ELF/LOL %.0e | ELF/LOL rho_min 0, d_min %.0e, %d spin%s | dmat, margin 1 bohr\n\n",
            cutoff_density, cutoff_elf, MD_QM_ELF_D_MIN, spins, spins == 2 ? "s (D/2 each)" : " (closed shell)");
 
     for (int i = 0; i < b->num_files; ++i) {
         src_t s;
-        if (!src_load(b, &s, &b->files[i], (size_t)MD_MAX(orbitals, 0))) continue;
+        if (!src_load(b, &s, &b->files[i], (size_t)MD_MAX(orbital, 0))) continue;
         printf("%s: %zu atoms, %zu AOs\n", b->files[i].name, s.q.num_atoms, s.q.num_ao);
         const md_grid_t volume = bench_qm_grid(&s.q, h, margin);
 #if MD_ENABLE_GPU

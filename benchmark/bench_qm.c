@@ -61,6 +61,26 @@ void bench_qm_free(bench_qm_t* q) {
     md_memset(q, 0, sizeof(*q));
 }
 
+size_t bench_qm_orbitals(double** out_rows, bench_qm_t* q, size_t below, size_t num) {
+    const md_attributes_t* attr = &q->sys.attributes;
+    const md_attribute_t* mo  = md_attributes_find(attr, MD_STR_LIT("orbital/alpha/coefficient"));
+    const md_attribute_t* occ = md_attributes_find(attr, MD_STR_LIT("orbital/alpha/occupation"));
+    if (!mo || !occ) return 0;
+    const size_t num_mo = md_attribute_value_count(&occ->format);
+    double* o = md_alloc(q->arena, sizeof(double) * MD_MAX(num_mo, 1));
+    if (md_attribute_extract_f64(o, num_mo, attr, occ, md_attribute_slice_all(), md_unit_none()) != num_mo) return 0;
+    size_t homo = 0;
+    for (size_t i = num_mo; i-- > 0;) if (o[i] > 0.0) { homo = i; break; }
+    const size_t first = homo - MD_MIN(below, homo);
+    num = MD_MIN(num, num_mo - MD_MIN(first, num_mo));
+    double* rows = md_alloc(q->arena, sizeof(double) * MD_MAX(num * q->num_ao, 1));
+    for (size_t k = 0; k < num; ++k) {
+        if (md_attribute_extract_f64(rows + k * q->num_ao, q->num_ao, attr, mo, md_attribute_slice_1((uint32_t)(first + k)), md_unit_none()) != q->num_ao) return 0;
+    }
+    *out_rows = rows;
+    return num;
+}
+
 md_grid_t bench_qm_grid(const bench_qm_t* q, double h, double margin) {
     float lo[3], hi[3];
     for (int k = 0; k < 3; ++k) {

@@ -109,11 +109,6 @@ typedef struct md_gto_basis_t {
     float*           coeff;           // [num_primitives]  normalized radial contraction coefficients
 } md_gto_basis_t;
 
-typedef enum {
-	MD_GTO_EVAL_MODE_PSI = 0,
-	MD_GTO_EVAL_MODE_PSI_SQUARED = 1,
-} md_gto_eval_mode_t;
-
 #ifdef __cplusplus
 extern "C" {
 #endif
@@ -316,30 +311,6 @@ size_t md_gto_gpu_atom_buffer_size(size_t num_atoms);
 
 // atom_xyz_stride: stride in bytes between consecutive positions; pass 0 for tightly packed (12 bytes)
 void md_gto_gpu_atom_pack(float* dst_atom_xyzw, const float* atom_xyz, size_t atom_xyz_stride, size_t num_atoms);
-
-// ---------------------------------------------------------------------------
-// Coefficient buffer helpers (orbitals; a density is in tiles, md_gto_gpu_dmat)
-// Coefficients live in a device allocation owned by the caller.
-// Tightly packed floats, no padding: float[num_mos * num_cgtos], packed row-major.
-// ---------------------------------------------------------------------------
-
-// Returns the required buffer size in bytes.
-size_t md_gto_gpu_coeff_size_mo(size_t num_mos, size_t num_cgtos);
-
-// Pack helper - converts double-precision coefficients to the tightly-packed float
-// layout expected by the GPU shaders. dst must point to at least
-// md_gto_gpu_coeff_size_mo() bytes of writable memory; the caller decides where
-// that memory comes from (heap, temp arena, staging bump cpu_ptr, ...).
-// Row-major [num_mos x num_cgtos]; mo_scales may be NULL (defaults to 1.0).
-void md_gto_gpu_coeff_pack_mo(float* dst, const double* const* mo_coeffs, const double* mo_scales, size_t num_mos, size_t num_cgtos);
-
-// Uploading coefficients no longer needs a helper: reserve the bytes, pack in
-// place, and let md_gpu decide whether that lands in the destination or in
-// staging.
-//
-//     float* p = md_gpu_upload_begin(stream, coeff, md_gto_gpu_coeff_size_mo(n, c));
-//     md_gto_gpu_coeff_pack_mo(p, mo_coeffs, NULL, n, c);
-//     md_gpu_upload_end(stream);
 
 // ---------------------------------------------------------------------------
 // GPU dispatch
@@ -601,7 +572,7 @@ typedef struct md_gto_gpu_localization_desc_t {
 // MD_GTO_GPU_NO_2D (set in the environment) takes the 8x8x8 blocks for every grid, to compare.
 // r3: beside the kernels per shape, one kernel for either shape, the shape an argument (measured against them).
 // r4: the GEMM path one kernel per pass for either shape, the shape an argument (the counts, Phi, the density's, ELF's
-// and LOL's and the orbitals' GEMM passes, ELF's and LOL's finish); the shell kernel one per shape; the references
+// and LOL's GEMM passes, ELF's and LOL's finish); an orbital's kernel one per shape; the references
 // 8x8x8 for every grid (ELF's and LOL's had 16x16x1 for one layer). (The references have since gone.)
 #define MD_GTO_GPU_PLANE_REVISION "plane-kernels r4"
 
@@ -619,66 +590,50 @@ bool md_gto_gpu_localization_launch(md_gpu_stream_t stream, const md_gto_gpu_loc
 // matrices) must stay as they are. NULL, logged, for invalid input.
 md_gto_gpu_job_t* md_gto_gpu_localization_job_begin(md_gpu_stream_t stream, const md_gto_gpu_localization_desc_t* desc);
 
-// Orbital evaluation algorithm.
-typedef enum md_gto_gpu_orbital_algo_t {
-    // SHELL for up to 8 orbitals, GEMM for more.
-    MD_GTO_GPU_ORBITAL_ALGO_DEFAULT = 0,
-
-    // Shell-based single-pass kernel (eval_gto_mo_shell.slang): radial part once per
-    // shell, no per-tile barriers, coefficient-aware screening, 4 voxels per thread.
-    // Re-evaluates the AOs once per 8 orbitals. Asynchronous.
-    MD_GTO_GPU_ORBITAL_ALGO_SHELL,
-
-    // Two-pass: Phi per 8^3 block into scratch (as for the density), then
-    // Psi = Phi * C as a GEMM with the psi / psi^2 sum fused (eval_gto_mo_gemm.slang, on the GEMM core).
-    // Every AO is evaluated once whatever the number of orbitals. Reads per-block
-    // counts back, so this BLOCKS the calling thread like MD_GTO_GPU_DENSITY_ALGO_GEMM.
-    MD_GTO_GPU_ORBITAL_ALGO_GEMM,
-
-    MD_GTO_GPU_ORBITAL_ALGO_COUNT
-} md_gto_gpu_orbital_algo_t;
-
+// ---------------------------------------------------------------------------
+// One orbital on a grid
+// ---------------------------------------------------------------------------
+// psi(r) = sum_mu C_mu phi_mu(r) at every voxel. What the orbital is of is on the host, its coefficients and the atoms'
+// positions, and all of it is read before the call returns: launches share nothing on the device but the basis, so one
+// waits for none of the others' inputs. (A sum of orbitals is the orbital of the summed coefficients; a sum of their
+// squares is a density, md_gto_gpu_density_launch.)
+//
+// The host makes the orbital's own table of shells (gto_orbital_table in md_gto.c): those which reach the basis's
+// cutoff anywhere, |C| |phi| and not |phi| alone, in chunks that are together in space with a box around each. The
+// kernel (eval_gto_orbital.slang) passes over the chunks a block of voxels is outside of, so a large system costs a
+// block what is near it.
 typedef struct md_gto_gpu_orbital_desc_t {
-    md_gto_gpu_basis_t basis;
-    md_gpu_addr_t    atom_xyz;
-    md_gpu_addr_t    coeff;
-    md_gpu_texture_t out_tex;     // needs MD_GPU_TEX_STORAGE; mip 0 is written
-    // Optional: the gradient of the result too (xyz, per bohr; w 0: 2 psi grad psi summed for psi^2), RGBA32_FLOAT with
-    // MD_GPU_TEX_STORAGE, taken by op as the value is. Evaluated by the shell kernel (MD_GTO_GPU_ORBITAL_ALGO_SHELL,
-    // whatever algorithm says) compiled with the gradient: one without it does no part of that work.
-    md_gpu_texture_t out_grad;
+    md_gto_gpu_basis_t basis;           // its cutoff is the evaluation's
+    const float*   atom_xyz;            // host, bohr
+    size_t         atom_xyz_stride;     // bytes between positions; 0 for tightly packed (12 bytes)
+    const double*  coeff;               // host, [md_gto_gpu_basis_num_cgtos(basis)]
+    bool           magnitude;           // |psi| instead of psi
+
+    md_gpu_texture_t out_tex;           // R32_FLOAT, needs MD_GPU_TEX_STORAGE; mip 0 is written
+    // Optional: the direction of the gradient of what is written, evaluated along with it and packed as
+    // md_gto_gpu_gradient_pack does. R32_UINT, needs MD_GPU_TEX_STORAGE; mip 0 is written
+    md_gpu_texture_t out_normals;
 
     const struct md_grid_t* grid;
-    // Optional grid sampling offset in index units, (0,0,0) = voxel origin, (0.5,0.5,0.5) = voxel center, etc.
-	float sample_offset[3];
-
-    size_t num_orbitals;           // number of orbitals to evaluate (rows in coeff buffer, each containing num_cgtos floats)
-
-    md_gto_eval_mode_t eval_mode; // whether to accumulate psi or psi^2
-    md_gto_op_t op;              // operation mode (add, set, etc.)
-
-    // Optional float[num_orbitals]: w_m multiplies psi_m (or psi_m^2, i.e. after
-    // squaring, so negative weights give differences of orbital densities).
-    // 0 = all weights 1.
-    md_gpu_addr_t weights;
-
-    md_gto_gpu_orbital_algo_t algorithm;   // 0 = MD_GTO_GPU_ORBITAL_ALGO_DEFAULT
-    bool     exact_screening;              // SHELL: screen on |phi| only, not on |C| * |phi|
-    size_t   scratch_bytes;                // GEMM: scratch budget per batch, 0 = 256 MB
+    float          sample_offset[3];    // of the samples, in voxels: (0,0,0) their corners, (0.5,0.5,0.5) their centres
+    uint64_t       piece_work;          // the work of a submission, in arithmetic operations; 0 = 2^34
 } md_gto_gpu_orbital_desc_t;
+
+// The revision of the orbitals' evaluation, for measurements: bumped with every change to eval_gto_orbital.slang or to
+// how it is launched. MD_GTO_ORBITAL=old in the environment (read at every launch) takes the kernel before it instead,
+// to compare in one build (eval_gto_mo_shell.slang: every shell tested in every block, its angular part by component):
+// to go once the new one is measured.
+#define MD_GTO_GPU_ORBITAL_REVISION "orbital r1 (a table of the orbital's shells from the host, chunks of 128 with boxes, the angular part as one polynomial, normals packed by the kernel)"
+
+// Issues the evaluation into stream, in pieces of a bounded amount of work, each its own submission, as the density's
+// (MD_GTO_GPU_GEMM_PIECES_REVISION); nothing waits. False, logged, for invalid input or when out of memory.
+bool md_gto_gpu_orbital_launch(md_gpu_stream_t stream, const md_gto_gpu_orbital_desc_t* desc);
 
 // Normals of a gradient (out_grad of an evaluation, RGBA32_FLOAT) into dst (R32_UINT, MD_GPU_TEX_STORAGE, of the
 // same extent; mip 0): the direction g / |g| packed as RGB10A2 is, x in the low bits (GL_UNSIGNED_INT_2_10_10_10_REV):
 // each component c as round((c / 2 + 1 / 2) 1023), and alpha 3 where |g| > 0, 0 (and 512, 512, 512) where it is not.
 // For a renderer that reads the normals as an RGB10A2 texture: 4 bytes a voxel instead of 16.
 void md_gto_gpu_gradient_pack(md_gpu_stream_t stream, md_gpu_texture_t src_grad, md_gpu_texture_t dst, const struct md_grid_t* grid);
-
-// Issue an orbital evaluation into `stream`.
-// atom_xyz must contain packed float4 atom positions (xyz in Bohr).
-// coeff must contain num_mos packed rows of num_cgtos floats
-// (md_gto_gpu_coeff_pack_mo into md_gpu_upload_begin's pointer).
-// eval_mode controls whether psi or psi^2 is accumulated per MO row.
-void md_gto_gpu_orbital_launch(md_gpu_stream_t stream, const md_gto_gpu_orbital_desc_t* desc);
 
 #endif
 

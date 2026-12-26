@@ -3151,7 +3151,7 @@ UTEST(gto_iso_gpu, matches_cpu) {
 //
 // "total" is one extraction with only the two syncs the pipeline needs (brick count, final
 // counters), host side field packing included. "dense" evaluates psi at spacing h over the tight
-// padded box (not the power of two octree root) with md_gto_gpu_orbital_launch (default algorithm) and no surface extraction at all; dense/tot
+// padded box (not the power of two octree root) with md_gto_gpu_orbital_launch and no surface extraction at all; dense/tot
 // is how many times longer that takes. The per stage columns come from a separate run that syncs after every stage, so they
 // include launch and sync overhead and sum to more than the total.
 // ---------------------------------------------------------------------------------------------
@@ -3223,17 +3223,6 @@ UTEST(gto_iso_gpu, benchmark) {
 
         // dense baseline: mdlib's GPU orbital evaluation into a 3D texture
         md_gto_gpu_basis_t gb = md_gto_gpu_basis_create(g.s, &(md_gto_gpu_basis_desc_t){ .basis = &basis, .cutoff = 1.0e-6 });
-        md_gpu_mem_t atoms = md_gpu_malloc(g.s, MD_GPU_MEM_DEVICE, md_gto_gpu_atom_buffer_size(num_atoms));
-        md_gpu_mem_t coeff = md_gpu_malloc(g.s, MD_GPU_MEM_DEVICE, md_gto_gpu_coeff_size_mo(1, num_ao));
-        {
-            float* p = (float*)md_gpu_upload_begin(g.s, atoms.gpu, md_gto_gpu_atom_buffer_size(num_atoms));
-            md_gto_gpu_atom_pack(p, xyz, 0, num_atoms);
-            md_gpu_upload_end(g.s);
-            const double* rows[1] = {c};
-            p = (float*)md_gpu_upload_begin(g.s, coeff.gpu, md_gto_gpu_coeff_size_mo(1, num_ao));
-            md_gto_gpu_coeff_pack_mo(p, rows, NULL, 1, num_ao);
-            md_gpu_upload_end(g.s);
-        }
 
         for (int hi = 0; hi < nh; ++hi) {
             const double h = hs[hi];
@@ -3280,8 +3269,7 @@ UTEST(gto_iso_gpu, benchmark) {
                 });
                 if (tex) {
                     md_gto_gpu_orbital_desc_t od = {
-                        .basis = gb, .atom_xyz = atoms.gpu, .coeff = coeff.gpu, .out_tex = tex, .grid = &grid,
-                        .num_orbitals = 1, .eval_mode = MD_GTO_EVAL_MODE_PSI, .op = MD_GTO_OP_SET,
+                        .basis = gb, .atom_xyz = xyz, .coeff = c, .out_tex = tex, .grid = &grid,
                     };
                     md_gto_gpu_orbital_launch(g.s, &od);
                     md_gpu_stream_sync(g.s);
@@ -3303,8 +3291,6 @@ UTEST(gto_iso_gpu, benchmark) {
             if (isnan(dense_ms)) printf(" | %9s %8s %14s\n", "-", "-", "-");
             else printf(" | %9.2f %7.1fx %4dx%4dx%4d\n", dense_ms, dense_ms / iso_median(tot, nr), dd[0], dd[1], dd[2]);
         }
-        md_gpu_free(g.s, atoms.gpu);
-        md_gpu_free(g.s, coeff.gpu);
         md_gto_gpu_basis_destroy(g.s, gb);
         iso_field_free(&f);
         free(xyz); free(c);
@@ -4174,16 +4160,8 @@ static double iso_bench_dense(iso_gpu_t* g, const iso_dens_src_t* s, const md_gt
     float* p = (float*)md_gpu_upload_begin(g->s, atoms.gpu, md_gto_gpu_atom_buffer_size(s->num_atoms));
     md_gto_gpu_atom_pack(p, s->xyz, 0, s->num_atoms);
     md_gpu_upload_end(g->s);
-    // a density as viamd's volume takes it: its tiles at 1e-6, margin 1, uploaded; orbitals as their coefficients
+    // a density as viamd's volume takes it: its tiles at 1e-6, margin 1, uploaded
     md_gto_gpu_dmat_t dmat = D ? qm_test_gpu_dmat_from_matrix(g->s, &s->basis, s->xyz, 0, D, 1.0e-6, 1.0) : NULL;
-    const size_t cbytes = D ? 0 : md_gto_gpu_coeff_size_mo((size_t)nfields, nao);
-    md_gpu_mem_t coeff = {0};
-    if (!D) {
-        coeff = md_gpu_malloc(g->s, MD_GPU_MEM_DEVICE, cbytes);
-        p = (float*)md_gpu_upload_begin(g->s, coeff.gpu, cbytes);
-        md_gto_gpu_coeff_pack_mo(p, orb_rows, NULL, (size_t)nfields, nao);
-        md_gpu_upload_end(g->s);
-    }
     md_grid_t grid = {
         .orientation = md_float3x3_ident(),
         .origin  = md_float3_set((float)lo[0], (float)lo[1], (float)lo[2]),
@@ -4210,9 +4188,8 @@ static double iso_bench_dense(iso_gpu_t* g, const iso_dens_src_t* s, const md_gt
                     md_gto_gpu_density_desc_t dd_ = {.basis = gb, .atom_xyz = atoms.gpu, .dmat = dmat, .out_tex = tex[k], .grid = &grid, .op = MD_GTO_OP_SET};
                     md_gto_gpu_density_launch(g->s, &dd_);
                 } else {
-                    // one orbital per volume: its row of the coefficient buffer
-                    md_gto_gpu_orbital_desc_t od = {.basis = gb, .atom_xyz = atoms.gpu, .coeff = coeff.gpu + sizeof(float) * nao * (size_t)k,
-                        .out_tex = tex[k], .grid = &grid, .num_orbitals = 1, .eval_mode = MD_GTO_EVAL_MODE_PSI, .op = MD_GTO_OP_SET};
+                    // one orbital per volume
+                    md_gto_gpu_orbital_desc_t od = {.basis = gb, .atom_xyz = s->xyz, .coeff = orb_rows[k], .out_tex = tex[k], .grid = &grid};
                     md_gto_gpu_orbital_launch(g->s, &od);
                 }
             }
@@ -4223,7 +4200,6 @@ static double iso_bench_dense(iso_gpu_t* g, const iso_dens_src_t* s, const md_gt
     }
     for (int k = 0; k < ntex; ++k) if (tex[k]) md_gpu_texture_destroy(tex[k]);
     md_gpu_free(g->s, atoms.gpu);
-    md_gpu_free(g->s, coeff.gpu);
     if (dmat) md_gto_gpu_dmat_destroy(g->s, dmat);
     md_gto_gpu_basis_destroy(g->s, gb);
     return med;
