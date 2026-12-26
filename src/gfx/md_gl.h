@@ -401,7 +401,7 @@ typedef struct md_gl_capture_desc_t {
 } md_gl_capture_desc_t;
 
 typedef struct md_gl_capture_info_t {
-    size_t   count;                 // Solids, at the most
+    size_t   count;                 // About how many solids
     float    error;                 // The largest of the splines
     uint64_t detail;                // Another one when the splines are not as coarse as they were
 } md_gl_capture_info_t;

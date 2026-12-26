@@ -137,7 +137,7 @@ struct md_gl_post_t {
         uint32_t  frame;            // Which sample pattern
     } visibility;
 
-    history_t taa;                  // RGB10_A2, of the size of the image shown
+    history_t taa;                  // RGB10_A2 (RGBA16F with matte), of the size of the image shown
     int       taa_width, taa_height;
 
     struct {
@@ -1020,9 +1020,9 @@ void md_gl_post_process(md_gl_post_t* post, const md_gl_post_input_t* in, const 
     const view_t v = view_make(in, out_width, out_height);
     const bool upscale = v.width != out_width || v.height != out_height;
 
-    if (settings->matte != post->matte) {
-        // All of them again, of the very size
-        post->matte = settings->matte;
+    if (settings->matte && !post->matte) {
+        // All of them again, with alpha. They keep it: views without may come between those with it
+        post->matte = true;
         post->width = post->height = post->out_width = post->out_height = 0;
         post->taa_width = post->taa_height = 0;
     }

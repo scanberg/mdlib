@@ -184,7 +184,7 @@ void          md_gl_post_destroy(md_gl_post_t* post);
 // Into the framebuffer bound, over the viewport, with writes to its colors on
 void md_gl_post_process(md_gl_post_t* post, const md_gl_post_input_t* input, const md_gl_post_settings_t* settings);
 
-// An image which was kept (RGB10_A2, of the size of the viewport) into the framebuffer bound, over the viewport: dithered to 8
+// An image which was kept (RGB10_A2, or RGBA16F with matte, of the size of the viewport) into the framebuffer bound, over the viewport: dithered to 8
 // bits, with the marks in this style (NULL for none). For showing it again while nothing in it has changed.
 // matte_background: NULL, or the background of an image made with `matte`, which is taken out of it: the target gets the colors of the
 // scene and how much it covers (alpha, not premultiplied).

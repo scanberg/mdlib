@@ -389,11 +389,11 @@ static void capture_stick(const capture_stick_t* s) {
         capture_sphere(pb, s->radius, cb);
         return;
     }
-    case CONE: {        // Roughly: as a row of spheres
+    case CONE: {        // Roughly: in steps
         const int n = 12;
-        for (int i = 0; i <= n; ++i) {
-            const float t = (float)i / (float)n;
-            capture_sphere(capture_along(pa, d, t), s->sub[0] + (s->sub[1] - s->sub[0]) * t, t < 0.5f ? ca : cb);
+        for (int i = 0; i < n; ++i) {
+            const float t = ((float)i + 0.5f) / (float)n, half = 0.5f / (float)n;
+            capture_capsule(capture_along(pa, d, t - half), capture_along(pa, d, t + half), s->sub[0] + (s->sub[1] - s->sub[0]) * t, t < 0.5f ? ca : cb, t < 0.5f ? ca : cb);
         }
         return;
     }
