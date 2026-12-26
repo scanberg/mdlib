@@ -3714,6 +3714,105 @@ UTEST(gto_iso_gpu_lib, fields_batch_like_alone) {
 }
 
 
+// Sets of orbitals, one and several, on a system of thousands of shells (copies of a molecule side by side, each with
+// some of its frontier orbitals): the shells ordered in space with their blocks passed over, the angular part as one
+// polynomial (md_gto_iso_gpu_switches_t.orbital_old off), against the evaluation before (on). As many vertices and
+// triangles, and at the vertices |f| the isovalue and the normal along -grad f by the CPU, in double.
+UTEST(gto_iso_gpu_lib, orbitals_of_many_shells) {
+    iso_gpu_t g;
+    if (!iso_gpu_init(&g)) { iso_gpu_free(&g); UTEST_SKIP(iso_gpu_no_device()); }
+    md_gto_iso_gpu_initialize(g.dev);
+    iso_dens_src_t s;
+    ASSERT_TRUE(iso_dens_src_load(&s, "mol.h5"));
+    const size_t lumo = vlx_test_lumo_idx(&s.t, MD_STR_LIT("orbital/alpha/occupation"));
+    enum { NX = 3, NY = 2, NZ = 2, COPIES = NX * NY * NZ, NF = 3 };
+    md_allocator_i* arena = md_vm_arena_create(MD_GIGABYTES(1));
+    const size_t na = s.num_atoms, nao = s.num_ao;
+    float* xyz = md_alloc(arena, sizeof(float) * 3 * na * COPIES);
+    md_gto_basis_t basis = s.basis;
+    basis.num_shells = s.basis.num_shells * COPIES;
+    basis.shells = md_alloc(arena, sizeof(md_gto_shell_t) * basis.num_shells);
+    double* C = md_alloc(arena, sizeof(double) * NF * nao * COPIES);
+    float lo[3] = {FLT_MAX, FLT_MAX, FLT_MAX}, hi[3] = {-FLT_MAX, -FLT_MAX, -FLT_MAX};
+    for (size_t i = 0; i < 3 * na; ++i) { lo[i % 3] = MD_MIN(lo[i % 3], s.xyz[i]); hi[i % 3] = MD_MAX(hi[i % 3], s.xyz[i]); }
+    for (int c = 0; c < COPIES; ++c) {
+        const int at[3] = { c % NX, (c / NX) % NY, c / (NX * NY) };
+        for (size_t i = 0; i < 3 * na; ++i) xyz[3 * na * c + i] = s.xyz[i] + (float)at[i % 3] * (hi[i % 3] - lo[i % 3] + 5.0f);
+        for (uint32_t k = 0; k < s.basis.num_shells; ++k) {
+            basis.shells[s.basis.num_shells * c + k] = s.basis.shells[k];
+            basis.shells[s.basis.num_shells * c + k].atom_idx += (uint32_t)(na * c);
+        }
+        for (int f = 0; f < NF; ++f) {
+            const double w = (c + f) % 3 == 0 ? 0.0 : (c & 1) ? -0.8 : 1.0;     // on some copies, not on others
+            for (size_t i = 0; i < nao; ++i) C[(size_t)f * nao * COPIES + nao * c + i] = w * s.C[(lumo - 2 + f) * nao + i];
+        }
+    }
+    md_gto_iso_field_t* fields[NF];
+    for (int f = 0; f < NF; ++f) {
+        fields[f] = md_gto_iso_field_create(&basis, xyz, 0, C + (size_t)f * nao * COPIES, md_get_heap_allocator());
+        ASSERT_TRUE(fields[f] != NULL);
+    }
+    printf("  %u shells, %zu AOs\n", basis.num_shells, nao * COPIES);
+
+    const double iso = 0.03, h = 0.35;
+    double* ao = md_alloc(arena, sizeof(double) * 4 * nao * COPIES);
+    double* aog = ao + nao * COPIES;
+    md_gto_iso_gpu_switches_t sw0;
+    md_gto_iso_gpu_switches(&sw0);
+    for (int nf = 1; nf <= NF; nf += NF - 1) {
+        uint32_t count[2][2] = {0};
+        for (int old = 0; old < 2; ++old) {
+            md_gto_iso_gpu_switches_t sw = sw0;
+            sw.orbital_old = old == 1;
+            md_gto_iso_gpu_switches_set(&sw);
+            md_gto_iso_gpu_set_t* set = md_gto_iso_gpu_set_create(g.s, &basis, xyz, 0, (const md_gto_iso_field_t* const*)fields, (uint32_t)nf, md_get_heap_allocator());
+            ASSERT_TRUE(set != NULL);
+            md_gto_iso_gpu_desc_t gd = {.cell_size = h, .project_iterations = 8, .relax_iterations = 3};
+            for (int f = 0; f < nf; ++f) gd.iso[f] = iso;
+            md_gto_iso_gpu_mesh_t gm;
+            ASSERT_TRUE(md_gto_iso_gpu_extract(g.s, set, &gd, &gm));
+            count[old][0] = gm.vertex_count;
+            count[old][1] = gm.index_count;
+            double worst = 0.0, angle = 0.0;
+            for (int f = 0; f < nf; ++f) {
+                md_gto_iso_mesh_t m;
+                ASSERT_TRUE(md_gto_iso_gpu_mesh_read(g.s, &gm, (uint32_t)f, &m, md_get_heap_allocator()));
+                ASSERT_GT(m.vertex_count, 1000u);
+                for (size_t v = 0; v < m.vertex_count; v += m.vertex_count / 300) {
+                    const double p[3] = { m.position[3 * v], m.position[3 * v + 1], m.position[3 * v + 2] };
+                    qm_test_ao_at(ao, aog, &basis, xyz, p);
+                    double u = 0.0, gr[3] = {0, 0, 0};
+                    for (size_t i = 0; i < nao * COPIES; ++i) {
+                        const double c = C[(size_t)f * nao * COPIES + i];
+                        u += c * ao[i];
+                        for (int k = 0; k < 3; ++k) gr[k] += c * aog[3 * i + k];
+                    }
+                    const double gl = sqrt(gr[0] * gr[0] + gr[1] * gr[1] + gr[2] * gr[2]);
+                    worst = MD_MAX(worst, fabs(fabs(u) - iso) / gl);
+                    const double sg = u > 0.0 ? -1.0 : 1.0;
+                    const double cs = sg * (gr[0] * m.normal[3 * v] + gr[1] * m.normal[3 * v + 1] + gr[2] * m.normal[3 * v + 2]) / gl;
+                    angle = MD_MAX(angle, acos(MD_MIN(1.0, MD_MAX(-1.0, cs))));
+                }
+                md_gto_iso_mesh_free(&m);
+            }
+            printf("  %d orbital%s, %s: %u vertices, %u triangles, %u open edges; the vertices within %.2e bohr of the surface, the normals within %.2e rad\n",
+                   nf, nf > 1 ? "s" : "", old ? "old" : "new", gm.vertex_count, gm.index_count / 3, gm.open_edges, worst, angle);
+            EXPECT_LT(worst, 1.2e-2 * h);     // converged within 1e-2 h (ISOG_NEWTON_TOL_EXP)
+            EXPECT_LT(angle, 6.0e-2);         // the normals are of the last evaluation, a step before the vertex's place
+            md_gto_iso_gpu_mesh_free(g.s, &gm);
+            md_gto_iso_gpu_set_destroy(g.s, set);
+        }
+        EXPECT_EQ(count[0][0], count[1][0]);
+        EXPECT_EQ(count[0][1], count[1][1]);
+    }
+    md_gto_iso_gpu_switches_set(&sw0);
+    for (int f = 0; f < NF; ++f) md_gto_iso_field_destroy(fields[f]);
+    md_vm_arena_destroy(arena);
+    iso_dens_src_free(&s);
+    md_gto_iso_gpu_shutdown();
+    iso_gpu_free(&g);
+}
+
 // A mesh's triangles by their corners' positions, each from its least corner (the winding kept), sorted:
 // the same for two meshes that differ only in the order of their vertices and triangles (the outputs'
 // order within a (field, sheet) range comes from atomics)

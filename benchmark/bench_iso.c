@@ -8,6 +8,13 @@
 //   elf       ELF of the same tiles (md_gto_iso_field_create_elf with tau NULL): a mesh at --elf-iso (no points: a
 //             composite's set is for extraction only)
 //   lol       LOL of the same tiles, at --lol-iso
+//   orbital   the highest occupied orbital at --orbital-iso, both signs (md_gto_iso_field_create)
+//   panels    the 16 orbitals about the gap, as viamd's Orbital Grid shows them: all in one set, and in a set each, one
+//             after the other
+//
+// The orbitals by the evaluation before too (md_gto_iso_gpu_switches_t.orbital_old), old and new in turn within each
+// repetition: the set's creation, the meshes' time, and of a second extraction with the stages timed the corners' and
+// the projection's; and whether the meshes have as many vertices and triangles.
 //
 // ELF and LOL run with every corner evaluated and with the corner model (md_gto_iso_gpu_switches_t.corner_model), the two
 // in turn within each repetition, from one set: the meshes' time, then the corners' and the whole extraction's with the
@@ -17,7 +24,8 @@
 // The extraction settings are viamd's (iso_meshes.cpp: 8 projection and 3 relaxation iterations, edges split where
 // the surface is 0.05 cells off, cells of --cell).
 //
-//   md_benchmark iso [--cell bohr] [--iso a,b] [--elf-iso v] [--lol-iso v] [--points n] [--only density,elf,lol] [file ...]
+//   md_benchmark iso [--cell bohr] [--iso a,b] [--elf-iso v] [--lol-iso v] [--orbital-iso v] [--points n]
+//                    [--only density,elf,lol,orbital,panels] [file ...]
 //
 // GTO_DMAT_INDEX=levels (or table) in the environment forces the tile pairs' index's format, which is otherwise a table
 // up to 65536 AOs and two levels past them: to time the two levels on a file small enough to compare.
@@ -41,7 +49,7 @@
 #define SPLIT_CELLS        0.05
 
 typedef struct opts_t {
-    double cell, iso[2], elf_iso, lol_iso;
+    double cell, iso[2], elf_iso, lol_iso, orbital_iso;
     size_t num_points;
 } opts_t;
 
@@ -163,10 +171,105 @@ static void run_composite(bench_t* b, const bench_qm_t* q, const md_gto_dmat_t* 
     md_gpu_stream_sync(st);
 }
 
+// num orbitals of rows in sets of per_set each, one set after the other: made, extracted, and extracted again with the
+// stages timed; as orbitals were evaluated before r65 and now, in turn
+static void run_orbitals(bench_t* b, const bench_qm_t* q, const double* rows, uint32_t num, uint32_t per_set, const opts_t* o, const char* label) {
+    enum { MAX = MD_GTO_ISO_GPU_MAX_FIELDS };
+    md_allocator_i* heap = md_get_heap_allocator();
+    md_gpu_stream_t st = b->gpu;
+    md_gto_iso_field_t* field[MAX] = {0};
+    bool ok = num <= MAX;
+    for (uint32_t k = 0; k < num && ok; ++k) {
+        field[k] = md_gto_iso_field_create(&q->basis, q->xyz, 0, rows + k * q->num_ao, heap);
+        ok = field[k] != NULL;
+    }
+    md_gto_iso_gpu_switches_t sw0;
+    md_gto_iso_gpu_switches(&sw0);
+    // [new, old]
+    bench_times_t t_set[2] = {0}, t_mesh[2] = {0}, t_corners[2] = {0}, t_project[2] = {0};
+    uint32_t nv[2] = {0}, nt[2] = {0};
+    for (int r = -1; r < b->reps && ok; ++r) {
+        for (int k = 0; k < 2 && ok; ++k) {
+            const int old = (k + (r & 1)) & 1;      // which goes first changes with the repetition
+            md_gto_iso_gpu_switches_t sw = sw0;
+            sw.orbital_old = old == 1;
+            md_gto_iso_gpu_switches_set(&sw);
+            double ms_set = 0.0, ms_mesh = 0.0, ms_corners = 0.0, ms_project = 0.0;
+            nv[old] = nt[old] = 0;
+            for (uint32_t f0 = 0; f0 < num && ok; f0 += per_set) {
+                const uint32_t nf = MD_MIN(per_set, num - f0);
+                md_tick_t t0 = md_tick_now();
+                md_gto_iso_gpu_set_t* set = md_gto_iso_gpu_set_create(st, &q->basis, q->xyz, 0, (const md_gto_iso_field_t* const*)field + f0, nf, heap);
+                md_gpu_stream_sync(st);
+                ms_set += bench_ms_since(t0);
+                ok = set != NULL;
+                for (int staged = 0; staged < 2 && ok; ++staged) {
+                    md_gto_iso_gpu_desc_t gd = { .cell_size = o->cell, .project_iterations = PROJECT_ITERATIONS, .relax_iterations = RELAX_ITERATIONS, .split_tol = SPLIT_CELLS * o->cell, .time_stages = staged == 1 };
+                    for (uint32_t f = 0; f < nf; ++f) gd.iso[f] = o->orbital_iso;
+                    md_gto_iso_gpu_mesh_t m;
+                    t0 = md_tick_now();
+                    ok = md_gto_iso_gpu_extract(st, set, &gd, &m);
+                    if (!ok) break;
+                    if (staged) {
+                        ms_corners += 1.0e3 * m.seconds[MD_GTO_ISO_GPU_STAGE_CORNERS];
+                        ms_project += 1.0e3 * m.seconds[MD_GTO_ISO_GPU_STAGE_PROJECT];
+                    } else {
+                        ms_mesh += bench_ms_since(t0);
+                        nv[old] += m.vertex_count;
+                        nt[old] += m.index_count / 3;
+                    }
+                    md_gto_iso_gpu_mesh_free(st, &m);
+                }
+                if (set) md_gto_iso_gpu_set_destroy(st, set);
+            }
+            if (r < 0 || !ok) continue;
+            bench_add(b, &t_set[old], ms_set);
+            bench_add(b, &t_mesh[old], ms_mesh);
+            bench_add(b, &t_corners[old], ms_corners);
+            bench_add(b, &t_project[old], ms_project);
+        }
+    }
+    md_gto_iso_gpu_switches_set(&sw0);
+    if (ok) {
+        for (int old = 1; old >= 0; --old) {
+            printf("  %-22s %s: set %7.2f / %7.2f ms | meshes %8.2f / %8.2f ms | stages timed: corners %7.2f / %7.2f, projection %7.2f / %7.2f ms | %u vertices, %u triangles\n",
+                   label, old ? "old" : "new", bench_best(&t_set[old]), bench_median(&t_set[old]), bench_best(&t_mesh[old]), bench_median(&t_mesh[old]),
+                   bench_best(&t_corners[old]), bench_median(&t_corners[old]), bench_best(&t_project[old]), bench_median(&t_project[old]), nv[old], nt[old]);
+        }
+        printf("  %-22s new / old: meshes %.2f, corners %.2f, projection %.2f | the meshes %s\n", "", bench_median(&t_mesh[0]) / bench_median(&t_mesh[1]),
+               bench_median(&t_corners[0]) / bench_median(&t_corners[1]), bench_median(&t_project[0]) / bench_median(&t_project[1]),
+               nv[0] == nv[1] && nt[0] == nt[1] ? "alike" : "differ in their counts");
+    } else {
+        bench_error(b, "%s: a field, a set or its meshes failed", label);
+    }
+    for (uint32_t k = 0; k < num && k < MAX; ++k) if (field[k]) md_gto_iso_field_destroy(field[k]);
+}
+
 static void run_file(bench_t* b, const bench_file_t* f, const opts_t* o) {
     bench_qm_t q;
     if (!bench_qm_load(b, &q, f)) return;
     md_gpu_stream_t st = b->gpu;
+    printf("%s: %zu atoms, %zu AOs, %zu orbitals\n", f->name, q.num_atoms, q.num_ao, q.num_occ);
+
+    double* rows = NULL;
+    if (bench_want(b, "orbital")) {
+        if (bench_qm_orbitals(&rows, &q, 0, 1)) run_orbitals(b, &q, rows, 1, 1, o, "orbital");
+        else bench_error(b, "orbital: the file has none");
+    }
+    if (bench_want(b, "panels")) {
+        const uint32_t num = (uint32_t)bench_qm_orbitals(&rows, &q, 7, MD_GTO_ISO_GPU_MAX_FIELDS);
+        if (num) {
+            run_orbitals(b, &q, rows, num, num, o, "panels, one set");
+            run_orbitals(b, &q, rows, num, 1, o, "panels, a set each");
+        } else {
+            bench_error(b, "panels: the file has no orbitals");
+        }
+    }
+    if (!bench_want(b, "density") && !bench_want(b, "elf") && !bench_want(b, "lol")) {
+        printf("\n");
+        bench_qm_free(&q);
+        return;
+    }
 
     // the tiles, on the host and uploaded, as viamd's density cache makes them
     md_tick_t t0 = md_tick_now();
@@ -187,7 +290,6 @@ static void run_file(bench_t* b, const bench_file_t* f, const opts_t* o) {
     md_gto_gpu_dmat_info_t ti;
     md_gto_gpu_dmat_info(&ti, up);
     const double nt = (double)((q.num_ao + 15) / 16);
-    printf("%s: %zu atoms, %zu AOs, %zu orbitals\n", f->name, q.num_atoms, q.num_ao, q.num_occ);
     printf("  tiles    %zu of %zu tile pairs: %.1f MB; their index %.2f MB, %s (a table of every pair: %.1f MB); device %.1f MB in all | built on the host in %.0f ms, uploaded in %.0f ms\n",
            ti.num_tiles, ti.num_tiles_total, 1024.0 * (double)ti.num_tiles / 1.0e6, (double)ti.index_bytes / 1.0e6,
            ti.index_format == 0 ? "a table" : "two levels", 4.0 * nt * nt / 1.0e6, (double)ti.bytes / 1.0e6, t_host, t_up);
@@ -231,6 +333,7 @@ void bench_iso(bench_t* b) {
     const int num_iso = bench_opt_list(b, "--iso", o.iso, 2, 2, "the density's two isovalues");
     o.elf_iso = bench_opt_f64 (b, "--elf-iso", 0.8,          "ELF's isovalue");
     o.lol_iso = bench_opt_f64 (b, "--lol-iso", 0.5,          "LOL's isovalue");
+    o.orbital_iso = bench_opt_f64(b, "--orbital-iso", 0.05,  "the orbitals'");
     const int num_points = bench_opt_int(b, "--points", 262144, "evaluated, uniform over the atoms' box and 3 bohr");
     o.num_points = (size_t)MD_MAX(num_points, 1);
     if (num_iso != 2) bench_error(b, "--iso: two values");

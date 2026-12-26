@@ -37,6 +37,7 @@
 #include <core/md_array.h>
 #include <core/md_log.h>
 #include <core/md_os.h>
+#include <core/md_sort.h>
 
 #include <float.h>
 #include <math.h>

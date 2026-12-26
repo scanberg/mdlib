@@ -921,16 +921,18 @@ if (MD_ENABLE_GPU)
     NAMESPACE md_shader
     SOURCE    ${CMAKE_CURRENT_SOURCE_DIR}/src/shaders/iso/gto_iso_gpu.slang
     ENTRIES   iso_grid iso_scan iso_octree iso_octree_small iso_octree_dform iso_octree_emit iso_brick_slots iso_hash
-              iso_points iso_corners_fill iso_corners_list_f1v4
+              iso_points iso_corners_fill iso_corners_list_f1v4 iso_corners_list_f1v4_old
               iso_gcorners_f16 iso_gcorners_f32 iso_gcorners_f64 iso_geval_f16 iso_geval_f32 iso_geval_f64
               iso_gcorners_w128 iso_gcorners_w192 iso_gcorners_y256 iso_geval_w128 iso_geval_w192 iso_geval_y256
               iso_dcorners iso_deval
               iso_flood_seed iso_flood_face iso_flood_finish iso_flood_atoms
-              iso_cells iso_quads iso_relax iso_newton iso_eval_orbital iso_project_list_f1 iso_split_edges iso_split_vertices
+              iso_cells iso_quads iso_relax iso_newton iso_eval_orbital iso_eval_orbital_old
+              iso_project_list_f1 iso_project_list_f1_old iso_split_edges iso_split_vertices
               iso_bucket_count iso_bucket_scan iso_bucket_vertices iso_bucket_triangles
               iso_dmat_rows iso_points_load iso_points_store
               iso_comp_corners iso_comp_vertices iso_dloc_corners iso_dloc_vertices iso_comp_model
     DEPENDS   ${CMAKE_CURRENT_SOURCE_DIR}/src/shaders/gto/gto_gemm_core.slang
+              ${CMAKE_CURRENT_SOURCE_DIR}/src/shaders/gto/gto_shell_poly.slang
   )
   # md_point_cloud_gpu: point clouds deposited into a field, a channel each, smoothed by each group's sigma
   # (md_point_cloud_gpu.h)
