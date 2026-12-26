@@ -1403,7 +1403,7 @@ static int isog_wide_corners(const md_gto_iso_gpu_set_t* set, uint32_t nf) {
 
 static uint32_t isog_corner_cols(const md_gto_iso_gpu_set_t* set, uint32_t F, bool cdform) {
     const uint32_t nfn = set->num_fn;
-    if (cdform || (nfn == 1 && F == 1)) return 64u;
+    if (cdform || (set->orbitals_only && nfn == 1 && F == 1)) return 64u;
     const int kw = isog_wide_corners(set, nfn);
     const int k = kw >= 0 ? kw : isog_tiled_corners(nfn);
     const uint32_t fc = k == ISOG_K_GCORN_F16 ? 16u : k == ISOG_K_GCORN_F32 ? 32u : k == ISOG_K_GCORN_W128 ? 128u
@@ -2186,10 +2186,10 @@ static void isog_job_step(md_gto_iso_gpu_job_t* j) {
             ap.mode = (ap.mode & ~2u) | 4u;
             MD_GPU_LAUNCH(s, isog_k[ISOG_K_POINTS], isog_groups(nb), ap);
             isog_mark(s, "corners: point list", nb, 0);
-            // one function: four points per thread (iso_corners_list_f1v4); densities as matrices: iso_dcorners,
+            // one orbital: four points per thread (iso_corners_list_f1v4); densities as matrices: iso_dcorners,
             // 128 points per group; canonical sets of more than 64 functions: the wide GEMM, 64 points per group;
             // else the tiled GEMM, 128 points per group (iso_gcorners_f*)
-            const bool one = nfn == 1 && F == 1;
+            const bool one = set->orbitals_only && nfn == 1 && F == 1;     // not one density of one orbital, which is squared
             const int kw = isog_wide_corners(set, nfn);
             const bool wide = !one && !cdform && kw >= 0;
             const bool gemm = !one;

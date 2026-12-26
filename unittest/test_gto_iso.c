@@ -3832,6 +3832,49 @@ UTEST(gto_iso_gpu_lib, orbitals_of_many_shells) {
     iso_gpu_free(&g);
 }
 
+// The density of one orbital, w phi^2 (H2, or He), alone in its set: one function, but squared, so not an orbital's kernels.
+// A closed surface of the CPU's Euler characteristic, enclosing the volume the CPU's does.
+UTEST(gto_iso_gpu_lib, density_of_one_orbital) {
+    iso_gpu_t g;
+    if (!iso_gpu_init(&g)) { iso_gpu_free(&g); UTEST_SKIP(iso_gpu_no_device()); }
+    md_gto_iso_gpu_initialize(g.dev);
+    iso_dens_src_t s;
+    ASSERT_TRUE(iso_dens_src_load(&s, "h2o.h5"));
+    const double w = 2.0, iso = 0.02, h = 0.2;
+    md_gto_iso_field_t* field = md_gto_iso_field_create_products(&s.basis, s.xyz, 0, s.C + 3 * s.num_ao, NULL, &w, 1, md_get_heap_allocator());
+    ASSERT_TRUE(field != NULL);
+
+    md_gto_iso_cache_t* cache = md_gto_iso_cache_create(field, &(md_gto_iso_cache_desc_t){.cell_size = h, .iso_min = iso}, md_get_heap_allocator());
+    ASSERT_TRUE(cache != NULL);
+    md_gto_iso_mesh_t cm, m;
+    ASSERT_TRUE(md_gto_iso_mesh_extract(&cm, cache, &(md_gto_iso_mesh_desc_t){.iso = iso, .project_iterations = 8, .relax_iterations = 3}, md_get_heap_allocator()));
+
+    md_gto_iso_gpu_set_t* set = md_gto_iso_gpu_set_create(g.s, &s.basis, s.xyz, 0, (const md_gto_iso_field_t* const*)&field, 1, md_get_heap_allocator());
+    ASSERT_TRUE(set != NULL);
+    md_gto_iso_gpu_desc_t gd = {.cell_size = h, .project_iterations = 8, .relax_iterations = 3};
+    gd.iso[0] = iso;
+    md_gto_iso_gpu_mesh_t gm;
+    ASSERT_TRUE(md_gto_iso_gpu_extract(g.s, set, &gd, &gm));
+    ASSERT_TRUE(md_gto_iso_gpu_mesh_read(g.s, &gm, 0, &m, md_get_heap_allocator()));
+
+    printf("  CPU: %u vertices, %u triangles, enclosing %.4f bohr^3; GPU: %u, %u, %u open edges, %.4f\n",
+           cm.vertex_count, cm.index_count / 3, iso_mesh_volume(&cm), m.vertex_count, m.index_count / 3, gm.open_edges, iso_mesh_volume(&m));
+    EXPECT_GT(m.vertex_count, 500u);
+    EXPECT_EQ(gm.open_edges, 0u);
+    EXPECT_EQ((int)m.vertex_count - (int)(m.index_count / 6), (int)cm.vertex_count - (int)(cm.index_count / 6));
+    EXPECT_NEAR(iso_mesh_volume(&m) / iso_mesh_volume(&cm), 1.0, 5.0e-3);
+
+    md_gto_iso_mesh_free(&m);
+    md_gto_iso_mesh_free(&cm);
+    md_gto_iso_gpu_mesh_free(g.s, &gm);
+    md_gto_iso_gpu_set_destroy(g.s, set);
+    md_gto_iso_cache_destroy(cache);
+    md_gto_iso_field_destroy(field);
+    iso_dens_src_free(&s);
+    md_gto_iso_gpu_shutdown();
+    iso_gpu_free(&g);
+}
+
 // A mesh's triangles by their corners' positions, each from its least corner (the winding kept), sorted:
 // the same for two meshes that differ only in the order of their vertices and triangles (the outputs'
 // order within a (field, sheet) range comes from atomics)
