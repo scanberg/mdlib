@@ -639,7 +639,6 @@ elseif (COMPILER_TYPE STREQUAL "GCC")
         "-static-libstdc++")
     endif()
     find_package(Threads REQUIRED)
-    list(APPEND MD_DEFINES "${_GNU_SOURCE}")
     list(APPEND MD_LIBS
         "m"
         "Threads::Threads")
@@ -678,10 +677,16 @@ elseif ((COMPILER_TYPE STREQUAL "MSVC"))
       
     list(APPEND MD_DEFINES "_CRT_SECURE_NO_WARNINGS")
     
-    list(APPEND MD_FLAGS_DEB "/Ob1" "/ZI")
-    list(APPEND MD_FLAGS_REL "/GS-" "/GL")
+    list(APPEND MD_FLAGS_DEB "/Ob1")
+    # Edit and Continue, unless the format of the debug information is chosen from the outside, as vcpkg does: /ZI would
+    # override it, and move the debug information of the library to a PDB which is not installed with it
+    if (NOT DEFINED CMAKE_MSVC_DEBUG_INFORMATION_FORMAT)
+        list(APPEND MD_FLAGS_DEB "/ZI")
+    endif()
+    # Not /GL: link time code generation is for the application to choose (INTERPROCEDURAL_OPTIMIZATION in CMake), not for
+    # a library to impose on what links it
+    list(APPEND MD_FLAGS_REL "/GS-")
     list(APPEND MD_LINK_FLAGS_DEB "/INCREMENTAL")
-    list(APPEND MD_LINK_FLAGS_REL "/LTCG")
     list(APPEND PROJ_FILES "mdlib.natvis")
 
     if (MD_LINK_STDLIB_STATIC)
