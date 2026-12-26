@@ -3904,6 +3904,129 @@ static iso_tri9_t* iso_canon_tris(const float* pos4, const uint32_t* idx, uint32
     return t;
 }
 
+// The kernels a set uses are made with it (isog_set_kernels), on the thread which makes it: a mesh of it, or its values at
+// points, then wait for no compiler, wherever they are asked for. For every kind of set, from none made; and the kernels of
+// other kinds are left alone.
+UTEST(gto_iso_gpu_lib, kernels_made_with_the_set) {
+    iso_gpu_t g;
+    if (!iso_gpu_init(&g)) { iso_gpu_free(&g); UTEST_SKIP(iso_gpu_no_device()); }
+    md_allocator_i* heap = md_get_heap_allocator();
+    iso_lol_src_t l;        // LOL and ELF from their products, and the basis and orbitals they are of
+    ASSERT_TRUE(iso_lol_src_load_ex(&l, "h2o.h5", 1e-6, false));
+    const iso_dens_src_t* s = &l.s;
+    iso_dens_prod_t p;
+    iso_dens_products(&p, s, ISO_D_SCF);
+    enum { MANY = 24 };     // copies of the density's orbitals: more than 64 functions, for the wide GEMM
+    const size_t nao = s->num_ao;
+    double* rows = (double*)malloc(sizeof(double) * MANY * s->num_mo * nao);
+    double* w    = (double*)malloc(sizeof(double) * MANY * s->num_mo);
+    size_t  num  = 0;
+    for (int k = 0; k < MANY; ++k) for (size_t m = 0; m < s->num_mo; ++m) if (s->occ[m] > 0.0) {
+        memcpy(rows + num * nao, s->C + m * nao, sizeof(double) * nao);
+        w[num++] = s->occ[m] / MANY;
+    }
+    ASSERT_GT(num, (size_t)64);
+    // the density as its tiles, and LOL and ELF of them
+    double *rr = NULL, *rw = NULL;
+    size_t rna = 0;
+    const size_t rn = md_qm_density_orbitals(&rr, &rw, &rna, &s->t.sys, MD_STR_LIT("orbital/total/density"), heap);
+    ASSERT_TRUE(rn > 0);
+    md_gto_dmat_t tiles;
+    ASSERT_TRUE(md_gto_dmat_init(&tiles, &(md_gto_dmat_desc_t){ .basis = &s->basis, .atom_xyz = s->xyz, .cutoff = 1.0e-6, .margin = 1.0 }, heap));
+    ASSERT_TRUE(md_gto_dmat_build(&tiles, rr, rna, 1, rw, rn, NULL));
+    md_gto_gpu_dmat_t up = md_gto_gpu_dmat_upload(g.s, &tiles);
+    ASSERT_TRUE(up != NULL);
+    md_gto_iso_field_t* of_tiles[3];
+    for (int k = 0; k < 3; ++k) {
+        of_tiles[k] = md_gto_iso_field_create_dmat(&s->basis, s->xyz, 0, &tiles, true, heap);
+        ASSERT_TRUE(of_tiles[k] != NULL);
+        md_gto_iso_field_set_gpu_dmat(of_tiles[k], up);
+    }
+    md_gto_iso_field_set_maxima_at_atoms(of_tiles[0], true);
+    of_tiles[1] = md_gto_iso_field_create_lol(of_tiles[1], NULL, NULL, NULL, 1e-6, heap);
+    of_tiles[2] = md_gto_iso_field_create_elf(of_tiles[2], NULL, NULL, NULL, 1e-6, MD_QM_ELF_D_MIN, heap);
+    ASSERT_TRUE(of_tiles[1] && of_tiles[2]);
+
+    md_gto_iso_field_t* orbital[2] = {
+        md_gto_iso_field_create(&s->basis, s->xyz, 0, s->C + 3 * nao, heap),
+        md_gto_iso_field_create(&s->basis, s->xyz, 0, s->C + 4 * nao, heap),
+    };
+    md_gto_iso_field_t* one  = md_gto_iso_field_create_products(&s->basis, s->xyz, 0, s->C + 3 * nao, NULL, w, 1, heap);
+    md_gto_iso_field_t* few  = iso_dens_field(s, &p);
+    md_gto_iso_field_t* seed = iso_dens_field(s, &p);
+    md_gto_iso_field_t* wide = md_gto_iso_field_create_products(&s->basis, s->xyz, 0, rows, NULL, w, num, heap);
+    ASSERT_TRUE(orbital[0] && orbital[1] && one && few && seed && wide);
+    md_gto_iso_field_set_maxima_at_atoms(seed, true);
+
+    const struct { const char* what; const md_gto_iso_field_t* f[2]; double iso; bool dform, model, points; } cases[] = {
+        {"an orbital",                       {orbital[0]},             0.05, false, false, true},
+        {"two orbitals",                     {orbital[0], orbital[1]}, 0.05, false, false, true},
+        {"a density of one orbital",         {one},                    0.01, false, false, true},
+        {"a density",                        {few},                    0.02, false, false, true},
+        {"a density, flooded",               {seed},                   0.02, false, false, true},
+        {"a density of many functions",      {wide},                   0.02, false, false, true},
+        {"a density, D form",                {few},                    0.02, true,  false, true},
+        {"a density and an orbital",         {few, orbital[0]},        0.05, false, false, true},
+        {"a density of tiles",               {of_tiles[0]},            0.02, false, false, true},
+        {"LOL",                              {l.lol},                  0.6,  false, false, false},
+        {"ELF",                              {l.elf},                  0.8,  false, false, false},
+        {"LOL of tiles",                     {of_tiles[1]},            0.6,  false, false, false},
+        {"ELF of tiles",                     {of_tiles[2]},            0.8,  false, false, false},
+        {"ELF of tiles, the corner model",   {of_tiles[2]},            0.8,  false, true,  false},
+    };
+    md_gto_iso_gpu_switches_t sw0;
+    md_gto_iso_gpu_switches(&sw0);
+    uint64_t every = ~0ull, any = 0;
+    for (int ci = 0; ci < (int)(sizeof(cases) / sizeof(cases[0])); ++ci) {
+        const uint32_t nf = cases[ci].f[1] ? 2u : 1u;
+        md_gto_iso_gpu_initialize(g.dev);
+        md_gto_iso_gpu_switches_t sw = sw0;
+        sw.dform = cases[ci].dform;
+        sw.corner_model = cases[ci].model;
+        md_gto_iso_gpu_switches_set(&sw);
+        const md_tick_t t0 = md_tick_now();
+        md_gto_iso_gpu_set_t* set = md_gto_iso_gpu_set_create(g.s, &s->basis, s->xyz, 0, cases[ci].f, nf, heap);
+        ASSERT_TRUE(set != NULL);
+        const uint64_t made = isog_ktried;
+        printf("  %-32s %2u of %d kernels, the set in %.0f ms\n", cases[ci].what, md_popcnt64(made), (int)ISOG_K_COUNT, 1.0e3 * md_tick_to_seconds(md_tick_now() - t0));
+        md_gto_iso_gpu_desc_t gd = {.cell_size = 0.25, .project_iterations = 8, .relax_iterations = 3, .split_tol = 0.05 * 0.25};
+        for (uint32_t k = 0; k < nf; ++k) gd.iso[k] = cases[ci].iso;
+        md_gto_iso_gpu_mesh_t gm;
+        EXPECT_TRUE(md_gto_iso_gpu_extract(g.s, set, &gd, &gm));
+        EXPECT_GT(gm.vertex_count, 100u);
+        md_gto_iso_gpu_mesh_free(g.s, &gm);
+        if (cases[ci].points) {
+            const uint32_t which[2] = {0, 1};
+            float val[2] = {0};
+            EXPECT_TRUE(md_gto_iso_gpu_evaluate(g.s, set, which, nf, s->xyz, 0, 1, val, NULL));
+        }
+        EXPECT_EQ(isog_ktried, made);
+        for (uint64_t m = isog_ktried & ~made; m; m &= m - 1) printf("    made afterwards: %s\n", isog_kdesc[md_popcnt64((m & (0 - m)) - 1)]().label);
+        every &= made;
+        any |= made;
+        md_gto_iso_gpu_set_destroy(g.s, set);
+        md_gto_iso_gpu_switches_set(&sw0);
+        md_gto_iso_gpu_shutdown();
+    }
+    EXPECT_LT(md_popcnt64(every), md_popcnt64(any));
+
+    for (int k = 0; k < 2; ++k) md_gto_iso_field_destroy(orbital[k]);
+    for (int k = 0; k < 3; ++k) md_gto_iso_field_destroy(of_tiles[k]);
+    md_gto_iso_field_destroy(one);
+    md_gto_iso_field_destroy(few);
+    md_gto_iso_field_destroy(seed);
+    md_gto_iso_field_destroy(wide);
+    md_gto_gpu_dmat_destroy(g.s, up);
+    md_gpu_stream_sync(g.s);
+    md_gto_dmat_free(&tiles);
+    md_free(heap, rr, sizeof(double) * rn * rna);
+    md_free(heap, rw, sizeof(double) * rn);
+    free(rows); free(w);
+    iso_dens_prod_free(&p);
+    iso_lol_src_free(&l);
+    iso_gpu_free(&g);
+}
+
 // The extraction as a job (md_gto_iso_gpu_job_*): polled without waiting, with other work on the stream
 // between the polls (a temp scope, a fill), it gives the mesh md_gto_iso_gpu_extract gives, to the bit;
 // its host copy (desc.read_back) is that mesh; a job ended before it is done keeps no device memory.
@@ -5288,7 +5411,7 @@ UTEST(gto_iso_gpu_lib, evaluate_matches_cpu) {
                     const md_gto_iso_field_t* f = fl[which[k]];
                     const iso_ev_err_t e = iso_ev_compare(f, pts, 0, N, val + (size_t)k * N, grad + 3 * (size_t)k * N, 3);
                     printf("  %-9s %-18s %-24s field %d: max |f| %.2e, |df| %.1e (%.1e rel), max |grad| %.2e, |dgrad| %.1e (%.1e rel) | %.3f s\n",
-                           files[fi], c->name, isog_kname[vk.k] ? isog_kname[vk.k] : "?", k, e.fmax, e.val, e.val / e.fmax, e.gmax, e.grad, e.grad / e.gmax, secs);
+                           files[fi], c->name, isog_kdesc[vk.k]().label, k, e.fmax, e.val, e.val / e.fmax, e.gmax, e.grad, e.grad / e.gmax, secs);
                     // float, and the AOs below the evaluation cutoff (1e-6) left out: relative and absolute parts
                     EXPECT_LT(e.val, 1.0e-5 * e.fmax + 1.0e-5);
                     EXPECT_LT(e.grad, 1.0e-5 * e.gmax + 1.0e-5);

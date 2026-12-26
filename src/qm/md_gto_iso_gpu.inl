@@ -19,7 +19,7 @@
 // The D form's local lists keep a shell's index in 18 bits (gto_iso_gpu.slang, D_SHB)
 #define ISOG_DFORM_MAX_SHELLS ((1u << 18) - 1u)
 
-#define ISOG_REVISION "r65 (orbitals: a shell's angular part one polynomial, the shells along a curve through space, blocks of them passed over by their boxes, one orbital's coefficients together; r64: edges split where the surface strays from them: iso_split_edges, iso_split_vertices, desc.split_tol; the buckets count triangles; r63: LOL and ELF of tiles: the corners decided by a model of the AOs, as a switch, off: iso_comp_model, GTO_ISO_CORNER_MODEL; r62: the tile pairs' index a table of every pair up to 65536 AOs (r58's), two levels past them: dm_fmt; r61's staging cache gone (no gain); r60: LOL and ELF of tiles under Windows' watchdog: their vertex projection in chunks of 8192 vertices every iteration, their corners in 8 times the chunks; r59: the tile pairs' index in two levels, gto_dmat_entry: linear in the tiles kept, not nt^2; iso_dmat_rows by the index's blocks; r58: the D form's matrices read where they are: given tiles and the given pattern not copied, per-matrix tile addresses in a table on the device; r57: the D form to 262143 shells: d_ent's shell in 18 bits, its local AO in 14; the per-item kernels past 4194240 items (vertices, quads, points): rows over y; r56: LOL and ELF of tiles in the D form: iso_dloc_corners, iso_dloc_vertices; r55: the D form past 65535 AOs; r54: densities given as their tiles alone, md_gto_iso_field_create_dmat: the D form only, from their tiles on the device; r53: the D form one kernel pair: eight waves, the lookups staged (r51's 3); r52: the octree D form's row AO clamped; r50: no factorization slack, densities as products only; r49: a density's tiles given with its field: read where they are as the set's only matrix, else copied; r47: the D form in tiles only)"
+#define ISOG_REVISION "r66 (the kernels made with the sets that use them, not all with the first; one density of one orbital by the GEMM; r65: orbitals: a shell's angular part one polynomial, the shells along a curve through space, blocks of them passed over by their boxes, one orbital's coefficients together; r64: edges split where the surface strays from them: iso_split_edges, iso_split_vertices, desc.split_tol; the buckets count triangles; r63: LOL and ELF of tiles: the corners decided by a model of the AOs, as a switch, off: iso_comp_model, GTO_ISO_CORNER_MODEL; r62: the tile pairs' index a table of every pair up to 65536 AOs (r58's), two levels past them: dm_fmt; r61's staging cache gone (no gain); r60: LOL and ELF of tiles under Windows' watchdog: their vertex projection in chunks of 8192 vertices every iteration, their corners in 8 times the chunks; r59: the tile pairs' index in two levels, gto_dmat_entry: linear in the tiles kept, not nt^2; iso_dmat_rows by the index's blocks; r58: the D form's matrices read where they are: given tiles and the given pattern not copied, per-matrix tile addresses in a table on the device; r57: the D form to 262143 shells: d_ent's shell in 18 bits, its local AO in 14; the per-item kernels past 4194240 items (vertices, quads, points): rows over y; r56: LOL and ELF of tiles in the D form: iso_dloc_corners, iso_dloc_vertices; r55: the D form past 65535 AOs; r54: densities given as their tiles alone, md_gto_iso_field_create_dmat: the D form only, from their tiles on the device; r53: the D form one kernel pair: eight waves, the lookups staged (r51's 3); r52: the octree D form's row AO clamped; r50: no factorization slack, densities as products only; r49: a density's tiles given with its field: read where they are as the set's only matrix, else copied; r47: the D form in tiles only)"
 
 typedef struct isog_shell_t {        // mirrors IsoShell
     md_gpu_float4 c;
@@ -93,15 +93,65 @@ enum {
     ISOG_K_COUNT
 };
 
-static md_gpu_kernel_t isog_k[ISOG_K_COUNT];
-static const char*     isog_kname[ISOG_K_COUNT];   // their labels
+static md_gpu_kernel_desc_t (*const isog_kdesc[ISOG_K_COUNT])(void) = {
+    [ISOG_K_GRID]         = md_shader_gto_iso_gpu_iso_grid_kernel,
+    [ISOG_K_SCAN]         = md_shader_gto_iso_gpu_iso_scan_kernel,
+    [ISOG_K_OCTREE]       = md_shader_gto_iso_gpu_iso_octree_kernel,
+    [ISOG_K_OCTREE_SMALL] = md_shader_gto_iso_gpu_iso_octree_small_kernel,
+    [ISOG_K_ODFORM]       = md_shader_gto_iso_gpu_iso_octree_dform_kernel,
+    [ISOG_K_OEMIT]        = md_shader_gto_iso_gpu_iso_octree_emit_kernel,
+    [ISOG_K_BSLOTS]       = md_shader_gto_iso_gpu_iso_brick_slots_kernel,
+    [ISOG_K_HASH]         = md_shader_gto_iso_gpu_iso_hash_kernel,
+    [ISOG_K_POINTS]       = md_shader_gto_iso_gpu_iso_points_kernel,
+    [ISOG_K_CORNERS_FILL] = md_shader_gto_iso_gpu_iso_corners_fill_kernel,
+    [ISOG_K_CLIST_F1V4]   = md_shader_gto_iso_gpu_iso_corners_list_f1v4_kernel,
+    [ISOG_K_GCORN_F16]    = md_shader_gto_iso_gpu_iso_gcorners_f16_kernel,
+    [ISOG_K_GCORN_F32]    = md_shader_gto_iso_gpu_iso_gcorners_f32_kernel,
+    [ISOG_K_GCORN_F64]    = md_shader_gto_iso_gpu_iso_gcorners_f64_kernel,
+    [ISOG_K_GEVAL_F16]    = md_shader_gto_iso_gpu_iso_geval_f16_kernel,
+    [ISOG_K_GEVAL_F32]    = md_shader_gto_iso_gpu_iso_geval_f32_kernel,
+    [ISOG_K_GEVAL_F64]    = md_shader_gto_iso_gpu_iso_geval_f64_kernel,
+    [ISOG_K_GCORN_W128]   = md_shader_gto_iso_gpu_iso_gcorners_w128_kernel,
+    [ISOG_K_GCORN_W192]   = md_shader_gto_iso_gpu_iso_gcorners_w192_kernel,
+    [ISOG_K_GCORN_Y256]   = md_shader_gto_iso_gpu_iso_gcorners_y256_kernel,
+    [ISOG_K_GEVAL_W128]   = md_shader_gto_iso_gpu_iso_geval_w128_kernel,
+    [ISOG_K_GEVAL_W192]   = md_shader_gto_iso_gpu_iso_geval_w192_kernel,
+    [ISOG_K_GEVAL_Y256]   = md_shader_gto_iso_gpu_iso_geval_y256_kernel,
+    [ISOG_K_DCORN]        = md_shader_gto_iso_gpu_iso_dcorners_kernel,
+    [ISOG_K_DEVAL]        = md_shader_gto_iso_gpu_iso_deval_kernel,
+    [ISOG_K_FSEED]        = md_shader_gto_iso_gpu_iso_flood_seed_kernel,
+    [ISOG_K_FFACE]        = md_shader_gto_iso_gpu_iso_flood_face_kernel,
+    [ISOG_K_FFINISH]      = md_shader_gto_iso_gpu_iso_flood_finish_kernel,
+    [ISOG_K_FATOMS]       = md_shader_gto_iso_gpu_iso_flood_atoms_kernel,
+    [ISOG_K_CELLS]        = md_shader_gto_iso_gpu_iso_cells_kernel,
+    [ISOG_K_QUADS]        = md_shader_gto_iso_gpu_iso_quads_kernel,
+    [ISOG_K_RELAX]        = md_shader_gto_iso_gpu_iso_relax_kernel,
+    [ISOG_K_NEWTON]       = md_shader_gto_iso_gpu_iso_newton_kernel,
+    [ISOG_K_EVAL1]        = md_shader_gto_iso_gpu_iso_eval_orbital_kernel,
+    [ISOG_K_PROJ1]        = md_shader_gto_iso_gpu_iso_project_list_f1_kernel,
+    [ISOG_K_SEDGES]       = md_shader_gto_iso_gpu_iso_split_edges_kernel,
+    [ISOG_K_SVERTS]       = md_shader_gto_iso_gpu_iso_split_vertices_kernel,
+    [ISOG_K_BCOUNT]       = md_shader_gto_iso_gpu_iso_bucket_count_kernel,
+    [ISOG_K_BSCAN]        = md_shader_gto_iso_gpu_iso_bucket_scan_kernel,
+    [ISOG_K_BVERTS]       = md_shader_gto_iso_gpu_iso_bucket_vertices_kernel,
+    [ISOG_K_BTRIS]        = md_shader_gto_iso_gpu_iso_bucket_triangles_kernel,
+    [ISOG_K_DROWS]        = md_shader_gto_iso_gpu_iso_dmat_rows_kernel,
+    [ISOG_K_PLOAD]        = md_shader_gto_iso_gpu_iso_points_load_kernel,
+    [ISOG_K_PSTORE]       = md_shader_gto_iso_gpu_iso_points_store_kernel,
+    [ISOG_K_COMP_CORNERS] = md_shader_gto_iso_gpu_iso_comp_corners_kernel,
+    [ISOG_K_COMP_VERTS]   = md_shader_gto_iso_gpu_iso_comp_vertices_kernel,
+    [ISOG_K_DLOC_CORN]    = md_shader_gto_iso_gpu_iso_dloc_corners_kernel,
+    [ISOG_K_DLOC_VERT]    = md_shader_gto_iso_gpu_iso_dloc_vertices_kernel,
+    [ISOG_K_COMP_MODEL]   = md_shader_gto_iso_gpu_iso_comp_model_kernel,
+};
 
-static md_gpu_device_t isog_device;
-static bool             isog_failed;
-// Held while the kernels are made: a set is made on whatever thread its caller likes (md_gto_iso_gpu_set_create
-// makes them, so that the first extraction's thread need not), and two may be made at once
-static md_mutex_t       isog_kernel_mutex;
-static bool             isog_kernel_mutex_ok;
+static md_gpu_device_t   isog_device;
+static md_gpu_kernel_t   isog_k[ISOG_K_COUNT];      // read by isog_kernel
+static volatile uint64_t isog_ktried;               // a bit per kernel made, or found that the device cannot make
+MD_STATIC_ASSERT(ISOG_K_COUNT <= 64, "a bit per kernel");
+// Held while a kernel is made: sets are made on whatever threads their callers like, two at once too
+static md_mutex_t        isog_kernel_mutex;
+static bool              isog_kernel_mutex_ok;
 
 // The choices, from the measurements of branch gto-iso-gpu-opt (r1 to r31; the reports in its
 // history), fixed where one form won everywhere it was measured:
@@ -166,10 +216,9 @@ static uint32_t isog_fn_cap = ISOG_FN_CAP;
 // sized for it (isog_job_step: level_step[10], cn[12]). At 0.12 bohr, 491 bohr a side.
 #define ISOG_MAX_BRICK_LEVEL 10
 
-// The kernels are made on first use, so initializing costs nothing until a set is made
+// The kernels are made with the sets that use them, so initializing costs nothing
 void md_gto_iso_gpu_initialize(md_gpu_device_t device) {
     isog_device = device;
-    isog_failed = false;
     if (!isog_kernel_mutex_ok) isog_kernel_mutex_ok = md_mutex_init(&isog_kernel_mutex);
     const char* e = getenv("GTO_ISO_EVAL_EPS");
     if (e && e[0]) isog_eval_eps_exp = atoi(e);
@@ -192,102 +241,34 @@ void md_gto_iso_gpu_initialize(md_gpu_device_t device) {
     if (e && atoi(e) > 0 && (uint32_t)atoi(e) < isog_fn_cap) isog_fn_cap = (uint32_t)atoi(e);
 }
 
-// Every kernel is made at once. One a device cannot make (more groupshared memory than it allows, say)
-// fails the extraction only where it is chosen (the wide GEMM falls back to tiles of 64); the kernels
-// every extraction needs fail it always.
-static bool isog_ready;
-
-static bool isog_kernel_core(int i) {
-    return i == ISOG_K_GRID || i == ISOG_K_SCAN || i == ISOG_K_OEMIT || i == ISOG_K_BSLOTS || i == ISOG_K_HASH ||
-           i == ISOG_K_POINTS || i == ISOG_K_CORNERS_FILL || i == ISOG_K_CELLS || i == ISOG_K_QUADS || i == ISOG_K_RELAX ||
-           i == ISOG_K_NEWTON || i == ISOG_K_SEDGES || i == ISOG_K_SVERTS || i == ISOG_K_BCOUNT || i == ISOG_K_BSCAN ||
-           i == ISOG_K_BVERTS || i == ISOG_K_BTRIS;
+// Kernel k, made when it is first asked for; NULL when this device cannot make it (more groupshared memory than it allows,
+// say), logged once. A driver which has not compiled them before takes seconds (7 to 11 for all of them on a GTX 1060), so a
+// set's are made with the set, on its thread (isog_set_kernels), not by the first launch. Without the lock where it is made
+// already: another thread making kernels does not hold up a launch.
+static md_gpu_kernel_t isog_kernel(int k) {
+    const uint64_t bit = 1ull << k;
+    if (!(md_atomic_load64(&isog_ktried) & bit) && isog_device) {
+        if (isog_kernel_mutex_ok) md_mutex_lock(&isog_kernel_mutex);
+        const uint64_t tried = md_atomic_load64(&isog_ktried);
+        if (!(tried & bit)) {
+            const md_gpu_kernel_desc_t d = isog_kdesc[k]();
+            isog_k[k] = md_gpu_kernel_create(isog_device, &d);
+            if (!isog_k[k]) MD_LOG_ERROR("md_gto_iso_gpu: kernel %s: %s", d.label ? d.label : "?", md_gpu_last_error() ? md_gpu_last_error() : "?");
+            md_atomic_store64(&isog_ktried, tried | bit);       // after the handle: whoever sees the bit may read it
+        }
+        if (isog_kernel_mutex_ok) md_mutex_unlock(&isog_kernel_mutex);
+    }
+    return isog_k[k];
 }
 
-// Kernel k, or false (with a message) when this device could not make it
+// Whether there is kernel k, with a message when not
 static bool isog_have(int k) {
-    if (k >= 0 && k < ISOG_K_COUNT && isog_k[k]) return true;
-    MD_LOG_ERROR("md_gto_iso_gpu_extract: kernel %s is not available on this device", (k >= 0 && k < ISOG_K_COUNT && isog_kname[k]) ? isog_kname[k] : "?");
+    if (isog_kernel(k)) return true;
+    MD_LOG_ERROR("md_gto_iso_gpu_extract: kernel %s is not available on this device", isog_kdesc[k]().label);
     return false;
 }
 
-static bool isog_kernels_make(void);
-
-static bool isog_kernels_ready(void) {
-    if (isog_kernel_mutex_ok) md_mutex_lock(&isog_kernel_mutex);
-    const bool ok = isog_kernels_make();
-    if (isog_kernel_mutex_ok) md_mutex_unlock(&isog_kernel_mutex);
-    return ok;
-}
-
-static bool isog_kernels_make(void) {
-    if (isog_ready) return true;
-    if (isog_failed) return false;
-    if (!isog_device) { MD_LOG_ERROR("md_gto_iso_gpu_extract: md_gto_iso_gpu_initialize not called"); return false; }
-    const md_gpu_kernel_desc_t d[ISOG_K_COUNT] = {
-        md_shader_gto_iso_gpu_iso_grid_kernel(),
-        md_shader_gto_iso_gpu_iso_scan_kernel(),
-        md_shader_gto_iso_gpu_iso_octree_kernel(),
-        md_shader_gto_iso_gpu_iso_octree_small_kernel(),
-        md_shader_gto_iso_gpu_iso_octree_dform_kernel(),
-        md_shader_gto_iso_gpu_iso_octree_emit_kernel(),
-        md_shader_gto_iso_gpu_iso_brick_slots_kernel(),
-        md_shader_gto_iso_gpu_iso_hash_kernel(),
-        md_shader_gto_iso_gpu_iso_points_kernel(),
-        md_shader_gto_iso_gpu_iso_corners_fill_kernel(),
-        md_shader_gto_iso_gpu_iso_corners_list_f1v4_kernel(),
-        // the tiled, wide and D-form GEMMs: on the GEMM core (gto_gemm_core.slang)
-        md_shader_gto_iso_gpu_iso_gcorners_f16_kernel(),
-        md_shader_gto_iso_gpu_iso_gcorners_f32_kernel(),
-        md_shader_gto_iso_gpu_iso_gcorners_f64_kernel(),
-        md_shader_gto_iso_gpu_iso_geval_f16_kernel(),
-        md_shader_gto_iso_gpu_iso_geval_f32_kernel(),
-        md_shader_gto_iso_gpu_iso_geval_f64_kernel(),
-        md_shader_gto_iso_gpu_iso_gcorners_w128_kernel(),
-        md_shader_gto_iso_gpu_iso_gcorners_w192_kernel(),
-        md_shader_gto_iso_gpu_iso_gcorners_y256_kernel(),
-        md_shader_gto_iso_gpu_iso_geval_w128_kernel(),
-        md_shader_gto_iso_gpu_iso_geval_w192_kernel(),
-        md_shader_gto_iso_gpu_iso_geval_y256_kernel(),
-        md_shader_gto_iso_gpu_iso_dcorners_kernel(),
-        md_shader_gto_iso_gpu_iso_deval_kernel(),
-        md_shader_gto_iso_gpu_iso_flood_seed_kernel(),
-        md_shader_gto_iso_gpu_iso_flood_face_kernel(),
-        md_shader_gto_iso_gpu_iso_flood_finish_kernel(),
-        md_shader_gto_iso_gpu_iso_flood_atoms_kernel(),
-        md_shader_gto_iso_gpu_iso_cells_kernel(),
-        md_shader_gto_iso_gpu_iso_quads_kernel(),
-        md_shader_gto_iso_gpu_iso_relax_kernel(),
-        md_shader_gto_iso_gpu_iso_newton_kernel(),
-        md_shader_gto_iso_gpu_iso_eval_orbital_kernel(),
-        md_shader_gto_iso_gpu_iso_project_list_f1_kernel(),
-        md_shader_gto_iso_gpu_iso_split_edges_kernel(),
-        md_shader_gto_iso_gpu_iso_split_vertices_kernel(),
-        md_shader_gto_iso_gpu_iso_bucket_count_kernel(),
-        md_shader_gto_iso_gpu_iso_bucket_scan_kernel(),
-        md_shader_gto_iso_gpu_iso_bucket_vertices_kernel(),
-        md_shader_gto_iso_gpu_iso_bucket_triangles_kernel(),
-        md_shader_gto_iso_gpu_iso_dmat_rows_kernel(),
-        md_shader_gto_iso_gpu_iso_points_load_kernel(),
-        md_shader_gto_iso_gpu_iso_points_store_kernel(),
-        md_shader_gto_iso_gpu_iso_comp_corners_kernel(),
-        md_shader_gto_iso_gpu_iso_comp_vertices_kernel(),
-        md_shader_gto_iso_gpu_iso_dloc_corners_kernel(),
-        md_shader_gto_iso_gpu_iso_dloc_vertices_kernel(),
-        md_shader_gto_iso_gpu_iso_comp_model_kernel(),
-    };
-    for (int i = 0; i < ISOG_K_COUNT; ++i) {
-        if (!isog_k[i]) isog_k[i] = md_gpu_kernel_create(isog_device, &d[i]);
-        isog_kname[i] = d[i].label;
-        if (!isog_k[i]) {
-            MD_LOG_ERROR("md_gto_iso_gpu: kernel %s: %s", d[i].label ? d[i].label : "?", md_gpu_last_error() ? md_gpu_last_error() : "?");
-            if (isog_kernel_core(i)) isog_failed = true;
-        }
-    }
-    if (isog_failed) return false;
-    isog_ready = true;
-    return true;
-}
+static bool isog_set_kernels(const md_gto_iso_gpu_set_t* set);
 
 const char* md_gto_iso_gpu_revision(void) {
     return ISOG_REVISION;
@@ -297,9 +278,8 @@ void md_gto_iso_gpu_shutdown(void) {
     for (int i = 0; i < ISOG_K_COUNT; ++i) {
         if (isog_k[i]) { md_gpu_kernel_destroy(isog_k[i]); isog_k[i] = NULL; }
     }
+    md_atomic_store64(&isog_ktried, 0);
     isog_device = NULL;
-    isog_failed = false;
-    isog_ready = false;
     if (isog_kernel_mutex_ok) md_mutex_destroy(&isog_kernel_mutex);
     isog_kernel_mutex_ok = false;
 }
@@ -672,7 +652,7 @@ static bool isog_dmat_rows(md_gto_iso_gpu_set_t* set, md_gpu_stream_t stream) {
     a.dm_rows = set->dm_rows.gpu;
     a.ao_nrm = set->ao_nrm.gpu;
     a.drs = set->drs.gpu;
-    bool ok = md_gpu_launch(stream, isog_k[ISOG_K_DROWS], md_gpu_grid((n + 63u) / 64u, nm, 1), &a, sizeof(a));
+    bool ok = md_gpu_launch(stream, isog_kernel(ISOG_K_DROWS), md_gpu_grid((n + 63u) / 64u, nm, 1), &a, sizeof(a));
     ok = ok && md_gpu_copy(stream, rb.gpu, set->dm_rows.gpu, sizeof(float) * (size_t)nm * n);
     md_gpu_stream_sync(stream);
     for (uint32_t u = 0; ok && u < nm; ++u) {
@@ -1022,6 +1002,9 @@ static const char* isog_set_build(md_gto_iso_gpu_set_t* set, md_gpu_stream_t str
     return NULL;
 }
 
+static md_gto_iso_gpu_set_t* isog_set_create(md_gpu_stream_t stream, const md_gto_basis_t* basis, const float* atom_xyz, size_t atom_xyz_stride,
+                                             const md_gto_iso_field_t* const* fields, uint32_t num_fields, struct md_allocator_i* alloc);
+
 // A set of one composite field (LOL, ELF) of densities given as their tiles: a set of the densities in the D form,
 // spin s's as fields 1 + s K .. 1 + s K + K - 1 (K = 2, LOL: rho, tau; 5, ELF: rho, tau, grad rho), each part made of
 // its spin's tiles by the localization kernels (iso_dloc_corners, iso_dloc_vertices), field 0 the composite (its
@@ -1034,7 +1017,7 @@ static md_gto_iso_gpu_set_t* isog_set_create_comp_dmat(md_gpu_stream_t stream, c
     parts[0] = c->owned[0];
     for (uint32_t s = 0; s < ns; ++s) for (uint32_t k = 0; k < K; ++k) parts[1 + s * K + k] = c->owned[2 * s];
     const iso_density_t* d = c->rho[0]->dens;
-    md_gto_iso_gpu_set_t* set = md_gto_iso_gpu_set_create(stream, &d->dbasis, d->dxyz, 0, parts, 1 + K * ns, alloc);
+    md_gto_iso_gpu_set_t* set = isog_set_create(stream, &d->dbasis, d->dxyz, 0, parts, 1 + K * ns, alloc);
     if (!set) return NULL;
     if (!set->factorless || set->num_dmat != ns) {
         MD_LOG_ERROR("md_gto_iso_gpu_set_create: LOL or ELF of tiles: the densities' set is not of their %u matrices in the D form", ns);
@@ -1062,7 +1045,6 @@ static md_gto_iso_gpu_set_t* isog_set_create_comp(md_gpu_stream_t stream, const 
         isog_comp_free(&cb);
         return NULL;
     }
-    if (!isog_kernels_ready()) { isog_comp_free(&cb); return NULL; }
     // the union basis: the density's AO shells, then tau's
     const iso_density_t* r = c->rho[0]->dens;
     const iso_density_t* t = c->tau[0]->dens;
@@ -1111,8 +1093,9 @@ static md_gto_iso_gpu_set_t* isog_set_create_comp(md_gpu_stream_t stream, const 
     return set;
 }
 
-md_gto_iso_gpu_set_t* md_gto_iso_gpu_set_create(md_gpu_stream_t stream, const md_gto_basis_t* basis, const float* atom_xyz, size_t atom_xyz_stride,
-                                                const md_gto_iso_field_t* const* fields, uint32_t num_fields, struct md_allocator_i* alloc) {
+// md_gto_iso_gpu_set_create but for the kernels
+static md_gto_iso_gpu_set_t* isog_set_create(md_gpu_stream_t stream, const md_gto_basis_t* basis, const float* atom_xyz, size_t atom_xyz_stride,
+                                             const md_gto_iso_field_t* const* fields, uint32_t num_fields, struct md_allocator_i* alloc) {
     if (!stream || !fields || !alloc || num_fields == 0 || num_fields > MD_GTO_ISO_GPU_MAX_FIELDS) {
         MD_LOG_ERROR("md_gto_iso_gpu_set_create: invalid arguments (1 to %d fields)", MD_GTO_ISO_GPU_MAX_FIELDS);
         return NULL;
@@ -1129,9 +1112,7 @@ md_gto_iso_gpu_set_t* md_gto_iso_gpu_set_create(md_gpu_stream_t stream, const md
         MD_LOG_ERROR("md_gto_iso_gpu_set_create: invalid arguments (no basis)");
         return NULL;
     }
-    // The kernels with the set, on its thread: the first extraction then costs its own thread nothing for them
-    // (seconds on a CPU device, a fraction of one on most GPUs)
-    if (!isog_kernels_ready()) return NULL;
+    if (!isog_device) { MD_LOG_ERROR("md_gto_iso_gpu_set_create: md_gto_iso_gpu_initialize not called"); return NULL; }
     size_t num_atoms;
     float* xyz = iso_pack_atoms(basis, atom_xyz, atom_xyz_stride, &num_atoms);
     if (!xyz) { MD_LOG_ERROR("md_gto_iso_gpu_set_create: out of memory"); return NULL; }
@@ -1208,7 +1189,7 @@ md_gto_iso_gpu_set_t* md_gto_iso_gpu_set_create(md_gpu_stream_t stream, const md
     set->orbitals_only = orbitals_only;
     // one field of one orbital: its column of C alone, a shell's coefficients together. The kernels of any other set read
     // tiles of 64 columns (as does iso_octree, which stands in for iso_octree_small on a device that cannot make it).
-    const bool one_column = orbitals_only && nf == 1 && num_fields == 1 && isog_k[ISOG_K_OCTREE_SMALL];
+    const bool one_column = orbitals_only && nf == 1 && num_fields == 1 && isog_kernel(ISOG_K_OCTREE_SMALL);
     set->fn_stride = one_column ? 1u : nf > 0 ? ((nf + 63u) / 64u) * 64u : 64u;
     set->factorless = factorless;
     set->eps_exp = 10;      // the radii isog_set_build derives (isog_set_eps re-derives them)
@@ -1219,6 +1200,23 @@ md_gto_iso_gpu_set_t* md_gto_iso_gpu_set_create(md_gpu_stream_t stream, const md
     isog_basis_free(&B);
     if (err) {
         MD_LOG_ERROR("md_gto_iso_gpu_set_create: %s", err);
+        md_gto_iso_gpu_set_destroy(stream, set);
+        return NULL;
+    }
+    return set;
+}
+
+md_gto_iso_gpu_set_t* md_gto_iso_gpu_set_create(md_gpu_stream_t stream, const md_gto_basis_t* basis, const float* atom_xyz, size_t atom_xyz_stride,
+                                                const md_gto_iso_field_t* const* fields, uint32_t num_fields, struct md_allocator_i* alloc) {
+    md_gto_iso_gpu_set_t* set = isog_set_create(stream, basis, atom_xyz, atom_xyz_stride, fields, num_fields, alloc);
+    if (!set) return NULL;
+    // the kernels it is used with, here: an extraction, on whatever thread, then waits for no compiler
+    const md_tick_t t0 = md_tick_now();
+    const uint64_t had = md_atomic_load64(&isog_ktried);
+    const bool ok = isog_set_kernels(set);
+    const uint64_t made = md_atomic_load64(&isog_ktried) & ~had;
+    if (made) MD_LOG_DEBUG("md_gto_iso_gpu_set_create: %u kernels made in %.1f ms", md_popcnt64(made), md_tick_to_milliseconds(md_tick_now() - t0));
+    if (!ok) {
         md_gto_iso_gpu_set_destroy(stream, set);
         return NULL;
     }
@@ -1340,6 +1338,11 @@ bool md_gto_iso_gpu_set_cutoff(md_gpu_stream_t stream, md_gto_iso_gpu_set_t* set
     return isog_set_current(stream, set);
 }
 
+// Whether its corners and vertices are evaluated in the D form, phi^T D phi
+static bool isog_set_dform(const md_gto_iso_gpu_set_t* set) {
+    return (isog_dform || set->factorless) && set->num_dmat > 0;
+}
+
 // What every evaluation of the set reads: the basis, the functions (C), the fields' terms and the D form
 static void isog_args_set(isog_args_t* a, const md_gto_iso_gpu_set_t* set) {
     a->num_shells = set->num_shells;
@@ -1355,7 +1358,7 @@ static void isog_args_set(isog_args_t* a, const md_gto_iso_gpu_set_t* set) {
     a->dmat_at = set->dmat_at.gpu;
     a->fdmat = set->fdmat.gpu;
     a->num_dmat = set->num_dmat;
-    a->dform = ((isog_dform || set->factorless) && set->num_dmat > 0) ? 1u : 0u;
+    a->dform = isog_set_dform(set) ? 1u : 0u;
     a->drs = set->drs.gpu;
     a->dm_nt = set->dm_nt;
     a->dm_fmt = set->dm_fmt;
@@ -1373,7 +1376,7 @@ static void isog_args_set(isog_args_t* a, const md_gto_iso_gpu_set_t* set) {
 // 'project': a set of one orbital is evaluated and projected in one launch (iso_project_list_f1), as the
 // extraction does; otherwise only evaluated.
 //   orbitals:                          a thread per vertex, its field's one column of C (iso_eval_orbital)
-//   densities as phi^T D phi (dform):  32 per group (iso_deval)
+//   densities as phi^T D phi (dform):  32 per group (iso_deval); LOL's and ELF's parts per spin 8 (iso_dloc_vertices)
 //   canonical sets of > 64 functions:  the wide GEMM, 16 per group (iso_geval_w128, _w192, _y256)
 //   otherwise:                         the tiled GEMM, 32 per group (iso_geval_f16, _f32, _f64)
 typedef struct isog_vkernel_t {
@@ -1398,27 +1401,104 @@ static int isog_tiled_corners(uint32_t nf) {
 static int isog_wide_corners(const md_gto_iso_gpu_set_t* set, uint32_t nf) {
     if (!set->canon || nf <= 64u) return -1;
     const int k = nf <= 128 ? ISOG_K_GCORN_W128 : nf <= 192 ? ISOG_K_GCORN_W192 : ISOG_K_GCORN_Y256;
-    return isog_k[k] ? k : -1;
+    return isog_kernel(k) ? k : -1;
 }
 
-static uint32_t isog_corner_cols(const md_gto_iso_gpu_set_t* set, uint32_t F, bool cdform) {
-    const uint32_t nfn = set->num_fn;
-    if (cdform || (set->orbitals_only && nfn == 1 && F == 1)) return 64u;
-    const int kw = isog_wide_corners(set, nfn);
-    const int k = kw >= 0 ? kw : isog_tiled_corners(nfn);
-    const uint32_t fc = k == ISOG_K_GCORN_F16 ? 16u : k == ISOG_K_GCORN_F32 ? 32u : k == ISOG_K_GCORN_W128 ? 128u
-                      : k == ISOG_K_GCORN_W192 ? 192u : k == ISOG_K_GCORN_Y256 ? 256u : 64u;
-    return fc * ((nfn + fc - 1) / fc);
+// The kernel of the octree's levels: for densities the D form's bound (of the density its tiles hold, which is the one the
+// factored evaluation gives, so either evaluation goes with it); a thread per shell for at most 4 functions; else the
+// functions' ranges in groupshared memory
+static int isog_octree_kernel(const md_gto_iso_gpu_set_t* set) {
+    if (set->num_dmat > 0) return ISOG_K_ODFORM;
+    return set->num_fn <= 4 && isog_kernel(ISOG_K_OCTREE_SMALL) ? ISOG_K_OCTREE_SMALL : ISOG_K_OCTREE;
+}
+
+// The corners' kernel:
+//   one orbital:                       four points per thread (iso_corners_list_f1v4); not one density of one orbital,
+//                                      which is squared
+//   densities as phi^T D phi (dform):  iso_dcorners, 128 points per group; LOL and ELF: their parts per spin, 32
+//                                      (iso_dloc_corners)
+//   canonical sets of > 64 functions:  the wide GEMM, 64 points per group
+//   otherwise:                         the tiled GEMM, 128 points per group
+static int isog_corner_kernel(const md_gto_iso_gpu_set_t* set, bool dform) {
+    if (dform) return set->comp_kind ? ISOG_K_DLOC_CORN : ISOG_K_DCORN;
+    if (set->orbitals_only && set->num_fn == 1 && set->num_fields == 1) return ISOG_K_CLIST_F1V4;
+    const int kw = isog_wide_corners(set, set->num_fn);
+    return kw >= 0 ? kw : isog_tiled_corners(set->num_fn);
+}
+
+static uint32_t isog_corner_cols(const md_gto_iso_gpu_set_t* set, bool dform) {
+    uint32_t fc = 64u;
+    switch (isog_corner_kernel(set, dform)) {
+        case ISOG_K_CLIST_F1V4: case ISOG_K_DCORN: case ISOG_K_DLOC_CORN: return 64u;
+        case ISOG_K_GCORN_F16:  fc = 16u;  break;
+        case ISOG_K_GCORN_F32:  fc = 32u;  break;
+        case ISOG_K_GCORN_W128: fc = 128u; break;
+        case ISOG_K_GCORN_W192: fc = 192u; break;
+        case ISOG_K_GCORN_Y256: fc = 256u; break;
+        default: break;
+    }
+    return fc * ((set->num_fn + fc - 1) / fc);
 }
 
 static isog_vkernel_t isog_vertex_kernel(const md_gto_iso_gpu_set_t* set, bool dform, bool project) {
     if (project && set->orbitals_only && set->num_fn == 1 && set->num_fields == 1) return (isog_vkernel_t){ISOG_K_PROJ1, 128u};
     if (set->orbitals_only) return (isog_vkernel_t){ISOG_K_EVAL1, 0u};
-    if (dform) return (isog_vkernel_t){ISOG_K_DEVAL, 32u};
+    if (dform) return set->comp_kind ? (isog_vkernel_t){ISOG_K_DLOC_VERT, 8u} : (isog_vkernel_t){ISOG_K_DEVAL, 32u};
     const uint32_t nf = set->num_fn;
     const int kw = isog_wide_corners(set, nf);
-    if (kw >= 0 && isog_k[kw + (ISOG_K_GEVAL_W128 - ISOG_K_GCORN_W128)]) return (isog_vkernel_t){kw + (ISOG_K_GEVAL_W128 - ISOG_K_GCORN_W128), 16u};
+    if (kw >= 0 && isog_kernel(kw + (ISOG_K_GEVAL_W128 - ISOG_K_GCORN_W128))) return (isog_vkernel_t){kw + (ISOG_K_GEVAL_W128 - ISOG_K_GCORN_W128), 16u};
     return (isog_vkernel_t){isog_tiled_corners(nf) + (ISOG_K_GEVAL_F16 - ISOG_K_GCORN_F16), 32u};
+}
+
+// APPROXIMATE: whether its corners are found by a seed and a flood (GTO_ISO_FLOOD): every field (2), or sets of densities
+// whose maxima are at the atoms (md_gto_iso_field_set_maxima_at_atoms) and whose every weight is >= 0 (1): each piece of
+// their surfaces holds an atom, whose brick is a seed. Not LOL and ELF
+static bool isog_set_floods(const md_gto_iso_gpu_set_t* set) {
+    if (set->comp_kind || !isog_flood) return false;
+    for (uint32_t k = 0; k < set->num_fields && isog_flood == 1; ++k) {
+        const md_gto_iso_field_t* f = set->src[k];
+        const iso_density_t* d = f ? f->f.dens : NULL;
+        if (!d || !f->maxima_at_atoms || !isog_density_psd(d)) return false;
+    }
+    return true;
+}
+
+// LOL and ELF of tiles, D positive semidefinite: whether the corners are decided by the model first (iso_comp_model)
+static bool isog_set_models(const md_gto_iso_gpu_set_t* set) {
+    bool model = isog_corner_model != 0 && set->comp_kind != 0 && isog_set_dform(set);
+    for (uint32_t u = 0; u < set->num_dmat; ++u) model = model && set->d_psd[u];
+    return model;
+}
+
+// Makes the kernels which the set's extractions and evaluations launch, as the switches are: the ones every extraction
+// launches, and those chosen for it. False when one of the former cannot be made; of the latter, its use fails.
+static bool isog_set_kernels(const md_gto_iso_gpu_set_t* set) {
+    static const int every[] = {
+        ISOG_K_GRID, ISOG_K_SCAN, ISOG_K_OEMIT, ISOG_K_BSLOTS, ISOG_K_HASH, ISOG_K_POINTS, ISOG_K_CORNERS_FILL, ISOG_K_CELLS,
+        ISOG_K_QUADS, ISOG_K_RELAX, ISOG_K_NEWTON, ISOG_K_SEDGES, ISOG_K_SVERTS, ISOG_K_BCOUNT, ISOG_K_BSCAN, ISOG_K_BVERTS, ISOG_K_BTRIS,
+    };
+    bool ok = true;
+    for (size_t i = 0; i < MD_COUNTOF(every); ++i) ok = isog_kernel(every[i]) && ok;
+    const bool dform = isog_set_dform(set);
+    isog_kernel(isog_octree_kernel(set));
+    isog_kernel(isog_corner_kernel(set, dform));
+    isog_kernel(isog_vertex_kernel(set, dform, true).k);
+    if (set->comp_kind) {
+        isog_kernel(ISOG_K_COMP_CORNERS);
+        isog_kernel(ISOG_K_COMP_VERTS);
+        if (isog_set_models(set)) isog_kernel(ISOG_K_COMP_MODEL);
+    } else {        // evaluated at points too
+        isog_kernel(isog_vertex_kernel(set, dform, false).k);
+        isog_kernel(ISOG_K_PLOAD);
+        isog_kernel(ISOG_K_PSTORE);
+    }
+    if (isog_set_floods(set)) {
+        isog_kernel(ISOG_K_FSEED);
+        isog_kernel(ISOG_K_FFACE);
+        isog_kernel(ISOG_K_FFINISH);
+        if (isog_flood_atoms) isog_kernel(ISOG_K_FATOMS);
+    }
+    return ok;
 }
 
 static void isog_stage(md_gpu_stream_t s, const md_gto_iso_gpu_desc_t* desc, md_gto_iso_gpu_mesh_t* out, int stage, md_tick_t* t) {
@@ -1640,7 +1720,7 @@ size_t md_gto_iso_gpu_profile_print(const md_gto_iso_gpu_profile_t* p, char* buf
     for (int i = 0; i < ISOG_K_COUNT; ++i) {
         md_gpu_kernel_info_t ki;
         if (!(p->kernels_used & (1ull << i)) || !isog_k[i] || !md_gpu_kernel_info(isog_k[i], &ki) || !ki.stats[0]) continue;
-        ISOG_PR("    kernel %s (%u threads): %s\n", isog_kname[i] ? isog_kname[i] : "?", ki.group_size[0] * ki.group_size[1] * ki.group_size[2], ki.stats);
+        ISOG_PR("    kernel %s (%u threads): %s\n", isog_kdesc[i]().label, ki.group_size[0] * ki.group_size[1] * ki.group_size[2], ki.stats);
     }
 #undef ISOG_PR
     return len < cap ? len : cap - 1;
@@ -1698,7 +1778,7 @@ struct md_gto_iso_gpu_job_t {
     double origin[3];
     isog_field_t fields[MD_GTO_ISO_GPU_MAX_FIELDS];
     isog_args_t a;
-    bool cdform, odform, flood;
+    bool cdform, flood;
     uint32_t cap, nb, ctr[12], cn[12], level_step[10];
     md_gpu_addr_t nodes[2], counts, bricks, oscan, bslot;
     md_gpu_uint4* bl;
@@ -1840,7 +1920,7 @@ static void isog_jlaunch_indirect(md_gto_iso_gpu_job_t* j, md_gpu_kernel_t k, is
     uint32_t per = (expect + n - 1) / n;
     if (per > 65535u) per = 65535u;
     if (n == 1 || per == 0) {
-        MD_GPU_LAUNCH(s, isog_k[ISOG_K_GRID], md_gpu_grid(1, 1, 1), args);
+        MD_GPU_LAUNCH(s, isog_kernel(ISOG_K_GRID), md_gpu_grid(1, 1, 1), args);
         md_gpu_launch_indirect(s, k, args.grid_out, &args, sizeof(args));
         return;
     }
@@ -1848,7 +1928,7 @@ static void isog_jlaunch_indirect(md_gto_iso_gpu_job_t* j, md_gpu_kernel_t k, is
     for (uint32_t c = 0; c < m; ++c) {
         args.group_base = c * per;
         args.grid_max = c + 1 < m ? per : 0xFFFFFFFFu;     // the last: the rest, however many
-        MD_GPU_LAUNCH(s, isog_k[ISOG_K_GRID], md_gpu_grid(1, 1, 1), args);
+        MD_GPU_LAUNCH(s, isog_kernel(ISOG_K_GRID), md_gpu_grid(1, 1, 1), args);
         md_gpu_launch_indirect(s, k, args.grid_out, &args, sizeof(args));
         isog_jmark(j, p0 + (p1 - p0) * (float)(c + 1) / (float)m);
     }
@@ -1868,7 +1948,7 @@ static void isog_jproject(md_gto_iso_gpu_job_t* j, isog_args_t v, float p0, floa
     // (and sets with any): the tiled GEMM, 32 vertices (4 channels each) per group, the wide one for
     // canonical sets of more than 64 functions, 16 per group; or the D form
     const isog_vkernel_t vk = isog_vertex_kernel(set, v.dform != 0u, true);
-    md_gpu_kernel_t k_eval = isog_k[vk.k];
+    md_gpu_kernel_t k_eval = isog_kernel(vk.k);
     isog_used(vk.k);
     // the evaluation's groups (0: a thread per vertex)
     const uint32_t n_eval_groups = vk.per_group ? (nv + vk.per_group - 1) / vk.per_group : 0u;
@@ -1891,12 +1971,10 @@ static void isog_jproject(md_gto_iso_gpu_job_t* j, isog_args_t v, float p0, floa
             // vertices per group), then field 0's from them. In chunks of at most 1024 groups (8192
             // vertices at four points each), every iteration: one launch over a million vertices
             // ran past Windows' 2 s watchdog on a GTX 1060 (the protein's ELF).
-            const uint32_t gv = (nv + 7u) / 8u;
-            const uint32_t nc = MD_MAX(chunks, (gv + 1023u) / 1024u);
+            const uint32_t nc = MD_MAX(chunks, (n_eval_groups + 1023u) / 1024u);
             const float q0 = p0 + (p1 - p0) * (float)it / (float)(iters + 1), q1 = p0 + (p1 - p0) * (float)(it + 1) / (float)(iters + 1);
-            isog_jlaunch_n(j, isog_k[ISOG_K_DLOC_VERT], v, gv, nc, q0, q1);
-            isog_used(ISOG_K_DLOC_VERT);
-            MD_GPU_LAUNCH(s, isog_k[ISOG_K_COMP_VERTS], isog_items(nv), v);
+            isog_jlaunch_n(j, k_eval, v, n_eval_groups, nc, q0, q1);
+            MD_GPU_LAUNCH(s, isog_kernel(ISOG_K_COMP_VERTS), isog_items(nv), v);
             isog_used(ISOG_K_COMP_VERTS);
         } else if (nparts) {
             // a composite: each part's values into its own vsub, then field 0's from them
@@ -1908,13 +1986,13 @@ static void isog_jproject(md_gto_iso_gpu_job_t* j, isog_args_t v, float p0, floa
                 if (it == 0 && n_eval_groups) isog_jlaunch_n(j, k_eval, vp, n_eval_groups, chunks, q0, q1);
                 else MD_GPU_LAUNCH(s, k_eval, g_eval, vp);
             }
-            MD_GPU_LAUNCH(s, isog_k[ISOG_K_COMP_VERTS], isog_items(nv), v);
+            MD_GPU_LAUNCH(s, isog_kernel(ISOG_K_COMP_VERTS), isog_items(nv), v);
             isog_used(ISOG_K_COMP_VERTS);
         } else if (it == 0 && n_eval_groups) isog_jlaunch_n(j, k_eval, v, n_eval_groups, chunks, p0, p1);
         else MD_GPU_LAUNCH(s, k_eval, g_eval, v);
         isog_mark(s, "vertex eval", act, grp);
         v.mode = it == iters ? 1u : 0u;     // 1: the normals; 0: a step (one predicted far below the tolerance ends the vertex)
-        MD_GPU_LAUNCH(s, isog_k[ISOG_K_NEWTON], g_vert, v);
+        MD_GPU_LAUNCH(s, isog_kernel(ISOG_K_NEWTON), g_vert, v);
         isog_mark(s, v.mode == 1u ? "vertex normals" : "vertex newton", act, 0);
     }
 }
@@ -1985,21 +2063,18 @@ static void isog_job_step(md_gto_iso_gpu_job_t* j) {
                 o.grid_div = 0;
                 o.mode = 0u;
                 o.scan = j->oscan;
-                MD_GPU_LAUNCH(s, isog_k[ISOG_K_GRID], md_gpu_grid(1, 1, 1), o);
-                // the D form's bound for densities; a thread per shell for at most 4 functions; else the
-                // functions' ranges in groupshared memory
-                int ko = j->odform ? ISOG_K_ODFORM : set->num_fn <= 4 ? ISOG_K_OCTREE_SMALL : ISOG_K_OCTREE;
-                if (ko == ISOG_K_OCTREE_SMALL && !isog_k[ko]) ko = ISOG_K_OCTREE;
+                MD_GPU_LAUNCH(s, isog_kernel(ISOG_K_GRID), md_gpu_grid(1, 1, 1), o);
+                const int ko = isog_octree_kernel(set);
                 if (!isog_have(ko)) { ok = false; break; }
-                md_gpu_launch_indirect(s, isog_k[ko], a.grid_out, &o, sizeof(o));
+                md_gpu_launch_indirect(s, isog_kernel(ko), a.grid_out, &o, sizeof(o));
                 isog_used(ko);
                 {   // in order: the offsets of what the nodes emit (their prefix sum), then the emission
                     isog_args_t e = o;
                     e.count = 0xFFFFFFFFu;     // as many as count_in says; the sum to count_out
-                    MD_GPU_LAUNCH(s, isog_k[ISOG_K_SCAN], md_gpu_grid(1, 1, 1), e);
+                    MD_GPU_LAUNCH(s, isog_kernel(ISOG_K_SCAN), md_gpu_grid(1, 1, 1), e);
                     e.grid_div = 64;
-                    MD_GPU_LAUNCH(s, isog_k[ISOG_K_GRID], md_gpu_grid(1, 1, 1), e);
-                    md_gpu_launch_indirect(s, isog_k[ISOG_K_OEMIT], a.grid_out, &e, sizeof(e));
+                    MD_GPU_LAUNCH(s, isog_kernel(ISOG_K_GRID), md_gpu_grid(1, 1, 1), e);
+                    md_gpu_launch_indirect(s, isog_kernel(ISOG_K_OEMIT), a.grid_out, &e, sizeof(e));
                 }
                 j->level_step[l] = isog_mark(s, "octree level", 0, 0);
             }
@@ -2020,10 +2095,10 @@ static void isog_job_step(md_gto_iso_gpu_job_t* j) {
                 b.scan = j->bslot;
                 b.grid_mul = 1;
                 b.grid_div = 64;
-                MD_GPU_LAUNCH(s, isog_k[ISOG_K_GRID], md_gpu_grid(1, 1, 1), b);
-                md_gpu_launch_indirect(s, isog_k[ISOG_K_BSLOTS], a.grid_out, &b, sizeof(b));
+                MD_GPU_LAUNCH(s, isog_kernel(ISOG_K_GRID), md_gpu_grid(1, 1, 1), b);
+                md_gpu_launch_indirect(s, isog_kernel(ISOG_K_BSLOTS), a.grid_out, &b, sizeof(b));
                 b.count = 0xFFFFFFFFu;
-                MD_GPU_LAUNCH(s, isog_k[ISOG_K_SCAN], md_gpu_grid(1, 1, 1), b);
+                MD_GPU_LAUNCH(s, isog_kernel(ISOG_K_SCAN), md_gpu_grid(1, 1, 1), b);
                 isog_mark(s, "brick slots", 0, 0);
             }
             isog_jfetch_add(j, &j->nb, j->counts + sizeof(uint32_t) * (Lt + 1), sizeof(uint32_t));
@@ -2064,7 +2139,7 @@ static void isog_job_step(md_gto_iso_gpu_job_t* j) {
                 const double oms = md_tick_to_seconds(md_tick_now() - j->t_start) * 1e3;
                 uint32_t n = (oms < 4.0 || isog_prof) ? 1u : (uint32_t)(oms / 2.0);
                 if (n > 32) n = 32;
-                const uint32_t cols = isog_corner_cols(set, F, j->cdform);
+                const uint32_t cols = isog_corner_cols(set, j->cdform);
                 if (n > 1 && cols > 64u) n *= (cols + 63u) / 64u;
                 // a composite (LOL, ELF) in the D form evaluates per point every part with its gradient, at the
                 // point and three steps from it (iso_dloc_corners): eight times the work of a density's, as many
@@ -2147,7 +2222,7 @@ static void isog_job_step(md_gto_iso_gpu_job_t* j) {
                 break;
             }
             md_gpu_memset(s, a.hash_keys, 0, sizeof(uint32_t) * hcap);
-            MD_GPU_LAUNCH(s, isog_k[ISOG_K_HASH], isog_items(nb), a);
+            MD_GPU_LAUNCH(s, isog_kernel(ISOG_K_HASH), isog_items(nb), a);
             isog_mark(s, "hash", nb, hcap);
             // the points to evaluate, listed brick by brick; then 256 of them per group. APPROXIMATE: seed and
             // flood (GTO_ISO_FLOOD): pass 0 the bricks' corners, then the seeds (and the bricks holding an atom),
@@ -2164,12 +2239,9 @@ static void isog_job_step(md_gto_iso_gpu_job_t* j) {
             const double* origin = j->origin;
             const md_gpu_uint4* bl = j->bl;
             md_gpu_memset(s, a.counters + sizeof(uint32_t) * 5, 0, sizeof(uint32_t));
-            // LOL and ELF of tiles, D positive semidefinite: the corners decided by the model first (iso_comp_model)
-            bool model = isog_corner_model != 0 && cdform && set->comp_kind != 0 && !flood;
-            for (uint32_t u = 0; u < set->num_dmat; ++u) model = model && set->d_psd[u];
-            if (model && !isog_have(ISOG_K_COMP_MODEL)) model = false;
+            const bool model = cdform && isog_set_models(set) && isog_have(ISOG_K_COMP_MODEL);
             if (model) {
-                isog_jlaunch(j, isog_k[ISOG_K_COMP_MODEL], a, nb, 0.2f, 0.45f);
+                isog_jlaunch(j, isog_kernel(ISOG_K_COMP_MODEL), a, nb, 0.2f, 0.45f);
                 isog_used(ISOG_K_COMP_MODEL);
                 isog_mark(s, "corners: model", nkept, 0);
             }
@@ -2180,22 +2252,16 @@ static void isog_job_step(md_gto_iso_gpu_job_t* j) {
             if (model) ap.mode |= 32u;
             // in the order of the bricks: the counts, their prefix sum, then the points at the offsets
             ap.mode |= 2u;
-            MD_GPU_LAUNCH(s, isog_k[ISOG_K_POINTS], isog_groups(nb), ap);
-            MD_GPU_LAUNCH(s, isog_k[ISOG_K_SCAN], md_gpu_grid(1, 1, 1), ap);
+            MD_GPU_LAUNCH(s, isog_kernel(ISOG_K_POINTS), isog_groups(nb), ap);
+            MD_GPU_LAUNCH(s, isog_kernel(ISOG_K_SCAN), md_gpu_grid(1, 1, 1), ap);
             isog_used(ISOG_K_SCAN);
             ap.mode = (ap.mode & ~2u) | 4u;
-            MD_GPU_LAUNCH(s, isog_k[ISOG_K_POINTS], isog_groups(nb), ap);
+            MD_GPU_LAUNCH(s, isog_kernel(ISOG_K_POINTS), isog_groups(nb), ap);
             isog_mark(s, "corners: point list", nb, 0);
-            // one orbital: four points per thread (iso_corners_list_f1v4); densities as matrices: iso_dcorners,
-            // 128 points per group; canonical sets of more than 64 functions: the wide GEMM, 64 points per group;
-            // else the tiled GEMM, 128 points per group (iso_gcorners_f*)
-            const bool one = set->orbitals_only && nfn == 1 && F == 1;     // not one density of one orbital, which is squared
-            const int kw = isog_wide_corners(set, nfn);
-            const bool wide = !one && !cdform && kw >= 0;
-            const bool gemm = !one;
-            // a composite in the D form: its parts per spin (iso_dloc_corners), 32 points per group
-            const bool cloc = cdform && set->comp_kind != 0;
-            const int kc = cloc ? ISOG_K_DLOC_CORN : one ? ISOG_K_CLIST_F1V4 : cdform ? ISOG_K_DCORN : wide ? kw : isog_tiled_corners(nfn);
+            const int kc = isog_corner_kernel(set, cdform);
+            const bool gemm = kc != ISOG_K_CLIST_F1V4;
+            const bool wide = kc == ISOG_K_GCORN_W128 || kc == ISOG_K_GCORN_W192 || kc == ISOG_K_GCORN_Y256;
+            const bool cloc = kc == ISOG_K_DLOC_CORN;
             if (!isog_have(kc)) { isog_job_fail(j, "md_gto_iso_gpu_extract: a corner kernel is missing"); break; }
             isog_args_t ac = a;
             ac.count_in = a.counters + sizeof(uint32_t) * 5;
@@ -2209,7 +2275,7 @@ static void isog_job_step(md_gto_iso_gpu_job_t* j) {
                 const uint32_t expect = (uint32_t)((pts + ac.grid_div - 1) / ac.grid_div);
                 const float p0 = j->progress < 0.15f ? 0.15f : j->progress;
                 const float p1 = !flood ? 0.6f : pass == 0 ? 0.2f : pass == 1 ? 0.55f : p0 + 0.5f * (0.6f - p0);
-                isog_jlaunch_indirect(j, isog_k[kc], ac, (flood && pass == 0) ? 0u : expect, p0, p1);
+                isog_jlaunch_indirect(j, isog_kernel(kc), ac, (flood && pass == 0) ? 0u : expect, p0, p1);
             }
             isog_used(kc);
             uint32_t fc = 0;
@@ -2259,7 +2325,7 @@ static void isog_job_step(md_gto_iso_gpu_job_t* j) {
             if (model) {    // those evaluated, before they are shared
                 isog_args_t am = a;
                 am.mode = 32u;
-                MD_GPU_LAUNCH(s, isog_k[ISOG_K_COMP_CORNERS], isog_groups(nb), am);
+                MD_GPU_LAUNCH(s, isog_kernel(ISOG_K_COMP_CORNERS), isog_groups(nb), am);
                 isog_used(ISOG_K_COMP_CORNERS);
                 isog_mark(s, "corners: composite", nb, 0);
             }
@@ -2267,11 +2333,11 @@ static void isog_job_step(md_gto_iso_gpu_job_t* j) {
                 isog_args_t af = a;
                 af.mode = flood ? (pass == 0 ? 16u : 8u) : 0u;
                 af.level = pass;
-                MD_GPU_LAUNCH(s, isog_k[ISOG_K_CORNERS_FILL], isog_groups(nb), af);
+                MD_GPU_LAUNCH(s, isog_kernel(ISOG_K_CORNERS_FILL), isog_groups(nb), af);
                 isog_mark(s, "corners: fill shared", nb, 0);
             }
             if (set->comp_kind && !model) {   // a composite: field 0's corners from its parts', whose bits are cleared
-                MD_GPU_LAUNCH(s, isog_k[ISOG_K_COMP_CORNERS], isog_groups(nb), a);
+                MD_GPU_LAUNCH(s, isog_kernel(ISOG_K_COMP_CORNERS), isog_groups(nb), a);
                 isog_used(ISOG_K_COMP_CORNERS);
                 isog_mark(s, "corners: composite", nb, 0);
             }
@@ -2285,14 +2351,14 @@ static void isog_job_step(md_gto_iso_gpu_job_t* j) {
             isog_args_t ar = a;
             ar.level = pass;
             if (pass == 0) {
-                MD_GPU_LAUNCH(s, isog_k[ISOG_K_FSEED], md_gpu_grid((nb + 63) / 64, 1, 1), ar);
+                MD_GPU_LAUNCH(s, isog_kernel(ISOG_K_FSEED), md_gpu_grid((nb + 63) / 64, 1, 1), ar);
                 isog_used(ISOG_K_FSEED);
                 if (isog_flood_atoms) {
-                    MD_GPU_LAUNCH(s, isog_k[ISOG_K_FATOMS], md_gpu_grid((set->num_shells + 63) / 64, 1, 1), ar);
+                    MD_GPU_LAUNCH(s, isog_kernel(ISOG_K_FATOMS), md_gpu_grid((set->num_shells + 63) / 64, 1, 1), ar);
                     isog_used(ISOG_K_FATOMS);
                 }
             } else {
-                MD_GPU_LAUNCH(s, isog_k[ISOG_K_FFACE], isog_groups(nb), ar);
+                MD_GPU_LAUNCH(s, isog_kernel(ISOG_K_FFACE), isog_groups(nb), ar);
                 isog_used(ISOG_K_FFACE);
             }
             j->next = 0;
@@ -2315,7 +2381,7 @@ static void isog_job_step(md_gto_iso_gpu_job_t* j) {
                 break;
             }
             // the bricks no round reached: no cells (and the host's list says so, for the profile)
-            MD_GPU_LAUNCH(s, isog_k[ISOG_K_FFINISH], md_gpu_grid((nb + 63) / 64, 1, 1), a);
+            MD_GPU_LAUNCH(s, isog_kernel(ISOG_K_FFINISH), md_gpu_grid((nb + 63) / 64, 1, 1), a);
             isog_used(ISOG_K_FFINISH);
             if ((isog_prof || isog_debug) && !isog_read(s, j->bl, a.bricks, sizeof(md_gpu_uint4) * nb)) {   // the profile's and the tests' only
                 isog_job_fail(j, "md_gto_iso_gpu_extract: the brick list could not be read back");
@@ -2334,8 +2400,8 @@ static void isog_job_step(md_gto_iso_gpu_job_t* j) {
             if (nb == 0) break;
             a.mode = 0u;     // the bricks' counts into scan, for vertices in the order of the bricks
             md_gpu_memset(s, a.counters, 0, sizeof(uint32_t) * 7);     // [7] (dform overflow) kept
-            MD_GPU_LAUNCH(s, isog_k[ISOG_K_CELLS], isog_groups(nb), a);
-            MD_GPU_LAUNCH(s, isog_k[ISOG_K_SCAN], md_gpu_grid(1, 1, 1), a);
+            MD_GPU_LAUNCH(s, isog_kernel(ISOG_K_CELLS), isog_groups(nb), a);
+            MD_GPU_LAUNCH(s, isog_kernel(ISOG_K_SCAN), md_gpu_grid(1, 1, 1), a);
             isog_used(ISOG_K_SCAN);
             isog_mark(s, "cells: count", nb, 0);
             isog_jfetch_add(j, &j->nv, a.counters, sizeof(uint32_t));
@@ -2427,10 +2493,10 @@ static void isog_job_step(md_gto_iso_gpu_job_t* j) {
                 md_gpu_memset(s, a.counters, 0, sizeof(uint32_t) * 7);     // [7] (dform overflow) kept
                 a.mode = 1u;
                 a.cap = cap_v;
-                MD_GPU_LAUNCH(s, isog_k[ISOG_K_CELLS], isog_groups(nb), a);
+                MD_GPU_LAUNCH(s, isog_kernel(ISOG_K_CELLS), isog_groups(nb), a);
                 isog_mark(s, "cells: emit", nb, nv);
                 a.cap = cap_q;
-                MD_GPU_LAUNCH(s, isog_k[ISOG_K_QUADS], isog_groups(nb), a);
+                MD_GPU_LAUNCH(s, isog_kernel(ISOG_K_QUADS), isog_groups(nb), a);
                 isog_mark(s, "quads", nb, 0);
             }
             isog_stage(s, desc, out, MD_GTO_ISO_GPU_STAGE_NETS, &j->ts);
@@ -2442,7 +2508,7 @@ static void isog_job_step(md_gto_iso_gpu_job_t* j) {
                 v.count = nv;
                 const md_gpu_grid_t g_vert = isog_items(nv);
                 const isog_vkernel_t vk = isog_vertex_kernel(set, a.dform != 0u, true);
-                if (!isog_have(vk.k) || (set->comp_kind && v.dform && !isog_have(ISOG_K_DLOC_VERT))) {
+                if (!isog_have(vk.k)) {
                     isog_job_fail(j, "md_gto_iso_gpu_extract: an evaluation kernel is missing");
                     break;
                 }
@@ -2459,7 +2525,7 @@ static void isog_job_step(md_gto_iso_gpu_job_t* j) {
                 }
                 // relaxation reads vpos and writes vpos_out: the two swap roles after every pass (no copy)
                 for (uint32_t r = 0; r < desc->relax_iterations; ++r) {
-                    MD_GPU_LAUNCH(s, isog_k[ISOG_K_RELAX], g_vert, v);
+                    MD_GPU_LAUNCH(s, isog_kernel(ISOG_K_RELAX), g_vert, v);
                     isog_mark(s, "relax", nv, 0);
                     const md_gpu_addr_t t = v.vpos;
                     v.vpos = v.vpos_out;
@@ -2484,11 +2550,11 @@ static void isog_job_step(md_gto_iso_gpu_job_t* j) {
             a.split_nv = nv;
             a.cap = cap_q;
             md_gpu_memset(s, a.eslot, 0, sizeof(uint32_t) * (size_t)ne);
-            MD_GPU_LAUNCH(s, isog_k[ISOG_K_SEDGES], isog_items(cap_q), a);
+            MD_GPU_LAUNCH(s, isog_kernel(ISOG_K_SEDGES), isog_items(cap_q), a);
             isog_args_t e = a;
             e.scan = a.eslot;
             e.count = ne;
-            MD_GPU_LAUNCH(s, isog_k[ISOG_K_SCAN], md_gpu_grid(1, 1, 1), e);
+            MD_GPU_LAUNCH(s, isog_kernel(ISOG_K_SCAN), md_gpu_grid(1, 1, 1), e);
             isog_mark(s, "split: edges, scan", cap_q, ne);
             isog_jfetch_add(j, &j->nsplit, a.eslot + sizeof(uint32_t) * (size_t)ne, sizeof(uint32_t));
             if (!isog_jfetch(j)) { isog_job_fail(j, "md_gto_iso_gpu_extract: out of host-readable memory"); break; }
@@ -2526,7 +2592,7 @@ static void isog_job_step(md_gto_iso_gpu_job_t* j) {
                     isog_job_fail(j, "md_gto_iso_gpu_extract: out of device memory or buffer overflow");
                     break;
                 }
-                MD_GPU_LAUNCH(s, isog_k[ISOG_K_SVERTS], isog_items(6 * nv), a);
+                MD_GPU_LAUNCH(s, isog_kernel(ISOG_K_SVERTS), isog_items(6 * nv), a);
                 isog_mark(s, "split: vertices", nn, 0);
                 isog_jproject(j, v, 0.9f, 0.94f);
                 j->nv = nv + nn;
@@ -2554,12 +2620,12 @@ static void isog_job_step(md_gto_iso_gpu_job_t* j) {
             a.cap = cap_q;      // the kernels take the quad count from counters[1]
             isog_mark(s, "output alloc", nv, cap_q);
             md_gpu_memset(s, a.bucket, 0, sizeof(uint32_t) * 192);
-            MD_GPU_LAUNCH(s, isog_k[ISOG_K_BCOUNT], isog_items(MD_MAX(nv, cap_q)), a);
-            MD_GPU_LAUNCH(s, isog_k[ISOG_K_BSCAN], md_gpu_grid(1, 1, 1), a);
+            MD_GPU_LAUNCH(s, isog_kernel(ISOG_K_BCOUNT), isog_items(MD_MAX(nv, cap_q)), a);
+            MD_GPU_LAUNCH(s, isog_kernel(ISOG_K_BSCAN), md_gpu_grid(1, 1, 1), a);
             isog_mark(s, "bucket: count, scan", nv, cap_q);
-            MD_GPU_LAUNCH(s, isog_k[ISOG_K_BVERTS], isog_items(nv), a);
+            MD_GPU_LAUNCH(s, isog_kernel(ISOG_K_BVERTS), isog_items(nv), a);
             isog_mark(s, "bucket: vertices", nv, 0);
-            MD_GPU_LAUNCH(s, isog_k[ISOG_K_BTRIS], isog_items(cap_q), a);
+            MD_GPU_LAUNCH(s, isog_kernel(ISOG_K_BTRIS), isog_items(cap_q), a);
             isog_mark(s, "bucket: triangles", cap_q, 0);
             // the final counts and the buckets; with read_back the mesh too, its triangles up to four times the
             // vertices (a closed surface has about twice as many; more are read after)
@@ -2662,7 +2728,7 @@ md_gto_iso_gpu_job_t* md_gto_iso_gpu_job_begin(md_gpu_stream_t s, const md_gto_i
         MD_LOG_ERROR("md_gto_iso_gpu_extract: invalid arguments");
         return NULL;
     }
-    if (!isog_kernels_ready() || !isog_set_current(s, set)) return NULL;
+    if (!isog_set_kernels(set) || !isog_set_current(s, set)) return NULL;     // the kernels: made with it, but a switch may have changed
     // a composite: one mesh, field 0's (its parts have no surfaces of their own)
     const bool comp = set->comp_kind != 0;
     const uint32_t F = comp ? 1u : set->num_fields;
@@ -2724,24 +2790,7 @@ md_gto_iso_gpu_job_t* md_gto_iso_gpu_job_begin(md_gpu_stream_t s, const md_gto_i
     a->lambda     = 0.5f;
     a->tol        = (float)(pow(10.0, -(double)ISOG_NEWTON_TOL_EXP) * h);
     j->cdform = a->dform != 0;      // the corners in the D form with it
-    // the D form's octree bounds the density its tiles hold, the one the factored evaluation gives (built
-    // from the same products, or given as the same density): either evaluation goes with it
-    j->odform = set->num_dmat > 0;
-    // APPROXIMATE: seed and flood (GTO_ISO_FLOOD): every field (2), or sets of densities whose maxima are at
-    // the atoms (md_gto_iso_field_set_maxima_at_atoms) and whose every weight is >= 0 (1): each piece of their
-    // surfaces holds an atom, whose brick is a seed
-    bool flood = isog_flood == 2;
-    if (isog_flood == 1) {
-        flood = true;
-        for (uint32_t k = 0; k < F && flood; ++k) {
-            const md_gto_iso_field_t* fk = set->src[k];
-            const iso_density_t* dk = fk ? fk->f.dens : NULL;
-            if (!dk || !fk->maxima_at_atoms) { flood = false; break; }
-            flood = isog_density_psd(dk);
-        }
-    }
-    if (comp) flood = false;
-    j->flood = flood;
+    j->flood = isog_set_floods(set);
     a->fields = isog_jalloc(j, sizeof(fields));
     a->counters = isog_jalloc(j, sizeof(uint32_t) * 12);
     a->grid_out = isog_jalloc(j, sizeof(uint32_t) * 4);
@@ -2951,14 +3000,14 @@ static bool isog_eval_piece(md_gto_iso_gpu_eval_job_t* j, uint32_t off, uint32_t
         const size_t first = (size_t)k * n + off;      // this piece's first output of field k
         a.pts_field = desc->fields[k];
         a.mode = k == 0 ? 1u : 0u;                      // the positions once a piece, then only the field
-        ok = MD_GPU_LAUNCH(s, isog_k[ISOG_K_PLOAD], g_pts, a);
+        ok = MD_GPU_LAUNCH(s, isog_kernel(ISOG_K_PLOAD), g_pts, a);
         a.mode = 0;
         a.vval = desc->out_gradient ? desc->out_gradient + first * sizeof(md_gpu_float4) : j->m_vval.gpu;
         ok = ok && md_gpu_memset(s, a.vval, 0xFF, sizeof(md_gpu_float4) * nb);    // NaN where no value is made
-        ok = ok && MD_GPU_LAUNCH(s, isog_k[j->vk.k], g_eval, a);
+        ok = ok && MD_GPU_LAUNCH(s, isog_kernel(j->vk.k), g_eval, a);
         if (ok && desc->out_value) {
             a.pval = desc->out_value + first * sizeof(float);
-            ok = MD_GPU_LAUNCH(s, isog_k[ISOG_K_PSTORE], g_pts, a);
+            ok = MD_GPU_LAUNCH(s, isog_kernel(ISOG_K_PSTORE), g_pts, a);
         }
     }
     if (ok && off + nb >= n && desc->out_failed) ok = md_gpu_copy(s, desc->out_failed, j->m_counters.gpu + 7 * sizeof(uint32_t), sizeof(uint32_t));
@@ -2994,7 +3043,7 @@ static md_gto_iso_gpu_eval_job_t* isog_eval_job_create(md_gpu_stream_t s, const 
             return NULL;
         }
     }
-    if (desc->num_xyz > 0 && (!isog_kernels_ready() || !isog_set_current(s, set))) return NULL;
+    if (desc->num_xyz > 0 && (!isog_set_kernels(set) || !isog_set_current(s, set))) return NULL;
 
     md_gto_iso_gpu_eval_job_t* j = (md_gto_iso_gpu_eval_job_t*)calloc(1, sizeof(md_gto_iso_gpu_eval_job_t));
     if (!j) {
