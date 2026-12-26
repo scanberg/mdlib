@@ -41,6 +41,10 @@ static void radiance_make(md_gl_gbuffer_t* g) {
     texture_make(&g->radiance, GL_RGBA16F, GL_RGBA, GL_HALF_FLOAT, g->width, g->height, GL_NEAREST);
 }
 
+static void radiance_depth_make(md_gl_gbuffer_t* g) {
+    texture_make(&g->radiance_depth, GL_RG16F, GL_RG, GL_HALF_FLOAT, g->width, g->height, GL_NEAREST);
+}
+
 bool md_gl_gbuffer_resize(md_gl_gbuffer_t* g, int width, int height) {
     MD_ASSERT(g);
     // A window which is not shown has no size, but a framebuffer has to have one
@@ -57,6 +61,7 @@ bool md_gl_gbuffer_resize(md_gl_gbuffer_t* g, int width, int height) {
     texture_make(&g->pick,     GL_R32UI,             GL_RED_INTEGER,     GL_UNSIGNED_INT,   width, height, GL_NEAREST);
     texture_make(&g->overlay,  GL_RGBA8,             GL_RGBA,            GL_UNSIGNED_BYTE,  width, height, GL_NEAREST);
     if (g->radiance) radiance_make(g);
+    if (g->radiance_depth) radiance_depth_make(g);
 
     if (!g->fbo) glGenFramebuffers(1, &g->fbo);
     GLint prev = 0;
@@ -75,7 +80,7 @@ bool md_gl_gbuffer_resize(md_gl_gbuffer_t* g, int width, int height) {
 
 void md_gl_gbuffer_free(md_gl_gbuffer_t* g) {
     MD_ASSERT(g);
-    const GLuint textures[] = {g->depth, g->color, g->normal, g->velocity, g->pick, g->overlay, g->radiance};
+    const GLuint textures[] = {g->depth, g->color, g->normal, g->velocity, g->pick, g->overlay, g->radiance, g->radiance_depth};
     glDeleteTextures((GLsizei)MD_COUNTOF(textures), textures);
     glDeleteFramebuffers(1, &g->fbo);
     *g = (md_gl_gbuffer_t){0};
@@ -85,6 +90,12 @@ uint32_t md_gl_gbuffer_radiance(md_gl_gbuffer_t* g) {
     MD_ASSERT(g);
     if (!g->radiance && g->fbo) radiance_make(g);
     return g->radiance;
+}
+
+uint32_t md_gl_gbuffer_radiance_depth(md_gl_gbuffer_t* g) {
+    MD_ASSERT(g);
+    if (!g->radiance_depth && g->fbo) radiance_depth_make(g);
+    return g->radiance_depth;
 }
 
 static void framebuffer_bind(uint32_t fbo, int width, int height) {

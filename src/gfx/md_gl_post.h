@@ -119,6 +119,8 @@ typedef struct md_gl_post_input_t {
     md_gl_camera_t camera;          // It was drawn with. The views rigid, the projections with a near and a far plane
     // Blended over the surfaces, of the size of the G-buffer: that of the G-buffer or another, 0 for none
     uint32_t radiance;
+    // How far away that is (md_gl_gbuffer_radiance_depth), for the depth of field. 0: it stays sharp
+    uint32_t radiance_depth;
     // The light at the surfaces as found elsewhere (ray traced), textures of the size of the G-buffer. Each takes the place of what
     // is found in screen space by a share from 0 to 1, so that it can come in as it converges. 0 for none
     struct {

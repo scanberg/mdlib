@@ -61,6 +61,8 @@ typedef struct md_gl_gbuffer_t {
     uint32_t overlay;       // RGBA8.   Display colors, blended over the image as it is shown: lines, shapes, text
     uint32_t radiance;      // RGBA16F. Linear radiance, blended over the scene before it is: translucent surfaces. Not part of the
                             //          framebuffer, and only there once it was asked for (md_gl_gbuffer_radiance)
+    uint32_t radiance_depth;// RG16F.   How far away that is: alpha / the distance along the view axis, and alpha. Blended with its
+                            //          alpha as it is, for the mean of what is seen. Likewise (md_gl_gbuffer_radiance_depth)
 } md_gl_gbuffer_t;
 
 // Of another size than it is: made anew, of nothing. False if the framebuffer is not complete, which is logged
@@ -69,6 +71,7 @@ void md_gl_gbuffer_free(md_gl_gbuffer_t* gbuffer);
 
 // Made the first time, and not cleared: that is up to who draws into it
 uint32_t md_gl_gbuffer_radiance(md_gl_gbuffer_t* gbuffer);
+uint32_t md_gl_gbuffer_radiance_depth(md_gl_gbuffer_t* gbuffer);
 
 // For surfaces, all of the viewport: depth tested and written, back faces culled, not blended. begin also clears it, but for the
 // radiance

@@ -22,7 +22,8 @@
 
 uniform sampler2D u_texture;            // premultiplied radiance of the scene
 uniform sampler2D u_texture_coverage;   // r: coverage of the geometry, as the depth of field has blurred it, or the colors of the
-                                        // geometry (u_covers_color): covered where they have alpha
+                                        // geometry (u_covers_color): covered where they have alpha. g: of the isosurfaces, how
+                                        // much is not beyond their blurred edge
 uniform sampler2D u_texture_iso;        // of the isosurfaces, over the scene: premultiplied radiance and coverage. After DOF
 uniform sampler2D u_texture_overlay;    // display colors, over the image as it is shown (premultiplied)
 uniform int   u_covers_color = 0;
@@ -126,9 +127,12 @@ void main() {
         // the same: what comes through is what is seen over white less what is over black, the mean of the channels as there is but one
         // alpha. The edge of what is out of focus is a mix of its color with what is behind it, as such edges are: as light it would
         // be brighter than either over some
-        vec3 iso = scene * a_iso;
-        color = mix(encode(iso + u_background * (1.0 - a_iso)), encode(scene), a_geom);
-        hides = 1.0 - (1.0 - a_geom) * dot(encode(iso + (1.0 - a_iso)) - encode(iso), vec3(1.0 / 3.0));
+        float a_edge = (u_covers_color != 0 || u_use_iso == 0) ? 1.0 : geom.g;
+        float a_own  = min(a_iso / max(a_edge, 1.0e-3), 1.0);
+        vec3  iso    = scene * a_own;
+        color = mix(encode(u_background), encode(iso + u_background * (1.0 - a_own)), a_edge);
+        color = mix(color, encode(scene), a_geom);
+        hides = 1.0 - (1.0 - a_geom) * (1.0 - a_edge * (1.0 - dot(encode(iso + (1.0 - a_own)) - encode(iso), vec3(1.0 / 3.0))));
     }
     if (u_use_overlay != 0) {
         vec4 over = texelFetch(u_texture_overlay, px, 0);

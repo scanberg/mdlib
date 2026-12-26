@@ -20,13 +20,13 @@ uniform sampler2D u_tex_src;    // L = 0: half res (rgb, 1) * e; L >= 1: band L 
 uniform sampler2D u_tex_coc;    // .rg = (coc, coverage) * e, matching u_tex_src
 uniform sampler2D u_tex_up;     // near field of the levels above (L + 1 and up), bilinear
 uniform sampler2D u_tex_tile;   // tile pass 1: .b = smallest near CoC around the tile
-uniform sampler2D u_tex_up_cover;   // .r = coverage of u_tex_up
+uniform sampler2D u_tex_up_cover;   // as out_cover, of u_tex_up
 uniform int u_level;
 uniform int u_src_lod;          // level of u_tex_src / u_tex_coc holding this band
 uniform int u_top;              // coarsest band, it takes everything above it
 uniform int u_has_up;
 layout(location = 0) out vec4 out_frag;
-layout(location = 1) out vec4 out_cover;    // .r = sum of (coverage by the geometry, or not) * coverage
+layout(location = 1) out vec4 out_cover;    // .rg = sum of (coverage by the geometry, or not; coc) * coverage
 
 const float PI = 3.14159265;
 // Band L holds CoCs up to 2^(L + 1.5) (2.83 texels at its level), the reach is softened by half a texel
@@ -42,7 +42,7 @@ void main() {
     ivec2 t = ivec2(gl_FragCoord.xy);
     float scale = exp2(float(u_level));     // half-res px per texel of this level
     vec4  acc = vec4(0);
-    float cover = 0.0;
+    vec2  cover = vec2(0.0);
 
     // The two finest levels cover most pixels: skip them where nothing of their band is around (it reaches less than
     // a tile, the tile pass knows the smallest near CoC of the 3x3 tiles around)
@@ -66,7 +66,7 @@ void main() {
                 float w = clamp(c / scale - d + 0.5, 0.0, 1.0);
                 if (u_level == 0) w *= band_weight(c, 0, u_top);
                 acc   += s * w;
-                cover += sc.y * w;
+                cover += sc.yx * w;
             }
         }
         // Each texel holds the mean energy density of scale^2 half-res texels
@@ -84,11 +84,11 @@ void main() {
                        textureLod(u_tex_up, uv + vec2( d.x, -d.y), 0.0) +
                        textureLod(u_tex_up, uv + vec2(-d.x,  d.y), 0.0) +
                        textureLod(u_tex_up, uv + vec2( d.x,  d.y), 0.0));
-        cover += 0.25 * (textureLod(u_tex_up_cover, uv + vec2(-d.x, -d.y), 0.0).r +
-                         textureLod(u_tex_up_cover, uv + vec2( d.x, -d.y), 0.0).r +
-                         textureLod(u_tex_up_cover, uv + vec2(-d.x,  d.y), 0.0).r +
-                         textureLod(u_tex_up_cover, uv + vec2( d.x,  d.y), 0.0).r);
+        cover += 0.25 * (textureLod(u_tex_up_cover, uv + vec2(-d.x, -d.y), 0.0).rg +
+                         textureLod(u_tex_up_cover, uv + vec2( d.x, -d.y), 0.0).rg +
+                         textureLod(u_tex_up_cover, uv + vec2(-d.x,  d.y), 0.0).rg +
+                         textureLod(u_tex_up_cover, uv + vec2( d.x,  d.y), 0.0).rg);
     }
     out_frag  = acc;
-    out_cover = vec4(cover);
+    out_cover = vec4(cover, 0.0, 0.0);
 }

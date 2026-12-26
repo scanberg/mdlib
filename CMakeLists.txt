@@ -383,6 +383,8 @@ set(GL_POST_SHADER_FILES
   src/shaders/post/dof_gather.frag
   src/shaders/post/dof_near.frag
   src/shaders/post/dof_near_down.frag
+  src/shaders/post/dof_layer_down.frag
+  src/shaders/post/dof_layer.frag
   src/shaders/post/dof_prepass.frag
   src/shaders/post/dof_tile.frag
   src/shaders/post/fxaa.frag
