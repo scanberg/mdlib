@@ -942,25 +942,16 @@ UTEST(gto_gpu, plane_matches_volume) {
                 EXPECT_GT(m, 1.0e-3);
             }
         }
-        // orbitals: the first n occupied, as psi (1) or psi^2 (more)
-        static const size_t counts[] = {1, 4, 12};
-        for (int ci = 0; ci < 3; ++ci) {
-            const size_t n = counts[ci] < s.num_mo ? counts[ci] : s.num_mo;
-            const double** rows = (const double**)malloc(sizeof(double*) * n);
-            for (size_t i = 0; i < n; ++i) rows[i] = s.rows + (s.num_mo - 1 - i) * s.num_ao;   // from the highest
-            md_gpu_addr_t c = md_gpu_malloc(g.s, MD_GPU_MEM_DEVICE, md_gto_gpu_coeff_size_mo(n, s.num_ao)).gpu;
-            float* dst = (float*)md_gpu_upload_begin(g.s, c, md_gto_gpu_coeff_size_mo(n, s.num_ao));
-            md_gto_gpu_coeff_pack_mo(dst, rows, NULL, n, s.num_ao);
-            md_gpu_upload_end(g.s);
+        // the highest occupied orbital
+        {
             double ms[3] = {0, 0, 0};
             for (int k = 0; k < num_k; ++k) {
                 if (k == 2) { plane_pair_read(&pp, g.s); md_os_env_set("MD_GTO_GPU_NO_2D", "1"); }
                 md_gto_gpu_orbital_desc_t d = {
-                    .basis = g.basis, .atom_xyz = g.atoms, .coeff = c, .out_tex = k ? pp.t2 : pp.t3, .grid = k ? &pp.g2 : &pp.g3,
-                    .sample_offset = {0.5f, 0.5f, 0.5f}, .num_orbitals = n,
-                    .eval_mode = n == 1 ? MD_GTO_EVAL_MODE_PSI : MD_GTO_EVAL_MODE_PSI_SQUARED, .op = MD_GTO_OP_SET,
+                    .basis = g.basis, .atom_xyz = s.xyz, .coeff = s.rows + (s.num_mo - 1) * s.num_ao, .out_tex = k ? pp.t2 : pp.t3,
+                    .grid = k ? &pp.g2 : &pp.g3, .sample_offset = {0.5f, 0.5f, 0.5f},
                 };
-                md_gto_gpu_orbital_launch(g.s, &d);     // once to make its kernels, then (timed) again
+                ASSERT_TRUE(md_gto_gpu_orbital_launch(g.s, &d));    // once to make its kernels, then (timed) again
                 md_gpu_stream_sync(g.s);
                 if (timed) {
                     const md_tick_t t0 = md_tick_now();
@@ -972,16 +963,13 @@ UTEST(gto_gpu, plane_matches_volume) {
             }
             if (!timed) plane_pair_read(&pp, g.s);
             rel = plane_pair_diff(&pp, &m);
-            printf("  %-8s %zu orbital%s: max |plane - layer| / max = %.2e (max %.3g)", files[fi], n, n == 1 ? " " : "s", rel, m);
+            printf("  %-8s orbital: max |plane - layer| / max = %.2e (max %.3g)", files[fi], rel, m);
             if (timed) printf("; 1 layer %.1f ms (3D kernels %.1f ms)", ms[1], ms[2]);
             printf("\n");
-            // the shell kernel screens by |C| |phi| per block: other blocks, other shells at the cutoff (the basis's, 1e-6):
-            // a difference of that order, not relative to the values (2.2e-6 measured, mol, one orbital)
+            // the shells are screened by |C| |phi| per block: other blocks, other shells at the cutoff (the basis's, 1e-6):
+            // a difference of that order, not relative to the values
             EXPECT_LT(rel * m, 1.0e-5);
             EXPECT_GT(m, 1.0e-3);
-            md_gpu_stream_sync(g.s);
-            md_gpu_free(g.s, c);
-            free(rows);
         }
         md_gto_gpu_dmat_destroy(g.s, dm);
         plane_pair_free(&pp, g.s);

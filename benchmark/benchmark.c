@@ -44,9 +44,9 @@ static const struct {
     { "point_cloud", "a point cloud deposited and smoothed on the GPU",                    GPU_ONLY(bench_point_cloud) },
     { "vial",        "VIAL scripts, against the same in v1",                               bench_vial },
     { "allocator",   "the heap allocator",                                                 bench_allocator },
-    { "gto",         "densities, orbitals, ELF and LOL on a grid, on the GPU and the CPU", bench_gto },
+    { "gto",         "densities, an orbital, ELF and LOL on a grid, on the GPU and the CPU", bench_gto },
     { "esp",         "the electrostatic potential of a density (md_gto_int)",              bench_esp },
-    { "iso",         "isosurfaces of a density, ELF and LOL on the GPU",                   GPU_ONLY(bench_iso) },
+    { "iso",         "isosurfaces of a density, ELF, LOL and orbitals on the GPU",         GPU_ONLY(bench_iso) },
     { "topo",        "critical points of a density (md_topo), on the CPU and the GPU",     bench_topo },
 };
 

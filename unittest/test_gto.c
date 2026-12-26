@@ -474,8 +474,6 @@ static double compare_vlx_and_cube_gpu(md_gpu_device_t device, const float* atom
     double max_delta = DBL_MAX;
 
     md_gto_gpu_basis_t gpu_basis = NULL;
-    md_gpu_addr_t    atom_buf  = 0;
-    md_gpu_addr_t    coeff_buf = 0;
     md_gpu_mem_t     readback  = {0};
     md_gpu_texture_t out_tex   = NULL;
     md_gpu_stream_t stream    = md_gpu_stream_default(device, MD_GPU_STREAM_COMPUTE);
@@ -508,13 +506,9 @@ static double compare_vlx_and_cube_gpu(md_gpu_device_t device, const float* atom
     });
     if (!gpu_basis) goto done;
 
-    const uint32_t num_atoms = md_gto_gpu_basis_num_atoms(gpu_basis);
-    const uint32_t num_cgtos = md_gto_gpu_basis_num_cgtos(gpu_basis);
     const size_t voxel_count = (size_t)grid.dim[0] * (size_t)grid.dim[1] * (size_t)grid.dim[2];
     const size_t readback_size = sizeof(float) * voxel_count;
 
-    atom_buf  = md_gpu_malloc(stream, MD_GPU_MEM_DEVICE, md_gto_gpu_atom_buffer_size(num_atoms)).gpu;
-    coeff_buf = md_gpu_malloc(stream, MD_GPU_MEM_DEVICE, md_gto_gpu_coeff_size_mo(1, num_cgtos)).gpu;
     readback  = md_gpu_malloc(stream, MD_GPU_MEM_HOST_READ, readback_size);
     out_tex   = md_gpu_texture_create(stream, &(md_gpu_texture_desc_t){
         .type   = MD_GPU_TEX_3D,
@@ -524,38 +518,19 @@ static double compare_vlx_and_cube_gpu(md_gpu_device_t device, const float* atom
         .height = (uint32_t)grid.dim[1],
         .depth_or_layers = (uint32_t)grid.dim[2],
     });
-    if (!atom_buf || !coeff_buf || !out_tex || !readback.cpu) goto done;
-
-    /* Pack straight into the destination where that is safe, staging otherwise. */
-    {
-        float* p = (float*)md_gpu_upload_begin(stream, atom_buf, md_gto_gpu_atom_buffer_size(num_atoms));
-        if (!p) goto done;
-        md_gto_gpu_atom_pack(p, atom_xyz, sizeof(md_float3_t), num_atoms);
-        md_gpu_upload_end(stream);
-    }
-    const double* mo_coeffs[1] = {ao_coeffs};
-    {
-        float* p = (float*)md_gpu_upload_begin(stream, coeff_buf, md_gto_gpu_coeff_size_mo(1, num_cgtos));
-        if (!p) goto done;
-        md_gto_gpu_coeff_pack_mo(p, mo_coeffs, NULL, 1, num_cgtos);
-        md_gpu_upload_end(stream);
-    }
+    if (!out_tex || !readback.cpu) goto done;
 
     md_gto_gpu_orbital_desc_t orb_desc = {
         .basis = gpu_basis,
-        .atom_xyz = atom_buf,
-        .coeff = coeff_buf,
+        .atom_xyz = atom_xyz,
+        .coeff = ao_coeffs,
         .out_tex = out_tex,
         .grid = &grid,
-        .sample_offset = {0.0f, 0.0f, 0.0f},
-        .num_orbitals = 1,
-        .eval_mode = MD_GTO_EVAL_MODE_PSI,
-        .op = MD_GTO_OP_SET,
     };
 
     /* Program order within the stream is the whole dependency model: the copy
        sees the kernel's writes without any explicit barrier. */
-    md_gto_gpu_orbital_launch(stream, &orb_desc);
+    if (!md_gto_gpu_orbital_launch(stream, &orb_desc)) goto done;
     md_gpu_copy_from_texture(stream, readback.gpu, out_tex, NULL);
     md_gpu_stream_sync(stream);
 
@@ -596,8 +571,6 @@ done:
     md_gpu_texture_destroy(out_tex);
     md_gto_gpu_basis_destroy(stream, gpu_basis);
     md_gpu_free(stream, readback.gpu);
-    md_gpu_free(stream, coeff_buf);
-    md_gpu_free(stream, atom_buf);
     md_gto_gpu_shutdown();
 
     return max_delta;
@@ -792,170 +765,193 @@ UTEST(gto, density_gpu_algorithms_agree) {
     md_gpu_device_destroy(device);
 }
 
-// Every orbital algorithm against the CPU (double, at the voxels' centres) on the water orbitals: one orbital (psi), a
-// few (psi^2, one pass), many (psi^2, several passes / GEMM), and signed weights after squaring.
-UTEST(gto, orbital_gpu_algorithms_agree) {
+// A direction packed as RGB10A2 (md_gto_gpu_gradient_pack) against a gradient: the angle between them, or -1 where the
+// packed has none
+static double gto_test_normal_angle(uint32_t u, const double g[3]) {
+    if ((u >> 30) != 3u) return -1.0;
+    const double n[3] = { (double)(u & 1023u) / 1023.0 * 2.0 - 1.0, (double)((u >> 10) & 1023u) / 1023.0 * 2.0 - 1.0, (double)((u >> 20) & 1023u) / 1023.0 * 2.0 - 1.0 };
+    const double c = (n[0] * g[0] + n[1] * g[1] + n[2] * g[2]) / (sqrt(n[0] * n[0] + n[1] * n[1] + n[2] * n[2]) * sqrt(g[0] * g[0] + g[1] * g[1] + g[2] * g[2]));
+    return acos(MD_MIN(1.0, MD_MAX(-1.0, c)));
+}
+
+typedef struct gto_test_orbital_t {
+    md_gpu_stream_t  stream;
+    md_gpu_texture_t tex, nrm;
+    md_gpu_mem_t     rb, rbn;
+    float*           poison;
+    size_t           num_vox;
+} gto_test_orbital_t;
+
+// desc evaluated into tex (and nrm, with normals) of the grid's size, read back to rb (rbn), from textures full of NaN
+static bool gto_test_orbital_run(gto_test_orbital_t* t, md_gto_gpu_orbital_desc_t desc, bool normals) {
+    gto_test_poison(t->stream, t->tex, t->poison, t->num_vox);
+    gto_test_poison(t->stream, t->nrm, t->poison, t->num_vox);
+    desc.out_tex = t->tex;
+    desc.out_normals = normals ? t->nrm : NULL;
+    const bool ok = md_gto_gpu_orbital_launch(t->stream, &desc);
+    md_gpu_copy_from_texture(t->stream, t->rb.gpu, t->tex, NULL);
+    md_gpu_copy_from_texture(t->stream, t->rbn.gpu, t->nrm, NULL);
+    md_gpu_stream_sync(t->stream);
+    return ok;
+}
+
+// An orbital on a grid (md_gto_gpu_orbital_launch) against the CPU in double at the voxels' centres, by the kernel and by
+// the one before it (MD_GTO_ORBITAL=old): the value, its magnitude, and the normals where the isosurfaces are. Of water,
+// and of a made up basis of s to g shells on enough atoms for several chunks of shells, over a turned grid.
+UTEST(gto, orbital_gpu_matches_cpu) {
     md_gpu_device_t device = md_gpu_device_create(NULL);
     if (!device) {
         UTEST_SKIP(gto_test_no_device_reason());
     }
     md_gpu_stream_t stream = md_gpu_stream_default(device, MD_GPU_STREAM_COMPUTE);
-    md_temp_scope_t temp = md_temp_begin();
-
-    vlx_test_t t = {0};
-    ASSERT_TRUE(vlx_test_load(&t, MD_STR_LIT(MD_UNITTEST_DATA_DIR "/vlx/h2o.h5"), MD_MEGABYTES(32)));
-    const size_t num_atoms = t.sys.atom.count;
-    float* atom_xyz = (float*)md_temp_alloc_array(temp, float, 3 * num_atoms);
-    ASSERT_EQ(vlx_test_atom_xyz_bohr(atom_xyz, 3 * num_atoms, &t), num_atoms);
-    md_gto_basis_t basis = {0};
-    ASSERT_TRUE(qm_test_basis(&basis, &t));
-    const size_t num_ao = md_gto_basis_num_ao(&basis);
-
-    const md_attribute_t* c_attr = md_attributes_find(&t.sys.attributes, MD_STR_LIT("orbital/alpha/coefficient"));
-    ASSERT_TRUE(c_attr != NULL);
-    const size_t num_mo = md_attribute_element_count(&c_attr->format) / num_ao;
-    ASSERT_GE(num_mo, (size_t)12);
-    double** mo = (double**)md_temp_alloc_array(temp, double*, num_mo);
-    for (size_t m = 0; m < num_mo; ++m) {
-        mo[m] = (double*)md_temp_alloc_array(temp, double, num_ao);
-        ASSERT_EQ(qm_test_row(mo[m], num_ao, &t, MD_STR_LIT("orbital/alpha/coefficient"), m), num_ao);
-    }
-
     md_gto_gpu_initialize(device);
-    md_gto_gpu_basis_t gb = md_gto_gpu_basis_create(stream, &(md_gto_gpu_basis_desc_t){ .basis = &basis, .cutoff = 1.0e-6 });
-    ASSERT_TRUE(gb != NULL);
-    md_gpu_addr_t atoms   = md_gpu_malloc(stream, MD_GPU_MEM_DEVICE, md_gto_gpu_atom_buffer_size(num_atoms)).gpu;
-    md_gpu_addr_t coeff   = md_gpu_malloc(stream, MD_GPU_MEM_DEVICE, md_gto_gpu_coeff_size_mo(num_mo, num_ao)).gpu;
-    md_gpu_addr_t weights = md_gpu_malloc(stream, MD_GPU_MEM_DEVICE, sizeof(float) * num_mo).gpu;
-    float* w = (float*)md_temp_alloc_array(temp, float, num_mo);
-    for (size_t m = 0; m < num_mo; ++m) w[m] = (m & 1) ? -0.5f : 1.0f + 0.1f * (float)m;
-    {
-        float* p = (float*)md_gpu_upload_begin(stream, atoms, md_gto_gpu_atom_buffer_size(num_atoms));
-        md_gto_gpu_atom_pack(p, atom_xyz, 0, num_atoms);
-        md_gpu_upload_end(stream);
-        p = (float*)md_gpu_upload_begin(stream, coeff, md_gto_gpu_coeff_size_mo(num_mo, num_ao));
-        md_gto_gpu_coeff_pack_mo(p, (const double* const*)mo, NULL, num_mo, num_ao);
-        md_gpu_upload_end(stream);
-        md_gpu_upload(stream, weights, w, sizeof(float) * num_mo);
-    }
 
-    const int gd[3] = { 37, 29, 34 };
-    md_grid_t grid = {
-        .orientation = md_float3x3_ident(),
-        .origin  = md_float3_set(-5.5f, -4.3f, -5.0f),
-        .spacing = md_float3_set(0.3f, 0.3f, 0.3f),
-        .dim     = { gd[0], gd[1], gd[2] },
-    };
-    const size_t num_vox = (size_t)gd[0] * gd[1] * gd[2];
-    md_gpu_texture_t tex = md_gpu_texture_create(stream, &(md_gpu_texture_desc_t){
-        .type = MD_GPU_TEX_3D, .format = MD_GPU_FORMAT_R32_FLOAT, .usage = MD_GPU_TEX_STORAGE,
-        .width = (uint32_t)gd[0], .height = (uint32_t)gd[1], .depth_or_layers = (uint32_t)gd[2],
-    });
-    md_gpu_mem_t rb = md_gpu_malloc(stream, MD_GPU_MEM_HOST_READ, sizeof(float) * num_vox);
-    ASSERT_TRUE(tex && rb.cpu);
-    float* ref = (float*)md_temp_alloc_array(temp, float, num_vox);
-    float* acc = (float*)md_temp_alloc_array(temp, float, num_vox);
-    float* nan_buf = (float*)md_temp_alloc_array(temp, float, num_vox);
+    enum { WATER, MADE_UP, NUM_CASES };
+    for (int ci = 0; ci < NUM_CASES; ++ci) {
+        md_temp_scope_t temp = md_temp_begin();
+        vlx_test_t t = {0};
+        md_gto_basis_t basis = {0};
+        float*  xyz = NULL;
+        double* coeff = NULL;
+        size_t  num_atoms = 0;
+        md_grid_t grid = { .orientation = md_float3x3_ident(), .spacing = md_float3_set(0.3f, 0.3f, 0.3f), .dim = { 37, 29, 34 } };
+        if (ci == WATER) {
+            ASSERT_TRUE(vlx_test_load(&t, MD_STR_LIT(MD_UNITTEST_DATA_DIR "/vlx/h2o.h5"), MD_MEGABYTES(32)));
+            num_atoms = t.sys.atom.count;
+            xyz = md_temp_alloc_array(temp, float, 3 * num_atoms);
+            ASSERT_EQ(vlx_test_atom_xyz_bohr(xyz, 3 * num_atoms, &t), num_atoms);
+            ASSERT_TRUE(qm_test_basis(&basis, &t));
+            coeff = md_temp_alloc_array(temp, double, md_gto_basis_num_ao(&basis));
+            ASSERT_EQ(qm_test_row(coeff, md_gto_basis_num_ao(&basis), &t, MD_STR_LIT("orbital/alpha/coefficient"), 4), md_gto_basis_num_ao(&basis));
+            grid.origin = md_float3_set(-5.5f, -4.3f, -5.0f);
+        } else {
+            enum { ATOMS = 90, LMAX = 4 };
+            num_atoms = ATOMS;
+            xyz = md_temp_alloc_array(temp, float, 3 * ATOMS);
+            basis.shells = md_temp_alloc_array(temp, md_gto_shell_t, ATOMS * (LMAX + 1));
+            basis.alpha  = md_temp_alloc_array(temp, float, 2 * ATOMS * (LMAX + 1));
+            basis.coeff  = md_temp_alloc_array(temp, float, 2 * ATOMS * (LMAX + 1));
+            uint32_t rnd = 12345u;
+            #define RND() ((float)((rnd = rnd * 1664525u + 1013904223u) >> 8) / 16777216.0f)
+            for (int i = 0; i < 3 * ATOMS; ++i) xyz[i] = RND() * 24.0f - 12.0f;     // around the grid, most of them outside
+            for (uint32_t l = 0; l <= LMAX; ++l) for (uint32_t i = 0; i < ATOMS; ++i) {
+                basis.shells[basis.num_shells++] = (md_gto_shell_t){ .atom_idx = i, .primitive_offset = basis.num_primitives, .num_primitives = 2, .l = l };
+                for (int k = 0; k < 2; ++k) {
+                    basis.alpha[basis.num_primitives] = 0.3f + 1.5f * RND();
+                    basis.coeff[basis.num_primitives] = 0.2f + RND();
+                    basis.num_primitives++;
+                }
+            }
+            const size_t na = md_gto_basis_num_ao(&basis);
+            coeff = md_temp_alloc_array(temp, double, na);
+            for (size_t i = 0; i < na; ++i) coeff[i] = (2.0 * RND() - 1.0) * (i % 7 == 0 ? 0.0 : i % 5 == 0 ? 1.0e-3 : 0.1);
+            #undef RND
+            const float c = cosf(0.6f), q = sinf(0.6f);
+            grid.orientation.col[0] = md_float3_set(c, q, 0.0f);
+            grid.orientation.col[1] = md_float3_set(-q, c, 0.0f);
+            grid.origin = md_float3_set(-1.5f, -6.0f, -5.0f);
+        }
+        const size_t num_ao = md_gto_basis_num_ao(&basis);
 
-    // Evaluates into `dst`; mo_first selects the first coefficient row.
-    #define RUN_ORBITALS(dst, first, count, mode_, algo_, exact_, w_)                                   \
-        do {                                                                                           \
-            md_gto_gpu_orbital_desc_t od = {                                                           \
-                .basis = gb, .atom_xyz = atoms, .coeff = coeff + sizeof(float) * num_ao * (first),     \
-                .out_tex = tex, .grid = &grid, .sample_offset = {0.5f, 0.5f, 0.5f},                    \
-                .num_orbitals = (count), .eval_mode = (mode_), .op = MD_GTO_OP_SET,                    \
-                .weights = (w_), .algorithm = (algo_),                                                 \
-                .exact_screening = (exact_), .scratch_bytes = 256 * 1024,                              \
-            };                                                                                         \
-            gto_test_poison(stream, tex, nan_buf, num_vox);                                            \
-            md_gto_gpu_orbital_launch(stream, &od);                                                    \
-            md_gpu_copy_from_texture(stream, rb.gpu, tex, NULL);                                       \
-            md_gpu_stream_sync(stream);                                                                \
-            md_memcpy((dst), rb.cpu, sizeof(float) * num_vox);                                            \
-        } while (0)
+        const int* gd = grid.dim;
+        gto_test_orbital_t o = { .stream = stream, .num_vox = (size_t)gd[0] * gd[1] * gd[2] };
+        md_gpu_texture_desc_t td = { .type = MD_GPU_TEX_3D, .format = MD_GPU_FORMAT_R32_FLOAT, .usage = MD_GPU_TEX_STORAGE,
+            .width = (uint32_t)gd[0], .height = (uint32_t)gd[1], .depth_or_layers = (uint32_t)gd[2] };
+        o.tex = md_gpu_texture_create(stream, &td);
+        td.format = MD_GPU_FORMAT_R32_UINT;
+        o.nrm = md_gpu_texture_create(stream, &td);
+        o.rb  = md_gpu_malloc(stream, MD_GPU_MEM_HOST_READ, sizeof(float) * o.num_vox);
+        o.rbn = md_gpu_malloc(stream, MD_GPU_MEM_HOST_READ, sizeof(uint32_t) * o.num_vox);
+        o.poison = md_temp_alloc_array(temp, float, o.num_vox);
+        md_gto_gpu_basis_t gb = md_gto_gpu_basis_create(stream, &(md_gto_gpu_basis_desc_t){ .basis = &basis, .cutoff = 1.0e-6 });
+        ASSERT_TRUE(o.tex && o.nrm && o.rb.cpu && o.rbn.cpu && gb);
 
-    typedef struct { md_gto_gpu_orbital_algo_t algo; bool exact; const char* name; } cfg_t;
-    const cfg_t cfgs[] = {
-        { MD_GTO_GPU_ORBITAL_ALGO_DEFAULT, false, "default" },
-        { MD_GTO_GPU_ORBITAL_ALGO_SHELL,   true,  "shell exact" },
-        { MD_GTO_GPU_ORBITAL_ALGO_SHELL,   false, "shell" },
-        { MD_GTO_GPU_ORBITAL_ALGO_GEMM,    false, "gemm" },
-    };
-    typedef struct { size_t first, count; md_gto_eval_mode_t mode; const char* name; } set_t;
-    const set_t sets[] = {
-        { 4, 1, MD_GTO_EVAL_MODE_PSI,         "1 orbital, psi" },
-        { 0, 6, MD_GTO_EVAL_MODE_PSI_SQUARED, "6 orbitals, psi^2" },
-        { 0, 12, MD_GTO_EVAL_MODE_PSI_SQUARED, "12 orbitals, psi^2" },
-        { 0, num_mo, MD_GTO_EVAL_MODE_PSI,    "all orbitals, psi" },
-    };
-    // every orbital at every voxel's centre, on the CPU in double: psi[v * num_mo + m]
-    double* psi = (double*)md_temp_alloc_array(temp, double, num_vox * num_mo);
-    {
-        double* ao = (double*)md_temp_alloc_array(temp, double, num_ao);
-        for (int z = 0; z < gd[2]; ++z) for (int y = 0; y < gd[1]; ++y) for (int x = 0; x < gd[0]; ++x) {
-            const double p[3] = { grid.origin.x + (x + 0.5) * grid.spacing.x, grid.origin.y + (y + 0.5) * grid.spacing.y, grid.origin.z + (z + 0.5) * grid.spacing.z };
-            qm_test_ao_at(ao, NULL, &basis, atom_xyz, p);
-            const size_t v = ((size_t)z * gd[1] + y) * gd[0] + x;
-            for (size_t m = 0; m < num_mo; ++m) {
-                double u = 0.0;
-                for (size_t i = 0; i < num_ao; ++i) u += mo[m][i] * ao[i];
-                psi[v * num_mo + m] = u;
+        double* psi  = md_temp_alloc_array(temp, double, o.num_vox);
+        double* gpsi = md_temp_alloc_array(temp, double, 3 * o.num_vox);
+        float*  ref  = md_temp_alloc_array(temp, float, o.num_vox);
+        double  max  = 0.0;
+        {
+            double* ao = md_temp_alloc_array(temp, double, 4 * num_ao);
+            double* aog = ao + num_ao;
+            for (int z = 0; z < gd[2]; ++z) for (int y = 0; y < gd[1]; ++y) for (int x = 0; x < gd[0]; ++x) {
+                const double u[3] = { (x + 0.5) * grid.spacing.x, (y + 0.5) * grid.spacing.y, (z + 0.5) * grid.spacing.z };
+                double p[3];
+                for (int k = 0; k < 3; ++k) p[k] = grid.origin.elem[k] + grid.orientation.col[0].elem[k] * u[0] + grid.orientation.col[1].elem[k] * u[1] + grid.orientation.col[2].elem[k] * u[2];
+                qm_test_ao_at(ao, aog, &basis, xyz, p);
+                const size_t v = ((size_t)z * gd[1] + y) * gd[0] + x;
+                psi[v] = gpsi[3 * v] = gpsi[3 * v + 1] = gpsi[3 * v + 2] = 0.0;
+                for (size_t i = 0; i < num_ao; ++i) {
+                    psi[v] += coeff[i] * ao[i];
+                    for (int k = 0; k < 3; ++k) gpsi[3 * v + k] += coeff[i] * aog[3 * i + k];
+                }
+                max = MD_MAX(max, fabs(psi[v]));
             }
         }
-    }
-    for (size_t si = 0; si < MD_COUNTOF(sets); ++si) {
-        const set_t* S = &sets[si];
-        for (size_t v = 0; v < num_vox; ++v) {
-            double r = 0.0;
-            for (size_t m = S->first; m < S->first + S->count; ++m) r += S->mode == MD_GTO_EVAL_MODE_PSI ? psi[v * num_mo + m] : psi[v * num_mo + m] * psi[v * num_mo + m];
-            ref[v] = (float)r;
-        }
-        double ref_max = 0.0;
-        for (size_t v = 0; v < num_vox; ++v) {
-            ASSERT_TRUE(gto_test_is_finite(ref[v]));
-            ref_max = MD_MAX(ref_max, fabs(ref[v]));
-        }
-        EXPECT_GT(ref_max, 1.0e-3);
-        for (size_t ci = 0; ci < MD_COUNTOF(cfgs); ++ci) {
-            RUN_ORBITALS(acc, S->first, S->count, S->mode, cfgs[ci].algo, cfgs[ci].exact, 0);
-            const double rel = gto_test_rel_diff(acc, ref, num_vox, ref_max);
-            printf("orbitals [%s] %s: max |diff| / max |ref| = %.3e\n", S->name, cfgs[ci].name, rel);
-            EXPECT_LT(rel, cfgs[ci].exact || cfgs[ci].algo == MD_GTO_GPU_ORBITAL_ALGO_GEMM ? 1.0e-5 : 1.0e-4);
-        }
-    }
+        EXPECT_GT(max, 1.0e-2);
 
-    // Signed weights after squaring: sum_m w_m psi_m^2.
-    {
-        const size_t count = 10;
-        for (size_t v = 0; v < num_vox; ++v) {
-            double r = 0.0;
-            for (size_t m = 0; m < count; ++m) r += w[m] * psi[v * num_mo + m] * psi[v * num_mo + m];
-            ref[v] = (float)r;
+        const md_gto_gpu_orbital_desc_t desc = { .basis = gb, .atom_xyz = xyz, .coeff = coeff, .grid = &grid, .sample_offset = {0.5f, 0.5f, 0.5f} };
+        for (int old = 0; old < 2; ++old) {
+            md_os_env_set("MD_GTO_ORBITAL", old ? "old" : NULL);
+            for (int mode = 0; mode < 3; ++mode) {     // the value, with the normals, the magnitude with the normals
+                md_gto_gpu_orbital_desc_t d = desc;
+                d.magnitude = mode == 2;
+                ASSERT_TRUE(gto_test_orbital_run(&o, d, mode > 0));
+                for (size_t v = 0; v < o.num_vox; ++v) ref[v] = (float)(d.magnitude ? fabs(psi[v]) : psi[v]);
+                const double rel = gto_test_rel_diff((const float*)o.rb.cpu, ref, o.num_vox, max);
+                double angle = 0.0;
+                size_t num_iso = 0;
+                if (mode > 0) {
+                    const uint32_t* pk = (const uint32_t*)o.rbn.cpu;
+                    for (size_t v = 0; v < o.num_vox; ++v) {
+                        if (fabs(psi[v]) < 5.0e-3 * max) continue;
+                        const double sg = d.magnitude && psi[v] < 0.0 ? -1.0 : 1.0;
+                        const double g[3] = { sg * gpsi[3 * v], sg * gpsi[3 * v + 1], sg * gpsi[3 * v + 2] };
+                        if (g[0] * g[0] + g[1] * g[1] + g[2] * g[2] < 1.0e-6 * max * max) continue;    // near an extremum: of no direction
+                        const double an = gto_test_normal_angle(pk[v], g);
+                        angle = an < 0.0 ? 10.0 : MD_MAX(angle, an);
+                        num_iso++;
+                    }
+                    EXPECT_GT(num_iso, (size_t)1000);
+                }
+                printf("  %s, %s, %s: max |diff| / max %.2e", ci == WATER ? "water" : "made up", old ? "old" : "new", mode == 0 ? "psi" : mode == 1 ? "psi and normals" : "|psi| and normals", rel);
+                if (mode > 0) printf(", normals within %.2e rad at %zu voxels", angle, num_iso);
+                printf("\n");
+                EXPECT_LT(rel, 2.0e-5);
+                EXPECT_LT(angle, 5.0e-3);
+            }
         }
-        double ref_max = 0.0;
-        for (size_t v = 0; v < num_vox; ++v) ref_max = MD_MAX(ref_max, fabs(ref[v]));
-        for (size_t ci = 1; ci < MD_COUNTOF(cfgs); ++ci) {
-            RUN_ORBITALS(acc, 0, count, MD_GTO_EVAL_MODE_PSI_SQUARED, cfgs[ci].algo, cfgs[ci].exact, weights);
-            const double rel = gto_test_rel_diff(acc, ref, num_vox, ref_max);
-            printf("orbitals [10, signed weights] %s: max |diff| / max |ref| = %.3e\n", cfgs[ci].name, rel);
-            EXPECT_LT(rel, cfgs[ci].exact || cfgs[ci].algo == MD_GTO_GPU_ORBITAL_ALGO_GEMM ? 1.0e-5 : 1.0e-4);
-        }
-    }
-    #undef RUN_ORBITALS
+        md_os_env_set("MD_GTO_ORBITAL", NULL);
 
-    md_gpu_free(stream, rb.gpu);
-    md_gpu_texture_destroy(tex);
-    md_gpu_free(stream, weights);
-    md_gpu_free(stream, coeff);
-    md_gpu_free(stream, atoms);
-    md_gto_gpu_basis_destroy(stream, gb);
-    md_gpu_stream_sync(stream);
+        // In as many submissions as it has layers of blocks: the same, bit for bit
+        float* whole = md_temp_alloc_array(temp, float, o.num_vox);
+        ASSERT_TRUE(gto_test_orbital_run(&o, desc, false));
+        md_memcpy(whole, o.rb.cpu, sizeof(float) * o.num_vox);
+        md_gto_gpu_orbital_desc_t pieces = desc;
+        pieces.piece_work = 1;
+        ASSERT_TRUE(gto_test_orbital_run(&o, pieces, false));
+        EXPECT_EQ(memcmp(whole, o.rb.cpu, sizeof(float) * o.num_vox), 0);
+
+        // No coefficient: 0 everywhere
+        double* zero = md_temp_alloc_zero_array(temp, double, num_ao);
+        md_gto_gpu_orbital_desc_t none = desc;
+        none.coeff = zero;
+        ASSERT_TRUE(gto_test_orbital_run(&o, none, true));
+        size_t num_other = 0;
+        for (size_t v = 0; v < o.num_vox; ++v) num_other += ((const float*)o.rb.cpu)[v] != 0.0f;
+        EXPECT_EQ(num_other, (size_t)0);
+
+        md_gto_gpu_basis_destroy(stream, gb);
+        md_gpu_free(stream, o.rbn.gpu);
+        md_gpu_free(stream, o.rb.gpu);
+        md_gpu_texture_destroy(o.nrm);
+        md_gpu_texture_destroy(o.tex);
+        md_gpu_stream_sync(stream);
+        if (ci == WATER) qm_test_free(&t);
+        md_temp_end(temp);
+    }
     md_gto_gpu_shutdown();
-    qm_test_free(&t);
-    md_temp_end(temp);
     md_gpu_device_destroy(device);
 }
-
 
 // max |a - ref| over every component / max |ref|, or DBL_MAX for a value of a not finite. a: RGBA (xyz the gradient),
 // ref: xyz
@@ -970,10 +966,9 @@ static double gto_test_grad_rel_diff(const float* a, const double* ref, size_t n
     return d / ref_max;
 }
 
-// The gradients the GPU evaluations write beside their values (out_grad), against the CPU's analytic ones in double at
-// the voxels' centres: an orbital (psi), its magnitude (ABS: sign(psi) grad psi), a sum of two launches (ADD), signed
-// weights of squares (sum w 2 psi grad psi), the density (ELF's passes: 2 sum grad phi D phi); and the normals packed
-// as RGB10A2 (md_gto_gpu_gradient_pack) against the direction of the density's.
+// The gradient the GPU evaluation of a density writes beside its value (out_grad, by ELF's passes: 2 sum grad phi D phi),
+// against the CPU's analytic one in double at the voxels' centres; and the normals packed as RGB10A2
+// (md_gto_gpu_gradient_pack) against its direction.
 UTEST(gto, gradients_gpu_match_cpu) {
     md_gpu_device_t device = md_gpu_device_create(NULL);
     if (!device) {
@@ -991,12 +986,6 @@ UTEST(gto, gradients_gpu_match_cpu) {
     ASSERT_TRUE(qm_test_basis(&basis, &t));
     const size_t num_ao = md_gto_basis_num_ao(&basis);
 
-    const size_t num_mo = 8;
-    double** mo = (double**)md_temp_alloc_array(temp, double*, num_mo);
-    for (size_t m = 0; m < num_mo; ++m) {
-        mo[m] = (double*)md_temp_alloc_array(temp, double, num_ao);
-        ASSERT_EQ(qm_test_row(mo[m], num_ao, &t, MD_STR_LIT("orbital/alpha/coefficient"), m), num_ao);
-    }
     size_t dim = 0;
     double* D = qm_test_density(&t, MD_STR_LIT("orbital/total/density"), &dim);
     if (!D) D = qm_test_density(&t, MD_STR_LIT("orbital/alpha/density"), &dim);
@@ -1007,18 +996,10 @@ UTEST(gto, gradients_gpu_match_cpu) {
     md_gto_gpu_basis_t gb = md_gto_gpu_basis_create(stream, &(md_gto_gpu_basis_desc_t){ .basis = &basis, .cutoff = 1.0e-6 });
     ASSERT_TRUE(gb != NULL);
     md_gpu_addr_t atoms   = md_gpu_malloc(stream, MD_GPU_MEM_DEVICE, md_gto_gpu_atom_buffer_size(num_atoms)).gpu;
-    md_gpu_addr_t coeff   = md_gpu_malloc(stream, MD_GPU_MEM_DEVICE, md_gto_gpu_coeff_size_mo(num_mo, num_ao)).gpu;
-    md_gpu_addr_t weights = md_gpu_malloc(stream, MD_GPU_MEM_DEVICE, sizeof(float) * num_mo).gpu;
-    float w[8];
-    for (size_t m = 0; m < num_mo; ++m) w[m] = (m & 1) ? -0.5f : 1.0f + 0.1f * (float)m;
     {
         float* p = (float*)md_gpu_upload_begin(stream, atoms, md_gto_gpu_atom_buffer_size(num_atoms));
         md_gto_gpu_atom_pack(p, atom_xyz, 0, num_atoms);
         md_gpu_upload_end(stream);
-        p = (float*)md_gpu_upload_begin(stream, coeff, md_gto_gpu_coeff_size_mo(num_mo, num_ao));
-        md_gto_gpu_coeff_pack_mo(p, (const double* const*)mo, NULL, num_mo, num_ao);
-        md_gpu_upload_end(stream);
-        md_gpu_upload(stream, weights, w, sizeof(float) * num_mo);
     }
     // the whole density matrix in tiles (every pair kept)
     md_gto_gpu_dmat_t dmw = qm_test_gpu_dmat_from_matrix(stream, &basis, atom_xyz, 0, D, 1.0e-300, 1.0e6);
@@ -1046,9 +1027,7 @@ UTEST(gto, gradients_gpu_match_cpu) {
     md_gpu_mem_t rbp = md_gpu_malloc(stream, MD_GPU_MEM_HOST_READ, sizeof(uint32_t) * num_vox);
     ASSERT_TRUE(tex && gtex && ptex && rb.cpu && rbg.cpu && rbp.cpu);
 
-    // the CPU's, in double: psi and grad psi of each orbital, rho and grad rho
-    double* psi  = (double*)md_temp_alloc_array(temp, double, num_vox * num_mo);
-    double* gpsi = (double*)md_temp_alloc_array(temp, double, 3 * num_vox * num_mo);
+    // the CPU's, in double: rho and grad rho
     double* rho  = (double*)md_temp_alloc_array(temp, double, num_vox);
     double* grho = (double*)md_temp_alloc_array(temp, double, 3 * num_vox);
     {
@@ -1059,15 +1038,6 @@ UTEST(gto, gradients_gpu_match_cpu) {
             const double p[3] = { grid.origin.x + (x + 0.5) * 0.3, grid.origin.y + (y + 0.5) * 0.3, grid.origin.z + (z + 0.5) * 0.3 };
             qm_test_ao_at(ao, aog, &basis, atom_xyz, p);
             const size_t v = ((size_t)z * gd[1] + y) * gd[0] + x;
-            for (size_t m = 0; m < num_mo; ++m) {
-                double u = 0.0, g[3] = {0, 0, 0};
-                for (size_t i = 0; i < num_ao; ++i) {
-                    u += mo[m][i] * ao[i];
-                    for (int q = 0; q < 3; ++q) g[q] += mo[m][i] * aog[3 * i + q];
-                }
-                psi[v * num_mo + m] = u;
-                for (int q = 0; q < 3; ++q) gpsi[3 * (v * num_mo + m) + q] = g[q];
-            }
             double r = 0.0, g[3] = {0, 0, 0};
             for (size_t i = 0; i < num_ao; ++i) {
                 double u = 0.0;
@@ -1103,65 +1073,6 @@ UTEST(gto, gradients_gpu_match_cpu) {
             EXPECT_LT(rg, 3.0 * (tol));     /* three components summed in float */        \
         } while (0)
 
-    // the orbitals, by the shell kernel with its gradient
-    #define GT_ORB(first, count, mode_, op_, w_)                                          \
-        do {                                                                              \
-            md_gto_gpu_orbital_desc_t od = {                                              \
-                .basis = gb, .atom_xyz = atoms, .coeff = coeff + sizeof(float) * num_ao * (first), \
-                .out_tex = tex, .out_grad = gtex, .grid = &grid, .sample_offset = {0.5f, 0.5f, 0.5f}, \
-                .num_orbitals = (count), .eval_mode = (mode_), .op = (op_), .weights = (w_), \
-                .exact_screening = true,                                                  \
-            };                                                                            \
-            md_gto_gpu_orbital_launch(stream, &od);                                       \
-        } while (0)
-
-    {   // one orbital
-        gto_test_poison(stream, tex, nan_buf, num_vox);
-        gto_test_poison(stream, gtex, nan_buf, 4 * num_vox);
-        GT_ORB(4, 1, MD_GTO_EVAL_MODE_PSI, MD_GTO_OP_SET, 0);
-        GT_READ();
-        for (size_t v = 0; v < num_vox; ++v) {
-            vref[v] = (float)psi[v * num_mo + 4];
-            for (int q = 0; q < 3; ++q) gref[3 * v + q] = gpsi[3 * (v * num_mo + 4) + q];
-        }
-        GT_CHECK("psi", 1.0e-5);
-    }
-    {   // its magnitude
-        GT_ORB(4, 1, MD_GTO_EVAL_MODE_PSI, MD_GTO_OP_SET | MD_GTO_OP_ABS, 0);
-        GT_READ();
-        for (size_t v = 0; v < num_vox; ++v) {
-            const double x = psi[v * num_mo + 4];
-            const double sg = x > 0.0 ? 1.0 : x < 0.0 ? -1.0 : 0.0;
-            vref[v] = (float)fabs(x);
-            for (int q = 0; q < 3; ++q) gref[3 * v + q] = sg * gpsi[3 * (v * num_mo + 4) + q];
-        }
-        GT_CHECK("|psi|", 1.0e-5);
-    }
-    {   // two orbitals, as a set and an add
-        GT_ORB(2, 1, MD_GTO_EVAL_MODE_PSI, MD_GTO_OP_SET, 0);
-        GT_ORB(3, 1, MD_GTO_EVAL_MODE_PSI, MD_GTO_OP_ADD, 0);
-        GT_READ();
-        for (size_t v = 0; v < num_vox; ++v) {
-            vref[v] = (float)(psi[v * num_mo + 2] + psi[v * num_mo + 3]);
-            for (int q = 0; q < 3; ++q) gref[3 * v + q] = gpsi[3 * (v * num_mo + 2) + q] + gpsi[3 * (v * num_mo + 3) + q];
-        }
-        GT_CHECK("psi_2 + psi_3 (add)", 1.0e-5);
-    }
-    {   // signed weights of squares, several orbitals a pass
-        GT_ORB(0, num_mo, MD_GTO_EVAL_MODE_PSI_SQUARED, MD_GTO_OP_SET, weights);
-        GT_READ();
-        for (size_t v = 0; v < num_vox; ++v) {
-            double r = 0.0, g[3] = {0, 0, 0};
-            for (size_t m = 0; m < num_mo; ++m) {
-                const double x = psi[v * num_mo + m];
-                r += w[m] * x * x;
-                for (int q = 0; q < 3; ++q) g[q] += w[m] * 2.0 * x * gpsi[3 * (v * num_mo + m) + q];
-            }
-            vref[v] = (float)r;
-            for (int q = 0; q < 3; ++q) gref[3 * v + q] = g[q];
-        }
-        GT_CHECK("sum w psi^2", 1.0e-5);
-    }
     {   // the density, a launch and a job of the packed matrix, and a launch of it in tiles (a dmat)
         md_gto_gpu_dmat_t dm = qm_test_gpu_dmat_from_matrix(stream, &basis, atom_xyz, 0, D, 1.0e-6, 0.0);
         ASSERT_TRUE(dm != NULL);
@@ -1229,7 +1140,6 @@ UTEST(gto, gradients_gpu_match_cpu) {
         EXPECT_LT(max_cpu, 5.0e-3);
         EXPECT_EQ(bad_alpha, (size_t)0);
     }
-    #undef GT_ORB
     #undef GT_CHECK
     #undef GT_READ
 
@@ -1239,9 +1149,7 @@ UTEST(gto, gradients_gpu_match_cpu) {
     md_gpu_texture_destroy(ptex);
     md_gpu_texture_destroy(gtex);
     md_gpu_texture_destroy(tex);
-    md_gpu_free(stream, weights);
     md_gto_gpu_dmat_destroy(stream, dmw);
-    md_gpu_free(stream, coeff);
     md_gpu_free(stream, atoms);
     md_gto_gpu_basis_destroy(stream, gb);
     md_gpu_stream_sync(stream);

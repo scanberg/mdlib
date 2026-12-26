@@ -36,9 +36,8 @@
 //   EPILOGUE   IGemmEpilogue: the part of X of each column tile (take<R, M>, R = RP and M = RM).
 //
 // What uses it: the density (eval_gto_density_core.slang: symmetric, ncols = nk), ELF and LOL
-// (eval_gto_localization_core.slang: symmetric, four rows a voxel), the orbitals (eval_gto_mo_gemm.slang: B the
-// orbitals' coefficients, ncols the orbitals), a density matrix's tiles from orbitals (gto_dmat.slang: P_I^T diag(w) P_J,
-// 16 x 128 per group of 16 x 4 threads), the isosurface GEMMs (gto_iso_gpu.slang, staged), the topology sweep's D and
+// (eval_gto_localization_core.slang: symmetric, four rows a voxel), a density matrix's tiles from orbitals
+// (gto_dmat.slang: P_I^T diag(w) P_J, 16 x 128 per group of 16 x 4 threads), the isosurface GEMMs (gto_iso_gpu.slang, staged), the topology sweep's D and
 // |D| times the AO channels (topo_gto_cube.slang gemm_main: staged, strided columns, |A| slots, full chunks).
 //
 // A SYMMETRIC product (B = w o D of a symmetric D, w 1 on the diagonal and 2 off it, k >= m only) sums

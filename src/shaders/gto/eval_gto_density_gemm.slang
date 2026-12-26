@@ -21,8 +21,7 @@
 //   phi_grad_main: as phi_main with the AOs' gradients too (ELF, LOL: four rows of Phi per AO).
 //
 // The GEMM passes are on the GEMM core (gto_gemm_core.slang): the density's (eval_gto_density_core.slang),
-// ELF's and LOL's (eval_gto_localization_core.slang), the orbitals' (eval_gto_mo_gemm.slang), one build per tile
-// configuration.
+// ELF's and LOL's (eval_gto_localization_core.slang), one build per tile configuration.
 
 #include "gto_gemm_args.slang"
 

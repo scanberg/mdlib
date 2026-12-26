@@ -412,20 +412,19 @@ set(TOPO_SLANG_FILES
 set(TOPO_GTO_SLANG_FILE src/shaders/topo/topo_gto_cube.slang)
 
 # One kernel per pass for both block shapes (8x8x8, and 32x16x1 for a grid of one layer: the shape an argument,
-# gto_gemm_args.slang), but the shell kernel's, which keeps one per shape
+# gto_gemm_args.slang), but the orbitals', which keep one per shape
 set(GTO_SLANG_FILES
-  # the orbitals' shell kernel, 1 or 8 a pass, per block shape
+  # an orbital, per block shape, and with its normals (8x8x8)
+  src/shaders/gto/eval_gto_orbital_v4.slang
+  src/shaders/gto/eval_gto_orbital_v4_2d.slang
+  src/shaders/gto/eval_gto_orbital_v2_normals.slang
+  # the kernels before those, to measure against (MD_GTO_ORBITAL=old)
   src/shaders/gto/eval_gto_mo_shell_v4_m1.slang
-  src/shaders/gto/eval_gto_mo_shell_v4_m8.slang
   src/shaders/gto/eval_gto_mo_shell_v4_m1_2d.slang
-  src/shaders/gto/eval_gto_mo_shell_v4_m8_2d.slang
-  # with the gradient (GRAD), 1 or 8 a pass, 8x8x8
   src/shaders/gto/eval_gto_mo_shell_v2_m1_grad.slang
-  src/shaders/gto/eval_gto_mo_shell_v2_m8_grad.slang
-  # the density's and the orbitals' GEMM passes on the GEMM core (gto_gemm_core.slang)
+  # the density's GEMM pass on the GEMM core (gto_gemm_core.slang)
   src/shaders/gto/eval_gto_density_core_128x32.slang
   src/shaders/gto/eval_gto_density_core_128x64.slang
-  src/shaders/gto/eval_gto_mo_gemm_128x32.slang
 )
 # ELF and LOL on the GEMM core: the GEMM pass (main) at either tile, and the values of its terms (finish_main: the
 # tile is not its), with their entries below
@@ -761,10 +760,10 @@ endif()
 
 set(SHADER_FILES ${GL_SHADER_FILES} ${GL_GBUFFER_SHADER_FILES} ${GL_POST_SHADER_FILES} ${TOPO_SLANG_FILES} ${TOPO_GTO_SLANG_FILE} ${GTO_SLANG_FILES} ${GTO_LOC_CORE_SLANG_FILES}
     src/shaders/gto/gto_gemm_core.slang src/shaders/gto/eval_gto_density_core.slang src/shaders/gto/eval_gto_localization_core.slang
-    src/shaders/gto/gto_common.slang src/shaders/gto/gto_gemm_args.slang
+    src/shaders/gto/gto_common.slang src/shaders/gto/gto_shell_poly.slang src/shaders/gto/gto_gemm_args.slang
     src/shaders/gto/gto_dmat_common.slang src/shaders/gto/gto_dmat.slang
     src/shaders/gto/eval_gto_density_gemm.slang
-    src/shaders/gto/eval_gto_mo_shell.slang src/shaders/gto/eval_gto_mo_gemm.slang src/shaders/gto/gto_gradient_pack.slang
+    src/shaders/gto/eval_gto_orbital.slang src/shaders/gto/eval_gto_mo_shell.slang src/shaders/gto/gto_gradient_pack.slang
     src/shaders/gto/eval_gto_int_potential.slang src/shaders/gto/gto_int_hermite.slang
     src/shaders/gto/eval_gto_int_potential_xyz.slang src/shaders/gto/gto_int_potential_common.slang
     src/shaders/gto/eval_gto_int_potential_far.slang)
@@ -828,10 +827,11 @@ if (MD_ENABLE_GPU)
   # Sources #included by the GTO kernels; slangc does not report includes.
   set(GTO_SLANG_INCLUDES
     ${CMAKE_CURRENT_SOURCE_DIR}/src/shaders/gto/gto_common.slang
+    ${CMAKE_CURRENT_SOURCE_DIR}/src/shaders/gto/gto_shell_poly.slang
     ${CMAKE_CURRENT_SOURCE_DIR}/src/shaders/gto/gto_dmat_common.slang
     ${CMAKE_CURRENT_SOURCE_DIR}/src/shaders/gto/gto_gemm_args.slang
     ${CMAKE_CURRENT_SOURCE_DIR}/src/shaders/gto/eval_gto_mo_shell.slang
-    ${CMAKE_CURRENT_SOURCE_DIR}/src/shaders/gto/eval_gto_mo_gemm.slang
+    ${CMAKE_CURRENT_SOURCE_DIR}/src/shaders/gto/eval_gto_orbital.slang
     ${CMAKE_CURRENT_SOURCE_DIR}/src/shaders/gto/eval_gto_density_gemm.slang
     ${CMAKE_CURRENT_SOURCE_DIR}/src/shaders/gto/gto_gemm_core.slang
     ${CMAKE_CURRENT_SOURCE_DIR}/src/shaders/gto/eval_gto_density_core.slang
@@ -875,6 +875,7 @@ if (MD_ENABLE_GPU)
     NAMESPACE md_shader
     SOURCE    ${CMAKE_CURRENT_SOURCE_DIR}/src/shaders/gto/gto_gradient_pack.slang
     ENTRIES   main
+    DEPENDS   ${GTO_SLANG_INCLUDES}
   )
   # md_gto_gpu_dmat: a density matrix in tiles, built from orbitals
   compile_gpu_shaders(gto_dmat_shaders.inl
@@ -925,16 +926,18 @@ if (MD_ENABLE_GPU)
     NAMESPACE md_shader
     SOURCE    ${CMAKE_CURRENT_SOURCE_DIR}/src/shaders/iso/gto_iso_gpu.slang
     ENTRIES   iso_grid iso_scan iso_octree iso_octree_small iso_octree_dform iso_octree_emit iso_brick_slots iso_hash
-              iso_points iso_corners_fill iso_corners_list_f1v4
+              iso_points iso_corners_fill iso_corners_list_f1v4 iso_corners_list_f1v4_old
               iso_gcorners_f16 iso_gcorners_f32 iso_gcorners_f64 iso_geval_f16 iso_geval_f32 iso_geval_f64
               iso_gcorners_w128 iso_gcorners_w192 iso_gcorners_y256 iso_geval_w128 iso_geval_w192 iso_geval_y256
               iso_dcorners iso_deval
               iso_flood_seed iso_flood_face iso_flood_finish iso_flood_atoms
-              iso_cells iso_quads iso_relax iso_newton iso_eval_orbital iso_project_list_f1 iso_split_edges iso_split_vertices
+              iso_cells iso_quads iso_relax iso_newton iso_eval_orbital iso_eval_orbital_old
+              iso_project_list_f1 iso_project_list_f1_old iso_split_edges iso_split_vertices
               iso_bucket_count iso_bucket_scan iso_bucket_vertices iso_bucket_triangles
               iso_dmat_rows iso_points_load iso_points_store
               iso_comp_corners iso_comp_vertices iso_dloc_corners iso_dloc_vertices iso_comp_model
     DEPENDS   ${CMAKE_CURRENT_SOURCE_DIR}/src/shaders/gto/gto_gemm_core.slang
+              ${CMAKE_CURRENT_SOURCE_DIR}/src/shaders/gto/gto_shell_poly.slang
   )
   # md_point_cloud_gpu: point clouds deposited into a field, a channel each, smoothed by each group's sigma
   # (md_point_cloud_gpu.h)

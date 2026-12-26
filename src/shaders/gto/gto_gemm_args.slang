@@ -1,8 +1,7 @@
 // gto_gemm_args.slang
 // Argument block shared by every entry point of the two-pass (Phi + GEMM) path: eval_gto_density_gemm.slang (the
 // counts, Phi, D_b) and the GEMM passes on the GEMM core (gto_gemm_core.slang): the density's
-// (eval_gto_density_core*.slang), ELF's and LOL's (eval_gto_localization_core*.slang), the orbitals'
-// (eval_gto_mo_gemm*.slang).
+// (eval_gto_density_core*.slang), ELF's and LOL's (eval_gto_localization_core*.slang).
 // Mirrored in C by gto_density_gemm_args_t in md_gto.c.
 
 #ifndef GTO_GEMM_ARGS_SLANG
@@ -19,9 +18,8 @@
 // layer (the image of a plane) 32x16x1 - as many voxels as near together, none of the block off the grid. One kernel
 // for both: a group's threads in a row (numthreads(BLOCK_TX, 1, 1)), voxel p of a block at block_voxel(p), x
 // fastest. Measured against a kernel per shape (groups of 8x8x8 and 32x16x1 threads) on an M4 Pro, an RTX 3080, a
-// GTX 1060 and an HD 530 (gemm-bench r6): the density's, ELF's and the orbitals' GEMM passes with their counts and Phi
-// within 2.2% on volumes, but the orbitals' GEMM pass on the RTX 3080's protein (1.037, rounds of 0.99-1.13); runs of
-// about 1 ms or less (planes, mol's volume on the RTX 3080) within their spread, the median at most 1.15.
+// GTX 1060 and an HD 530 (gemm-bench r6): the density's and ELF's GEMM passes with their counts and Phi within 2.2% on
+// volumes; runs of about 1 ms or less (planes, mol's volume on the RTX 3080) within their spread, the median at most 1.15.
 #define BLOCK_SHAPE (args.block_shape.xyz)
 #define BLOCK_TX BLOCK_VOXELS
 
@@ -37,9 +35,7 @@ struct RootArgs {
     uint     operation;
     uint     num_blocks;        // blocks in this launch (phi/gemm), unused by count
     uint     d_mode;            // 0: D read from its tiles in the GEMM pass, 1: D_b pre-gathered by dgather_main
-    uint     num_mos;           // orbital GEMM: number of MO rows in D_matrix (the coefficients)
-    uint     mo_mode;           // orbital GEMM: 0 = psi, 1 = psi^2
-    uint     has_weights;       // orbital GEMM: mo_weights is valid
+    uint     _pad0;
     uint     dm_fmt;            // its index's format (gto_dmat_common.slang: GTO_DMAT_TABLE, GTO_DMAT_LEVELS)
     uint     dm_nt;             // its tiles per edge
     uint     d_spin_offset;     // floats into D_blocks of the spin being gathered and multiplied (ELF, LOL: two spins)
@@ -56,14 +52,13 @@ struct RootArgs {
     uint4*   shell_info;        // (prim_offset, num_prims, l, ao_offset)
     float2*  shell_prim;        // (coeff, alpha * log2(e))
     float4*  atom_xyz;
-    float*   D_matrix;          // density: the tile pool of a md_gto_gpu_dmat (dm_tao, dm_map); orbitals: MO coefficients [num_mos][num_aos]
+    float*   D_matrix;          // the tile pool of a md_gto_gpu_dmat (dm_tao, dm_map)
 
     uint2*   block_counts;      // count_main output, per grid block: (num shells, num AOs)
     uint4*   block_table;       // 2 per block in batch: (bx, by, bz, n_ao), (phi_offset, ao_offset, D_b offset, -)
     uint*    ao_list;           // batch scratch: global AO index per (block, local AO)
     float*   phi;               // batch scratch
     float*   D_blocks;          // batch scratch (d_mode 1): D_b, n_ao x n_ao per block, lower triangle filled
-    float*   mo_weights;        // orbital GEMM: per-MO weight applied after psi / psi^2 (if has_weights)
     uint*    dm_tao;            // density: AO -> tiled index
     uint*    dm_map;            // density: tile pair -> pool entry (gto_dmat_entry)
     float*   terms;             // ELF, LOL: per spin rho, grad rho (3), tau of the batch's voxels: [spin][5][entry][512]

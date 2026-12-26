@@ -1,5 +1,8 @@
 // eval_gto_mo_shell.slang
 //
+// The orbitals' kernel before eval_gto_orbital.slang, kept to measure that against (MD_GTO_ORBITAL=old), one orbital a
+// pass (MB 1), psi or |psi|: the other modes below are no longer launched.
+//
 // Molecular orbitals on a 3D grid, one workgroup per 8x8x8 block (32x16x1 for a grid of one layer):
 //
 //   psi_m(r) = sum_mu C[m][mu] phi_mu(r)
@@ -23,8 +26,7 @@
 //     Localised orbitals then touch far fewer shells per block.
 //   * VPT voxels per thread share every shell setup and coefficient load.
 //   * MB orbitals per pass (1 or 8): MB = 1 for the common single orbital without
-//     wasted accumulators; MB = 8 for small sets of orbitals. Larger sets belong on
-//     the GEMM path (eval_gto_mo_gemm.slang).
+//     wasted accumulators; MB = 8 for small sets of orbitals.
 //
 // GRAD (the *_grad.slang wrappers): the gradient of the result too, into out_grad (xyz, w 0), by the same op -
 //   grad psi_m = sum_mu C[m][mu] grad phi_mu, grad phi = N (grad(x^i y^j z^k) R + x^i y^j z^k 2 (r - A) dR/dr^2),
