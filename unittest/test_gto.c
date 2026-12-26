@@ -795,9 +795,9 @@ static bool gto_test_orbital_run(gto_test_orbital_t* t, md_gto_gpu_orbital_desc_
     return ok;
 }
 
-// An orbital on a grid (md_gto_gpu_orbital_launch) against the CPU in double at the voxels' centres, by the kernel and by
-// the one before it (MD_GTO_ORBITAL=old): the value, its magnitude, and the normals where the isosurfaces are. Of water,
-// and of a made up basis of s to g shells on enough atoms for several chunks of shells, over a turned grid.
+// An orbital on a grid (md_gto_gpu_orbital_launch) against the CPU in double at the voxels' centres: the value, its
+// magnitude, and the normals where the isosurfaces are. Of water, and of a made up basis of s to g shells on enough atoms
+// for several chunks of shells, over a turned grid.
 UTEST(gto, orbital_gpu_matches_cpu) {
     md_gpu_device_t device = md_gpu_device_create(NULL);
     if (!device) {
@@ -890,37 +890,33 @@ UTEST(gto, orbital_gpu_matches_cpu) {
         EXPECT_GT(max, 1.0e-2);
 
         const md_gto_gpu_orbital_desc_t desc = { .basis = gb, .atom_xyz = xyz, .coeff = coeff, .grid = &grid, .sample_offset = {0.5f, 0.5f, 0.5f} };
-        for (int old = 0; old < 2; ++old) {
-            md_os_env_set("MD_GTO_ORBITAL", old ? "old" : NULL);
-            for (int mode = 0; mode < 3; ++mode) {     // the value, with the normals, the magnitude with the normals
-                md_gto_gpu_orbital_desc_t d = desc;
-                d.magnitude = mode == 2;
-                ASSERT_TRUE(gto_test_orbital_run(&o, d, mode > 0));
-                for (size_t v = 0; v < o.num_vox; ++v) ref[v] = (float)(d.magnitude ? fabs(psi[v]) : psi[v]);
-                const double rel = gto_test_rel_diff((const float*)o.rb.cpu, ref, o.num_vox, max);
-                double angle = 0.0;
-                size_t num_iso = 0;
-                if (mode > 0) {
-                    const uint32_t* pk = (const uint32_t*)o.rbn.cpu;
-                    for (size_t v = 0; v < o.num_vox; ++v) {
-                        if (fabs(psi[v]) < 5.0e-3 * max) continue;
-                        const double sg = d.magnitude && psi[v] < 0.0 ? -1.0 : 1.0;
-                        const double g[3] = { sg * gpsi[3 * v], sg * gpsi[3 * v + 1], sg * gpsi[3 * v + 2] };
-                        if (g[0] * g[0] + g[1] * g[1] + g[2] * g[2] < 1.0e-6 * max * max) continue;    // near an extremum: of no direction
-                        const double an = gto_test_normal_angle(pk[v], g);
-                        angle = an < 0.0 ? 10.0 : MD_MAX(angle, an);
-                        num_iso++;
-                    }
-                    EXPECT_GT(num_iso, (size_t)1000);
+        for (int mode = 0; mode < 3; ++mode) {     // the value, with the normals, the magnitude with the normals
+            md_gto_gpu_orbital_desc_t d = desc;
+            d.magnitude = mode == 2;
+            ASSERT_TRUE(gto_test_orbital_run(&o, d, mode > 0));
+            for (size_t v = 0; v < o.num_vox; ++v) ref[v] = (float)(d.magnitude ? fabs(psi[v]) : psi[v]);
+            const double rel = gto_test_rel_diff((const float*)o.rb.cpu, ref, o.num_vox, max);
+            double angle = 0.0;
+            size_t num_iso = 0;
+            if (mode > 0) {
+                const uint32_t* pk = (const uint32_t*)o.rbn.cpu;
+                for (size_t v = 0; v < o.num_vox; ++v) {
+                    if (fabs(psi[v]) < 5.0e-3 * max) continue;
+                    const double sg = d.magnitude && psi[v] < 0.0 ? -1.0 : 1.0;
+                    const double g[3] = { sg * gpsi[3 * v], sg * gpsi[3 * v + 1], sg * gpsi[3 * v + 2] };
+                    if (g[0] * g[0] + g[1] * g[1] + g[2] * g[2] < 1.0e-6 * max * max) continue;    // near an extremum: of no direction
+                    const double an = gto_test_normal_angle(pk[v], g);
+                    angle = an < 0.0 ? 10.0 : MD_MAX(angle, an);
+                    num_iso++;
                 }
-                printf("  %s, %s, %s: max |diff| / max %.2e", ci == WATER ? "water" : "made up", old ? "old" : "new", mode == 0 ? "psi" : mode == 1 ? "psi and normals" : "|psi| and normals", rel);
-                if (mode > 0) printf(", normals within %.2e rad at %zu voxels", angle, num_iso);
-                printf("\n");
-                EXPECT_LT(rel, 2.0e-5);
-                EXPECT_LT(angle, 5.0e-3);
+                EXPECT_GT(num_iso, (size_t)1000);
             }
+            printf("  %s, %s: max |diff| / max %.2e", ci == WATER ? "water" : "made up", mode == 0 ? "psi" : mode == 1 ? "psi and normals" : "|psi| and normals", rel);
+            if (mode > 0) printf(", normals within %.2e rad at %zu voxels", angle, num_iso);
+            printf("\n");
+            EXPECT_LT(rel, 2.0e-5);
+            EXPECT_LT(angle, 5.0e-3);
         }
-        md_os_env_set("MD_GTO_ORBITAL", NULL);
 
         // In as many submissions as it has layers of blocks: the same, bit for bit
         float* whole = md_temp_alloc_array(temp, float, o.num_vox);

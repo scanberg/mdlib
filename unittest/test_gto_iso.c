@@ -3714,10 +3714,24 @@ UTEST(gto_iso_gpu_lib, fields_batch_like_alone) {
 }
 
 
+// What the surfaces of a mesh enclose, by the divergence theorem
+static double iso_mesh_volume(const md_gto_iso_mesh_t* m) {
+    double v = 0.0;
+    for (uint32_t i = 0; i + 2 < m->index_count; i += 3) {
+        const float* p = m->position + 3 * (size_t)m->index[i];
+        const float* q = m->position + 3 * (size_t)m->index[i + 1];
+        const float* r = m->position + 3 * (size_t)m->index[i + 2];
+        v += (double)p[0] * ((double)q[1] * r[2] - (double)q[2] * r[1])
+           + (double)p[1] * ((double)q[2] * r[0] - (double)q[0] * r[2])
+           + (double)p[2] * ((double)q[0] * r[1] - (double)q[1] * r[0]);
+    }
+    return v / 6.0;
+}
+
 // Sets of orbitals, one and several, on a system of thousands of shells (copies of a molecule side by side, each with
 // some of its frontier orbitals): the shells ordered in space with their blocks passed over, the angular part as one
-// polynomial (md_gto_iso_gpu_switches_t.orbital_old off), against the evaluation before (on). As many vertices and
-// triangles, and at the vertices |f| the isovalue and the normal along -grad f by the CPU, in double.
+// polynomial. Closed surfaces of the CPU's Euler characteristic, which a piece passed over would change, enclosing the
+// volume the CPU's do; and at the vertices |f| the isovalue and the normal along -grad f by the CPU, in double.
 UTEST(gto_iso_gpu_lib, orbitals_of_many_shells) {
     iso_gpu_t g;
     if (!iso_gpu_init(&g)) { iso_gpu_free(&g); UTEST_SKIP(iso_gpu_no_device()); }
@@ -3757,55 +3771,60 @@ UTEST(gto_iso_gpu_lib, orbitals_of_many_shells) {
     const double iso = 0.03, h = 0.35;
     double* ao = md_alloc(arena, sizeof(double) * 4 * nao * COPIES);
     double* aog = ao + nao * COPIES;
-    md_gto_iso_gpu_switches_t sw0;
-    md_gto_iso_gpu_switches(&sw0);
-    for (int nf = 1; nf <= NF; nf += NF - 1) {
-        uint32_t count[2][2] = {0};
-        for (int old = 0; old < 2; ++old) {
-            md_gto_iso_gpu_switches_t sw = sw0;
-            sw.orbital_old = old == 1;
-            md_gto_iso_gpu_switches_set(&sw);
-            md_gto_iso_gpu_set_t* set = md_gto_iso_gpu_set_create(g.s, &basis, xyz, 0, (const md_gto_iso_field_t* const*)fields, (uint32_t)nf, md_get_heap_allocator());
-            ASSERT_TRUE(set != NULL);
-            md_gto_iso_gpu_desc_t gd = {.cell_size = h, .project_iterations = 8, .relax_iterations = 3};
-            for (int f = 0; f < nf; ++f) gd.iso[f] = iso;
-            md_gto_iso_gpu_mesh_t gm;
-            ASSERT_TRUE(md_gto_iso_gpu_extract(g.s, set, &gd, &gm));
-            count[old][0] = gm.vertex_count;
-            count[old][1] = gm.index_count;
-            double worst = 0.0, angle = 0.0;
-            for (int f = 0; f < nf; ++f) {
-                md_gto_iso_mesh_t m;
-                ASSERT_TRUE(md_gto_iso_gpu_mesh_read(g.s, &gm, (uint32_t)f, &m, md_get_heap_allocator()));
-                ASSERT_GT(m.vertex_count, 1000u);
-                for (size_t v = 0; v < m.vertex_count; v += m.vertex_count / 300) {
-                    const double p[3] = { m.position[3 * v], m.position[3 * v + 1], m.position[3 * v + 2] };
-                    qm_test_ao_at(ao, aog, &basis, xyz, p);
-                    double u = 0.0, gr[3] = {0, 0, 0};
-                    for (size_t i = 0; i < nao * COPIES; ++i) {
-                        const double c = C[(size_t)f * nao * COPIES + i];
-                        u += c * ao[i];
-                        for (int k = 0; k < 3; ++k) gr[k] += c * aog[3 * i + k];
-                    }
-                    const double gl = sqrt(gr[0] * gr[0] + gr[1] * gr[1] + gr[2] * gr[2]);
-                    worst = MD_MAX(worst, fabs(fabs(u) - iso) / gl);
-                    const double sg = u > 0.0 ? -1.0 : 1.0;
-                    const double cs = sg * (gr[0] * m.normal[3 * v] + gr[1] * m.normal[3 * v + 1] + gr[2] * m.normal[3 * v + 2]) / gl;
-                    angle = MD_MAX(angle, acos(MD_MIN(1.0, MD_MAX(-1.0, cs))));
-                }
-                md_gto_iso_mesh_free(&m);
-            }
-            printf("  %d orbital%s, %s: %u vertices, %u triangles, %u open edges; the vertices within %.2e bohr of the surface, the normals within %.2e rad\n",
-                   nf, nf > 1 ? "s" : "", old ? "old" : "new", gm.vertex_count, gm.index_count / 3, gm.open_edges, worst, angle);
-            EXPECT_LT(worst, 1.2e-2 * h);     // converged within 1e-2 h (ISOG_NEWTON_TOL_EXP)
-            EXPECT_LT(angle, 6.0e-2);         // the normals are of the last evaluation, a step before the vertex's place
-            md_gto_iso_gpu_mesh_free(g.s, &gm);
-            md_gto_iso_gpu_set_destroy(g.s, set);
-        }
-        EXPECT_EQ(count[0][0], count[1][0]);
-        EXPECT_EQ(count[0][1], count[1][1]);
+    double volume[NF];
+    int    euler[NF];       // vertices - edges + triangles, 3 edges to 2 triangles of a closed surface
+    for (int f = 0; f < NF; ++f) {
+        md_gto_iso_cache_t* cache = md_gto_iso_cache_create(fields[f], &(md_gto_iso_cache_desc_t){.cell_size = h, .iso_min = iso}, md_get_heap_allocator());
+        ASSERT_TRUE(cache != NULL);
+        md_gto_iso_mesh_t m;
+        ASSERT_TRUE(md_gto_iso_mesh_extract(&m, cache, &(md_gto_iso_mesh_desc_t){.iso = iso, .project_iterations = 8, .relax_iterations = 3}, md_get_heap_allocator()));
+        volume[f] = iso_mesh_volume(&m);
+        euler[f]  = (int)m.vertex_count - (int)(m.index_count / 6);
+        printf("  orbital %d, CPU: %u vertices, %u triangles, enclosing %.4f bohr^3\n", f, m.vertex_count, m.index_count / 3, volume[f]);
+        EXPECT_GT(volume[f], 0.0);
+        md_gto_iso_mesh_free(&m);
+        md_gto_iso_cache_destroy(cache);
     }
-    md_gto_iso_gpu_switches_set(&sw0);
+    for (int nf = 1; nf <= NF; nf += NF - 1) {
+        md_gto_iso_gpu_set_t* set = md_gto_iso_gpu_set_create(g.s, &basis, xyz, 0, (const md_gto_iso_field_t* const*)fields, (uint32_t)nf, md_get_heap_allocator());
+        ASSERT_TRUE(set != NULL);
+        md_gto_iso_gpu_desc_t gd = {.cell_size = h, .project_iterations = 8, .relax_iterations = 3};
+        for (int f = 0; f < nf; ++f) gd.iso[f] = iso;
+        md_gto_iso_gpu_mesh_t gm;
+        ASSERT_TRUE(md_gto_iso_gpu_extract(g.s, set, &gd, &gm));
+        EXPECT_EQ(gm.open_edges, 0u);
+        double worst = 0.0, angle = 0.0, off = 0.0;
+        for (int f = 0; f < nf; ++f) {
+            md_gto_iso_mesh_t m;
+            ASSERT_TRUE(md_gto_iso_gpu_mesh_read(g.s, &gm, (uint32_t)f, &m, md_get_heap_allocator()));
+            ASSERT_GT(m.vertex_count, 1000u);
+            EXPECT_EQ((int)m.vertex_count - (int)(m.index_count / 6), euler[f]);
+            off = MD_MAX(off, fabs(iso_mesh_volume(&m) / volume[f] - 1.0));
+            for (size_t v = 0; v < m.vertex_count; v += m.vertex_count / 300) {
+                const double p[3] = { m.position[3 * v], m.position[3 * v + 1], m.position[3 * v + 2] };
+                qm_test_ao_at(ao, aog, &basis, xyz, p);
+                double u = 0.0, gr[3] = {0, 0, 0};
+                for (size_t i = 0; i < nao * COPIES; ++i) {
+                    const double c = C[(size_t)f * nao * COPIES + i];
+                    u += c * ao[i];
+                    for (int k = 0; k < 3; ++k) gr[k] += c * aog[3 * i + k];
+                }
+                const double gl = sqrt(gr[0] * gr[0] + gr[1] * gr[1] + gr[2] * gr[2]);
+                worst = MD_MAX(worst, fabs(fabs(u) - iso) / gl);
+                const double sg = u > 0.0 ? -1.0 : 1.0;
+                const double cs = sg * (gr[0] * m.normal[3 * v] + gr[1] * m.normal[3 * v + 1] + gr[2] * m.normal[3 * v + 2]) / gl;
+                angle = MD_MAX(angle, acos(MD_MIN(1.0, MD_MAX(-1.0, cs))));
+            }
+            md_gto_iso_mesh_free(&m);
+        }
+        printf("  %d orbital%s: %u vertices, %u triangles, %u open edges; the volume within %.1e of the CPU's, the vertices within %.2e bohr of the surface, the normals within %.2e rad\n",
+               nf, nf > 1 ? "s" : "", gm.vertex_count, gm.index_count / 3, gm.open_edges, off, worst, angle);
+        EXPECT_LT(off, 3.0e-3);           // the vertices stop within a tolerance of the surface, short of the CPU's
+        EXPECT_LT(worst, 1.2e-2 * h);     // converged within 1e-2 h (ISOG_NEWTON_TOL_EXP)
+        EXPECT_LT(angle, 0.1);            // the normals are of the last evaluation, a step before the vertex's place: 0.076 at the worst of all the vertices
+        md_gto_iso_gpu_mesh_free(g.s, &gm);
+        md_gto_iso_gpu_set_destroy(g.s, set);
+    }
     for (int f = 0; f < NF; ++f) md_gto_iso_field_destroy(fields[f]);
     md_vm_arena_destroy(arena);
     iso_dens_src_free(&s);

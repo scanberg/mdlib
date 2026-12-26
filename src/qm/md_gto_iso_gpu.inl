@@ -19,7 +19,7 @@
 // The D form's local lists keep a shell's index in 18 bits (gto_iso_gpu.slang, D_SHB)
 #define ISOG_DFORM_MAX_SHELLS ((1u << 18) - 1u)
 
-#define ISOG_REVISION "r65 (orbitals: a shell's angular part one polynomial, the shells along a curve through space, blocks of them passed over by their boxes, one orbital's coefficients together; the kernels before as a switch, MD_GTO_ORBITAL=old; r64: edges split where the surface strays from them: iso_split_edges, iso_split_vertices, desc.split_tol; the buckets count triangles; r63: LOL and ELF of tiles: the corners decided by a model of the AOs, as a switch, off: iso_comp_model, GTO_ISO_CORNER_MODEL; r62: the tile pairs' index a table of every pair up to 65536 AOs (r58's), two levels past them: dm_fmt; r61's staging cache gone (no gain); r60: LOL and ELF of tiles under Windows' watchdog: their vertex projection in chunks of 8192 vertices every iteration, their corners in 8 times the chunks; r59: the tile pairs' index in two levels, gto_dmat_entry: linear in the tiles kept, not nt^2; iso_dmat_rows by the index's blocks; r58: the D form's matrices read where they are: given tiles and the given pattern not copied, per-matrix tile addresses in a table on the device; r57: the D form to 262143 shells: d_ent's shell in 18 bits, its local AO in 14; the per-item kernels past 4194240 items (vertices, quads, points): rows over y; r56: LOL and ELF of tiles in the D form: iso_dloc_corners, iso_dloc_vertices; r55: the D form past 65535 AOs; r54: densities given as their tiles alone, md_gto_iso_field_create_dmat: the D form only, from their tiles on the device; r53: the D form one kernel pair: eight waves, the lookups staged (r51's 3); r52: the octree D form's row AO clamped; r50: no factorization slack, densities as products only; r49: a density's tiles given with its field: read where they are as the set's only matrix, else copied; r47: the D form in tiles only)"
+#define ISOG_REVISION "r65 (orbitals: a shell's angular part one polynomial, the shells along a curve through space, blocks of them passed over by their boxes, one orbital's coefficients together; r64: edges split where the surface strays from them: iso_split_edges, iso_split_vertices, desc.split_tol; the buckets count triangles; r63: LOL and ELF of tiles: the corners decided by a model of the AOs, as a switch, off: iso_comp_model, GTO_ISO_CORNER_MODEL; r62: the tile pairs' index a table of every pair up to 65536 AOs (r58's), two levels past them: dm_fmt; r61's staging cache gone (no gain); r60: LOL and ELF of tiles under Windows' watchdog: their vertex projection in chunks of 8192 vertices every iteration, their corners in 8 times the chunks; r59: the tile pairs' index in two levels, gto_dmat_entry: linear in the tiles kept, not nt^2; iso_dmat_rows by the index's blocks; r58: the D form's matrices read where they are: given tiles and the given pattern not copied, per-matrix tile addresses in a table on the device; r57: the D form to 262143 shells: d_ent's shell in 18 bits, its local AO in 14; the per-item kernels past 4194240 items (vertices, quads, points): rows over y; r56: LOL and ELF of tiles in the D form: iso_dloc_corners, iso_dloc_vertices; r55: the D form past 65535 AOs; r54: densities given as their tiles alone, md_gto_iso_field_create_dmat: the D form only, from their tiles on the device; r53: the D form one kernel pair: eight waves, the lookups staged (r51's 3); r52: the octree D form's row AO clamped; r50: no factorization slack, densities as products only; r49: a density's tiles given with its field: read where they are as the set's only matrix, else copied; r47: the D form in tiles only)"
 
 typedef struct isog_shell_t {        // mirrors IsoShell
     md_gpu_float4 c;
@@ -90,7 +90,6 @@ enum {
     ISOG_K_COMP_CORNERS, ISOG_K_COMP_VERTS,
     ISOG_K_DLOC_CORN, ISOG_K_DLOC_VERT,
     ISOG_K_COMP_MODEL,
-    ISOG_K_CLIST_F1V4_OLD, ISOG_K_EVAL1_OLD, ISOG_K_PROJ1_OLD,      // md_gto_iso_gpu_switches_t.orbital_old
     ISOG_K_COUNT
 };
 
@@ -145,10 +144,6 @@ static int isog_flood = 1;
 //                             cells, the vertices' first positions from the model's values (default 0: every corner
 //                             evaluated; to be measured)
 static int isog_corner_model = 0;
-//   MD_GTO_ORBITAL=old        sets of orbitals as before r65 (as md_gto_gpu_orbital_launch's), to measure against: what a
-//                             set is made as (the shells' order, their boxes, the coefficients' rows) with its kernels,
-//                             so for the sets made after it is switched (default off)
-static bool isog_orbital_old = false;
 //   GTO_ISO_FLOOD_ATOMS=0     TEST: the flood without the atoms' bricks as seeds (default 1)
 static int isog_flood_atoms = 1;
 //   GTO_ISO_CHUNKS=n          TEST: the corner and vertex launches in n chunks, each followed by a progress marker
@@ -186,8 +181,6 @@ void md_gto_iso_gpu_initialize(md_gpu_device_t device) {
     if (isog_flood < 0 || isog_flood > 2) isog_flood = 1;
     e = getenv("GTO_ISO_CORNER_MODEL");
     if (e && e[0]) isog_corner_model = atoi(e) != 0;
-    e = getenv("MD_GTO_ORBITAL");
-    isog_orbital_old = e && strcmp(e, "old") == 0;
     e = getenv("GTO_ISO_FLOOD_ATOMS");
     if (e && e[0]) isog_flood_atoms = atoi(e);
     e = getenv("GTO_ISO_CHUNKS");
@@ -282,9 +275,6 @@ static bool isog_kernels_make(void) {
         md_shader_gto_iso_gpu_iso_dloc_corners_kernel(),
         md_shader_gto_iso_gpu_iso_dloc_vertices_kernel(),
         md_shader_gto_iso_gpu_iso_comp_model_kernel(),
-        md_shader_gto_iso_gpu_iso_corners_list_f1v4_old_kernel(),
-        md_shader_gto_iso_gpu_iso_eval_orbital_old_kernel(),
-        md_shader_gto_iso_gpu_iso_project_list_f1_old_kernel(),
     };
     for (int i = 0; i < ISOG_K_COUNT; ++i) {
         if (!isog_k[i]) isog_k[i] = md_gpu_kernel_create(isog_device, &d[i]);
@@ -330,7 +320,6 @@ struct md_gto_iso_gpu_set_t {
     uint32_t     dm_nt, dm_pool;            // dm_pool: floats per matrix
     uint32_t     num_shells, num_ao, num_fn, fn_stride, num_fields;
     bool         orbitals_only;     // every field one function, one linear term: iso_eval_orbital
-    bool         orbital_old;       // made as sets of orbitals were before r65, and evaluated by the kernels of then
     bool         canon;             // every term w a, w a^2 or w a b (a even, b = a + 1): wts holds them per column
     uint32_t     num_dmat;          // > 0: every field a density, as phi^T D phi: dmat (one per distinct field), fdmat
     bool         factorless;        // more functions than the factored kernels hold: the D form only
@@ -406,10 +395,6 @@ static bool isog_set_boxes(md_gpu_stream_t stream, const md_gto_iso_gpu_set_t* s
             lo.x = MD_MIN(lo.x, c.x - r); hi.x = MD_MAX(hi.x, c.x + r);
             lo.y = MD_MIN(lo.y, c.y - r); hi.y = MD_MAX(hi.y, c.y + r);
             lo.z = MD_MIN(lo.z, c.z - r); hi.z = MD_MAX(hi.z, c.z + r);
-        }
-        if (set->orbital_old) {                     // every block tested shell by shell, as before the boxes
-            lo = (md_gpu_float4){ -FLT_MAX, -FLT_MAX, -FLT_MAX, 0.0f };
-            hi = (md_gpu_float4){  FLT_MAX,  FLT_MAX,  FLT_MAX, 0.0f };
         }
         box[2 * b] = lo;
         box[2 * b + 1] = hi;
@@ -937,7 +922,7 @@ static const char* isog_set_build(md_gto_iso_gpu_set_t* set, md_gpu_stream_t str
         order[s] = s;
         for (int k = 0; k < 3; ++k) centre[3 * (size_t)s + k] = (float)B->ao_shells[s].c[k];
     }
-    if (set->orbitals_only && !set->orbital_old) md_sort_spatial(order, centre, 0, nsh);
+    if (set->orbitals_only) md_sort_spatial(order, centre, 0, nsh);
 
     // shells, primitives, radial critical intervals (outward rounded), AO tables
     size_t np = 0, nc = 0;
@@ -1221,10 +1206,9 @@ md_gto_iso_gpu_set_t* md_gto_iso_gpu_set_create(md_gpu_stream_t stream, const md
     set->num_fn = nf;
     set->num_fields = num_fields;
     set->orbitals_only = orbitals_only;
-    set->orbital_old = orbitals_only && isog_orbital_old;
     // one field of one orbital: its column of C alone, a shell's coefficients together. The kernels of any other set read
     // tiles of 64 columns (as does iso_octree, which stands in for iso_octree_small on a device that cannot make it).
-    const bool one_column = orbitals_only && nf == 1 && num_fields == 1 && !set->orbital_old && isog_k[ISOG_K_OCTREE_SMALL];
+    const bool one_column = orbitals_only && nf == 1 && num_fields == 1 && isog_k[ISOG_K_OCTREE_SMALL];
     set->fn_stride = one_column ? 1u : nf > 0 ? ((nf + 63u) / 64u) * 64u : 64u;
     set->factorless = factorless;
     set->eps_exp = 10;      // the radii isog_set_build derives (isog_set_eps re-derives them)
@@ -1428,8 +1412,8 @@ static uint32_t isog_corner_cols(const md_gto_iso_gpu_set_t* set, uint32_t F, bo
 }
 
 static isog_vkernel_t isog_vertex_kernel(const md_gto_iso_gpu_set_t* set, bool dform, bool project) {
-    if (project && set->orbitals_only && set->num_fn == 1 && set->num_fields == 1) return (isog_vkernel_t){set->orbital_old ? ISOG_K_PROJ1_OLD : ISOG_K_PROJ1, 128u};
-    if (set->orbitals_only) return (isog_vkernel_t){set->orbital_old ? ISOG_K_EVAL1_OLD : ISOG_K_EVAL1, 0u};
+    if (project && set->orbitals_only && set->num_fn == 1 && set->num_fields == 1) return (isog_vkernel_t){ISOG_K_PROJ1, 128u};
+    if (set->orbitals_only) return (isog_vkernel_t){ISOG_K_EVAL1, 0u};
     if (dform) return (isog_vkernel_t){ISOG_K_DEVAL, 32u};
     const uint32_t nf = set->num_fn;
     const int kw = isog_wide_corners(set, nf);
@@ -1460,7 +1444,6 @@ void md_gto_iso_gpu_switches(md_gto_iso_gpu_switches_t* out) {
     out->dform = isog_dform != 0;
     out->flood = isog_flood;
     out->corner_model = isog_corner_model != 0;
-    out->orbital_old = isog_orbital_old;
 }
 
 void md_gto_iso_gpu_switches_set(const md_gto_iso_gpu_switches_t* in) {
@@ -1469,14 +1452,13 @@ void md_gto_iso_gpu_switches_set(const md_gto_iso_gpu_switches_t* in) {
     isog_dform = in->dform;
     if (in->flood >= 0 && in->flood <= 2) isog_flood = in->flood;
     isog_corner_model = in->corner_model;
-    isog_orbital_old = in->orbital_old;
 }
 
 // The revision and the switches the extraction runs with, as one line
 static const char* md_gto_iso_gpu_profile_variant(void) {
     // the switches first: the revision's history is long, and they must not be cut off with it
     static char buf[1024];
-    snprintf(buf, sizeof(buf), "dform %d flood %d corner_model %d orbital_old %d eval_eps 1e-%d | %s", isog_dform, isog_flood, isog_corner_model, isog_orbital_old, isog_eval_eps_exp, ISOG_REVISION);
+    snprintf(buf, sizeof(buf), "dform %d flood %d corner_model %d eval_eps 1e-%d | %s", isog_dform, isog_flood, isog_corner_model, isog_eval_eps_exp, ISOG_REVISION);
     return buf;
 }
 
@@ -1892,7 +1874,7 @@ static void isog_jproject(md_gto_iso_gpu_job_t* j, isog_args_t v, float p0, floa
     const uint32_t n_eval_groups = vk.per_group ? (nv + vk.per_group - 1) / vk.per_group : 0u;
     const md_gpu_grid_t g_vert = isog_items(nv);
     const md_gpu_grid_t g_eval = n_eval_groups ? isog_groups(n_eval_groups) : g_vert;
-    if (vk.k == ISOG_K_PROJ1 || vk.k == ISOG_K_PROJ1_OLD) {
+    if (vk.k == ISOG_K_PROJ1) {
         v.level = iters;
         isog_jlaunch_n(j, k_eval, v, n_eval_groups, chunks, p0, p1);
         isog_mark(s, "vertex project (fused)", nv, 0);
@@ -2213,7 +2195,7 @@ static void isog_job_step(md_gto_iso_gpu_job_t* j) {
             const bool gemm = !one;
             // a composite in the D form: its parts per spin (iso_dloc_corners), 32 points per group
             const bool cloc = cdform && set->comp_kind != 0;
-            const int kc = cloc ? ISOG_K_DLOC_CORN : one ? (set->orbital_old ? ISOG_K_CLIST_F1V4_OLD : ISOG_K_CLIST_F1V4) : cdform ? ISOG_K_DCORN : wide ? kw : isog_tiled_corners(nfn);
+            const int kc = cloc ? ISOG_K_DLOC_CORN : one ? ISOG_K_CLIST_F1V4 : cdform ? ISOG_K_DCORN : wide ? kw : isog_tiled_corners(nfn);
             if (!isog_have(kc)) { isog_job_fail(j, "md_gto_iso_gpu_extract: a corner kernel is missing"); break; }
             isog_args_t ac = a;
             ac.count_in = a.counters + sizeof(uint32_t) * 5;
@@ -2233,7 +2215,6 @@ static void isog_job_step(md_gto_iso_gpu_job_t* j) {
             uint32_t fc = 0;
             const char* kn = "";
             switch (kc) {
-                case ISOG_K_CLIST_F1V4_OLD:
                 case ISOG_K_CLIST_F1V4: fc = 1;  kn = "corners (list f1 x4)"; break;
                 case ISOG_K_GCORN_F16:  fc = 16; kn = "corners (gemm f16)"; break;
                 case ISOG_K_GCORN_F32:  fc = 32; kn = "corners (gemm f32)"; break;

@@ -1,6 +1,6 @@
 // gto_common.slang
 // Helpers shared by the shell-based GTO kernels
-// (eval_gto_density_gemm*.slang, eval_gto_orbital.slang, eval_gto_mo_shell.slang).
+// (eval_gto_density_gemm*.slang, eval_gto_orbital.slang).
 //
 // Basis data on the device, per contracted shell (see md_gto.c, md_gto_gpu_basis_create):
 //   shell_atom_idx[s]  : parent atom

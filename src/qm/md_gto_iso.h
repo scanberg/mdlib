@@ -552,7 +552,6 @@ typedef struct md_gto_iso_gpu_switches_t {
     bool dform;             // sets of densities: corners and vertices as phi^T D phi (default off; on regardless past 1024 functions)
     int  flood;             // APPROXIMATE corners from seeds and a flood: 0 off, 1 densities whose maxima are at the atoms (default), 2 every field
     bool corner_model;      // LOL and ELF of tiles: the corners decided by a model of the AOs where it can, the others evaluated (default off)
-    bool orbital_old;       // sets of orbitals made from then on: as before r65, to measure against (default off; MD_GTO_ORBITAL=old)
 } md_gto_iso_gpu_switches_t;
 
 void md_gto_iso_gpu_switches(md_gto_iso_gpu_switches_t* out);

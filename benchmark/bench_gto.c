@@ -4,7 +4,7 @@
 //   density    Phi, then a symmetric GEMM on the shared GEMM core (gto_gemm_core.slang)
 //   elf, lol   Phi with gradients, a symmetric GEMM of four rows a voxel per spin on the core, then the finish
 //   orbital    one orbital, the highest occupied or --orbital under it (md_gto_gpu_orbital_launch): alone, and with the
-//              normals an isosurface of its volume is shaded with; each by the kernels before too (MD_GTO_ORBITAL=old)
+//              normals an isosurface of its volume is shaded with
 //   dmat       the density matrix's tiles built from the density's orbitals (md_gto_gpu_dmat_build, on the core): the GPU
 //              time of the build's submission (the orbitals' upload and the kernel), and the wall time, packing included
 //   (cpu)      16^3 voxels of the grid's middle, the densest part, in double: the density from its tiles
@@ -260,22 +260,15 @@ static void check_print(char* buf, size_t cap, const check_t* c, kind_t kind, co
     else snprintf(buf, cap, "cpu at %d voxels: max |diff| / max %.2e", c->num, m > 0.0 ? d / m : d);
     if (nan) snprintf(buf + strlen(buf), cap - strlen(buf), ", %zu NaN", nan);
 }
-// The orbital's: whether with the normals, and by the kernels before eval_gto_orbital.slang
-enum { ORBITAL_NORMALS = 1, ORBITAL_OLD = 2 };
-
-// One evaluation of kind with algorithm (density: md_gto_gpu_density_algo_t, orbital: ORBITAL_*, else
+// One evaluation of kind with algorithm (density: md_gto_gpu_density_algo_t, orbital: 1 with the normals, else
 // md_gto_gpu_localization_algo_t)
 static void launch(gpu_t* g, kind_t kind, int algo, int spins) {
     if (kind == KIND_ORBITAL) {
         md_gto_gpu_orbital_desc_t desc = {
             .basis = g->basis, .atom_xyz = g->xyz, .coeff = g->coeff, .out_tex = g->tex, .grid = &g->grid,
-            .out_normals = (algo & ORBITAL_NORMALS) ? g->normals : NULL, .sample_offset = {0.5f, 0.5f, 0.5f},
+            .out_normals = algo ? g->normals : NULL, .sample_offset = {0.5f, 0.5f, 0.5f},
         };
-        const char* env = md_os_env_get("MD_GTO_ORBITAL");
-        const bool was_old = env && strcmp(env, "old") == 0;
-        md_os_env_set("MD_GTO_ORBITAL", (algo & ORBITAL_OLD) ? "old" : NULL);
         md_gto_gpu_orbital_launch(g->st, &desc);
-        md_os_env_set("MD_GTO_ORBITAL", was_old ? "old" : NULL);
     } else if (kind == KIND_DENSITY) {
         md_gto_gpu_density_desc_t desc = {
             .basis = g->basis, .atom_xyz = g->atoms, .dmat = g->dmat[0], .out_tex = g->tex, .grid = &g->grid,
@@ -336,10 +329,8 @@ static void run_grid(bench_t* b, const src_t* s, const md_grid_t* grid, const ch
         { KIND_DENSITY,  MD_GTO_GPU_DENSITY_ALGO_GEMM,      "gemm (core)" },
         { KIND_ELF,      MD_GTO_GPU_LOCALIZATION_ALGO_GEMM, "gemm (core)" },
         { KIND_LOL,      MD_GTO_GPU_LOCALIZATION_ALGO_GEMM, "gemm (core)" },
-        { KIND_ORBITAL,  ORBITAL_OLD,                       "old" },
-        { KIND_ORBITAL,  0,                                 "new" },
-        { KIND_ORBITAL,  ORBITAL_OLD | ORBITAL_NORMALS,     "old, normals" },
-        { KIND_ORBITAL,  ORBITAL_NORMALS,                   "new, normals" },
+        { KIND_ORBITAL,  0,                                 "values" },
+        { KIND_ORBITAL,  1,                                 "and normals" },
     };
     md_gpu_stream_t st = b->gpu;
     md_allocator_i* heap = md_get_heap_allocator();
@@ -363,7 +354,7 @@ static void run_grid(bench_t* b, const src_t* s, const md_grid_t* grid, const ch
         double base_ms = 0.0;
         for (size_t i = 0; i < MD_COUNTOF(runs); ++i) {
             if ((int)runs[i].kind != kind) continue;
-            if (kind == KIND_ORBITAL && (runs[i].algo & ORBITAL_NORMALS) && grid->dim[2] == 1) continue;    // a plane has none
+            if (kind == KIND_ORBITAL && runs[i].algo && grid->dim[2] == 1) continue;    // a plane has none
             bench_times_t t = {0};
             for (int r = -1; r < b->reps; ++r) {     // the first untimed: the kernels, the driver's compilation
                 const md_tick_t t0 = md_tick_now();
