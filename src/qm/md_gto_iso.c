@@ -186,8 +186,8 @@ typedef struct iso_shell_t {     // an (atom, l) group
     double* alpha;                           // [nprim]; in the field's 'numbers', as the weights
     double* w;                               // [ncart][max_prim]: MO coeff * f(i,j,k) * contraction coeff (iso_weights)
     int8_t  ijk[ISO_MAX_CART][3];
-    bool    live[ISO_MAX_CART];              // component has any nonzero weight
-    double  r2_cut;                          // |group| < ISO_EVAL_EPS beyond this squared radius
+    bool    live[ISO_MAX_CART];              // component has any nonzero weight (iso_field_reach; before it: may have)
+    double  r2_cut;                          // |group| < ISO_EVAL_EPS beyond this squared radius (before it: DBL_MAX)
     int   (*crit_off)[ISO_NUM_CRIT];         // [ncart]; in the field's 'crit_at', with the critical intervals only
     int   (*crit_num)[ISO_NUM_CRIT];
     int     fn;                              // the function the group belongs to (0 for an orbital)
@@ -204,6 +204,7 @@ typedef struct iso_field_t {
     double*      numbers;    // the groups' exponents and weights, one block; NULL where they are another field's
     iso_crit_t*  crit;       // md_array, shared storage
     int        (*crit_at)[ISO_NUM_CRIT];    // where each component's are in it, and how many
+    bool         has_reach;  // the groups' live and r2_cut are made (iso_field_reach)
     bool         has_crit;   // the critical intervals are there (iso_field_crits): what the bounds read
     int          num_shells;
     int          num_input_shells;
@@ -390,10 +391,30 @@ static void iso_shell_finish(iso_shell_t* s) {
     s->r2_cut = iso_tail_fn_reach2(&t, ISO_EVAL_EPS);
 }
 
+// The groups' reach is for the CPU's evaluation, which without it is as right but slower. An orbital is made without: one
+// on its way to the GPU, every frame of a trajectory, has no use for it (iso_field_with_reach).
+static void iso_field_reach(iso_field_t* f) {
+    for (int si = 0; si < f->num_shells; ++si) iso_shell_finish(&f->shells[si]);
+    f->has_reach = true;
+}
+
+// f where its groups have their reach, else own: the same with them (md_array_free(own->shells), the rest is f's)
+static const iso_field_t* iso_field_with_reach(iso_field_t* own, const iso_field_t* f) {
+    own->shells = NULL;
+    if (f->dens || f->comp || f->has_reach) return f;
+    *own = *f;
+    own->shells = NULL;
+    own->numbers = NULL;    // the field's, which outlives this
+    md_array_push_array(own->shells, f->shells, f->num_shells, md_get_heap_allocator());
+    iso_field_reach(own);
+    return own;
+}
+
 // Critical intervals of g_0 .. g_(orders-1) for every live component of every group: what the bounds over a box need, and
 // the most of what a field costs, so only where there are bounds to be taken (the CPU's octree, the radial functions of a
 // density or a GPU set).
 static void iso_field_crits(iso_field_t* f, int orders) {
+    if (!f->has_reach) iso_field_reach(f);
     size_t num_cart = 0;
     for (int si = 0; si < f->num_shells; ++si) num_cart += f->shells[si].ncart;
     free(f->crit_at);
@@ -419,8 +440,8 @@ static void iso_field_crits(iso_field_t* f, int orders) {
     f->has_crit = true;
 }
 
-// Builds the field from a basis, positions (bohr) and one Cartesian AO coefficient vector: its groups, without their
-// critical intervals (iso_field_crits)
+// Builds the field from a basis, positions (bohr) and one Cartesian AO coefficient vector: its groups, without their reach
+// (iso_field_reach) and critical intervals (iso_field_crits)
 static bool iso_field_init_groups(iso_field_t* f, const md_gto_basis_t* basis, const float* atom_xyz, size_t num_atoms, const double* ao_coeffs, const char* name) {
     memset(f, 0, sizeof(*f));
     md_snprintf(f->name, sizeof(f->name), "%s", name);
@@ -482,9 +503,11 @@ static bool iso_field_init_groups(iso_field_t* f, const md_gto_basis_t* basis, c
             g.w = numbers + g.max_prim;
             numbers += (size_t)g.max_prim * (1 + ncart);
             g.site = (int)md_array_size(f->shells);
+            g.r2_cut = DBL_MAX;
             for (int k = 0; k < 3; ++k) g.c[k] = atom_xyz[3 * sh->atom_idx + k];
             for (int n = 0; n < ncart; ++n) {
                 int i, j, k;
+                g.live[n] = true;
                 md_gto_cart_ijk(&i, &j, &k, sh->l, (uint32_t)n);
                 g.ijk[n][0] = (int8_t)i; g.ijk[n][1] = (int8_t)j; g.ijk[n][2] = (int8_t)k;
             }
@@ -510,7 +533,6 @@ static bool iso_field_init_groups(iso_field_t* f, const md_gto_basis_t* basis, c
     free(group_of);
     if (!ok) return false;
     f->num_shells = (int)md_array_size(f->shells);
-    for (int si = 0; si < f->num_shells; ++si) iso_shell_finish(&f->shells[si]);
     return true;
 }
 
@@ -1083,7 +1105,6 @@ static void iso_radial_init(iso_density_t* d) {
         numbers += 2 * a->nprim;
         g.site = u;
         for (int q = 0; q < a->nprim; ++q) { g.alpha[q] = a->alpha[q]; g.w[q] = a->coef[q]; }
-        iso_shell_finish(&g);
         md_array_push(radial->shells, g, heap);
     }
     free(first);
@@ -1213,7 +1234,6 @@ static bool iso_field_init_density(iso_field_t* f, const md_gto_basis_t* basis, 
     if (!ok) return false;
     f->num_shells = (int)md_array_size(f->shells);
     // only g_0 is bounded for a density (the GROUP bound)
-    for (int si = 0; si < f->num_shells; ++si) iso_shell_finish(&f->shells[si]);
     iso_field_crits(f, 1);
     return true;
 }
@@ -3063,18 +3083,22 @@ void md_gto_iso_field_evaluate(const md_gto_iso_field_t* field, const float* xyz
         return;
     }
     const size_t st = stride ? stride : sizeof(float) * 3;
+    iso_field_t own;
+    const iso_field_t* f = iso_field_with_reach(&own, &field->f);
     for (size_t i = 0; i < count; ++i) {
         const float* q = (const float*)((const uint8_t*)xyz + i * st);
         const double p[3] = {q[0], q[1], q[2]};
         double v, g[3];
-        iso_eval(&field->f, NULL, 0, p, out_grad ? 1 : 0, &v, g, NULL);
+        iso_eval(f, NULL, 0, p, out_grad ? 1 : 0, &v, g, NULL);
         if (out_psi) out_psi[i] = v;
         if (out_grad) { out_grad[3 * i] = g[0]; out_grad[3 * i + 1] = g[1]; out_grad[3 * i + 2] = g[2]; }
     }
+    md_array_free(own.shells, md_get_heap_allocator());
 }
 
 struct md_gto_iso_cache_t {
-    const iso_field_t*     f;
+    const iso_field_t*     f;              // the field's, or own
+    iso_field_t            own;            // iso_field_with_reach
     struct md_allocator_i* alloc;
     double                 h, iso_min, iso_max;
     double                 origin[3];
@@ -3110,7 +3134,7 @@ md_gto_iso_cache_t* md_gto_iso_cache_create(const md_gto_iso_field_t* field, con
 
     md_gto_iso_cache_t* c = (md_gto_iso_cache_t*)md_alloc(alloc, sizeof(md_gto_iso_cache_t));
     memset(c, 0, sizeof(*c));
-    c->f = &field->f;
+    c->f = iso_field_with_reach(&c->own, &field->f);
     c->alloc = alloc;
     c->h = h;
     c->iso_min = iso_min;
@@ -3171,6 +3195,7 @@ void md_gto_iso_cache_destroy(md_gto_iso_cache_t* c) {
     md_free(c->alloc, c->store.coord, sizeof(int32_t) * 4 * (c->store.num_bricks + 1));
     md_free(c->alloc, c->store.corner, sizeof(float) * 125 * (c->store.num_bricks + 1));
     iso_map_free(&c->store.map);
+    md_array_free(c->own.shells, md_get_heap_allocator());
     md_free(c->alloc, c, sizeof(*c));
 }
 
