@@ -421,6 +421,9 @@ set(GTO_SLANG_FILES
   # the density's GEMM pass on the GEMM core (gto_gemm_core.slang)
   src/shaders/gto/eval_gto_density_core_128x32.slang
   src/shaders/gto/eval_gto_density_core_128x64.slang
+  # the density's with its gradient
+  src/shaders/gto/eval_gto_density_grad_core_128x32.slang
+  src/shaders/gto/eval_gto_density_grad_core_128x64.slang
 )
 # ELF and LOL on the GEMM core: the GEMM pass (main) at either tile, and the values of its terms (finish_main: the
 # tile is not its), with their entries below
@@ -755,7 +758,8 @@ if (MD_ENABLE_HDF5 AND NOT MD_HAS_PARENT AND (TARGET md_unittest OR TARGET md_be
 endif()
 
 set(SHADER_FILES ${GL_SHADER_FILES} ${GL_GBUFFER_SHADER_FILES} ${GL_POST_SHADER_FILES} ${TOPO_SLANG_FILES} ${TOPO_GTO_SLANG_FILE} ${GTO_SLANG_FILES} ${GTO_LOC_CORE_SLANG_FILES}
-    src/shaders/gto/gto_gemm_core.slang src/shaders/gto/eval_gto_density_core.slang src/shaders/gto/eval_gto_localization_core.slang
+    src/shaders/gto/gto_gemm_core.slang src/shaders/gto/eval_gto_density_core.slang src/shaders/gto/eval_gto_density_grad_core.slang
+    src/shaders/gto/eval_gto_localization_core.slang
     src/shaders/gto/gto_common.slang src/shaders/gto/gto_shell_poly.slang src/shaders/gto/gto_gemm_args.slang
     src/shaders/gto/gto_dmat_common.slang src/shaders/gto/gto_dmat.slang
     src/shaders/gto/eval_gto_density_gemm.slang
@@ -830,6 +834,7 @@ if (MD_ENABLE_GPU)
     ${CMAKE_CURRENT_SOURCE_DIR}/src/shaders/gto/eval_gto_density_gemm.slang
     ${CMAKE_CURRENT_SOURCE_DIR}/src/shaders/gto/gto_gemm_core.slang
     ${CMAKE_CURRENT_SOURCE_DIR}/src/shaders/gto/eval_gto_density_core.slang
+    ${CMAKE_CURRENT_SOURCE_DIR}/src/shaders/gto/eval_gto_density_grad_core.slang
     ${CMAKE_CURRENT_SOURCE_DIR}/src/shaders/gto/eval_gto_localization_core.slang
   )
   foreach(GTO_SRC ${GTO_SLANG_FILES})

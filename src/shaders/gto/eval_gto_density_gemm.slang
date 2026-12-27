@@ -18,7 +18,7 @@
 //                exactly once per voxel, and the radial part once per shell.
 //                A prefix of the AO list wins if the re-screen ever disagrees.
 //   dgather_main: one group per block in a batch, gathers D_b once.
-//   phi_grad_main: as phi_main with the AOs' gradients too (ELF, LOL: four rows of Phi per AO).
+//   phi_grad_main: as phi_main with the AOs' gradients too (ELF, LOL, the density with its gradient: four rows of Phi per AO).
 //
 // The GEMM passes are on the GEMM core (gto_gemm_core.slang): the density's (eval_gto_density_core.slang),
 // ELF's and LOL's (eval_gto_localization_core.slang), one build per tile configuration.
@@ -157,7 +157,7 @@ void phi_main(uint3 gid : SV_GroupID, uint tid : SV_GroupIndex) {
 }
 
 // ---------------------------------------------------------------------------
-// Pass 1, with gradients (ELF and LOL, eval_gto_localization_core.slang): the AO list and, per AO, four rows of
+// Pass 1, with gradients (ELF, LOL and the density with its gradient): the AO list and, per AO, four rows of
 // Phi: the value and its derivatives in x, y and z, at Phi[(ao * 4 + c) * 512 + voxel]
 // ---------------------------------------------------------------------------
 // x^n for n <= 5: a g function's derivative has one more
@@ -257,9 +257,10 @@ void phi_grad_main(uint3 gid : SV_GroupID, uint tid : SV_GroupIndex) {
 }
 
 // ---------------------------------------------------------------------------
-// Pass 1b (d_mode 1): gather D_b once per block
+// Pass 1b (d_mode 1, 2): gather D_b once per block
 // ---------------------------------------------------------------------------
-// D_b[i][j] = D[ao_list[i]][ao_list[j]] for i >= j (the only part the GEMM pass reads),
+// D_b[i][j] = D[ao_list[i]][ao_list[j]] for i >= j (the only part a symmetric GEMM pass reads), for all of them with
+// d_mode 2 (the density with its gradient, whose product is not symmetric),
 // so that the GEMM pass streams it with coalesced loads instead of gathering from D's
 // tiles in each of its groups per block.
 //
@@ -284,6 +285,8 @@ void dgather_main(uint3 gid : SV_GroupID, uint tid : SV_GroupIndex) {
         if (i * (i + 1u) / 2u > t) i -= 1u;
         if ((i + 1u) * (i + 2u) / 2u <= t) i += 1u;
         const uint j = t - i * (i + 1u) / 2u;
-        args.D_blocks[args.d_spin_offset + db_off + i * n + j] = gto_d(args.ao_list[ao_off + i], args.ao_list[ao_off + j]);
+        const float d = gto_d(args.ao_list[ao_off + i], args.ao_list[ao_off + j]);
+        args.D_blocks[args.d_spin_offset + db_off + i * n + j] = d;
+        if (args.d_mode == 2u) args.D_blocks[args.d_spin_offset + db_off + j * n + i] = d;
     }
 }

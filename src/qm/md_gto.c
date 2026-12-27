@@ -1008,6 +1008,7 @@ static md_gpu_kernel_t gto_k_dmat_tiles_core  = NULL;  // md_gto_gpu_dmat_build,
 static md_gpu_kernel_t gto_k_gradient_pack    = NULL;  // md_gto_gpu_gradient_pack
 // The GEMM passes on the GEMM core (gto_gemm_core.slang): the density's, ELF's and LOL's with their finish
 static md_gpu_kernel_t gto_k_density_core[2]  = {0};   // [32, 64 AO tile], 128 voxels per group
+static md_gpu_kernel_t gto_k_density_grad_core[2] = {0};  // the same with the gradient (eval_gto_density_grad_core.slang)
 static md_gpu_kernel_t gto_k_loc_core[2]      = {0};   // [32, 64 AO tile], 128 rows (32 voxels) per group
 static md_gpu_kernel_t gto_k_loc_core_finish  = NULL;
 // Held while a kernel is made: the evaluations and the dmat may be driven from different threads, each on a
@@ -1045,6 +1046,7 @@ void md_gto_gpu_shutdown(void) {
     destroy_kernel(&gto_k_orbital_normals);
     for (int i = 0; i < 2; ++i) {
         destroy_kernel(&gto_k_density_core[i]);
+        destroy_kernel(&gto_k_density_grad_core[i]);
         destroy_kernel(&gto_k_loc_core[i]);
     }
     destroy_kernel(&gto_k_loc_core_finish);
@@ -1069,6 +1071,16 @@ static md_gpu_kernel_t gto_density_core_kernel(uint32_t gm) {
     ensure_kernel(gto_gpu_device, &gto_k_density_core[im], im == 0 ? md_shader_eval_gto_density_core_128x32_main_kernel()
                                                                    : md_shader_eval_gto_density_core_128x64_main_kernel());
     return gto_k_density_core[im];
+}
+
+// The density's with its gradient, as the density's; and the Phi pass with gradients it reads
+static md_gpu_kernel_t gto_density_grad_core_kernel(uint32_t gm) {
+    const int im = gm == 32 ? 0 : gm == 64 ? 1 : -1;
+    if (im < 0 || !gto_gpu_device) return NULL;
+    ensure_kernel(gto_gpu_device, &gto_k_density_gemm_phi_grad, md_shader_eval_gto_density_gemm_phi_grad_main_kernel());
+    ensure_kernel(gto_gpu_device, &gto_k_density_grad_core[im], im == 0 ? md_shader_eval_gto_density_grad_core_128x32_main_kernel()
+                                                                        : md_shader_eval_gto_density_grad_core_128x64_main_kernel());
+    return gto_k_density_gemm_phi_grad ? gto_k_density_grad_core[im] : NULL;
 }
 
 // ELF's and LOL's GEMM pass on the GEMM core (32 voxels, 128 rows, per group)
@@ -1105,7 +1117,7 @@ typedef struct {
     uint32_t        operation;
     uint32_t        num_blocks;
     uint32_t        d_mode;
-    uint32_t        _pad0;
+    uint32_t        out_value;
     uint32_t        dm_fmt;
     uint32_t        dm_nt;
     uint32_t        d_spin_offset;
@@ -1727,11 +1739,12 @@ typedef struct {
     uint32_t large_gp;          // voxels per group of 'large'
     uint32_t small_gp;
     uint32_t small_n;
+    bool     grad;              // the density with its gradient: Phi with the AOs' gradients, D_b whole
     char     label[64];
 } gto_gemm_cfg_t;
 
-/* Which GEMM pass on the GEMM core: the density's, or ELF's and LOL's */
-typedef enum { GTO_GEMM_PASS_DENSITY, GTO_GEMM_PASS_LOC } gto_gemm_pass_t;
+/* Which GEMM pass on the GEMM core: the density's, the density's with its gradient, or ELF's and LOL's */
+typedef enum { GTO_GEMM_PASS_DENSITY, GTO_GEMM_PASS_DENSITY_GRAD, GTO_GEMM_PASS_LOC } gto_gemm_pass_t;
 
 /* The AO tile of a GEMM pass (32 or 64), and the block size up to which the 32-wide kernel takes a block instead
    (-1: none). The time of 64 (with 32 for blocks of n <= 32) relative to 32's:
@@ -1743,10 +1756,11 @@ typedef enum { GTO_GEMM_PASS_DENSITY, GTO_GEMM_PASS_LOC } gto_gemm_pass_t;
      ELF and LOL, the same (gemm-bench r6):
        M4 Pro 0.96-1.00 (a plane of mol 1.04-1.11), RTX 3080 0.84-1.00, GTX 1060 0.94-1.00, HD 530 0.78-0.95
    ELF and LOL take 64 on every GPU; the density 32 on Apple, 64 elsewhere: on NVIDIA the L4 and the RTX 3080 are
-   faster with 64, the GTX 1060 the exception. AMD is unmeasured and gets the NVIDIA choice. */
+   faster with 64, the GTX 1060 the exception. AMD is unmeasured and gets the NVIDIA choice. The density with its gradient
+   is unmeasured and takes the density's. */
 static void gto_gemm_auto_config(gto_gemm_pass_t pass, uint32_t* gm, int32_t* small_n) {
     *gm = 64; *small_n = 32;
-    if (pass == GTO_GEMM_PASS_DENSITY && gto_gpu_vendor == 0x106B) {   /* Apple */
+    if (pass != GTO_GEMM_PASS_LOC && gto_gpu_vendor == 0x106B) {   /* Apple */
         *gm = 32; *small_n = -1;
     }
 }
@@ -1755,7 +1769,8 @@ static void gto_gemm_auto_config(gto_gemm_pass_t pass, uint32_t* gm, int32_t* sm
 #define GTO_LOC_CORE_GROUP_VOXELS 32u
 
 static md_gpu_kernel_t gto_gemm_pass_kernel(gto_gemm_pass_t pass, uint32_t gm) {
-    return pass == GTO_GEMM_PASS_LOC ? gto_loc_core_kernel(gm) : gto_density_core_kernel(gm);
+    return pass == GTO_GEMM_PASS_LOC ? gto_loc_core_kernel(gm) :
+           pass == GTO_GEMM_PASS_DENSITY_GRAD ? gto_density_grad_core_kernel(gm) : gto_density_core_kernel(gm);
 }
 
 static bool gto_gemm_config_pass(gto_gemm_cfg_t* cfg, gto_gemm_pass_t pass, uint32_t gm, int32_t sn) {
@@ -1767,7 +1782,8 @@ static bool gto_gemm_config_pass(gto_gemm_cfg_t* cfg, gto_gemm_pass_t pass, uint
     if (gm == 32) sn = -1;   // already the small tile
 
     const uint32_t gp = pass == GTO_GEMM_PASS_LOC ? GTO_LOC_CORE_GROUP_VOXELS : GTO_GEMM_GROUP_VOXELS;
-    const char* what = pass == GTO_GEMM_PASS_LOC ? "4 rows a voxel, " : "";
+    cfg->grad = pass == GTO_GEMM_PASS_DENSITY_GRAD;
+    const char* what = pass == GTO_GEMM_PASS_LOC ? "4 rows a voxel, " : cfg->grad ? "with gradient, " : "";
     if (!gto_density_gemm_kernels()) return false;
     cfg->large    = gto_gemm_pass_kernel(pass, gm);
     cfg->large_gp = gp;
@@ -1787,7 +1803,7 @@ static bool gto_gemm_config_pass(gto_gemm_cfg_t* cfg, gto_gemm_pass_t pass, uint
 }
 
 static bool gto_gemm_config(gto_gemm_cfg_t* cfg, const md_gto_gpu_density_desc_t* desc) {
-    return gto_gemm_config_pass(cfg, GTO_GEMM_PASS_DENSITY, desc->gemm_tile, desc->gemm_small_block);
+    return gto_gemm_config_pass(cfg, desc->out_grad ? GTO_GEMM_PASS_DENSITY_GRAD : GTO_GEMM_PASS_DENSITY, desc->gemm_tile, desc->gemm_small_block);
 }
 
 // Fills the parts of the GEMM-path argument block that the density, ELF and LOL share.
@@ -1858,7 +1874,7 @@ static bool gto_gemm_count(gto_gemm_pending_t* p, md_gpu_stream_t stream, const 
     p->cfg = *cfgp;
     p->scratch_bytes = scratch_bytes;
     p->pregather_D = pregather_D;
-    p->a.d_mode = pregather_D ? 1 : 0;
+    p->a.d_mode = cfgp->grad ? 2 : pregather_D ? 1 : 0;
 
     const uint32_t num_blocks = p->a.block_dim.x * p->a.block_dim.y * p->a.block_dim.z;
     if (num_blocks == 0) return false;
@@ -1942,9 +1958,9 @@ typedef struct gto_gemm_plan_t {
     uint64_t                prof_macs, prof_phi, prof_db;
 } gto_gemm_plan_t;
 
-/* Rows of Phi per AO: 4 for ELF and LOL (the value and the gradient), else 1 */
+/* Rows of Phi per AO: 4 for ELF, LOL and the density with its gradient (the value and the gradient), else 1 */
 static inline uint64_t gto_gemm_channels(const gto_gemm_plan_t* P) {
-    return P->loc.on ? 4 : 1;
+    return P->loc.on || P->cfg.grad ? 4 : 1;
 }
 
 /* Spins of D_b (ELF and LOL of an open shell: 2) */
@@ -1957,8 +1973,10 @@ static inline uint64_t gto_gemm_phi_work(const gto_gemm_plan_t* P, uint64_t na) 
 }
 
 static inline uint64_t gto_gemm_gemm_work(const gto_gemm_plan_t* P, uint64_t na) {
-    /* ELF and LOL: four rows a voxel, per spin; + 1: an empty block still writes its voxels */
-    return GTO_GEMM_BLOCK_VOXELS * (na * na * gto_gemm_channels(P) * gto_gemm_spins(P) + 1);
+    /* in the density's, whose product is of half of D: ELF and LOL four of its rows a voxel, per spin; the density with its
+       gradient one row by the whole D; + 1: an empty block still writes its voxels */
+    const uint64_t rows = P->loc.on ? 4 * gto_gemm_spins(P) : P->cfg.grad ? 2 : 1;
+    return GTO_GEMM_BLOCK_VOXELS * (na * na * rows + 1);
 }
 
 static void gto_gemm_plan_free(gto_gemm_plan_t* P) {
@@ -2065,7 +2083,7 @@ static gto_gemm_plan_t* gto_gemm_plan(gto_gemm_pending_t* p) {
                     num_entries  += 1;
                     P->work_total += gto_gemm_phi_work(P, na) + gto_gemm_gemm_work(P, na);
                     /* the core's: symmetric k >= m, na (na + 1) / 2 per row */
-                    P->prof_macs += GTO_GEMM_BLOCK_VOXELS * channels * spins * ((uint64_t)na * (na + 1) / 2);
+                    P->prof_macs += cfg->grad ? GTO_GEMM_BLOCK_VOXELS * (uint64_t)na * na : GTO_GEMM_BLOCK_VOXELS * channels * spins * ((uint64_t)na * (na + 1) / 2);
                     P->prof_phi  += GTO_GEMM_BLOCK_VOXELS * channels * (uint64_t)na;
                     P->prof_db   += pregather_D ? spins * (uint64_t)na * na : 0;
                 }
@@ -2173,7 +2191,7 @@ static void gto_gemm_issue_piece(gto_gemm_plan_t* P) {
         }
         if (P->bi < P->num_batches && !P->phi_issued) {
             md_tick_t t0 = md_tick_now();
-            gto_gemm_launch_entries(P, P->loc.on ? gto_k_density_gemm_phi_grad : gto_k_density_gemm_phi, 1, bt->first, bt->count);
+            gto_gemm_launch_entries(P, gto_gemm_channels(P) == 4 ? gto_k_density_gemm_phi_grad : gto_k_density_gemm_phi, 1, bt->first, bt->count);
             if (P->profile) { gto_gemm_profile_mark(P, &P->t_phi, t0); t0 = md_tick_now(); }
             if (P->loc.on) {
                 /* each spin's D_b, from its matrix */
@@ -2240,7 +2258,7 @@ static void gto_gemm_plan_log(const gto_gemm_plan_t* P) {
         const double gb = 1.0 / (1024.0 * 1024.0 * 1024.0);
         MD_LOG_INFO("GTO %s (GEMM) profile r2 (%s, a submission per pass): count+plan %.2f ms (host) | phi %.2f ms: %.2f G values, %.2f GB, %.1f G values/s | "
                     "dgather %.2f ms: %.2f GB | gemm[%s] %.2f ms: %.1f G multiply-adds, %.0f G/s | finish %.2f ms | %u batches, %u pieces, avg %.0f AOs per non-empty block, %.0f%% small",
-                    P->loc.on ? (a->lol == 2 ? "density with gradient" : a->lol ? "LOL" : "ELF") : "density", P->t_wall ? "wall time: the queue does not time" : "GPU time",
+                    P->loc.on ? (a->lol ? "LOL" : "ELF") : P->cfg.grad ? "density with gradient" : "density", P->t_wall ? "wall time: the queue does not time" : "GPU time",
                     P->t_count,
                     P->t_phi, (double)P->prof_phi * 1.0e-9, (double)P->prof_phi * sizeof(float) * gb, P->t_phi > 0 ? (double)P->prof_phi * 1.0e-6 / P->t_phi : 0.0,
                     P->t_dgather, (double)P->prof_db * sizeof(float) * gb,
@@ -2249,7 +2267,7 @@ static void gto_gemm_plan_log(const gto_gemm_plan_t* P) {
                     (double)total_ao / MD_MAX(1, nonempty), 100.0 * (double)total_small / MD_MAX(1, nonempty));
     }
     MD_LOG_DEBUG("GTO %s (GEMM [%s], " MD_GTO_GPU_GEMM_PIECES_REVISION "; " MD_GTO_GPU_GEMM_CORE_REVISION "): %u blocks, %u non-empty, %u batches in %u pieces (%.1f G multiply-adds), max %.1f MB Phi per batch; the calling thread spent %.1f ms on the counts (waiting for them, and what the stream held before them, unless a job) and the plan",
-                 P->loc.on ? (a->lol == 2 ? "density with gradient" : a->lol ? "LOL" : "ELF") : "density", P->cfg.label, P->num_blocks, nonempty, P->num_batches, P->pieces, (double)P->work_total * 1.0e-9,
+                 P->loc.on ? (a->lol ? "LOL" : "ELF") : P->cfg.grad ? "density with gradient" : "density", P->cfg.label, P->num_blocks, nonempty, P->num_batches, P->pieces, (double)P->work_total * 1.0e-9,
                  (double)(sizeof(float) * GTO_GEMM_BLOCK_VOXELS * P->max_ao * gto_gemm_channels(P)) / (1024.0 * 1024.0), P->t_count);
 }
 
@@ -2331,46 +2349,6 @@ static int gto_loc_gemm_count(gto_gemm_pending_t* p, md_gpu_stream_t stream, con
     return 1;
 }
 
-/* The density with its gradient (out_grad): ELF's two passes over the one matrix given, the finish writing rho and
-   grad rho by the op (lol 2). Its counting pass issued into p, as gto_loc_gemm_count's */
-static int gto_density_grad_count(gto_gemm_pending_t* p, md_gpu_stream_t stream, const md_gto_gpu_density_desc_t* desc, md_gpu_storage_tex_t out) {
-    md_memset(p, 0, sizeof(*p));
-    const md_gpu_storage_tex_t grad = md_gpu_texture_storage(desc->out_grad, 0);
-    if (!grad.handle) {
-        MD_LOG_ERROR("md_gto_gpu_density_launch: out_grad needs MD_GPU_TEX_STORAGE usage");
-        return -1;
-    }
-    if (!gto_density_gemm_kernels() || !gto_loc_core_aux_kernels()) {
-        MD_LOG_ERROR("md_gto_gpu_density_launch: GEMM kernels not available (md_gto_gpu_initialize not called?)");
-        return -1;
-    }
-    gto_gemm_cfg_t cfg;
-    if (!gto_gemm_config_pass(&cfg, GTO_GEMM_PASS_LOC, 0, 0)) return -1;
-
-    gto_density_gemm_args_t a;
-    gto_gemm_args_init(&a, desc->grid, desc->sample_offset, desc->basis, desc->atom_xyz, desc->op, out);
-    a.out_grad  = grad;
-    a.num_spins = 1;
-    a.lol       = 2;
-
-    const md_gto_gpu_dmat_t dm = desc->dmat;
-    gto_gemm_loc_t loc = {0};
-    loc.on        = 1;
-    loc.num_spins = 1;
-    loc.nt        = dm->nt;
-    loc.fmt       = dm->map_format;
-    loc.D[0]      = dm->tiles;
-    loc.tao[0]    = dm->tao;
-    loc.map[0]    = dm->map;
-    a.D_matrix = loc.D[0]; a.dm_nt = loc.nt; a.dm_fmt = loc.fmt; a.dm_tao = loc.tao[0]; a.dm_map = loc.map[0];
-
-    if (a.block_dim.x * a.block_dim.y * a.block_dim.z == 0) return 0;
-    if (!gto_gemm_count(p, stream, &a, desc->scratch_bytes, true, &cfg)) return -1;
-    p->loc = loc;
-    p->piece_work = desc->piece_work;
-    return 1;
-}
-
 /* What a counting pass in p plans, issued: waits for the counts on the calling thread */
 static bool gto_gemm_run_pending(md_gpu_stream_t stream, gto_gemm_pending_t* pp) {
     gto_gemm_pending_t p = *pp;
@@ -2402,6 +2380,10 @@ static bool gto_density_gemm_setup(gto_density_gemm_args_t* a, gto_gemm_cfg_t* c
         return false;
     }
     gto_gemm_args_init(a, desc->grid, desc->sample_offset, desc->basis, desc->atom_xyz, desc->op, out);
+    if (desc->out_grad) {
+        a->out_grad  = md_gpu_texture_storage(desc->out_grad, 0);
+        a->out_value = desc->out_tex ? 1 : 0;
+    }
     a->D_matrix = desc->dmat->tiles;
     a->dm_nt    = desc->dmat->nt;
     a->dm_fmt   = desc->dmat->map_format;
@@ -2421,7 +2403,7 @@ static void gto_density_launch_gemm(md_gpu_stream_t stream, const md_gto_gpu_den
 
 /* The storage the evaluation writes, or false (logged) */
 static bool gto_density_check(md_gpu_storage_tex_t* out, md_gpu_stream_t stream, const md_gto_gpu_density_desc_t* desc) {
-    if (!stream || !desc || !desc->basis || !desc->atom_xyz || !desc->dmat || !desc->out_tex || !desc->grid) {
+    if (!stream || !desc || !desc->basis || !desc->atom_xyz || !desc->dmat || !(desc->out_tex || desc->out_grad) || !desc->grid) {
         MD_LOG_ERROR("md_gto_gpu_density_launch: invalid input");
         return false;
     }
@@ -2429,9 +2411,9 @@ static bool gto_density_check(md_gpu_storage_tex_t* out, md_gpu_stream_t stream,
         MD_LOG_ERROR("md_gto_gpu_density_launch: the dmat spans %u AOs, the basis %u", desc->dmat->num_ao, desc->basis->layout.num_cgtos);
         return false;
     }
-    *out = md_gpu_texture_storage(desc->out_tex, 0);
-    if (!out->handle) {
-        MD_LOG_ERROR("md_gto_gpu_density_launch: out_tex needs MD_GPU_TEX_STORAGE usage");
+    *out = desc->out_tex ? md_gpu_texture_storage(desc->out_tex, 0) : (md_gpu_storage_tex_t){0};
+    if ((desc->out_tex && !out->handle) || (desc->out_grad && !md_gpu_texture_storage(desc->out_grad, 0).handle)) {
+        MD_LOG_ERROR("md_gto_gpu_density_launch: out_tex and out_grad need MD_GPU_TEX_STORAGE usage");
         return false;
     }
     if (desc->algorithm != MD_GTO_GPU_DENSITY_ALGO_DEFAULT && desc->algorithm != MD_GTO_GPU_DENSITY_ALGO_GEMM) {
@@ -2444,11 +2426,6 @@ static bool gto_density_check(md_gpu_storage_tex_t* out, md_gpu_stream_t stream,
 void md_gto_gpu_density_launch(md_gpu_stream_t stream, const md_gto_gpu_density_desc_t* desc) {
     md_gpu_storage_tex_t out;
     if (!gto_density_check(&out, stream, desc)) return;
-    if (desc->out_grad) {
-        gto_gemm_pending_t p;
-        if (gto_density_grad_count(&p, stream, desc, out) > 0) gto_gemm_run_pending(stream, &p);
-        return;
-    }
     gto_density_launch_gemm(stream, desc, out);
 }
 
@@ -2502,12 +2479,6 @@ md_gto_gpu_job_t* md_gto_gpu_density_job_begin(md_gpu_stream_t stream, const md_
     if (!job) return NULL;
     job->stream = stream;
     job->in_flight = GTO_GEMM_JOB_IN_FLIGHT_0;
-    if (desc->out_grad) {
-        // nothing to evaluate, or what could not be issued (logged): done, as the launch would be
-        job->counting = gto_density_grad_count(&job->p, stream, desc, out) > 0;
-        job->issued = !job->counting;
-        return job;
-    }
     gto_gemm_cfg_t cfg;
     gto_density_gemm_args_t a;
     // nothing to evaluate, or what could not be issued (logged): done, as the launch would be

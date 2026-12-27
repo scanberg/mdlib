@@ -7,5 +7,7 @@
 #include "gto_gradient_pack_shaders.inl"
 #include "eval_gto_density_core_128x32_shaders.inl"
 #include "eval_gto_density_core_128x64_shaders.inl"
+#include "eval_gto_density_grad_core_128x32_shaders.inl"
+#include "eval_gto_density_grad_core_128x64_shaders.inl"
 #include "eval_gto_localization_core_128x32_shaders.inl"
 #include "eval_gto_localization_core_128x64_shaders.inl"

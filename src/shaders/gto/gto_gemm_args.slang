@@ -1,7 +1,8 @@
 // gto_gemm_args.slang
 // Argument block shared by every entry point of the two-pass (Phi + GEMM) path: eval_gto_density_gemm.slang (the
 // counts, Phi, D_b) and the GEMM passes on the GEMM core (gto_gemm_core.slang): the density's
-// (eval_gto_density_core*.slang), ELF's and LOL's (eval_gto_localization_core*.slang).
+// (eval_gto_density_core*.slang), the density's with its gradient (eval_gto_density_grad_core*.slang), ELF's and LOL's
+// (eval_gto_localization_core*.slang).
 // Mirrored in C by gto_density_gemm_args_t in md_gto.c.
 
 #ifndef GTO_GEMM_ARGS_SLANG
@@ -34,14 +35,14 @@ struct RootArgs {
     uint     num_aos;
     uint     operation;
     uint     num_blocks;        // blocks in this launch (phi/gemm), unused by count
-    uint     d_mode;            // 0: D read from its tiles in the GEMM pass, 1: D_b pre-gathered by dgather_main
-    uint     _pad0;
+    uint     d_mode;            // 0: D read from its tiles in the GEMM pass; D_b pre-gathered by dgather_main, 1: its lower triangle, 2: whole
+    uint     out_value;         // the density with its gradient: 1 where out_tex is written too
     uint     dm_fmt;            // its index's format (gto_dmat_common.slang: GTO_DMAT_TABLE, GTO_DMAT_LEVELS)
     uint     dm_nt;             // its tiles per edge
     uint     d_spin_offset;     // floats into D_blocks of the spin being gathered and multiplied (ELF, LOL: two spins)
     uint     spin;              // ELF, LOL: the spin of this GEMM pass (its terms)
     uint     num_spins;         // ELF, LOL: 1, the total density of a closed shell (two equal spins), or 2
-    uint     lol;               // ELF, LOL: 0 ELF, 1 LOL; 2 the density and its gradient (out_grad), by the operation
+    uint     lol;               // ELF, LOL: 0 ELF, 1 LOL
     float    rho_min;           // ELF, LOL: below it (both spins) the value is 0
     float    d_min;             // ELF: added to D (md_qm_elf's d_min)
     uint     terms_stride;      // ELF, LOL: entries of a batch's terms, per spin and term
@@ -58,12 +59,12 @@ struct RootArgs {
     uint4*   block_table;       // 2 per block in batch: (bx, by, bz, n_ao), (phi_offset, ao_offset, D_b offset, -)
     uint*    ao_list;           // batch scratch: global AO index per (block, local AO)
     float*   phi;               // batch scratch
-    float*   D_blocks;          // batch scratch (d_mode 1): D_b, n_ao x n_ao per block, lower triangle filled
+    float*   D_blocks;          // batch scratch (d_mode 1, 2): D_b, n_ao x n_ao per block, its lower triangle or whole
     uint*    dm_tao;            // density: AO -> tiled index
     uint*    dm_map;            // density: tile pair -> pool entry (gto_dmat_entry)
     float*   terms;             // ELF, LOL: per spin rho, grad rho (3), tau of the batch's voxels: [spin][5][entry][512]
     DescriptorHandle<RWTexture3D<float>> out_tex;
-    DescriptorHandle<RWTexture3D<float4>> out_grad;     // lol 2: the density's gradient (xyz)
+    DescriptorHandle<RWTexture3D<float4>> out_grad;     // the density with its gradient: the gradient (xyz) and the density (w)
 };
 
 struct MdGpuRoot { RootArgs* args_ptr; };

@@ -450,18 +450,20 @@ typedef enum md_gto_gpu_density_algo_t {
 // column slots and full chunks unrolled (gemm_main's inner loop, beside it: MD_TOPO_GTO_GEMM=own). r12: the topology
 // GEMM's own loop retired (RTX 3080: the core's 115 registers to its 127, the GEMM's time the same or 5% less, the
 // critical points and edges bit for bit the same on every dataset of md_benchmark topo). r13: D only from a dmat's tiles
-// (the packed triangle and the branch between the two gone from gto_d).
-#define MD_GTO_GPU_GEMM_CORE_REVISION "gemm-core r13 (a template: density, orbitals, ELF/LOL, dmat tiles on float chunks; the isosurface tiled, wide and D-form GEMMs staged, on float4 chunks read as float4s and written by float4 and component; the topology sweep's D and |D| GEMM staged, strided columns; D_b gather r2: the flat triangle; D from tiles only)"
+// (the packed triangle and the branch between the two gone from gto_d). r14: the density with its gradient a kernel of its
+// own, of one product by the whole of D_b (before: ELF's four rows by half of it, twice the multiply-adds).
+#define MD_GTO_GPU_GEMM_CORE_REVISION "gemm-core r14 (the density with its gradient of one product; r13: a template: density, orbitals, ELF/LOL, dmat tiles on float chunks; the isosurface tiled, wide and D-form GEMMs staged, on float4 chunks read as float4s and written by float4 and component; the topology sweep's D and |D| GEMM staged, strided columns; D_b gather r2: the flat triangle; D from tiles only)"
 
 // Unified descriptor struct for density evaluation.
 typedef struct md_gto_gpu_density_desc_t {
 	md_gto_gpu_basis_t basis;
     md_gpu_addr_t    atom_xyz;
     md_gto_gpu_dmat_t dmat;       // D in tiles (made with the cutoff of basis, or a tighter one): the only form it takes
-    md_gpu_texture_t out_tex;     // needs MD_GPU_TEX_STORAGE; mip 0 is written
-    // Optional: the gradient of the density too (xyz, per bohr; w 0), RGBA32_FLOAT with MD_GPU_TEX_STORAGE, taken by
-    // op as the value is (md_gto_gpu_gradient_pack makes normals of it). The evaluation then takes ELF's two passes
-    // (Phi with the AOs' gradients, the symmetric product over four rows): four times the GEMM work of the density's.
+    md_gpu_texture_t out_tex;     // needs MD_GPU_TEX_STORAGE; mip 0 is written. Optional beside out_grad
+    // Optional: the gradient of the density (xyz, per bohr) with the density in w, RGBA32_FLOAT with MD_GPU_TEX_STORAGE,
+    // each taken by op (md_gto_gpu_gradient_pack makes normals of the gradient). The evaluation is then of one product by
+    // the whole of D_b, 2 grad phi . (D phi), with Phi with the AOs' gradients: twice the GEMM work of the density's,
+    // and four times its Phi (eval_gto_density_grad_core.slang).
     md_gpu_texture_t out_grad;
 
     const struct md_grid_t* grid;

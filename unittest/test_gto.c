@@ -962,7 +962,7 @@ static double gto_test_grad_rel_diff(const float* a, const double* ref, size_t n
     return d / ref_max;
 }
 
-// The gradient the GPU evaluation of a density writes beside its value (out_grad, by ELF's passes: 2 sum grad phi D phi),
+// The gradient the GPU evaluation of a density writes beside its value (out_grad: 2 sum grad phi D phi, and the value in w),
 // against the CPU's analytic one in double at the voxels' centres; and the normals packed as RGB10A2
 // (md_gto_gpu_gradient_pack) against its direction.
 UTEST(gto, gradients_gpu_match_cpu) {
@@ -1092,6 +1092,11 @@ UTEST(gto, gradients_gpu_match_cpu) {
             for (size_t v = 0; v < num_vox; ++v) {
                 vref[v] = (float)rho[v];
                 for (int q = 0; q < 3; ++q) gref[3 * v + q] = grho[3 * v + q];
+            }
+            {   // the density in the gradient's w, and with no out_tex
+                size_t differ = 0;
+                for (size_t v = 0; v < num_vox; ++v) differ += ((const float*)rbg.cpu)[4 * v + 3] != val[v];
+                EXPECT_EQ(differ, (size_t)0);
             }
             GT_CHECK(job == 1 ? "density (job)" : job == 2 ? "density (dmat)" : "density", 1.0e-5);
         }
