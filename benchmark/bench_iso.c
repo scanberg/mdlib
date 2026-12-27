@@ -15,6 +15,9 @@
 //             positions and coefficients on the host, and all of it destroyed, under one clock with no sync in between. The
 //             atoms move by up to 0.02 bohr from run to run (a fixed sequence)
 //
+// --copies n: the frame of a larger system too, n copies of the file's side by side in a cube: the orbital in the first
+// copy alone (what the size of the system costs a mesh that stays as it is), and in every one (n meshes in one).
+//
 // --profile: the frame's GPU time by kernel (md_gpu_stream_profile: timestamps, no waits added), and the frame split into
 // the host's time before the first submission, the time the GPU was busy, and the rest (round trips, idle).
 //
@@ -34,7 +37,7 @@
 // the surface is 0.05 cells off, cells of --cell).
 //
 //   md_benchmark iso [--cell bohr] [--iso a,b] [--elf-iso v] [--lol-iso v] [--orbital-iso v] [--points n]
-//                    [--only density,elf,lol,orbital,panels,frame] [--profile] [--save folder] [--check folder] [file ...]
+//                    [--only density,elf,lol,orbital,panels,frame] [--copies n] [--profile] [--save folder] [--check folder] [file ...]
 //
 // GTO_DMAT_INDEX=levels (or table) in the environment forces the tile pairs' index's format, which is otherwise a table
 // up to 65536 AOs and two levels past them: to time the two levels on a file small enough to compare.
@@ -67,6 +70,7 @@
 typedef struct opts_t {
     double cell, iso[2], elf_iso, lol_iso, orbital_iso;
     size_t num_points;
+    int copies;
     bool profile;
     const char *save, *check;       // folders of meshes, or NULL
     const char* file;               // the current one's name
@@ -630,7 +634,7 @@ static void run_profile(bench_t* b, const bench_qm_t* q, const double* row, floa
     md_arena_allocator_destroy(arena);
 }
 
-static void run_frames(bench_t* b, const bench_qm_t* q, const double* row, const opts_t* o) {
+static void run_frames(bench_t* b, const bench_qm_t* q, const double* row, const opts_t* o, const char* label) {
     float* xyz = md_alloc(q->arena, sizeof(float) * 3 * q->num_atoms);
     frame_ms_t ms;
     md_gto_iso_gpu_mesh_t m = {0};
@@ -654,9 +658,41 @@ static void run_frames(bench_t* b, const bench_qm_t* q, const double* row, const
         bench_add(b, &t[4], ms.end);
     }
     printf("  %-18s %7.3f / %7.3f ms, 95 %% under %7.3f | medians: field %.3f, set %.3f, mesh %.3f, destroyed in %.3f ms | %u vertices, %u triangles\n",
-           "frame", bench_best(&t[0]), bench_median(&t[0]), bench_quantile(&t[0], 0.95), bench_median(&t[1]), bench_median(&t[2]), bench_median(&t[3]), bench_median(&t[4]),
+           label, bench_best(&t[0]), bench_median(&t[0]), bench_quantile(&t[0], 0.95), bench_median(&t[1]), bench_median(&t[2]), bench_median(&t[3]), bench_median(&t[4]),
            m.vertex_count, m.index_count / 3);
     if (o->profile) run_profile(b, q, row, xyz, o);
+}
+
+// The frame of copies of q, 8 bohr between their boxes
+static void run_copies(bench_t* b, const bench_qm_t* q, const double* row, const opts_t* o) {
+    const size_t n = (size_t)o->copies;
+    int side = 1;
+    while ((size_t)side * side * side < n) ++side;
+    bench_qm_t big = { .arena = q->arena, .basis = q->basis, .num_atoms = n * q->num_atoms, .num_ao = n * q->num_ao };
+    big.basis.num_shells = (uint32_t)(n * q->basis.num_shells);
+    md_gto_shell_t* shells = md_alloc(q->arena, sizeof(md_gto_shell_t) * big.basis.num_shells);
+    big.basis.shells = shells;
+    big.xyz = md_alloc(q->arena, sizeof(float) * 3 * big.num_atoms);
+    double* rows = md_alloc(q->arena, sizeof(double) * big.num_ao);
+    for (size_t c = 0; c < n; ++c) {
+        const size_t at[3] = { c % side, c / side % side, c / side / side };
+        for (size_t i = 0; i < 3 * q->num_atoms; ++i) {
+            big.xyz[3 * c * q->num_atoms + i] = q->xyz[i] + (float)at[i % 3] * (q->hi[i % 3] - q->lo[i % 3] + 8.0f);
+        }
+        for (uint32_t s = 0; s < q->basis.num_shells; ++s) {
+            md_gto_shell_t sh = q->basis.shells[s];        // the primitives are the same
+            sh.atom_idx += (uint32_t)(c * q->num_atoms);
+            shells[c * q->basis.num_shells + s] = sh;
+        }
+    }
+    opts_t oc = *o;
+    oc.save = oc.check = NULL;
+    for (int all = 0; all < 2; ++all) {
+        for (size_t c = 0; c < n; ++c) for (size_t i = 0; i < q->num_ao; ++i) rows[c * q->num_ao + i] = c == 0 || all ? row[i] : 0.0;
+        char label[64];
+        snprintf(label, sizeof(label), "%zu copies, %s", n, all ? "in all" : "in one");
+        run_frames(b, &big, rows, &oc, label);
+    }
 }
 
 static void run_file(bench_t* b, const bench_file_t* f, opts_t* o) {
@@ -668,8 +704,12 @@ static void run_file(bench_t* b, const bench_file_t* f, opts_t* o) {
 
     double* rows = NULL;
     if (bench_want(b, "frame")) {
-        if (bench_qm_orbitals(&rows, &q, 0, 1)) run_frames(b, &q, rows, o);
-        else bench_error(b, "frame: the file has no orbitals");
+        if (bench_qm_orbitals(&rows, &q, 0, 1)) {
+            run_frames(b, &q, rows, o, "frame");
+            if (o->copies > 1) run_copies(b, &q, rows, o);
+        } else {
+            bench_error(b, "frame: the file has no orbitals");
+        }
     }
     if (bench_want(b, "orbital")) {
         if (bench_qm_orbitals(&rows, &q, 0, 1)) run_orbitals(b, &q, rows, 1, 1, o, "orbital");
@@ -755,6 +795,7 @@ void bench_iso(bench_t* b) {
     o.orbital_iso = bench_opt_f64(b, "--orbital-iso", 0.05,  "the orbitals'");
     const int num_points = bench_opt_int(b, "--points", 262144, "evaluated, uniform over the atoms' box and 3 bohr");
     o.num_points = (size_t)MD_MAX(num_points, 1);
+    o.copies  = bench_opt_int (b, "--copies", 1,             "of the file's system side by side, for the frame of a larger one");
     o.profile = bench_opt_flag(b, "--profile", "the frame's GPU time by kernel (--verbose: by operation too)");
     o.save    = bench_opt_str (b, "--save",  NULL,           "folder to write the meshes to");
     o.check   = bench_opt_str (b, "--check", NULL,           "folder of saved meshes to compare with");
