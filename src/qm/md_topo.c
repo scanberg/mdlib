@@ -685,6 +685,7 @@ void md_topo_extremum_graph_copy(md_topo_extremum_graph_t* out_graph, const md_t
 #include <md_gto_dmat.h>
 #include <core/md_os.h>
 #include <core/md_common.h>
+#include <core/md_simd.h>
 #include <math.h>
 #include <string.h>
 #include <stdlib.h>
@@ -1814,6 +1815,749 @@ static int cpg_find(int* parent, int i) {
     return i;
 }
 
+// ----------------------------------------------------------------------------------------------- grid search
+// MD_TOPO_GTO_SEARCH_GRID: the critical points without a proof, for a small part of the certified search's work.
+//
+//   1. rho and grad rho at the points of a lattice of spacing s, in float, by blocks of 8^3 points: those near an
+//      atom, and any more that {rho >= rho_min} reaches. All of the search's work that grows with the matrix but
+//      step 4's few points; on the GPU where there is one (md_gto_gpu_density_desc_t.blocks).
+//   2. Between the points grad rho is taken as its cubic (4 point Lagrange) interpolant. A cell of the lattice where no
+//      component of the gradient keeps its sign is cut in 2^3; a sub-cell is six tetrahedra, and one whose corners'
+//      gradients enclose 0 holds a zero of their linear interpolant (the degree of grad rho on the tetrahedron, not 0):
+//      a start. Two CPs of opposite index in a sub-cell can cancel: one where the gradient is close to 0 without any
+//      such tetrahedron is a start at its centre.
+//   3. Newton on the interpolant from every start, and what is distinct of where they end: the candidates.
+//   4. Newton on the density itself in double, from the candidates and the nuclei. Then what is known to be there is
+//      looked for: a maximum at every nucleus, a bond critical point between two atoms with much density all the way
+//      between them; where there is none, Newton from places along the bond. (An X-H bond critical point is as little
+//      as 0.27 Bohr from the hydrogen's maximum, inside one cell: the pair that cancels.)
+//   5. The check. The zeros of the gradient's linear interpolant over the lattice's own tetrahedra have an index each, as a
+//      CP has (the sign of its Jacobian's determinant), and where the lattice resolves the density the indices of the zeros
+//      near a place and those of the CPs there have the same sum: the degree of grad rho around it. Where they do not,
+//      steps 1 to 4 are made again there on a lattice of half the spacing. Equal sums are no proof: a pair of
+//      opposite index in one cell that every step missed leaves them as they are.
+//
+// The edges are traced on the interpolant: only the CP a path ends in is kept.
+
+#define CPG_GB              8       // points per axis of a block (the GPU evaluation's)
+#define CPG_GB3             (CPG_GB * CPG_GB * CPG_GB)
+#define CPG_GRID_SPACING    0.4     // Bohr
+#define CPG_GRID_CUTOFF     1.0e-5  // of the AOs on the lattice: their shells' radii (1e-4 to 1e-6 give the same CPs)
+#define CPG_GRID_REACH      4.0     // Bohr: the blocks this close to an atom are evaluated to begin with
+#define CPG_GRID_MARGIN     0.1     // a cell is cut unless a gradient component keeps its sign by this part of its range over the corners
+#define CPG_GRID_MARGIN_SUB 0.02    // the same for a sub-cell without a zero: a start at its centre
+#define CPG_GRID_NEAR       0.25    // an unconverged start is kept where the model puts a zero within this many spacings
+#define CPG_GRID_NEAR_START 0.4     // Bohr: and a candidate goes on where the density's own model does so this close
+#define CPG_GRID_CORE       0.6     // Bohr: no CP but the maximum this close to the nucleus of a heavier atom, where the lattice does not resolve rho,
+#define CPG_GRID_CORE_H     0.2     // and to that of a hydrogen (or a pseudopotential's: any with little density at the nucleus)
+#define CPG_GRID_CORE_RHO   2.0     // that is: less than this there (hydrogen some 0.4 a.u., helium 3.6)
+#define CPG_GRID_BOND_RHO   0.1     // a pair of atoms with at least this density all the way between them has a bond critical point
+#define CPG_GRID_LINK       1.5     // spacings: zeros of the lattice and CPs this close are of one place (the check)
+#define CPG_GRID_SLACK      0.7     // of rho_min: the search goes down to this, so that what is about rho_min is seen from both sides
+#define CPG_PM              8       // the most points polished together (cpg_polish)
+
+typedef struct cpg_vec3_t { double x[3]; } cpg_vec3_t;
+typedef struct cpg_block_t { uint32_t c[4]; } cpg_block_t;      // its place in the lattice of blocks (md_gto_gpu_density_desc_t.blocks)
+
+// Points binned by the block they are in: what is near a point without looking at all of them
+typedef struct cpg_bins_t {
+    int32_t* head;                      // [blocks of the lattice], -1: none
+    md_array(int32_t) next;             // [points]
+} cpg_bins_t;
+
+// A zero of the lattice's gradient, linear in each tetrahedron
+typedef struct cpg_zero_t {
+    double x[3];                        // first: cpg_bins_near
+    double rho;
+    int    index;                       // as a CP's in the sum of poincare_hopf: 1 for a maximum or a ring critical point's, else -1
+} cpg_zero_t;
+
+typedef struct cpg_cand_t {
+    double x[3];                        // first: cpg_bins_near
+    double dir[3];                      // the Hessian's softest direction
+    bool   ok;
+    bool   soft;                        // that eigenvalue is small: the interpolant places the CP badly along dir
+} cpg_cand_t;
+
+typedef struct cpg_grid_t {
+    double   o[3], s;                   // point (i, j, k) at o + s (i, j, k)
+    int      nb[3];                     // the lattice in blocks
+    size_t   nslot;
+    int32_t* slot;                      // [nslot] block -> its place in block and f, -1: not evaluated (rho < rho_min all over it)
+    md_array(cpg_block_t) block;        // the evaluated ones
+    float  (*f)[4];                     // [blocks][CPG_GB3] grad rho, rho
+    double   rho_min;                   // the search's, a little below the caller's (CPG_GRID_SLACK)
+    size_t   fcap;                      // blocks f has room for
+    size_t   first;                     // the first block of the evaluation under way
+    int      num_atoms;
+    int      atom_cap;
+    cpg_vec3_t* atom;                   // the centres with shells
+    double*  core;                      // [num_atoms] the radius without CPs but the maximum
+    cpg_bins_t atoms;
+    int32_t* order;                     // [nshell] the shells in the order of the density's tiles
+    float*   radius;                    // [nshell] their radii at CPG_GRID_CUTOFF
+    // steps 2 to 4, an item each
+    md_array(cpg_vec3_t) seeds;
+    cpg_cand_t* cands;                  // one per seed
+    const cpg_vec3_t* starts;           // polished in groups: starts[group[g]] .. starts[group[g + 1] - 1]
+    const uint32_t*   group;
+    cpg_cp_t* polished;                 // one per start, type 0: none
+    double*   rho_start;                // one per start: rho there
+    double    near;                     // cpg_polish
+    // the edges
+    const cpg_cp_t* cps;
+    cpg_bins_t maxima, minima;
+} cpg_grid_t;
+
+// A worker's buffers for it
+typedef struct cpg_grid_buf_t { void* p; size_t size; } cpg_grid_buf_t;
+enum { CPG_BUF_D, CPG_BUF_DF, CPG_BUF_V, CPG_BUF_G, CPG_BUF_X, CPG_BUF_Q, CPG_BUF_COUNT };
+typedef struct cpg_grid_worker_t {
+    cpg_grid_buf_t buf[CPG_BUF_COUNT];
+    md_array(cpg_vec3_t) seeds;
+    md_array(cpg_zero_t) zeros;
+    uint64_t points;                    // of the density evaluated in double
+} cpg_grid_worker_t;
+
+static void* cpg_grid_buf(cpg_grid_buf_t* b, size_t size) {
+    md_allocator_i* heap = md_get_heap_allocator();
+    if (size > b->size) {
+        if (b->p) md_free(heap, b->p, b->size);
+        b->size = size + size / 4;
+        b->p = md_alloc(heap, b->size);
+    }
+    return b->p;
+}
+
+static size_t cpg_grid_index(const cpg_grid_t* G, int x, int y, int z) {
+    return ((size_t)z * G->nb[1] + y) * G->nb[0] + x;
+}
+
+// The block x is in, along axis k; outside the lattice the nearest
+static int cpg_grid_block_of(const cpg_grid_t* G, double x, int k) {
+    const double t = floor((x - G->o[k]) / (G->s * CPG_GB));
+    return t < 0.0 ? 0 : t >= G->nb[k] ? G->nb[k] - 1 : (int)t;
+}
+
+static void cpg_bins_init(const cpg_grid_t* G, cpg_bins_t* b, md_allocator_i* heap) {
+    b->head = (int32_t*)md_alloc(heap, sizeof(int32_t) * G->nslot);
+    md_memset(b->head, 0xFF, sizeof(int32_t) * G->nslot);
+    b->next = NULL;
+}
+
+static void cpg_bins_free(const cpg_grid_t* G, cpg_bins_t* b, md_allocator_i* heap) {
+    if (b->head) md_free(heap, b->head, sizeof(int32_t) * G->nslot);
+    md_array_free(b->next, heap);
+    b->head = NULL;
+}
+
+// Point i, at x
+static void cpg_bins_add(const cpg_grid_t* G, cpg_bins_t* b, int32_t i, const double x[3], md_allocator_i* heap) {
+    while ((int32_t)md_array_size(b->next) <= i) md_array_push(b->next, -1, heap);
+    int32_t* head = &b->head[cpg_grid_index(G, cpg_grid_block_of(G, x[0], 0), cpg_grid_block_of(G, x[1], 1), cpg_grid_block_of(G, x[2], 2))];
+    b->next[i] = *head;
+    *head = i;
+}
+
+// The points in the blocks that the cube x +- r meets, one after the other: all those within r of x are among them
+typedef struct cpg_bins_iter_t { int lo[3], hi[3], c[3]; int32_t next; } cpg_bins_iter_t;
+
+static cpg_bins_iter_t cpg_bins_begin(const cpg_grid_t* G, const cpg_bins_t* b, const double x[3], double r) {
+    cpg_bins_iter_t it;
+    for (int k = 0; k < 3; ++k) {
+        it.lo[k] = it.c[k] = cpg_grid_block_of(G, x[k] - r, k);
+        it.hi[k] = cpg_grid_block_of(G, x[k] + r, k);
+    }
+    it.next = b->head[cpg_grid_index(G, it.c[0], it.c[1], it.c[2])];
+    return it;
+}
+
+// -1: no more
+static int32_t cpg_bins_next(const cpg_grid_t* G, const cpg_bins_t* b, cpg_bins_iter_t* it) {
+    while (it->next < 0) {
+        int k = 0;
+        while (k < 3 && it->c[k] == it->hi[k]) { it->c[k] = it->lo[k]; k++; }
+        if (k == 3) return -1;
+        it->c[k]++;
+        it->next = b->head[cpg_grid_index(G, it->c[0], it->c[1], it->c[2])];
+    }
+    const int32_t i = it->next;
+    it->next = b->next[i];
+    return i;
+}
+
+static inline double cpg_dist2(const double a[3], const double b[3]) {
+    return (a[0] - b[0]) * (a[0] - b[0]) + (a[1] - b[1]) * (a[1] - b[1]) + (a[2] - b[2]) * (a[2] - b[2]);
+}
+
+// The nearest of the points (their positions the first member of each stride bytes) within r of x, -1: none. With dir (unit), of
+// those seen from x at an angle to it of a cosine of at least cos_min.
+static int32_t cpg_bins_near(const cpg_grid_t* G, const cpg_bins_t* b, const void* points, size_t stride, const double x[3], double r,
+                             const double* dir, double cos_min) {
+    int32_t best = -1;
+    double bd = r * r;
+    cpg_bins_iter_t it = cpg_bins_begin(G, b, x, r);
+    for (int32_t i; (i = cpg_bins_next(G, b, &it)) >= 0;) {
+        const double* p = (const double*)((const char*)points + stride * (size_t)i);
+        const double d2 = cpg_dist2(p, x);
+        // on a tie the first of them, whatever the order they were added in
+        if (d2 > bd || (d2 == bd && best >= 0 && i > best)) continue;
+        if (dir && (p[0] - x[0]) * dir[0] + (p[1] - x[1]) * dir[1] + (p[2] - x[2]) * dir[2] < cos_min * sqrt(d2)) continue;
+        bd = d2;
+        best = i;
+    }
+    return best;
+}
+
+// The AOs of the shells whose radius (fine: the separatrices', radius_trace; else the lattice's) reaches the cube c +- h, in
+// the order of the density's tiles (G->order), and their block of D, n x n: tile by tile, its transpose with it. Returns n.
+static int cpg_grid_local(const cpg_ctx_t* ctx, cpg_scratch_t* sc, cpg_grid_worker_t* w, const cpg_grid_t* G, const double c[3], double h, bool fine,
+                          int* out_num_shells, double** out_D) {
+    int n = 0, ns = 0;
+    for (int i = 0; i < ctx->nshell; ++i) {
+        const int si = G->order[i];
+        const cpg_shell_t* s = &ctx->shell[si];
+        const double r = fine ? s->radius_trace : (double)G->radius[si];
+        if (cpg_box_dist2(s->A, c, h) >= r * r) continue;
+        sc->shells[ns++] = si;
+        for (int ci = 0; ci < s->ncart; ++ci) sc->TL[n++] = ctx->tao[s->ao_offset + ci];
+    }
+    *out_num_shells = ns;
+    double* D = (double*)cpg_grid_buf(&w->buf[CPG_BUF_D], sizeof(double) * MD_MAX((size_t)n * n, 1));
+    *out_D = D;
+    for (int i0 = 0, i1; i0 < n; i0 = i1) {
+        const uint32_t I = sc->TL[i0] >> 4;
+        for (i1 = i0 + 1; i1 < n && sc->TL[i1] >> 4 == I;) i1++;
+        for (int j0 = i0, j1; j0 < n; j0 = j1) {
+            const uint32_t J = sc->TL[j0] >> 4;
+            for (j1 = j0 + 1; j1 < n && sc->TL[j1] >> 4 == J;) j1++;
+            const int32_t e = ctx->dmap[(size_t)I * ctx->dnt + J];
+            const double* t = e < 0 ? NULL : ctx->dm->tiles + 256 * (size_t)e;
+            for (int i = i0; i < i1; ++i) {
+                const double* r = t ? t + 16 * (sc->TL[i] & 15) : NULL;
+                for (int j = j0; j < j1; ++j) {
+                    const double d = r ? r[sc->TL[j] & 15] : 0.0;
+                    D[(size_t)i * n + j] = d;
+                    D[(size_t)j * n + i] = d;
+                }
+            }
+        }
+    }
+    return n;
+}
+
+// C = A B for A n x n and B n x m, row major, in float: 6 rows by 16 columns at a time, over B's columns copied together 16
+// wide first (Q [n m]), for 60 rows of A after 60: those stay in the cache while all of B passes
+static void cpg_gemm_f32(const float* A, const float* B, float* C, int n, int m, float* Q) {
+    MD_ASSERT(m % 16 == 0);
+    for (int j = 0; j < n; ++j) for (int c = 0; c < m; c += 16) {
+        md_memcpy(Q + (size_t)c * n + 16 * (size_t)j, B + (size_t)j * m + c, sizeof(float) * 16);
+    }
+    for (int b = 0; b < n; b += 60) for (int c = 0; c < m; c += 16) for (int i0 = b; i0 < MD_MIN(b + 60, n); i0 += 6) {
+        const int nr = MD_MIN(6, n - i0);
+        const float* a[6];
+        md_256 s[6][2];
+        for (int t = 0; t < 6; ++t) {
+            a[t] = A + (size_t)(i0 + MD_MIN(t, nr - 1)) * n;
+            s[t][0] = s[t][1] = md_mm256_setzero_ps();
+        }
+        const float* q = Q + (size_t)c * n;
+        for (int j = 0; j < n; ++j, q += 16) {
+            const md_256 q0 = md_mm256_loadu_ps(q), q1 = md_mm256_loadu_ps(q + 8);
+            for (int t = 0; t < 6; ++t) {
+                const md_256 v = md_mm256_set1_ps(a[t][j]);
+                s[t][0] = md_mm256_fmadd_ps(v, q0, s[t][0]);
+                s[t][1] = md_mm256_fmadd_ps(v, q1, s[t][1]);
+            }
+        }
+        for (int t = 0; t < nr; ++t) {
+            md_mm256_storeu_ps(C + (size_t)(i0 + t) * m + c, s[t][0]);
+            md_mm256_storeu_ps(C + (size_t)(i0 + t) * m + c + 8, s[t][1]);
+        }
+    }
+}
+
+// The same in double, m a multiple of 8 and the rows of B and C contiguous: 4 rows of 8 columns
+static void cpg_gemm_f64(const double* A, const double* B, double* C, int n, int m) {
+    MD_ASSERT(m % 8 == 0);
+    for (int i0 = 0; i0 < n; i0 += 4) {
+        const int nr = MD_MIN(4, n - i0);
+        const double* a[4];
+        for (int t = 0; t < 4; ++t) a[t] = A + (size_t)(i0 + MD_MIN(t, nr - 1)) * n;
+        for (int c = 0; c < m; c += 8) {
+            md_256d s[4][2];
+            for (int t = 0; t < 4; ++t) s[t][0] = s[t][1] = md_mm256_setzero_pd();
+            const double* q = B + c;
+            for (int j = 0; j < n; ++j, q += m) {
+                const md_256d q0 = md_mm256_loadu_pd(q), q1 = md_mm256_loadu_pd(q + 4);
+                for (int t = 0; t < 4; ++t) {
+                    const md_256d v = md_mm256_set1_pd(a[t][j]);
+                    s[t][0] = md_mm256_fmadd_pd(v, q0, s[t][0]);
+                    s[t][1] = md_mm256_fmadd_pd(v, q1, s[t][1]);
+                }
+            }
+            for (int t = 0; t < nr; ++t) {
+                md_mm256_storeu_pd(C + (size_t)(i0 + t) * m + c, s[t][0]);
+                md_mm256_storeu_pd(C + (size_t)(i0 + t) * m + c + 4, s[t][1]);
+            }
+        }
+    }
+}
+
+// Step 1 on the CPU: rho and grad rho at the points of block b, of one product D_b V (V the AOs' values): rho = V . D_b V,
+// grad rho = 2 grad V . D_b V
+static void cpg_grid_eval(const cpg_ctx_t* ctx, cpg_scratch_t* sc, cpg_grid_worker_t* w, const cpg_grid_t* G, const uint32_t b[3], float (*out)[4]) {
+    double c[3], *Dd;
+    const double h = 0.5 * (CPG_GB - 1) * G->s;
+    for (int k = 0; k < 3; ++k) c[k] = G->o[k] + b[k] * CPG_GB * G->s + h;
+    int ns = 0;
+    const int n = cpg_grid_local(ctx, sc, w, G, c, h, false, &ns, &Dd);
+    md_memset(out, 0, sizeof(float) * 4 * CPG_GB3);
+    if (n == 0) return;
+    float* V = (float*)cpg_grid_buf(&w->buf[CPG_BUF_V], sizeof(float) * CPG_GB3 * (size_t)n);
+    float* dV = (float*)cpg_grid_buf(&w->buf[CPG_BUF_G], sizeof(float) * CPG_GB3 * (size_t)n * 3);
+    float* X = (float*)cpg_grid_buf(&w->buf[CPG_BUF_X], sizeof(float) * CPG_GB3 * (size_t)n);
+    float* D = (float*)cpg_grid_buf(&w->buf[CPG_BUF_DF], sizeof(float) * (size_t)n * n);
+    float* Q = (float*)cpg_grid_buf(&w->buf[CPG_BUF_Q], sizeof(float) * CPG_GB3 * (size_t)n);
+    // the AOs: a product of one factor per axis but for the contraction, so 8 values of each per axis make the block's 512
+    int k = 0;
+    for (int t = 0; t < ns; ++t) {
+        const cpg_shell_t* s = &ctx->shell[sc->shells[t]];
+        float d[3][CPG_GB];
+        for (int a = 0; a < 3; ++a) for (int i = 0; i < CPG_GB; ++i) d[a][i] = (float)(c[a] - h + i * G->s - s->A[a]);
+        float R[CPG_GB3], R1[CPG_GB3];          // the radial part, and its derivative's factor: d/dx R = x R1
+        md_memset(R, 0, sizeof(R));
+        md_memset(R1, 0, sizeof(R1));
+        for (uint32_t p = 0; p < s->num_prims; ++p) {
+            const float al = (float)ctx->alpha[s->prim_offset + p], cf = (float)ctx->coeff[s->prim_offset + p];
+            float e[3][CPG_GB];
+            for (int a = 0; a < 3; ++a) for (int i = 0; i < CPG_GB; ++i) e[a][i] = expf(-al * d[a][i] * d[a][i]);
+            for (int z = 0; z < CPG_GB; ++z) for (int y = 0; y < CPG_GB; ++y) {
+                const float yz = cf * e[1][y] * e[2][z], yz1 = -2.0f * al * yz;
+                float* r = R + (z * CPG_GB + y) * CPG_GB;
+                float* r1 = R1 + (z * CPG_GB + y) * CPG_GB;
+                for (int x = 0; x < CPG_GB; ++x) { r[x] += yz * e[0][x]; r1[x] += yz1 * e[0][x]; }
+            }
+        }
+        for (int ci = 0; ci < s->ncart; ++ci, ++k) {
+            const int* ijk = ctx->ao_ijk[s->ao_offset + ci];
+            // per axis: x^i, and the derivative's two terms, i x^(i-1) (of R) and x^(i+1) (of R1)
+            float u[3][CPG_GB], u0[3][CPG_GB], u1[3][CPG_GB];
+            for (int a = 0; a < 3; ++a) for (int i = 0; i < CPG_GB; ++i) {
+                const float x = d[a][i], m = ijk[a] > 0 ? (float)cpg_powi(x, ijk[a] - 1) : 0.0f;
+                u[a][i]  = ijk[a] > 0 ? m * x : 1.0f;
+                u0[a][i] = (float)ijk[a] * m;
+                u1[a][i] = u[a][i] * x;
+            }
+            const float nrm = (float)ctx->ao_nrm[s->ao_offset + ci];
+            float* v = V + (size_t)k * CPG_GB3;
+            float* g = dV + (size_t)k * CPG_GB3 * 3;
+            for (int z = 0; z < CPG_GB; ++z) for (int y = 0; y < CPG_GB; ++y) {
+                const int q = (z * CPG_GB + y) * CPG_GB;
+                const float yz = nrm * u[1][y] * u[2][z];
+                const float y0 = nrm * u0[1][y] * u[2][z], y1 = nrm * u1[1][y] * u[2][z];
+                const float z0 = nrm * u[1][y] * u0[2][z], z1 = nrm * u[1][y] * u1[2][z];
+                for (int x = 0; x < CPG_GB; ++x) {
+                    const float r = R[q + x], r1 = R1[q + x];
+                    v[q + x] = yz * u[0][x] * r;
+                    g[q + x] = yz * (u0[0][x] * r + u1[0][x] * r1);
+                    g[CPG_GB3 + q + x] = u[0][x] * (y0 * r + y1 * r1);
+                    g[2 * CPG_GB3 + q + x] = u[0][x] * (z0 * r + z1 * r1);
+                }
+            }
+        }
+    }
+    // what is next to nothing as 0: the products of two such are denormal, and those take a CPU far longer than the rest
+    const float tiny = 1.0e-18f;
+    for (size_t i = 0; i < (size_t)n * n; ++i) D[i] = fabs(Dd[i]) < tiny ? 0.0f : (float)Dd[i];
+    for (size_t i = 0; i < (size_t)n * CPG_GB3; ++i) V[i] = fabsf(V[i]) < tiny ? 0.0f : V[i];
+    cpg_gemm_f32(D, V, X, n, CPG_GB3, Q);
+    float sum[4][CPG_GB3];
+    md_memset(sum, 0, sizeof(sum));
+    for (int i = 0; i < n; ++i) {
+        const float* x = X + (size_t)i * CPG_GB3;
+        const float* v = V + (size_t)i * CPG_GB3;
+        const float* g = dV + (size_t)i * CPG_GB3 * 3;
+        for (int a = 0; a < 3; ++a) for (int p = 0; p < CPG_GB3; ++p) sum[a][p] += g[a * CPG_GB3 + p] * x[p];
+        for (int p = 0; p < CPG_GB3; ++p) sum[3][p] += v[p] * x[p];
+    }
+    for (int p = 0; p < CPG_GB3; ++p) {
+        for (int a = 0; a < 3; ++a) out[p][a] = 2.0f * sum[a][p];
+        out[p][3] = sum[3][p];
+    }
+}
+
+// The zeros of the gradient over a cube o + e [0, 1]^3, linear in each of its six tetrahedra between the values g at its
+// corners: at most one in each. Returns their number.
+static int cpg_grid_zeros(const double g[8][3], const double o[3], double e, cpg_zero_t out[6]) {
+    static const int perm[6][3] = { {0, 1, 2}, {1, 2, 0}, {2, 0, 1}, {0, 2, 1}, {2, 1, 0}, {1, 0, 2} };     // the first three even
+    for (int k = 0; k < 3; ++k) {
+        int np = 0;
+        for (int c = 0; c < 8; ++c) np += g[c][k] > 0.0;
+        if (np == 0 || np == 8) return 0;
+    }
+    int n = 0;
+    for (int t = 0; t < 6; ++t) {
+        const int v[4] = { 0, 1 << perm[t][0], (1 << perm[t][0]) | (1 << perm[t][1]), 7 };
+        const double* p[4] = { g[v[0]], g[v[1]], g[v[2]], g[v[3]] };
+        // the barycentric coordinates of 0 among the four gradients; their sum before the division has the sign of the
+        // Jacobian's determinant times the tetrahedron's orientation
+        double l[4], sum = 0.0;
+        for (int i = 0; i < 4; ++i) {
+            const double* a = p[(i + 1) & 3], *b = p[(i + 2) & 3], *c = p[(i + 3) & 3];
+            l[i] = a[0] * (b[1] * c[2] - b[2] * c[1]) - a[1] * (b[0] * c[2] - b[2] * c[0]) + a[2] * (b[0] * c[1] - b[1] * c[0]);
+            if (i & 1) l[i] = -l[i];
+            sum += l[i];
+        }
+        if (sum == 0.0) continue;
+        bool in = true;
+        for (int i = 0; i < 4; ++i) { l[i] /= sum; in &= l[i] >= 0.0; }
+        if (!in) continue;
+        cpg_zero_t* z = &out[n++];
+        for (int k = 0; k < 3; ++k) {
+            double u = 0.0;
+            for (int i = 0; i < 4; ++i) u += l[i] * ((v[i] >> k) & 1);
+            z->x[k] = o[k] + e * u;
+        }
+        z->rho = 0.0;
+        z->index = (sum > 0.0) == (t < 3) ? -1 : 1;
+    }
+    return n;
+}
+
+// True where no component of the gradient keeps its sign over the corners by more than margin of its range there
+static inline bool cpg_grid_near_zero(const double g[8][3], double margin) {
+    for (int k = 0; k < 3; ++k) {
+        double lo = g[0][k], hi = g[0][k];
+        for (int c = 1; c < 8; ++c) { lo = MD_MIN(lo, g[c][k]); hi = MD_MAX(hi, g[c][k]); }
+        const double m = margin * (hi - lo);
+        if (lo > m || hi < -m) return false;
+    }
+    return true;
+}
+
+// The interpolant at x: grad rho, optionally its derivatives J[a][b] = d g_a / d x_b, and rho. False where its stencil is
+// not all evaluated.
+static bool cpg_grid_field(const cpg_grid_t* G, const double x[3], double g[3], double J[3][3], double* rho) {
+    double w[3][4], d[3][4];
+    int bl[3][4], lc[3][4];
+    for (int k = 0; k < 3; ++k) {
+        const double t = (x[k] - G->o[k]) / G->s;
+        const double c = floor(t), u = t - c;
+        if (!(c >= 1.0 && c + 2.0 < (double)G->nb[k] * CPG_GB)) return false;
+        for (int i = 0; i < 4; ++i) { const int p = (int)c - 1 + i; bl[k][i] = p / CPG_GB; lc[k][i] = p % CPG_GB; }
+        w[k][0] = -u * (u - 1) * (u - 2) / 6;
+        w[k][1] = (u + 1) * (u - 1) * (u - 2) / 2;
+        w[k][2] = -(u + 1) * u * (u - 2) / 2;
+        w[k][3] = (u + 1) * u * (u - 1) / 6;
+        d[k][0] = -(3 * u * u - 6 * u + 2) / (6 * G->s);
+        d[k][1] = (3 * u * u - 4 * u - 1) / (2 * G->s);
+        d[k][2] = -(3 * u * u - 2 * u - 2) / (2 * G->s);
+        d[k][3] = (3 * u * u - 1) / (6 * G->s);
+    }
+    double v[4] = { 0 }, dv[3][3] = { { 0 } };
+    for (int z = 0; z < 4; ++z) for (int y = 0; y < 4; ++y) {
+        double r[4] = { 0 }, e[3] = { 0 };
+        for (int i = 0; i < 4; ++i) {
+            const int32_t s = G->slot[cpg_grid_index(G, bl[0][i], bl[1][y], bl[2][z])];
+            if (s < 0) return false;
+            const float* f = G->f[(size_t)s * CPG_GB3 + (lc[2][z] * CPG_GB + lc[1][y]) * CPG_GB + lc[0][i]];
+            for (int k = 0; k < 4; ++k) r[k] += w[0][i] * f[k];
+            for (int k = 0; k < 3; ++k) e[k] += d[0][i] * f[k];
+        }
+        const double yz = w[1][y] * w[2][z], y1 = d[1][y] * w[2][z], z1 = w[1][y] * d[2][z];
+        for (int k = 0; k < 4; ++k) v[k] += yz * r[k];
+        for (int k = 0; k < 3; ++k) { dv[k][0] += yz * e[k]; dv[k][1] += y1 * r[k]; dv[k][2] += z1 * r[k]; }
+    }
+    for (int k = 0; k < 3; ++k) g[k] = v[k];
+    if (J) md_memcpy(J, dv, sizeof(dv));
+    if (rho) *rho = v[3];
+    return true;
+}
+
+// Step 2 for the cells whose first corner is in evaluated block b: their starts, and the zeros of step 5
+static void cpg_grid_seeds(const cpg_grid_t* G, uint32_t b, cpg_grid_worker_t* w, md_allocator_i* heap) {
+    // the block with a layer below and two above: the interpolant's stencils. A cell that reaches G->rho_min has its whole
+    // stencil evaluated (cpg_run_grid_grow) but at the edge of a lattice made for a few places
+    enum { N = CPG_GB + 3, NN = N * N };
+    const float* P[N * NN];
+    const uint32_t* bc = G->block[b].c;
+    for (int z = 0; z < N; ++z) for (int y = 0; y < N; ++y) for (int x = 0; x < N; ++x) {
+        const int c[3] = { x - 1, y - 1, z - 1 };
+        int n[3], l[3];
+        bool in = true;
+        for (int k = 0; k < 3; ++k) {
+            const int o = c[k] < 0 ? -1 : c[k] >= CPG_GB ? 1 : 0;
+            n[k] = (int)bc[k] + o;
+            l[k] = c[k] - o * CPG_GB;
+            in &= n[k] >= 0 && n[k] < G->nb[k];
+        }
+        const int32_t s = in ? G->slot[cpg_grid_index(G, n[0], n[1], n[2])] : -1;
+        P[z * NN + y * N + x] = s < 0 ? NULL : G->f[(size_t)s * CPG_GB3 + (l[2] * CPG_GB + l[1]) * CPG_GB + l[0]];
+    }
+    for (int z = 0; z < CPG_GB; ++z) for (int y = 0; y < CPG_GB; ++y) for (int x = 0; x < CPG_GB; ++x) {
+        const float* const* c = P + (z + 1) * NN + (y + 1) * N + x + 1;
+        double g[8][3], rho = 0.0;
+        bool in = true;
+        for (int i = 0; i < 8 && in; ++i) {
+            const float* v = c[(i >> 2) * NN + ((i >> 1) & 1) * N + (i & 1)];
+            in = v != NULL;
+            if (!in) break;
+            for (int k = 0; k < 3; ++k) g[i][k] = v[k];
+            rho = fmax(rho, v[3]);
+        }
+        if (!in || rho < G->rho_min || !cpg_grid_near_zero(g, CPG_GRID_MARGIN)) continue;
+        const float* const* q = c - NN - N - 1;
+        for (int i = 0; i < 64 && in; ++i) in = q[(i >> 4) * NN + ((i >> 2) & 3) * N + (i & 3)] != NULL;
+        if (!in) continue;
+        const int p[3] = { x, y, z };
+        double o[3];
+        for (int k = 0; k < 3; ++k) o[k] = G->o[k] + G->s * ((double)bc[k] * CPG_GB + p[k]);
+        cpg_zero_t zeros[6];
+        for (int i = 0, n = cpg_grid_zeros(g, o, G->s, zeros); i < n; ++i) {
+            double t[3];
+            if (cpg_grid_field(G, zeros[i].x, t, NULL, &zeros[i].rho) && zeros[i].rho >= G->rho_min) md_array_push(w->zeros, zeros[i], heap);
+        }
+        // the interpolant at the corners of the cell's 2^3 parts: 4 points to 3 an axis at a time
+        static const double W[3][4] = { { 0, 1, 0, 0 }, { -0.0625, 0.5625, 0.5625, -0.0625 }, { 0, 0, 1, 0 } };
+        double A[4][4][3][3], B[4][3][3][3], C[3][3][3][3];     // [z][y][x][component]
+        for (int k2 = 0; k2 < 4; ++k2) for (int k1 = 0; k1 < 4; ++k1) for (int i = 0; i < 3; ++i) for (int k = 0; k < 3; ++k) {
+            double t = 0.0;
+            for (int m = 0; m < 4; ++m) t += W[i][m] * q[k2 * NN + k1 * N + m][k];
+            A[k2][k1][i][k] = t;
+        }
+        for (int k2 = 0; k2 < 4; ++k2) for (int j = 0; j < 3; ++j) for (int i = 0; i < 3; ++i) for (int k = 0; k < 3; ++k) {
+            double t = 0.0;
+            for (int m = 0; m < 4; ++m) t += W[j][m] * A[k2][m][i][k];
+            B[k2][j][i][k] = t;
+        }
+        for (int l = 0; l < 3; ++l) for (int j = 0; j < 3; ++j) for (int i = 0; i < 3; ++i) for (int k = 0; k < 3; ++k) {
+            double t = 0.0;
+            for (int m = 0; m < 4; ++m) t += W[l][m] * B[m][j][i][k];
+            C[l][j][i][k] = t;
+        }
+        const double e = 0.5 * G->s;
+        for (int s = 0; s < 8; ++s) {
+            const int r[3] = { s & 1, (s >> 1) & 1, s >> 2 };
+            double os[3], gs[8][3];
+            for (int k = 0; k < 3; ++k) os[k] = o[k] + e * r[k];
+            for (int i = 0; i < 8; ++i) md_memcpy(gs[i], C[r[2] + (i >> 2)][r[1] + ((i >> 1) & 1)][r[0] + (i & 1)], sizeof(gs[i]));
+            const int n = cpg_grid_zeros(gs, os, e, zeros);
+            for (int i = 0; i < n; ++i) {
+                cpg_vec3_t m = { { zeros[i].x[0], zeros[i].x[1], zeros[i].x[2] } };
+                md_array_push(w->seeds, m, heap);
+            }
+            if (n == 0 && cpg_grid_near_zero(gs, CPG_GRID_MARGIN_SUB)) {
+                cpg_vec3_t m = { { os[0] + 0.5 * e, os[1] + 0.5 * e, os[2] + 0.5 * e } };
+                md_array_push(w->seeds, m, heap);
+            }
+        }
+    }
+}
+
+// Newton's step -H^-1 g of a symmetric H, with its eigenvalues and vectors; its length, or -1 where H is singular
+static double cpg_newton_step(double H[3][3], const double g[3], double val[3], double vec[3][3], double dx[3]) {
+    double Y[3][3], n2 = 0.0;
+    cpg_eigen_sym3(val, vec, H);
+    if (!cpg_inverse_sym3(Y, val, vec)) return -1.0;
+    for (int i = 0; i < 3; ++i) { dx[i] = -(Y[i][0] * g[0] + Y[i][1] * g[1] + Y[i][2] * g[2]); n2 += dx[i] * dx[i]; }
+    return sqrt(n2);
+}
+
+// Whether the model g + H d has its zero within dist of 0 along every axis of H, a soft one (its eigenvalue a small part of
+// the largest) with some curvature allowed it
+static bool cpg_near_zero(const double val[3], double vec[3][3], const double g[3], double dist) {
+    const double lmax = fmax(fabs(val[0]), fmax(fabs(val[1]), fabs(val[2])));
+    for (int i = 0; i < 3; ++i) {
+        const double gi = vec[0][i] * g[0] + vec[1][i] * g[1] + vec[2][i] * g[2];
+        if (fabs(gi) > dist * fmax(fabs(val[i]), 0.05 * lmax)) return false;
+    }
+    return true;
+}
+
+// Step 3 for a start
+static void cpg_grid_candidate(const cpg_grid_t* G, const double x0[3], cpg_cand_t* out) {
+    out->ok = false;
+    const double cap = 0.5 * G->s;
+    double x[3], best[3], g[3], J[3][3], val[3], vec[3][3], dx[3], gmin = DBL_MAX;
+    md_memcpy(x, x0, sizeof(x));
+    md_memcpy(best, x0, sizeof(x));
+    bool converged = false;
+    for (int it = 0; it < 24 && !converged; ++it) {
+        if (!cpg_grid_field(G, x, g, J, NULL)) break;
+        const double gn = sqrt(g[0] * g[0] + g[1] * g[1] + g[2] * g[2]);
+        if (gn < gmin) { gmin = gn; md_memcpy(best, x, sizeof(x)); }
+        for (int a = 0; a < 3; ++a) for (int b = 0; b < a; ++b) J[a][b] = J[b][a] = 0.5 * (J[a][b] + J[b][a]);
+        const double n = cpg_newton_step(J, g, val, vec, dx);
+        if (n < 0.0) break;
+        for (int k = 0; k < 3; ++k) x[k] += dx[k] * (n > cap ? cap / n : 1.0);
+        converged = n < 1e-4;
+        if (cpg_dist2(x, x0) > 6.25 * G->s * G->s) break;
+    }
+    if (!converged) md_memcpy(x, best, sizeof(x));
+    const int32_t a = cpg_bins_near(G, &G->atoms, G->atom, sizeof(cpg_vec3_t), x, CPG_GRID_CORE, NULL, 0.0);
+    if (a >= 0) {
+        if (cpg_dist2(x, G->atom[a].x) < G->core[a] * G->core[a]) return;
+    }
+    if (!cpg_grid_field(G, x, g, J, NULL)) return;
+    for (int i = 0; i < 3; ++i) for (int b = 0; b < i; ++b) J[i][b] = J[b][i] = 0.5 * (J[i][b] + J[b][i]);
+    cpg_eigen_sym3(val, vec, J);
+    const double lmax = fmax(fabs(val[0]), fmax(fabs(val[1]), fabs(val[2])));
+    // the smallest gradient on the way: kept if a zero is near by the model (a pair of CPs which the interpolant does not
+    // have, a hair's breadth above 0)
+    if (!converged && !cpg_near_zero(val, vec, g, CPG_GRID_NEAR * G->s)) return;
+    int m = 0;
+    for (int i = 1; i < 3; ++i) if (fabs(val[i]) < fabs(val[m])) m = i;
+    out->soft = fabs(val[m]) < 0.05 * lmax;
+    for (int k = 0; k < 3; ++k) { out->x[k] = x[k]; out->dir[k] = vec[k][m]; }
+    out->ok = true;
+}
+
+// Step 4 for a group of starts near each other: Newton on the density in double, all of them at once over one local block
+// of D; with the lattice's few AOs until the steps are short, then the separatrices' (radius_trace), of which what is left out
+// moves a CP by some 1e-8 Bohr over its softest eigenvalue in a.u. Of starts which meet on the way one goes on. near: a
+// start is dropped where the density's own model at it has no zero within that distance along one of its axes (most of the
+// interpolant's inventions: one evaluation each).
+static void cpg_polish(const cpg_ctx_t* ctx, cpg_scratch_t* sc, cpg_grid_worker_t* w, const cpg_grid_t* G, const cpg_vec3_t* x0, int m, double cap, double near,
+                       cpg_cp_t* out, double* rho0) {
+    MD_ASSERT(m <= CPG_PM);
+    const double margin = 0.15, away = near < 0.5 ? 2.0 * near : 1.0;
+    double x[CPG_PM][3];
+    int live[CPG_PM], num = m;
+    bool gone[CPG_PM] = { false };
+    for (int i = 0; i < m; ++i) {
+        md_memcpy(x[i], x0[i].x, sizeof(x[i]));
+        out[i].type = 0;
+        rho0[i] = -1.0;
+        live[i] = i;
+    }
+    for (int fine = 0; fine < 2; ++fine) {
+        const int max_steps = fine ? 6 : 9;
+        const double end = fine ? 1e-6 : 1e-2;      // the last step's length: the next would be of its square
+        int arrived[CPG_PM], num_arrived = 0;
+        for (int it = 0; it < max_steps && num > 0;) {
+            // the points' box, its AOs and their block of D: until a point leaves it
+            double c[3], h = 0.0, *D;
+            for (int k = 0; k < 3; ++k) {
+                double lo = DBL_MAX, hi = -DBL_MAX;
+                for (int t = 0; t < num; ++t) { lo = fmin(lo, x[live[t]][k]); hi = fmax(hi, x[live[t]][k]); }
+                c[k] = 0.5 * (lo + hi);
+                h = fmax(h, 0.5 * (hi - lo) + margin);
+            }
+            int ns = 0;
+            const int n = cpg_grid_local(ctx, sc, w, G, c, h, fine != 0, &ns, &D);
+            bool inside = true;
+            for (; it < max_steps && num > 0 && inside; ++it) {
+                // V: per AO and point its value, gradient and second derivatives; Q its first four, X = D Q
+                const int cols = MD_ALIGN_TO(4 * num, 8);
+                double* V = (double*)cpg_grid_buf(&w->buf[CPG_BUF_V], sizeof(double) * 10 * (size_t)num * MD_MAX(n, 1));
+                double* Q = (double*)cpg_grid_buf(&w->buf[CPG_BUF_Q], sizeof(double) * (size_t)cols * MD_MAX(n, 1));
+                double* X = (double*)cpg_grid_buf(&w->buf[CPG_BUF_X], sizeof(double) * (size_t)cols * MD_MAX(n, 1));
+                for (int t = 0; t < num; ++t) {
+                    int k = 0;
+                    for (int s = 0; s < ns; ++s) {
+                        const cpg_shell_t* sh = &ctx->shell[sc->shells[s]];
+                        cpg_shell_eval(ctx, sh, x[live[t]], 2, V + ((size_t)k * num + t) * 10, 10 * num);
+                        k += sh->ncart;
+                    }
+                }
+                for (int i = 0; i < n; ++i) for (int q = 0; q < cols; ++q) {
+                    Q[(size_t)i * cols + q] = q < 4 * num ? V[((size_t)i * num + q / 4) * 10 + q % 4] : 0.0;
+                }
+                cpg_gemm_f64(D, Q, X, n, cols);
+                w->points += (uint64_t)num;
+                int keep = 0;
+                for (int t = 0; t < num; ++t) {
+                    const int id = live[t];
+                    double rho = 0.0, g[3] = { 0 }, H[3][3] = { { 0 } }, val[3], vec[3][3], dx[3];
+                    for (int i = 0; i < n; ++i) {
+                        const double* v = V + ((size_t)i * num + t) * 10;
+                        const double* d = X + (size_t)i * cols + 4 * t;
+                        rho += v[0] * d[0];
+                        for (int a = 0; a < 3; ++a) {
+                            g[a] += 2.0 * v[1 + a] * d[0];
+                            for (int b = a; b < 3; ++b) H[a][b] += 2.0 * (v[M2(a, b)] * d[0] + v[1 + a] * d[1 + b]);
+                        }
+                    }
+                    for (int a = 0; a < 3; ++a) for (int b = 0; b < a; ++b) H[a][b] = H[b][a];
+                    const bool first = rho0[id] < 0.0;
+                    if (first) rho0[id] = rho;
+                    gone[id] = true;            // unless it goes on, or has arrived
+                    if (rho < 0.1 * ctx->eps) continue;
+                    const double step = cpg_newton_step(H, g, val, vec, dx);
+                    if (step < 0.0 || (first && !cpg_near_zero(val, vec, g, near))) continue;
+                    for (int k = 0; k < 3; ++k) x[id][k] += dx[k] * (step > cap ? cap / step : 1.0);
+                    if (cpg_dist2(x[id], x0[id].x) > away * away) continue;
+                    bool met = false;
+                    for (int o = 0; o < m && !met; ++o) {
+                        met = o != id && !gone[o] && fabs(x[id][0] - x[o][0]) < 1e-3 && fabs(x[id][1] - x[o][1]) < 1e-3 && fabs(x[id][2] - x[o][2]) < 1e-3;
+                    }
+                    if (met) continue;
+                    gone[id] = false;
+                    if (step < end) {
+                        arrived[num_arrived++] = id;
+                        if (!fine) continue;
+                        cpg_cp_t* cp = &out[id];        // rho and the Hessian of the point before this step: the CP's
+                        md_memcpy(cp->x, x[id], sizeof(cp->x));
+                        cp->rho = rho;
+                        md_memcpy(cp->ev, val, sizeof(cp->ev));
+                        md_memcpy(cp->evec, vec, sizeof(cp->evec));
+                        cp->h = 0.0;
+                        cp->type = cpg_classify(val);
+                        continue;
+                    }
+                    for (int k = 0; k < 3; ++k) inside &= fabs(x[id][k] - c[k]) <= h;
+                    live[keep++] = id;
+                }
+                num = keep;
+            }
+        }
+        num = num_arrived;
+        md_memcpy(live, arrived, sizeof(int) * (size_t)num);
+    }
+}
+
+// The CP a path from saddle cp ends in, on the interpolant: up from a bond critical point to a maximum (sign 1), down from
+// a ring critical point to a minimum (-1), along the axis dir of the only eigenvalue of its sign; -1: none. The lattice does
+// not resolve the density at a heavier nucleus: a path up ends where one is close ahead of it.
+static int cpg_grid_trace(const cpg_grid_t* G, const cpg_cp_t* cp, const double dir[3], double sign, double eps, uint64_t* evals) {
+    const bool up = sign > 0.0;
+    const cpg_bins_t* bins = up ? &G->maxima : &G->minima;
+    if (up && cp->rho >= 0.05) {
+        // a bond: the atom straight ahead by the CP's own direction, which is in double
+        const int hit = cpg_bins_near(G, bins, G->cps, sizeof(cpg_cp_t), cp->x, 2.2, dir, 0.97);
+        if (hit >= 0) return hit;
+    }
+    // off the CP by enough that the gradient is that of the density and not of the interpolant's error: further, the softer
+    const double h = 0.1, start = MD_CLAMP(1e-4 / fmax(fabs(cp->ev[up ? 2 : 0]), 1e-12), 0.1, 0.3);
+    double x[3];
+    for (int k = 0; k < 3; ++k) x[k] = cp->x[k] + start * dir[k];
+    for (int it = 0; it < 400; ++it) {
+        double u[3], y[3], rho;
+        for (int half = 0; half < 2; ++half) {      // the midpoint rule
+            const double* p = half ? y : x;
+            double g[3];
+            (*evals)++;
+            if (!cpg_grid_field(G, p, g, NULL, &rho) || rho < eps) return -1;
+            const double n = sqrt(g[0] * g[0] + g[1] * g[1] + g[2] * g[2]);
+            for (int k = 0; k < 3; ++k) u[k] = n > 0.0 ? sign * g[k] / n : 0.0;
+            // the path leaves along dir: what turns it back at once is the interpolant, near the nucleus it comes from
+            if (it < 8 && u[0] * dir[0] + u[1] * dir[1] + u[2] * dir[2] < 0.2) md_memcpy(u, dir, sizeof(u));
+            if (half == 0) {
+                int hit = cpg_bins_near(G, bins, G->cps, sizeof(cpg_cp_t), x, 0.3, NULL, 0.0);
+                if (hit < 0 && up) {
+                    hit = cpg_bins_near(G, bins, G->cps, sizeof(cpg_cp_t), x, 1.2, u, 0.9);
+                    if (hit >= 0 && G->cps[hit].rho < CPG_GRID_CORE_RHO) hit = -1;
+                }
+                if (hit >= 0) return hit;
+                for (int k = 0; k < 3; ++k) y[k] = x[k] + 0.5 * h * u[k];
+            }
+        }
+        for (int k = 0; k < 3; ++k) x[k] += h * u[k];
+    }
+    return cpg_bins_near(G, bins, G->cps, sizeof(cpg_cp_t), x, 0.6, NULL, 0.0);     // it goes to and fro about the interpolant's own
+}
+
 // ----------------------------------------------------------------------------------------------- workers
 
 enum { CPG_DISCARD = 0, CPG_SPLIT = 1, CPG_UNRESOLVED = 2, CPG_ROOT = 3 };
@@ -1875,10 +2619,12 @@ static double cpg_subtree_size(double h) {
 
 // What a loop of the run uses on one thread: one per thread_idx of the executor (md_executor.h), its scratch and
 // its counts its own, the rest the same in all of them.
+enum { CPG_JOB_SWEEP, CPG_JOB_SEPARATRICES, CPG_JOB_POLISH, CPG_JOB_GRID_EVAL, CPG_JOB_GRID_SEEDS, CPG_JOB_GRID_CANDIDATES, CPG_JOB_GRID_POLISH };
+
 typedef struct cpg_worker_t {
     const cpg_ctx_t* ctx;
     cpg_scratch_t sc;
-    int job;                            // 0: cube sweep, 1: separatrices, 2: polish
+    int job;                            // CPG_JOB_
     volatile int32_t* cancel;
     // sweep
     const cpg_box_t* boxes;
@@ -1899,6 +2645,9 @@ typedef struct cpg_worker_t {
     // polish
     const cpg_box_t* pboxes;
     cpg_polish_t* pres;
+    // grid search
+    cpg_grid_t* grid;
+    cpg_grid_worker_t gw;
 } cpg_worker_t;
 
 // The root of a cube whose 1.5x cube Krawczyk certified (exactly one root there): double Newton from the
@@ -2030,7 +2779,8 @@ static int cpg_process_box(cpg_worker_t* w, const cpg_box_t* box, cpg_cp_t* out_
 // for the sweep, items for the others; 0 when it was cancelled before it began.
 static uint32_t cpg_worker_item(cpg_worker_t* w, uint32_t i) {
     if (w->cancel && *w->cancel) return 0;
-    if (w->job == 0) {
+    switch (w->job) {
+    case CPG_JOB_SWEEP: {
         // a chunk of cubes: the result of every cube is independent of which thread computed it
         md_allocator_i* heap = md_get_heap_allocator();
         const size_t beg = (size_t)i * CPG_CHUNK;
@@ -2042,7 +2792,8 @@ static uint32_t cpg_worker_item(cpg_worker_t* w, uint32_t i) {
             if (CPG_KIND(k) == CPG_ROOT) { rec.box = bi; md_array_push(w->roots, rec, heap); }
         }
         return (uint32_t)(end - beg);
-    } else if (w->job == 1) {
+    }
+    case CPG_JOB_SEPARATRICES: {
         const int t = (int)i;
         const int s = w->traces[t] / 2, e = w->traces[t] % 2;
         const cpg_cp_t* cp = &w->cps[w->saddles[s]];
@@ -2052,6 +2803,14 @@ static uint32_t cpg_worker_item(cpg_worker_t* w, uint32_t i) {
         const int target = bcp ? MD_TOPO_MAXIMUM : MD_TOPO_MINIMUM;
         double dir[3];
         for (int k = 0; k < 3; ++k) dir[k] = (e ? -1.0 : 1.0) * cp->evec[k][col];
+        if (w->grid) {
+            uint64_t ne = 0;
+            w->ends[2 * s + e] = cpg_grid_trace(w->grid, cp, dir, sign, w->ctx->eps, &ne);
+            w->sep_evals += ne;
+            w->sep_max_evals = MD_MAX(w->sep_max_evals, (uint32_t)ne);
+            if (w->ends[2 * s + e] < 0) w->sep_open++;
+            return 1;
+        }
         const uint64_t e0 = w->sc.trace_evals, a0 = w->sc.trace_aos, b0 = w->sc.trace_block_aos;
         w->ends[2 * s + e] = cpg_trace(w->ctx, &w->sc, cp->x, dir, sign, w->cps, w->ncp, target, bcp ? w->sep_rho_hi : w->sep_rho_lo);
         const uint64_t ne = w->sc.trace_evals - e0;
@@ -2061,8 +2820,33 @@ static uint32_t cpg_worker_item(cpg_worker_t* w, uint32_t i) {
         if (ne > w->sep_max_evals) w->sep_max_evals = (uint32_t)MD_MIN(ne, UINT32_MAX);
         if (w->ends[2 * s + e] < 0) w->sep_open++;
         return 1;
-    } else {
+    }
+    case CPG_JOB_POLISH:
         w->pres[i].r = cpg_polish_root(w->ctx, &w->sc, &w->pboxes[i], &w->pres[i].cp);
+        return 1;
+    case CPG_JOB_GRID_EVAL: {
+        cpg_grid_t* G = w->grid;
+        const size_t b = G->first + i;
+        cpg_grid_eval(w->ctx, &w->sc, &w->gw, G, G->block[b].c, G->f + b * CPG_GB3);
+        return 1;
+    }
+    case CPG_JOB_GRID_SEEDS:
+        cpg_grid_seeds(w->grid, i, &w->gw, md_get_heap_allocator());
+        return 1;
+    case CPG_JOB_GRID_CANDIDATES: {
+        cpg_grid_t* G = w->grid;
+        const size_t beg = (size_t)i * CPG_CHUNK, end = MD_MIN(beg + CPG_CHUNK, md_array_size(G->seeds));
+        for (size_t c = beg; c < end; ++c) cpg_grid_candidate(G, G->seeds[c].x, &G->cands[c]);
+        return 1;
+    }
+    case CPG_JOB_GRID_POLISH: {
+        cpg_grid_t* G = w->grid;
+        const uint32_t beg = G->group[i];
+        cpg_polish(w->ctx, &w->sc, &w->gw, G, G->starts + beg, (int)(G->group[i + 1] - beg), 0.5 * CPG_GRID_SPACING, G->near, G->polished + beg, G->rho_start + beg);
+        return 1;
+    }
+    default:
+        MD_ASSERT(false);
         return 1;
     }
 }
@@ -2128,9 +2912,11 @@ typedef struct cpg_run_t {
     md_array(uint32_t)        kind;
     md_array(cpg_rootrec_t)   roots;
     void*                     gpu;          // GPU sweep: its tables, kept for the separatrices (cpg_gpu_keep_t)
+    cpg_grid_t*               grid;         // grid search: its lattice, kept for them
 #if MD_ENABLE_GPU
     md_gto_gpu_dmat_t         gpu_dmat;     // GPU sweep: the density's tiles on the device, the caller's (desc->gpu_dmat) or own
     md_gpu_stream_t           gpu_dmat_own; // the stream the run's own were made on (destroyed with the run), NULL: the caller's
+    md_gpu_stream_t           grid_stream;  // grid search: where the lattice is evaluated, NULL: on the CPU
 #endif
     cpg_progress_t            prog;
     md_topo_gto_info_t        info;
@@ -2616,7 +3402,7 @@ static void cpg_run_sweep_cpu(cpg_run_t* R) {
         }
         const double total = done + MD_MAX(ahead, (double)nb);
         for (int t = 0; t < nthreads; ++t) {
-            workers[t].job = 0;
+            workers[t].job = CPG_JOB_SWEEP;
             workers[t].boxes = R->cur;
             workers[t].nboxes = nb;
             workers[t].kind = R->kind;
@@ -2660,6 +3446,567 @@ static void cpg_run_sweep_cpu(cpg_run_t* R) {
     const double ms = md_tick_to_milliseconds(md_tick_now() - t_start);
     R->info.ms_sweep_cpu += ms;
     R->info.ms_sweep += ms;
+}
+
+#if MD_ENABLE_GPU
+// D on the device: the density's tiles (md_gto_gpu_dmat), the caller's (desc->gpu_dmat) if they are of the same tiles as
+// desc->dmat, else uploaded from those here and kept for the run
+static md_gto_gpu_dmat_t cpg_run_gpu_dmat(cpg_run_t* R, md_gpu_stream_t stream) {
+    if (R->gpu_dmat) return R->gpu_dmat;
+    const md_gto_dmat_t* dm = R->ctx->dm;
+    md_gto_gpu_dmat_t gdm = NULL;
+    if (R->desc->gpu_dmat) {
+        md_gto_gpu_dmat_info_t gi;
+        md_gto_gpu_dmat_info(&gi, R->desc->gpu_dmat);
+        if (gi.num_ao == dm->num_ao && gi.num_tiles == dm->num_tiles && gi.cutoff == dm->cutoff && gi.margin == dm->margin) {
+            gdm = R->desc->gpu_dmat;
+        } else {
+            MD_LOG_ERROR("md_topo_compute_extremum_graph_gto_gpu: desc.gpu_dmat is not of desc.dmat's tiles (%zu of %zu AOs' tile pairs at %g, margin %g;"
+                         " those %llu of %u at %g, margin %g): uploading those", gi.num_tiles, gi.num_ao, gi.cutoff, gi.margin,
+                         (unsigned long long)dm->num_tiles, dm->num_ao, dm->cutoff, dm->margin);
+        }
+    }
+    if (!gdm) {
+        gdm = md_gto_gpu_dmat_upload(stream, dm);
+        R->gpu_dmat_own = gdm ? stream : NULL;
+    }
+    R->gpu_dmat = gdm;
+    md_gto_gpu_dmat_info_t dinfo = {0};
+    if (gdm) md_gto_gpu_dmat_info(&dinfo, gdm);
+    R->info.gpu_density_bytes = R->gpu_dmat_own ? dinfo.bytes : 0;
+    return gdm;
+}
+#endif
+
+// ----------------------------------------------------------------------------------------------- grid search, its run
+
+static void cpg_run_grid_loop(cpg_run_t* R, cpg_grid_t* G, int job, uint32_t count) {
+    for (int t = 0; t < R->nthreads; ++t) {
+        R->workers[t].job = job;
+        R->workers[t].grid = G;
+    }
+    cpg_run_loop(R, count, 0.0, (double)count);
+}
+
+typedef struct cpg_order_t { uint64_t key; uint32_t i; } cpg_order_t;
+
+static int cpg_order_cmp(const void* pa, const void* pb) {
+    const cpg_order_t* a = (const cpg_order_t*)pa, *b = (const cpg_order_t*)pb;
+    return a->key != b->key ? (a->key < b->key ? -1 : 1) : (a->i < b->i ? -1 : a->i > b->i);
+}
+
+// The atoms: the centres that have shells
+static void cpg_run_grid_atoms(cpg_run_t* R, cpg_grid_t* G) {
+    const md_gto_basis_t* basis = R->desc->basis;
+    uint32_t na = 0;
+    for (uint32_t i = 0; i < basis->num_shells; ++i) na = MD_MAX(na, basis->shells[i].atom_idx + 1);
+    G->atom = (cpg_vec3_t*)md_alloc(R->heap, sizeof(cpg_vec3_t) * MD_MAX(na, 1));
+    G->core = (double*)md_alloc(R->heap, sizeof(double) * MD_MAX(na, 1));
+    G->atom_cap = (int)MD_MAX(na, 1);
+    bool* seen = (bool*)md_alloc(R->heap, MD_MAX(na, 1));
+    md_memset(seen, 0, MD_MAX(na, 1));
+    for (uint32_t i = 0; i < basis->num_shells; ++i) {
+        const uint32_t a = basis->shells[i].atom_idx;
+        if (seen[a]) continue;
+        seen[a] = true;
+        md_memcpy(G->atom[G->num_atoms].x, R->ctx->shell[i].A, sizeof(double) * 3);
+        G->core[G->num_atoms++] = CPG_GRID_CORE;
+    }
+    md_free(R->heap, seen, MD_MAX(na, 1));
+    // the shells by their places in the tiles
+    const int ns = R->ctx->nshell;
+    cpg_order_t* order = (cpg_order_t*)md_alloc(R->heap, sizeof(cpg_order_t) * MD_MAX(ns, 1));
+    for (int i = 0; i < ns; ++i) order[i] = (cpg_order_t){ R->ctx->tao[R->ctx->shell[i].ao_offset], (uint32_t)i };
+    qsort(order, ns, sizeof(cpg_order_t), cpg_order_cmp);
+    G->order = (int32_t*)md_alloc(R->heap, sizeof(int32_t) * MD_MAX(ns, 1));
+    for (int i = 0; i < ns; ++i) G->order[i] = (int32_t)order[i].i;
+    md_free(R->heap, order, sizeof(cpg_order_t) * MD_MAX(ns, 1));
+    G->radius = (float*)md_alloc(R->heap, sizeof(float) * MD_MAX(ns, 1));
+    md_gto_basis_shell_radii(G->radius, basis, CPG_GRID_CUTOFF);
+}
+
+static void cpg_grid_free_lattice(cpg_grid_t* G, md_allocator_i* heap) {
+    cpg_bins_free(G, &G->atoms, heap);
+    cpg_bins_free(G, &G->maxima, heap);
+    cpg_bins_free(G, &G->minima, heap);
+    if (G->slot) md_free(heap, G->slot, sizeof(int32_t) * G->nslot);
+    if (G->f) md_free(heap, G->f, sizeof(float) * 4 * CPG_GB3 * G->fcap);
+    md_array_free(G->block, heap);
+}
+
+static void cpg_grid_free(cpg_grid_t* G, int nshell, md_allocator_i* heap) {
+    cpg_grid_free_lattice(G, heap);
+    if (G->atom) md_free(heap, G->atom, sizeof(cpg_vec3_t) * G->atom_cap);
+    if (G->core) md_free(heap, G->core, sizeof(double) * G->atom_cap);
+    if (G->order) md_free(heap, G->order, sizeof(int32_t) * MD_MAX(nshell, 1));
+    if (G->radius) md_free(heap, G->radius, sizeof(float) * MD_MAX(nshell, 1));
+    md_memset(G, 0, sizeof(*G));
+}
+
+static void cpg_grid_add_block(cpg_grid_t* G, int x, int y, int z, md_allocator_i* heap) {
+    if (x < 0 || y < 0 || z < 0 || x >= G->nb[0] || y >= G->nb[1] || z >= G->nb[2]) return;
+    int32_t* slot = &G->slot[cpg_grid_index(G, x, y, z)];
+    if (*slot >= 0) return;
+    *slot = (int32_t)md_array_size(G->block);
+    cpg_block_t b = { { (uint32_t)x, (uint32_t)y, (uint32_t)z, 0 } };
+    md_array_push(G->block, b, heap);
+}
+
+// The lattice of spacing s over the box of the points widened by pad, its blocks within reach of one of them marked for
+// evaluation
+static void cpg_run_grid_lattice(cpg_run_t* R, cpg_grid_t* G, double s, const cpg_vec3_t* points, size_t n, double reach, double pad) {
+    md_allocator_i* heap = R->heap;
+    const double bs = s * CPG_GB, h = 0.5 * (CPG_GB - 1) * s;
+    G->s = s;
+    G->nslot = 1;
+    for (int k = 0; k < 3; ++k) {
+        double lo = DBL_MAX, hi = -DBL_MAX;
+        for (size_t i = 0; i < n; ++i) { lo = fmin(lo, points[i].x[k]); hi = fmax(hi, points[i].x[k]); }
+        // off the atoms and the planes of symmetry through them: a zero on a face of the lattice is found from several
+        // cells or, by rounding, from none
+        G->o[k] = lo - pad - 0.137 * (k + 1) * s;
+        G->nb[k] = (int)ceil((hi + pad - G->o[k]) / bs) + 1;
+        G->nslot *= (size_t)G->nb[k];
+    }
+    G->slot = (int32_t*)md_alloc(heap, sizeof(int32_t) * G->nslot);
+    md_memset(G->slot, 0xFF, sizeof(int32_t) * G->nslot);
+    cpg_bins_init(G, &G->atoms, heap);
+    for (int i = 0; i < G->num_atoms; ++i) cpg_bins_add(G, &G->atoms, i, G->atom[i].x, heap);
+    for (size_t i = 0; i < n; ++i) {
+        const double* A = points[i].x;
+        int lo[3], hi[3];
+        for (int k = 0; k < 3; ++k) { lo[k] = cpg_grid_block_of(G, A[k] - reach, k); hi[k] = cpg_grid_block_of(G, A[k] + reach, k); }
+        for (int z = lo[2]; z <= hi[2]; ++z) for (int y = lo[1]; y <= hi[1]; ++y) for (int x = lo[0]; x <= hi[0]; ++x) {
+            const double c[3] = { G->o[0] + x * bs + h, G->o[1] + y * bs + h, G->o[2] + z * bs + h };
+            if (cpg_box_dist2(A, c, h) < reach * reach) cpg_grid_add_block(G, x, y, z, heap);
+        }
+    }
+}
+
+// The neighbours that a cell of blocks [first, ..) reaching rho_min has in its stencil, marked: a point with rho >= rho_min
+// needs the 2 points beyond it on every side
+static void cpg_run_grid_grow(cpg_run_t* R, cpg_grid_t* G, size_t first) {
+    const float eps = (float)G->rho_min;
+    const size_t nb = md_array_size(G->block);
+    for (size_t b = first; b < nb; ++b) {
+        const cpg_block_t bl = G->block[b];
+        const float (*f)[4] = (const float (*)[4])G->f + b * CPG_GB3;
+        bool need[27] = { 0 };
+        for (int p = 0; p < CPG_GB3; ++p) {
+            if (f[p][3] < eps) continue;
+            int side[3];
+            for (int k = 0; k < 3; ++k) {
+                const int c = (p >> (3 * k)) & 7;
+                side[k] = c < 2 ? -1 : c >= CPG_GB - 2 ? 1 : 0;
+            }
+            for (int m = 1; m < 8; ++m) {
+                const int d[3] = { m & 1 ? side[0] : 0, m & 2 ? side[1] : 0, m & 4 ? side[2] : 0 };
+                need[(d[2] + 1) * 9 + (d[1] + 1) * 3 + d[0] + 1] = true;
+            }
+        }
+        for (int d = 0; d < 27; ++d) {
+            if (need[d]) cpg_grid_add_block(G, (int)bl.c[0] + d % 3 - 1, (int)bl.c[1] + d / 3 % 3 - 1, (int)bl.c[2] + d / 9 - 1, R->heap);
+        }
+    }
+}
+
+#if MD_ENABLE_GPU
+#define CPG_GRID_GPU_BLOCKS 16384u      // blocks per evaluation: 134 MB of values
+
+// Step 1 on the GPU: blocks [first, first + count). False if it could not be done (logged).
+static bool cpg_run_grid_eval_gpu(cpg_run_t* R, cpg_grid_t* G, size_t first, size_t count) {
+    md_gpu_stream_t stream = R->grid_stream;
+    const md_topo_gto_desc_t* desc = R->desc;
+    const md_gto_gpu_dmat_t dmat = cpg_run_gpu_dmat(R, stream);
+    if (!dmat) return false;
+    uint32_t na = 0;
+    for (uint32_t i = 0; i < desc->basis->num_shells; ++i) na = MD_MAX(na, desc->basis->shells[i].atom_idx + 1);
+    md_gto_gpu_basis_t basis = md_gto_gpu_basis_create(stream, &(md_gto_gpu_basis_desc_t){ .basis = desc->basis, .cutoff = CPG_GRID_CUTOFF });
+    const size_t atom_size = md_gto_gpu_atom_buffer_size(na);
+    const md_gpu_addr_t atoms = md_gpu_malloc(stream, MD_GPU_MEM_DEVICE, atom_size).gpu;
+    const size_t cap = MD_MIN(count, CPG_GRID_GPU_BLOCKS), block_size = sizeof(float) * 4 * CPG_GB3;
+    const md_gpu_addr_t out = md_gpu_malloc(stream, MD_GPU_MEM_DEVICE, cap * block_size).gpu;
+    const md_gpu_mem_t  rb  = md_gpu_malloc(stream, MD_GPU_MEM_HOST_READ, cap * block_size);
+    void* xyzw = atoms ? md_gpu_upload_begin(stream, atoms, atom_size) : NULL;
+    if (xyzw) {
+        md_gto_gpu_atom_pack((float*)xyzw, desc->atom_xyz, desc->atom_xyz_stride, na);
+        md_gpu_upload_end(stream);
+    }
+    bool ok = basis && xyzw && out && rb.cpu;
+    const md_grid_t grid = {
+        .orientation = md_float3x3_ident(),
+        .origin  = md_float3_set((float)G->o[0], (float)G->o[1], (float)G->o[2]),
+        .spacing = md_float3_set((float)G->s, (float)G->s, (float)G->s),
+        .dim     = { G->nb[0] * CPG_GB, G->nb[1] * CPG_GB, G->nb[2] * CPG_GB },
+    };
+    for (size_t done = 0; ok && done < count && !cpg_run_cancelled(R); done += cap) {
+        const size_t n = MD_MIN(cap, count - done);
+        // NaN where nothing is written: an evaluation that failed is seen
+        ok = md_gpu_memset(stream, out, 0xFF, n * block_size);
+        md_gto_gpu_job_t* job = ok ? md_gto_gpu_density_job_begin(stream, &(md_gto_gpu_density_desc_t){
+            .basis = basis, .atom_xyz = atoms, .dmat = dmat, .grid = &grid,
+            .blocks = (const uint32_t (*)[4])(G->block + first + done), .num_blocks = (uint32_t)n, .out_points = out,
+        }) : NULL;
+        if (!job) { ok = false; break; }
+        while (!md_gto_gpu_job_poll(job, false) && !cpg_run_cancelled(R)) {
+            cpg_progress_set(&R->prog, ((double)done + (double)n * md_gto_gpu_job_progress(job)) / (double)count);
+            md_thread_sleep(1);
+        }
+        if (!R->info.cancelled) {
+            ok = md_gpu_copy(stream, rb.gpu, out, n * block_size);
+            const md_gpu_sync_t sync = md_gpu_stream_record(stream);
+            while (!md_gpu_sync_is_complete(sync) && !cpg_run_cancelled(R)) {
+                cpg_progress_set(&R->prog, ((double)done + (double)n * md_gto_gpu_job_progress(job)) / (double)count);
+                md_thread_sleep(1);
+            }
+        }
+        md_gto_gpu_job_end(job);
+        if (!ok || R->info.cancelled) break;
+        md_memcpy(G->f + (first + done) * CPG_GB3, rb.cpu, n * block_size);
+        for (size_t b = 0; b < n && ok; ++b) ok = isfinite(G->f[(first + done + b) * CPG_GB3][3]);
+    }
+    if (!ok) {
+        const char* why = md_gpu_last_error();
+        MD_LOG_ERROR("md_topo_compute_extremum_graph_gto_gpu: the density on the grid failed on the GPU, the CPU evaluates it%s%s", why ? ": " : "", why ? why : "");
+    }
+    if (rb.gpu) md_gpu_free(stream, rb.gpu);
+    if (out) md_gpu_free(stream, out);
+    if (atoms) md_gpu_free(stream, atoms);
+    if (basis) md_gto_gpu_basis_destroy(stream, basis);
+    return ok;
+}
+#endif
+
+// Step 1: the lattice's blocks evaluated, and with grow those more that {rho >= rho_min} reaches
+static void cpg_run_grid_field(cpg_run_t* R, cpg_grid_t* G, bool grow) {
+    for (size_t first = 0; first < md_array_size(G->block) && !cpg_run_cancelled(R);) {
+        const size_t nb = md_array_size(G->block), count = nb - first;
+        const size_t size = sizeof(float) * 4 * CPG_GB3;
+        G->f = (float (*)[4])md_realloc(R->heap, G->f, size * G->fcap, size * nb);
+        G->fcap = nb;
+        bool done = false;
+#if MD_ENABLE_GPU
+        if (R->grid_stream) {
+            done = cpg_run_grid_eval_gpu(R, G, first, count);
+            if (!done) R->grid_stream = NULL;       // and not tried again
+            R->info.used_gpu = done;
+        }
+#endif
+        if (!done) {
+            G->first = first;
+            cpg_run_grid_loop(R, G, CPG_JOB_GRID_EVAL, (uint32_t)count);
+        }
+        if (cpg_run_cancelled(R)) break;
+        if (grow) cpg_run_grid_grow(R, G, first);
+        first = nb;
+    }
+    R->info.num_grid_points += (uint64_t)md_array_size(G->block) * CPG_GB3;
+}
+
+static int cpg_vec3_cmp(const void* pa, const void* pb) {
+    const double* a = ((const cpg_vec3_t*)pa)->x, *b = ((const cpg_vec3_t*)pb)->x;
+    for (int k = 0; k < 3; ++k) if (a[k] != b[k]) return a[k] < b[k] ? -1 : 1;
+    return 0;
+}
+
+// Steps 2 and 3: the candidates, distinct, and those along the soft direction of the soft ones, added to starts; the
+// lattice's zeros to zeros
+static void cpg_run_grid_candidates(cpg_run_t* R, cpg_grid_t* G, md_array(cpg_vec3_t)* starts, md_array(cpg_zero_t)* zeros) {
+    md_allocator_i* heap = R->heap;
+    for (int t = 0; t < R->nthreads; ++t) { md_array_shrink(R->workers[t].gw.seeds, 0); md_array_shrink(R->workers[t].gw.zeros, 0); }
+    cpg_run_grid_loop(R, G, CPG_JOB_GRID_SEEDS, (uint32_t)md_array_size(G->block));
+    md_array(cpg_vec3_t) seeds = 0;
+    for (int t = 0; t < R->nthreads; ++t) {
+        md_array_push_array(seeds, R->workers[t].gw.seeds, md_array_size(R->workers[t].gw.seeds), heap);
+        md_array_push_array(*zeros, R->workers[t].gw.zeros, md_array_size(R->workers[t].gw.zeros), heap);
+    }
+    const size_t ns = md_array_size(seeds);
+    R->info.num_grid_seeds += ns;
+    if (ns > 0 && !cpg_run_cancelled(R)) {
+        qsort(seeds, ns, sizeof(cpg_vec3_t), cpg_vec3_cmp);     // the same order whichever thread found them
+        G->seeds = seeds;
+        G->cands = (cpg_cand_t*)md_alloc(heap, sizeof(cpg_cand_t) * ns);
+        cpg_run_grid_loop(R, G, CPG_JOB_GRID_CANDIDATES, (uint32_t)MD_DIV_UP(ns, CPG_CHUNK));
+        if (!cpg_run_cancelled(R)) {
+            cpg_bins_t kept;
+            cpg_bins_init(G, &kept, heap);
+            for (size_t i = 0; i < ns; ++i) {
+                const cpg_cand_t* c = &G->cands[i];
+                if (!c->ok || cpg_bins_near(G, &kept, G->cands, sizeof(cpg_cand_t), c->x, 0.05, NULL, 0.0) >= 0) continue;
+                cpg_bins_add(G, &kept, (int32_t)i, c->x, heap);
+                for (int e = c->soft ? -1 : 0; e <= (c->soft ? 1 : 0); ++e) {
+                    cpg_vec3_t p;
+                    for (int k = 0; k < 3; ++k) p.x[k] = c->x[k] + 0.25 * e * G->s * c->dir[k];
+                    md_array_push(*starts, p, heap);
+                }
+            }
+            cpg_bins_free(G, &kept, heap);
+        }
+        md_free(heap, G->cands, sizeof(cpg_cand_t) * ns);
+        G->cands = NULL;
+    }
+    md_array_free(seeds, heap);
+}
+
+// Step 4: Newton from the starts, and the CPs with rho >= rho_min they end in, those not yet had, into R->cps (found: those
+// binned). near: as cpg_polish. rho_start: per start, optional.
+static void cpg_run_grid_polish(cpg_run_t* R, cpg_grid_t* G, const cpg_vec3_t* starts, size_t n, double near, cpg_bins_t* found, double* rho_start) {
+    if (n == 0 || cpg_run_cancelled(R)) return;
+    md_allocator_i* heap = R->heap;
+    // together, those of a cell of 1.5 Bohr: they share their AOs' block of D, most of the work for one alone
+    const double cell = 1.5;
+    cpg_order_t* order = (cpg_order_t*)md_alloc(heap, sizeof(cpg_order_t) * n);
+    for (size_t i = 0; i < n; ++i) {
+        uint64_t key = 0;
+        for (int k = 0; k < 3; ++k) {
+            const double t = floor((starts[i].x[k] - G->o[k]) / cell);
+            key = (key << 21) | (uint64_t)(t < 0.0 ? 0.0 : fmin(t, 2097151.0));
+        }
+        order[i] = (cpg_order_t){ key, (uint32_t)i };
+    }
+    qsort(order, n, sizeof(cpg_order_t), cpg_order_cmp);
+    cpg_vec3_t* sorted = (cpg_vec3_t*)md_alloc(heap, sizeof(cpg_vec3_t) * n);
+    uint32_t* group = (uint32_t*)md_alloc(heap, sizeof(uint32_t) * (n + 1));
+    uint32_t ng = 0;
+    for (size_t i = 0; i < n; ++i) {
+        sorted[i] = starts[order[i].i];
+        if (i == 0 || order[i].key != order[i - 1].key || i - group[ng - 1] == CPG_PM) group[ng++] = (uint32_t)i;
+    }
+    group[ng] = (uint32_t)n;
+    G->starts = sorted;
+    G->group = group;
+    G->near = near;
+    G->polished = (cpg_cp_t*)md_alloc(heap, sizeof(cpg_cp_t) * n);
+    G->rho_start = (double*)md_alloc(heap, sizeof(double) * n);
+    R->info.num_grid_starts += n;
+    cpg_run_grid_loop(R, G, CPG_JOB_GRID_POLISH, ng);
+    if (!cpg_run_cancelled(R)) {
+        for (size_t i = 0; i < n; ++i) {
+            if (rho_start) rho_start[order[i].i] = G->rho_start[i];
+            const cpg_cp_t* cp = &G->polished[i];
+            if (!cp->type || cp->rho < G->rho_min) continue;
+            if (cpg_bins_near(G, found, R->cps, sizeof(cpg_cp_t), cp->x, 1e-4, NULL, 0.0) >= 0) continue;
+            md_array_push(R->cps, *cp, heap);
+            cpg_bins_add(G, found, (int32_t)md_array_size(R->cps) - 1, cp->x, heap);
+        }
+    }
+    md_free(heap, G->rho_start, sizeof(double) * n);
+    md_free(heap, G->polished, sizeof(cpg_cp_t) * n);
+    md_free(heap, group, sizeof(uint32_t) * (n + 1));
+    md_free(heap, sorted, sizeof(cpg_vec3_t) * n);
+    md_free(heap, order, sizeof(cpg_order_t) * n);
+}
+
+// rho at x from the lattice, linear in each direction; 0 outside what is evaluated
+static double cpg_grid_rho(const cpg_grid_t* G, const double x[3]) {
+    int c[3];
+    double u[3], rho = 0.0;
+    for (int k = 0; k < 3; ++k) {
+        const double t = (x[k] - G->o[k]) / G->s;
+        c[k] = (int)floor(t);
+        u[k] = t - c[k];
+        if (c[k] < 0 || c[k] + 1 >= G->nb[k] * CPG_GB) return 0.0;
+    }
+    for (int i = 0; i < 8; ++i) {
+        const int p[3] = { c[0] + (i & 1), c[1] + ((i >> 1) & 1), c[2] + (i >> 2) };
+        const int32_t s = G->slot[cpg_grid_index(G, p[0] / CPG_GB, p[1] / CPG_GB, p[2] / CPG_GB)];
+        if (s < 0) return 0.0;
+        rho += (i & 1 ? u[0] : 1.0 - u[0]) * (i & 2 ? u[1] : 1.0 - u[1]) * (i & 4 ? u[2] : 1.0 - u[2]) *
+               G->f[(size_t)s * CPG_GB3 + (p[2] % CPG_GB * CPG_GB + p[1] % CPG_GB) * CPG_GB + p[0] % CPG_GB][3];
+    }
+    return rho;
+}
+
+// Starts for what must be there and is not among R->cps: an atom's maximum, a bond's critical point
+static void cpg_run_grid_expected(cpg_run_t* R, cpg_grid_t* G, md_array(cpg_vec3_t)* starts) {
+    md_allocator_i* heap = R->heap;
+    cpg_bins_t max, bcp;
+    cpg_bins_init(G, &max, heap);
+    cpg_bins_init(G, &bcp, heap);
+    for (size_t i = 0; i < md_array_size(R->cps); ++i) {
+        if (R->cps[i].type == MD_TOPO_MAXIMUM) cpg_bins_add(G, &max, (int32_t)i, R->cps[i].x, heap);
+        if (R->cps[i].type == MD_TOPO_SPLIT_SADDLE) cpg_bins_add(G, &bcp, (int32_t)i, R->cps[i].x, heap);
+    }
+    const double reach = 4.5;
+    for (int i = 0; i < G->num_atoms; ++i) {
+        const double* A = G->atom[i].x;
+        int nearest = -1;
+        double dn = DBL_MAX;
+        cpg_bins_iter_t it = cpg_bins_begin(G, &G->atoms, A, reach);
+        for (int32_t j; (j = cpg_bins_next(G, &G->atoms, &it)) >= 0;) {
+            if (j == i) continue;
+            const double* B = G->atom[j].x;
+            const double d = sqrt(cpg_dist2(A, B));
+            if (d < dn) { dn = d; nearest = j; }
+            if (j < i || d > reach || d < 1e-3) continue;
+            bool dense = true;
+            for (int t = 0; t < 3 && dense; ++t) {
+                double p[3];
+                for (int k = 0; k < 3; ++k) p[k] = A[k] + (0.35 + 0.15 * t) * (B[k] - A[k]);
+                dense = cpg_grid_rho(G, p) >= CPG_GRID_BOND_RHO;
+            }
+            if (!dense) continue;
+            const double u[3] = { (B[0] - A[0]) / d, (B[1] - A[1]) / d, (B[2] - A[2]) / d };
+            if (cpg_bins_near(G, &bcp, R->cps, sizeof(cpg_cp_t), A, 0.98 * d, u, 0.95) >= 0) continue;
+            static const double at[7] = { 0.15, 0.25, 0.35, 0.5, 0.65, 0.75, 0.85 };
+            for (int t = 0; t < 7; ++t) {
+                cpg_vec3_t p;
+                for (int k = 0; k < 3; ++k) p.x[k] = A[k] + at[t] * d * u[k];
+                md_array_push(*starts, p, heap);
+            }
+        }
+        if (cpg_bins_near(G, &max, R->cps, sizeof(cpg_cp_t), A, 0.5, NULL, 0.0) >= 0 || nearest < 0) continue;
+        const double* B = G->atom[nearest].x;
+        static const double off[4] = { -0.2, -0.1, 0.1, 0.2 };      // Bohr, along its shortest bond
+        for (int t = 0; t < 4; ++t) {
+            cpg_vec3_t p;
+            for (int k = 0; k < 3; ++k) p.x[k] = A[k] + off[t] / dn * (B[k] - A[k]);
+            md_array_push(*starts, p, heap);
+        }
+    }
+    cpg_bins_free(G, &max, heap);
+    cpg_bins_free(G, &bcp, heap);
+}
+
+// Step 5: the lattice's zeros and the CPs in R->cps, in groups of those near each other (each within the link of another): the
+// number of groups whose indices do not add up to the same, of those that reach rho_min and, with places given, have a member
+// near one of these; where all of their members are added to open.
+static uint32_t cpg_run_grid_check(cpg_run_t* R, cpg_grid_t* G, const cpg_zero_t* zeros, const cpg_vec3_t* places, size_t num_places, md_array(cpg_vec3_t)* open) {
+    md_allocator_i* heap = R->heap;
+    const double link = CPG_GRID_LINK * G->s, near = 0.5;
+    const int nz = (int)md_array_size(zeros), n = nz + (int)md_array_size(R->cps);
+    if (n == 0) return 0;
+    cpg_zero_t* all = (cpg_zero_t*)md_alloc(heap, sizeof(cpg_zero_t) * n);
+    int* parent = (int*)md_alloc(heap, sizeof(int) * n);
+    cpg_bins_t bins, pbins;
+    cpg_bins_init(G, &bins, heap);
+    cpg_bins_init(G, &pbins, heap);
+    for (size_t i = 0; i < num_places; ++i) cpg_bins_add(G, &pbins, (int32_t)i, places[i].x, heap);
+    for (int i = 0; i < n; ++i) {
+        parent[i] = i;
+        if (i < nz) {
+            all[i] = zeros[i];
+        } else {
+            const cpg_cp_t* cp = &R->cps[i - nz];
+            const int index = cp->type == MD_TOPO_MAXIMUM || cp->type == MD_TOPO_JOIN_SADDLE ? 1 : -1;
+            all[i] = (cpg_zero_t){ { cp->x[0], cp->x[1], cp->x[2] }, cp->rho, -index };      // taken off
+        }
+        cpg_bins_iter_t it = cpg_bins_begin(G, &bins, all[i].x, link);
+        for (int32_t j; (j = cpg_bins_next(G, &bins, &it)) >= 0;) {
+            if (cpg_dist2(all[i].x, all[j].x) > link * link) continue;
+            const int a = cpg_find(parent, i), b = cpg_find(parent, j);
+            if (a != b) parent[b] = a;
+        }
+        cpg_bins_add(G, &bins, i, all[i].x, heap);
+    }
+    // per group, at its root: the sum, whether it reaches rho_min, whether it is of a place
+    typedef struct { int sum; bool dense, here; } group_t;
+    group_t* group = (group_t*)md_alloc(heap, sizeof(group_t) * n);
+    md_memset(group, 0, sizeof(group_t) * n);
+    for (int i = 0; i < n; ++i) {
+        group_t* g = &group[cpg_find(parent, i)];
+        g->sum += all[i].index;
+        g->dense |= all[i].rho >= R->ctx->eps;
+        g->here |= !places || cpg_bins_near(G, &pbins, places, sizeof(cpg_vec3_t), all[i].x, near, NULL, 0.0) >= 0;
+    }
+    uint32_t count = 0;
+    for (int i = 0; i < n; ++i) {
+        const int r = cpg_find(parent, i);
+        const group_t* g = &group[r];
+        if (g->sum == 0 || !g->dense || !g->here) continue;
+        count += r == i;
+        if (open) md_array_push(*open, ((cpg_vec3_t){ { all[i].x[0], all[i].x[1], all[i].x[2] } }), heap);
+    }
+    md_free(heap, group, sizeof(group_t) * n);
+    cpg_bins_free(G, &pbins, heap);
+    cpg_bins_free(G, &bins, heap);
+    md_free(heap, parent, sizeof(int) * n);
+    md_free(heap, all, sizeof(cpg_zero_t) * n);
+    return count;
+}
+
+// Steps 2 to 4 on G, whose lattice is evaluated: R->cps, and the lattice's zeros
+static void cpg_run_grid_find(cpg_run_t* R, cpg_grid_t* G, bool nuclei, double p0, double p1, md_array(cpg_zero_t)* zeros) {
+    md_allocator_i* heap = R->heap;
+    md_topo_gto_info_t* info = &R->info;
+    cpg_bins_t found;
+    cpg_bins_init(G, &found, heap);
+    for (size_t i = 0; i < md_array_size(R->cps); ++i) cpg_bins_add(G, &found, (int32_t)i, R->cps[i].x, heap);
+    md_tick_t t0 = md_tick_now();
+    cpg_progress_begin(&R->prog, p0 + 0.2 * (p1 - p0));
+    if (nuclei) {
+        double* rho = (double*)md_alloc(heap, sizeof(double) * MD_MAX(G->num_atoms, 1));
+        cpg_run_grid_polish(R, G, G->atom, (size_t)G->num_atoms, DBL_MAX, &found, rho);
+        if (!info->cancelled) for (int i = 0; i < G->num_atoms; ++i) G->core[i] = rho[i] < CPG_GRID_CORE_RHO ? CPG_GRID_CORE_H : CPG_GRID_CORE;
+        md_free(heap, rho, sizeof(double) * MD_MAX(G->num_atoms, 1));
+        info->ms_grid_polish += md_tick_to_milliseconds(md_tick_now() - t0);
+        t0 = md_tick_now();
+    }
+    md_array(cpg_vec3_t) starts = 0;
+    cpg_run_grid_candidates(R, G, &starts, zeros);
+    info->ms_grid_candidates += md_tick_to_milliseconds(md_tick_now() - t0);
+    t0 = md_tick_now();
+    cpg_progress_begin(&R->prog, p1);
+    cpg_run_grid_polish(R, G, starts, md_array_size(starts), CPG_GRID_NEAR_START, &found, NULL);
+    if (nuclei) {
+        md_array_shrink(starts, 0);
+        cpg_run_grid_expected(R, G, &starts);
+        cpg_run_grid_polish(R, G, starts, md_array_size(starts), DBL_MAX, &found, NULL);
+    }
+    md_array_free(starts, heap);
+    cpg_bins_free(G, &found, heap);
+    info->ms_grid_polish += md_tick_to_milliseconds(md_tick_now() - t0);
+}
+
+// The grid search: fills R->cps, and leaves the lattice in R->grid for the edges
+static void cpg_run_sweep_grid(cpg_run_t* R) {
+    md_allocator_i* heap = R->heap;
+    md_topo_gto_info_t* info = &R->info;
+    const md_tick_t t_start = md_tick_now();
+    cpg_grid_t* G = (cpg_grid_t*)md_alloc(heap, sizeof(cpg_grid_t));
+    md_memset(G, 0, sizeof(*G));
+    R->grid = G;
+    cpg_run_grid_atoms(R, G);
+    G->rho_min = CPG_GRID_SLACK * R->ctx->eps;
+    if (G->num_atoms > 0) {
+        const double s = R->desc->grid_spacing > 0.0 ? R->desc->grid_spacing : CPG_GRID_SPACING;
+        cpg_run_grid_lattice(R, G, s, G->atom, (size_t)G->num_atoms, CPG_GRID_REACH, R->info.domain_pad + 2.0 * CPG_GB * s);
+        cpg_progress_begin(&R->prog, 0.75);
+        cpg_run_grid_field(R, G, true);
+        info->grid_spacing = s;
+        info->ms_grid = md_tick_to_milliseconds(md_tick_now() - t_start);
+    }
+    md_array(cpg_zero_t) zeros = 0;
+    md_array(cpg_vec3_t) places = 0;
+    if (G->num_atoms > 0 && !cpg_run_cancelled(R)) cpg_run_grid_find(R, G, true, 0.75, 0.95, &zeros);
+    if (!cpg_run_cancelled(R)) info->num_grid_open = info->num_grid_refined = cpg_run_grid_check(R, G, zeros, NULL, 0, &places);
+    if (info->num_grid_open > 0 && !info->cancelled) {
+        // those places again, on a lattice of half the spacing
+        const md_tick_t t0 = md_tick_now();
+        const size_t np = md_array_size(places);
+        cpg_grid_t F = *G;
+        F.block = NULL;
+        F.f = NULL;
+        F.fcap = 0;
+        md_memset(&F.atoms, 0, sizeof(F.atoms));
+        md_memset(&F.maxima, 0, sizeof(F.maxima));
+        md_memset(&F.minima, 0, sizeof(F.minima));
+        cpg_run_grid_lattice(R, &F, 0.5 * G->s, places, np, 1.0, 3.0);
+        cpg_run_grid_field(R, &F, false);
+        info->ms_grid += md_tick_to_milliseconds(md_tick_now() - t0);
+        md_array_shrink(zeros, 0);
+        if (!cpg_run_cancelled(R)) cpg_run_grid_find(R, &F, false, 0.95, 0.97, &zeros);
+        if (!cpg_run_cancelled(R)) info->num_grid_open = cpg_run_grid_check(R, &F, zeros, places, np, NULL);
+        cpg_grid_free_lattice(&F, heap);
+    }
+    md_array_free(places, heap);
+    md_array_free(zeros, heap);
+    // what is a little below rho_min was for the check only
+    size_t n = 0;
+    for (size_t i = 0; i < md_array_size(R->cps); ++i) if (R->cps[i].rho >= R->ctx->eps) R->cps[n++] = R->cps[i];
+    md_array_shrink(R->cps, n);
+    for (int t = 0; t < R->nthreads; ++t) info->num_grid_point_evals += R->workers[t].gw.points;
+    info->ms_sweep = md_tick_to_milliseconds(md_tick_now() - t_start);
 }
 
 #if MD_ENABLE_GPU
@@ -2736,12 +4083,23 @@ static bool cpg_run_finish(cpg_run_t* R, md_topo_extremum_graph_t* out_graph, md
 #endif
             const uint32_t num_cpu_traces = (uint32_t)md_array_size(cpu_traces);
             for (int t = 0; t < nthreads; ++t) {
-                workers[t].job = 1;
+                workers[t].job = CPG_JOB_SEPARATRICES;
+                workers[t].grid = R->grid;
                 workers[t].cps = cps;
                 workers[t].ncp = ncp;
                 workers[t].saddles = saddles;
                 workers[t].traces = cpu_traces;
                 workers[t].ends = ends;
+            }
+            if (R->grid) {
+                cpg_grid_t* G = R->grid;
+                G->cps = cps;
+                cpg_bins_init(G, &G->maxima, heap);
+                cpg_bins_init(G, &G->minima, heap);
+                for (int i = 0; i < ncp; ++i) {
+                    if (cps[i].type == MD_TOPO_MAXIMUM) cpg_bins_add(G, &G->maxima, i, cps[i].x, heap);
+                    if (cps[i].type == MD_TOPO_MINIMUM) cpg_bins_add(G, &G->minima, i, cps[i].x, heap);
+                }
             }
             for (int t = 0; t < nthreads; ++t) {
                 workers[t].sep_evals = workers[t].sep_aos = workers[t].sep_block_aos = 0;
@@ -2851,7 +4209,8 @@ static bool cpg_run_finish(cpg_run_t* R, md_topo_extremum_graph_t* out_graph, md
             md_memcpy(out_graph->edges, edges, sizeof(md_topo_edge_t) * ne);
         }
     }
-    info->complete = (nu == 0) && !info->cancelled;
+    info->complete = (nu == 0) && !info->cancelled && !R->grid;
+    info->consistent = R->grid ? info->num_grid_open == 0 && !info->cancelled : info->complete;
     md_array_free(edges, heap);
     if (!info->cancelled) {
         cpg_progress_begin(&R->prog, 1.0);
@@ -2868,9 +4227,17 @@ static void cpg_run_free(cpg_run_t* R) {
     const int N = ctx->nao;
     for (int t = 0; t < R->nthreads; ++t) {
         md_array_free(R->workers[t].roots, heap);
+        cpg_grid_worker_t* gw = &R->workers[t].gw;
+        md_array_free(gw->seeds, heap);
+        md_array_free(gw->zeros, heap);
+        for (int i = 0; i < CPG_BUF_COUNT; ++i) if (gw->buf[i].p) md_free(heap, gw->buf[i].p, gw->buf[i].size);
         cpg_scratch_free(&R->workers[t].sc, N, ctx->nshell, heap);
     }
     md_free(heap, R->workers, sizeof(cpg_worker_t) * R->nthreads);
+    if (R->grid) {
+        cpg_grid_free(R->grid, ctx->nshell, heap);
+        md_free(heap, R->grid, sizeof(cpg_grid_t));
+    }
     md_mutex_destroy(&R->prog_mutex);
     md_array_free(R->roots, heap);
     md_array_free(R->kind, heap);
@@ -2910,7 +4277,10 @@ bool md_topo_compute_extremum_graph_gto(md_topo_extremum_graph_t* out_graph, md_
     const md_tick_t t_setup = md_tick_now();
     cpg_run_init(&R, desc);
     R.info.ms_setup = md_tick_to_milliseconds(md_tick_now() - t_setup);
-    if (R.ok) cpg_run_sweep_cpu(&R);
+    if (R.ok) {
+        if (desc->search == MD_TOPO_GTO_SEARCH_GRID) cpg_run_sweep_grid(&R);
+        else cpg_run_sweep_cpu(&R);
+    }
     const bool res = cpg_run_finish(&R, out_graph, out_info);
     cpg_run_free(&R);
     return res;
@@ -3308,32 +4678,11 @@ static bool cpg_run_sweep_gpu(cpg_run_t* R, md_gpu_stream_t stream) {
         fn[i] = (float)ctx->ao_nrm[i];
         ijk[i] = (uint32_t)ctx->ao_ijk[i][0] | ((uint32_t)ctx->ao_ijk[i][1] << 8) | ((uint32_t)ctx->ao_ijk[i][2] << 16);
     }
-    // D: the density's tiles on the device (md_gto_gpu_dmat), read by tiled index (dm_tao) as gto_dmat_at reads them,
-    // a pair they do not keep 0. The caller's (desc->gpu_dmat), of the same tiles as desc->dmat; else uploaded from
-    // those here (md_gto_gpu_dmat_upload) and kept for the run.
-    const md_gto_dmat_t* dm = ctx->dm;
-    md_gto_gpu_dmat_t gdm = R->gpu_dmat;
-    if (!gdm && R->desc->gpu_dmat) {
-        md_gto_gpu_dmat_info_t gi;
-        md_gto_gpu_dmat_info(&gi, R->desc->gpu_dmat);
-        if (gi.num_ao == dm->num_ao && gi.num_tiles == dm->num_tiles && gi.cutoff == dm->cutoff && gi.margin == dm->margin) {
-            gdm = R->desc->gpu_dmat;
-        } else {
-            MD_LOG_ERROR("md_topo_compute_extremum_graph_gto_gpu: desc.gpu_dmat is not of desc.dmat's tiles (%zu of %zu AOs' tile pairs at %g, margin %g;"
-                         " those %llu of %u at %g, margin %g): uploading those", gi.num_tiles, gi.num_ao, gi.cutoff, gi.margin,
-                         (unsigned long long)dm->num_tiles, dm->num_ao, dm->cutoff, dm->margin);
-        }
-    }
-    if (!gdm) {
-        gdm = md_gto_gpu_dmat_upload(stream, dm);
-        R->gpu_dmat_own = gdm ? stream : NULL;
-    }
-    R->gpu_dmat = gdm;
+    // D: the density's tiles on the device, read by tiled index (dm_tao) as gto_dmat_at reads them, a pair they do not
+    // keep 0
+    md_gto_gpu_dmat_t gdm = cpg_run_gpu_dmat(R, stream);
     md_gto_gpu_dmat_view_t dv = {0};
     md_gto_gpu_dmat_view(&dv, gdm);
-    md_gto_gpu_dmat_info_t dinfo = {0};
-    md_gto_gpu_dmat_info(&dinfo, gdm);
-    R->info.gpu_density_bytes = R->gpu_dmat_own ? dinfo.bytes : 0;
 
     cpg_gpu_args_t a = {0};
     a.num_shells = (uint32_t)NS;
@@ -3682,7 +5031,7 @@ static bool cpg_run_sweep_gpu(cpg_run_t* R, md_gpu_stream_t stream) {
         for (size_t i = 0; i < npr; ++i) pres[i].r = -1;   // left so if cancelled: the CPU takes the cube
         cpg_progress_begin(&R->prog, CPG_PROGRESS_POLISH);
         for (int t = 0; t < R->nthreads; ++t) {
-            R->workers[t].job = 2;
+            R->workers[t].job = CPG_JOB_POLISH;
             R->workers[t].pboxes = proots;
             R->workers[t].pres = pres;
         }
@@ -3899,7 +5248,10 @@ bool md_topo_compute_extremum_graph_gto_gpu(md_topo_extremum_graph_t* out_graph,
     const md_tick_t t_setup = md_tick_now();
     cpg_run_init(&R, desc);
     R.info.ms_setup = md_tick_to_milliseconds(md_tick_now() - t_setup);
-    if (R.ok) {
+    if (R.ok && desc->search == MD_TOPO_GTO_SEARCH_GRID) {
+        R.grid_stream = stream;
+        cpg_run_sweep_grid(&R);
+    } else if (R.ok) {
         R.info.used_gpu = stream && cpg_run_sweep_gpu(&R, stream);
         cpg_run_sweep_cpu(&R);          // escalated cubes, or everything if the GPU was unavailable
     }

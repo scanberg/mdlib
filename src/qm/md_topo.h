@@ -142,7 +142,24 @@ struct md_gto_basis_t;
 struct md_gto_dmat_t;
 struct md_executor_t;
 
+// How the critical points are found
+typedef enum md_topo_gto_search_t {
+    // A sweep of an octree over the whole domain which certifies every cube to hold none or exactly one: with
+    // info.complete, all of them, proven.
+    MD_TOPO_GTO_SEARCH_CERTIFIED = 0,
+    // From rho and its gradient on a lattice, then Newton on the density itself in double: for a small part of the certified
+    // sweep's work the same critical points, to 1e-11 Bohr, on every all-electron molecule compared (45, of 2 to 72 atoms,
+    // on 40 lattices each), but no proof. info.consistent is its check. Inside the core of an atom with a pseudopotential
+    // the valence density has shells where it is all but stationary; neither search resolves the points there.
+    MD_TOPO_GTO_SEARCH_GRID,
+} md_topo_gto_search_t;
+
+// The grid search, to tell builds apart in measurements
+#define MD_TOPO_GTO_GRID_REVISION "grid search r1 (lattice 0.4 Bohr in blocks of 8^3, AOs to 1e-5, one product a block; Newton in groups of up to 8; a check by place)"
+
 typedef struct md_topo_gto_desc_t {
+    md_topo_gto_search_t search;
+    double        grid_spacing;          // MD_TOPO_GTO_SEARCH_GRID: of the lattice (0 -> 0.4 Bohr)
     const struct md_gto_basis_t* basis;  // Cartesian basis, md_gto conventions
     const float*  atom_xyz;              // atom positions in Bohr, indexed by shell.atom_idx
     size_t        atom_xyz_stride;       // bytes between positions, 0 = packed float[3]
@@ -189,7 +206,9 @@ typedef struct md_topo_gto_info_t {
     bool     clusters_truncated;
     bool     cancelled;                  // stopped through desc->cancel; the graph holds what was certified so far
     bool     complete;                   // true: no unresolved cubes, the graph holds every CP with rho >= rho_min
-    int32_t  poincare_hopf;              // n_max - n_bcp + n_rcp - n_ccp (1 for a complete, isolated molecule)
+    bool     consistent;                 // as complete; for the grid search, which proves nothing: num_grid_open is 0
+    int32_t  poincare_hopf;              // n_max - n_bcp + n_rcp - n_ccp: with all of them the Euler characteristic of
+                                         // {rho >= rho_min}, 1 for a molecule without cavities and one more for each cavity
     double   domain_pad;                 // derived padding (Bohr) around the atoms outside which rho < rho_min
     uint32_t local_ao_bound;             // no cube, batch or point has more local AOs (shells that can meet)
     // Screening: shells within the local radius of a cube or batch are evaluated; those between it and the
@@ -241,6 +260,19 @@ typedef struct md_topo_gto_info_t {
     uint64_t num_gpu_batches;            // batches of 8 sibling cubes the GPU evaluated
     uint64_t num_gpu_rows;               // their local AOs, summed (rows / batches = mean local AO count)
     double   gpu_gemm_flop;              // arithmetic issued by the D-product kernel, padding included
+    // Grid search only (MD_TOPO_GTO_SEARCH_GRID; its time is ms_sweep too, of which the ms_grid* are the parts)
+    uint32_t num_grid_refined;           // places where the indices of the CPs found and of the lattice's own zeros of the
+                                         // gradient did not add up to the same, searched again on a lattice of half the
+                                         // spacing; and those where they still do not
+    uint32_t num_grid_open;
+    double   grid_spacing;
+    uint64_t num_grid_points;
+    uint64_t num_grid_seeds;             // starts on the interpolant, and of those and the nuclei on the density itself
+    uint64_t num_grid_starts;
+    uint64_t num_grid_point_evals;       // of the density in double (with its gradient and Hessian)
+    double   ms_grid;                    // rho and grad rho on the lattice
+    double   ms_grid_candidates;         // the search on the interpolant
+    double   ms_grid_polish;             // Newton on the density
 } md_topo_gto_info_t;
 
 bool md_topo_compute_extremum_graph_gto(md_topo_extremum_graph_t* out_graph, md_topo_gto_info_t* out_info, const md_topo_gto_desc_t* desc);
@@ -280,6 +312,8 @@ void md_topo_gto_reach_free(md_topo_gto_reach_t* reach, struct md_allocator_i* a
 // same as the CPU search's, both being polished in double; positions can differ in the last bits where the
 // two searches polish a CP from different cubes (Newton from another start), which they did on none of the
 // test inputs.
+// The grid search (desc.search) has its lattice evaluated on the GPU (md_gto_gpu_density_job_begin: md_gto_gpu_initialize must
+// have been called) and the rest, little, on the CPU: info.used_gpu.
 // Blocking: works through 'stream' in chunks, two in flight. If the GPU cannot be used the whole sweep
 // runs on the CPU (info.used_gpu false). Same inputs; deterministic on a given device.
 bool md_topo_compute_extremum_graph_gto_gpu(md_topo_extremum_graph_t* out_graph, md_topo_gto_info_t* out_info,

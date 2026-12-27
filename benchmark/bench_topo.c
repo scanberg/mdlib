@@ -1,9 +1,12 @@
-// md_benchmark topo: timings of the certified critical point search on a GTO density (md_topo_compute_extremum_graph_gto
-// and its GPU sweep), per phase, on quantum chemistry files.
+// md_benchmark topo: timings of the critical point searches on a GTO density (md_topo_compute_extremum_graph_gto, on the
+// CPU and with the GPU), per phase, on quantum chemistry files: the certified search and the grid search.
 //
-//   md_benchmark topo [--rho v] [--threads n] [--cpu | --gpu] [--no-warmup] [--dump prefix] [--compare file]
-//                     [--tiles c[,m]] [--profile] [file ...]
+//   md_benchmark topo [--search certified | grid | both] [--spacing s] [--rho v] [--threads n] [--cpu | --gpu]
+//                     [--no-warmup] [--dump prefix] [--compare file] [--tiles c[,m]] [--profile] [file ...]
 //
+//   --search <s>    the one, the other or (the default) both: the grid search's critical points and edges are then compared
+//                   with the certified ones. A large system takes the certified search minutes: --search grid
+//   --spacing <s>   the grid search's lattice (default 0.4 Bohr)
 //   --rho <v>       rho_min (default 1e-4, viamd's default)
 //   --threads <n>   CPU worker threads (default: every logical core)
 //   --cpu / --gpu   only that path (default: both, GPU when there is a device)
@@ -307,7 +310,7 @@ static void compare_cut(const md_topo_extremum_graph_t* a, const md_topo_extremu
 
 typedef struct result_t {
     const char* name;
-    double cpu_ms, gpu_ms;
+    double cpu_ms, gpu_ms, grid_cpu_ms, grid_gpu_ms;
 } result_t;
 
 static void print_row(const char* mode, const run_t* runs, int nrep, bool gpu) {
@@ -329,12 +332,81 @@ static void print_row(const char* mode, const run_t* runs, int nrep, bool gpu) {
 
 typedef struct opts_t {
     double      rho_min;
+    double      spacing;            // of the grid search's lattice, 0: its default
+    bool        certified, grid;    // the searches
     double      tiles[2];           // --tiles: cutoff (0: not asked for) and margin
     int         threads;
     bool        gpu_only, no_warmup, profile;
     const char* dump;               // --dump <prefix>: <prefix>.cpu.txt / .gpu.txt
     const char* compare;            // --compare <file>: a --dump file from another run
 } opts_t;
+
+// The grid search on one path, its stages, and its critical points and edges against the certified ones (ref, or NULL)
+static void run_grid(bench_t* b, const bench_file_t* file, const opts_t* o, md_topo_gto_desc_t desc, md_gpu_stream_t s, const md_topo_extremum_graph_t* ref, double* out_ms) {
+    const char* path = s ? "GPU" : "CPU";
+    desc.search = MD_TOPO_GTO_SEARCH_GRID;
+    desc.grid_spacing = o->spacing;
+    const int nrep = b->reps;
+    run_t* runs = (run_t*)calloc(nrep, sizeof(run_t));
+#if MD_ENABLE_GPU
+    // the density on the device beforehand, as a viewer has it
+    if (s) desc.gpu_dmat = md_gto_gpu_dmat_upload(s, desc.dmat);
+    if (s && !o->no_warmup) {
+        run_t warm;
+        run_once(&warm, &desc, s);
+        md_topo_extremum_graph_free(&warm.graph);
+    }
+#endif
+    static bench_times_t times;
+    times.num = 0;
+    bool ok = true, deterministic = true;
+    for (int r = 0; r < nrep; ++r) {
+        ok &= run_once(&runs[r], &desc, s);
+        bench_add(b, &times, runs[r].ms_total);
+        if (r > 0 && !same_bytes(&runs[0].graph, &runs[r].graph)) deterministic = false;
+    }
+    const md_topo_gto_info_t* i0 = &runs[0].info;
+    const md_topo_extremum_graph_t* g = &runs[0].graph;
+    uint32_t c[MD_TOPO_NUM_TYPES] = {0};
+    md_topo_count_vertex_types(c, g);
+    printf("  grid %s %9.1f ms: setup %.1f, lattice %.1f (%.2f Bohr, %.0f k points), interpolant %.1f (%llu starts), Newton %.1f (%llu starts, %llu evaluations), edges %.1f (%u paths, %llu evaluations)\n",
+           path, MED(ms_total), MED(info.ms_setup), MED(info.ms_grid), i0->grid_spacing, (double)i0->num_grid_points * 1e-3, MED(info.ms_grid_candidates),
+           (unsigned long long)i0->num_grid_seeds, MED(info.ms_grid_polish), (unsigned long long)i0->num_grid_starts, (unsigned long long)i0->num_grid_point_evals,
+           MED(info.ms_separatrices), i0->num_separatrix_paths, (unsigned long long)i0->num_separatrix_evals);
+    printf("       max/bcp/rcp/ccp %u/%u/%u/%u, max - bcp + rcp - ccp = %d, %u edges; %u places searched again on the finer lattice, %u still open%s\n",
+           c[MD_TOPO_MAXIMUM], c[MD_TOPO_SPLIT_SADDLE], c[MD_TOPO_JOIN_SADDLE], c[MD_TOPO_MINIMUM], i0->poincare_hopf, g->num_edges,
+           i0->num_grid_refined, i0->num_grid_open, i0->consistent ? "" : " (NOT CONSISTENT)");
+    printf("       critical points rounded to 1e-9: hash %016llx\n", (unsigned long long)cp_hash_rounded(g));
+    if (!ok) bench_error(b, "%s: the grid search reported failure", file->name);
+    if (!deterministic) bench_error(b, "%s: the grid search is not deterministic, the runs differ", file->name);
+    if (s && !i0->used_gpu) printf("       the GPU was not used (fell back to the CPU)\n");
+    if (o->dump) {
+        char fn[1100];
+        snprintf(fn, sizeof(fn), "%s.grid.%s.txt", o->dump, s ? "gpu" : "cpu");
+        dump_cps(fn, g);
+        printf("       critical points written to %s\n", fn);
+    }
+    if (ref) {
+        double dmax = 0.0;
+        uint32_t* map = (uint32_t*)calloc(MD_MAX(ref->num_vertices, 1), sizeof(uint32_t));
+        if (same_cps(ref, g, 1.0e-5, &dmax, map)) {
+            const uint32_t nc = common_edges(ref, g, map);
+            printf("       against the certified: the same critical points (max position difference %.2g Bohr); %u common edges, %u only there, %u only here\n",
+                   dmax, nc, ref->num_edges - nc, g->num_edges - nc);
+        } else {
+            printf("       against the certified: OTHER critical points (%u; certified %u)\n", g->num_vertices, ref->num_vertices);
+            list_unmatched("certified", ref, g, 1.0e-5, 40);
+            list_unmatched("grid", g, ref, 1.0e-5, 40);
+        }
+        free(map);
+    }
+    *out_ms = MED(ms_total);
+    for (int r = 0; r < nrep; ++r) md_topo_extremum_graph_free(&runs[r].graph);
+    free(runs);
+#if MD_ENABLE_GPU
+    if (s) md_gto_gpu_dmat_destroy(s, desc.gpu_dmat);
+#endif
+}
 
 static bool run_file(bench_t* b, const bench_file_t* file, const opts_t* o, result_t* res) {
     input_t in;
@@ -360,7 +432,7 @@ static bool run_file(bench_t* b, const bench_file_t* file, const opts_t* o, resu
         printf("  --tiles: D cut to the tiles of md_gto_dmat_t at %.1e, margin %.3g Bohr: %llu of %llu tile pairs (%.1f%%)\n", o->tiles[0], o->tiles[1],
                (unsigned long long)in.dm_cut.num_tiles, (unsigned long long)total, 100.0 * (double)in.dm_cut.num_tiles / (double)MD_MAX(total, 1));
     }
-    printf("  %-4s %10s %8s %10s %10s %8s %9s %8s %8s %7s | %9s %6s %5s | %s\n", "path", "total ms", "setup", "sweep",
+    if (o->certified) printf("  %-4s %10s %8s %10s %10s %8s %9s %8s %8s %7s | %9s %6s %5s | %s\n", "path", "total ms", "setup", "sweep",
            "gpu", "polish", "cpu lvls", "host", "separ.", "clust.", "cubes", "escal.", "disp.", "max/bcp/rcp/ccp");
 
     md_topo_gto_desc_t desc = {
@@ -373,14 +445,16 @@ static bool run_file(bench_t* b, const bench_file_t* file, const opts_t* o, resu
         .executor = bench_executor(b, o->threads),
     };
 
-    *res = (result_t){ file->name, -1.0, -1.0 };
+    *res = (result_t){ .name = file->name, .cpu_ms = -1.0, .gpu_ms = -1.0, .grid_cpu_ms = -1.0, .grid_gpu_ms = -1.0 };
+    md_topo_extremum_graph_t ref = { .alloc = md_get_heap_allocator() };        // the certified critical points
+    bool have_ref = false;
     const int reps = b->reps;
     const bool want_cpu = !o->gpu_only, want_gpu = b->gpu != NULL;
     run_t cpu_ref;  memset(&cpu_ref, 0, sizeof(cpu_ref));
     bool have_cpu = false;
     run_t* runs = (run_t*)calloc(reps, sizeof(run_t));
 
-    for (int pass = 0; pass < 2; ++pass) {
+    for (int pass = 0; pass < 2 && o->certified; ++pass) {
         const bool gpu = pass == 1;
         if (gpu ? !want_gpu : !want_cpu) continue;
         md_gpu_stream_t s = gpu ? b->gpu : NULL;
@@ -481,6 +555,10 @@ static bool run_file(bench_t* b, const bench_file_t* file, const opts_t* o, resu
             md_topo_extremum_graph_free(&cut.graph);
         }
         if (gpu) res->gpu_ms = MED(ms_total); else res->cpu_ms = MED(ms_total);
+        if (!have_ref) {
+            md_topo_extremum_graph_copy(&ref, &runs[0].graph);
+            have_ref = true;
+        }
         if (!gpu) {
             cpu_ref = runs[0];
             runs[0].graph = (md_topo_extremum_graph_t){0};
@@ -507,7 +585,7 @@ static bool run_file(bench_t* b, const bench_file_t* file, const opts_t* o, resu
     }
 
 #if MD_ENABLE_GPU
-    if (o->profile && want_gpu) {
+    if (o->profile && want_gpu && o->certified) {
         desc.profile_gpu_kernels = true;
         run_t warm;
         run_once(&warm, &desc, b->gpu);
@@ -545,6 +623,9 @@ static bool run_file(bench_t* b, const bench_file_t* file, const opts_t* o, resu
 #endif
     if (have_cpu) md_topo_extremum_graph_free(&cpu_ref.graph);
     free(runs);
+    if (o->grid && want_cpu) run_grid(b, file, o, desc, NULL, have_ref ? &ref : NULL, &res->grid_cpu_ms);
+    if (o->grid && want_gpu) run_grid(b, file, o, desc, b->gpu, have_ref ? &ref : NULL, &res->grid_gpu_ms);
+    md_topo_extremum_graph_free(&ref);
     bench_qm_free(&in.q);
     printf("\n");
     return true;
@@ -553,6 +634,11 @@ static bool run_file(bench_t* b, const bench_file_t* file, const opts_t* o, resu
 void bench_topo(bench_t* b) {
     static const char* defaults[] = { "molden/h2o_ccpvdz.molden", "vlx/h2o.h5", "vlx/acro-xps.h5", "vlx/amide.h5", "vlx/mol.h5" };
     opts_t o = { .tiles = { 0.0, 1.0 } };
+    const char* search = bench_opt_str(b, "--search", "both", "certified, grid or both");
+    o.certified = strcmp(search, "grid") != 0;
+    o.grid      = strcmp(search, "certified") != 0;
+    if (o.certified && o.grid && strcmp(search, "both") != 0) bench_error(b, "--search: certified, grid or both");
+    o.spacing   = bench_opt_f64 (b, "--spacing", 0.0, "the grid search's lattice, Bohr; 0: its default");
     o.rho_min   = bench_opt_f64 (b, "--rho",     1.0e-4, "rho_min");
     o.threads   = bench_opt_int (b, "--threads", b->num_cores, "CPU worker threads");
     const bool cpu_only = bench_opt_flag(b, "--cpu", "only the CPU's path");
@@ -574,9 +660,11 @@ void bench_topo(bench_t* b) {
 #if MD_ENABLE_GPU
     if (b->gpu) {
         md_topo_gpu_initialize(md_gpu_stream_device(b->gpu));   // kernel creation is not part of any run
+        md_gto_gpu_initialize(md_gpu_stream_device(b->gpu));    // the grid search's lattice
         printf("GEMM %s\n", MD_GTO_GPU_GEMM_CORE_REVISION);     // the sweep's GEMM, on the shared GEMM core
     }
 #endif
+    if (o.grid) printf("%s\n", MD_TOPO_GTO_GRID_REVISION);
     printf("rho_min %.3g | h_min 1e-4 | separatrices traced | %d CPU threads | %d timed runs (GPU %s), median shown\n\n",
            o.rho_min, o.threads, b->reps, o.no_warmup ? "without a warm-up" : "after one warm-up");
 
@@ -587,16 +675,21 @@ void bench_topo(bench_t* b) {
     }
 
     printf("summary (total wall time per search, median)\n");
-    printf("  %-28s %12s %12s %9s\n", "dataset", "CPU ms", "GPU ms", "CPU/GPU");
+    printf("  %-28s %12s %12s %9s %12s %12s\n", "dataset", "CPU ms", "GPU ms", "CPU/GPU", "grid CPU ms", "grid GPU ms");
     for (int i = 0; i < num_results; ++i) {
         const result_t* r = &results[i];
-        char c[32] = "-", g[32] = "-", x[32] = "-";
+        char c[32] = "-", g[32] = "-", x[32] = "-", gc[32] = "-", gg[32] = "-";
         if (r->cpu_ms >= 0) snprintf(c, sizeof(c), "%.1f", r->cpu_ms);
         if (r->gpu_ms >= 0) snprintf(g, sizeof(g), "%.1f", r->gpu_ms);
         if (r->cpu_ms > 0 && r->gpu_ms > 0) snprintf(x, sizeof(x), "%.2fx", r->cpu_ms / r->gpu_ms);
-        printf("  %-28s %12s %12s %9s\n", r->name, c, g, x);
+        if (r->grid_cpu_ms >= 0) snprintf(gc, sizeof(gc), "%.1f", r->grid_cpu_ms);
+        if (r->grid_gpu_ms >= 0) snprintf(gg, sizeof(gg), "%.1f", r->grid_gpu_ms);
+        printf("  %-28s %12s %12s %9s %12s %12s\n", r->name, c, g, x, gc, gg);
     }
 #if MD_ENABLE_GPU
-    if (b->gpu) md_topo_gpu_shutdown();
+    if (b->gpu) {
+        md_topo_gpu_shutdown();
+        md_gto_gpu_shutdown();
+    }
 #endif
 }

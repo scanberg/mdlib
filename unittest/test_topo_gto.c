@@ -2,6 +2,7 @@
 
 #include "qm_test_util.h"
 #include "test_executor.h"
+#include "vlx_test_util.h"
 
 #include <md_molden.h>
 #include <md_topo.h>
@@ -349,6 +350,133 @@ UTEST(topo_gto, screening_by_region) {
     qm_test_free(&in.t);
 }
 
+// ------------------------------------------------------------------------------------------ the grid search
+
+// A VeloxChem result's total density as the search takes it
+typedef struct topo_gto_vlx_t {
+    vlx_test_t     t;
+    md_gto_basis_t basis;
+    md_gto_dmat_t  dm;
+    float          xyz[3 * 64];
+} topo_gto_vlx_t;
+
+static bool topo_gto_load_vlx(topo_gto_vlx_t* in, md_str_t path, md_topo_gto_desc_t* desc) {
+    memset(in, 0, sizeof(*in));
+    if (!vlx_test_load(&in->t, path, MD_MEGABYTES(64)) || in->t.sys.atom.count > 64) return false;
+    if (vlx_test_atom_xyz_bohr(in->xyz, 3 * 64, &in->t) != in->t.sys.atom.count || !qm_test_basis(&in->basis, &in->t)) return false;
+    size_t dim = 0;
+    const double* D = qm_test_density(&in->t, MD_STR_LIT("orbital/total/density"), &dim);
+    if (!D || dim != md_gto_basis_num_ao(&in->basis) || !qm_test_dmat_from_matrix(&in->dm, &in->basis, in->xyz, 0, D, in->t.alloc)) return false;
+    *desc = (md_topo_gto_desc_t){ .basis = &in->basis, .atom_xyz = in->xyz, .dmat = &in->dm, .rho_min = 1.0e-4, .trace_separatrices = true };
+    return true;
+}
+
+// Without a proof, the certified search's critical points and edges: water and an amide (23 CPs, a hydrogen bond critical
+// point of 0.3 Bohr from its hydrogen among them), on lattices of several spacings, each another set of points.
+UTEST(topo_gto, grid_matches_certified) {
+    topo_gto_input_t w;
+    ASSERT_TRUE(topo_gto_load_water(&w));
+    topo_gto_vlx_t a;
+    md_topo_gto_desc_t desc[2] = { topo_gto_desc(&w) };
+    ASSERT_TRUE(topo_gto_load_vlx(&a, MD_STR_LIT(MD_UNITTEST_DATA_DIR "/vlx/amide.h5"), &desc[1]));
+    test_executor_t threads = test_executor_threads(4);
+    for (int m = 0; m < 2; ++m) {
+        md_topo_extremum_graph_t c = { .alloc = w.t.alloc }, g = { .alloc = w.t.alloc };
+        md_topo_gto_info_t ic, ig;
+        desc[m].executor = test_executor(&threads);
+        ASSERT_TRUE(md_topo_compute_extremum_graph_gto(&c, &ic, &desc[m]));
+        EXPECT_TRUE(ic.complete);
+        EXPECT_TRUE(ic.consistent);
+        desc[m].search = MD_TOPO_GTO_SEARCH_GRID;
+        const double spacing[] = { 0.0, 0.3, 0.37, 0.44 };
+        for (int i = 0; i < 4; ++i) {
+            volatile float progress = -1.0f;
+            desc[m].progress = &progress;
+            desc[m].grid_spacing = spacing[i];
+            ASSERT_TRUE(md_topo_compute_extremum_graph_gto(&g, &ig, &desc[m]));
+            EXPECT_EQ(1.0f, progress);
+            EXPECT_FALSE(ig.complete);          // it proves nothing
+            EXPECT_TRUE(ig.consistent);
+            EXPECT_EQ(0u, ig.num_grid_open);
+            EXPECT_EQ(1, ig.poincare_hopf);
+            EXPECT_TRUE(topo_gto_same_graph(&c, &g));
+            // polished on the density itself: the positions and the Hessians are the certified ones'
+            for (uint32_t v = 0; v < g.num_vertices; ++v) {
+                double best = 1e9;
+                uint32_t at = 0;
+                for (uint32_t u = 0; u < c.num_vertices; ++u) {
+                    const double d = fabs(g.vertices_f64[v].x - c.vertices_f64[u].x) + fabs(g.vertices_f64[v].y - c.vertices_f64[u].y) + fabs(g.vertices_f64[v].z - c.vertices_f64[u].z);
+                    if (d < best) { best = d; at = u; }
+                }
+                EXPECT_LT(best, 1.0e-9);
+                for (int k = 0; k < 3; ++k) {
+                    const double e = c.vertices_f64[at].hessian_eigenvalues[k];
+                    EXPECT_NEAR(e, g.vertices_f64[v].hessian_eigenvalues[k], 1.0e-5 * (1.0 + fabs(e)));
+                }
+            }
+        }
+        md_topo_extremum_graph_free(&c);
+        md_topo_extremum_graph_free(&g);
+    }
+    qm_test_free(&a.t);
+    qm_test_free(&w.t);
+}
+
+// A molecule with rings (26 atoms; certified: 26 maxima, 27 bond and 2 ring critical points): the same graph bit for bit
+// whatever the executor.
+UTEST(topo_gto, grid_deterministic_across_executors) {
+    topo_gto_vlx_t in;
+    md_topo_gto_desc_t desc;
+    ASSERT_TRUE(topo_gto_load_vlx(&in, MD_STR_LIT(MD_UNITTEST_DATA_DIR "/vlx/mol.h5"), &desc));
+    desc.search = MD_TOPO_GTO_SEARCH_GRID;
+    test_executor_t threads = test_executor_threads(4);
+    test_executor_t shuffled = test_executor_shuffled(3);
+    const md_executor_t* executor[3] = { NULL, test_executor(&threads), test_executor(&shuffled) };
+    md_topo_extremum_graph_t g[3] = { { .alloc = in.t.alloc }, { .alloc = in.t.alloc }, { .alloc = in.t.alloc } };
+    for (int i = 0; i < 3; ++i) {
+        md_topo_gto_info_t info;
+        desc.executor = executor[i];
+        ASSERT_TRUE(md_topo_compute_extremum_graph_gto(&g[i], &info, &desc));
+        EXPECT_TRUE(info.consistent);
+        EXPECT_EQ(1, info.poincare_hopf);
+        ASSERT_EQ(g[0].num_vertices, g[i].num_vertices);
+        ASSERT_EQ(g[0].num_edges, g[i].num_edges);
+        EXPECT_EQ(0, memcmp(g[0].vertices_f64, g[i].vertices_f64, sizeof(md_topo_vert_f64_t) * g[0].num_vertices));
+        EXPECT_EQ(0, memcmp(g[0].types, g[i].types, sizeof(md_topo_critical_point_type_t) * g[0].num_vertices));
+        EXPECT_EQ(0, memcmp(g[0].edges, g[i].edges, sizeof(md_topo_edge_t) * g[0].num_edges));
+    }
+    uint32_t count[MD_TOPO_NUM_TYPES] = {0};
+    md_topo_count_vertex_types(count, &g[0]);
+    EXPECT_EQ(26u, count[MD_TOPO_MAXIMUM]);
+    EXPECT_EQ(27u, count[MD_TOPO_SPLIT_SADDLE]);
+    EXPECT_EQ(2u, count[MD_TOPO_JOIN_SADDLE]);
+    EXPECT_EQ(0u, count[MD_TOPO_MINIMUM]);
+    EXPECT_EQ(54u, g[0].num_edges);
+    for (int i = 0; i < 3; ++i) md_topo_extremum_graph_free(&g[i]);
+    qm_test_free(&in.t);
+}
+
+// rho_min as the certified search has it, and a raised cancel flag
+UTEST(topo_gto, grid_rho_min_and_cancel) {
+    topo_gto_input_t in;
+    ASSERT_TRUE(topo_gto_load_water(&in));
+    md_topo_gto_desc_t desc = topo_gto_desc(&in);
+    desc.search = MD_TOPO_GTO_SEARCH_GRID;
+    desc.rho_min = 0.5;
+    md_topo_extremum_graph_t graph = { .alloc = in.t.alloc };
+    md_topo_gto_info_t info;
+    ASSERT_TRUE(md_topo_compute_extremum_graph_gto(&graph, &info, &desc));
+    ASSERT_EQ(1u, graph.num_vertices);          // only the O attractor has rho > 0.5
+    EXPECT_EQ(MD_TOPO_MAXIMUM, graph.types[0]);
+    volatile int32_t cancel = 1;
+    desc.cancel = &cancel;
+    EXPECT_FALSE(md_topo_compute_extremum_graph_gto(&graph, &info, &desc));
+    EXPECT_TRUE(info.cancelled);
+    EXPECT_FALSE(info.consistent);
+    md_topo_extremum_graph_free(&graph);
+    qm_test_free(&in.t);
+}
+
 #if MD_ENABLE_GPU
 #include <core/md_gpu.h>
 
@@ -449,6 +577,37 @@ UTEST(topo_gto, gpu_density_tiles) {
     md_free(in.t.alloc, pair.D, sizeof(double) * N * N);
     qm_test_free(&in.t);
     md_topo_gpu_shutdown();
+    md_gpu_device_destroy(dev);
+}
+
+// The grid search with its lattice evaluated on the GPU: the CPU's graph
+UTEST(topo_gto, grid_gpu_matches_cpu) {
+    md_gpu_device_t dev = md_gpu_device_create(&(md_gpu_device_desc_t){ .label = "topo_gto unittest" });
+    if (!dev) UTEST_SKIP("no GPU device");
+    md_gpu_stream_t stream = md_gpu_stream_default(dev, MD_GPU_STREAM_COMPUTE);
+    md_gto_gpu_initialize(dev);
+
+    topo_gto_vlx_t in;
+    md_topo_gto_desc_t desc;
+    ASSERT_TRUE(topo_gto_load_vlx(&in, MD_STR_LIT(MD_UNITTEST_DATA_DIR "/vlx/amide.h5"), &desc));
+    desc.search = MD_TOPO_GTO_SEARCH_GRID;
+    volatile float progress = -1.0f;
+    desc.progress = &progress;
+    md_topo_extremum_graph_t c = { .alloc = in.t.alloc }, g = { .alloc = in.t.alloc };
+    md_topo_gto_info_t ic, ig;
+    ASSERT_TRUE(md_topo_compute_extremum_graph_gto(&c, &ic, &desc));
+    EXPECT_FALSE(ic.used_gpu);
+    ASSERT_TRUE(md_topo_compute_extremum_graph_gto_gpu(&g, &ig, &desc, stream));
+    EXPECT_TRUE(ig.used_gpu);
+    EXPECT_EQ(1.0f, progress);
+    EXPECT_TRUE(ig.consistent);
+    EXPECT_EQ(23u, g.num_vertices);
+    EXPECT_TRUE(topo_gto_same_graph(&c, &g));
+
+    md_topo_extremum_graph_free(&c);
+    md_topo_extremum_graph_free(&g);
+    qm_test_free(&in.t);
+    md_gto_gpu_shutdown();
     md_gpu_device_destroy(dev);
 }
 #endif
