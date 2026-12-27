@@ -111,6 +111,7 @@ typedef struct bench_times_t {
 void   bench_add(bench_t* b, bench_times_t* t, double ms);
 double bench_best(const bench_times_t* t);
 double bench_median(const bench_times_t* t);
+double bench_quantile(const bench_times_t* t, double q);     // the time a share q of the runs were at most
 double bench_ms_since(int64_t tick);            // of md_tick_now
 
 // ### MACHINE ###
