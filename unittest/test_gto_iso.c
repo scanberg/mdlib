@@ -4232,6 +4232,100 @@ UTEST(gto_iso_gpu_lib, octree_of_densities_loses_no_cell) {
     iso_gpu_free(&g);
 }
 
+// A density's lattice points between those evaluated, interpolated where they are far from the isovalue
+// (iso_corners_between): the flood reaches the same bricks as with every point evaluated, and each of their points is on
+// the same side of the isovalue, so that the surface has the same cells. (But for points evaluated both times, among
+// others: their rounding differs, and one within it of the isovalue may change sides.) The set: nf fields of f, an
+// isovalue each.
+static void iso_gpu_between_check(int* utest_result, iso_gpu_t* g, const char* what, const iso_dens_src_t* s, const md_gto_iso_field_t* f, const double* iso, uint32_t nf) {
+    const md_gto_iso_field_t* fl[2] = {f, f};
+    md_gto_iso_gpu_set_t* set = md_gto_iso_gpu_set_create(g->s, &s->basis, s->xyz, 0, fl, nf, md_get_heap_allocator());
+    ASSERT_TRUE(set != NULL && isog_set_dform(set) && isog_set_floods(set));
+    md_gto_iso_gpu_desc_t gd = {.cell_size = 0.2};
+    for (uint32_t k = 0; k < nf; ++k) gd.iso[k] = iso[k];
+    isog_debug_t dbg[2] = {0};
+    uint32_t nv[2], ni[2];
+    const int between = isog_between;
+    for (int k = 0; k < 2; ++k) {
+        md_gto_iso_gpu_mesh_t gm;
+        isog_between = k;
+        isog_debug = &dbg[k];
+        const bool ok = md_gto_iso_gpu_extract(g->s, set, &gd, &gm);
+        isog_debug = NULL;
+        isog_between = between;
+        ASSERT_TRUE(ok);
+        nv[k] = gm.vertex_count;
+        ni[k] = gm.index_count;
+        md_gto_iso_gpu_mesh_free(g->s, &gm);
+    }
+    ASSERT_EQ(dbg[0].num_bricks, dbg[1].num_bricks);
+    ASSERT_EQ(dbg[0].num_slots, dbg[1].num_slots);
+    uint32_t bricks = 0, other_bricks = 0, points = 0, interpolated = 0, wrong = 0, rounded = 0;
+    double error = 0.0, nearest = 0.0;      // of ln rho; its share of the way to the isovalue: a side is wrong from 1
+    for (uint32_t b = 0; b < dbg[0].num_bricks; ++b) {
+        const uint32_t w = dbg[0].bricks[4 * b + 3];
+        if (memcmp(&dbg[0].bricks[4 * b], &dbg[1].bricks[4 * b], 4 * sizeof(uint32_t))) { ++other_bricks; continue; }
+        if (!w) continue;
+        ++bricks;
+        uint32_t slot = dbg[0].slots[b];
+        for (uint32_t k = 0; k < nf; ++k) {
+            if (!((w >> (2 * k)) & 3u)) continue;
+            for (uint32_t p = 0; p < 125; ++p) {
+                const double e = dbg[0].corners[125 * slot + p], v = dbg[1].corners[125 * slot + p];
+                ++points;
+                const bool other = (e > iso[k]) != (v > iso[k]);
+                if (fabs(v - e) <= 1.0e-5 * iso[k]) { rounded += other; continue; }     // evaluated both times, or as good
+                wrong += other;
+                if (!(e > 0.0) || !(v > 0.0)) continue;
+                const double d = fabs(log(v / e));
+                ++interpolated;
+                error = MD_MAX(error, d);
+                nearest = MD_MAX(nearest, d / fabs(log(v / iso[k])));
+            }
+            ++slot;
+        }
+    }
+    printf("  %-18s iso %6.4f%s: %6u bricks, %4.1f %% of their points interpolated, ln rho off by %.3f at most, %.2f of the way to the isovalue; %u wrong, %u by rounding\n",
+           what, iso[0], nf > 1 ? ".." : "  ", bricks, 100.0 * interpolated / MD_MAX(points, 1u), error, nearest, wrong, rounded);
+    EXPECT_GT(bricks, 0u);
+    if (iso[0] < 0.5) EXPECT_GT(interpolated, 0u);      // about the cores alone it has little to do
+    EXPECT_EQ(0u, other_bricks);
+    EXPECT_EQ(0u, wrong);
+    if (!rounded) {
+        EXPECT_EQ(nv[0], nv[1]);
+        EXPECT_EQ(ni[0], ni[1]);
+    }
+    for (int k = 0; k < 2; ++k) { free(dbg[k].bricks); free(dbg[k].slots); free(dbg[k].corners); }
+    md_gto_iso_gpu_set_destroy(g->s, set);
+}
+
+UTEST(gto_iso_gpu_lib, densities_between_points_keep_every_side) {
+    iso_gpu_t g;
+    if (!iso_gpu_init(&g)) { iso_gpu_free(&g); UTEST_SKIP(iso_gpu_no_device()); }
+    md_gto_iso_gpu_initialize(g.dev);
+    static const double iso[] = {0.0005, 0.002, 0.01, 0.05, 0.1, 0.2, 0.4, 1.0, 3.0}, two[] = {0.002, 0.05};
+    static const char* files[] = {"amide.h5", "mol.h5", "tq.scf.results.h5"};
+    const int dform = isog_dform;
+    isog_dform = 1;
+    for (int fi = 0; fi < (int)(sizeof(files) / sizeof(files[0])); ++fi) {
+        iso_dens_src_t s;
+        ASSERT_TRUE(iso_dens_src_load_ex(&s, files[fi], fi < 2));
+        iso_dens_prod_t p;
+        iso_dens_products(&p, &s, ISO_D_SCF);
+        md_gto_iso_field_t* f = iso_dens_field(&s, &p);
+        ASSERT_TRUE(f != NULL);
+        md_gto_iso_field_set_maxima_at_atoms(f, true);
+        for (int i = 0; i < (int)(sizeof(iso) / sizeof(iso[0])); ++i) iso_gpu_between_check(utest_result, &g, files[fi], &s, f, &iso[i], 1);
+        iso_gpu_between_check(utest_result, &g, files[fi], &s, f, two, 2);
+        md_gto_iso_field_destroy(f);
+        iso_dens_prod_free(&p);
+        iso_dens_src_free(&s);
+    }
+    isog_dform = dform;
+    md_gto_iso_gpu_shutdown();
+    iso_gpu_free(&g);
+}
+
 // What the shells left out of a box can add to an orbital there, by their blocks' distance (isog_set_boxes): never less than
 // what they do add, at points near and far, and no more for many copies of a molecule than for one, so that the octree of
 // many keeps as many bricks for each (with a bound that grows with the AOs it kept nearly all there are).

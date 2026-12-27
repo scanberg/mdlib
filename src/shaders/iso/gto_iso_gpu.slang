@@ -175,6 +175,7 @@ struct IsoArgs {
                               // at most where they are left out) and its greatest (w: how that falls off): block_left_out
     IsoOrbShell* orb;         // a set of one orbital: its shells, in the order of shells, for evaluating it
     float4*   orb_c;
+    uint*     batom;          // flood: per brick, whether an atom is within BETWEEN_ATOM of it (iso_flood_atoms)
     float     pass_reach;     // the D form: how far from a pass's first row its others are, along an axis
     float     pad0;
 };
@@ -1180,6 +1181,78 @@ bool iso_brick_corner(uint p) {
     return all(lc == uint3(0u) || lc == uint3(4u));
 }
 
+// Its coordinates are all even
+bool iso_even_point(uint p) {
+    uint k = min(p, 124u);
+    return ((k % 5u) & 1u) == 0u && (((k / 5u) % 5u) & 1u) == 0u && ((k / 25u) & 1u) == 0u;
+}
+
+// ------------------------------------------------------------------------------------------
+// The points between, for a density: every second point of a brick evaluated, its logarithm at the others by the
+// quadratic through three points along each axis. A density falls off as an exponential from each atom, so its
+// logarithm is near a line. A point further from every isovalue than the margin (what the quadratic adds to the line, and
+// BETWEEN_LEAST, both of the logarithm) is given the interpolated value; the others are left undecided, for iso_points to
+// list (mode bit 32). At a nucleus the density has a cusp which the evaluated points may lie about: in a brick near one
+// (batom) a point is interpolated only where all of those are above the isovalue. A group per brick of the round, the
+// points the brick owns. APPROXIMATE: the margin is no bound of the error (half of what the quadratic adds and 0.02 moved
+// up to 1458 vertices of a mesh, this at most 118)
+// ------------------------------------------------------------------------------------------
+
+#define BETWEEN_LEAST 0.1
+#define BETWEEN_ATOM  1.0       // bricks: four cells (two left 6 points of 27 surfaces on the wrong side, three none)
+
+groupshared float in_l[27];
+
+[shader("compute")]
+[numthreads(128, 1, 1)]
+void iso_corners_between(uint3 gid : SV_GroupID, uint tid : SV_GroupIndex) {
+    IsoArgs a = MD_ARGS;
+    uint b = node_index(gid);
+    if (b >= item_count()) return;                         // uniform per group
+    if (a.bstate[b] != a.level) return;                    // uniform per group
+    uint4 brick = a.bricks[b];
+    const uint slot = a.brick_slot[b], slots = countbits(field_bits(brick.w));
+    uint op;
+    const uint k = min(tid, 124u);
+    bool mine = tid < 125u && !iso_even_point(k);
+    if (mine) mine = corner_owner_upto(b, k, op, a.level) == INVALID;
+    const uint3 lc = uint3(k % 5u, (k / 5u) % 5u, k / 25u);
+    // per axis: the weights of the points 0, 2, 4 in the quadratic, and in the line between the two about it
+    float3 wq[3], wl[3];
+    [ForceUnroll] for (int x = 0; x < 3; ++x) {
+        uint c = lc[x];
+        wq[x] = c == 0u ? float3(1.0, 0.0, 0.0) : c == 1u ? float3(0.375, 0.75, -0.125) : c == 2u ? float3(0.0, 1.0, 0.0)
+              : c == 3u ? float3(-0.125, 0.75, 0.375) : float3(0.0, 0.0, 1.0);
+        wl[x] = c == 1u ? float3(0.5, 0.5, 0.0) : c == 3u ? float3(0.0, 0.5, 0.5) : wq[x];
+    }
+    float val[16];
+    bool sure = true;
+    uint f = 0u;
+    for (uint s = 0u; s < slots; ++s) {
+        for (; f < a.num_fields; ++f) if (((field_bits(brick.w) >> (2u * f)) & 1u) != 0u) break;      // the slot's field
+        GroupMemoryBarrierWithGroupSync();
+        if (tid < 27u) {
+            uint3 e = 2u * uint3(tid % 3u, (tid / 3u) % 3u, tid / 9u);
+            in_l[tid] = log(max(a.corners[(slot + s) * 125u + e.x + 5u * e.y + 25u * e.z], 1.0e-30));
+        }
+        GroupMemoryBarrierWithGroupSync();
+        float q = 0.0, l = 0.0, least = in_l[0];
+        [ForceUnroll] for (int i = 0; i < 27; ++i) {
+            const uint3 e = uint3(uint(i) % 3u, (uint(i) / 3u) % 3u, uint(i) / 9u);
+            const float v = in_l[i];
+            least = min(least, v);
+            q += wq[0][e.x] * wq[1][e.y] * wq[2][e.z] * v;
+            l += wl[0][e.x] * wl[1][e.y] * wl[2][e.z] * v;
+        }
+        const float iso = a.fields[min(f, 15u)].iso, li = log(max(iso, 1.0e-30));
+        if (!(iso > 0.0) || !(abs(q - li) > abs(q - l) + BETWEEN_LEAST)) sure = false;
+        if (a.batom[b] != 0u && !(least > li + BETWEEN_LEAST)) sure = false;
+        val[min(s, 15u)] = exp(q);
+        ++f;
+    }
+    if (mine) for (uint s = 0u; s < slots; ++s) a.corners[(slot + s) * 125u + k] = sure ? val[min(s, 15u)] : 3.0e38;
+}
+
 // ------------------------------------------------------------------------------------------
 // Seed and flood (approximate: a surface piece no seed reaches is missed). The candidate bricks'
 // corners are evaluated first; a brick whose corners straddle an iso value is a seed (round 1). Each
@@ -1235,6 +1308,10 @@ void iso_flood_atoms(uint3 tid3 : SV_DispatchThreadID) {
     if (s >= a.num_shells) return;
     s = min(s, a.num_shells - 1u);                         // llvmpipe loads for inactive lanes too
     float3 q = (a.shells[s].c.xyz - a.origin_h.xyz) / (4.0 * a.origin_h.w);
+    for (uint k = 0u; k < 27u; ++k) {                      // the bricks within BETWEEN_ATOM of it
+        uint near = brick_lookup(int3(floor(q + BETWEEN_ATOM * (float3(k % 3u, (k / 3u) % 3u, k / 9u) - 1.0))));
+        if (near != INVALID) a.batom[near] = 1u;
+    }
     if (any(q < float3(0.0)) || any(q >= float3(1024.0))) return;
     uint nb = brick_lookup(int3(floor(q)));
     if (nb == INVALID || a.bricks[nb].w == 0u) return;
@@ -1324,6 +1401,8 @@ void iso_points(uint3 gid : SV_GroupID, uint tid : SV_GroupIndex) {
     uint upto = 0u;
     if ((a.mode & 8u) != 0u) { mine = mine && a.bstate[b] == a.level; upto = a.level; }
     if ((a.mode & 16u) != 0u) mine = mine && iso_brick_corner(tid);
+    // mode bit 128: every second point along each axis, but the brick corners, evaluated first
+    if ((a.mode & 128u) != 0u) mine = mine && iso_even_point(tid) && !iso_brick_corner(tid);
     if ((a.mode & 1u) != 0u) {
         uint op;
         mine = mine && corner_owner_upto(b, tid, op, upto) == INVALID;
