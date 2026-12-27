@@ -4135,6 +4135,91 @@ UTEST(gto_iso_gpu_lib, octree_model_loses_no_cell) {
     iso_gpu_free(&g);
 }
 
+// One orbital's extraction in one submission, with room by the counts of earlier ones (isog_guess_get), gives the
+// triangles the one which waits for its counts gives, to the bit: with the room it needs, with too little (made again
+// then), and where the last orbital of the same shape left too little for the next.
+UTEST(gto_iso_gpu_lib, guessed_counts_like_waited) {
+    iso_gpu_t g;
+    if (!iso_gpu_init(&g)) { iso_gpu_free(&g); UTEST_SKIP(iso_gpu_no_device()); }
+    md_gto_iso_gpu_initialize(g.dev);
+    iso_dens_src_t s;
+    ASSERT_TRUE(iso_dens_src_load_ex(&s, "amide.h5", false));
+    md_allocator_i* heap = md_get_heap_allocator();
+    const size_t lumo = vlx_test_lumo_idx(&s.t, MD_STR_LIT("orbital/alpha/occupation"));
+    const size_t of[] = {0, lumo - 1, lumo + 3, lumo};     // a core orbital first: the next needs far more room than it
+    static const int guesses[] = {0, 1, 1, 2, 2};
+    enum { NG = (int)(sizeof(guesses) / sizeof(guesses[0])) };
+    const int saved = isog_guess;
+    memset(isog_guesses, 0, sizeof(isog_guesses));
+    uint32_t again = 0;
+    for (int v = 0; v < 3; ++v) {               // edges split or not; the mesh on the host too
+        for (int k = 0; k < (int)(sizeof(of) / sizeof(of[0])); ++k) {
+            md_gto_iso_field_t* f = md_gto_iso_field_create(&s.basis, s.xyz, 0, s.C + of[k] * s.num_ao, heap);
+            ASSERT_TRUE(f != NULL);
+            const md_gto_iso_field_t* one[1] = {f};
+            md_gto_iso_gpu_set_t* set = md_gto_iso_gpu_set_create(g.s, &s.basis, s.xyz, 0, one, 1, heap);
+            ASSERT_TRUE(set != NULL);
+            md_gto_iso_gpu_desc_t gd = {.cell_size = 0.2, .project_iterations = 8, .relax_iterations = 3, .split_tol = v ? 0.01 : 0.0, .read_back = v == 2};
+            gd.iso[0] = 0.05;
+            iso_tri9_t* want = NULL;
+            md_gto_iso_gpu_mesh_t ref = {0};
+            // guessed first, by what the orbital before left; then the reference, and guessed by its own
+            for (int i = -1; i < NG; ++i) {
+                isog_guess = i < 0 ? 1 : guesses[i];
+                if (i == 0) memset(isog_guesses, 0, sizeof(isog_guesses));
+                md_gto_iso_gpu_job_t* job = md_gto_iso_gpu_job_begin(g.s, set, &gd);
+                ASSERT_TRUE(job != NULL);
+                const bool guessed = job->guessed;
+                EXPECT_EQ(guessed, isog_guess != 0 && (i >= 0 || k || v == 2));     // another split_tol is another shape
+                ASSERT_EQ((int)md_gto_iso_gpu_job_poll(job, -1.0), (int)MD_GTO_ISO_GPU_JOB_DONE);
+                const bool more = guessed && !job->guessed;
+                again += more;
+                EXPECT_TRUE(isog_guess != 2 || more);
+                md_gto_iso_gpu_mesh_t m;
+                ASSERT_TRUE(md_gto_iso_gpu_job_end(job, &m));
+                float*    pos = (float*)malloc(sizeof(float) * 4 * (m.vertex_count + 1));
+                uint32_t* idx = (uint32_t*)malloc(sizeof(uint32_t) * (m.index_count + 1));
+                ASSERT_TRUE(md_gto_iso_gpu_mesh_read_all(g.s, &m, pos, NULL, idx));
+                if (v == 2) {
+                    ASSERT_TRUE(m.host_position != NULL && m.host_index != NULL);
+                    EXPECT_EQ(memcmp(m.host_position, pos, sizeof(float) * 4 * m.vertex_count), 0);
+                    EXPECT_EQ(memcmp(m.host_index, idx, sizeof(uint32_t) * m.index_count), 0);
+                }
+                iso_tri9_t* tris = iso_canon_tris(pos, idx, m.index_count);
+                free(pos); free(idx);
+                EXPECT_GT(m.index_count, 0u);
+                if (!want) {
+                    want = tris;
+                    ref = m;
+                } else {
+                    EXPECT_EQ(m.vertex_count, ref.vertex_count);
+                    ASSERT_EQ(m.index_count, ref.index_count);
+                    EXPECT_EQ(m.num_bricks, ref.num_bricks);
+                    EXPECT_EQ(m.num_corner_slots, ref.num_corner_slots);
+                    EXPECT_EQ(m.open_edges, ref.open_edges);
+                    EXPECT_EQ(memcmp(m.vertex_count_of, ref.vertex_count_of, sizeof(ref.vertex_count_of)), 0);
+                    EXPECT_EQ(memcmp(m.index_offset, ref.index_offset, sizeof(ref.index_offset)), 0);
+                    uint32_t diff = 0;
+                    for (uint32_t t = 0; t < m.index_count / 3; ++t) diff += iso_tri9_cmp(&tris[t], &want[t]) != 0;
+                    EXPECT_EQ(diff, 0u);
+                    free(tris);
+                }
+                md_gto_iso_gpu_mesh_free(g.s, &m);
+            }
+            printf("  orbital %3d%s%s: %6u vertices, %6u triangles\n", (int)of[k], v ? ", split" : "", v == 2 ? ", read back" : "", ref.vertex_count, ref.index_count / 3);
+            free(want);
+            md_gto_iso_gpu_set_destroy(g.s, set);
+            md_gto_iso_field_destroy(f);
+        }
+    }
+    printf("  made again: %u\n", again);
+    EXPECT_GT(again, 24u);                      // those of too small a guess, and one of the core orbital's
+    isog_guess = saved;
+    iso_dens_src_free(&s);
+    md_gto_iso_gpu_shutdown();
+    iso_gpu_free(&g);
+}
+
 // The extraction as a job (md_gto_iso_gpu_job_*): polled without waiting, with other work on the stream
 // between the polls (a temp scope, a fill), it gives the mesh md_gto_iso_gpu_extract gives, to the bit;
 // its host copy (desc.read_back) is that mesh; a job ended before it is done keeps no device memory.

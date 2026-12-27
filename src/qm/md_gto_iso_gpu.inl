@@ -19,7 +19,7 @@
 // The D form's local lists keep a shell's index in 18 bits (gto_iso_gpu.slang, D_SHB)
 #define ISOG_DFORM_MAX_SHELLS ((1u << 18) - 1u)
 
-#define ISOG_REVISION "r70 (what the shells of a radial function share kept once, their radii derived once, for the cutoff used; r69: a field's groups hold only their own primitives, their radius in closed form; r68: one orbital: the octree's last two levels tested by a Taylor model of it over each node, iso_octree_model: a third to 0.4 of the bricks are left; r67: a set and its fields made from the distinct radial functions, not shell by shell; r66: the kernels made with the sets that use them, not all with the first; one density of one orbital by the GEMM; r65: orbitals: a shell's angular part one polynomial, the shells along a curve through space, blocks of them passed over by their boxes, one orbital's coefficients together; r64: edges split where the surface strays from them: iso_split_edges, iso_split_vertices, desc.split_tol; the buckets count triangles; r63: LOL and ELF of tiles: the corners decided by a model of the AOs, as a switch, off: iso_comp_model, GTO_ISO_CORNER_MODEL; r62: the tile pairs' index a table of every pair up to 65536 AOs (r58's), two levels past them: dm_fmt; r61's staging cache gone (no gain); r60: LOL and ELF of tiles under Windows' watchdog: their vertex projection in chunks of 8192 vertices every iteration, their corners in 8 times the chunks; r59: the tile pairs' index in two levels, gto_dmat_entry: linear in the tiles kept, not nt^2; iso_dmat_rows by the index's blocks; r58: the D form's matrices read where they are: given tiles and the given pattern not copied, per-matrix tile addresses in a table on the device; r57: the D form to 262143 shells: d_ent's shell in 18 bits, its local AO in 14; the per-item kernels past 4194240 items (vertices, quads, points): rows over y; r56: LOL and ELF of tiles in the D form: iso_dloc_corners, iso_dloc_vertices; r55: the D form past 65535 AOs; r54: densities given as their tiles alone, md_gto_iso_field_create_dmat: the D form only, from their tiles on the device; r53: the D form one kernel pair: eight waves, the lookups staged (r51's 3); r52: the octree D form's row AO clamped; r50: no factorization slack, densities as products only; r49: a density's tiles given with its field: read where they are as the set's only matrix, else copied; r47: the D form in tiles only)"
+#define ISOG_REVISION "r72 (one orbital: one submission, with room by the last extraction's counts; the split edges as masks of the vertices; r70: what the shells of a radial function share kept once, their radii derived once, for the cutoff used; r69: a field's groups hold only their own primitives, their radius in closed form; r68: one orbital: the octree's last two levels tested by a Taylor model of it over each node, iso_octree_model: a third to 0.4 of the bricks are left; r67: a set and its fields made from the distinct radial functions, not shell by shell; r66: the kernels made with the sets that use them, not all with the first; one density of one orbital by the GEMM; r65: orbitals: a shell's angular part one polynomial, the shells along a curve through space, blocks of them passed over by their boxes, one orbital's coefficients together; r64: edges split where the surface strays from them: iso_split_edges, iso_split_vertices, desc.split_tol; the buckets count triangles; r63: LOL and ELF of tiles: the corners decided by a model of the AOs, as a switch, off: iso_comp_model, GTO_ISO_CORNER_MODEL; r62: the tile pairs' index a table of every pair up to 65536 AOs (r58's), two levels past them: dm_fmt; r61's staging cache gone (no gain); r60: LOL and ELF of tiles under Windows' watchdog: their vertex projection in chunks of 8192 vertices every iteration, their corners in 8 times the chunks; r59: the tile pairs' index in two levels, gto_dmat_entry: linear in the tiles kept, not nt^2; iso_dmat_rows by the index's blocks; r58: the D form's matrices read where they are: given tiles and the given pattern not copied, per-matrix tile addresses in a table on the device; r57: the D form to 262143 shells: d_ent's shell in 18 bits, its local AO in 14; the per-item kernels past 4194240 items (vertices, quads, points): rows over y; r56: LOL and ELF of tiles in the D form: iso_dloc_corners, iso_dloc_vertices; r55: the D form past 65535 AOs; r54: densities given as their tiles alone, md_gto_iso_field_create_dmat: the D form only, from their tiles on the device; r53: the D form one kernel pair: eight waves, the lookups staged (r51's 3); r52: the octree D form's row AO clamped; r50: no factorization slack, densities as products only; r49: a density's tiles given with its field: read where they are as the set's only matrix, else copied; r47: the D form in tiles only)"
 
 typedef struct isog_shell_t {        // mirrors IsoShell
     md_gpu_float4 c;
@@ -46,7 +46,7 @@ typedef struct isog_args_t {         // mirrors IsoArgs
     uint32_t hash_mask, mode, count, grid_mul;
     uint32_t grid_div;
     float    step_max, lambda, tol;
-    uint32_t canon, _pad0;
+    uint32_t canon, split_cap;
     uint32_t dform, num_dmat;
     md_gpu_addr_t shells, prims, crit, ao_nrm, ao_ijk, C, terms, fields;
     md_gpu_addr_t nodes_in, nodes_out, count_in, count_out, grid_out;
@@ -60,7 +60,8 @@ typedef struct isog_args_t {         // mirrors IsoArgs
     md_gpu_addr_t scan;
     md_gpu_addr_t bstate;
     uint32_t group_base, grid_max;
-    uint32_t dm_fmt, dm_nt, _pad7, _pad2;
+    uint32_t dm_fmt, dm_nt;
+    md_gpu_addr_t count_at;
     md_gpu_addr_t dm_tao, dm_map, dm_rows;
     md_gpu_addr_t pts, pval;
     uint32_t pts_stride, pts_field, _pad3, _pad4;
@@ -153,6 +154,8 @@ MD_STATIC_ASSERT(ISOG_K_COUNT <= 64, "a bit per kernel");
 // Held while a kernel is made: sets are made on whatever threads their callers like, two at once too
 static md_mutex_t        isog_kernel_mutex;
 static bool              isog_kernel_mutex_ok;
+static md_mutex_t        isog_guess_mutex;      // the extractions' counts (isog_guesses)
+static bool              isog_guess_mutex_ok;
 
 // The choices, from the measurements of branch gto-iso-gpu-opt (r1 to r31; the reports in its
 // history), fixed where one form won everywhere it was measured:
@@ -212,6 +215,8 @@ static uint32_t isog_fn_cap = ISOG_FN_CAP;
 //   GTO_ISO_MODEL_LEVELS=n    TEST: how many of the octree's levels are tested by the model of one orbital; 0: none, its
 //                             bricks untested (default 2)
 #define ISOG_MODEL_GROUP 64  // TM_GROUP in the shader: the nodes of a group
+// TEST: 0 every extraction waits for its counts, 2 it guesses too little for them (isog_guess_get)
+static int isog_guess = 1;
 static int isog_model_levels = 2;
 // The pattern's margin (md_gto_gpu_dmat_desc_t): the AO lists and the pattern take their radii from different
 // bounds; a pair the lists hold and the pattern not is zero in the matrix (both AOs below the cutoff wherever one is)
@@ -228,6 +233,7 @@ static int isog_model_levels = 2;
 void md_gto_iso_gpu_initialize(md_gpu_device_t device) {
     isog_device = device;
     if (!isog_kernel_mutex_ok) isog_kernel_mutex_ok = md_mutex_init(&isog_kernel_mutex);
+    if (!isog_guess_mutex_ok) isog_guess_mutex_ok = md_mutex_init(&isog_guess_mutex);
     const char* e = getenv("GTO_ISO_EVAL_EPS");
     if (e && e[0]) isog_eval_eps_exp = atoi(e);
     if (isog_eval_eps_exp < 4 || isog_eval_eps_exp > 12) isog_eval_eps_exp = 6;
@@ -244,6 +250,8 @@ void md_gto_iso_gpu_initialize(md_gpu_device_t device) {
     if (e && e[0]) isog_chunks = atoi(e);
     // Read here, with the others, and not on an extraction's first use: extractions run on any thread
     isog_readback_short = getenv("GTO_ISO_READBACK_SHORT") != NULL;
+    e = getenv("GTO_ISO_GUESS");
+    if (e && e[0]) isog_guess = atoi(e);
     e = getenv("GTO_ISO_MODEL_LEVELS");
     if (e && e[0]) isog_model_levels = atoi(e);
     isog_fn_cap = ISOG_FN_CAP;
@@ -293,6 +301,8 @@ void md_gto_iso_gpu_shutdown(void) {
     isog_device = NULL;
     if (isog_kernel_mutex_ok) md_mutex_destroy(&isog_kernel_mutex);
     isog_kernel_mutex_ok = false;
+    if (isog_guess_mutex_ok) md_mutex_destroy(&isog_guess_mutex);
+    isog_guess_mutex_ok = false;
 }
 
 // ---------------------------------------------------------------------------------------------
@@ -1797,6 +1807,55 @@ size_t md_gto_iso_gpu_profile_print(const md_gto_iso_gpu_profile_t* p, char* buf
 // the count once the sync has passed and issues the work after it.
 // ---------------------------------------------------------------------------------------------
 
+// How much an extraction made, the next one's room: from frame to frame of a trajectory, and between the orbitals of a
+// molecule, it differs little. With room for a quarter more than last time an extraction need not wait for its counts,
+// and is one submission; one that needs more finds out at its end, and is made again with the waits.
+// For sets of one orbital: others take tens of milliseconds, which three waits do not add to.
+typedef struct isog_guess_key_t {
+    uint32_t num_shells, num_ao, sheets;
+    float    iso, cell, split_tol;
+} isog_guess_key_t;
+
+typedef struct isog_guess_t {
+    uint32_t bricks, vertices, quads, split;
+} isog_guess_t;
+
+#define ISOG_GUESSES 16
+static struct { isog_guess_key_t key; isog_guess_t most; } isog_guesses[ISOG_GUESSES];
+static uint32_t isog_guess_next;            // the entry the next new key takes
+
+static bool isog_guess_get(const isog_guess_key_t* key, isog_guess_t* out) {
+    if (!isog_guess || !isog_guess_mutex_ok) return false;
+    bool found = false;
+    md_mutex_lock(&isog_guess_mutex);
+    for (int i = 0; i < ISOG_GUESSES && !found; ++i) {
+        found = isog_guesses[i].most.bricks && memcmp(&isog_guesses[i].key, key, sizeof(*key)) == 0;
+        if (found) *out = isog_guesses[i].most;
+    }
+    md_mutex_unlock(&isog_guess_mutex);
+    if (!found) return false;
+    uint32_t* n = &out->bricks;
+    for (int i = 0; i < 4; ++i) n[i] = isog_guess == 2 ? n[i] / 2 + 1 : n[i] + n[i] / 4 + 256;
+    return true;
+}
+
+// The most there was, less a sixteenth of itself every time there is less
+static void isog_guess_put(const isog_guess_key_t* key, const isog_guess_t* made) {
+    if (!made->bricks || !isog_guess_mutex_ok) return;
+    md_mutex_lock(&isog_guess_mutex);
+    int at = 0;
+    while (at < ISOG_GUESSES && memcmp(&isog_guesses[at].key, key, sizeof(*key)) != 0) ++at;
+    if (at == ISOG_GUESSES) {
+        at = (int)(isog_guess_next++ % ISOG_GUESSES);
+        isog_guesses[at].key = *key;
+        isog_guesses[at].most = (isog_guess_t){0};
+    }
+    uint32_t* n = &isog_guesses[at].most.bricks;
+    const uint32_t* m = &made->bricks;
+    for (int i = 0; i < 4; ++i) n[i] = MD_MAX(m[i], n[i] - n[i] / 16);
+    md_mutex_unlock(&isog_guess_mutex);
+}
+
 enum {
     ISOG_J_OCTREE,          // issue the octree (an attempt) and the bricks' slots, then read their counts
     ISOG_J_OCTREE_READ,     // the brick and slot counts: retry with more room, or on
@@ -1816,6 +1875,9 @@ enum {
 #define ISOG_JOB_ALLOCS 64
 #define ISOG_JOB_FETCH  8
 #define ISOG_JOB_MARKS  128
+
+// The device memory a job keeps for all its attempts: the fields, the counters, the grid
+#define ISOG_JOB_OWN 3
 
 struct md_gto_iso_gpu_job_t {
     md_gpu_stream_t s;
@@ -1851,6 +1913,10 @@ struct md_gto_iso_gpu_job_t {
     uint32_t nslots, nkept, hcap;
     uint32_t pass, flood_rounds, flood_bricks, points_all, next;
     uint32_t nv, nsplit, cap_q;     // the vertices, those the split adds
+    // the counts guessed: these (and nb, nslots) are room for as many then, until the final counts are read
+    bool             guessable, guessed;
+    isog_guess_key_t key;
+    isog_guess_t     guess;
     uint32_t bk[128];
     // progress: markers recorded after chunks of the long launches, each the progress once it has passed
     md_gpu_sync_t mark_sync[ISOG_JOB_MARKS];
@@ -2138,7 +2204,8 @@ static void isog_job_step(md_gto_iso_gpu_job_t* j) {
                 isog_used(ko);
                 {   // in order: the offsets of what the nodes emit (their prefix sum), then the emission
                     isog_args_t e = o;
-                    e.count = 0xFFFFFFFFu;     // as many as count_in says; the sum to count_out
+                    e.count = cap;
+                    e.count_at = o.count_in;
                     MD_GPU_LAUNCH(s, isog_kernel(ISOG_K_SCAN), md_gpu_grid(1, 1, 1), e);
                     e.grid_div = 64;
                     MD_GPU_LAUNCH(s, isog_kernel(ISOG_K_GRID), md_gpu_grid(1, 1, 1), e);
@@ -2165,9 +2232,17 @@ static void isog_job_step(md_gto_iso_gpu_job_t* j) {
                 b.grid_div = 64;
                 MD_GPU_LAUNCH(s, isog_kernel(ISOG_K_GRID), md_gpu_grid(1, 1, 1), b);
                 md_gpu_launch_indirect(s, isog_kernel(ISOG_K_BSLOTS), a.grid_out, &b, sizeof(b));
-                b.count = 0xFFFFFFFFu;
+                b.count = cap;
+                b.count_at = b.count_in;
                 MD_GPU_LAUNCH(s, isog_kernel(ISOG_K_SCAN), md_gpu_grid(1, 1, 1), b);
                 isog_mark(s, "brick slots", 0, 0);
+            }
+            if (j->guessed) {
+                md_gpu_stream_flush(s);         // the GPU on it while the rest is recorded
+                j->nb = j->nslots = j->guess.bricks;
+                j->chunks = 1;
+                j->stage = ISOG_J_BRICKS;
+                break;
             }
             isog_jfetch_add(j, &j->nb, j->counts + sizeof(uint32_t) * (Lt + 1), sizeof(uint32_t));
             isog_jfetch_add(j, j->ctr, a.counters, sizeof(j->ctr));
@@ -2265,6 +2340,7 @@ static void isog_job_step(md_gto_iso_gpu_job_t* j) {
             }
             a.bricks = j->bricks;
             a.count = nb;
+            a.count_at = j->counts + sizeof(uint32_t) * (j->Lt + 1);
             a.brick_slot = j->bslot;
             uint32_t hcap = 64;
             while (hcap < 2 * nb) hcap <<= 1;
@@ -2467,11 +2543,11 @@ static void isog_job_step(md_gto_iso_gpu_job_t* j) {
             j->stage = ISOG_J_NETS_READ;
             if (nb == 0) break;
             a.mode = 0u;     // the bricks' counts into scan, for vertices in the order of the bricks
-            md_gpu_memset(s, a.counters, 0, sizeof(uint32_t) * 7);     // [7] (dform overflow) kept
             MD_GPU_LAUNCH(s, isog_kernel(ISOG_K_CELLS), isog_groups(nb), a);
             MD_GPU_LAUNCH(s, isog_kernel(ISOG_K_SCAN), md_gpu_grid(1, 1, 1), a);
             isog_used(ISOG_K_SCAN);
             isog_mark(s, "cells: count", nb, 0);
+            if (j->guessed) { j->nv = j->guess.vertices; break; }
             isog_jfetch_add(j, &j->nv, a.counters, sizeof(uint32_t));
             if (!isog_jfetch(j)) { isog_job_fail(j, "md_gto_iso_gpu_extract: out of device memory"); break; }
         } break;
@@ -2537,7 +2613,8 @@ static void isog_job_step(md_gto_iso_gpu_job_t* j) {
             j->bl = NULL;
             j->slot = NULL;
 
-            const uint32_t cap_v = nv + 1, cap_q = 3 * nv + 1;
+            // guessed: with room for the split edges' vertices after the cells'
+            const uint32_t cap_v = nv + 1 + (j->guessed ? j->guess.split : 0u), cap_q = j->guessed ? j->guess.quads : 3 * nv + 1;
             j->cap_q = cap_q;
             a.vpos     = isog_jalloc(j, sizeof(md_gpu_float4) * cap_v);
             a.vpos_out = isog_jalloc(j, sizeof(md_gpu_float4) * cap_v);
@@ -2552,15 +2629,15 @@ static void isog_job_step(md_gto_iso_gpu_job_t* j) {
             const uint32_t nparts = set->comp_kind ? set->num_fields - 1u : 0u;
             a.vsub = nparts ? isog_jalloc(j, sizeof(md_gpu_float4) * cap_v * nparts) : 0;
             a.comp_stride = cap_v;
+            a.split_nv = nv;
             if (!a.vpos || !a.vpos_out || !a.vnrm || !a.vval || !a.vinfo || !a.quads || !a.remap || !a.bucket || !a.vdone || (nparts && !a.vsub)) {
                 isog_job_fail(j, "md_gto_iso_gpu_extract: out of device memory or buffer overflow");
                 break;
             }
             if (nv > 0) {
                 md_gpu_memset(s, a.cell_vert, 0xFF, sizeof(uint32_t) * 128 * (size_t)nslots);
-                md_gpu_memset(s, a.counters, 0, sizeof(uint32_t) * 7);     // [7] (dform overflow) kept
                 a.mode = 1u;
-                a.cap = cap_v;
+                a.cap = nv;
                 MD_GPU_LAUNCH(s, isog_kernel(ISOG_K_CELLS), isog_groups(nb), a);
                 isog_mark(s, "cells: emit", nb, nv);
                 a.cap = cap_q;
@@ -2574,6 +2651,7 @@ static void isog_job_step(md_gto_iso_gpu_job_t* j) {
             if (nv > 0) {
                 isog_args_t v = a;
                 v.count = nv;
+                v.count_at = a.counters;
                 const md_gpu_grid_t g_vert = isog_items(nv);
                 const isog_vkernel_t vk = isog_vertex_kernel(set, a.dform != 0u, true);
                 if (!isog_have(vk.k)) {
@@ -2610,23 +2688,26 @@ static void isog_job_step(md_gto_iso_gpu_job_t* j) {
             if (nv == 0 || !(desc->split_tol > 0.0)) break;
 
             // ---- the edges the surface strays from, by the normals at their ends, and how many they are
-            const uint32_t ne = 6 * nv;
-            a.eslot = isog_jalloc(j, sizeof(uint32_t) * ((size_t)ne + 1));
-            a.eends = isog_jalloc(j, sizeof(uint32_t) * 2 * (size_t)ne);
+            a.eslot = isog_jalloc(j, sizeof(uint32_t) * ((size_t)nv + 1));
+            a.eends = isog_jalloc(j, sizeof(uint32_t) * 2 * 6 * (size_t)nv);
             if (!a.eslot || !a.eends) { isog_job_fail(j, "md_gto_iso_gpu_extract: out of device memory or buffer overflow"); break; }
             a.split_tol = (float)desc->split_tol;
-            a.split_nv = nv;
+            a.split_cap = j->guessed ? j->guess.split : 6 * nv;
             a.cap = cap_q;
-            md_gpu_memset(s, a.eslot, 0, sizeof(uint32_t) * (size_t)ne);
+            md_gpu_memset(s, a.eslot, 0, sizeof(uint32_t) * (size_t)nv);
             MD_GPU_LAUNCH(s, isog_kernel(ISOG_K_SEDGES), isog_items(cap_q), a);
             isog_args_t e = a;
             e.scan = a.eslot;
-            e.count = ne;
+            e.count = nv;
+            e.count_at = a.counters;
+            e.count_out = a.counters + sizeof(uint32_t) * 11;
+            e.mode = 64u;
             MD_GPU_LAUNCH(s, isog_kernel(ISOG_K_SCAN), md_gpu_grid(1, 1, 1), e);
-            isog_mark(s, "split: edges, scan", cap_q, ne);
-            isog_jfetch_add(j, &j->nsplit, a.eslot + sizeof(uint32_t) * (size_t)ne, sizeof(uint32_t));
-            if (!isog_jfetch(j)) { isog_job_fail(j, "md_gto_iso_gpu_extract: out of host-readable memory"); break; }
+            isog_mark(s, "split: edges, scan", cap_q, nv);
             j->stage = ISOG_J_SPLIT_READ;
+            if (j->guessed) { j->nsplit = j->guess.split; break; }
+            isog_jfetch_add(j, &j->nsplit, a.counters + sizeof(uint32_t) * 11, sizeof(uint32_t));
+            if (!isog_jfetch(j)) { isog_job_fail(j, "md_gto_iso_gpu_extract: out of host-readable memory"); break; }
         } break;
 
         case ISOG_J_SPLIT_READ: {
@@ -2638,17 +2719,18 @@ static void isog_job_step(md_gto_iso_gpu_job_t* j) {
                 // the vertices' arrays with room for the new ones after them
                 md_gpu_addr_t* grow[3] = { &a.vpos, &a.vnrm, &a.vinfo };
                 bool ok = true;
-                for (int k = 0; k < 3; ++k) {
+                for (int k = 0; k < 3 && !j->guessed; ++k) {
                     const md_gpu_addr_t old = *grow[k];
                     *grow[k] = isog_jalloc(j, sizeof(md_gpu_float4) * ((size_t)nv + nn));
                     if (*grow[k]) md_gpu_copy(s, *grow[k], old, sizeof(md_gpu_float4) * (size_t)nv);
                     else ok = false;
                 }
-                a.remap = isog_jalloc(j, sizeof(uint32_t) * ((size_t)nv + nn));
+                if (!j->guessed) a.remap = isog_jalloc(j, sizeof(uint32_t) * ((size_t)nv + nn));
                 // the new ones alone, projected as the others were
                 const uint32_t nparts = set->comp_kind ? set->num_fields - 1u : 0u;
                 isog_args_t v = a;
                 v.count = nn;
+                v.count_at = a.counters + sizeof(uint32_t) * 11;
                 v.vpos  = a.vpos  + sizeof(md_gpu_float4) * (size_t)nv;
                 v.vnrm  = a.vnrm  + sizeof(md_gpu_float4) * (size_t)nv;
                 v.vinfo = a.vinfo + sizeof(md_gpu_uint4) * (size_t)nv;
@@ -2660,7 +2742,9 @@ static void isog_job_step(md_gto_iso_gpu_job_t* j) {
                     isog_job_fail(j, "md_gto_iso_gpu_extract: out of device memory or buffer overflow");
                     break;
                 }
-                MD_GPU_LAUNCH(s, isog_kernel(ISOG_K_SVERTS), isog_items(6 * nv), a);
+                a.count = nv;
+                a.count_at = a.counters;
+                MD_GPU_LAUNCH(s, isog_kernel(ISOG_K_SVERTS), isog_items(nv), a);
                 isog_mark(s, "split: vertices", nn, 0);
                 isog_jproject(j, v, 0.9f, 0.94f);
                 j->nv = nv + nn;
@@ -2699,6 +2783,7 @@ static void isog_job_step(md_gto_iso_gpu_job_t* j) {
             // vertices (a closed surface has about twice as many; more are read after)
             isog_jfetch_add(j, j->bk, a.bucket, sizeof(j->bk));
             isog_jfetch_add(j, j->ctr, a.counters, sizeof(j->ctr));
+            isog_jfetch_add(j, &j->nb, j->counts + sizeof(uint32_t) * (j->Lt + 1), sizeof(uint32_t));
             j->idx_copied = 0;
             if (desc->read_back) {
                 const uint32_t qc = isog_readback_short ? 0u : cap_q < 2 * nv + 64 ? cap_q : 2 * nv + 64;
@@ -2710,13 +2795,34 @@ static void isog_job_step(md_gto_iso_gpu_job_t* j) {
             if (!isog_jfetch(j)) { isog_job_fail(j, "md_gto_iso_gpu_extract: out of host-readable memory"); break; }
             if (desc->read_back) {
                 j->fetch_keep = true;
-                for (int k = 0; k < 3; ++k) j->mesh_off[k] = j->fetch_off[2 + k];
+                for (int k = 0; k < 3; ++k) j->mesh_off[k] = j->fetch_off[3 + k];
             }
             j->stage = ISOG_J_FINAL_READ;
         } break;
 
         case ISOG_J_FINAL_READ: {
             const uint32_t* bk = j->bk;
+            const isog_guess_t made = { j->nb, j->ctr[0], j->ctr[1], j->ctr[11] };
+            if (j->guessed) {
+                const isog_guess_t* g = &j->guess;
+                if (j->ctr[3] || made.bricks > g->bricks || made.vertices > g->vertices || made.quads > g->quads || made.split > g->split) {
+                    // more than there was room for: all of it again, waiting for the counts
+                    if (j->kept.gpu) { md_gpu_free(s, j->kept.gpu); j->kept = (md_gpu_mem_t){0}; }
+                    md_gpu_free(s, out->position);
+                    md_gpu_free(s, out->normal);
+                    md_gpu_free(s, out->index);
+                    out->position = out->normal = out->index = 0;
+                    while (j->num_alloc > ISOG_JOB_OWN) md_gpu_free(s, j->alloc[--j->num_alloc]);
+                    a.split_cap = 0;
+                    j->guessed = false;
+                    j->stage = ISOG_J_OCTREE;
+                    break;
+                }
+                j->nv = made.vertices + made.split;
+                out->num_bricks = j->ctr[8];
+                out->num_corner_slots = j->ctr[4];
+            }
+            if (j->guessable && j->chunks == 1) isog_guess_put(&j->key, &made);
             const uint32_t nv = j->nv;
             isog_jprog(j, 0.95f);
             if (j->kept.gpu) {      // the mesh's host copy: the mesh's from here (freed with it)
@@ -2874,7 +2980,13 @@ md_gto_iso_gpu_job_t* md_gto_iso_gpu_job_begin(md_gpu_stream_t s, const md_gto_i
     }
     // count_in valid wherever a kernel may read it (llvmpipe loads both sides of a select)
     a->count_in = a->counters;
+    a->count_at = a->counters;
     j->root_mask = root_mask;
+    j->guessable = isog_model_kernel(set) >= 0 && !j->flood && !j->cdform && isog_chunks <= 1 && !isog_prof && !isog_debug && !desc->time_stages;
+    if (j->guessable) {
+        j->key = (isog_guess_key_t){ set->num_shells, set->num_ao, root_mask, fields[0].iso, (float)h, (float)desc->split_tol };
+        j->guessed = isog_guess_get(&j->key, &j->guess);
+    }
     j->cap = 1u << 18;
     j->stage = ISOG_J_OCTREE;
     isog_job_step(j);        // the GPU starts at once

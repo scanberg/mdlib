@@ -78,14 +78,14 @@ struct IsoArgs {
     uint      hash_mask;
     uint      mode;           // iso_cells: 0 count, 1 emit. iso_newton: 0 step, 1 normals only. iso_points,
                               // iso_corners_fill: flags (see there)
-    uint      count;          // host-known item count (vertices, quads)
+    uint      count;          // the items launched over (bricks, vertices, quads): how many there are, or room for
     uint      grid_mul;       // iso_grid: groups (or threads) per counted item
     uint      grid_div;       // iso_grid: items per group
     float     step_max;       // Newton step clamp
     float     lambda;         // relaxation step
     float     tol;            // Newton: converged below this distance
     uint      canon;          // every field's terms in the canonical form: wts (the register-form epilogues)
-    uint      _pad0;
+    uint      split_cap;      // the room for the vertices of split edges; 0: nothing is split
     uint      dform;          // the density fields as phi^T D phi: dmat, fdmat (corners from the list, vertices)
     uint      num_dmat;
     IsoShell* shells;
@@ -114,7 +114,8 @@ struct IsoArgs {
     uint4*    vinfo;          // brick, cell, field, sheet
     uint4*    quads;
     uint*     counters;       // 0 vertices, 1 quads, 2 open edges, 3 overflow, 4 corner slots, 5 corner points evaluated,
-                              // 6 flood: bricks of the next round, 7 dform list overflow, 8 bricks with a sheet bit
+                              // 6 flood: bricks of the next round, 7 dform list overflow, 8 bricks with a sheet bit,
+                              // 9, 10 the dform list's, 11 vertices of split edges
     uint*     bucket;         // [0, 32) vertex counts, [32, 64) triangle counts, [64, 96) vertex offsets,
                               // [96, 128) triangle offsets, [128, 160) vertex cursors, [160, 192) triangle cursors
     uint*     remap;          // old vertex -> bucketed vertex
@@ -137,8 +138,7 @@ struct IsoArgs {
     // (dm_tao, dm_map, tiles of 16 per edge, dm_nt per edge), without the AO normalizations (dform_at applies them)
     uint      dm_fmt;         // dform: the index's format (gto_dmat_common.slang)
     uint      dm_nt;
-    uint      _pad7;
-    uint      _pad2;
+    uint*     count_at;       // how many of the count items there are, where the device counts them (item_count)
     uint*     dm_tao;         // per AO: its tiled index
     uint*     dm_map;         // the tile pairs' pool entries, I <= J (gto_dmat_entry, dm_fmt)
     float*    dm_rows;        // iso_dmat_rows: per matrix and AO, sum over nu of |D_mu nu|
@@ -158,12 +158,15 @@ struct IsoArgs {
     uint      comp_stride;
     uint      vfield;         // the vertex evaluators: 0 each vertex's own field (vinfo.z), else field vfield - 1 for all
     float     split_tol;      // an edge is split where the surface lies further than this from its middle
-    uint      split_nv;       // the vertices before splitting, six edge slots each (edge_slot); 0: nothing is split
-    uint*     eslot;          // per edge slot: whether it is split, then (iso_scan) how many before it are
-    uint2*    eends;          // and the vertices of one that is
+    uint      split_nv;       // the room for the vertices before splitting, six edge slots each (quad_slots); those of split edges follow
+    uint*     eslot;          // per vertex: which of its edge slots are split (6 bits), then (iso_scan) above them how many before its are
+    uint2*    eends;          // per edge slot that is split: its vertices
     float4*   shell_box;      // per SHELL_BLOCK shells: a box which holds their balls (c), its least and greatest corner
 };
 MD_SHADER_ARGS(IsoArgs);
+
+// How many of the items a launch is over there are: the host may only know room for them
+uint item_count() { IsoArgs a = MD_ARGS; return min(a.count_at[0], a.count); }
 
 // Matrix u's tiles (a table of addresses: the matrices are where their owners keep them, isog_dmat_tiles)
 float* dmat_of(uint u) { return (float*)(MD_ARGS_PTR->dmat_at[u]); }
@@ -828,7 +831,7 @@ uint hash_u32(uint x) {
 void iso_hash(uint3 tid : SV_DispatchThreadID) {
     IsoArgs a = MD_ARGS;
     uint b = item_1d(tid);
-    if (b >= a.count || a.bricks[b].w == 0u) return;      // a rejected sibling
+    if (b >= item_count() || a.bricks[b].w == 0u) return; // a rejected sibling
     uint key = brick_key(a.bricks[b].xyz);
     uint slot = hash_u32(key) & a.hash_mask;
     for (uint probe = 0u; probe <= a.hash_mask; ++probe) {
@@ -1092,7 +1095,7 @@ bool k_shell_d(uint li, float3 p, out float3 d, out float R, out float R1, out u
 void iso_corners_fill(uint3 gid : SV_GroupID, uint tid : SV_GroupIndex) {
     IsoArgs a = MD_ARGS;
     uint b = node_index(gid);
-    if (b >= a.count || tid >= 125u) return;
+    if (b >= item_count() || tid >= 125u) return;
     // flood (mode bit 8): only the round's bricks, from neighbours evaluated by then; coarse (bit 16): the
     // brick corners only
     uint upto = 0u;
@@ -1305,7 +1308,7 @@ void iso_flood_finish(uint3 tid3 : SV_DispatchThreadID) {
 void iso_points(uint3 gid : SV_GroupID, uint tid : SV_GroupIndex) {
     IsoArgs a = MD_ARGS;
     uint b = node_index(gid);
-    if (b >= a.count) return;                              // uniform per group
+    if (b >= item_count()) return;                         // uniform per group
     uint4 brick = a.bricks[b];
     bool mine = tid < 125u && brick.w != 0u;
     // flood (mode bit 8): the round's bricks, sharing with neighbours evaluated by then; coarse (bit 16):
@@ -1333,7 +1336,8 @@ void iso_points(uint3 gid : SV_GroupID, uint tid : SV_GroupIndex) {
 
 // ------------------------------------------------------------------------------------------
 // Exclusive prefix sum over scan[0, count) in place, the total in scan[count]: one group of
-// SC_GROUP threads, SC_PER consecutive entries each per pass
+// SC_GROUP threads, SC_PER consecutive entries each per pass. mode bit 64: the entries are masks of 6
+// bits, the sum that of their bits, and goes above them (eslot). The total also to count_out, if given
 // ------------------------------------------------------------------------------------------
 
 #define SC_GROUP 512
@@ -1343,9 +1347,8 @@ void iso_points(uint3 gid : SV_GroupID, uint tid : SV_GroupIndex) {
 [numthreads(SC_GROUP, 1, 1)]
 void iso_scan(uint3 gid : SV_GroupID, uint tid : SV_GroupIndex) {
     IsoArgs a = MD_ARGS;
-    // count ~0: as many as the device says (count_in, at most cap), the sum also to count_out
-    uint n = a.count;
-    if (n == 0xFFFFFFFFu) n = min(a.count_in[0], a.cap);
+    uint n = item_count();
+    bool masks = (a.mode & 64u) != 0u;
     uint run = 0u;
     for (uint base = 0u; base < n; base += uint(SC_GROUP * SC_PER)) {
         uint i0 = base + tid * uint(SC_PER);
@@ -1353,20 +1356,20 @@ void iso_scan(uint3 gid : SV_GroupID, uint tid : SV_GroupIndex) {
         uint sum = 0u;
         [ForceUnroll] for (int k = 0; k < SC_PER; ++k) {
             v[k] = i0 + uint(k) < n ? a.scan[i0 + uint(k)] : 0u;
-            sum += v[k];
+            sum += masks ? countbits(v[k]) : v[k];
         }
         uint tot;
         uint pre = iso_group_prefix_sum(sum, tid, uint(SC_GROUP), tot);   // barriers inside: earlier reads done
         uint at = run + pre;
         [ForceUnroll] for (int k = 0; k < SC_PER; ++k) {
-            if (i0 + uint(k) < n) a.scan[i0 + uint(k)] = at;
-            at += v[k];
+            if (i0 + uint(k) < n) a.scan[i0 + uint(k)] = masks ? at << 6 | v[k] : at;
+            at += masks ? countbits(v[k]) : v[k];
         }
         run += tot;
     }
     if (tid == 0u) {
         a.scan[n] = run;
-        if (a.count == 0xFFFFFFFFu) a.count_out[0] = run;
+        if (a.count_out != nullptr) a.count_out[0] = run;
     }
 }
 
@@ -3492,9 +3495,10 @@ groupshared uint ep_any;
 void iso_project_list_f1(uint3 gid : SV_GroupID, uint tid : SV_GroupIndex) {
     IsoArgs a = MD_ARGS;
     uint v0 = node_index(gid) * uint(EL_GROUP);
-    if (v0 >= a.count) return;                             // uniform per group
-    bool active = v0 + tid < a.count;
-    uint vi = min(v0 + tid, a.count - 1u);
+    uint count = item_count();
+    if (v0 >= count) return;                               // uniform per group
+    bool active = v0 + tid < count;
+    uint vi = min(v0 + tid, count - 1u);
     float4 pv = a.vpos[vi];
     float3 p = pv.xyz;
     float sg = pv.w;
@@ -3848,7 +3852,7 @@ groupshared uint c_base;
 void iso_cells(uint3 gid : SV_GroupID, uint tid : SV_GroupIndex) {
     IsoArgs a = MD_ARGS;
     uint b = node_index(gid);
-    if (b >= a.count) return;
+    if (b >= item_count()) return;
     uint4 brick = a.bricks[b];
     uint cell = tid;
     int3 lc = int3(cell & 3u, (cell >> 2) & 3u, cell >> 4);
@@ -3943,7 +3947,7 @@ void iso_cells(uint3 gid : SV_GroupID, uint tid : SV_GroupIndex) {
 void iso_quads(uint3 gid : SV_GroupID, uint tid : SV_GroupIndex) {
     IsoArgs a = MD_ARGS;
     uint b = node_index(gid);
-    if (b >= a.count) return;
+    if (b >= item_count()) return;
     uint4 brick = a.bricks[b];
     uint cell = tid;
     int3 lc = int3(cell & 3u, (cell >> 2) & 3u, cell >> 4);
@@ -4028,8 +4032,8 @@ void iso_newton(uint3 tid : SV_DispatchThreadID) {
 [numthreads(64, 1, 1)]
 void iso_relax(uint3 tid : SV_DispatchThreadID) {
     IsoArgs a = MD_ARGS;
-    uint v = item_1d(tid);
-    if (v >= a.count) return;
+    uint v = item_1d(tid), count = item_count();
+    if (v >= count) return;
     uint4 vi = a.vinfo[v];
     uint b = vi.x, f = vi.z, s = vi.w;
     uint4 brick = a.bricks[b];
@@ -4056,8 +4060,8 @@ void iso_relax(uint3 tid : SV_DispatchThreadID) {
                      ((f11 > 0.0) != (f10 > 0.0)) || ((f11 > 0.0) != (f01 > 0.0));
         if (!cross) continue;
         uint vn = cell_vertex(gc + o * (side * 2 - 1), f, s);
-        float3 pn = a.vpos[min(vn, a.count - 1u)].xyz;      // clamped: see cell_vertex
-        if (vn == INVALID || vn >= a.count) continue;
+        float3 pn = a.vpos[min(vn, count - 1u)].xyz;        // clamped: see cell_vertex
+        if (vn == INVALID || vn >= count) continue;
         acc += pn;
         cnt += 1.0;
     }
@@ -4110,8 +4114,8 @@ void quad_slots(uint4 q, out uint e[5]) {
 void split_test(uint e, uint p, uint q) {
     IsoArgs a = MD_ARGS;
     if (!(abs(edge_sag(p, q)) > a.split_tol) || dot(a.vnrm[p].xyz, a.vnrm[q].xyz) < -0.5) return;
-    a.eslot[e] = 1u;                            // the same from every quad of the edge
-    a.eends[e] = uint2(min(p, q), max(p, q));
+    InterlockedOr(a.eslot[e / 6u], 1u << (e % 6u));
+    a.eends[e] = uint2(min(p, q), max(p, q));   // the same from every quad of the edge
 }
 
 // Per quad: turned so that xz is the diagonal the surface strays least from, then its edges tested
@@ -4132,38 +4136,49 @@ void iso_split_edges(uint3 tid : SV_DispatchThreadID) {
     split_test(e[4], q.x, q.z);
 }
 
-// The new vertex of an edge slot, INVALID where it is not split
+// The new vertex of an edge slot, INVALID where it is not split (or there is no room: the mesh is then made again)
 uint split_vertex(uint e) {
     IsoArgs a = MD_ARGS;
-    uint n = a.eslot[e];
-    return a.eslot[e + 1u] > n ? a.split_nv + n : INVALID;
+    uint s = a.eslot[e / 6u], bit = 1u << (e % 6u);
+    uint n = (s >> 6) + countbits(s & (bit - 1u));
+    return (s & bit) != 0u && n < a.split_cap ? a.split_nv + n : INVALID;
 }
 
-// Per edge slot: the new vertex, where a circle through the edge's ends has its middle. Its normal comes with its projection
+// Per vertex: the new ones of its edge slots, each where a circle through the edge's ends has its middle. Their normals come
+// with their projection
 [shader("compute")]
 [numthreads(64, 1, 1)]
 void iso_split_vertices(uint3 tid : SV_DispatchThreadID) {
     IsoArgs a = MD_ARGS;
-    uint e = item_1d(tid);
-    if (e >= 6u * a.split_nv) return;
-    uint v = split_vertex(e);
-    if (v == INVALID) return;
-    uint p = a.eends[e].x, q = a.eends[e].y;
-    float3 n = normalize(a.vnrm[p].xyz + a.vnrm[q].xyz);
-    a.vpos[v] = float4(0.5 * (a.vpos[p].xyz + a.vpos[q].xyz) + edge_sag(p, q) * n, a.vpos[p].w);
-    a.vinfo[v] = a.vinfo[p];
+    uint o = item_1d(tid);
+    if (o >= item_count()) return;
+    for (uint bits = a.eslot[o] & 63u; bits != 0u; bits &= bits - 1u) {
+        uint slot = 6u * o + firstbitlow(bits), v = split_vertex(slot);
+        if (v == INVALID) return;
+        uint2 e = a.eends[slot];
+        uint p = e.x, q = e.y;
+        float3 n = normalize(a.vnrm[p].xyz + a.vnrm[q].xyz);
+        a.vpos[v] = float4(0.5 * (a.vpos[p].xyz + a.vpos[q].xyz) + edge_sag(p, q) * n, a.vpos[p].w);
+        a.vinfo[v] = a.vinfo[p];
+    }
 }
 
 // ------------------------------------------------------------------------------------------
 // Output: vertices and triangles regrouped per (field, sheet) bucket
 // ------------------------------------------------------------------------------------------
 
+// Vertex v is one: the cells' come first, those of split edges from split_nv on
+bool vertex_is(uint v) {
+    IsoArgs a = MD_ARGS;
+    return v < min(a.counters[0], a.split_nv) || (v >= a.split_nv && v - a.split_nv < min(a.counters[11], a.split_cap));
+}
+
 uint vertex_bucket(uint v) { uint4 vi = MD_ARGS.vinfo[v]; return vi.z * 2u + vi.w; }
 
 // The new vertices of quad q's edges (quad_slots' order), all INVALID where nothing is split; returns its triangles
 uint quad_split(uint4 q, out uint m[5]) {
     [ForceUnroll] for (int k = 0; k < 5; ++k) m[k] = INVALID;
-    if (MD_ARGS.split_nv == 0u) return 2u;
+    if (MD_ARGS.split_cap == 0u) return 2u;
     uint e[5];
     quad_slots(q, e);
     uint n = 2u;
@@ -4179,7 +4194,7 @@ uint quad_split(uint4 q, out uint m[5]) {
 void iso_bucket_count(uint3 tid : SV_DispatchThreadID) {
     IsoArgs a = MD_ARGS;
     uint i = item_1d(tid);
-    if (i < a.count) InterlockedAdd(a.bucket[vertex_bucket(i)], 1u);
+    if (vertex_is(i)) InterlockedAdd(a.bucket[vertex_bucket(i)], 1u);
     if (i >= min(a.counters[1], a.cap)) return;      // the quads made (cap: their room)
     uint4 q = a.quads[i];
     uint m[5];
@@ -4202,7 +4217,7 @@ void iso_bucket_scan(uint3 tid : SV_DispatchThreadID) {
 void iso_bucket_vertices(uint3 tid : SV_DispatchThreadID) {
     IsoArgs a = MD_ARGS;
     uint v = item_1d(tid);
-    if (v >= a.count) return;
+    if (!vertex_is(v)) return;
     uint nv;
     InterlockedAdd(a.bucket[128u + vertex_bucket(v)], 1u, nv);
     a.remap[v] = nv;
@@ -4255,7 +4270,7 @@ void iso_bucket_triangles(uint3 tid : SV_DispatchThreadID) {
     uint i = item_1d(tid);
     if (i >= min(a.counters[1], a.cap)) return;
     uint4 q = a.quads[i];
-    if (a.split_nv == 0u && edge_length2(q.y, q.w) < edge_length2(q.x, q.z)) q = q.yzwx;
+    if (a.split_cap == 0u && edge_length2(q.y, q.w) < edge_length2(q.x, q.z)) q = q.yzwx;
     uint m[5], t;
     uint n = quad_split(q, m);
     InterlockedAdd(a.bucket[160u + vertex_bucket(q.x)], n, t);
