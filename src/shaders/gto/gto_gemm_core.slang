@@ -54,13 +54,14 @@
 //
 // r5: the template (r4: the same loop with the tile and the threads as each file's macros, one shape per source).
 // r6: the chunks' memory a kernel's choice (GC_MEM, GC_MEM4). r7: GC_MEM4's float4 reads indexed in float4s. r8: st4c.
+// r10: gemm_core_tri's padding in front (k_first).
 // r9: a strided column map and |A| column slots (GC_MEM_MAP), full chunks unrolled (IGemmStager.kFull): the topology's GEMM.
 
 #ifndef GTO_GEMM_CORE_SLANG
 #define GTO_GEMM_CORE_SLANG
 
 // For measurements: bumped with every change to the core's loop
-#define GTO_GEMM_CORE_REVISION 9
+#define GTO_GEMM_CORE_REVISION 10
 
 #define GK     16               // k per chunk
 #define GC_END 0xFFFFFFFFu      // IGemmStager.stage: no more chunks
@@ -288,17 +289,18 @@ void gemm_core_staged<let CP : int, let CM : int, let CTX : int, let CTY : int, 
 
 [ForceInline]
 void gemm_core_tri<let CP : int, let CM : int, let CTX : int, let CTY : int, Mem : IGcMem, S : IGemmStager, E : IGemmTriEpilogue>(
-        inout S st, inout E epi, uint ncols, uint tid, uint tx, uint ty) {
+        inout S st, inout E epi, uint ncols, uint k_first, uint tid, uint tx, uint ty) {
     static const int R = CP / CTY;
     static const int M = CM / CTX;
-    // (M == GK: a thread's columns are one chunk of k; every chunk GK rows, zero past the end)
+    // (M == GK: a thread's columns are one chunk of k; every chunk GK rows, zero past the end). k and the columns before
+    // k_first (a multiple of GK) are padding: nothing is staged for them
     for (uint m0 = 0u; m0 < ncols; m0 += uint(CM)) {
         float X[R][M];
         [ForceUnroll] for (int i = 0; i < R; ++i)
             [ForceUnroll] for (int j = 0; j < M; ++j) X[i][j] = 0.0f;
         const uint c0 = m0 + tx * uint(M);                 // the thread's first column
         st.begin(m0, tid);
-        for (uint k0 = 0u;; k0 += uint(GK)) {
+        for (uint k0 = k_first;; k0 += uint(GK)) {
             GroupMemoryBarrierWithGroupSync();             // the previous chunk consumed
             const uint kn = st.stage(m0, tid);             // uniform
             if (kn == GC_END) break;

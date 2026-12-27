@@ -1004,8 +1004,6 @@ static md_gpu_kernel_t gto_k_density_gemm_phi_grad = NULL;
 static md_gpu_kernel_t gto_k_density_gemm_dgather  = NULL;
 static md_gpu_kernel_t gto_k_orbital[GTO_SHAPE_COUNT] = {0};         // [shape], 4 voxels per thread
 static md_gpu_kernel_t gto_k_orbital_normals          = NULL;        // with the normals, 2 voxels per thread, 8x8x8
-static md_gpu_kernel_t gto_k_orbital_old[GTO_SHAPE_COUNT] = {0};     // MD_GTO_ORBITAL=old: the kernels before them
-static md_gpu_kernel_t gto_k_orbital_old_grad         = NULL;
 static md_gpu_kernel_t gto_k_dmat_tiles_core  = NULL;  // md_gto_gpu_dmat_build, on the GEMM core
 static md_gpu_kernel_t gto_k_gradient_pack    = NULL;  // md_gto_gpu_gradient_pack
 // The GEMM passes on the GEMM core (gto_gemm_core.slang): the density's, ELF's and LOL's with their finish
@@ -1043,12 +1041,8 @@ void md_gto_gpu_shutdown(void) {
     destroy_kernel(&gto_k_density_gemm_phi);
     destroy_kernel(&gto_k_density_gemm_phi_grad);
     destroy_kernel(&gto_k_density_gemm_dgather);
-    for (int sh = 0; sh < GTO_SHAPE_COUNT; ++sh) {
-        destroy_kernel(&gto_k_orbital[sh]);
-        destroy_kernel(&gto_k_orbital_old[sh]);
-    }
+    for (int sh = 0; sh < GTO_SHAPE_COUNT; ++sh) destroy_kernel(&gto_k_orbital[sh]);
     destroy_kernel(&gto_k_orbital_normals);
-    destroy_kernel(&gto_k_orbital_old_grad);
     for (int i = 0; i < 2; ++i) {
         destroy_kernel(&gto_k_density_core[i]);
         destroy_kernel(&gto_k_loc_core[i]);
@@ -2741,8 +2735,6 @@ static void gto_orbital_layer_work(uint64_t* work, const uint32_t dim[3], const 
     }
 }
 
-static bool gto_orbital_launch_old(md_gpu_stream_t stream, const md_gto_gpu_orbital_desc_t* desc, md_gpu_storage_tex_t out);
-
 bool md_gto_gpu_orbital_launch(md_gpu_stream_t stream, const md_gto_gpu_orbital_desc_t* desc) {
     if (!stream || !desc || !desc->basis || !desc->atom_xyz || !desc->coeff || !desc->out_tex || !desc->grid) {
         MD_LOG_ERROR("md_gto_gpu_orbital_launch: invalid input");
@@ -2758,8 +2750,6 @@ bool md_gto_gpu_orbital_launch(md_gpu_stream_t stream, const md_gto_gpu_orbital_
         MD_LOG_ERROR("md_gto_gpu_orbital_launch: out_tex and out_normals need MD_GPU_TEX_STORAGE usage");
         return false;
     }
-    const char* env = md_os_env_get("MD_GTO_ORBITAL");
-    if (env && strcmp(env, "old") == 0) return gto_orbital_launch_old(stream, desc, out);
 
     // One layer: blocks of its shape; its normals (which nothing asks for) by the 8x8x8 kernel
     const int sh = desc->out_normals ? GTO_SHAPE_3D : gto_shape_of_dim((uint32_t)desc->grid->dim[2]);
@@ -2813,85 +2803,6 @@ bool md_gto_gpu_orbital_launch(md_gpu_stream_t stream, const md_gto_gpu_orbital_
     }
     md_gpu_temp_end(scope);
     md_temp_end(temp);
-    return ok;
-}
-
-/* MD_GTO_ORBITAL=old: the evaluation before eval_gto_orbital.slang, to measure against. Its gradient is written in float
-   (16 bytes a voxel) and packed by a pass of its own. Mirrors RootArgs in eval_gto_mo_shell.slang. */
-typedef struct {
-    md_gpu_float4x4 world_to_model;
-    md_gpu_float4x4 index_to_world;
-    md_gpu_float4   step;
-    md_gpu_uint4    grid_dim;
-    uint32_t        num_shells;
-    uint32_t        num_aos;
-    uint32_t        num_mos;
-    uint32_t        mode;
-    uint32_t        operation;
-    uint32_t        has_weights;
-    uint32_t        coeff_screening;
-    uint32_t        _pad0;
-    md_gpu_addr_t   shell_atom_idx;
-    md_gpu_addr_t   shell_r;
-    md_gpu_addr_t   shell_info;
-    md_gpu_addr_t   shell_prim;
-    md_gpu_addr_t   atom_xyz;
-    md_gpu_addr_t   coeffs;
-    md_gpu_addr_t   weights;
-    md_gpu_storage_tex_t out_tex;
-    md_gpu_storage_tex_t out_grad;  // the _grad kernels: the gradient
-} gto_mo_shell_args_t;
-
-static bool gto_orbital_launch_old(md_gpu_stream_t stream, const md_gto_gpu_orbital_desc_t* desc, md_gpu_storage_tex_t out) {
-    const md_gto_basis_layout_t* L = &desc->basis->layout;
-    const md_gpu_addr_t base = desc->basis->buffer;
-    const int sh = desc->out_normals ? GTO_SHAPE_3D : gto_shape_of_dim((uint32_t)desc->grid->dim[2]);
-    md_gpu_kernel_t* slot = desc->out_normals ? &gto_k_orbital_old_grad : &gto_k_orbital_old[sh];
-    if (!*slot) ensure_kernel(gto_gpu_device, slot, desc->out_normals ? md_shader_eval_gto_mo_shell_v2_m1_grad_main_kernel()
-                                                  : sh == GTO_SHAPE_2D ? md_shader_eval_gto_mo_shell_v4_m1_2d_main_kernel()
-                                                                       : md_shader_eval_gto_mo_shell_v4_m1_main_kernel());
-    if (!*slot) return false;
-
-    md_gpu_texture_t grad = NULL;
-    if (desc->out_normals) {
-        grad = md_gpu_texture_create(stream, &(md_gpu_texture_desc_t){
-            .type = MD_GPU_TEX_3D, .format = MD_GPU_FORMAT_RGBA32_FLOAT, .usage = MD_GPU_TEX_STORAGE,
-            .width = (uint32_t)desc->grid->dim[0], .height = (uint32_t)desc->grid->dim[1], .depth_or_layers = (uint32_t)desc->grid->dim[2],
-            .label = "Orbital gradient (old)",
-        });
-        if (!grad) return false;
-    }
-    md_temp_scope_t temp  = md_temp_begin();
-    md_gpu_temp_t   scope = md_gpu_temp_begin(stream);
-    float* xyzw = md_temp_alloc_array(temp, float, 4 * (size_t)L->num_atoms);
-    float* c    = md_temp_alloc_array(temp, float, L->num_cgtos);
-    md_gto_gpu_atom_pack(xyzw, desc->atom_xyz, desc->atom_xyz_stride, L->num_atoms);
-    for (uint32_t i = 0; i < L->num_cgtos; ++i) c[i] = (float)desc->coeff[i];
-
-    gto_mo_shell_args_t a = {0};
-    gto_fill_common_args(&a.world_to_model, &a.index_to_world, &a.step, &a.grid_dim, desc->grid, desc->sample_offset);
-    a.num_shells      = L->num_shells;
-    a.num_aos         = L->num_cgtos;
-    a.num_mos         = 1;
-    a.operation       = MD_GTO_OP_SET | (desc->magnitude ? MD_GTO_OP_ABS : 0);
-    a.coeff_screening = 1;
-    a.shell_atom_idx  = base + L->off_shell_atom_idx;
-    a.shell_r         = base + L->off_shell_r;
-    a.shell_info      = base + L->off_shell_info;
-    a.shell_prim      = base + L->off_shell_prim;
-    a.atom_xyz        = md_gpu_temp_upload(scope, xyzw, sizeof(float) * 4 * L->num_atoms);
-    a.coeffs          = md_gpu_temp_upload(scope, c, sizeof(float) * L->num_cgtos);
-    a.out_tex         = out;
-    if (grad) a.out_grad = md_gpu_texture_storage(grad, 0);
-    const bool ok = a.atom_xyz && a.coeffs;
-    if (ok) {
-        const uint32_t* blk = gto_block_shape[sh];
-        md_gpu_launch(stream, *slot, md_gpu_grid(MD_DIV_UP(a.grid_dim.x, blk[0]), MD_DIV_UP(a.grid_dim.y, blk[1]), MD_DIV_UP(a.grid_dim.z, blk[2])), &a, sizeof(a));
-        if (grad) md_gto_gpu_gradient_pack(stream, grad, desc->out_normals, desc->grid);
-    }
-    md_gpu_temp_end(scope);
-    md_temp_end(temp);
-    if (grad) md_gpu_texture_destroy(grad);
     return ok;
 }
 

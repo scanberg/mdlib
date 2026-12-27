@@ -32,7 +32,8 @@ static int compare_u32(const void* a, const void* b) {
 
 // The root of a union-find forest over the atoms, with path halving
 static uint32_t uf_root(uint32_t* parent, uint32_t i) {
-    while (parent[i] != i) { parent[i] = parent[parent[i]]; i = parent[i]; }
+    // parent[i] read once a turn: with while (parent[i] != i), MSVC 19.52 indexes by both atoms of a pair loaded as 64 bits
+    for (uint32_t p = parent[i]; p != i; p = parent[i]) { parent[i] = parent[p]; i = parent[i]; }
     return i;
 }
 

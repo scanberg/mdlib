@@ -620,9 +620,7 @@ typedef struct md_gto_gpu_orbital_desc_t {
 } md_gto_gpu_orbital_desc_t;
 
 // The revision of the orbitals' evaluation, for measurements: bumped with every change to eval_gto_orbital.slang or to
-// how it is launched. MD_GTO_ORBITAL=old in the environment (read at every launch) takes the kernel before it instead,
-// to compare in one build (eval_gto_mo_shell.slang: every shell tested in every block, its angular part by component):
-// to go once the new one is measured.
+// how it is launched
 #define MD_GTO_GPU_ORBITAL_REVISION "orbital r1 (a table of the orbital's shells from the host, chunks of 128 with boxes, the angular part as one polynomial, normals packed by the kernel)"
 
 // Issues the evaluation into stream, in pieces of a bounded amount of work, each its own submission, as the density's
