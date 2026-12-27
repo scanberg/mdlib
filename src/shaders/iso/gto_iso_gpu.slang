@@ -1426,11 +1426,28 @@ struct IsoColumnCoeffs : IGtoShellCoeffs {
     float at(uint c) { return C[c * stride] * nrm[c]; }
 };
 
-// The shells of block [s0, s0 + gs) that reach [lo, hi] as bits, for the group (gs threads, 32 bits a word)
+// Which of the WB_BLOCKS blocks of shells from shell w0 on reach [lo, hi], by their boxes, as bits, for the group (at least
+// 32 threads): tested by its threads at once. In turn, each would wait for its box from memory: in a large system a third of
+// the time of the kernels which go through them.
+#define WB_BLOCKS 32
+#define WB_SHELLS (WB_BLOCKS * SHELL_BLOCK)
+groupshared uint wb_bits;
+uint block_mask(uint w0, float3 lo, float3 hi, uint tid) {
+    IsoArgs a = MD_ARGS;
+    GroupMemoryBarrierWithGroupSync();                     // the previous ones' bits consumed
+    if (tid == 0u) wb_bits = 0u;
+    GroupMemoryBarrierWithGroupSync();
+    if (tid < uint(WB_BLOCKS) && shells_reach(w0 + tid * SHELL_BLOCK, SHELL_BLOCK, lo, hi)) InterlockedOr(wb_bits, 1u << tid);
+    GroupMemoryBarrierWithGroupSync();
+    return WaveReadLaneFirst(wb_bits);
+}
+
+// The shells of block [s0, s0 + gs) that reach [lo, hi] as bits, for the group (gs threads, 32 bits a word).
 #define K_WORDS 4
 groupshared uint k_bits[K_WORDS];
 void k_mask(uint s0, float3 lo, float3 hi, uint tid, uint gs) {
     IsoArgs a = MD_ARGS;
+    GroupMemoryBarrierWithGroupSync();                     // the previous block's bits consumed
     if (tid < uint(K_WORDS)) k_bits[tid] = 0u;
     GroupMemoryBarrierWithGroupSync();
     float4 c = a.shells[min(s0 + tid, a.num_shells - 1u)].c;
@@ -1482,9 +1499,8 @@ void iso_corners_list_f1v4(uint3 gid : SV_GroupID, uint tid : SV_GroupIndex) {
     float3 glo = l_lohi[0].xyz, ghi = l_lohi[1].xyz;
     float acc[L4_VPT];
     [ForceUnroll] for (int v = 0; v < L4_VPT; ++v) acc[v] = 0.0;
-    for (uint s0 = 0u; s0 < a.num_shells; s0 += uint(L4_GROUP)) {
-        if (!shells_reach(s0, uint(L4_GROUP), glo, ghi)) continue;   // uniform
-        GroupMemoryBarrierWithGroupSync();                 // the previous block's bits consumed
+    for (uint w0 = 0u; w0 < a.num_shells; w0 += WB_SHELLS) for (uint bl = block_mask(w0, glo, ghi, tid); bl != 0u; bl &= bl - 1u) {
+        uint s0 = w0 + firstbitlow(bl) * SHELL_BLOCK;
         k_mask(s0, glo, ghi, tid, L4_GROUP);
         for (uint word = 0u; word < uint(L4_GROUP) / 32u; ++word) {
             for (uint left = WaveReadLaneFirst(k_bits[word]); left != 0u; left &= left - 1u) {
@@ -3603,9 +3619,8 @@ void iso_project_list_f1(uint3 gid : SV_GroupID, uint tid : SV_GroupIndex) {
         float  val[EP_VPT];
         float3 grad[EP_VPT];
         [ForceUnroll] for (int v = 0; v < EP_VPT; ++v) { val[v] = 0.0; grad[v] = float3(0.0); }
-        for (uint s0 = 0u; s0 < a.num_shells; s0 += uint(EP_GROUP)) {
-            if (!shells_reach(s0, uint(EP_GROUP), glo, ghi)) continue;   // uniform
-            GroupMemoryBarrierWithGroupSync();             // the previous block's bits (and the box) consumed
+        for (uint w0 = 0u; w0 < a.num_shells; w0 += WB_SHELLS) for (uint bl = block_mask(w0, glo, ghi, tid); bl != 0u; bl &= bl - 1u) {
+            uint s0 = w0 + firstbitlow(bl) * SHELL_BLOCK;
             k_mask(s0, glo, ghi, tid, EP_GROUP);
             for (uint word = 0u; word < uint(EP_GROUP) / 32u; ++word) {
                 for (uint left = WaveReadLaneFirst(k_bits[word]); left != 0u; left &= left - 1u) {
@@ -3723,8 +3738,8 @@ void iso_octree_size(uint3 gid : SV_GroupID, uint tid : SV_GroupIndex) {
     octree_box(node, lo, hi, cen);
     float3 hb = 0.5 * (hi - lo) * (1.0 + 8.0 * U);
     float acc = 0.0;
-    for (uint s0 = 0u; s0 < a.num_shells; s0 += 64u) {
-        if (!shells_reach(s0, 64u, lo, hi)) continue;      // uniform
+    for (uint w0 = 0u; w0 < a.num_shells; w0 += WB_SHELLS) for (uint bl = block_mask(w0, lo, hi, tid); bl != 0u; bl &= bl - 1u) {
+        uint s0 = w0 + firstbitlow(bl) * SHELL_BLOCK;
         uint si = min(s0 + tid, a.num_shells - 1u);
         float4 sc = a.shells[si].c;
         float3 ad = abs(cen - sc.xyz), near = max(ad - hb, float3(0.0)), far = ad + hb;
@@ -3803,9 +3818,8 @@ void iso_octree_model(uint3 gid : SV_GroupID, uint tid : SV_GroupIndex) {
     float rho2 = dot(hb, hb) * (1.0 + 4.0 * U), rho = sqrt(rho2);
     float val = 0.0, rem = 0.0, mag = 0.0, num = 0.0;
     float3 grad = float3(0.0), hd = float3(0.0), ho = float3(0.0);      // H: xx, yy, zz and xy, xz, yz
-    for (uint s0 = 0u; s0 < a.num_shells; s0 += uint(TM_GROUP)) {
-        if (!shells_reach(s0, uint(TM_GROUP), glo, ghi)) continue;       // uniform
-        GroupMemoryBarrierWithGroupSync();                 // the previous block's bits (and the box) consumed
+    for (uint w0 = 0u; w0 < a.num_shells; w0 += WB_SHELLS) for (uint bl = block_mask(w0, glo, ghi, tid); bl != 0u; bl &= bl - 1u) {
+        uint s0 = w0 + firstbitlow(bl) * SHELL_BLOCK;
         k_mask(s0, glo, ghi, tid, TM_GROUP);
         for (uint word = 0u; word < uint(TM_GROUP) / 32u; ++word) {
             for (uint left = WaveReadLaneFirst(k_bits[word]); left != 0u; left &= left - 1u) {
