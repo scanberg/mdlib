@@ -294,6 +294,46 @@ static md_gto_iso_gpu_desc_t extract_desc(const opts_t* o) {
     return (md_gto_iso_gpu_desc_t){ .cell_size = o->cell, .project_iterations = PROJECT_ITERATIONS, .relax_iterations = RELAX_ITERATIONS, .split_tol = SPLIT_CELLS * o->cell };
 }
 
+// What an extraction's GPU time went to, by kernel: one more of it, timed operation by operation
+static void profile_extract(bench_t* b, const md_gto_iso_gpu_set_t* set, const md_gto_iso_gpu_desc_t* gd) {
+    enum { MAX_KERNELS = 96, MAX_OPS = 1 << 15 };
+    typedef struct { const char* name; double ms; int num; } sum_t;
+    md_allocator_i* heap = md_get_heap_allocator();
+    md_gpu_timing_t* op = md_alloc(heap, sizeof(md_gpu_timing_t) * MAX_OPS);
+    sum_t k[MAX_KERNELS];
+    int num = 0;
+    double all = 0.0;
+    md_gto_iso_gpu_mesh_t m;
+    md_gpu_stream_sync(b->gpu);
+    md_gpu_stream_profile(b->gpu, true);
+    md_gpu_stream_profile_take(b->gpu, op, MAX_OPS);
+    const md_tick_t t0 = md_tick_now();
+    const bool ok = md_gto_iso_gpu_extract(b->gpu, set, gd, &m);
+    const double ms = bench_ms_since(t0);
+    const size_t n = md_gpu_stream_profile_take(b->gpu, op, MAX_OPS);
+    md_gpu_stream_profile(b->gpu, false);
+    for (size_t i = 0; i < n; ++i) {
+        int j = 0;
+        while (j < num && strcmp(k[j].name, op[i].name)) ++j;
+        if (j == MAX_KERNELS) break;
+        if (j == num) k[num++] = (sum_t){ .name = op[i].name };
+        k[j].ms += 1.0e3 * op[i].seconds;
+        k[j].num += 1;
+        all += 1.0e3 * op[i].seconds;
+    }
+    if (ok) {
+        printf("    profiled: %.1f ms, %.1f of it in %zu operations; %u bricks, %u (brick, field) pairs of corners\n", ms, all, n, m.num_bricks, m.num_corner_slots);
+        for (int shown = 0; shown < 12 && num; ++shown) {
+            int j = 0;
+            for (int i = 1; i < num; ++i) if (k[i].ms > k[j].ms) j = i;
+            printf("    %-32s %9.3f ms %5.1f %%  %4d operations\n", k[j].name, k[j].ms, 100.0 * k[j].ms / ms, k[j].num);
+            k[j] = k[--num];
+        }
+        md_gto_iso_gpu_mesh_free(b->gpu, &m);
+    }
+    md_free(heap, op, sizeof(md_gpu_timing_t) * MAX_OPS);
+}
+
 // One set over fields (the same density's at two isovalues, or ELF): its creation, its meshes, num_pts points of field
 // 0 evaluated (none: not timed); each untimed once, then reps times
 static void run_set(bench_t* b, const bench_qm_t* q, const md_gto_iso_field_t* const* fields, uint32_t nf, const double* iso,
@@ -326,6 +366,7 @@ static void run_set(bench_t* b, const bench_qm_t* q, const md_gto_iso_field_t* c
         t0 = md_tick_now();
         if (num_pts) ok = ok && md_gto_iso_gpu_evaluate(st, set, (const uint32_t[]){0}, 1, pts, 0, num_pts, val, grad);
         const double tp = bench_ms_since(t0);
+        if (ok && o->profile && r == b->reps - 1) profile_extract(b, set, &gd);
         md_gto_iso_gpu_set_destroy(st, set);
         md_gpu_stream_sync(st);
         if (r < 0 || !ok) continue;
@@ -775,6 +816,14 @@ static void run_file(bench_t* b, const bench_file_t* f, opts_t* o) {
         } else {
             bench_error(b, "density: no field");
         }
+        // and as its orbitals, where the functions are few enough
+        rho = q.num_occ <= 1024 ? md_gto_iso_field_create_products(&q.basis, q.xyz, 0, q.rows, NULL, q.weight, q.num_occ, md_get_heap_allocator()) : NULL;
+        if (rho) {
+            md_gto_iso_field_set_maxima_at_atoms(rho, true);
+            const md_gto_iso_field_t* fl[2] = { rho, rho };
+            run_set(b, &q, fl, 2, o->iso, pts, o->num_points, o, "density of orbitals");
+            md_gto_iso_field_destroy(rho);
+        }
     }
     if (bench_want(b, "elf")) run_composite(b, &q, &ht, up, true, o->elf_iso, o);
     if (bench_want(b, "lol")) run_composite(b, &q, &ht, up, false, o->lol_iso, o);
@@ -796,7 +845,7 @@ void bench_iso(bench_t* b) {
     const int num_points = bench_opt_int(b, "--points", 262144, "evaluated, uniform over the atoms' box and 3 bohr");
     o.num_points = (size_t)MD_MAX(num_points, 1);
     o.copies  = bench_opt_int (b, "--copies", 1,             "of the file's system side by side, for the frame of a larger one");
-    o.profile = bench_opt_flag(b, "--profile", "the frame's GPU time by kernel (--verbose: by operation too)");
+    o.profile = bench_opt_flag(b, "--profile", "the frame's and the density's GPU time by kernel (--verbose: the frame's by operation too)");
     o.save    = bench_opt_str (b, "--save",  NULL,           "folder to write the meshes to");
     o.check   = bench_opt_str (b, "--check", NULL,           "folder of saved meshes to compare with");
     if (num_iso != 2) bench_error(b, "--iso: two values");
