@@ -904,8 +904,8 @@ if (MD_ENABLE_GPU)
     TARGET    mdlib
     NAMESPACE md_shader
     SOURCE    ${CMAKE_CURRENT_SOURCE_DIR}/src/shaders/iso/gto_iso_gpu.slang
-    ENTRIES   iso_grid iso_scan iso_octree iso_octree_small iso_octree_dform iso_octree_emit iso_brick_slots iso_hash
-              iso_points iso_corners_fill iso_corners_list_f1v4
+    ENTRIES   iso_grid iso_scan iso_octree iso_octree_small iso_octree_size iso_octree_model iso_octree_dform iso_octree_emit iso_hash
+              iso_owners iso_points iso_corners_fill iso_corners_between iso_corners_list_f1v4
               iso_gcorners_f16 iso_gcorners_f32 iso_gcorners_f64 iso_geval_f16 iso_geval_f32 iso_geval_f64
               iso_gcorners_w128 iso_gcorners_w192 iso_gcorners_y256 iso_geval_w128 iso_geval_w192 iso_geval_y256
               iso_dcorners iso_deval

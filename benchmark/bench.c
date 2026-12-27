@@ -412,6 +412,15 @@ double bench_median(const bench_times_t* t) {
     return t->num % 2 ? v[t->num / 2] : 0.5 * (v[t->num / 2 - 1] + v[t->num / 2]);
 }
 
+double bench_quantile(const bench_times_t* t, double q) {
+    if (!t->num) return 0.0;
+    static double v[BENCH_MAX_RUNS];
+    md_memcpy(v, t->ms, sizeof(double) * (size_t)t->num);
+    qsort(v, (size_t)t->num, sizeof(double), compare_f64);
+    const int i = (int)ceil(q * t->num) - 1;
+    return v[MD_CLAMP(i, 0, t->num - 1)];
+}
+
 const void* volatile bench_kept;
 void bench_keep(const void* p) {
     bench_kept = p;

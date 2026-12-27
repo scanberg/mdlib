@@ -1200,12 +1200,24 @@ typedef struct iso_dense_t {
     int           num_cells;
 } iso_dense_t;
 
+// The field as the CPU evaluates it: an orbital's with its groups, made where it is made without (iso_field_with_groups)
+static const iso_field_t* iso_api_field(const md_gto_iso_field_t* field) {
+    iso_field_t own, *f = (iso_field_t*)&field->f;
+    if (f->of && !f->num_shells && iso_field_with_groups(&own, f)) {
+        f->shells = own.shells;
+        f->numbers = own.numbers;
+        f->num_shells = own.num_shells;
+        f->has_reach = true;
+    }
+    return f;
+}
+
 static void iso_dense_init(iso_dense_t* d, const md_gto_iso_field_t* field, const md_gto_iso_cache_info_t* info) {
     const int N = (int)info->cells_per_axis;
     d->cells = (iso_leaf_t*)malloc(sizeof(iso_leaf_t) * (size_t)N * N * N);
     d->num_cells = 0;
     for (int z = 0; z < N; ++z) for (int y = 0; y < N; ++y) for (int x = 0; x < N; ++x) d->cells[d->num_cells++] = (iso_leaf_t){x, y, z, 3};
-    d->lat = (iso_lattice_t){.f = &field->f, .h = info->cell_size};
+    d->lat = (iso_lattice_t){.f = iso_api_field(field), .h = info->cell_size};
     memcpy(d->lat.origin, info->origin, sizeof(d->lat.origin));
     iso_map_init(&d->lat.corner_map, (uint32_t)((N + 1) * (N + 1) * (N + 1)));
 }
@@ -1326,8 +1338,8 @@ UTEST(gto_iso_api, display_meshes_are_closed_and_on_the_surface) {
             iso_api_sheet(&mr, &raw, s, iso, h);
             iso_api_sheet(&mq, &q, s, iso, h);
             iso_metrics_t er, eq;
-            iso_mesh_metrics(&er, &mr, &c.field->f);
-            iso_mesh_metrics(&eq, &mq, &c.field->f);
+            iso_mesh_metrics(&er, &mr, iso_api_field(c.field));
+            iso_mesh_metrics(&eq, &mq, iso_api_field(c.field));
             printf("     sheet %c raw      ", s == 0 ? '+' : '-'); iso_print_metrics("", &er);
             printf("     sheet %c display  ", s == 0 ? '+' : '-'); iso_print_metrics("", &eq);
             EXPECT_EQ(eq.boundary_edges, 0);
@@ -1340,7 +1352,7 @@ UTEST(gto_iso_api, display_meshes_are_closed_and_on_the_surface) {
             iso_mesh_t ms;
             iso_metrics_t es;
             iso_api_sheet(&ms, &sp, s, iso, h);
-            iso_mesh_metrics(&es, &ms, &c.field->f);
+            iso_mesh_metrics(&es, &ms, iso_api_field(c.field));
             printf("     sheet %c split    ", s == 0 ? '+' : '-'); iso_print_metrics("", &es);
             EXPECT_GT(es.nv, eq.nv);
             EXPECT_EQ(es.boundary_edges, 0);
@@ -2765,7 +2777,7 @@ static void iso_gpu_field_upload(iso_gpu_t* g, iso_gpu_field_t* out, const iso_f
         G->info2 = (md_gpu_uint4){(uint32_t)md_array_size(w), (uint32_t)md_array_size(residues), 0, 0};
         for (int q = 0; q < s->nprim; ++q) { float a = (float)s->alpha[q]; md_array_push(alpha, a, heap); }
         for (int n = 0; n < s->ncart; ++n) {
-            for (int q = 0; q < s->nprim; ++q) { float x = (float)s->w[n][q]; md_array_push(w, x, heap); }
+            for (int q = 0; q < s->nprim; ++q) { float x = (float)iso_weights(s, n)[q]; md_array_push(w, x, heap); }
             md_gpu_uint4 cp = {(uint32_t)(s->ijk[n][0] | (s->ijk[n][1] << 4) | (s->ijk[n][2] << 8)), (uint32_t)md_array_size(crit), (uint32_t)s->crit_num[n][0], s->live[n] ? 1u : 0u};
             for (int k = 0; k < s->crit_num[n][0]; ++k) {
                 const iso_crit_t* c = &f->crit[s->crit_off[n][0] + k];
@@ -3379,7 +3391,7 @@ UTEST(gto_iso_gpu_lib, matches_cpu_reference) {
         long crossing = 0, missed = 0, compared = 0, sign_flips = 0;
         double max_err = 0.0, max_val = 0.0;
         const iso_brick_store_t* st = &cache->store;
-        iso_lattice_t lat = {.f = &field->f, .h = h, .store = st};
+        iso_lattice_t lat = {.f = iso_api_field(field), .h = h, .store = st};
         memcpy(lat.origin, cache->origin, sizeof(lat.origin));
         for (uint32_t b = 0; b < st->num_bricks; ++b) {
             const int32_t* bc = st->coord + 4 * b;
@@ -3432,8 +3444,8 @@ UTEST(gto_iso_gpu_lib, matches_cpu_reference) {
             iso_api_sheet(&mg, &hm, sh, gc->iso, h);
             iso_api_sheet(&mc, &cm, sh, gc->iso, h);
             iso_metrics_t eg, ec;
-            iso_mesh_metrics(&eg, &mg, &field->f);
-            iso_mesh_metrics(&ec, &mc, &field->f);
+            iso_mesh_metrics(&eg, &mg, iso_api_field(field));
+            iso_mesh_metrics(&ec, &mc, iso_api_field(field));
             printf("     sheet %c GPU  ", sh == 0 ? '+' : '-'); iso_print_metrics("", &eg);
             printf("     sheet %c CPU  ", sh == 0 ? '+' : '-'); iso_print_metrics("", &ec);
             EXPECT_EQ(eg.boundary_edges, 0);
@@ -3518,7 +3530,7 @@ UTEST(gto_iso_gpu_lib, composite_matches_cpu) {
         long crossing = 0, missed = 0, compared = 0, sign_flips = 0;
         double max_err = 0.0;
         const iso_brick_store_t* st = &cache->store;
-        iso_lattice_t lat = {.f = &field->f, .h = h, .store = st};
+        iso_lattice_t lat = {.f = iso_api_field(field), .h = h, .store = st};
         memcpy(lat.origin, cache->origin, sizeof(lat.origin));
         for (uint32_t b = 0; b < st->num_bricks; ++b) {
             const int32_t* bc = st->coord + 4 * b;
@@ -3560,8 +3572,8 @@ UTEST(gto_iso_gpu_lib, composite_matches_cpu) {
             iso_api_sheet(&mg, &hm, 0, c->iso, h);
             iso_api_sheet(&mc, &cm, 0, c->iso, h);
             iso_metrics_t eg, ec;
-            iso_mesh_metrics(&eg, &mg, &field->f);
-            iso_mesh_metrics(&ec, &mc, &field->f);
+            iso_mesh_metrics(&eg, &mg, iso_api_field(field));
+            iso_mesh_metrics(&ec, &mc, iso_api_field(field));
             printf("     GPU  "); iso_print_metrics("", &eg);
             printf("     CPU  "); iso_print_metrics("", &ec);
             EXPECT_EQ(eg.boundary_edges, 0);
@@ -3690,7 +3702,15 @@ UTEST(gto_iso_gpu_lib, fields_batch_like_alone) {
         d1.iso[0] = iso[k];
         md_gto_iso_gpu_mesh_t m1;
         ASSERT_TRUE(md_gto_iso_gpu_extract(g.s, set, &d1, &m1));
-        sum_slots += m1.num_bricks;
+        // the bricks as the batch's octree finds them: an orbital alone is tested more closely (iso_octree_model)
+        const int levels = isog_model_levels;
+        isog_model_levels = 0;
+        md_gto_iso_gpu_mesh_t m0;
+        ASSERT_TRUE(md_gto_iso_gpu_extract(g.s, set, &d1, &m0));
+        isog_model_levels = levels;
+        EXPECT_LE(m1.num_bricks, m0.num_bricks);
+        sum_slots += m0.num_bricks;
+        md_gto_iso_gpu_mesh_free(g.s, &m0);
         printf("    field %d alone: %u bricks, vertices %u + %u (together %u + %u)\n", k, m1.num_bricks,
             m1.vertex_count_of[0][0], m1.vertex_count_of[0][1], gm.vertex_count_of[k][0], gm.vertex_count_of[k][1]);
         // the union root can be larger than a field's own, which moves its lattice: compare on the same lattice
@@ -4032,6 +4052,651 @@ UTEST(gto_iso_gpu_lib, kernels_made_with_the_set) {
     iso_gpu_free(&g);
 }
 
+// One orbital's mesh with the octree by its shells' sizes (iso_octree_size) and on the last levels its Taylor model
+// (iso_octree_model), and with the one by its AOs' intervals (iso_octree_small), the bricks untested: every surface brick
+// must be there, so the two have the same triangles to the bit (no projection: the
+// vertices are the cells'), and the model must have dropped bricks.
+static void iso_gpu_model_check(int* utest_result, iso_gpu_t* g, const char* what, const md_gto_basis_t* basis, const float* xyz, const double* C, const double* iso, int niso, double h) {
+    md_allocator_i* heap = md_get_heap_allocator();
+    md_gto_iso_field_t* f = md_gto_iso_field_create(basis, xyz, 0, C, heap);
+    ASSERT_TRUE(f != NULL);
+    const md_gto_iso_field_t* one[1] = {f};
+    md_gto_iso_gpu_set_t* set = md_gto_iso_gpu_set_create(g->s, basis, xyz, 0, one, 1, heap);
+    ASSERT_TRUE(set != NULL);
+    const int levels = isog_model_levels;
+    uint32_t bricks[2] = {0}, vertices = 0;
+    for (int i = 0; i < niso; ++i) {
+        md_gto_iso_gpu_desc_t gd = {.cell_size = h};
+        gd.iso[0] = iso[i];
+        md_gto_iso_gpu_mesh_t gm;
+        iso_tri9_t* tris[2];
+        uint32_t nv[2], ni[2];
+        for (int k = 0; k < 2; ++k) {
+            isog_model_levels = k == 0 ? 0 : levels;
+            ASSERT_TRUE(md_gto_iso_gpu_extract(g->s, set, &gd, &gm));
+            bricks[k] += gm.num_bricks;
+            nv[k] = gm.vertex_count;
+            ni[k] = gm.index_count;
+            float*    pos = (float*)malloc(sizeof(float) * 4 * (nv[k] + 1));
+            uint32_t* idx = (uint32_t*)malloc(sizeof(uint32_t) * (ni[k] + 1));
+            ASSERT_TRUE(nv[k] == 0 || md_gto_iso_gpu_mesh_read_all(g->s, &gm, pos, NULL, idx));
+            tris[k] = iso_canon_tris(pos, idx, ni[k]);
+            free(pos); free(idx);
+            md_gto_iso_gpu_mesh_free(g->s, &gm);
+        }
+        vertices += nv[0];
+        EXPECT_EQ(nv[0], nv[1]);
+        EXPECT_EQ(ni[0], ni[1]);
+        uint32_t diff = 0;
+        for (uint32_t t = 0; t < MD_MIN(ni[0], ni[1]) / 3; ++t) diff += iso_tri9_cmp(&tris[0][t], &tris[1][t]) != 0;
+        EXPECT_EQ(diff, 0u);
+        for (int k = 0; k < 2; ++k) free(tris[k]);
+    }
+    isog_model_levels = levels;
+    printf("  %-24s %d isovalues: %7u vertices, %7u bricks untested, %7u by the model\n", what, niso, vertices, bricks[0], bricks[1]);
+    EXPECT_GT(vertices, 0u);
+    EXPECT_LT(bricks[1], bricks[0]);
+    md_gto_iso_gpu_set_destroy(g->s, set);
+    md_gto_iso_field_destroy(f);
+}
+
+UTEST(gto_iso_gpu_lib, octree_model_loses_no_cell) {
+    iso_gpu_t g;
+    if (!iso_gpu_init(&g)) { iso_gpu_free(&g); UTEST_SKIP(iso_gpu_no_device()); }
+    md_gto_iso_gpu_initialize(g.dev);
+    static const double iso[] = {0.002, 0.01, 0.05, 0.12, 0.3};
+    static const char* files[] = {"amide.h5", "mol.h5", "tq.scf.results.h5"};
+    for (int fi = 0; fi < (int)(sizeof(files) / sizeof(files[0])); ++fi) {
+        iso_dens_src_t s;
+        ASSERT_TRUE(iso_dens_src_load_ex(&s, files[fi], false));
+        const size_t lumo = vlx_test_lumo_idx(&s.t, MD_STR_LIT("orbital/alpha/occupation"));
+        const size_t of[] = {0, lumo / 2, lumo - 2, lumo - 1, lumo, lumo + 1, lumo + 20};      // a core orbital to a high virtual one
+        for (int k = 0; k < (int)(sizeof(of) / sizeof(of[0])); ++k) {
+            char what[64];
+            snprintf(what, sizeof(what), "%s orbital %d", files[fi], (int)of[k]);
+            if (of[k] < s.num_mo) iso_gpu_model_check(utest_result, &g, what, &s.basis, s.xyz, s.C + of[k] * s.num_ao, iso, (int)(sizeof(iso) / sizeof(iso[0])), 0.2);
+        }
+        iso_dens_src_free(&s);
+    }
+
+    // shells of l 0 to 4, wide and steep primitives, contracted, on a few atoms: each l alone, then together
+    enum { NAT = 5, NL = 5, NEXP = 3 };
+    static const float exps[NEXP][2] = {{0.18f, 0.9f}, {1.4f, 6.0f}, {25.0f, 140.0f}};
+    const float xyz[3 * NAT] = {0, 0, 0,  2.6f, 0.3f, -0.4f,  -1.1f, 2.2f, 0.7f,  0.4f, -1.9f, 2.0f,  5.1f, 1.0f, 1.3f};
+    md_gto_shell_t sh[NAT * NL * NEXP];
+    float  alpha[NAT * NL * NEXP * 2], coeff[NAT * NL * NEXP * 2];
+    double C[NL + 1][NAT * NEXP * 35];
+    uint32_t ns = 0, np = 0, seed = 12345;
+    size_t   nao = 0;
+    for (int a = 0; a < NAT; ++a) for (int l = 0; l < NL; ++l) for (int e = 0; e < NEXP; ++e) {
+        sh[ns++] = (md_gto_shell_t){.atom_idx = (uint32_t)a, .primitive_offset = np, .num_primitives = 2, .l = (uint32_t)l};
+        for (int q = 0; q < 2; ++q, ++np) { alpha[np] = exps[e][q] * (1.0f + 0.1f * a); coeff[np] = q ? 0.6f : 0.5f; }
+        for (uint32_t n = 0; n < md_gto_num_cart_ao((uint32_t)l); ++n, ++nao) {
+            seed = seed * 1664525u + 1013904223u;       // a linear congruential generator
+            const double c = (seed >> 8) / 8388608.0 - 1.0;
+            for (int k = 0; k <= NL; ++k) C[k][nao] = k == l || k == NL ? c : 0.0;
+        }
+    }
+    ASSERT_EQ(nao, (size_t)(NAT * NEXP * 35));
+    const md_gto_basis_t basis = {ns, np, sh, alpha, coeff};
+    for (int k = 0; k <= NL; ++k) {
+        char what[64];
+        snprintf(what, sizeof(what), k < NL ? "shells of l %d" : "shells of every l", k);
+        iso_gpu_model_check(utest_result, &g, what, &basis, xyz, C[k], iso, (int)(sizeof(iso) / sizeof(iso[0])), 0.2);
+    }
+    md_gto_iso_gpu_shutdown();
+    iso_gpu_free(&g);
+}
+
+// The vertices of a that have none of b within eps (both sorted by x here)
+static int iso_cmp_f4(const void* a, const void* b) { const float x = *(const float*)a, y = *(const float*)b; return (x > y) - (x < y); }
+static uint32_t iso_verts_without(float* a, uint32_t na, float* b, uint32_t nb, float eps) {
+    qsort(a, na, 4 * sizeof(float), iso_cmp_f4);
+    qsort(b, nb, 4 * sizeof(float), iso_cmp_f4);
+    uint32_t j0 = 0, lone = 0;
+    for (uint32_t i = 0; i < na; ++i) {
+        while (j0 < nb && b[4 * j0] < a[4 * i] - eps) ++j0;
+        bool found = false;
+        for (uint32_t j = j0; j < nb && b[4 * j] <= a[4 * i] + eps && !found; ++j)
+            found = fabsf(a[4 * i + 1] - b[4 * j + 1]) <= eps && fabsf(a[4 * i + 2] - b[4 * j + 2]) <= eps;
+        lone += !found;
+    }
+    return lone;
+}
+
+// Densities: the octree's test by families of nodes (iso_octree_dform) drops no brick with a surface cell. The meshes, their
+// vertices not projected (each in its cell), with every brick kept and with those the test leaves: as many vertices and
+// triangles, in the same places (to the evaluation's rounding, which depends on the points evaluated together). LOL's and
+// ELF's, which give their bricks the slots of their parts by it: composite_matches_cpu.
+static void iso_gpu_dform_octree_check(int* utest_result, iso_gpu_t* g, const char* what, const iso_dens_src_t* s, const md_gto_iso_field_t* f, const double* iso, int niso) {
+    const double h = 0.2;
+    ASSERT_TRUE(f != NULL);
+    md_gto_iso_gpu_set_t* set = md_gto_iso_gpu_set_create(g->s, &s->basis, s->xyz, 0, &f, 1, md_get_heap_allocator());
+    ASSERT_TRUE(set != NULL && set->num_dmat > 0);
+    const int levels = isog_dform_levels;
+    uint32_t bricks[2] = {0}, vertices = 0;
+    for (int i = 0; i < niso; ++i) {
+        md_gto_iso_gpu_desc_t gd = {.cell_size = h};
+        gd.iso[0] = iso[i];
+        float*   pos[2];
+        uint32_t nv[2], ni[2];
+        for (int k = 0; k < 2; ++k) {
+            isog_dform_levels = k == 0 ? 0 : levels;
+            md_gto_iso_gpu_mesh_t gm;
+            ASSERT_TRUE(md_gto_iso_gpu_extract(g->s, set, &gd, &gm));
+            bricks[k] += gm.num_bricks;
+            nv[k] = gm.vertex_count;
+            ni[k] = gm.index_count;
+            pos[k] = (float*)malloc(sizeof(float) * 4 * (nv[k] + 1));
+            ASSERT_TRUE(nv[k] == 0 || md_gto_iso_gpu_mesh_read_all(g->s, &gm, pos[k], NULL, NULL));
+            md_gto_iso_gpu_mesh_free(g->s, &gm);
+        }
+        vertices += nv[0];
+        EXPECT_EQ(nv[0], nv[1]);
+        EXPECT_EQ(ni[0], ni[1]);
+        EXPECT_EQ(0u, iso_verts_without(pos[0], nv[0], pos[1], nv[1], (float)(1e-3 * h)));
+        for (int k = 0; k < 2; ++k) free(pos[k]);
+    }
+    isog_dform_levels = levels;
+    printf("  %-32s %d isovalues: %7u vertices, %7u bricks untested, %7u by the octree\n", what, niso, vertices, bricks[0], bricks[1]);
+    EXPECT_GT(vertices, 0u);
+    EXPECT_LT(bricks[1], bricks[0]);
+    md_gto_iso_gpu_set_destroy(g->s, set);
+}
+
+UTEST(gto_iso_gpu_lib, octree_of_densities_loses_no_cell) {
+    iso_gpu_t g;
+    if (!iso_gpu_init(&g)) { iso_gpu_free(&g); UTEST_SKIP(iso_gpu_no_device()); }
+    md_gto_iso_gpu_initialize(g.dev);
+    static const double iso[] = {0.002, 0.05, 0.4};
+    static const char* files[] = {"amide.h5", "mol.h5", "tq.scf.results.h5"};
+    for (int fi = 0; fi < (int)(sizeof(files) / sizeof(files[0])); ++fi) {
+        iso_dens_src_t s;
+        ASSERT_TRUE(iso_dens_src_load_ex(&s, files[fi], fi < 2));
+        for (int kind = ISO_D_SCF; kind <= ISO_D_DIFF; kind += ISO_D_DIFF - ISO_D_SCF) {     // positive; of both signs
+            iso_dens_prod_t p;
+            iso_dens_products(&p, &s, kind);
+            if (p.count > 0) {
+                char what[64];
+                snprintf(what, sizeof(what), "%s %s", files[fi], iso_d_name[kind]);
+                md_gto_iso_field_t* f = iso_dens_field(&s, &p);      // without its maxima at the atoms: every brick kept is evaluated
+                iso_gpu_dform_octree_check(utest_result, &g, what, &s, f, iso, kind == ISO_D_SCF ? 3 : 2);
+                md_gto_iso_field_destroy(f);
+            }
+            iso_dens_prod_free(&p);
+        }
+        iso_dens_src_free(&s);
+    }
+
+    md_gto_iso_gpu_shutdown();
+    iso_gpu_free(&g);
+}
+
+// A density's lattice points between those evaluated, interpolated where they are far from the isovalue
+// (iso_corners_between): the flood reaches the same bricks as with every point evaluated, and each of their points is on
+// the same side of the isovalue, so that the surface has the same cells. (But for points evaluated both times, among
+// others: their rounding differs, and one within it of the isovalue may change sides.) The set: nf fields of f, an
+// isovalue each.
+static void iso_gpu_between_check(int* utest_result, iso_gpu_t* g, const char* what, const iso_dens_src_t* s, const md_gto_iso_field_t* f, const double* iso, uint32_t nf) {
+    const md_gto_iso_field_t* fl[2] = {f, f};
+    md_gto_iso_gpu_set_t* set = md_gto_iso_gpu_set_create(g->s, &s->basis, s->xyz, 0, fl, nf, md_get_heap_allocator());
+    ASSERT_TRUE(set != NULL && isog_set_dform(set) && isog_set_floods(set));
+    md_gto_iso_gpu_desc_t gd = {.cell_size = 0.2};
+    for (uint32_t k = 0; k < nf; ++k) gd.iso[k] = iso[k];
+    isog_debug_t dbg[2] = {0};
+    uint32_t nv[2], ni[2];
+    const int between = isog_between;
+    for (int k = 0; k < 2; ++k) {
+        md_gto_iso_gpu_mesh_t gm;
+        isog_between = k;
+        isog_debug = &dbg[k];
+        const bool ok = md_gto_iso_gpu_extract(g->s, set, &gd, &gm);
+        isog_debug = NULL;
+        isog_between = between;
+        ASSERT_TRUE(ok);
+        nv[k] = gm.vertex_count;
+        ni[k] = gm.index_count;
+        md_gto_iso_gpu_mesh_free(g->s, &gm);
+    }
+    ASSERT_EQ(dbg[0].num_bricks, dbg[1].num_bricks);
+    ASSERT_EQ(dbg[0].num_slots, dbg[1].num_slots);
+    uint32_t bricks = 0, other_bricks = 0, points = 0, interpolated = 0, wrong = 0, rounded = 0;
+    double error = 0.0, nearest = 0.0;      // of ln rho; its share of the way to the isovalue: a side is wrong from 1
+    for (uint32_t b = 0; b < dbg[0].num_bricks; ++b) {
+        const uint32_t w = dbg[0].bricks[4 * b + 3];
+        if (memcmp(&dbg[0].bricks[4 * b], &dbg[1].bricks[4 * b], 4 * sizeof(uint32_t))) { ++other_bricks; continue; }
+        if (!w) continue;
+        ++bricks;
+        uint32_t slot = dbg[0].slots[b];
+        for (uint32_t k = 0; k < nf; ++k) {
+            if (!((w >> (2 * k)) & 3u)) continue;
+            for (uint32_t p = 0; p < 125; ++p) {
+                const double e = dbg[0].corners[125 * slot + p], v = dbg[1].corners[125 * slot + p];
+                ++points;
+                const bool other = (e > iso[k]) != (v > iso[k]);
+                if (fabs(v - e) <= 1.0e-5 * iso[k]) { rounded += other; continue; }     // evaluated both times, or as good
+                wrong += other;
+                if (!(e > 0.0) || !(v > 0.0)) continue;
+                const double d = fabs(log(v / e));
+                ++interpolated;
+                error = MD_MAX(error, d);
+                nearest = MD_MAX(nearest, d / fabs(log(v / iso[k])));
+            }
+            ++slot;
+        }
+    }
+    printf("  %-18s iso %6.4f%s: %6u bricks, %4.1f %% of their points interpolated, ln rho off by %.3f at most, %.2f of the way to the isovalue; %u wrong, %u by rounding\n",
+           what, iso[0], nf > 1 ? ".." : "  ", bricks, 100.0 * interpolated / MD_MAX(points, 1u), error, nearest, wrong, rounded);
+    EXPECT_GT(bricks, 0u);
+    if (iso[0] < 0.5) EXPECT_GT(interpolated, 0u);      // about the cores alone it has little to do
+    EXPECT_EQ(0u, other_bricks);
+    EXPECT_EQ(0u, wrong);
+    if (!rounded) {
+        EXPECT_EQ(nv[0], nv[1]);
+        EXPECT_EQ(ni[0], ni[1]);
+    }
+    for (int k = 0; k < 2; ++k) { free(dbg[k].bricks); free(dbg[k].slots); free(dbg[k].corners); }
+    md_gto_iso_gpu_set_destroy(g->s, set);
+}
+
+UTEST(gto_iso_gpu_lib, densities_between_points_keep_every_side) {
+    iso_gpu_t g;
+    if (!iso_gpu_init(&g)) { iso_gpu_free(&g); UTEST_SKIP(iso_gpu_no_device()); }
+    md_gto_iso_gpu_initialize(g.dev);
+    static const double iso[] = {0.0005, 0.002, 0.01, 0.05, 0.1, 0.2, 0.4, 1.0, 3.0}, two[] = {0.002, 0.05};
+    static const char* files[] = {"amide.h5", "mol.h5", "tq.scf.results.h5"};
+    const int dform = isog_dform;
+    isog_dform = 1;
+    for (int fi = 0; fi < (int)(sizeof(files) / sizeof(files[0])); ++fi) {
+        iso_dens_src_t s;
+        ASSERT_TRUE(iso_dens_src_load_ex(&s, files[fi], fi < 2));
+        iso_dens_prod_t p;
+        iso_dens_products(&p, &s, ISO_D_SCF);
+        md_gto_iso_field_t* f = iso_dens_field(&s, &p);
+        ASSERT_TRUE(f != NULL);
+        md_gto_iso_field_set_maxima_at_atoms(f, true);
+        for (int i = 0; i < (int)(sizeof(iso) / sizeof(iso[0])); ++i) iso_gpu_between_check(utest_result, &g, files[fi], &s, f, &iso[i], 1);
+        iso_gpu_between_check(utest_result, &g, files[fi], &s, f, two, 2);
+        md_gto_iso_field_destroy(f);
+        iso_dens_prod_free(&p);
+        iso_dens_src_free(&s);
+    }
+    isog_dform = dform;
+    md_gto_iso_gpu_shutdown();
+    iso_gpu_free(&g);
+}
+
+// LOL and ELF by a flood (isog_flood_comp): every brick in which the lattice, evaluated in full, has a surface cell is
+// evaluated, and each of its points is on the same side of the isovalue, its value the same but for the rounding, which
+// depends on the points evaluated together: the same cells.
+static void iso_gpu_comp_flood_check(int* utest_result, iso_gpu_t* g, const char* what, const md_gto_iso_field_t* f, const double* iso, int niso) {
+    const double h = 0.2;
+    ASSERT_TRUE(f != NULL);
+    md_gto_iso_gpu_set_t* set = md_gto_iso_gpu_set_create(g->s, NULL, NULL, 0, &f, 1, md_get_heap_allocator());
+    ASSERT_TRUE(set != NULL && set->comp_kind);
+    const int flood = isog_flood_comp;
+    for (int i = 0; i < niso; ++i) {
+        md_gto_iso_gpu_desc_t gd = {.cell_size = h};
+        gd.iso[0] = iso[i];
+        isog_debug_t dbg[2] = {0};
+        uint32_t nv[2], ni[2];
+        for (int k = 0; k < 2; ++k) {
+            isog_flood_comp = k;
+            isog_debug = &dbg[k];
+            md_gto_iso_gpu_mesh_t gm;
+            const bool ok = isog_set_floods(set) == (k == 1) && md_gto_iso_gpu_extract(g->s, set, &gd, &gm);
+            isog_debug = NULL;
+            isog_flood_comp = flood;
+            ASSERT_TRUE(ok);
+            nv[k] = gm.vertex_count;
+            ni[k] = gm.index_count;
+            md_gto_iso_gpu_mesh_free(g->s, &gm);
+        }
+        ASSERT_EQ(dbg[0].num_bricks, dbg[1].num_bricks);
+        uint32_t kept = 0, evaluated = 0, surface = 0, missed = 0, wrong = 0;
+        double off = 0.0;
+        for (uint32_t b = 0; b < dbg[0].num_bricks; ++b) {
+            ASSERT_EQ(0, memcmp(&dbg[0].bricks[4 * b], &dbg[1].bricks[4 * b], 3 * sizeof(uint32_t)));
+            if (!dbg[0].bricks[4 * b + 3]) continue;
+            const float* v = dbg[0].corners + 125 * (size_t)dbg[0].slots[b];
+            const float* u = dbg[1].corners + 125 * (size_t)dbg[1].slots[b];
+            const bool have = dbg[1].bricks[4 * b + 3] != 0;
+            uint32_t above = 0;
+            for (int p = 0; p < 125; ++p) {
+                above += v[p] > iso[i];
+                if (!have) continue;
+                wrong += (v[p] > iso[i]) != (u[p] > iso[i]);
+                off = MD_MAX(off, fabs((double)u[p] - v[p]));
+            }
+            const bool cells = above != 0 && above != 125;
+            ++kept;
+            evaluated += have;
+            surface += cells;
+            missed += cells && !have;
+        }
+        printf("  %-26s iso %4.2f: %6u bricks, %5u with a surface, %5u evaluated, %u missed, values off by %.1e at most, %u sides wrong; %u vertices\n",
+               what, iso[i], kept, surface, evaluated, missed, off, wrong, nv[0]);
+        EXPECT_GT(surface, 0u);
+        EXPECT_LT(evaluated, kept);
+        EXPECT_EQ(0u, missed);
+        EXPECT_EQ(nv[0], nv[1]);
+        EXPECT_EQ(ni[0], ni[1]);
+        EXPECT_EQ(0u, wrong);
+        EXPECT_LT(off, 5.0e-5);
+        for (int k = 0; k < 2; ++k) { free(dbg[k].bricks); free(dbg[k].slots); free(dbg[k].corners); }
+    }
+    md_gto_iso_gpu_set_destroy(g->s, set);
+}
+
+UTEST(gto_iso_gpu_lib, composites_flooded_lose_no_brick) {
+    iso_gpu_t g;
+    if (!iso_gpu_init(&g)) { iso_gpu_free(&g); UTEST_SKIP(iso_gpu_no_device()); }
+    md_gto_iso_gpu_initialize(g.dev);
+    static const double lol[] = {0.2, 0.3, 0.4, 0.5, 0.6, 0.7}, elf[] = {0.3, 0.5, 0.7, 0.8, 0.85, 0.9, 0.95};
+    static const char* files[] = {"amide.h5", "mol.h5", "tq.scf.results.h5"};
+    md_allocator_i* heap = md_get_heap_allocator();
+    for (int fi = 0; fi < (int)(sizeof(files) / sizeof(files[0])); ++fi) {
+        iso_dens_src_t s;
+        ASSERT_TRUE(iso_dens_src_load_ex(&s, files[fi], false));
+        double *rr = NULL, *rw = NULL;
+        size_t rna = 0;
+        const size_t rn = md_qm_density_orbitals(&rr, &rw, &rna, &s.t.sys, MD_STR_LIT("orbital/total/density"), heap);
+        ASSERT_TRUE(rn > 0);
+        md_gto_dmat_t tiles;
+        ASSERT_TRUE(md_gto_dmat_init(&tiles, &(md_gto_dmat_desc_t){ .basis = &s.basis, .atom_xyz = s.xyz, .cutoff = 1.0e-6, .margin = 1.0 }, heap));
+        ASSERT_TRUE(md_gto_dmat_build(&tiles, rr, rna, 1, rw, rn, NULL));
+        md_gto_gpu_dmat_t up = md_gto_gpu_dmat_upload(g.s, &tiles);
+        md_gpu_stream_sync(g.s);
+        for (int e = 0; e < 2; ++e) {       // each takes its own density
+            md_gto_iso_field_t* rho = md_gto_iso_field_create_dmat(&s.basis, s.xyz, 0, &tiles, true, heap);
+            ASSERT_TRUE(rho != NULL);
+            md_gto_iso_field_set_gpu_dmat(rho, up);
+            md_gto_iso_field_t* f = e ? md_gto_iso_field_create_elf(rho, NULL, NULL, NULL, 1e-6, MD_QM_ELF_D_MIN, heap)
+                                      : md_gto_iso_field_create_lol(rho, NULL, NULL, NULL, 1e-6, heap);
+            char what[64];
+            snprintf(what, sizeof(what), "%s %s", files[fi], e ? "ELF" : "LOL");
+            iso_gpu_comp_flood_check(utest_result, &g, what, f, e ? elf : lol, e ? (int)(sizeof(elf) / sizeof(elf[0])) : (int)(sizeof(lol) / sizeof(lol[0])));
+            md_gto_iso_field_destroy(f);
+        }
+        md_gto_gpu_dmat_destroy(g.s, up);
+        md_gto_dmat_free(&tiles);
+        md_free(heap, rr, sizeof(double) * rn * rna);
+        md_free(heap, rw, sizeof(double) * rn);
+        iso_dens_src_free(&s);
+    }
+    md_gto_iso_gpu_shutdown();
+    iso_gpu_free(&g);
+}
+
+// What the shells left out of a box can add to an orbital there, by their blocks' distance (isog_set_boxes): never less than
+// what they do add, at points near and far, and no more for many copies of a molecule than for one, so that the octree of
+// many keeps as many bricks for each (with a bound that grows with the AOs it kept nearly all there are).
+UTEST(gto_iso_gpu_lib, shells_left_out_are_bounded) {
+    iso_gpu_t g;
+    if (!iso_gpu_init(&g)) { iso_gpu_free(&g); UTEST_SKIP(iso_gpu_no_device()); }
+    md_gto_iso_gpu_initialize(g.dev);
+    md_allocator_i* heap = md_get_heap_allocator();
+    iso_dens_src_t s;
+    ASSERT_TRUE(iso_dens_src_load_ex(&s, "amide.h5", false));
+    const size_t lumo = vlx_test_lumo_idx(&s.t, MD_STR_LIT("orbital/alpha/occupation"));
+    const size_t na = md_gto_basis_num_atoms(&s.basis);
+    enum { SIDE = 3, N = SIDE * SIDE * SIDE };
+    md_gto_shell_t* sh = (md_gto_shell_t*)malloc(sizeof(md_gto_shell_t) * N * s.basis.num_shells);
+    float*  xyz = (float*) malloc(sizeof(float) * 3 * N * na);
+    double* C   = (double*)malloc(sizeof(double) * N * s.num_ao);
+    for (int c = 0; c < N; ++c) {
+        const float at[3] = {40.0f * (c % SIDE), 40.0f * (c / SIDE % SIDE), 40.0f * (c / SIDE / SIDE)};
+        for (size_t i = 0; i < 3 * na; ++i) xyz[3 * c * na + i] = s.xyz[i] + at[i % 3];
+        for (uint32_t i = 0; i < s.basis.num_shells; ++i) {
+            sh[c * s.basis.num_shells + i] = s.basis.shells[i];
+            sh[c * s.basis.num_shells + i].atom_idx += (uint32_t)(c * na);
+        }
+        for (size_t i = 0; i < s.num_ao; ++i) C[c * s.num_ao + i] = s.C[(lumo - 1) * s.num_ao + i];
+    }
+    md_gto_basis_t many = s.basis;
+    many.num_shells = N * s.basis.num_shells;
+    many.shells = sh;
+
+    uint32_t bricks[2], vertices[2];
+    for (int k = 0; k < 2; ++k) {
+        const md_gto_basis_t* basis = k ? &many : &s.basis;
+        md_gto_iso_field_t* f = md_gto_iso_field_create(basis, xyz, 0, C, heap);
+        md_gto_iso_gpu_set_t* set = f ? md_gto_iso_gpu_set_create(g.s, basis, xyz, 0, (const md_gto_iso_field_t* const*)&f, 1, heap) : NULL;
+        ASSERT_TRUE(set != NULL);
+        md_gto_iso_gpu_mesh_t gm;
+        ASSERT_TRUE(md_gto_iso_gpu_extract(g.s, set, &(md_gto_iso_gpu_desc_t){.cell_size = 0.2, .iso = {0.005}}, &gm));
+        bricks[k] = gm.num_bricks;
+        vertices[k] = gm.vertex_count;
+        md_gto_iso_gpu_mesh_free(g.s, &gm);
+        md_gto_iso_gpu_set_destroy(g.s, set);
+        md_gto_iso_field_destroy(f);
+    }
+    printf("  one molecule: %u bricks, %u vertices; %d of them, %zu AOs: %u bricks, %u vertices\n", bricks[0], vertices[0], (int)N, N * s.num_ao, bricks[1], vertices[1]);
+    EXPECT_GT(2.0e-6 * (double)(N * s.num_ao), 0.005);      // a bound by the AOs' number would keep everything
+    EXPECT_NEAR((double)vertices[1] / vertices[0], (double)N, 0.02 * N);
+    EXPECT_LT(bricks[1], 1.25 * N * bricks[0]);
+
+    // the bound against the shells: each copy's coefficients at a scale of its own, from 1 down to 1e-13
+    for (int c = 0; c < N; ++c) for (size_t i = 0; i < s.num_ao; ++i) C[c * s.num_ao + i] *= pow(10.0, -0.5 * c);
+    md_gto_iso_field_t* f = md_gto_iso_field_create(&many, xyz, 0, C, heap);
+    md_gto_iso_gpu_set_t* set = f ? md_gto_iso_gpu_set_create(g.s, &many, xyz, 0, (const md_gto_iso_field_t* const*)&f, 1, heap) : NULL;
+    ASSERT_TRUE(set != NULL);
+    const uint32_t ns = set->num_shells, nb = MD_DIV_UP(ns, ISOG_SHELL_BLOCK);
+    md_gpu_float4* box = (md_gpu_float4*)malloc(sizeof(md_gpu_float4) * 2 * nb);
+    double* at_radius = (double*)malloc(sizeof(double) * ns);
+    float*  r2 = (float*)malloc(sizeof(float) * ns);
+    ASSERT_TRUE(isog_shell_radii(r2, sizeof(float), at_radius, set, set->sh_cmax, 1.0e-6));
+    isog_set_boxes(box, set, at_radius);
+    uint32_t seed = 4711, below = 0;
+    double tightest = DBL_MAX;
+    for (int i = 0; i < 4000; ++i) {
+        double p[3];
+        for (int k = 0; k < 3; ++k) {
+            seed = seed * 1664525u + 1013904223u;
+            p[k] = -20.0 + 125.0 * (seed >> 8) / 16777216.0;
+        }
+        for (uint32_t b = 0; b < nb; ++b) {
+            double sum = 0.0, g2 = 0.0;
+            const double lo[3] = {box[2 * b].x, box[2 * b].y, box[2 * b].z}, hi[3] = {box[2 * b + 1].x, box[2 * b + 1].y, box[2 * b + 1].z};
+            for (int k = 0; k < 3; ++k) { const double gap = MD_MAX(MD_MAX(p[k] - hi[k], lo[k] - p[k]), 0.0); g2 += gap * gap; }
+            for (uint32_t j = b * ISOG_SHELL_BLOCK; j < MD_MIN(ns, (b + 1) * ISOG_SHELL_BLOCK); ++j) {
+                const isog_shell_t* a = &set->prof_shells[j];
+                const isog_radial_t* rad = &set->radial[set->sh_radial[j]];
+                const double d2 = (p[0] - a->c.x) * (p[0] - a->c.x) + (p[1] - a->c.y) * (p[1] - a->c.y) + (p[2] - a->c.z) * (p[2] - a->c.z);
+                if (r2[j] < 0.0f || d2 <= r2[j]) continue;
+                double v = 0.0;
+                for (uint32_t q = 0; q < rad->nprim; ++q) v += fabs(set->host_prims[rad->prim + q].y) * exp(-set->host_prims[rad->prim + q].x * d2);
+                sum += a->info.y * set->sh_cmax[j] * rad->nmax * pow(d2, 0.5 * rad->l) * v;
+            }
+            const double bound = box[2 * b].w * exp(-box[2 * b + 1].w * sqrt(g2));
+            below += bound < sum;
+            if (sum > 0.0) tightest = MD_MIN(tightest, bound / sum);
+        }
+    }
+    printf("  a block's bound at least %.2f times what its shells left out add\n", tightest);
+    EXPECT_EQ(below, 0u);
+
+    // and the shells the set does not have at all, which never reach the cutoff: what they add is in its left_out
+    EXPECT_LT(ns, many.num_shells);
+    EXPECT_GT(ns, 0u);
+    md_temp_scope_t temp = md_temp_begin();
+    iso_ao_pick_t pick = { .weight = isog_shell_weights(temp, &many, (const md_gto_iso_field_t* const*)&f, 1), .eps = 1.0e-6 };
+    iso_density_t B = {0};
+    md_array_push_array(B.ao_radial, f->f.of->ao_radial, md_array_size(f->f.of->ao_radial), md_get_heap_allocator());
+    iso_density_ao_shells(&B, &many, xyz, f->f.of->radial, &pick);
+    EXPECT_EQ((uint32_t)B.num_ao_shells, ns);
+    uint8_t* has = (uint8_t*)calloc(N * s.num_ao, 1);
+    for (int j = 0; j < B.num_ao_shells; ++j) has[B.ao_shells[j].src] = 1;
+    double most = 0.0, reach = 0.0;
+    for (int i = 0; i < 4000; ++i) {
+        double p[3], sum = 0.0;
+        const size_t atom = (size_t)i % (N * na);           // about the atoms: farther off there is less
+        for (int k = 0; k < 3; ++k) {
+            seed = seed * 1664525u + 1013904223u;
+            p[k] = xyz[3 * atom + k] + 6.0 * ((seed >> 8) / 16777216.0 - 0.5);
+        }
+        size_t ao = 0;
+        for (uint32_t j = 0; j < many.num_shells; ++j) {
+            const md_gto_shell_t* a = &many.shells[j];
+            const uint32_t nc = md_gto_num_cart_ao(a->l);
+            const float* c = xyz + 3 * (size_t)a->atom_idx;
+            const double d2 = (p[0] - c[0]) * (p[0] - c[0]) + (p[1] - c[1]) * (p[1] - c[1]) + (p[2] - c[2]) * (p[2] - c[2]);
+            double v = 0.0;
+            for (uint32_t q = 0; q < a->num_primitives; ++q) v += fabs(many.coeff[a->primitive_offset + q]) * exp(-many.alpha[a->primitive_offset + q] * d2);
+            for (uint32_t n = 0; n < nc && !has[ao]; ++n) {
+                int x, y, z;
+                md_gto_cart_ijk(&x, &y, &z, a->l, n);
+                const double one = fabs(C[ao + n]) * fabs(md_gto_cart_norm_factor(x, y, z)) * pow(d2, 0.5 * a->l) * v;
+                sum += one;
+                reach = MD_MAX(reach, one);
+            }
+            ao += nc;
+        }
+        most = MD_MAX(most, sum);
+    }
+    printf("  %u of %u shells; the others add up to %.2e at most, bound %.2e\n", ns, many.num_shells, most, set->left_out);
+    EXPECT_GT(most, 0.0);
+    EXPECT_LE(most, set->left_out);
+    EXPECT_LT(reach, 1.0e-6);
+    free(has);
+    isog_basis_free(&B);
+    md_array_free(pick.left_out, md_get_heap_allocator());
+    md_temp_end(temp);
+
+    // a finer cutoff: the set takes the shells it needs for it, and is then as one made for it
+    enum { NP = 512 };
+    float pts[3 * NP], val[2][NP];
+    for (int i = 0; i < 3 * NP; ++i) {
+        seed = seed * 1664525u + 1013904223u;
+        pts[i] = xyz[3 * (7 * i / 3 % (int)(N * na)) + i % 3] + 4.0f * ((seed >> 8) / 16777216.0f - 0.5f);
+    }
+    const uint32_t which = 0;
+    ASSERT_TRUE(md_gto_iso_gpu_set_cutoff(g.s, set, 11));
+    EXPECT_GT(set->num_shells, ns);
+    ASSERT_TRUE(md_gto_iso_gpu_evaluate(g.s, set, &which, 1, pts, 0, NP, val[0], NULL));
+    md_gto_iso_gpu_switches_t sw0, sw;
+    md_gto_iso_gpu_switches(&sw0);
+    sw = sw0;
+    sw.eval_eps_exp = 11;
+    md_gto_iso_gpu_switches_set(&sw);
+    md_gto_iso_gpu_set_t* fine = md_gto_iso_gpu_set_create(g.s, &many, xyz, 0, (const md_gto_iso_field_t* const*)&f, 1, heap);
+    ASSERT_TRUE(fine != NULL);
+    EXPECT_EQ(fine->num_shells, set->num_shells);
+    ASSERT_TRUE(md_gto_iso_gpu_evaluate(g.s, fine, &which, 1, pts, 0, NP, val[1], NULL));
+    md_gto_iso_gpu_switches_set(&sw0);
+    int differ = 0;
+    for (int i = 0; i < NP; ++i) differ += val[0][i] != val[1][i];
+    EXPECT_EQ(differ, 0);
+    md_gto_iso_gpu_set_destroy(g.s, fine);
+
+    // an orbital of which nothing reaches the cutoff: a set without shells, and no surface
+    for (size_t i = 0; i < N * s.num_ao; ++i) C[i] *= 1.0e-9;
+    md_gto_iso_field_t* faint = md_gto_iso_field_create(&many, xyz, 0, C, heap);
+    md_gto_iso_gpu_set_t* none = faint ? md_gto_iso_gpu_set_create(g.s, &many, xyz, 0, (const md_gto_iso_field_t* const*)&faint, 1, heap) : NULL;
+    ASSERT_TRUE(none != NULL);
+    EXPECT_EQ(none->num_shells, 0u);
+    md_gto_iso_gpu_mesh_t nm;
+    ASSERT_TRUE(md_gto_iso_gpu_extract(g.s, none, &(md_gto_iso_gpu_desc_t){.cell_size = 0.2, .iso = {0.05}}, &nm));
+    EXPECT_EQ(nm.vertex_count, 0u);
+    md_gto_iso_gpu_mesh_free(g.s, &nm);
+    md_gto_iso_gpu_set_destroy(g.s, none);
+    md_gto_iso_field_destroy(faint);
+    free(box); free(at_radius); free(r2);
+    md_gto_iso_gpu_set_destroy(g.s, set);
+    md_gto_iso_field_destroy(f);
+    free(sh); free(xyz); free(C);
+    iso_dens_src_free(&s);
+    md_gto_iso_gpu_shutdown();
+    iso_gpu_free(&g);
+}
+
+// One orbital's extraction in one submission, with room by the counts of earlier ones (isog_guess_get), gives the
+// triangles the one which waits for its counts gives, to the bit: with the room it needs, with too little (made again
+// then), and where the last orbital of the same shape left too little for the next.
+UTEST(gto_iso_gpu_lib, guessed_counts_like_waited) {
+    iso_gpu_t g;
+    if (!iso_gpu_init(&g)) { iso_gpu_free(&g); UTEST_SKIP(iso_gpu_no_device()); }
+    md_gto_iso_gpu_initialize(g.dev);
+    iso_dens_src_t s;
+    ASSERT_TRUE(iso_dens_src_load_ex(&s, "amide.h5", false));
+    md_allocator_i* heap = md_get_heap_allocator();
+    const size_t lumo = vlx_test_lumo_idx(&s.t, MD_STR_LIT("orbital/alpha/occupation"));
+    const size_t of[] = {0, lumo - 1, lumo + 3, lumo};     // a core orbital first: the next needs far more room than it
+    static const int guesses[] = {0, 1, 1, 2, 2};
+    enum { NG = (int)(sizeof(guesses) / sizeof(guesses[0])) };
+    const int saved = isog_guess, chunks = isog_chunks;
+    isog_chunks = 1;        // an octree that takes long, as on a GPU others use too, else makes chunks, which leave no guess
+    memset(isog_guesses, 0, sizeof(isog_guesses));
+    uint32_t again = 0;
+    for (int v = 0; v < 3; ++v) {               // edges split or not; the mesh on the host too
+        for (int k = 0; k < (int)(sizeof(of) / sizeof(of[0])); ++k) {
+            md_gto_iso_field_t* f = md_gto_iso_field_create(&s.basis, s.xyz, 0, s.C + of[k] * s.num_ao, heap);
+            ASSERT_TRUE(f != NULL);
+            const md_gto_iso_field_t* one[1] = {f};
+            md_gto_iso_gpu_set_t* set = md_gto_iso_gpu_set_create(g.s, &s.basis, s.xyz, 0, one, 1, heap);
+            ASSERT_TRUE(set != NULL);
+            md_gto_iso_gpu_desc_t gd = {.cell_size = 0.2, .project_iterations = 8, .relax_iterations = 3, .split_tol = v ? 0.01 : 0.0, .read_back = v == 2};
+            gd.iso[0] = 0.05;
+            iso_tri9_t* want = NULL;
+            md_gto_iso_gpu_mesh_t ref = {0};
+            // guessed first, by what the orbital before left; then the reference, and guessed by its own
+            for (int i = -1; i < NG; ++i) {
+                isog_guess = i < 0 ? 1 : guesses[i];
+                if (i == 0) memset(isog_guesses, 0, sizeof(isog_guesses));
+                md_gto_iso_gpu_job_t* job = md_gto_iso_gpu_job_begin(g.s, set, &gd);
+                ASSERT_TRUE(job != NULL);
+                const bool guessed = job->guessed;
+                EXPECT_EQ(guessed, isog_guess != 0 && (i >= 0 || k || v == 2));     // another split_tol is another shape
+                ASSERT_EQ((int)md_gto_iso_gpu_job_poll(job, -1.0), (int)MD_GTO_ISO_GPU_JOB_DONE);
+                const bool more = guessed && !job->guessed;
+                again += more;
+                EXPECT_TRUE(isog_guess != 2 || more);
+                md_gto_iso_gpu_mesh_t m;
+                ASSERT_TRUE(md_gto_iso_gpu_job_end(job, &m));
+                float*    pos = (float*)malloc(sizeof(float) * 4 * (m.vertex_count + 1));
+                uint32_t* idx = (uint32_t*)malloc(sizeof(uint32_t) * (m.index_count + 1));
+                ASSERT_TRUE(md_gto_iso_gpu_mesh_read_all(g.s, &m, pos, NULL, idx));
+                if (v == 2) {
+                    ASSERT_TRUE(m.host_position != NULL && m.host_index != NULL);
+                    EXPECT_EQ(memcmp(m.host_position, pos, sizeof(float) * 4 * m.vertex_count), 0);
+                    EXPECT_EQ(memcmp(m.host_index, idx, sizeof(uint32_t) * m.index_count), 0);
+                }
+                iso_tri9_t* tris = iso_canon_tris(pos, idx, m.index_count);
+                free(pos); free(idx);
+                EXPECT_GT(m.index_count, 0u);
+                if (!want) {
+                    want = tris;
+                    ref = m;
+                } else {
+                    EXPECT_EQ(m.vertex_count, ref.vertex_count);
+                    ASSERT_EQ(m.index_count, ref.index_count);
+                    EXPECT_EQ(m.num_bricks, ref.num_bricks);
+                    EXPECT_EQ(m.num_corner_slots, ref.num_corner_slots);
+                    EXPECT_EQ(m.open_edges, ref.open_edges);
+                    EXPECT_EQ(memcmp(m.vertex_count_of, ref.vertex_count_of, sizeof(ref.vertex_count_of)), 0);
+                    EXPECT_EQ(memcmp(m.index_offset, ref.index_offset, sizeof(ref.index_offset)), 0);
+                    uint32_t diff = 0;
+                    for (uint32_t t = 0; t < m.index_count / 3; ++t) diff += iso_tri9_cmp(&tris[t], &want[t]) != 0;
+                    EXPECT_EQ(diff, 0u);
+                    free(tris);
+                }
+                md_gto_iso_gpu_mesh_free(g.s, &m);
+            }
+            printf("  orbital %3d%s%s: %6u vertices, %6u triangles\n", (int)of[k], v ? ", split" : "", v == 2 ? ", read back" : "", ref.vertex_count, ref.index_count / 3);
+            free(want);
+            md_gto_iso_gpu_set_destroy(g.s, set);
+            md_gto_iso_field_destroy(f);
+        }
+    }
+    printf("  made again: %u\n", again);
+    EXPECT_GT(again, 24u);                      // those of too small a guess, and one of the core orbital's
+    isog_guess = saved;
+    isog_chunks = chunks;
+    iso_dens_src_free(&s);
+    md_gto_iso_gpu_shutdown();
+    iso_gpu_free(&g);
+}
+
 // The extraction as a job (md_gto_iso_gpu_job_*): polled without waiting, with other work on the stream
 // between the polls (a temp scope, a fill), it gives the mesh md_gto_iso_gpu_extract gives, to the bit;
 // its host copy (desc.read_back) is that mesh; a job ended before it is done keeps no device memory.
@@ -4280,7 +4945,7 @@ UTEST(gto_iso_gpu_lib, split_matches_cpu) {
             for (int i = 0; i < 2; ++i) ASSERT_TRUE(md_gto_iso_gpu_mesh_read(g.s, &gm[i], (uint32_t)k, &hm[i], heap));
             nv += hm[1].vertex_count;
             ni += hm[1].index_count;
-            const iso_field_t* f = &by[k]->f;
+            const iso_field_t* f = iso_api_field(by[k]);
             for (int sh = 0; sh < 2; ++sh) {
                 if (!hm[0].sheet_vertex_count[sh]) { EXPECT_EQ(hm[1].sheet_vertex_count[sh], 0u); continue; }
                 iso_mesh_t m[2];
