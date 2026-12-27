@@ -452,6 +452,42 @@ UTEST(topo_gto, grid_deterministic_across_executors) {
     qm_test_free(&in.t);
 }
 
+// An executor that stops handing out work at any of the search's loops, from the setup's on: no result, and it says so
+typedef struct { int left; } topo_gto_stop_t;
+
+static bool topo_gto_stop_for(void* user, uint32_t count, uint32_t grain, md_range_fn body, void* arg) {
+    topo_gto_stop_t* st = (topo_gto_stop_t*)user;
+    (void)grain;
+    if (st->left-- <= 0) {
+        body(arg, 0, count / 2, 0);
+        return false;
+    }
+    body(arg, 0, count, 0);
+    return true;
+}
+
+UTEST(topo_gto, grid_stopped_by_its_executor) {
+    topo_gto_input_t in;
+    ASSERT_TRUE(topo_gto_load_water(&in));
+    md_topo_gto_desc_t desc = topo_gto_desc(&in);
+    desc.search = MD_TOPO_GTO_SEARCH_GRID;
+    int loops = 0;
+    for (bool done = false; !done && loops < 100; ++loops) {
+        topo_gto_stop_t st = { .left = loops };
+        const md_executor_t ex = { .parallel_for = topo_gto_stop_for, .user = &st, .num_threads = 1 };
+        desc.executor = &ex;
+        md_topo_extremum_graph_t graph = { .alloc = in.t.alloc };
+        md_topo_gto_info_t info;
+        done = md_topo_compute_extremum_graph_gto(&graph, &info, &desc);
+        EXPECT_EQ(!done, info.cancelled);
+        EXPECT_EQ(done, info.consistent);
+        md_topo_extremum_graph_free(&graph);
+    }
+    EXPECT_GT(loops, 6);        // the setup's two, the lattice, its cells, the candidates, the polishes, ...
+    EXPECT_LT(loops, 100);
+    qm_test_free(&in.t);
+}
+
 // rho_min as the certified search has it, and a raised cancel flag
 UTEST(topo_gto, grid_rho_min_and_cancel) {
     topo_gto_input_t in;

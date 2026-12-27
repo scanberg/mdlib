@@ -110,7 +110,7 @@ typedef enum md_topo_gto_search_t {
 } md_topo_gto_search_t;
 
 // The grid search, to tell builds apart in measurements
-#define MD_TOPO_GTO_GRID_REVISION "grid search r1 (lattice 0.4 Bohr in blocks of 8^3, AOs to 1e-5, one product a block; Newton in groups of up to 8; a check by place)"
+#define MD_TOPO_GTO_GRID_REVISION "grid search r2 (lattice 0.4 Bohr in blocks of 8^3, AOs to 1e-5, one product a block; Newton in groups of up to 8; a check by place; r2: the setup in parallel)"
 
 typedef struct md_topo_gto_desc_t {
     md_topo_gto_search_t search;
@@ -165,7 +165,7 @@ typedef struct md_topo_gto_info_t {
     int32_t  poincare_hopf;              // n_max - n_bcp + n_rcp - n_ccp: with all of them the Euler characteristic of
                                          // {rho >= rho_min}, 1 for a molecule without cavities and one more for each cavity
     double   domain_pad;                 // derived padding (Bohr) around the atoms outside which rho < rho_min
-    uint32_t local_ao_bound;             // no cube, batch or point has more local AOs (shells that can meet)
+    uint32_t local_ao_bound;             // no cube, batch or point has more local AOs (shells that can meet); certified search only
     // Screening: shells within the local radius of a cube or batch are evaluated; those between it and the
     // far radius are left out and their bound charged to that region; beyond the far radius, to all at once.
     uint32_t screening_rung;             // local radius where the AO tails reach tau 10^(rung/2) (0: the far radius)
@@ -173,7 +173,7 @@ typedef struct md_topo_gto_info_t {
     double   screening_radius_far;
     double   screening_tail_sampled;     // the largest Hessian tail sampled when the rung was chosen
     double   screening_tail_max;         // the largest Hessian tail charged to a GPU batch (rounded up)
-    double   screening_aos_local;        // local AOs at an atom with the local radius, and with the far one (averages)
+    double   screening_aos_local;        // local AOs at an atom with the local radius, and with the far one (averages); certified search only
     double   screening_aos_far;
     md_topo_gto_cluster_t clusters[MD_TOPO_GTO_MAX_CLUSTERS];
     // GPU sweep only (md_topo_compute_extremum_graph_gto_gpu)

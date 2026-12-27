@@ -2450,6 +2450,103 @@ static double cpg_pad_bound(const cpg_ctx_t* ctx, double pad, const double* M, i
     return b;
 }
 
+// What the setup takes of the whole of D, in one pass over its kept tiles, a tile pair for both of its orders. In chunks of
+// tile rows with sums of their own, added up in their order: the same whatever threads took them.
+//   Ri[3 i + o]  sum_j |D_ij| phimax_j^(o)
+//   M[k K + l]   |D_ij| summed over the AO pairs with keys k and l, both orders in one of the two entries: for quadratic
+//                forms (cpg_pad_bound). NULL: not made
+#define CPG_DSUM_CHUNKS 32u
+#define CPG_DSUM_BYTES  (64u << 20)     // of the chunks' M: fewer chunks past it
+
+typedef struct cpg_dsum_t {
+    const md_gto_dmat_t* dm;
+    const int*    ao_key;
+    const double* phimax;       // [3 K]
+    size_t   N, K;
+    uint32_t chunks;
+    double*  Ri;                // [3 N] per chunk
+    double*  M;                 // [K K] per chunk
+} cpg_dsum_t;
+
+static void cpg_dsum_piece(void* arg, uint32_t beg, uint32_t end, uint32_t thread_idx) {
+    (void)thread_idx;
+    const cpg_dsum_t* S = (const cpg_dsum_t*)arg;
+    const md_gto_dmat_t* dm = S->dm;
+    const uint64_t num = dm->row_ptr[dm->nt];
+    for (uint32_t ch = beg; ch < end; ++ch) {
+        double* Ri = S->Ri + ch * 3 * S->N;
+        double* M  = S->M ? S->M + ch * S->K * S->K : NULL;
+        md_memset(Ri, 0, sizeof(double) * 3 * S->N);
+        if (M) md_memset(M, 0, sizeof(double) * S->K * S->K);
+        for (uint32_t I = 0; I < dm->nt; ++I) {
+            // the chunk's rows: those that begin in its part of the entries
+            if (dm->row_ptr[I] * S->chunks < ch * num) continue;
+            if (dm->row_ptr[I] * S->chunks >= (ch + 1) * num) break;
+            const int32_t* ai = dm->perm + 16 * (size_t)I;
+            double pi[16][3] = { { 0 } }, si[16][3] = { { 0 } };
+            for (int a = 0; a < 16; ++a) if (ai[a] >= 0) md_memcpy(pi[a], S->phimax + 3 * S->ao_key[ai[a]], sizeof(pi[a]));
+            for (uint64_t e = dm->row_ptr[I]; e < dm->row_ptr[I + 1]; ++e) {
+                const uint32_t J = dm->cols[e];
+                const int32_t* aj = dm->perm + 16 * (size_t)J;
+                const double* t = dm->tiles + 256 * e;
+                double pj[3][16] = { { 0 } }, sj[3][16], d[16];
+                for (int c = 0; c < 16; ++c) if (aj[c] >= 0) for (int o = 0; o < 3; ++o) pj[o][c] = S->phimax[3 * S->ao_key[aj[c]] + o];
+                md_256d vj[3][4];
+                for (int o = 0; o < 3; ++o) for (int v = 0; v < 4; ++v) vj[o][v] = md_mm256_setzero_pd();
+                for (int a = 0; a < 16; ++a) {
+                    if (ai[a] < 0) continue;
+                    md_256d vi[3], p[3];
+                    for (int o = 0; o < 3; ++o) { vi[o] = md_mm256_setzero_pd(); p[o] = md_mm256_set1_pd(pi[a][o]); }
+                    for (int v = 0; v < 4; ++v) {
+                        const md_256d x = md_mm256_abs_pd(md_mm256_loadu_pd(t + 16 * a + 4 * v));
+                        md_mm256_storeu_pd(d + 4 * v, x);
+                        for (int o = 0; o < 3; ++o) {
+                            vi[o] = md_mm256_fmadd_pd(x, md_mm256_loadu_pd(pj[o] + 4 * v), vi[o]);
+                            vj[o][v] = md_mm256_fmadd_pd(x, p[o], vj[o][v]);
+                        }
+                    }
+                    for (int o = 0; o < 3; ++o) si[a][o] += md_mm256_reduce_add_pd(vi[o]);
+                    if (!M) continue;
+                    double* m = M + (size_t)S->ao_key[ai[a]] * S->K;
+                    const double w = I == J ? 1.0 : 2.0;
+                    for (int c = 0; c < 16; ++c) if (aj[c] >= 0) m[S->ao_key[aj[c]]] += w * d[c];
+                }
+                if (I == J) continue;
+                for (int o = 0; o < 3; ++o) for (int v = 0; v < 4; ++v) md_mm256_storeu_pd(sj[o] + 4 * v, vj[o][v]);
+                for (int c = 0; c < 16; ++c) if (aj[c] >= 0) for (int o = 0; o < 3; ++o) Ri[3 * (size_t)aj[c] + o] += sj[o][c];
+            }
+            for (int a = 0; a < 16; ++a) if (ai[a] >= 0) for (int o = 0; o < 3; ++o) Ri[3 * (size_t)ai[a] + o] += si[a][o];
+        }
+    }
+}
+
+// The rung sampling of cpg_run_init: per row of sample points, the largest Hessian tail each rung carries at one of them
+typedef struct cpg_rung_sample_t {
+    const cpg_ctx_t* ctx;
+    double  org[3], sp;         // the first point and the spacing
+    int     np[3];
+    double* worst;              // [CPG_RUNGS] per thread_idx
+} cpg_rung_sample_t;
+
+static void cpg_rung_sample_piece(void* arg, uint32_t beg, uint32_t end, uint32_t thread_idx) {
+    const cpg_rung_sample_t* S = (const cpg_rung_sample_t*)arg;
+    const cpg_ctx_t* ctx = S->ctx;
+    double* worst = S->worst + (size_t)thread_idx * CPG_RUNGS;
+    for (uint32_t i = beg; i < end; ++i) for (int x = 0; x < S->np[0]; ++x) {
+        const double p[3] = { S->org[0] + x * S->sp, S->org[1] + (i % (uint32_t)S->np[1]) * S->sp, S->org[2] + (i / (uint32_t)S->np[1]) * S->sp };
+        double hist[CPG_RUNGS] = {0};
+        for (int si = 0; si < ctx->nshell; ++si) {
+            const cpg_shell_t* sh = &ctx->shell[si];
+            const double d2 = cpg_box_dist2(sh->A, p, 0.0);
+            if (d2 >= ctx->rung_r2[(size_t)sh->cls * CPG_RUNGS]) continue;     // far
+            const int m = cpg_screen_rung(ctx, sh, d2);
+            if (m > 0) hist[m] += ctx->rung_tau[m] * sh->tw[2];
+        }
+        double acc = 0.0;
+        for (int m = 1; m < CPG_RUNGS; ++m) { acc += hist[m]; worst[m] = fmax(worst[m], acc); }
+    }
+}
+
 static void cpg_run_init(cpg_run_t* R, const md_topo_gto_desc_t* desc) {
     md_memset(R, 0, sizeof(*R));
     R->desc = desc;
@@ -2594,29 +2691,24 @@ static void cpg_run_init(cpg_run_t* R, const md_topo_gto_desc_t* desc) {
     // below t at a point adds at most 2 t sum_{i in s} (Ri0, Ri0 + Ri1, Ri0 + 2 Ri1 + Ri2) to rho, grad and
     // the Hessian there (the pairs it is in, both orders): its tail weights tw. Every shell at once, each
     // below tau: the global tails.
-    double* Ri = (double*)md_alloc(heap, sizeof(double) * 3 * (size_t)N);
-    md_memset(Ri, 0, sizeof(double) * 3 * (size_t)N);
-    // over the kept tiles: an entry of an off-diagonal tile is in row i and, as D_ji, in row j
-    for (uint32_t I = 0; I < dm->nt; ++I) {
-        for (uint64_t e = dm->row_ptr[I]; e < dm->row_ptr[I + 1]; ++e) {
-            const uint32_t J = dm->cols[e];
-            const double* t = dm->tiles + 256 * e;
-            for (uint32_t a = 0; a < 16; ++a) {
-                const int32_t i = dm->perm[16 * I + a];
-                if (i < 0) continue;
-                for (uint32_t c = 0; c < 16; ++c) {
-                    const int32_t j = dm->perm[16 * J + c];
-                    if (j < 0) continue;
-                    const double d = fabs(t[a * 16 + c]);
-                    const double* pj = phimax + ao_key[j] * 3;
-                    Ri[3 * i + 0] += d * pj[0]; Ri[3 * i + 1] += d * pj[1]; Ri[3 * i + 2] += d * pj[2];
-                    if (I != J) {
-                        const double* pi = phimax + ao_key[i] * 3;
-                        Ri[3 * j + 0] += d * pi[0]; Ri[3 * j + 1] += d * pi[1]; Ri[3 * j + 2] += d * pi[2];
-                    }
-                }
-            }
+    // And M for the search domain (below): with T^T |D| T, T depending only on the AO key, a sum over key pairs.
+    const bool by_key = (size_t)K * K <= (size_t)N * N && K <= 2048;
+    const size_t KK = by_key ? (size_t)K * K : 0;
+    cpg_dsum_t sum = { .dm = dm, .ao_key = ao_key, .phimax = phimax, .N = (size_t)N, .K = (size_t)K, .chunks = CPG_DSUM_CHUNKS };
+    while (sum.chunks > 1 && sum.chunks * KK * sizeof(double) > CPG_DSUM_BYTES) sum.chunks /= 2;
+    double* Ri = (double*)md_alloc(heap, sizeof(double) * 3 * (size_t)N * sum.chunks);
+    double* M  = by_key ? (double*)md_alloc(heap, sizeof(double) * KK * sum.chunks) : NULL;
+    sum.Ri = Ri;
+    sum.M = M;
+    if (md_parallel_for(desc->executor, sum.chunks, 1, cpg_dsum_piece, &sum)) {
+        for (uint32_t ch = 1; ch < sum.chunks; ++ch) {
+            for (size_t i = 0; i < 3 * (size_t)N; ++i) Ri[i] += Ri[ch * 3 * (size_t)N + i];
+            for (size_t i = 0; i < KK; ++i) M[i] += M[ch * KK + i];
         }
+    } else {
+        R->info.cancelled = true;       // nothing is searched: what follows needs only to be finite
+        md_memset(Ri, 0, sizeof(double) * 3 * (size_t)N);
+        if (M) md_memset(M, 0, sizeof(double) * KK);
     }
     md_free(heap, phimax, sizeof(double) * K * 3);
     double Rs[3] = {0, 0, 0};
@@ -2633,7 +2725,7 @@ static void cpg_run_init(cpg_run_t* R, const md_topo_gto_desc_t* desc) {
         Rs[0] += R0; Rs[1] += R1; Rs[2] += R2;
         sh->cls = shell_cls[si];
     }
-    md_free(heap, Ri, sizeof(double) * 3 * (size_t)N);
+    md_free(heap, Ri, sizeof(double) * 3 * (size_t)N * sum.chunks);
     const double tail_target = 1.0e-12;
     ctx->tau = tail_target / (2.0 * (Rs[0] + 2.0 * Rs[1] + Rs[2]) + 1e-300);
     ctx->tail_rho = 2.0 * ctx->tau * Rs[0];
@@ -2668,8 +2760,10 @@ static void cpg_run_init(cpg_run_t* R, const md_topo_gto_desc_t* desc) {
     //     (e = 2.5 h_root: a GPU batch, P +- 2.5 hc with hc <= h_root; a CPU cube's inflated enclosure is
     //     1.5 h). Generous by 1e-6 for the GPU's conservative screen. n_bound: no local list holds more
     //     AOs (every shell of a list meets every other one of it).
+    //     Of the certified search: the grid search's lists are its own.
+    const bool certified = desc->search != MD_TOPO_GTO_SEARCH_GRID;
     uint32_t n_bound = 0;
-    {
+    if (certified) {
         const double rho2 = 2.0 * sqrt(3.0) * 2.5 * h_root;
         uint32_t* nmeet = (uint32_t*)md_alloc(heap, sizeof(uint32_t) * NS);
         for (int si = 0; si < NS; ++si) nmeet[si] = (uint32_t)ctx->shell[si].ncart;
@@ -2690,34 +2784,11 @@ static void cpg_run_init(cpg_run_t* R, const md_topo_gto_desc_t* desc) {
     R->info.local_ao_bound = n_bound;
 
     // --- search domain: outside AABB(atoms) +- pad every point is >= pad from every centre; rho <= T^T |D| T.
-    //     T depends only on the AO key, so T^T |D| T = sum over key pairs of T_k T_l M_kl, M_kl the sum of
-    //     |D_ij| over AO pairs with those keys: one pass over D, then K^2 per bisection step.
+    //     With M that is K^2 per bisection step, without it a pass over D.
     double amin[3] = { DBL_MAX, DBL_MAX, DBL_MAX }, amax[3] = { -DBL_MAX, -DBL_MAX, -DBL_MAX };
     for (int si = 0; si < NS; ++si) for (int k = 0; k < 3; ++k) { amin[k] = fmin(amin[k], ctx->shell[si].A[k]); amax[k] = fmax(amax[k], ctx->shell[si].A[k]); }
-    const bool by_key = (size_t)K * K <= (size_t)N * N && K <= 2048;
     const int NT = by_key ? K : N;
-    double* M  = by_key ? (double*)md_alloc(heap, sizeof(double) * (size_t)K * K) : NULL;
     double* T0 = (double*)md_alloc(heap, sizeof(double) * NT);
-    if (by_key) {
-        md_memset(M, 0, sizeof(double) * (size_t)K * K);
-        for (uint32_t I = 0; I < dm->nt; ++I) {
-            for (uint64_t e = dm->row_ptr[I]; e < dm->row_ptr[I + 1]; ++e) {
-                const uint32_t J = dm->cols[e];
-                const double* t = dm->tiles + 256 * e;
-                for (uint32_t a = 0; a < 16; ++a) {
-                    const int32_t i = dm->perm[16 * I + a];
-                    if (i < 0) continue;
-                    for (uint32_t c = 0; c < 16; ++c) {
-                        const int32_t j = dm->perm[16 * J + c];
-                        if (j < 0) continue;
-                        const double d = fabs(t[a * 16 + c]);
-                        M[(size_t)ao_key[i] * K + ao_key[j]] += d;
-                        if (I != J) M[(size_t)ao_key[j] * K + ao_key[i]] += d;
-                    }
-                }
-            }
-        }
-    }
     double plo = 0.0, phi = 1.0;
     for (;;) {
         const double b = cpg_pad_bound(ctx, phi, M, K, ncls, cls_rep, cls_key, T0);
@@ -2730,7 +2801,7 @@ static void cpg_run_init(cpg_run_t* R, const md_topo_gto_desc_t* desc) {
         if (b < ctx->eps) phi = mid; else plo = mid;
     }
     md_free(heap, T0, sizeof(double) * NT);
-    if (M) md_free(heap, M, sizeof(double) * (size_t)K * K);
+    if (M) md_free(heap, M, sizeof(double) * KK * sum.chunks);
     md_free(heap, ao_key, sizeof(int) * N);
     md_free(heap, cls_key, sizeof(int) * (NS + 1));
     md_free(heap, cls_rep, sizeof(int) * NS);
@@ -2754,32 +2825,25 @@ static void cpg_run_init(cpg_run_t* R, const md_topo_gto_desc_t* desc) {
         const double sp = fmax(2.0 * h_root, ext / 16.0);
         int np[3];
         for (int k = 0; k < 3; ++k) np[k] = MD_MAX(1, (int)ceil((amax[k] - amin[k] + 2.0 * pad) / sp));
-        double worst[CPG_RUNGS] = {0};
         ctx->rung_loc = CPG_RUNGS - 1;     // cpg_screen_rung: every rung
-        for (int z = 0; z < np[2]; ++z) for (int y = 0; y < np[1]; ++y) for (int x = 0; x < np[0]; ++x) {
-            const double p[3] = { amin[0] - pad + (x + 0.5) * sp, amin[1] - pad + (y + 0.5) * sp, amin[2] - pad + (z + 0.5) * sp };
-            double hist[CPG_RUNGS] = {0};
-            for (int si = 0; si < NS; ++si) {
-                const cpg_shell_t* sh = &ctx->shell[si];
-                const double d2 = cpg_box_dist2(sh->A, p, 0.0);
-                if (d2 >= ctx->rung_r2[(size_t)sh->cls * CPG_RUNGS]) continue;     // far
-                const int m = cpg_screen_rung(ctx, sh, d2);
-                if (m > 0) hist[m] += ctx->rung_tau[m] * sh->tw[2];
-            }
-            double acc = 0.0;
-            for (int m = 1; m < CPG_RUNGS; ++m) { acc += hist[m]; worst[m] = fmax(worst[m], acc); }
-        }
+        double* worst = (double*)md_alloc(heap, sizeof(double) * CPG_RUNGS * nthreads);
+        md_memset(worst, 0, sizeof(double) * CPG_RUNGS * nthreads);
+        cpg_rung_sample_t smp = { .ctx = ctx, .sp = sp, .np = { np[0], np[1], np[2] }, .worst = worst };
+        for (int k = 0; k < 3; ++k) smp.org[k] = amin[k] - pad + 0.5 * sp;
+        if (!md_parallel_for(desc->executor, (uint32_t)(np[1] * np[2]), 1, cpg_rung_sample_piece, &smp)) R->info.cancelled = true;
+        for (int t = 1; t < nthreads; ++t) for (int m = 1; m < CPG_RUNGS; ++m) worst[m] = fmax(worst[m], worst[(size_t)t * CPG_RUNGS + m]);
         int loc = 0;
         while (loc + 1 < CPG_RUNGS && worst[loc + 1] <= target) loc++;
         ctx->rung_loc = loc;
         R->info.screening_tail_sampled = worst[loc];
+        md_free(heap, worst, sizeof(double) * CPG_RUNGS * nthreads);
     }
     R->info.screening_rung = (uint32_t)ctx->rung_loc;
     for (int si = 0; si < NS; ++si) {
         cpg_shell_t* sh = &ctx->shell[si];
         sh->radius_trace = sqrt(ctx->rung_r2[(size_t)sh->cls * CPG_RUNGS + ctx->rung_loc]);
     }
-    {
+    if (certified) {
         // the local AO count at the atoms with the local and with the far radius (a point there): what the
         // rung saves where the work is
         uint64_t nl = 0, nf = 0, nat = 0;
@@ -3317,7 +3381,7 @@ static uint32_t cpg_run_grid_check(cpg_run_t* R, cpg_grid_t* G, const cpg_zero_t
     md_allocator_i* heap = R->heap;
     const double link = CPG_GRID_LINK * G->s, near = 0.5;
     const int nz = (int)md_array_size(zeros), n = nz + (int)md_array_size(R->cps);
-    if (n == 0) return 0;
+    if (n <= 0) return 0;
     cpg_zero_t* all = (cpg_zero_t*)md_alloc(heap, sizeof(cpg_zero_t) * n);
     int* parent = (int*)md_alloc(heap, sizeof(int) * n);
     cpg_bins_t bins, pbins;
@@ -3735,7 +3799,7 @@ bool md_topo_gto_reach(md_topo_gto_reach_t* out, const md_topo_gto_desc_t* desc,
     cpg_run_t R;
     const md_tick_t t0 = md_tick_now();
     cpg_run_init(&R, desc);
-    bool ok = R.ok;
+    bool ok = R.ok && !R.info.cancelled;
     if (ok) {
         const cpg_ctx_t* ctx = R.ctx;
         const int NS = ctx->nshell;
