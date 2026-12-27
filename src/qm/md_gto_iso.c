@@ -895,11 +895,17 @@ typedef struct iso_ao_radial_t {    // a contracted radial function and its l: w
     double nrm[ISO_MAX_CART];
     int8_t ijk[ISO_MAX_CART][3];
     double r2_cut;                  // every AO of such a shell below ISO_EVAL_EPS beyond this
+    double most;                    // the most any of its AOs is anywhere
+    double most_k;                  // and with exp(ISO_AO_DECAY d) at the distance d: an AO is at most most_k exp(-ISO_AO_DECAY d)
 } iso_ao_radial_t;
+
+#define ISO_AO_DECAY 0.5
 
 typedef struct iso_ao_shell_t {     // one contracted shell of the basis, for point evaluation
     double c[3];
     int    l, ncart, nprim, ao;
+    int    src;                     // its first AO in the basis: ao, but where not every shell is taken (iso_ao_pick_t)
+    double weight;                  // its iso_ao_pick_t.weight
     const double* alpha;            // [nprim]; these and r2_cut are its radial function's
     const double* coef;             // [nprim]
     const double* nrm;              // [ncart]
@@ -913,6 +919,13 @@ static bool iso_ao_radial_is(const iso_ao_radial_t* r, const md_gto_shell_t* sh,
     for (int q = 0; q < r->nprim; ++q) if (r->alpha[q] != alpha[q] || r->coef[q] != coeff[q]) return false;
     return true;
 }
+
+// Which shells of a basis to take: those of which an AO times the shell's weight reaches eps somewhere
+typedef struct iso_ao_pick_t {
+    const double* weight;           // [num_shells]
+    double        eps;
+    md_array(float) left_out;       // of each other one: its centre, and what its AOs add up to at most (iso_ao_radial_t.most_k)
+} iso_ao_pick_t;
 
 typedef struct iso_density_t {
     int             num_fn, num_terms, num_ao, num_ao_shells;
@@ -1016,15 +1029,15 @@ static void iso_density_eval(const iso_density_t* d, const double p[3], int orde
     if (buf != stack) free(buf);
 }
 
-// The basis as contracted shells for point evaluation, what those of one radial function (and l) share kept once.
-static bool iso_density_ao_shells(iso_density_t* d, const md_gto_basis_t* basis, const float* atom_xyz) {
+// The basis as contracted shells for point evaluation, what those of one radial function (and l) share kept once. pick: not
+// all of them, NULL: all.
+static bool iso_density_ao_shells(iso_density_t* d, const md_gto_basis_t* basis, const float* atom_xyz, iso_ao_pick_t* pick) {
     md_allocator_i* heap = md_get_heap_allocator();
-    d->num_ao_shells = (int)basis->num_shells;
+    d->num_ao_shells = 0;
     d->ao_shells = (iso_ao_shell_t*)malloc(sizeof(iso_ao_shell_t) * (basis->num_shells + 1));
-    int ao = 0, u = -1;
+    int ao = 0, src = 0, u = -1;
     for (uint32_t si = 0; si < basis->num_shells; ++si) {
         const md_gto_shell_t* sh = &basis->shells[si];
-        iso_ao_shell_t* s = &d->ao_shells[si];
         if (sh->l > MD_GTO_MAX_ANGULAR_MOMENTUM || sh->num_primitives > ISO_MAX_PRIM) return false;
         const int num = (int)md_array_size(d->ao_radial);
         const float* alpha = basis->alpha + sh->primitive_offset;
@@ -1055,15 +1068,34 @@ static bool iso_density_ao_shells(iso_density_t* d, const md_gto_basis_t* basis,
             }
             t.r0 = sqrt(r.l / (2.0 * amin));
             r.r2_cut = iso_tail_fn_reach2(&t, ISO_EVAL_EPS * 1.0e-2);
+            // the sum of its primitives' own most, r^l exp(k r - a r^2) at the r where l / r + k = 2 a r
+            for (int q = 0; q < r.nprim; ++q) {
+                const double a = r.alpha[q], k = ISO_AO_DECAY, r1 = sqrt(r.l / (2.0 * a)), r2 = (k + sqrt(k * k + 8.0 * a * r.l)) / (4.0 * a);
+                r.most   += t.w[q] * iso_ipow(r1, r.l) * exp(-a * r1 * r1) * (1.0 + 1.0e-12);
+                r.most_k += t.w[q] * iso_ipow(r2, r.l) * exp(k * r2 - a * r2 * r2) * (1.0 + 1.0e-12);
+            }
             md_array_push(d->ao_radial, r, heap);
         }
+        const int ncart = (int)((sh->l + 1) * (sh->l + 2) / 2);
+        const float* c = atom_xyz + 3 * (size_t)sh->atom_idx;
+        const double weight = pick ? pick->weight[si] : 0.0;
+        src += ncart;
+        if (pick && !(weight * d->ao_radial[u].most >= pick->eps)) {
+            if (weight == 0.0) continue;
+            const float lo[4] = { c[0], c[1], c[2], (float)(weight * d->ao_radial[u].most_k * ncart) };
+            md_array_push_array(pick->left_out, lo, 4, heap);
+            continue;
+        }
+        iso_ao_shell_t* s = &d->ao_shells[d->num_ao_shells++];
         s->l = (int)sh->l;
-        s->ncart = (int)md_gto_num_cart_ao(sh->l);
+        s->ncart = ncart;
         s->nprim = (int)sh->num_primitives;
         s->ao = ao;
+        s->src = src - ncart;
+        s->weight = weight;
         s->radial = u;
-        for (int k = 0; k < 3; ++k) s->c[k] = atom_xyz[3 * sh->atom_idx + k];
-        ao += s->ncart;
+        for (int k = 0; k < 3; ++k) s->c[k] = c[k];
+        ao += ncart;
     }
     for (int si = 0; si < d->num_ao_shells; ++si) {
         iso_ao_shell_t* s = &d->ao_shells[si];
@@ -1083,19 +1115,13 @@ static bool iso_density_ao_shells(iso_density_t* d, const md_gto_basis_t* basis,
 static void iso_radial_init(iso_density_t* d) {
     md_allocator_i* heap = md_get_heap_allocator();
     iso_field_t* radial = &d->radial;
-    const int ns = d->num_ao_shells;
-    int* first = (int*)malloc(sizeof(int) * (ns + 1));      // the first shell of each
-    int num = 0;
+    const int num = (int)md_array_size(d->ao_radial);
     size_t num_prim = 0;
-    for (int si = 0; si < ns; ++si) {
-        if (d->ao_shells[si].radial != num) continue;       // numbered as the shells first have them
-        first[num++] = si;
-        num_prim += d->ao_shells[si].nprim;
-    }
+    for (int u = 0; u < num; ++u) num_prim += d->ao_radial[u].nprim;
     radial->numbers = (double*)malloc(sizeof(double) * (2 * num_prim + 1));
     double* numbers = radial->numbers;
     for (int u = 0; u < num; ++u) {
-        const iso_ao_shell_t* a = &d->ao_shells[first[u]];
+        const iso_ao_radial_t* a = &d->ao_radial[u];
         iso_shell_t g = {0};
         g.l = a->l;
         g.ncart = 1;
@@ -1107,7 +1133,6 @@ static void iso_radial_init(iso_density_t* d) {
         for (int q = 0; q < a->nprim; ++q) { g.alpha[q] = a->alpha[q]; g.w[q] = a->coef[q]; }
         md_array_push(radial->shells, g, heap);
     }
-    free(first);
     radial->num_shells = num;
     iso_field_crits(radial, 1);
 }
@@ -1139,7 +1164,7 @@ static bool iso_field_init_density(iso_field_t* f, const md_gto_basis_t* basis, 
     d->num_terms = num_terms;
     d->terms = (iso_term_t*)malloc(sizeof(iso_term_t) * (num_terms + 1));
     memcpy(d->terms, terms, sizeof(iso_term_t) * num_terms);
-    if (!iso_density_ao_shells(d, basis, atom_xyz)) return false;
+    if (!iso_density_ao_shells(d, basis, atom_xyz, NULL)) return false;
     const int nao = d->num_ao;
     d->C = (double*)malloc(sizeof(double) * (size_t)nao * num_fn + 1);
     d->Cabs = (double*)malloc(sizeof(double) * (size_t)nao * num_fn + 1);

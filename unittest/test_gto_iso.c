@@ -4223,6 +4223,91 @@ UTEST(gto_iso_gpu_lib, shells_left_out_are_bounded) {
     }
     printf("  a block's bound at least %.2f times what its shells left out add\n", tightest);
     EXPECT_EQ(below, 0u);
+
+    // and the shells the set does not have at all, which never reach the cutoff: what they add is in its left_out
+    EXPECT_LT(ns, many.num_shells);
+    EXPECT_GT(ns, 0u);
+    md_temp_scope_t temp = md_temp_begin();
+    iso_ao_pick_t pick = { .weight = isog_shell_weights(temp, &many, (const md_gto_iso_field_t* const*)&f, 1), .eps = 1.0e-6 };
+    iso_density_t B = {0};
+    ASSERT_TRUE(iso_density_ao_shells(&B, &many, xyz, &pick));
+    EXPECT_EQ((uint32_t)B.num_ao_shells, ns);
+    uint8_t* has = (uint8_t*)calloc(N * s.num_ao, 1);
+    for (int j = 0; j < B.num_ao_shells; ++j) has[B.ao_shells[j].src] = 1;
+    double most = 0.0, reach = 0.0;
+    for (int i = 0; i < 4000; ++i) {
+        double p[3], sum = 0.0;
+        const size_t atom = (size_t)i % (N * na);           // about the atoms: farther off there is less
+        for (int k = 0; k < 3; ++k) {
+            seed = seed * 1664525u + 1013904223u;
+            p[k] = xyz[3 * atom + k] + 6.0 * ((seed >> 8) / 16777216.0 - 0.5);
+        }
+        size_t ao = 0;
+        for (uint32_t j = 0; j < many.num_shells; ++j) {
+            const md_gto_shell_t* a = &many.shells[j];
+            const uint32_t nc = md_gto_num_cart_ao(a->l);
+            const float* c = xyz + 3 * (size_t)a->atom_idx;
+            const double d2 = (p[0] - c[0]) * (p[0] - c[0]) + (p[1] - c[1]) * (p[1] - c[1]) + (p[2] - c[2]) * (p[2] - c[2]);
+            double v = 0.0;
+            for (uint32_t q = 0; q < a->num_primitives; ++q) v += fabs(many.coeff[a->primitive_offset + q]) * exp(-many.alpha[a->primitive_offset + q] * d2);
+            for (uint32_t n = 0; n < nc && !has[ao]; ++n) {
+                int x, y, z;
+                md_gto_cart_ijk(&x, &y, &z, a->l, n);
+                const double one = fabs(C[ao + n]) * fabs(md_gto_cart_norm_factor(x, y, z)) * pow(d2, 0.5 * a->l) * v;
+                sum += one;
+                reach = MD_MAX(reach, one);
+            }
+            ao += nc;
+        }
+        most = MD_MAX(most, sum);
+    }
+    printf("  %u of %u shells; the others add up to %.2e at most, bound %.2e\n", ns, many.num_shells, most, set->left_out);
+    EXPECT_GT(most, 0.0);
+    EXPECT_LE(most, set->left_out);
+    EXPECT_LT(reach, 1.0e-6);
+    free(has);
+    isog_basis_free(&B);
+    md_array_free(pick.left_out, md_get_heap_allocator());
+    md_temp_end(temp);
+
+    // a finer cutoff: the set takes the shells it needs for it, and is then as one made for it
+    enum { NP = 512 };
+    float pts[3 * NP], val[2][NP];
+    for (int i = 0; i < 3 * NP; ++i) {
+        seed = seed * 1664525u + 1013904223u;
+        pts[i] = xyz[3 * (7 * i / 3 % (int)(N * na)) + i % 3] + 4.0f * ((seed >> 8) / 16777216.0f - 0.5f);
+    }
+    const uint32_t which = 0;
+    ASSERT_TRUE(md_gto_iso_gpu_set_cutoff(g.s, set, 11));
+    EXPECT_GT(set->num_shells, ns);
+    ASSERT_TRUE(md_gto_iso_gpu_evaluate(g.s, set, &which, 1, pts, 0, NP, val[0], NULL));
+    md_gto_iso_gpu_switches_t sw0, sw;
+    md_gto_iso_gpu_switches(&sw0);
+    sw = sw0;
+    sw.eval_eps_exp = 11;
+    md_gto_iso_gpu_switches_set(&sw);
+    md_gto_iso_gpu_set_t* fine = md_gto_iso_gpu_set_create(g.s, &many, xyz, 0, (const md_gto_iso_field_t* const*)&f, 1, heap);
+    ASSERT_TRUE(fine != NULL);
+    EXPECT_EQ(fine->num_shells, set->num_shells);
+    ASSERT_TRUE(md_gto_iso_gpu_evaluate(g.s, fine, &which, 1, pts, 0, NP, val[1], NULL));
+    md_gto_iso_gpu_switches_set(&sw0);
+    int differ = 0;
+    for (int i = 0; i < NP; ++i) differ += val[0][i] != val[1][i];
+    EXPECT_EQ(differ, 0);
+    md_gto_iso_gpu_set_destroy(g.s, fine);
+
+    // an orbital of which nothing reaches the cutoff: a set without shells, and no surface
+    for (size_t i = 0; i < N * s.num_ao; ++i) C[i] *= 1.0e-9;
+    md_gto_iso_field_t* faint = md_gto_iso_field_create(&many, xyz, 0, C, heap);
+    md_gto_iso_gpu_set_t* none = faint ? md_gto_iso_gpu_set_create(g.s, &many, xyz, 0, (const md_gto_iso_field_t* const*)&faint, 1, heap) : NULL;
+    ASSERT_TRUE(none != NULL);
+    EXPECT_EQ(none->num_shells, 0u);
+    md_gto_iso_gpu_mesh_t nm;
+    ASSERT_TRUE(md_gto_iso_gpu_extract(g.s, none, &(md_gto_iso_gpu_desc_t){.cell_size = 0.2, .iso = {0.05}}, &nm));
+    EXPECT_EQ(nm.vertex_count, 0u);
+    md_gto_iso_gpu_mesh_free(g.s, &nm);
+    md_gto_iso_gpu_set_destroy(g.s, none);
+    md_gto_iso_field_destroy(faint);
     free(box); free(at_radius); free(r2);
     md_gto_iso_gpu_set_destroy(g.s, set);
     md_gto_iso_field_destroy(f);
