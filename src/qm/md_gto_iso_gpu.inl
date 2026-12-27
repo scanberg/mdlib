@@ -19,7 +19,7 @@
 // The D form's local lists keep a shell's index in 18 bits (gto_iso_gpu.slang, D_SHB)
 #define ISOG_DFORM_MAX_SHELLS ((1u << 18) - 1u)
 
-#define ISOG_REVISION "r81 (one orbital: the blocks of shells that reach a group tested by its threads at once, not in turn; r80: cells, quads and shared corners look at what there is once; r79: one orbital's upper octree levels by the shells' sizes; r78: an orbital made without what only its evaluation on the CPU needs; r77: one orbital: a shell in one load for the corners, the octree model and the projection, IsoOrbShell; r75: one orbital, corners and octree model: the shells of a group as bits, read where they are, not staged; r74: fewer operations: the octree's offsets, nodes, slots and grids by one kernel a level; uploads unordered; r73: what a frame computes on the host per shell, bounded without calls or per radial function; r72: one orbital: one submission, with room by the last extraction's counts; the split edges as masks of the vertices; r70: what the shells of a radial function share kept once, their radii derived once, for the cutoff used; r69: a field's groups hold only their own primitives, their radius in closed form; r68: one orbital: the octree's last two levels tested by a Taylor model of it over each node, iso_octree_model: a third to 0.4 of the bricks are left; r67: a set and its fields made from the distinct radial functions, not shell by shell; r66: the kernels made with the sets that use them, not all with the first; one density of one orbital by the GEMM; r65: orbitals: a shell's angular part one polynomial, the shells along a curve through space, blocks of them passed over by their boxes, one orbital's coefficients together; r64: edges split where the surface strays from them: iso_split_edges, iso_split_vertices, desc.split_tol; the buckets count triangles; r63: LOL and ELF of tiles: the corners decided by a model of the AOs, as a switch, off: iso_comp_model, GTO_ISO_CORNER_MODEL; r62: the tile pairs' index a table of every pair up to 65536 AOs (r58's), two levels past them: dm_fmt; r61's staging cache gone (no gain); r60: LOL and ELF of tiles under Windows' watchdog: their vertex projection in chunks of 8192 vertices every iteration, their corners in 8 times the chunks; r59: the tile pairs' index in two levels, gto_dmat_entry: linear in the tiles kept, not nt^2; iso_dmat_rows by the index's blocks; r58: the D form's matrices read where they are: given tiles and the given pattern not copied, per-matrix tile addresses in a table on the device; r57: the D form to 262143 shells: d_ent's shell in 18 bits, its local AO in 14; the per-item kernels past 4194240 items (vertices, quads, points): rows over y; r56: LOL and ELF of tiles in the D form: iso_dloc_corners, iso_dloc_vertices; r55: the D form past 65535 AOs; r54: densities given as their tiles alone, md_gto_iso_field_create_dmat: the D form only, from their tiles on the device; r53: the D form one kernel pair: eight waves, the lookups staged (r51's 3); r52: the octree D form's row AO clamped; r50: no factorization slack, densities as products only; r49: a density's tiles given with its field: read where they are as the set's only matrix, else copied; r47: the D form in tiles only)"
+#define ISOG_REVISION "r82 (orbitals: the shells a node leaves out bounded by how far they are, not by how many the system has; r81: one orbital: the blocks of shells that reach a group tested by its threads at once, not in turn; r80: cells, quads and shared corners look at what there is once; r79: one orbital's upper octree levels by the shells' sizes; r78: an orbital made without what only its evaluation on the CPU needs; r77: one orbital: a shell in one load for the corners, the octree model and the projection, IsoOrbShell; r75: one orbital, corners and octree model: the shells of a group as bits, read where they are, not staged; r74: fewer operations: the octree's offsets, nodes, slots and grids by one kernel a level; uploads unordered; r73: what a frame computes on the host per shell, bounded without calls or per radial function; r72: one orbital: one submission, with room by the last extraction's counts; the split edges as masks of the vertices; r70: what the shells of a radial function share kept once, their radii derived once, for the cutoff used; r69: a field's groups hold only their own primitives, their radius in closed form; r68: one orbital: the octree's last two levels tested by a Taylor model of it over each node, iso_octree_model: a third to 0.4 of the bricks are left; r67: a set and its fields made from the distinct radial functions, not shell by shell; r66: the kernels made with the sets that use them, not all with the first; one density of one orbital by the GEMM; r65: orbitals: a shell's angular part one polynomial, the shells along a curve through space, blocks of them passed over by their boxes, one orbital's coefficients together; r64: edges split where the surface strays from them: iso_split_edges, iso_split_vertices, desc.split_tol; the buckets count triangles; r63: LOL and ELF of tiles: the corners decided by a model of the AOs, as a switch, off: iso_comp_model, GTO_ISO_CORNER_MODEL; r62: the tile pairs' index a table of every pair up to 65536 AOs (r58's), two levels past them: dm_fmt; r61's staging cache gone (no gain); r60: LOL and ELF of tiles under Windows' watchdog: their vertex projection in chunks of 8192 vertices every iteration, their corners in 8 times the chunks; r59: the tile pairs' index in two levels, gto_dmat_entry: linear in the tiles kept, not nt^2; iso_dmat_rows by the index's blocks; r58: the D form's matrices read where they are: given tiles and the given pattern not copied, per-matrix tile addresses in a table on the device; r57: the D form to 262143 shells: d_ent's shell in 18 bits, its local AO in 14; the per-item kernels past 4194240 items (vertices, quads, points): rows over y; r56: LOL and ELF of tiles in the D form: iso_dloc_corners, iso_dloc_vertices; r55: the D form past 65535 AOs; r54: densities given as their tiles alone, md_gto_iso_field_create_dmat: the D form only, from their tiles on the device; r53: the D form one kernel pair: eight waves, the lookups staged (r51's 3); r52: the octree D form's row AO clamped; r50: no factorization slack, densities as products only; r49: a density's tiles given with its field: read where they are as the set's only matrix, else copied; r47: the D form in tiles only)"
 
 typedef struct isog_shell_t {        // mirrors IsoShell
     md_gpu_float4 c;
@@ -373,10 +373,10 @@ static inline float isog_f32_up(double x);
 static bool isog_set_one(const md_gto_iso_gpu_set_t* set) { return set->orbitals_only && set->num_fn == 1 && set->num_fields == 1; }
 
 // Per shell the radius (squared) beyond which every AO of it, times its weight, is below eps; the weight 0: -1, nothing of
-// it is ever to be listed. weight NULL: 1 for all. The radii are r0 + 0.05 k; what a radial function falls to at each is
+// it is ever to be listed. weight NULL: 1 for all. at_radius, or NULL: what they are at most at the radius. The radii are r0 + 0.05 k; what a radial function falls to at each is
 // tabulated once for its shells, as far as the largest weight among them needs, and each shell looks its own up (beyond r0
 // it only decreases). False when out of memory.
-static bool isog_shell_radii(float* out_r2, size_t stride, const md_gto_iso_gpu_set_t* set, const double* weight, double eps) {
+static bool isog_shell_radii(float* out_r2, size_t stride, double* at_radius, const md_gto_iso_gpu_set_t* set, const double* weight, double eps) {
     md_temp_scope_t temp = md_temp_begin();
     enum { MAX_STEPS = 1 << 14 };       // 819 bohr
     const double step = 0.05;
@@ -423,6 +423,7 @@ static bool isog_shell_radii(float* out_r2, size_t stride, const md_gto_iso_gpu_
         uint32_t k = 0;                 // how many are not below
         for (uint32_t half = t->size / 2; half; half /= 2) k += v[k + half - 1] >= least ? half : 0u;
         const double r = t->r0 + step * k;
+        if (at_radius) at_radius[s] = w > 0.0 ? w * v[k] : 0.0;
         *(float*)((char*)out_r2 + stride * s) = w > 0.0 ? (float)(r * r * (1.0 + 1.0e-7)) : -1.0f;     // rounded up
     }
     const bool ok = tab != NULL;
@@ -448,16 +449,19 @@ static bool isog_set_dprop(md_gpu_stream_t stream, md_gto_iso_gpu_set_t* set, do
 // Shells per box (SHELL_BLOCK in gto_iso_gpu.slang)
 #define ISOG_SHELL_BLOCK 64u
 
-// The boxes of the blocks of shells for their radii, uploaded: what lies outside of a block's box is beyond the radius
+// The boxes of the blocks of shells for their radii, two corners each: what lies outside of a block's box is beyond the radius
 // of each of its shells, by a margin over the rounding of the kernels' distances (octree_small's allows 16 U of r^2).
-// False when the upload fails.
-static bool isog_set_boxes(md_gpu_stream_t stream, const md_gto_iso_gpu_set_t* set) {
+// With at_radius (isog_shell_radii, times the coefficients), what a block's shells add to an orbital a distance g or more
+// from its box: at most lo.w exp(-hi.w g). At r >= r0 from its centre a shell is at most what it is at its radius r0 times
+// (r / r0)^l exp(-a (r^2 - r0^2)), a its smallest exponent; the largest that is of exp(-k (r - r0)) is at the r where
+// l / r - 2 a r = -k, or 1 if that is not beyond r0. Any k holds: with this one what is left out is about as much for
+// a large system as for the shells near by.
+static void isog_set_boxes(md_gpu_float4* box, const md_gto_iso_gpu_set_t* set, const double* at_radius) {
+    const double k = 1.0;
     const uint32_t nb = MD_DIV_UP(set->num_shells, ISOG_SHELL_BLOCK);
-    if (!nb) return true;
-    md_temp_scope_t temp = md_temp_begin();
-    md_gpu_float4* box = md_temp_alloc_array(temp, md_gpu_float4, 2 * (size_t)nb);
-    for (uint32_t b = 0; b < nb && box; ++b) {
-        md_gpu_float4 lo = { FLT_MAX, FLT_MAX, FLT_MAX, 0.0f }, hi = { -FLT_MAX, -FLT_MAX, -FLT_MAX, 0.0f };
+    for (uint32_t b = 0; b < nb; ++b) {
+        md_gpu_float4 lo = { FLT_MAX, FLT_MAX, FLT_MAX, 0.0f }, hi = { -FLT_MAX, -FLT_MAX, -FLT_MAX, (float)k };
+        double sum = 0.0;
         for (uint32_t s = b * ISOG_SHELL_BLOCK; s < MD_MIN((b + 1) * ISOG_SHELL_BLOCK, set->num_shells); ++s) {
             const md_gpu_float4 c = set->prof_shells[s].c;
             if (c.w < 0.0f) continue;               // no coefficient: reaches nothing
@@ -465,13 +469,17 @@ static bool isog_set_boxes(md_gpu_stream_t stream, const md_gto_iso_gpu_set_t* s
             lo.x = MD_MIN(lo.x, c.x - r); hi.x = MD_MAX(hi.x, c.x + r);
             lo.y = MD_MIN(lo.y, c.y - r); hi.y = MD_MAX(hi.y, c.y + r);
             lo.z = MD_MIN(lo.z, c.z - r); hi.z = MD_MAX(hi.z, c.z + r);
+            if (!at_radius) continue;
+            const isog_radial_t* f = &set->radial[set->sh_radial[s]];
+            const double l = f->l, r0 = sqrt(c.w), top = (k + sqrt(k * k + 8.0 * f->amin * l)) / (4.0 * f->amin);
+            double most = at_radius[s] * set->prof_shells[s].info.y;
+            if (top > r0) most *= pow(top / MD_MAX(r0, 1.0e-30), l) * exp(k * (top - r0) - f->amin * (top * top - r0 * r0));
+            sum += most;
         }
+        lo.w = isog_f32_up(2.0 * sum * (1.0 + 1.0e-3));     // twice, as fn_tail (isog_set_eps)
         box[2 * b] = lo;
         box[2 * b + 1] = hi;
     }
-    const bool ok = box && md_gpu_upload(stream, set->shell_box.gpu, box, sizeof(md_gpu_float4) * 2 * nb);
-    md_temp_end(temp);
-    return ok;
 }
 
 // The shells' radii and the functions' tails for the cutoff 1e-eps_exp, uploaded. False when an upload
@@ -481,17 +489,24 @@ static bool isog_set_eps(md_gpu_stream_t stream, md_gto_iso_gpu_set_t* set, int 
     const double eps = pow(10.0, -(double)eps_exp);
     screen = screen && set->orbitals_only && set->sh_cmax;
     // screened, by the coefficients: |C| |AO| below eps beyond the radius
-    if (!isog_shell_radii(&set->prof_shells[0].c.w, sizeof(isog_shell_t), set, screen ? set->sh_cmax : NULL, eps)) return false;
-    if (!md_gpu_upload(stream, set->shells.gpu, set->prof_shells, sizeof(isog_shell_t) * set->num_shells)) return false;
-    if (!isog_set_boxes(stream, set)) return false;
+    md_temp_scope_t temp = md_temp_begin();
+    const size_t box_bytes = sizeof(md_gpu_float4) * 2 * MD_DIV_UP(set->num_shells, ISOG_SHELL_BLOCK);
+    md_gpu_float4* box = (md_gpu_float4*)md_temp_alloc_array(temp, uint8_t, box_bytes + 1);
+    double* at_radius = screen ? md_temp_alloc_array(temp, double, (size_t)set->num_shells + 1) : NULL;
+    bool ok = box && (at_radius || !screen) && isog_shell_radii(&set->prof_shells[0].c.w, sizeof(isog_shell_t), at_radius, set, screen ? set->sh_cmax : NULL, eps)
+           && md_gpu_upload(stream, set->shells.gpu, set->prof_shells, sizeof(isog_shell_t) * set->num_shells);
+    if (ok) isog_set_boxes(box, set, at_radius);
+    ok = ok && (box_bytes == 0 || md_gpu_upload(stream, set->shell_box.gpu, box, box_bytes));
+    md_temp_end(temp);
+    if (!ok) return false;
     // per function: what the shells that do not reach a box can add over it, every AO of theirs being
-    // below eps there (screened: every coefficient times its AO), twice that for the float distances
-    // that decide it. Written in place (the padding columns past num_fn are never read).
+    // below eps there, twice that for the float distances that decide it; screened: 0, the blocks' boxes
+    // say it. Written in place (the padding columns past num_fn are never read).
     if (set->num_fn > 0) {
         float* tail = (float*)md_gpu_upload_begin(stream, set->fn_tail.gpu, sizeof(float) * set->num_fn);
         if (!tail) return false;
         for (uint32_t j = 0; j < set->num_fn; ++j) {
-            const double t = screen ? 2.0 * eps * (double)set->num_ao : 2.0 * eps * set->colsum[j];
+            const double t = screen ? 0.0 : 2.0 * eps * set->colsum[j];
             tail[j] = isog_f32_up(t * (1.0 + 1.0e-6));
         }
         if (!md_gpu_upload_end(stream)) return false;

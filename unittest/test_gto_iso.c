@@ -4136,6 +4136,102 @@ UTEST(gto_iso_gpu_lib, octree_model_loses_no_cell) {
     iso_gpu_free(&g);
 }
 
+// What the shells left out of a box can add to an orbital there, by their blocks' distance (isog_set_boxes): never less than
+// what they do add, at points near and far, and no more for many copies of a molecule than for one, so that the octree of
+// many keeps as many bricks for each (with a bound that grows with the AOs it kept nearly all there are).
+UTEST(gto_iso_gpu_lib, shells_left_out_are_bounded) {
+    iso_gpu_t g;
+    if (!iso_gpu_init(&g)) { iso_gpu_free(&g); UTEST_SKIP(iso_gpu_no_device()); }
+    md_gto_iso_gpu_initialize(g.dev);
+    md_allocator_i* heap = md_get_heap_allocator();
+    iso_dens_src_t s;
+    ASSERT_TRUE(iso_dens_src_load_ex(&s, "amide.h5", false));
+    const size_t lumo = vlx_test_lumo_idx(&s.t, MD_STR_LIT("orbital/alpha/occupation"));
+    const size_t na = md_gto_basis_num_atoms(&s.basis);
+    enum { SIDE = 3, N = SIDE * SIDE * SIDE };
+    md_gto_shell_t* sh = (md_gto_shell_t*)malloc(sizeof(md_gto_shell_t) * N * s.basis.num_shells);
+    float*  xyz = (float*) malloc(sizeof(float) * 3 * N * na);
+    double* C   = (double*)malloc(sizeof(double) * N * s.num_ao);
+    for (int c = 0; c < N; ++c) {
+        const float at[3] = {40.0f * (c % SIDE), 40.0f * (c / SIDE % SIDE), 40.0f * (c / SIDE / SIDE)};
+        for (size_t i = 0; i < 3 * na; ++i) xyz[3 * c * na + i] = s.xyz[i] + at[i % 3];
+        for (uint32_t i = 0; i < s.basis.num_shells; ++i) {
+            sh[c * s.basis.num_shells + i] = s.basis.shells[i];
+            sh[c * s.basis.num_shells + i].atom_idx += (uint32_t)(c * na);
+        }
+        for (size_t i = 0; i < s.num_ao; ++i) C[c * s.num_ao + i] = s.C[(lumo - 1) * s.num_ao + i];
+    }
+    md_gto_basis_t many = s.basis;
+    many.num_shells = N * s.basis.num_shells;
+    many.shells = sh;
+
+    uint32_t bricks[2], vertices[2];
+    for (int k = 0; k < 2; ++k) {
+        const md_gto_basis_t* basis = k ? &many : &s.basis;
+        md_gto_iso_field_t* f = md_gto_iso_field_create(basis, xyz, 0, C, heap);
+        md_gto_iso_gpu_set_t* set = f ? md_gto_iso_gpu_set_create(g.s, basis, xyz, 0, (const md_gto_iso_field_t* const*)&f, 1, heap) : NULL;
+        ASSERT_TRUE(set != NULL);
+        md_gto_iso_gpu_mesh_t gm;
+        ASSERT_TRUE(md_gto_iso_gpu_extract(g.s, set, &(md_gto_iso_gpu_desc_t){.cell_size = 0.2, .iso = {0.005}}, &gm));
+        bricks[k] = gm.num_bricks;
+        vertices[k] = gm.vertex_count;
+        md_gto_iso_gpu_mesh_free(g.s, &gm);
+        md_gto_iso_gpu_set_destroy(g.s, set);
+        md_gto_iso_field_destroy(f);
+    }
+    printf("  one molecule: %u bricks, %u vertices; %d of them, %zu AOs: %u bricks, %u vertices\n", bricks[0], vertices[0], (int)N, N * s.num_ao, bricks[1], vertices[1]);
+    EXPECT_GT(2.0e-6 * (double)(N * s.num_ao), 0.005);      // a bound by the AOs' number would keep everything
+    EXPECT_NEAR((double)vertices[1] / vertices[0], (double)N, 0.02 * N);
+    EXPECT_LT(bricks[1], 1.25 * N * bricks[0]);
+
+    // the bound against the shells: each copy's coefficients at a scale of its own, from 1 down to 1e-13
+    for (int c = 0; c < N; ++c) for (size_t i = 0; i < s.num_ao; ++i) C[c * s.num_ao + i] *= pow(10.0, -0.5 * c);
+    md_gto_iso_field_t* f = md_gto_iso_field_create(&many, xyz, 0, C, heap);
+    md_gto_iso_gpu_set_t* set = f ? md_gto_iso_gpu_set_create(g.s, &many, xyz, 0, (const md_gto_iso_field_t* const*)&f, 1, heap) : NULL;
+    ASSERT_TRUE(set != NULL);
+    const uint32_t ns = set->num_shells, nb = MD_DIV_UP(ns, ISOG_SHELL_BLOCK);
+    md_gpu_float4* box = (md_gpu_float4*)malloc(sizeof(md_gpu_float4) * 2 * nb);
+    double* at_radius = (double*)malloc(sizeof(double) * ns);
+    float*  r2 = (float*)malloc(sizeof(float) * ns);
+    ASSERT_TRUE(isog_shell_radii(r2, sizeof(float), at_radius, set, set->sh_cmax, 1.0e-6));
+    isog_set_boxes(box, set, at_radius);
+    uint32_t seed = 4711, below = 0;
+    double tightest = DBL_MAX;
+    for (int i = 0; i < 4000; ++i) {
+        double p[3];
+        for (int k = 0; k < 3; ++k) {
+            seed = seed * 1664525u + 1013904223u;
+            p[k] = -20.0 + 125.0 * (seed >> 8) / 16777216.0;
+        }
+        for (uint32_t b = 0; b < nb; ++b) {
+            double sum = 0.0, g2 = 0.0;
+            const double lo[3] = {box[2 * b].x, box[2 * b].y, box[2 * b].z}, hi[3] = {box[2 * b + 1].x, box[2 * b + 1].y, box[2 * b + 1].z};
+            for (int k = 0; k < 3; ++k) { const double gap = MD_MAX(MD_MAX(p[k] - hi[k], lo[k] - p[k]), 0.0); g2 += gap * gap; }
+            for (uint32_t j = b * ISOG_SHELL_BLOCK; j < MD_MIN(ns, (b + 1) * ISOG_SHELL_BLOCK); ++j) {
+                const isog_shell_t* a = &set->prof_shells[j];
+                const isog_radial_t* rad = &set->radial[set->sh_radial[j]];
+                const double d2 = (p[0] - a->c.x) * (p[0] - a->c.x) + (p[1] - a->c.y) * (p[1] - a->c.y) + (p[2] - a->c.z) * (p[2] - a->c.z);
+                if (r2[j] < 0.0f || d2 <= r2[j]) continue;
+                double v = 0.0;
+                for (uint32_t q = 0; q < rad->nprim; ++q) v += fabs(set->host_prims[rad->prim + q].y) * exp(-set->host_prims[rad->prim + q].x * d2);
+                sum += a->info.y * set->sh_cmax[j] * rad->nmax * pow(d2, 0.5 * rad->l) * v;
+            }
+            const double bound = box[2 * b].w * exp(-box[2 * b + 1].w * sqrt(g2));
+            below += bound < sum;
+            if (sum > 0.0) tightest = MD_MIN(tightest, bound / sum);
+        }
+    }
+    printf("  a block's bound at least %.2f times what its shells left out add\n", tightest);
+    EXPECT_EQ(below, 0u);
+    free(box); free(at_radius); free(r2);
+    md_gto_iso_gpu_set_destroy(g.s, set);
+    md_gto_iso_field_destroy(f);
+    free(sh); free(xyz); free(C);
+    iso_dens_src_free(&s);
+    md_gto_iso_gpu_shutdown();
+    iso_gpu_free(&g);
+}
+
 // One orbital's extraction in one submission, with room by the counts of earlier ones (isog_guess_get), gives the
 // triangles the one which waits for its counts gives, to the bit: with the room it needs, with too little (made again
 // then), and where the last orbital of the same shape left too little for the next.
