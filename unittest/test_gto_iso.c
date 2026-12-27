@@ -4148,6 +4148,90 @@ UTEST(gto_iso_gpu_lib, octree_model_loses_no_cell) {
     iso_gpu_free(&g);
 }
 
+// The vertices of a that have none of b within eps (both sorted by x here)
+static int iso_cmp_f4(const void* a, const void* b) { const float x = *(const float*)a, y = *(const float*)b; return (x > y) - (x < y); }
+static uint32_t iso_verts_without(float* a, uint32_t na, float* b, uint32_t nb, float eps) {
+    qsort(a, na, 4 * sizeof(float), iso_cmp_f4);
+    qsort(b, nb, 4 * sizeof(float), iso_cmp_f4);
+    uint32_t j0 = 0, lone = 0;
+    for (uint32_t i = 0; i < na; ++i) {
+        while (j0 < nb && b[4 * j0] < a[4 * i] - eps) ++j0;
+        bool found = false;
+        for (uint32_t j = j0; j < nb && b[4 * j] <= a[4 * i] + eps && !found; ++j)
+            found = fabsf(a[4 * i + 1] - b[4 * j + 1]) <= eps && fabsf(a[4 * i + 2] - b[4 * j + 2]) <= eps;
+        lone += !found;
+    }
+    return lone;
+}
+
+// Densities: the octree's test by families of nodes (iso_octree_dform) drops no brick with a surface cell. The meshes, their
+// vertices not projected (each in its cell), with every brick kept and with those the test leaves: as many vertices and
+// triangles, in the same places (to the evaluation's rounding, which depends on the points evaluated together). LOL's and
+// ELF's, which give their bricks the slots of their parts by it: composite_matches_cpu.
+static void iso_gpu_dform_octree_check(int* utest_result, iso_gpu_t* g, const char* what, const iso_dens_src_t* s, const md_gto_iso_field_t* f, const double* iso, int niso) {
+    const double h = 0.2;
+    ASSERT_TRUE(f != NULL);
+    md_gto_iso_gpu_set_t* set = md_gto_iso_gpu_set_create(g->s, &s->basis, s->xyz, 0, &f, 1, md_get_heap_allocator());
+    ASSERT_TRUE(set != NULL && set->num_dmat > 0);
+    const int levels = isog_dform_levels;
+    uint32_t bricks[2] = {0}, vertices = 0;
+    for (int i = 0; i < niso; ++i) {
+        md_gto_iso_gpu_desc_t gd = {.cell_size = h};
+        gd.iso[0] = iso[i];
+        float*   pos[2];
+        uint32_t nv[2], ni[2];
+        for (int k = 0; k < 2; ++k) {
+            isog_dform_levels = k == 0 ? 0 : levels;
+            md_gto_iso_gpu_mesh_t gm;
+            ASSERT_TRUE(md_gto_iso_gpu_extract(g->s, set, &gd, &gm));
+            bricks[k] += gm.num_bricks;
+            nv[k] = gm.vertex_count;
+            ni[k] = gm.index_count;
+            pos[k] = (float*)malloc(sizeof(float) * 4 * (nv[k] + 1));
+            ASSERT_TRUE(nv[k] == 0 || md_gto_iso_gpu_mesh_read_all(g->s, &gm, pos[k], NULL, NULL));
+            md_gto_iso_gpu_mesh_free(g->s, &gm);
+        }
+        vertices += nv[0];
+        EXPECT_EQ(nv[0], nv[1]);
+        EXPECT_EQ(ni[0], ni[1]);
+        EXPECT_EQ(0u, iso_verts_without(pos[0], nv[0], pos[1], nv[1], (float)(1e-3 * h)));
+        for (int k = 0; k < 2; ++k) free(pos[k]);
+    }
+    isog_dform_levels = levels;
+    printf("  %-32s %d isovalues: %7u vertices, %7u bricks untested, %7u by the octree\n", what, niso, vertices, bricks[0], bricks[1]);
+    EXPECT_GT(vertices, 0u);
+    EXPECT_LT(bricks[1], bricks[0]);
+    md_gto_iso_gpu_set_destroy(g->s, set);
+}
+
+UTEST(gto_iso_gpu_lib, octree_of_densities_loses_no_cell) {
+    iso_gpu_t g;
+    if (!iso_gpu_init(&g)) { iso_gpu_free(&g); UTEST_SKIP(iso_gpu_no_device()); }
+    md_gto_iso_gpu_initialize(g.dev);
+    static const double iso[] = {0.002, 0.05, 0.4};
+    static const char* files[] = {"amide.h5", "mol.h5", "tq.scf.results.h5"};
+    for (int fi = 0; fi < (int)(sizeof(files) / sizeof(files[0])); ++fi) {
+        iso_dens_src_t s;
+        ASSERT_TRUE(iso_dens_src_load_ex(&s, files[fi], fi < 2));
+        for (int kind = ISO_D_SCF; kind <= ISO_D_DIFF; kind += ISO_D_DIFF - ISO_D_SCF) {     // positive; of both signs
+            iso_dens_prod_t p;
+            iso_dens_products(&p, &s, kind);
+            if (p.count > 0) {
+                char what[64];
+                snprintf(what, sizeof(what), "%s %s", files[fi], iso_d_name[kind]);
+                md_gto_iso_field_t* f = iso_dens_field(&s, &p);      // without its maxima at the atoms: every brick kept is evaluated
+                iso_gpu_dform_octree_check(utest_result, &g, what, &s, f, iso, kind == ISO_D_SCF ? 3 : 2);
+                md_gto_iso_field_destroy(f);
+            }
+            iso_dens_prod_free(&p);
+        }
+        iso_dens_src_free(&s);
+    }
+
+    md_gto_iso_gpu_shutdown();
+    iso_gpu_free(&g);
+}
+
 // What the shells left out of a box can add to an orbital there, by their blocks' distance (isog_set_boxes): never less than
 // what they do add, at points near and far, and no more for many copies of a molecule than for one, so that the octree of
 // many keeps as many bricks for each (with a bound that grows with the AOs it kept nearly all there are).

@@ -2996,38 +2996,45 @@ void gemm_dform<let VERT : int>(uint3 gid, uint tid) {
 [shader("compute")] [numthreads(256, 1, 1)] void iso_dloc_vertices(uint3 gid : SV_GroupID, uint tid : SV_GroupIndex) { gemm_dform<3>(gid, tid); }
 #undef NW
 
-#define OD_BLK 256                       // local AOs per block (two per thread)
-groupshared float4 od_q[OD_BLK];         // a block of local AOs: value at the centre, deviation bound, magnitude bound, AO
-groupshared float  od_sum[8 * 32];       // per wave: the node's sums
+// The octree's test of a density: a group for the eight children of a node, which the same shells reach, but for some at
+// the edges, so an element of D is looked up once for the eight of them. For a child, with phi_i its AOs' values at the
+// centre p_i, their deviations from it e_i and magnitudes m_i over the box,
+//     | phi^T D phi - p^T D p |  <=  2 sum_i |(D p)_i| e_i + e^T |D| e,    and    |phi^T D phi| <= m^T |D| m.
+// Launch grid_max of grid_mul takes every grid_mul-th family.
+#define OD_BLK  128                      // local AOs per block of columns (one per thread)
+#define OD_ROWS 2                        // rows per thread
+#define OD_FAM  8                        // the nodes of a group
+#define OD_SUMS 6                        // a child's sums
+groupshared float  od_q[OD_BLK * 3 * OD_FAM];   // a block of local AOs, per child: p, e, m, with the AO's normalization
+groupshared uint   od_t[OD_BLK];                // where its row of D is
+groupshared float  od_sum[32 * OD_SUMS * OD_FAM];   // per wave
+groupshared float2 od_rho[2 * OD_FAM];          // the density of spin u over child c
+groupshared uint   od_keep[OD_FAM];             // the sheet bits kept
 
-// Local AO la over the box: its raw value at the centre, deviation and magnitude bounds, global AO
-float4 od_ao(uint la, float3 lo, float3 hi, float3 cen) {
-    uint ls = d_find(la);
-    OShell o = octree_shell_setup(d_sh(ls), lo, hi, cen);
-    float mid, rad, pc, dev;
-    uint ao;
-    octree_ao(o, la - d_off(ls), mid, rad, pc, dev, ao, true);
-    return float4(pc, dev, abs(mid) + rad, asfloat(ao));
+// The box of child c of the family whose first node is n0
+void od_box(uint3 n0, uint c, out float3 lo, out float3 hi, out float3 cen) {
+    octree_box(uint4(n0 + uint3(c & 1u, (c >> 1) & 1u, (c >> 2) & 1u), 0u), lo, hi, cen);
 }
 
 [shader("compute")]
 [numthreads(G_GROUP, 1, 1)]
 void iso_octree_dform(uint3 gid : SV_GroupID, uint tid : SV_GroupIndex) {
     IsoArgs a = MD_ARGS;
-    uint ni = node_index(gid);
-    if (ni >= min(a.count_in[0], a.cap)) return;          // uniform per group
-    uint4 node = a.nodes_in[ni];
-    float3 lo, hi, cen;
-    octree_box(node, lo, hi, cen);
-    if (tid == 0u) o_mask = 0u;
-    d_list(lo, hi, tid, 1.0 + 16.0 * U);
-    bool ovf = d_ovf != 0u;
-    uint A = d_atot;
-    uint nb = (A + uint(OD_BLK) - 1u) / uint(OD_BLK);
-    uint n = a.num_ao;
-    uint lanes = WaveGetLaneCount();
-    uint w = min(iso_wave_index(tid, lanes), 31u);
-    uint nw = min(iso_num_waves(G_GROUP, lanes), 32u);
+    const uint n0 = (node_index(gid) * a.grid_mul + a.grid_max) * uint(OD_FAM), nn = min(a.count_in[0], a.cap);
+    if (n0 >= nn) return;                                 // uniform per group
+    const uint4 node = a.nodes_in[n0];                    // the first of them; all have their parent's sheet bits
+    const uint fam = min(nn - n0, uint(OD_FAM));          // 1: the root alone
+    float3 lo, hi, cen, flo, fhi;
+    od_box(node.xyz, 0u, flo, hi, cen);
+    od_box(node.xyz, fam - 1u, lo, fhi, cen);
+    if (tid < uint(OD_FAM)) od_keep[tid] = 0u;
+    d_list(flo, fhi, tid, 1.0 + 16.0 * U);
+    const bool ovf = d_ovf != 0u;
+    const uint A = d_atot;
+    const uint n = a.num_ao, nt16 = a.dm_nt * 16u;
+    const uint lanes = WaveGetLaneCount();
+    const uint w = min(iso_wave_index(tid, lanes), 31u);
+    const uint nw = min(iso_num_waves(G_GROUP, lanes), 32u);
 
     // a composite set (LOL, ELF): matrix u the density of spin u, bounded for field 0 (node bit 0)
     const bool comp = a.comp_kind != 0u;
@@ -3035,123 +3042,132 @@ void iso_octree_dform(uint3 gid : SV_GroupID, uint tid : SV_GroupIndex) {
         bool any = comp && (node.w & 1u) != 0u;
         for (uint f = 0u; f < a.num_fields && !comp; ++f) any = any || (((node.w >> (2u * f)) & 3u) != 0u && a.fdmat[f] == u);
         if (!any) {                                        // uniform
-            if (comp && tid == 0u) o_frng[1u + u * comp_parts(a)] = float2(0.0, 0.0);
+            if (comp && tid < uint(OD_FAM)) od_rho[min(u, 1u) * uint(OD_FAM) + tid] = float2(0.0, 0.0);
             continue;
         }
-        float sm[7] = {0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0}; // rho_c, sum |pc| ga, sum |g| dev, sum dev ga, sum dev h, m^T |D| m, sum m rs
-        if (!ovf) {
-            float* D = dmat_of(u);
-            for (uint pb = 0u; pb < nb; ++pb) {
-                uint la0 = pb * uint(OD_BLK) + tid, la1 = la0 + uint(G_GROUP);
-                float4 m0 = la0 < A ? od_ao(la0, lo, hi, cen) : float4(0.0);
-                float4 m1 = la1 < A ? od_ao(la1, lo, hi, cen) : float4(0.0);
-                uint a0 = asuint(m0.w), a1 = asuint(m1.w);
-                float g0 = 0.0, ga0 = 0.0, h0 = 0.0, k0 = 0.0, g1 = 0.0, ga1 = 0.0, h1 = 0.0, k1 = 0.0;
-                for (uint qb = 0u; qb < nb; ++qb) {
-                    GroupMemoryBarrierWithGroupSync();
-                    if (qb == pb) {
-                        od_q[tid] = m0;
-                        od_q[tid + uint(G_GROUP)] = m1;
-                    } else {
-                        uint lb = qb * uint(OD_BLK) + tid;
-                        od_q[tid] = lb < A ? od_ao(lb, lo, hi, cen) : float4(0.0);
-                        od_q[tid + uint(G_GROUP)] = lb + uint(G_GROUP) < A ? od_ao(lb + uint(G_GROUP), lo, hi, cen) : float4(0.0);
-                    }
-                    GroupMemoryBarrierWithGroupSync();
-                    uint qn = min(uint(OD_BLK), A - qb * uint(OD_BLK));
-                    // D symmetric: row nu, the threads' columns mu. Four rows' loads issued before any is
-                    // used (one load per 4 multiply-adds: the loop waits on memory otherwise). Every lane
-                    // loads: a thread past A has AO 0 and its sums go unused. Summed in the order of v.
-                    // The row's AO clamped into range: llvmpipe runs these loops' bodies once with no lane
-                    // active where A = 0 (no shell reaches the node) and loads uniform values regardless,
-                    // so od_q[0], unwritten by this group, indexed dm_tao (an intermittent segfault)
-                    uint v = 0u;
-                    for (; v + 4u <= qn; v += 4u) {
-                        float4 q[4];
-                        float d0[4], d1[4];
-                        [ForceUnroll] for (int j = 0; j < 4; ++j) {
-                            q[j] = od_q[v + uint(j)];
-                            uint qa = min(asuint(q[j].w), n - 1u);
-                            d0[j] = dform_at(D, a.dm_tao, a.dm_map, a.dm_nt, a.dm_fmt, a.ao_nrm, qa, a0);
-                            d1[j] = dform_at(D, a.dm_tao, a.dm_map, a.dm_nt, a.dm_fmt, a.ao_nrm, qa, a1);
+        float* D = dmat_of(u);
+        if (tid == 0u) for (uint i = 0u; i < nw * uint(OD_SUMS * OD_FAM); ++i) od_sum[i] = 0.0;
+        for (uint pb = 0u; pb < A && !ovf; pb += uint(OD_BLK * OD_ROWS)) {
+            uint tr[OD_ROWS];
+            [ForceUnroll] for (int r = 0; r < OD_ROWS; ++r) {
+                const uint la = pb + uint(r * OD_BLK) + tid;
+                const uint ls = d_find(min(la, A - 1u));
+                tr[r] = a.dm_tao[a.shells[d_sh(ls)].info2.x + min(la, A - 1u) - d_off(ls)];
+            }
+            float g[OD_ROWS][OD_FAM], h[OD_ROWS][OD_FAM], k[OD_ROWS][OD_FAM];      // D p, |D| e, |D| m
+            [ForceUnroll] for (int r = 0; r < OD_ROWS; ++r) [ForceUnroll] for (int c = 0; c < OD_FAM; ++c) { g[r][c] = 0.0; h[r][c] = 0.0; k[r][c] = 0.0; }
+            for (uint qb = 0u; qb < A; qb += uint(OD_BLK)) {
+                GroupMemoryBarrierWithGroupSync();
+                {
+                    const uint la = qb + tid;
+                    const uint ls = d_find(min(la, A - 1u)), ln = min(la, A - 1u) - d_off(ls);
+                    uint ao = 0u;
+                    [ForceUnroll] for (int c = 0; c < OD_FAM; ++c) {
+                        float mid = 0.0, rad = 0.0, pc = 0.0, dev = 0.0;
+                        if (la < A) {
+                            od_box(node.xyz, uint(c), lo, hi, cen);
+                            octree_ao(octree_shell_setup(d_sh(ls), lo, hi, cen), ln, mid, rad, pc, dev, ao, true);
+                            const float nrm = a.ao_nrm[ao];
+                            mid = max(abs(mid) + rad, abs(pc)) * abs(nrm); pc *= nrm; dev *= abs(nrm);
                         }
-                        [ForceUnroll] for (int j = 0; j < 4; ++j) {
-                            float apc = abs(q[j].x), e0 = abs(d0[j]), e1 = abs(d1[j]);
-                            g0 += d0[j] * q[j].x; ga0 += e0 * apc; h0 += e0 * q[j].y; k0 += e0 * q[j].z;
-                            g1 += d1[j] * q[j].x; ga1 += e1 * apc; h1 += e1 * q[j].y; k1 += e1 * q[j].z;
+                        const uint o = tid * uint(3 * OD_FAM) + uint(3 * c);
+                        od_q[o] = pc; od_q[o + 1u] = dev; od_q[o + 2u] = mid;
+                    }
+                    od_t[tid] = a.dm_tao[ao];
+                }
+                GroupMemoryBarrierWithGroupSync();
+                // four columns' elements loaded before any is used: the loop waits for memory otherwise. Past A the
+                // values are 0. A row of D clamped into range: llvmpipe runs a loop's body once with no lane active
+                const uint qn = min(uint(OD_BLK), A - qb);
+                for (uint v = 0u; v < qn; v += 4u) {
+                    float d[4][OD_ROWS];
+                    [ForceUnroll] for (int j = 0; j < 4; ++j) {
+                        const uint ti = min(od_t[v + uint(j)], nt16 - 1u);
+                        [ForceUnroll] for (int r = 0; r < OD_ROWS; ++r) {
+                            const uint tl = min(ti, tr[r]), th = max(ti, tr[r]);
+                            const uint e = gto_dmat_entry(a.dm_map, a.dm_nt, a.dm_fmt, tl >> 4, th >> 4);
+                            d[j][r] = e == GTO_DMAT_NONE ? 0.0 : D[e * 256u + (tl & 15u) * 16u + (th & 15u)];
                         }
                     }
-                    for (; v < qn; ++v) {
-                        float4 q = od_q[v];
-                        uint qa = min(asuint(q.w), n - 1u);
-                        float apc = abs(q.x);
-                        float d = dform_at(D, a.dm_tao, a.dm_map, a.dm_nt, a.dm_fmt, a.ao_nrm, qa, a0), e = abs(d);
-                        g0 += d * q.x; ga0 += e * apc; h0 += e * q.y; k0 += e * q.z;
-                        d = dform_at(D, a.dm_tao, a.dm_map, a.dm_nt, a.dm_fmt, a.ao_nrm, qa, a1); e = abs(d);
-                        g1 += d * q.x; ga1 += e * apc; h1 += e * q.y; k1 += e * q.z;
+                    [ForceUnroll] for (int j = 0; j < 4; ++j) {
+                        [ForceUnroll] for (int c = 0; c < OD_FAM; ++c) {
+                            const uint o = (v + uint(j)) * uint(3 * OD_FAM) + uint(3 * c);
+                            const float pc = od_q[o], dev = od_q[o + 1u], mag = od_q[o + 2u];
+                            [ForceUnroll] for (int r = 0; r < OD_ROWS; ++r) {
+                                g[r][c] += d[j][r] * pc; h[r][c] += abs(d[j][r]) * dev; k[r][c] += abs(d[j][r]) * mag;
+                            }
+                        }
                     }
                 }
-                if (la0 < A) {
-                    sm[0] += m0.x * g0; sm[1] += abs(m0.x) * ga0; sm[2] += abs(g0) * m0.y; sm[3] += m0.y * ga0;
-                    sm[4] += m0.y * h0; sm[5] += m0.z * k0; sm[6] += m0.z * a.drs[u * n + a0];
+            }
+            // the rows' part of the children's sums (in any order: the allowances below cover it)
+            [ForceUnroll] for (int c = 0; c < OD_FAM; ++c) {
+                float sm[OD_SUMS] = {0.0, 0.0, 0.0, 0.0, 0.0, 0.0};   // p D p, sum |g| e, sum e k, sum e h, m |D| m, sum m rs
+                od_box(node.xyz, uint(c), lo, hi, cen);
+                [ForceUnroll] for (int r = 0; r < OD_ROWS; ++r) {
+                    const uint la = pb + uint(r * OD_BLK) + tid;
+                    if (la >= A) continue;
+                    const uint ls = d_find(la);
+                    float mid, rad, pc, dev;
+                    uint ao;
+                    octree_ao(octree_shell_setup(d_sh(ls), lo, hi, cen), la - d_off(ls), mid, rad, pc, dev, ao, true);
+                    const float nrm = a.ao_nrm[ao], mag = max(abs(mid) + rad, abs(pc));
+                    const float gn = g[r][c] * nrm, hn = h[r][c] * abs(nrm), kn = k[r][c] * abs(nrm);
+                    sm[0] += pc * gn; sm[1] += abs(gn) * dev; sm[2] += dev * kn; sm[3] += dev * hn; sm[4] += mag * kn;
+                    sm[5] += mag * a.drs[u * n + ao];
                 }
-                if (la1 < A) {
-                    sm[0] += m1.x * g1; sm[1] += abs(m1.x) * ga1; sm[2] += abs(g1) * m1.y; sm[3] += m1.y * ga1;
-                    sm[4] += m1.y * h1; sm[5] += m1.z * k1; sm[6] += m1.z * a.drs[u * n + a1];
+                [ForceUnroll] for (int x = 0; x < OD_SUMS; ++x) {
+                    const float t = WaveActiveSum(sm[x]);
+                    if (WaveIsFirstLane()) od_sum[(w * uint(OD_FAM) + uint(c)) * uint(OD_SUMS) + uint(x)] += t;
                 }
             }
         }
-        // the sums over the group (in any order: the allowances below cover it)
         GroupMemoryBarrierWithGroupSync();
-        [ForceUnroll] for (int k = 0; k < 7; ++k) {
-            float t = WaveActiveSum(sm[k]);
-            if (WaveIsFirstLane()) od_sum[w * 8u + uint(k)] = t;
-        }
-        GroupMemoryBarrierWithGroupSync();
-        if (tid == 0u) {
-            float2 rho;
-            if (ovf) {
-                rho = float2(-3.0e38, 3.0e38);
-            } else {
-                float t[7] = {0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0};
-                for (uint k = 0u; k < nw; ++k) [ForceUnroll] for (int c = 0; c < 7; ++c) t[c] += od_sum[k * 8u + uint(c)];
-                float4 pr = a.dprop[u];
-                float gam = float(A + 8u) * 2.0 * U;
-                float tail = pr.x + pr.y * t[6] * (1.0 + gam);
-                float W = (2.0 * t[2] + 2.0 * gam * t[3] + t[4]) * (1.0 + gam) + 2.0 * gam * t[1] + tail + 1.0e-35;
-                float2 c = float2(t[0] - W, t[0] + W);
-                float nh = t[5] * (1.0 + gam) + tail + 1.0e-35;
-                float2 nat = float2(pr.z != 0.0 ? 0.0 : -nh, nh);
+        if (tid < uint(OD_FAM)) {                          // a thread per child
+            float2 rho = float2(-3.0e38, 3.0e38);
+            if (!ovf) {
+                float t[OD_SUMS] = {0.0, 0.0, 0.0, 0.0, 0.0, 0.0};
+                for (uint i = 0u; i < nw; ++i) [ForceUnroll] for (int x = 0; x < OD_SUMS; ++x) t[x] += od_sum[(i * uint(OD_FAM) + tid) * uint(OD_SUMS) + uint(x)];
+                const float4 pr = a.dprop[u];
+                const float gam = float(A + 8u) * 2.0 * U;
+                const float tail = pr.x + pr.y * t[5] * (1.0 + gam);
+                // what rounding does to p D p at most gam m |D| m, m being no less than |p|
+                const float W = (2.0 * t[1] + 2.0 * gam * t[2] + t[3]) * (1.0 + gam) + 2.0 * gam * t[4] + tail + 1.0e-35;
+                const float2 c = float2(t[0] - W, t[0] + W);
+                const float nh = t[4] * (1.0 + gam) + tail + 1.0e-35;
+                const float2 nat = float2(pr.z != 0.0 ? 0.0 : -nh, nh);
                 rho = float2(max(c.x, nat.x), min(c.y, nat.y));
                 if (rho.x > rho.y) rho = float2(min(c.x, nat.x), max(c.y, nat.y));   // only by rounding; keep the hull
             }
-            if (comp) o_frng[1u + u * comp_parts(a)] = rho;   // the density of spin u
+            if (comp) od_rho[min(u, 1u) * uint(OD_FAM) + tid] = rho;
             for (uint f = 0u; f < a.num_fields && !comp; ++f) {
-                uint fbits = (node.w >> (2u * f)) & 3u;
+                const uint fbits = (node.w >> (2u * f)) & 3u;
                 if (fbits == 0u || a.fdmat[f] != u) continue;
-                float iso = a.fields[f].iso;
+                const float iso = a.fields[f].iso;
                 uint bits = 0u;
                 if (rho.x <= iso && rho.y >= iso)   bits |= 1u;
                 if (rho.x <= -iso && rho.y >= -iso) bits |= 2u;
-                bits &= fbits;
-                if (bits != 0u) InterlockedOr(o_mask, bits << (2u * f));
+                od_keep[tid] |= (bits & fbits) << (2u * f);
             }
         }
     }
-    if (comp) {    // uniform: field 0 from the densities alone (tau and grad rho unbounded: kept where rho reaches rho_min)
-        GroupMemoryBarrierWithGroupSync();
-        if (tid == 0u && (node.w & 1u) != 0u) {
-            uint K = comp_parts(a);
+    GroupMemoryBarrierWithGroupSync();
+    if (tid != 0u) return;
+    for (uint c = 0u; c < fam; ++c) {
+        uint keep = od_keep[c];
+        if (comp && (node.w & 1u) != 0u) {    // field 0 from the densities alone (tau and grad rho unbounded: kept where rho reaches rho_min)
+            const uint K = comp_parts(a);
             for (uint s = 0u; s < min(a.comp_spins, 2u); ++s) {
+                o_frng[1u + s * K] = od_rho[s * uint(OD_FAM) + c];
                 o_frng[2u + s * K] = float2(0.0, 3.0e38);
                 for (uint x = 2u; x < K; ++x) o_frng[1u + s * K + x] = float2(-1.0e18, 1.0e18);
             }
-            float2 r = comp_range(a);
-            float iso = a.fields[0].iso;
-            if (r.x <= iso && r.y >= iso) o_mask = 1u | (0x55555554u & ((1u << (2u * min(a.num_fields, 15u))) - 1u));
+            const float2 r = comp_range(a);
+            const float iso = a.fields[0].iso;
+            if (r.x <= iso && r.y >= iso) keep = 1u | (0x55555554u & ((1u << (2u * min(a.num_fields, 15u))) - 1u));
         }
+        octree_keep(n0 + c, keep);
     }
-    octree_keep_mask(ni, tid);
 }
 
 // ------------------------------------------------------------------------------------------
