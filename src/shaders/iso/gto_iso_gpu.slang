@@ -48,7 +48,7 @@
 struct IsoShell {
     float4 c;       // xyz centre, w: r^2 beyond which every AO of the shell is below the evaluation epsilon
     uint4  info;    // l, ncart, nprim, prim offset
-    uint4  info2;   // first AO, crit offset, crit count, -
+    uint4  info2;   // first AO, crit offset, crit count, a set of one orbital: M with |P(d)| <= M |d|^l (iso_octree_model; a float)
 };
 
 struct IsoField {
@@ -3593,6 +3593,158 @@ void iso_project_list_f1(uint3 gid : SV_GroupID, uint tid : SV_GroupIndex) {
     a.vval[vi] = gv;
     a.vnrm[vi] = nrm;
     a.vdone[vi] = done;
+}
+
+// ------------------------------------------------------------------------------------------
+// The octree's last levels, down to the bricks, for a set of one orbital: its second order Taylor model over each node,
+//     psi(c + v) = psi(c) + grad psi(c) . v + 1/2 v . H(c) v + r(v),   |v_a| <= hb,
+// for about what four of a brick's 72 points cost. TM_GROUP consecutive nodes (Morton order: neighbours) a group, a thread
+// each, the shells listed and staged for all of them as for the vertices (iso_project_list_f1).
+//   The remainder: a shell is P(d) sum_q c_q exp(-a_q d^2), P homogeneous of degree l with |P(d)| <= M |d|^l (M:
+// IsoShell.info2.w), so its k-th derivative along any unit vector is at most l! / (l - k)! M |d|^(l - k) (Banach). The
+// exponential's are Hermite polynomials times it: along the way, S = sqrt(2 a) |d|, the first is at most 2 a |d|, the second
+// 2 a max(1, S^2 - 1), the third (2 a)^(3/2) max(2, S^3 - 3 S). By Leibniz' rule the primitive's third is at most
+// M exp(-a d^2) D(|d|), D convex and growing (tm_third). On the way d + s v from the centre to a point of the node,
+//     exp(-a |d + s v|^2) <= exp(-a d^2) exp(b s),  b = 2 a hb |d|_1,    D(|d + s v|) <= (1 - s) D(|d|) + s D(far),
+// far the node's farthest point, and the remainder is the integral of (1 - s)^2 / 2 |v|^3 times both (tm_weights).
+//   A primitive too steep for it is bounded by its size over the node instead, and left out of the model; a shell of
+// l > 3 has no H here, but the second derivative's remainder. Rounding is added (mag: the terms' sizes anywhere in the
+// node, which covers the corners' own evaluation too), and the shells not listed (fn_tail).
+// ------------------------------------------------------------------------------------------
+
+#define TM_GROUP 64      // at most K_LIST: k_list lists a shell a thread
+
+// D for a primitive's third derivative at |d| = r; p0, p1, p3: r^l, r^(l - 1), r^(l - 3), the latter two 0 below l = 1, 3
+float tm_third(float l, float a, float r, float p0, float p1, float p3) {
+    float a2 = 2.0 * a, x = a2 * r * r, s = sqrt(x);
+    return l * (l - 1.0) * (l - 2.0) * p3 + 3.0 * l * a2 * p1 * (l - 1.0 + max(1.0, x - 1.0)) + p0 * a2 * sqrt(a2) * max(2.0, s * (x - 3.0));
+}
+
+// At least the integrals over s in [0, 1] of (1 - s)^3 / 2 exp(b s) and s (1 - s)^2 / 2 exp(b s), e = exp(b): for small b with
+// exp(b s) <= 1 + s (e - 1), where the closed forms cancel
+float2 tm_weights(float b, float e) {
+    if (b < 1.0) return float2(1.0 / 8.0 + (e - 1.0) / 40.0, 1.0 / 24.0 + (e - 1.0) / 60.0);
+    float j2 = (e - 1.0 - b - 0.5 * b * b) / (b * b * b);
+    float j3 = 3.0 * (j2 - 1.0 / 6.0) / b;
+    return float2(j3, j2 - j3);
+}
+
+[shader("compute")]
+[numthreads(TM_GROUP, 1, 1)]
+void iso_octree_model(uint3 gid : SV_GroupID, uint tid : SV_GroupIndex) {
+    IsoArgs a = MD_ARGS;
+    uint n = min(a.count_in[0], a.cap);
+    uint i0 = node_index(gid) * uint(TM_GROUP);
+    if (i0 >= n) return;                                   // uniform per group
+    bool active = i0 + tid < n;
+    uint ni = min(i0 + tid, n - 1u);
+    uint4 node = a.nodes_in[ni];
+    float3 lo, hi, cen;
+    octree_box(node, lo, hi, cen);
+    {
+        uint lanes = WaveGetLaneCount();
+        uint w = min(iso_wave_index(tid, lanes), 31u);
+        float3 wlo = WaveActiveMin(lo), whi = WaveActiveMax(hi);
+        if (WaveIsFirstLane()) { el_lohi[2u * w] = float4(wlo, 0.0); el_lohi[2u * w + 1u] = float4(whi, 0.0); }
+        GroupMemoryBarrierWithGroupSync();
+        if (tid == 0u) {
+            uint nw = min(iso_num_waves(TM_GROUP, lanes), 32u);
+            float3 glo = el_lohi[0].xyz, ghi = el_lohi[1].xyz;
+            for (uint k = 1u; k < nw; ++k) { glo = min(glo, el_lohi[2u * k].xyz); ghi = max(ghi, el_lohi[2u * k + 1u].xyz); }
+            el_lohi[0] = float4(glo, 0.0);
+            el_lohi[1] = float4(ghi, 0.0);
+        }
+        GroupMemoryBarrierWithGroupSync();
+    }
+    float3 glo = el_lohi[0].xyz, ghi = el_lohi[1].xyz;
+    float3 hb = 0.5 * (hi - lo) * (1.0 + 8.0 * U);
+    float rho2 = dot(hb, hb) * (1.0 + 4.0 * U), rho = sqrt(rho2);
+    float val = 0.0, rem = 0.0, mag = 0.0, num = 0.0;
+    float3 grad = float3(0.0), hd = float3(0.0), ho = float3(0.0);      // H: xx, yy, zz and xy, xz, yz
+    for (uint s0 = 0u; s0 < a.num_shells; s0 += uint(TM_GROUP)) {
+        if (!shells_reach(s0, uint(TM_GROUP), glo, ghi)) continue;       // uniform
+        GroupMemoryBarrierWithGroupSync();                 // the previous block's lists (and the box) consumed
+        k_list(s0, glo, ghi, tid, TM_GROUP, K_CK);
+        uint nchunk = k_nchunk;
+        for (uint c = 0u; c < nchunk; ++c) {
+            k_load_chunk<1, KBuf1>(c, 0u, tid, TM_GROUP);
+            uint j0 = k_chunk[c], j1 = k_chunk[c + 1];
+            for (uint j = j0; j < j1; ++j) {               // uniform
+                float4 cs = k_cs[j - j0];
+                uint ci = k_ci[j - j0];
+                float3 d[1] = { cen - cs.xyz };
+                float3 ad = abs(d[0]), near = max(ad - hb, float3(0.0)), far = ad + hb;
+                float rlo = dot(near, near) * (1.0 - 8.0 * U);
+                if (rlo > cs.w) continue;
+                uint l = ci & 15u, np = (ci >> 8) & 255u, po = ci >> 16;
+                float fl = float(l), r2 = dot(d[0], d[0]), r = sqrt(r2), rf = sqrt(dot(far, far)) * (1.0 + 8.0 * U);
+                float p1 = l == 0u ? 0.0 : l == 1u ? 1.0 : l == 2u ? r : l == 3u ? r2 : r2 * r;                     // r^(l - 1)
+                float f1 = l == 0u ? 0.0 : l == 1u ? 1.0 : l == 2u ? rf : l == 3u ? rf * rf : rf * rf * rf;
+                float p0 = l == 0u ? 1.0 : p1 * r, f0 = l == 0u ? 1.0 : f1 * rf, p3 = l == 3u ? 1.0 : 0.0;
+                float q1 = 2.0 * dot(ad, hb) * (1.0 + 8.0 * U);
+                float R = 0.0, R1 = 0.0, R2 = 0.0, rs = 0.0, ms = 0.0;
+                for (uint q = 0u; q < np; ++q) {
+                    float2 pr = k_pr[po + q];
+                    float t = pr.y * exp(-pr.x * r2), at = abs(t), b = pr.x * q1;
+                    float size = abs(pr.y) * exp(-pr.x * rlo) * f0;
+                    float eb = exp(min(b, 20.0)), rq;
+                    if (l <= 3u) {
+                        float2 w = tm_weights(b, eb);
+                        rq = at * rho2 * rho * (w.x * tm_third(fl, pr.x, r, p0, p1, p3) + w.y * tm_third(fl, pr.x, rf, f0, f1, p3));
+                    } else {
+                        // the integral of (1 - s) exp(b s) and the second derivative's D at the farthest point
+                        float w = b < 1.0 ? 0.5 + (eb - 1.0) / 6.0 : (eb - 1.0 - b) / (b * b);
+                        float x = 2.0 * pr.x * rf * rf;
+                        rq = at * rho2 * w * f0 / (rf * rf) * (fl * (fl - 1.0) + 2.0 * fl * x + x * max(1.0, x - 1.0));
+                    }
+                    if (b > 20.0 || !(rq < size)) { rq = size; t = 0.0; at = 0.0; }
+                    rs += rq;
+                    float g = 1.0 + fl + 2.0 * pr.x * rho * rf;
+                    ms += size + at * f0 * g * g;
+                    R  += t;
+                    R1 -= pr.x * t;
+                    R2 += pr.x * pr.x * t;
+                }
+                float M = asfloat(a.shells[min(k_sh[j], a.num_shells - 1u)].info2.w);
+                rem += M * rs;
+                mag += M * ms;
+                num += 1.0;
+                IsoStagedCoeffs C = IsoStagedCoeffs(k_row[j]);
+                float P[1];
+                float3 G[1];
+                gto_shell_poly<IsoStagedCoeffs, 1>(l, C, d, P, G);
+                val  += P[0] * R;
+                grad += G[0] * R + (2.0 * P[0] * R1) * d[0];
+                if (l <= 3u) {
+                    float3 hp = float3(0.0), hq = float3(0.0);
+                    if (l == 2u) {
+                        hp = 2.0 * float3(C.at(0u), C.at(3u), C.at(5u));
+                        hq = float3(C.at(1u), C.at(2u), C.at(4u));
+                    } else if (l == 3u) {
+                        float3 v = d[0];
+                        hp = float3(dot(float3(6.0 * C.at(0u), 2.0 * C.at(1u), 2.0 * C.at(2u)), v),
+                                    dot(float3(2.0 * C.at(3u), 6.0 * C.at(6u), 2.0 * C.at(7u)), v),
+                                    dot(float3(2.0 * C.at(5u), 2.0 * C.at(8u), 6.0 * C.at(9u)), v));
+                        hq = float3(dot(float3(2.0 * C.at(1u), 2.0 * C.at(3u), C.at(4u)), v),
+                                    dot(float3(2.0 * C.at(2u), C.at(4u), 2.0 * C.at(5u)), v),
+                                    dot(float3(C.at(4u), 2.0 * C.at(7u), 2.0 * C.at(8u)), v));
+                    }
+                    hd += hp * R + (4.0 * R1) * G[0] * d[0] + P[0] * (4.0 * R2 * d[0] * d[0] + 2.0 * R1);
+                    ho += hq * R + (2.0 * R1) * (G[0].xxy * d[0].yzz + G[0].yzz * d[0].xxy) + (4.0 * P[0] * R2) * d[0].xxy * d[0].yzz;
+                }
+            }
+            GroupMemoryBarrierWithGroupSync();             // the chunk's rows consumed
+        }
+    }
+    if (!active) return;
+    IsoTerm tm = a.terms[a.fields[0].term_off];
+    hd *= 0.5 * hb * hb * tm.w;
+    float w = abs(tm.w) * (dot(abs(grad), hb) + dot(abs(ho), hb.xxy * hb.yzz) + rem * 1.002
+            + (2.0 * EXP_REL + (num + 64.0) * 2.0 * U) * mag + a.fn_tail[0] + 1.0e-35);
+    float f = tm.w * val, iso = a.fields[0].iso;
+    float flo = f - w + dot(min(hd, 0.0), float3(1.0)), fhi = f + w + dot(max(hd, 0.0), float3(1.0));
+    uint mask = (flo <= iso && fhi >= iso ? 1u : 0u) | (flo <= -iso && fhi >= -iso ? 2u : 0u);
+    octree_emit_one(node, ni, mask & node.w);
 }
 
 // ------------------------------------------------------------------------------------------

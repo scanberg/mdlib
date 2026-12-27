@@ -3690,7 +3690,15 @@ UTEST(gto_iso_gpu_lib, fields_batch_like_alone) {
         d1.iso[0] = iso[k];
         md_gto_iso_gpu_mesh_t m1;
         ASSERT_TRUE(md_gto_iso_gpu_extract(g.s, set, &d1, &m1));
-        sum_slots += m1.num_bricks;
+        // the bricks as the batch's octree finds them: an orbital alone is tested more closely (iso_octree_model)
+        const int levels = isog_model_levels;
+        isog_model_levels = 0;
+        md_gto_iso_gpu_mesh_t m0;
+        ASSERT_TRUE(md_gto_iso_gpu_extract(g.s, set, &d1, &m0));
+        isog_model_levels = levels;
+        EXPECT_LE(m1.num_bricks, m0.num_bricks);
+        sum_slots += m0.num_bricks;
+        md_gto_iso_gpu_mesh_free(g.s, &m0);
         printf("    field %d alone: %u bricks, vertices %u + %u (together %u + %u)\n", k, m1.num_bricks,
             m1.vertex_count_of[0][0], m1.vertex_count_of[0][1], gm.vertex_count_of[k][0], gm.vertex_count_of[k][1]);
         // the union root can be larger than a field's own, which moves its lattice: compare on the same lattice
@@ -4029,6 +4037,101 @@ UTEST(gto_iso_gpu_lib, kernels_made_with_the_set) {
     free(rows); free(w);
     iso_dens_prod_free(&p);
     iso_lol_src_free(&l);
+    iso_gpu_free(&g);
+}
+
+// One orbital's mesh with the octree's last levels tested by its Taylor model (iso_octree_model) and with the bricks
+// untested: every surface brick must be there, so the two have the same triangles to the bit (no projection: the
+// vertices are the cells'), and the model must have dropped bricks.
+static void iso_gpu_model_check(int* utest_result, iso_gpu_t* g, const char* what, const md_gto_basis_t* basis, const float* xyz, const double* C, const double* iso, int niso, double h) {
+    md_allocator_i* heap = md_get_heap_allocator();
+    md_gto_iso_field_t* f = md_gto_iso_field_create(basis, xyz, 0, C, heap);
+    ASSERT_TRUE(f != NULL);
+    const md_gto_iso_field_t* one[1] = {f};
+    md_gto_iso_gpu_set_t* set = md_gto_iso_gpu_set_create(g->s, basis, xyz, 0, one, 1, heap);
+    ASSERT_TRUE(set != NULL);
+    const int levels = isog_model_levels;
+    uint32_t bricks[2] = {0}, vertices = 0;
+    for (int i = 0; i < niso; ++i) {
+        md_gto_iso_gpu_desc_t gd = {.cell_size = h};
+        gd.iso[0] = iso[i];
+        md_gto_iso_gpu_mesh_t gm;
+        iso_tri9_t* tris[2];
+        uint32_t nv[2], ni[2];
+        for (int k = 0; k < 2; ++k) {
+            isog_model_levels = k == 0 ? 0 : levels;
+            ASSERT_TRUE(md_gto_iso_gpu_extract(g->s, set, &gd, &gm));
+            bricks[k] += gm.num_bricks;
+            nv[k] = gm.vertex_count;
+            ni[k] = gm.index_count;
+            float*    pos = (float*)malloc(sizeof(float) * 4 * (nv[k] + 1));
+            uint32_t* idx = (uint32_t*)malloc(sizeof(uint32_t) * (ni[k] + 1));
+            ASSERT_TRUE(nv[k] == 0 || md_gto_iso_gpu_mesh_read_all(g->s, &gm, pos, NULL, idx));
+            tris[k] = iso_canon_tris(pos, idx, ni[k]);
+            free(pos); free(idx);
+            md_gto_iso_gpu_mesh_free(g->s, &gm);
+        }
+        vertices += nv[0];
+        EXPECT_EQ(nv[0], nv[1]);
+        EXPECT_EQ(ni[0], ni[1]);
+        uint32_t diff = 0;
+        for (uint32_t t = 0; t < MD_MIN(ni[0], ni[1]) / 3; ++t) diff += iso_tri9_cmp(&tris[0][t], &tris[1][t]) != 0;
+        EXPECT_EQ(diff, 0u);
+        for (int k = 0; k < 2; ++k) free(tris[k]);
+    }
+    isog_model_levels = levels;
+    printf("  %-24s %d isovalues: %7u vertices, %7u bricks untested, %7u by the model\n", what, niso, vertices, bricks[0], bricks[1]);
+    EXPECT_GT(vertices, 0u);
+    EXPECT_LT(bricks[1], bricks[0]);
+    md_gto_iso_gpu_set_destroy(g->s, set);
+    md_gto_iso_field_destroy(f);
+}
+
+UTEST(gto_iso_gpu_lib, octree_model_loses_no_cell) {
+    iso_gpu_t g;
+    if (!iso_gpu_init(&g)) { iso_gpu_free(&g); UTEST_SKIP(iso_gpu_no_device()); }
+    md_gto_iso_gpu_initialize(g.dev);
+    static const double iso[] = {0.002, 0.01, 0.05, 0.12, 0.3};
+    static const char* files[] = {"amide.h5", "mol.h5", "tq.scf.results.h5"};
+    for (int fi = 0; fi < (int)(sizeof(files) / sizeof(files[0])); ++fi) {
+        iso_dens_src_t s;
+        ASSERT_TRUE(iso_dens_src_load_ex(&s, files[fi], false));
+        const size_t lumo = vlx_test_lumo_idx(&s.t, MD_STR_LIT("orbital/alpha/occupation"));
+        const size_t of[] = {0, lumo / 2, lumo - 2, lumo - 1, lumo, lumo + 1, lumo + 20};      // a core orbital to a high virtual one
+        for (int k = 0; k < (int)(sizeof(of) / sizeof(of[0])); ++k) {
+            char what[64];
+            snprintf(what, sizeof(what), "%s orbital %d", files[fi], (int)of[k]);
+            if (of[k] < s.num_mo) iso_gpu_model_check(utest_result, &g, what, &s.basis, s.xyz, s.C + of[k] * s.num_ao, iso, (int)(sizeof(iso) / sizeof(iso[0])), 0.2);
+        }
+        iso_dens_src_free(&s);
+    }
+
+    // shells of l 0 to 4, wide and steep primitives, contracted, on a few atoms: each l alone, then together
+    enum { NAT = 5, NL = 5, NEXP = 3 };
+    static const float exps[NEXP][2] = {{0.18f, 0.9f}, {1.4f, 6.0f}, {25.0f, 140.0f}};
+    const float xyz[3 * NAT] = {0, 0, 0,  2.6f, 0.3f, -0.4f,  -1.1f, 2.2f, 0.7f,  0.4f, -1.9f, 2.0f,  5.1f, 1.0f, 1.3f};
+    md_gto_shell_t sh[NAT * NL * NEXP];
+    float  alpha[NAT * NL * NEXP * 2], coeff[NAT * NL * NEXP * 2];
+    double C[NL + 1][NAT * NEXP * 35];
+    uint32_t ns = 0, np = 0, seed = 12345;
+    size_t   nao = 0;
+    for (int a = 0; a < NAT; ++a) for (int l = 0; l < NL; ++l) for (int e = 0; e < NEXP; ++e) {
+        sh[ns++] = (md_gto_shell_t){.atom_idx = (uint32_t)a, .primitive_offset = np, .num_primitives = 2, .l = (uint32_t)l};
+        for (int q = 0; q < 2; ++q, ++np) { alpha[np] = exps[e][q] * (1.0f + 0.1f * a); coeff[np] = q ? 0.6f : 0.5f; }
+        for (uint32_t n = 0; n < md_gto_num_cart_ao((uint32_t)l); ++n, ++nao) {
+            seed = seed * 1664525u + 1013904223u;       // a linear congruential generator
+            const double c = (seed >> 8) / 8388608.0 - 1.0;
+            for (int k = 0; k <= NL; ++k) C[k][nao] = k == l || k == NL ? c : 0.0;
+        }
+    }
+    ASSERT_EQ(nao, (size_t)(NAT * NEXP * 35));
+    const md_gto_basis_t basis = {ns, np, sh, alpha, coeff};
+    for (int k = 0; k <= NL; ++k) {
+        char what[64];
+        snprintf(what, sizeof(what), k < NL ? "shells of l %d" : "shells of every l", k);
+        iso_gpu_model_check(utest_result, &g, what, &basis, xyz, C[k], iso, (int)(sizeof(iso) / sizeof(iso[0])), 0.2);
+    }
+    md_gto_iso_gpu_shutdown();
     iso_gpu_free(&g);
 }
 
