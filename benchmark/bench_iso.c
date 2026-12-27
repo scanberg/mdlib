@@ -475,6 +475,11 @@ static void run_composite(bench_t* b, const bench_qm_t* q, const md_gto_dmat_t* 
         }
         printf("           on / off: mesh %.2f, corners %.2f | the meshes %s\n", bench_median(&t_mesh[1]) / bench_median(&t_mesh[0]),
                bench_median(&t_corners[1]) / bench_median(&t_corners[0]), nv[0] == nv[1] && nt[0] == nt[1] ? "alike" : "DIFFER in their counts");
+        if (o->profile) {
+            md_gto_iso_gpu_desc_t gd = extract_desc(o);
+            gd.iso[0] = iso;
+            profile_extract(b, set, &gd);
+        }
     } else {
         bench_error(b, "%s: %s", label, set ? "the extraction failed" : "no set");
     }
@@ -872,7 +877,7 @@ void bench_iso(bench_t* b) {
     const int num_points = bench_opt_int(b, "--points", 262144, "evaluated, uniform over the atoms' box and 3 bohr");
     o.num_points = (size_t)MD_MAX(num_points, 1);
     o.copies  = bench_opt_int (b, "--copies", 1,             "of the file's system side by side, for the frame of a larger one");
-    o.profile = bench_opt_flag(b, "--profile", "the frame's and the density's GPU time by kernel (--verbose: by operation too)");
+    o.profile = bench_opt_flag(b, "--profile", "the frame's, the density's, ELF's and LOL's GPU time by kernel (--verbose: by operation too)");
     o.save    = bench_opt_str (b, "--save",  NULL,           "folder to write the meshes to");
     o.check   = bench_opt_str (b, "--check", NULL,           "folder of saved meshes to compare with");
     if (num_iso != 2) bench_error(b, "--iso: two values");

@@ -4326,6 +4326,108 @@ UTEST(gto_iso_gpu_lib, densities_between_points_keep_every_side) {
     iso_gpu_free(&g);
 }
 
+// LOL and ELF by a flood (isog_flood_comp): every brick in which the lattice, evaluated in full, has a surface cell is
+// evaluated, and each of its points is on the same side of the isovalue, its value the same but for the rounding, which
+// depends on the points evaluated together: the same cells.
+static void iso_gpu_comp_flood_check(int* utest_result, iso_gpu_t* g, const char* what, const md_gto_iso_field_t* f, const double* iso, int niso) {
+    const double h = 0.2;
+    ASSERT_TRUE(f != NULL);
+    md_gto_iso_gpu_set_t* set = md_gto_iso_gpu_set_create(g->s, NULL, NULL, 0, &f, 1, md_get_heap_allocator());
+    ASSERT_TRUE(set != NULL && set->comp_kind);
+    const int flood = isog_flood_comp;
+    for (int i = 0; i < niso; ++i) {
+        md_gto_iso_gpu_desc_t gd = {.cell_size = h};
+        gd.iso[0] = iso[i];
+        isog_debug_t dbg[2] = {0};
+        uint32_t nv[2], ni[2];
+        for (int k = 0; k < 2; ++k) {
+            isog_flood_comp = k;
+            isog_debug = &dbg[k];
+            md_gto_iso_gpu_mesh_t gm;
+            const bool ok = isog_set_floods(set) == (k == 1) && md_gto_iso_gpu_extract(g->s, set, &gd, &gm);
+            isog_debug = NULL;
+            isog_flood_comp = flood;
+            ASSERT_TRUE(ok);
+            nv[k] = gm.vertex_count;
+            ni[k] = gm.index_count;
+            md_gto_iso_gpu_mesh_free(g->s, &gm);
+        }
+        ASSERT_EQ(dbg[0].num_bricks, dbg[1].num_bricks);
+        uint32_t kept = 0, evaluated = 0, surface = 0, missed = 0, wrong = 0;
+        double off = 0.0;
+        for (uint32_t b = 0; b < dbg[0].num_bricks; ++b) {
+            ASSERT_EQ(0, memcmp(&dbg[0].bricks[4 * b], &dbg[1].bricks[4 * b], 3 * sizeof(uint32_t)));
+            if (!dbg[0].bricks[4 * b + 3]) continue;
+            const float* v = dbg[0].corners + 125 * (size_t)dbg[0].slots[b];
+            const float* u = dbg[1].corners + 125 * (size_t)dbg[1].slots[b];
+            const bool have = dbg[1].bricks[4 * b + 3] != 0;
+            uint32_t above = 0;
+            for (int p = 0; p < 125; ++p) {
+                above += v[p] > iso[i];
+                if (!have) continue;
+                wrong += (v[p] > iso[i]) != (u[p] > iso[i]);
+                off = MD_MAX(off, fabs((double)u[p] - v[p]));
+            }
+            const bool cells = above != 0 && above != 125;
+            ++kept;
+            evaluated += have;
+            surface += cells;
+            missed += cells && !have;
+        }
+        printf("  %-26s iso %4.2f: %6u bricks, %5u with a surface, %5u evaluated, %u missed, values off by %.1e at most, %u sides wrong; %u vertices\n",
+               what, iso[i], kept, surface, evaluated, missed, off, wrong, nv[0]);
+        EXPECT_GT(surface, 0u);
+        EXPECT_LT(evaluated, kept);
+        EXPECT_EQ(0u, missed);
+        EXPECT_EQ(nv[0], nv[1]);
+        EXPECT_EQ(ni[0], ni[1]);
+        EXPECT_EQ(0u, wrong);
+        EXPECT_LT(off, 5.0e-5);
+        for (int k = 0; k < 2; ++k) { free(dbg[k].bricks); free(dbg[k].slots); free(dbg[k].corners); }
+    }
+    md_gto_iso_gpu_set_destroy(g->s, set);
+}
+
+UTEST(gto_iso_gpu_lib, composites_flooded_lose_no_brick) {
+    iso_gpu_t g;
+    if (!iso_gpu_init(&g)) { iso_gpu_free(&g); UTEST_SKIP(iso_gpu_no_device()); }
+    md_gto_iso_gpu_initialize(g.dev);
+    static const double lol[] = {0.2, 0.3, 0.4, 0.5, 0.6, 0.7}, elf[] = {0.3, 0.5, 0.7, 0.8, 0.85, 0.9, 0.95};
+    static const char* files[] = {"amide.h5", "mol.h5", "tq.scf.results.h5"};
+    md_allocator_i* heap = md_get_heap_allocator();
+    for (int fi = 0; fi < (int)(sizeof(files) / sizeof(files[0])); ++fi) {
+        iso_dens_src_t s;
+        ASSERT_TRUE(iso_dens_src_load_ex(&s, files[fi], false));
+        double *rr = NULL, *rw = NULL;
+        size_t rna = 0;
+        const size_t rn = md_qm_density_orbitals(&rr, &rw, &rna, &s.t.sys, MD_STR_LIT("orbital/total/density"), heap);
+        ASSERT_TRUE(rn > 0);
+        md_gto_dmat_t tiles;
+        ASSERT_TRUE(md_gto_dmat_init(&tiles, &(md_gto_dmat_desc_t){ .basis = &s.basis, .atom_xyz = s.xyz, .cutoff = 1.0e-6, .margin = 1.0 }, heap));
+        ASSERT_TRUE(md_gto_dmat_build(&tiles, rr, rna, 1, rw, rn, NULL));
+        md_gto_gpu_dmat_t up = md_gto_gpu_dmat_upload(g.s, &tiles);
+        md_gpu_stream_sync(g.s);
+        for (int e = 0; e < 2; ++e) {       // each takes its own density
+            md_gto_iso_field_t* rho = md_gto_iso_field_create_dmat(&s.basis, s.xyz, 0, &tiles, true, heap);
+            ASSERT_TRUE(rho != NULL);
+            md_gto_iso_field_set_gpu_dmat(rho, up);
+            md_gto_iso_field_t* f = e ? md_gto_iso_field_create_elf(rho, NULL, NULL, NULL, 1e-6, MD_QM_ELF_D_MIN, heap)
+                                      : md_gto_iso_field_create_lol(rho, NULL, NULL, NULL, 1e-6, heap);
+            char what[64];
+            snprintf(what, sizeof(what), "%s %s", files[fi], e ? "ELF" : "LOL");
+            iso_gpu_comp_flood_check(utest_result, &g, what, f, e ? elf : lol, e ? (int)(sizeof(elf) / sizeof(elf[0])) : (int)(sizeof(lol) / sizeof(lol[0])));
+            md_gto_iso_field_destroy(f);
+        }
+        md_gto_gpu_dmat_destroy(g.s, up);
+        md_gto_dmat_free(&tiles);
+        md_free(heap, rr, sizeof(double) * rn * rna);
+        md_free(heap, rw, sizeof(double) * rn);
+        iso_dens_src_free(&s);
+    }
+    md_gto_iso_gpu_shutdown();
+    iso_gpu_free(&g);
+}
+
 // What the shells left out of a box can add to an orbital there, by their blocks' distance (isog_set_boxes): never less than
 // what they do add, at points near and far, and no more for many copies of a molecule than for one, so that the octree of
 // many keeps as many bricks for each (with a bound that grows with the AOs it kept nearly all there are).

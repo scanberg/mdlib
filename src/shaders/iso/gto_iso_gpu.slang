@@ -1110,7 +1110,9 @@ void iso_corners_fill(uint3 gid : SV_GroupID, uint tid : SV_GroupIndex) {
     uint upto = 0u;
     if ((a.mode & 8u) != 0u) { if (a.bstate[b] != a.level) return; upto = a.level; }
     uint4 brick = a.bricks[b];
-    if (tid >= 125u || ((a.mode & 16u) != 0u && !iso_brick_corner(tid))) return;
+    if (tid >= 125u) return;
+    if ((a.mode & 256u) != 0u) { if (iso_even_point(tid) != ((a.mode & 16u) != 0u)) return; }      // as iso_points
+    else if ((a.mode & 16u) != 0u && !iso_brick_corner(tid)) return;
     uint op;
     uint nb = corner_owner_upto(b, tid, op, upto);
     if (nb == INVALID) return;
@@ -1132,6 +1134,8 @@ void iso_comp_corners(uint3 gid : SV_GroupID, uint tid : SV_GroupIndex) {
     IsoArgs a = MD_ARGS;
     uint b = node_index(gid);
     if (b >= a.count) return;                              // uniform per group
+    // flood (mode bits 8, 16): the round's bricks; the parts' bits stay until its end (iso_flood_finish)
+    if ((a.mode & 8u) != 0u && a.bstate[b] != a.level) return;     // uniform per group
     uint mask = a.bricks[b].w;
     bool want = (mask & 3u) != 0u && tid < 125u;
     if ((a.mode & 32u) != 0u && want) want = a.corners[a.brick_slot[b] * 125u + tid] > 1.0e30;
@@ -1147,7 +1151,7 @@ void iso_comp_corners(uint3 gid : SV_GroupID, uint tid : SV_GroupIndex) {
         a.corners[(s0 + field_slot(mask, 0u)) * 125u + tid] = comp_eval(a, p).w;
     }
     GroupMemoryBarrierWithGroupSync();                     // every thread has its mask
-    if (tid == 0u) a.bricks[b].w = mask & 3u;
+    if (tid == 0u && (a.mode & 24u) == 0u) a.bricks[b].w = mask & 3u;
 }
 
 // A composite set's vertices: field 0's value and gradient (vval) from its parts' (vsub), where the vertex is
@@ -1264,6 +1268,12 @@ void iso_corners_between(uint3 gid : SV_GroupID, uint tid : SV_GroupIndex) {
 // falls), not a compare-exchange: Metal's is the weak form, which may fail spuriously.
 #define FLOOD_NONE 0xFFFFFFFFu
 
+// LOL's and ELF's seeds: the bricks whose every second point come within this share of their range of the isovalue, or lie
+// on both sides of it. By 0 bricks with a surface were missed on amide, mol, tq and C60 (LOL's at the nuclei, which the
+// atoms' bricks find; ELF's two to five cells from one, which nothing did); by 0.25 none, this is twice that. Their values
+// are not interpolated, as a density's are: too sharp, bricks were missed by every margin tried.
+static const float COMP_BEYOND = 0.5;
+
 // Sign of the brick's point (x, y, z) for field f, sheet s against the iso value: above
 bool flood_above(uint slot, uint x, uint y, uint z, float sg, float iso) {
     IsoArgs a = MD_ARGS;
@@ -1280,7 +1290,8 @@ void iso_flood_seed(uint3 tid3 : SV_DispatchThreadID) {
     uint4 brick = a.bricks[b];
     uint seed = 0u;
     uint slot = a.brick_slot[b];
-    for (uint f = 0u; f < a.num_fields; ++f) {
+    const bool comp = a.comp_kind != 0u;                   // field 0 alone, by the range of every second point
+    for (uint f = 0u; f < (comp ? 1u : a.num_fields); ++f) {
         uint fb = (brick.w >> (2u * f)) & 3u;
         if (fb == 0u) continue;
         float iso = a.fields[f].iso;
@@ -1288,6 +1299,16 @@ void iso_flood_seed(uint3 tid3 : SV_DispatchThreadID) {
             if ((fb & (1u << sh)) == 0u) continue;
             float sg = sh == 0u ? 1.0 : -1.0;
             uint pos = 0u;
+            if (comp) {
+                float lo = sg * a.corners[slot * 125u], hi = lo;
+                for (uint k = 1u; k < 27u; ++k) {
+                    float v = sg * a.corners[slot * 125u + (k % 3u) * 2u + 10u * ((k / 3u) % 3u) + 50u * (k / 9u)];
+                    lo = min(lo, v); hi = max(hi, v);
+                }
+                const float beyond = COMP_BEYOND * (hi - lo);
+                if (lo - beyond <= iso && hi + beyond >= iso) seed = 1u;
+                continue;
+            }
             for (uint k = 0u; k < 8u; ++k) pos += flood_above(slot, (k & 1u) * 4u, ((k >> 1) & 1u) * 4u, (k >> 2) * 4u, sg, iso) ? 1u : 0u;
             if (pos != 0u && pos != 8u) seed = 1u;
         }
@@ -1341,7 +1362,7 @@ void iso_flood_face(uint3 gid : SV_GroupID, uint tid : SV_GroupIndex) {
         uint u = (ax + 1u) % 3u, v = (ax + 2u) % 3u;
         bool change = false;
         uint slot = a.brick_slot[b];
-        for (uint f = 0u; f < a.num_fields; ++f) {
+        for (uint f = 0u; f < (a.comp_kind != 0u ? 1u : a.num_fields); ++f) {
             uint fb = (brick.w >> (2u * f)) & 3u;
             if (fb == 0u) continue;
             float iso = a.fields[f].iso;
@@ -1382,6 +1403,7 @@ void iso_flood_finish(uint3 tid3 : SV_DispatchThreadID) {
     uint b = tid3.x;
     if (b >= a.count) return;
     if (a.bstate[b] == FLOOD_NONE) a.bricks[b].w = 0u;
+    else if (a.comp_kind != 0u) a.bricks[b].w &= 3u;       // field 0's (iso_comp_corners)
 }
 
 
@@ -1400,7 +1422,9 @@ void iso_points(uint3 gid : SV_GroupID, uint tid : SV_GroupIndex) {
     // the brick corners of every brick
     uint upto = 0u;
     if ((a.mode & 8u) != 0u) { mine = mine && a.bstate[b] == a.level; upto = a.level; }
-    if ((a.mode & 16u) != 0u) mine = mine && iso_brick_corner(tid);
+    if ((a.mode & 16u) != 0u) mine = mine && ((a.mode & 256u) != 0u ? iso_even_point(tid) : iso_brick_corner(tid));
+    // mode bit 256, a composite's flood: every second point along each axis first, and the others in the rounds
+    else if ((a.mode & 256u) != 0u) mine = mine && !iso_even_point(tid);
     // mode bit 128: every second point along each axis, but the brick corners, evaluated first
     if ((a.mode & 128u) != 0u) mine = mine && iso_even_point(tid) && !iso_brick_corner(tid);
     if ((a.mode & 1u) != 0u) {
