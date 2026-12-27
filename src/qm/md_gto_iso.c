@@ -308,7 +308,7 @@ typedef struct iso_tail_fn_t {
 
 static double iso_shell_tail_r0(const iso_shell_t* s) {
     double amin = DBL_MAX;
-    for (int q = 0; q < s->nprim; ++q) amin = fmin(amin, s->alpha[q]);
+    for (int q = 0; q < s->nprim; ++q) amin = MD_MIN(amin, s->alpha[q]);
     return sqrt(s->l / (2.0 * amin));
 }
 
@@ -330,23 +330,40 @@ static double iso_tail_fn_at(const iso_tail_fn_t* t, double r) {
     return pow(r, t->l) * sum;
 }
 
+// At least ln x (x > 0), by less than 0.06: x = 2^e m, 1 <= m < 2, and ln m <= (m - 1/m) / 2
+static inline double iso_log_up(double x) {
+    uint64_t bits;
+    md_memcpy(&bits, &x, sizeof(bits));
+    const int e = (int)(bits >> 52) - 1023;
+    bits = (bits & 0xFFFFFFFFFFFFFull) | 0x3FF0000000000000ull;
+    double m;
+    md_memcpy(&m, &bits, sizeof(m));
+    return 0.6931471805599454 * e + 0.5 * (m - 1.0 / m) + 1.0e-12;
+}
+
 // A squared radius beyond which the tail is at most eps, close to the least. From x0 = r^2 on, the terms are at most what they
 // are at x0 times exp(-a (r^2 - x0)), a the smallest exponent, so the tail is at most W r^l exp(-a r^2) with W = sum_q w_q
 // exp(-(a_q - a) x0): x0 where a's own term gets to eps, and there the others hardly count. That is at eps where
 // g(x) = a x - l / 2 ln x - ln(W / eps) is 0; g is convex, so a Newton step from where it grows lands at the zero or beyond.
+// The logarithms and exponentials are bounds from above (exp(-y) <= 1 / (1 + y + y^2 / 2)), and so then is the radius: a
+// field has a group per atom and l, and is made every frame of a trajectory.
 static double iso_tail_fn_reach2(const iso_tail_fn_t* t, double eps) {
     const double r02 = t->r0 * t->r0;
     int qa = -1;
     for (int q = 0; q < t->nprim; ++q) if (t->w[q] > 0.0 && (qa < 0 || t->alpha[q] < t->alpha[qa])) qa = q;
     if (qa < 0) return r02;
     const double a = t->alpha[qa];
-    const double x0 = fmax(log(t->w[qa] / eps) / a, 0.0);
+    const double xa = iso_log_up(t->w[qa] / eps) / a, x0 = MD_MAX(xa, 0.0);
     double W = 0.0;
-    for (int q = 0; q < t->nprim; ++q) W += t->w[q] * exp(-fmin((t->alpha[q] - a) * x0, 40.0));
-    const double L = log(W / eps);
-    if (t->l == 0) return fmax(L / a, x0);
-    const double x = fmax(L / a, 2.0 * r02);
-    return fmax(x - (a * x - 0.5 * t->l * log(x) - L) / (a - 0.5 * t->l / x), fmax(x0, r02));
+    for (int q = 0; q < t->nprim; ++q) {
+        const double y = (t->alpha[q] - a) * x0;
+        W += t->w[q] / (1.0 + y + 0.5 * y * y);
+    }
+    const double L = iso_log_up(W / eps);
+    if (t->l == 0) return MD_MAX(L / a, x0);
+    const double x = MD_MAX(L / a, 2.0 * r02), least = MD_MAX(x0, r02);
+    const double r2 = x - (a * x - 0.5 * t->l * iso_log_up(x) - L) / (a - 0.5 * t->l / x);
+    return MD_MAX(r2, least);
 }
 
 static void iso_density_free(struct iso_density_t* d);
@@ -413,8 +430,8 @@ static bool iso_field_init_groups(iso_field_t* f, const md_gto_basis_t* basis, c
     for (int k = 0; k < 3; ++k) { f->atom_min[k] = DBL_MAX; f->atom_max[k] = -DBL_MAX; }
     for (size_t a = 0; a < num_atoms; ++a) {
         for (int k = 0; k < 3; ++k) {
-            f->atom_min[k] = fmin(f->atom_min[k], atom_xyz[3 * a + k]);
-            f->atom_max[k] = fmax(f->atom_max[k], atom_xyz[3 * a + k]);
+            f->atom_min[k] = MD_MIN(f->atom_min[k], atom_xyz[3 * a + k]);
+            f->atom_max[k] = MD_MAX(f->atom_max[k], atom_xyz[3 * a + k]);
         }
     }
 
@@ -434,6 +451,15 @@ static bool iso_field_init_groups(iso_field_t* f, const md_gto_basis_t* basis, c
     md_array_ensure(f->shells, num_groups, heap);
     f->numbers = (double*)calloc(num_numbers + 1, sizeof(double));
     double* numbers = f->numbers;
+
+    double norm[MD_GTO_MAX_ANGULAR_MOMENTUM + 1][ISO_MAX_CART];
+    for (uint32_t l = 0; l <= MD_GTO_MAX_ANGULAR_MOMENTUM; ++l) {
+        for (uint32_t n = 0; n < md_gto_num_cart_ao(l); ++n) {
+            int i, j, k;
+            md_gto_cart_ijk(&i, &j, &k, l, n);
+            norm[l][n] = md_gto_cart_norm_factor(i, j, k);
+        }
+    }
 
     size_t ao_idx = 0;
     bool ok = true;
@@ -467,7 +493,7 @@ static bool iso_field_init_groups(iso_field_t* f, const md_gto_basis_t* basis, c
         }
         iso_shell_t* g = &f->shells[*gi];
         double x[ISO_MAX_CART];
-        for (int n = 0; n < ncart; ++n) x[n] = ao_coeffs[ao_idx + n] * md_gto_cart_norm_factor(g->ijk[n][0], g->ijk[n][1], g->ijk[n][2]);
+        for (int n = 0; n < ncart; ++n) x[n] = ao_coeffs[ao_idx + n] * norm[sh->l][n];
         for (uint32_t p = 0; p < sh->num_primitives; ++p) {
             const double a = basis->alpha[sh->primitive_offset + p];
             const double c = basis->coeff[sh->primitive_offset + p];
