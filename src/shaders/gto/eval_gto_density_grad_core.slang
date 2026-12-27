@@ -10,6 +10,7 @@
 // (d_mode 2).
 //
 // out_grad: the gradient in xyz and the density in w, by the operation. out_tex: the density too, where given (out_value).
+// For a list of blocks, out_points instead (e1.w the block's place in the list): the same four, set.
 //
 // Compile-time configuration (the eval_gto_density_grad_core_*.slang wrappers): GP voxels per group, GM columns per tile.
 
@@ -90,9 +91,11 @@ void main(uint3 gid : SV_GroupID, uint3 gtid : SV_GroupThreadID, uint tid : SV_G
     }
     if (tid < GP) {
         const uint3 vox = e0.xyz * BLOCK_SHAPE + block_voxel(pt * GP + tid);
-        if (all(vox < args.grid_dim.xyz)) {
-            const float  rho  = s.x;
-            const float3 g    = 2.0f * s.yzw;
+        const float  rho = s.x;
+        const float3 g   = 2.0f * s.yzw;
+        if (args.out_points != nullptr) {
+            args.out_points[e1.w * BLOCK_VOXELS + pt * GP + tid] = float4(g, rho);
+        } else if (all(vox < args.grid_dim.xyz)) {
             const float4 prev = gto_op_reads_prev(args.operation) ? args.out_grad[vox] : float4(0.0f);
             const float  val  = gto_apply_op(rho, prev.w, args.operation);
             args.out_grad[vox] = float4(gto_apply_op_grad(rho, g, prev.w, prev.xyz, args.operation), val);

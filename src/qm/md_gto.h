@@ -466,6 +466,15 @@ typedef struct md_gto_gpu_density_desc_t {
     // and four times its Phi (eval_gto_density_grad_core.slang).
     md_gpu_texture_t out_grad;
 
+    // Optional: the density and its gradient at a LIST of the grid's 8x8x8 blocks only, into memory in place of the
+    // textures (out_tex and out_grad 0, op as MD_GTO_OP_SET): block (x, y, z) is of the points 8 x .. 8 x + 7 and so on,
+    // and out_points holds the list's blocks in order, 512 float4 each (x fastest), the gradient and the density in w.
+    // For what is sampled in a few places of a large volume (the grid's dimensions are then only a bound). Up to 65535
+    // blocks; the list must stay as it is as the rest of the descriptor (a job's, until it is all issued).
+    const uint32_t (*blocks)[4];    // x, y, z, unused
+    uint32_t         num_blocks;
+    md_gpu_addr_t    out_points;
+
     const struct md_grid_t* grid;
     // Optional grid sampling offset in index units, (0,0,0) = voxel origin, (0.5,0.5,0.5) = voxel center, etc.
 	float sample_offset[3];

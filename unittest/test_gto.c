@@ -1102,6 +1102,34 @@ UTEST(gto, gradients_gpu_match_cpu) {
         }
         md_gto_gpu_dmat_destroy(stream, dm);
     }
+    {   // a list of the grid's blocks (the last ones of it reach past its end), into memory: the texture's values, bit for bit
+        const uint32_t blocks[][4] = { {4, 3, 4}, {0, 0, 0}, {2, 1, 2}, {1, 2, 3}, {3, 1, 0} };
+        const uint32_t nb = (uint32_t)(sizeof(blocks) / sizeof(blocks[0]));
+        const size_t size = sizeof(float) * 4 * 512 * nb;
+        const md_gpu_addr_t pts = md_gpu_malloc(stream, MD_GPU_MEM_DEVICE, size).gpu;
+        const md_gpu_mem_t  rbl = md_gpu_malloc(stream, MD_GPU_MEM_HOST_READ, size);
+        ASSERT_TRUE(pts && rbl.cpu);
+        md_gto_gpu_density_launch(stream, &(md_gto_gpu_density_desc_t){
+            .basis = gb, .atom_xyz = atoms, .dmat = dmw, .grid = &grid, .sample_offset = {0.5f, 0.5f, 0.5f},
+            .blocks = blocks, .num_blocks = nb, .out_points = pts,
+        });
+        md_gpu_copy(stream, rbl.gpu, pts, size);
+        md_gpu_copy_from_texture(stream, rbg.gpu, gtex, NULL);
+        md_gpu_stream_sync(stream);
+        const float* got = (const float*)rbl.cpu;
+        const float* ref = (const float*)rbg.cpu;
+        size_t compared = 0, differ = 0;
+        for (uint32_t b = 0; b < nb; ++b) for (int i = 0; i < 512; ++i) {
+            const int x = 8 * (int)blocks[b][0] + i % 8, y = 8 * (int)blocks[b][1] + i / 8 % 8, z = 8 * (int)blocks[b][2] + i / 64;
+            if (x >= gd[0] || y >= gd[1] || z >= gd[2]) continue;
+            compared++;
+            differ += memcmp(got + 4 * (512 * (size_t)b + i), ref + 4 * (((size_t)z * gd[1] + y) * gd[0] + x), 4 * sizeof(float)) != 0;
+        }
+        EXPECT_GT(compared, (size_t)4 * 512);
+        EXPECT_EQ(differ, (size_t)0);
+        md_gpu_free(stream, pts);
+        md_gpu_free(stream, rbl.gpu);
+    }
     {   // the normals of the density's gradient, packed: the direction of what was evaluated (gtex) to 10 bits, at
         // every voxel; and that of the CPU's where the density is in the range of its isosurfaces (1e-4 to 1)
         md_gto_gpu_gradient_pack(stream, gtex, ptex, &grid);

@@ -9,7 +9,7 @@
 // of D.
 //
 // Entry points (all share one argument struct):
-//   count_main : one group per block of the grid. Counts screened shells / AOs.
+//   count_main : one group per block of the grid, or of a list of its blocks. Counts screened shells / AOs.
 //                The host reads the counts back and plans batches of blocks whose
 //                Phi fits in the scratch budget.
 //   phi_main   : one group per block in a batch. Re-screens (same code, same
@@ -48,8 +48,10 @@ void block_aabb(uint3 blk, out float3 aabb_min, out float3 aabb_max) {
 [shader("compute")]
 [numthreads(BLOCK_TX, 1, 1)]
 void count_main(uint3 gid : SV_GroupID, uint tid : SV_GroupIndex) {
+    const bool  list = args.block_list != nullptr;      // gid.x: the block's place in it
+    const uint3 blk  = list ? args.block_list[gid.x].xyz : gid;
     float3 aabb_min, aabb_max;
-    block_aabb(gid, aabb_min, aabb_max);
+    block_aabb(blk, aabb_min, aabb_max);
 
     uint2 sum = uint2(0u, 0u);
     for (uint base = 0u; base < args.num_shells; base += 512u) {
@@ -61,7 +63,7 @@ void count_main(uint3 gid : SV_GroupID, uint tid : SV_GroupIndex) {
     uint2 total;
     gto_wg_exclusive_scan(sum, tid, total);
     if (tid == 0u) {
-        uint b = (gid.z * args.block_dim.y + gid.y) * args.block_dim.x + gid.x;
+        uint b = list ? gid.x : (gid.z * args.block_dim.y + gid.y) * args.block_dim.x + gid.x;
         args.block_counts[b] = total;
     }
 }

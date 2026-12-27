@@ -63,6 +63,8 @@ struct RootArgs {
     uint*    dm_tao;            // density: AO -> tiled index
     uint*    dm_map;            // density: tile pair -> pool entry (gto_dmat_entry)
     float*   terms;             // ELF, LOL: per spin rho, grad rho (3), tau of the batch's voxels: [spin][5][entry][512]
+    uint4*   block_list;        // the blocks of the grid to evaluate (count_main: one group each), or null: all of them
+    float4*  out_points;        // the density with its gradient of a list of blocks: 512 points per block in the list's order
     DescriptorHandle<RWTexture3D<float>> out_tex;
     DescriptorHandle<RWTexture3D<float4>> out_grad;     // the density with its gradient: the gradient (xyz) and the density (w)
 };

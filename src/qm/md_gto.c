@@ -1142,8 +1142,10 @@ typedef struct {
     md_gpu_addr_t   dm_tao;
     md_gpu_addr_t   dm_map;
     md_gpu_addr_t   terms;
+    md_gpu_addr_t   block_list;     // the blocks to evaluate, 0: the grid's
+    md_gpu_addr_t   out_points;     // of a list: the gradient and the density at its blocks' points
     md_gpu_storage_tex_t out_tex;
-    md_gpu_storage_tex_t out_grad;  // lol 2: the density's gradient
+    md_gpu_storage_tex_t out_grad;  // the density with its gradient
 } gto_density_gemm_args_t;
 
 /* Mirrors DmatArgs in gto_dmat.slang. */
@@ -1740,6 +1742,8 @@ typedef struct {
     uint32_t small_gp;
     uint32_t small_n;
     bool     grad;              // the density with its gradient: Phi with the AOs' gradients, D_b whole
+    const uint32_t (*blocks)[4];    // the blocks to evaluate (md_gto_gpu_density_desc_t.blocks), NULL: the grid's
+    uint32_t num_blocks;
     char     label[64];
 } gto_gemm_cfg_t;
 
@@ -1803,7 +1807,7 @@ static bool gto_gemm_config_pass(gto_gemm_cfg_t* cfg, gto_gemm_pass_t pass, uint
 }
 
 static bool gto_gemm_config(gto_gemm_cfg_t* cfg, const md_gto_gpu_density_desc_t* desc) {
-    return gto_gemm_config_pass(cfg, desc->out_grad ? GTO_GEMM_PASS_DENSITY_GRAD : GTO_GEMM_PASS_DENSITY, desc->gemm_tile, desc->gemm_small_block);
+    return gto_gemm_config_pass(cfg, desc->out_grad || desc->blocks ? GTO_GEMM_PASS_DENSITY_GRAD : GTO_GEMM_PASS_DENSITY, desc->gemm_tile, desc->gemm_small_block);
 }
 
 // Fills the parts of the GEMM-path argument block that the density, ELF and LOL share.
@@ -1861,6 +1865,14 @@ typedef struct gto_gemm_pending_t {
     uint64_t                piece_work; /* the work of a submission, 0: GTO_GEMM_PIECE_WORK (set after the count) */
 } gto_gemm_pending_t;
 
+/* What the counting pass left, dropped without the rest (stream-ordered) */
+static void gto_gemm_drop(gto_gemm_pending_t* p) {
+    md_gpu_free(p->stream, p->counts);
+    md_gpu_free(p->stream, p->counts_rb.gpu);
+    p->counts = 0;
+    p->counts_rb = (md_gpu_mem_t){0};
+}
+
 /* Pass 0: per-block counts, copied to the host to plan the batches. False when there is nothing to do or it
    could not be issued (logged). */
 static bool gto_gemm_count(gto_gemm_pending_t* p, md_gpu_stream_t stream, const gto_density_gemm_args_t* ap, size_t scratch_bytes, bool pregather_D, const gto_gemm_cfg_t* cfgp) {
@@ -1876,7 +1888,8 @@ static bool gto_gemm_count(gto_gemm_pending_t* p, md_gpu_stream_t stream, const 
     p->pregather_D = pregather_D;
     p->a.d_mode = cfgp->grad ? 2 : pregather_D ? 1 : 0;
 
-    const uint32_t num_blocks = p->a.block_dim.x * p->a.block_dim.y * p->a.block_dim.z;
+    const bool list = p->cfg.blocks != NULL;
+    const uint32_t num_blocks = list ? p->cfg.num_blocks : p->a.block_dim.x * p->a.block_dim.y * p->a.block_dim.z;
     if (num_blocks == 0) return false;
     p->num_blocks = num_blocks;
 
@@ -1889,21 +1902,27 @@ static bool gto_gemm_count(gto_gemm_pending_t* p, md_gpu_stream_t stream, const 
         md_gpu_free(stream, p->counts_rb.gpu);
         return false;
     }
+    md_gpu_addr_t list_buf = 0;
+    if (list) {
+        list_buf = md_gpu_malloc(stream, MD_GPU_MEM_DEVICE, sizeof(uint32_t) * 4 * num_blocks).gpu;
+        if (!list_buf) {
+            MD_LOG_ERROR("md_gto_gpu_density_launch: failed to allocate the list of blocks");
+            gto_gemm_drop(p);
+            return false;
+        }
+        md_gpu_upload(stream, list_buf, p->cfg.blocks, sizeof(uint32_t) * 4 * num_blocks);
+    }
     p->t_count0 = md_tick_now();
     p->a.block_counts = p->counts;
     p->a.num_blocks   = num_blocks;
-    md_gpu_launch(stream, gto_k_density_gemm_count, md_gpu_grid(p->a.block_dim.x, p->a.block_dim.y, p->a.block_dim.z), &p->a, sizeof(p->a));
+    p->a.block_list   = list_buf;
+    md_gpu_launch(stream, gto_k_density_gemm_count, list ? md_gpu_grid(num_blocks, 1, 1) : md_gpu_grid(p->a.block_dim.x, p->a.block_dim.y, p->a.block_dim.z),
+                  &p->a, sizeof(p->a));
+    if (list) md_gpu_free(stream, list_buf);    /* only this pass reads it: the host's plans the rest */
+    p->a.block_list   = 0;
     md_gpu_copy(stream, p->counts_rb.gpu, p->counts, counts_size);
     p->sync = md_gpu_stream_record(stream);
     return true;
-}
-
-/* What the counting pass left, dropped without the rest (stream-ordered) */
-static void gto_gemm_drop(gto_gemm_pending_t* p) {
-    md_gpu_free(p->stream, p->counts);
-    md_gpu_free(p->stream, p->counts_rb.gpu);
-    p->counts = 0;
-    p->counts_rb = (md_gpu_mem_t){0};
 }
 
 /* The second half in PIECES: launches of up to about GTO_GEMM_PIECE_WORK, each piece ended by a submission.
@@ -1992,6 +2011,17 @@ static void gto_gemm_plan_free(gto_gemm_plan_t* P) {
     free(P);
 }
 
+/* Block b of the evaluation: its place in the grid */
+static void gto_gemm_block(uint32_t e[3], const gto_density_gemm_args_t* a, const gto_gemm_cfg_t* cfg, uint32_t b) {
+    if (cfg->blocks) {
+        for (int k = 0; k < 3; ++k) e[k] = cfg->blocks[b][k];
+    } else {
+        e[0] = b % a->block_dim.x;
+        e[1] = (b / a->block_dim.x) % a->block_dim.y;
+        e[2] = b / (a->block_dim.x * a->block_dim.y);
+    }
+}
+
 /* The batches, planned from the counts (which must be on the host: p->sync complete). NULL when the scratch
    could not be had (logged). Takes what the counting pass left either way. */
 static gto_gemm_plan_t* gto_gemm_plan(gto_gemm_pending_t* p) {
@@ -2068,14 +2098,12 @@ static gto_gemm_plan_t* gto_gemm_plan(gto_gemm_pending_t* p) {
                     const bool is_small = cfg->small && na <= cfg->small_n;
                     if (is_small != (pass == 0)) continue;
                     uint32_t* e = table + 8 * num_entries;
-                    e[0] = b % a->block_dim.x;
-                    e[1] = (b / a->block_dim.x) % a->block_dim.y;
-                    e[2] = b / (a->block_dim.x * a->block_dim.y);
+                    gto_gemm_block(e, a, cfg, b);
                     e[3] = na;
                     e[4] = (uint32_t)(bt.n_ao * GTO_GEMM_BLOCK_VOXELS * channels);   // phi offset (floats)
                     e[5] = (uint32_t)bt.n_ao;                             // ao_list offset
                     e[6] = (uint32_t)bt.n_db;                             // D_b offset (floats), of each spin
-                    e[7] = bt.count;                                      // the entry in its batch: its terms (ELF, LOL)
+                    e[7] = P->loc.on ? bt.count : b;                      // ELF, LOL: the entry in its batch, its terms; else the block (out_points)
                     bt.count     += 1;
                     bt.num_small += is_small ? 1 : 0;
                     bt.n_ao      += na;
@@ -2099,10 +2127,8 @@ static gto_gemm_plan_t* gto_gemm_plan(gto_gemm_pending_t* p) {
         for (uint32_t b = 0; b < num_blocks; ++b) {
             if (cnt[2 * b + 1] != 0) continue;
             uint32_t* e = table + 8 * num_entries;
-            e[0] = b % a->block_dim.x;
-            e[1] = (b / a->block_dim.x) % a->block_dim.y;
-            e[2] = b / (a->block_dim.x * a->block_dim.y);
-            e[3] = 0; e[4] = 0; e[5] = 0; e[6] = 0; e[7] = 0;
+            gto_gemm_block(e, a, cfg, b);
+            e[3] = 0; e[4] = 0; e[5] = 0; e[6] = 0; e[7] = b;
             empty.count += 1;
             num_entries += 1;
             P->work_total += gto_gemm_gemm_work(P, 0);
@@ -2271,15 +2297,13 @@ static void gto_gemm_plan_log(const gto_gemm_plan_t* P) {
                  (double)(sizeof(float) * GTO_GEMM_BLOCK_VOXELS * P->max_ao * gto_gemm_channels(P)) / (1024.0 * 1024.0), P->t_count);
 }
 
-static void gto_gemm_execute(md_gpu_stream_t stream, gto_density_gemm_args_t* ap, size_t scratch_bytes, bool pregather_D, const gto_gemm_cfg_t* cfgp, uint64_t piece_work) {
-    gto_gemm_pending_t p;
-    if (!gto_gemm_count(&p, stream, ap, scratch_bytes, pregather_D, cfgp)) return;
-    p.piece_work = piece_work;
-    /* This is the one place the GEMM path blocks the calling thread */
+/* What a counting pass in p plans, issued: waits for the counts on the calling thread */
+static bool gto_gemm_run_pending(md_gpu_stream_t stream, gto_gemm_pending_t* pp) {
+    gto_gemm_pending_t p = *pp;
     md_gpu_sync_wait(p.sync);
     p.waited_ms = md_tick_to_milliseconds(md_tick_now() - p.t_count0);
     gto_gemm_plan_t* P = gto_gemm_plan(&p);
-    if (!P) return;
+    if (!P) return false;
     const md_gpu_ordering_t prev_ordering = md_gpu_stream_set_ordering(stream, MD_GPU_ORDER_IMPLICIT);
     while (!gto_gemm_plan_issued(P)) {
         gto_gemm_issue_piece(P);
@@ -2288,6 +2312,7 @@ static void gto_gemm_execute(md_gpu_stream_t stream, gto_density_gemm_args_t* ap
     md_gpu_stream_set_ordering(stream, prev_ordering);
     gto_gemm_plan_log(P);
     gto_gemm_plan_free(P);
+    return true;
 }
 
 /* ELF or LOL on the GEMM core: its counting pass issued into p (as the density's): 1; 0 when there is nothing to
@@ -2349,24 +2374,6 @@ static int gto_loc_gemm_count(gto_gemm_pending_t* p, md_gpu_stream_t stream, con
     return 1;
 }
 
-/* What a counting pass in p plans, issued: waits for the counts on the calling thread */
-static bool gto_gemm_run_pending(md_gpu_stream_t stream, gto_gemm_pending_t* pp) {
-    gto_gemm_pending_t p = *pp;
-    md_gpu_sync_wait(p.sync);
-    p.waited_ms = md_tick_to_milliseconds(md_tick_now() - p.t_count0);
-    gto_gemm_plan_t* P = gto_gemm_plan(&p);
-    if (!P) return false;
-    const md_gpu_ordering_t prev_ordering = md_gpu_stream_set_ordering(stream, MD_GPU_ORDER_IMPLICIT);
-    while (!gto_gemm_plan_issued(P)) {
-        gto_gemm_issue_piece(P);
-        md_gpu_stream_flush(stream);    /* a submission of its own */
-    }
-    md_gpu_stream_set_ordering(stream, prev_ordering);
-    gto_gemm_plan_log(P);
-    gto_gemm_plan_free(P);
-    return true;
-}
-
 static bool gto_loc_launch_gemm(md_gpu_stream_t stream, const md_gto_gpu_localization_desc_t* desc) {
     gto_gemm_pending_t p;
     const int r = gto_loc_gemm_count(&p, stream, desc);
@@ -2380,7 +2387,11 @@ static bool gto_density_gemm_setup(gto_density_gemm_args_t* a, gto_gemm_cfg_t* c
         return false;
     }
     gto_gemm_args_init(a, desc->grid, desc->sample_offset, desc->basis, desc->atom_xyz, desc->op, out);
-    if (desc->out_grad) {
+    if (desc->blocks) {
+        cfg->blocks     = desc->blocks;
+        cfg->num_blocks = desc->num_blocks;
+        a->out_points   = desc->out_points;
+    } else if (desc->out_grad) {
         a->out_grad  = md_gpu_texture_storage(desc->out_grad, 0);
         a->out_value = desc->out_tex ? 1 : 0;
     }
@@ -2398,13 +2409,21 @@ static void gto_density_launch_gemm(md_gpu_stream_t stream, const md_gto_gpu_den
     if (!gto_density_gemm_setup(&a, &cfg, desc, out)) return;
     /* D_b is gathered once per block before the GEMM pass (d_mode 1), so the GEMM
        streams it with coalesced loads instead of gathering from the tiles. */
-    gto_gemm_execute(stream, &a, desc->scratch_bytes, true, &cfg, desc->piece_work);
+    gto_gemm_pending_t p;
+    if (!gto_gemm_count(&p, stream, &a, desc->scratch_bytes, true, &cfg)) return;
+    p.piece_work = desc->piece_work;
+    gto_gemm_run_pending(stream, &p);
 }
 
 /* The storage the evaluation writes, or false (logged) */
 static bool gto_density_check(md_gpu_storage_tex_t* out, md_gpu_stream_t stream, const md_gto_gpu_density_desc_t* desc) {
-    if (!stream || !desc || !desc->basis || !desc->atom_xyz || !desc->dmat || !(desc->out_tex || desc->out_grad) || !desc->grid) {
+    if (!stream || !desc || !desc->basis || !desc->atom_xyz || !desc->dmat || !desc->grid ||
+        !(desc->blocks ? desc->out_points : (desc->out_tex || desc->out_grad))) {
         MD_LOG_ERROR("md_gto_gpu_density_launch: invalid input");
+        return false;
+    }
+    if (desc->blocks && (desc->out_tex || desc->out_grad || desc->num_blocks > 65535 || gto_shape_of_dim((uint32_t)desc->grid->dim[2]) != GTO_SHAPE_3D)) {
+        MD_LOG_ERROR("md_gto_gpu_density_launch: a list of blocks writes out_points alone, holds at most 65535 and is of a grid of more than one layer");
         return false;
     }
     if (desc->dmat->num_ao != desc->basis->layout.num_cgtos) {
