@@ -130,6 +130,7 @@ typedef struct diff_t {
     double   match;             // cells: the furthest vertex from its counterpart
     double   surface;           // cells: the furthest vertex from the other's surface (within a cell of it)
     double   angle;             // rad: the normals, at the counterparts (else against the other's surface)
+    uint32_t turned[2];         // the most vertices whose normals are further off than 0.01 and 0.1 rad
 } diff_t;
 
 #define MATCH_CELLS 0.02        // a vertex's counterpart is the nearest within this
@@ -195,7 +196,7 @@ static bool mesh_compare(diff_t* d, const mesh_t* m, const mesh_t* ref, uint32_t
     uint32_t* to = md_alloc(arena, sizeof(uint32_t) * ((size_t)nv + 1));        // the counterparts
     uint32_t* hit = md_alloc(arena, sizeof(uint32_t) * ((size_t)rv + 1));       // ref's, how often
     md_memset(hit, 0, sizeof(uint32_t) * ((size_t)rv + 1));
-    uint32_t lone = 0, ref_lone = 0;
+    uint32_t lone = 0, ref_lone = 0, turned[2] = {0};
     for (uint32_t v = 0; v < nv; ++v) {
         const float *p = m->pos + 4 * v, *n = m->nrm + 4 * v;
         const int c[3] = { (int)floorf(p[0] * inv), (int)floorf(p[1] * inv), (int)floorf(p[2] * inv) };
@@ -228,8 +229,12 @@ static bool mesh_compare(diff_t* d, const mesh_t* m, const mesh_t* ref, uint32_t
         }
         d->surface = MD_MAX(d->surface, sqrt(best) / h);
         const float x[3] = { n[1] * bn[2] - n[2] * bn[1], n[2] * bn[0] - n[0] * bn[2], n[0] * bn[1] - n[1] * bn[0] };
-        d->angle = MD_MAX(d->angle, atan2(sqrt(dot3(x, x)), dot3(n, bn)));
+        const double angle = atan2(sqrt(dot3(x, x)), dot3(n, bn));
+        d->angle = MD_MAX(d->angle, angle);
+        turned[0] += angle > 0.01;
+        turned[1] += angle > 0.1;
     }
+    for (int k = 0; k < 2; ++k) d->turned[k] = MD_MAX(d->turned[k], turned[k]);
     for (uint32_t v = 0; v < rv; ++v) ref_lone += hit[v] != 1;
     // the triangles of each mesh, those with a corner without a counterpart left out, sorted: how many the other has not
     uint64_t* key[2] = { md_alloc(arena, sizeof(uint64_t) * ((size_t)nt + 1)), md_alloc(arena, sizeof(uint64_t) * ((size_t)rt + 1)) };
@@ -259,8 +264,8 @@ static bool mesh_compare(diff_t* d, const mesh_t* m, const mesh_t* ref, uint32_t
 // --save, --check: writes the mesh to the folder, or compares it with the one there. label: the case's name in the file's.
 // diff: collects over several (printed with diff_print), or NULL to print this one
 static void diff_print(const char* label, const diff_t* d) {
-    printf("  %-18s check: %d compared, %u of other counts, %u open edges | without a counterpart: %u vertices, %u triangles | furthest: vertex %.2g cells, surface %.2g cells, normal %.2g rad\n",
-           label, d->num, d->counts, d->open_edges, d->verts, d->tris, d->match, d->surface, d->angle);
+    printf("  %-18s check: %d compared, %u of other counts, %u open edges | without a counterpart: %u vertices, %u triangles | furthest: vertex %.2g cells, surface %.2g cells, normal %.2g rad (%u over 0.01, %u over 0.1)\n",
+           label, d->num, d->counts, d->open_edges, d->verts, d->tris, d->match, d->surface, d->angle, d->turned[0], d->turned[1]);
 }
 
 static void mesh_check(bench_t* b, const char* label, const md_gto_iso_gpu_mesh_t* gm, const opts_t* o, diff_t* diff) {
@@ -312,6 +317,7 @@ static void profile_extract(bench_t* b, const md_gto_iso_gpu_set_t* set, const m
     const double ms = bench_ms_since(t0);
     const size_t n = md_gpu_stream_profile_take(b->gpu, op, MAX_OPS);
     md_gpu_stream_profile(b->gpu, false);
+    for (size_t i = 0; i < n && b->verbose; ++i) printf("    op %zu %s %.3f\n", i, op[i].name, 1.0e3 * op[i].seconds);
     for (size_t i = 0; i < n; ++i) {
         int j = 0;
         while (j < num && strcmp(k[j].name, op[i].name)) ++j;
@@ -331,6 +337,27 @@ static void profile_extract(bench_t* b, const md_gto_iso_gpu_set_t* set, const m
         }
         md_gto_iso_gpu_mesh_free(b->gpu, &m);
     }
+    // and its counts, by another that waits after every step
+    static md_gto_iso_gpu_profile_t prof;
+    md_gto_iso_gpu_profile_set(&prof);
+    if (md_gto_iso_gpu_extract(b->gpu, set, gd, &m)) {
+        const char* flood = "flood: finish";
+        printf("    %u lattice points evaluated", prof.corner_points);
+        for (uint32_t i = 0; i < prof.num_steps; ++i) {
+            const md_gto_iso_gpu_profile_step_t* st = &prof.step[i];
+            if (!strcmp(st->name, flood)) printf(" in %u bricks of %u rounds", st->items, st->aux);
+        }
+        if (prof.vgroup_count) printf("; a group of %u vertices lists %.0f AOs", prof.vgroup_size, (double)prof.vgroup_ao_sum / prof.vgroup_count);
+        if (prof.cgroup_count) printf(", of %u corners %.0f", prof.cgroup_size, (double)prof.cgroup_ao_sum / prof.cgroup_count);
+        printf("; vertices, groups evaluated:");
+        for (uint32_t i = 0; i < prof.num_steps; ++i) {
+            const md_gto_iso_gpu_profile_step_t* st = &prof.step[i];
+            if (!strcmp(st->name, "vertex eval")) printf(" %u (%u)", st->items, st->aux);
+        }
+        printf("\n");
+        md_gto_iso_gpu_mesh_free(b->gpu, &m);
+    }
+    md_gto_iso_gpu_profile_set(NULL);
     md_free(heap, op, sizeof(md_gpu_timing_t) * MAX_OPS);
 }
 
@@ -845,7 +872,7 @@ void bench_iso(bench_t* b) {
     const int num_points = bench_opt_int(b, "--points", 262144, "evaluated, uniform over the atoms' box and 3 bohr");
     o.num_points = (size_t)MD_MAX(num_points, 1);
     o.copies  = bench_opt_int (b, "--copies", 1,             "of the file's system side by side, for the frame of a larger one");
-    o.profile = bench_opt_flag(b, "--profile", "the frame's and the density's GPU time by kernel (--verbose: the frame's by operation too)");
+    o.profile = bench_opt_flag(b, "--profile", "the frame's and the density's GPU time by kernel (--verbose: by operation too)");
     o.save    = bench_opt_str (b, "--save",  NULL,           "folder to write the meshes to");
     o.check   = bench_opt_str (b, "--check", NULL,           "folder of saved meshes to compare with");
     if (num_iso != 2) bench_error(b, "--iso: two values");

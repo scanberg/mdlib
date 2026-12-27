@@ -19,7 +19,7 @@
 // The D form's local lists keep a shell's index in 18 bits (gto_iso_gpu.slang, D_SHB)
 #define ISOG_DFORM_MAX_SHELLS ((1u << 18) - 1u)
 
-#define ISOG_REVISION "r85 (one orbital: its Taylor model's remainder by the shells' values in the node's own directions; r84: an orbital made without its groups, which the CPU makes when it evaluates it; r83: orbitals: only the shells which reach the cutoff anywhere; r82: orbitals: the shells a node leaves out bounded by how far they are, not by how many the system has; r81: one orbital: the blocks of shells that reach a group tested by its threads at once, not in turn; r80: cells, quads and shared corners look at what there is once; r79: one orbital's upper octree levels by the shells' sizes; r78: an orbital made without what only its evaluation on the CPU needs; r77: one orbital: a shell in one load for the corners, the octree model and the projection, IsoOrbShell; r75: one orbital, corners and octree model: the shells of a group as bits, read where they are, not staged; r74: fewer operations: the octree's offsets, nodes, slots and grids by one kernel a level; uploads unordered; r73: what a frame computes on the host per shell, bounded without calls or per radial function; r72: one orbital: one submission, with room by the last extraction's counts; the split edges as masks of the vertices; r70: what the shells of a radial function share kept once, their radii derived once, for the cutoff used; r69: a field's groups hold only their own primitives, their radius in closed form; r68: one orbital: the octree's last two levels tested by a Taylor model of it over each node, iso_octree_model: a third to 0.4 of the bricks are left; r67: a set and its fields made from the distinct radial functions, not shell by shell; r66: the kernels made with the sets that use them, not all with the first; one density of one orbital by the GEMM; r65: orbitals: a shell's angular part one polynomial, the shells along a curve through space, blocks of them passed over by their boxes, one orbital's coefficients together; r64: edges split where the surface strays from them: iso_split_edges, iso_split_vertices, desc.split_tol; the buckets count triangles; r63: LOL and ELF of tiles: the corners decided by a model of the AOs, as a switch, off: iso_comp_model, GTO_ISO_CORNER_MODEL; r62: the tile pairs' index a table of every pair up to 65536 AOs (r58's), two levels past them: dm_fmt; r61's staging cache gone (no gain); r60: LOL and ELF of tiles under Windows' watchdog: their vertex projection in chunks of 8192 vertices every iteration, their corners in 8 times the chunks; r59: the tile pairs' index in two levels, gto_dmat_entry: linear in the tiles kept, not nt^2; iso_dmat_rows by the index's blocks; r58: the D form's matrices read where they are: given tiles and the given pattern not copied, per-matrix tile addresses in a table on the device; r57: the D form to 262143 shells: d_ent's shell in 18 bits, its local AO in 14; the per-item kernels past 4194240 items (vertices, quads, points): rows over y; r56: LOL and ELF of tiles in the D form: iso_dloc_corners, iso_dloc_vertices; r55: the D form past 65535 AOs; r54: densities given as their tiles alone, md_gto_iso_field_create_dmat: the D form only, from their tiles on the device; r53: the D form one kernel pair: eight waves, the lookups staged (r51's 3); r52: the octree D form's row AO clamped; r50: no factorization slack, densities as products only; r49: a density's tiles given with its field: read where they are as the set's only matrix, else copied; r47: the D form in tiles only)"
+#define ISOG_REVISION "r86 (densities in the D form: a group's rows in passes over those near each other, a vertex a row, the shells listed by their blocks' boxes, D's elements and the AOs' values loaded and made for less; vertices from where the density's logarithm crosses an edge, evaluated again where their normals may turn; r85: one orbital: its Taylor model's remainder by the shells' values in the node's own directions; r84: an orbital made without its groups, which the CPU makes when it evaluates it; r83: orbitals: only the shells which reach the cutoff anywhere; r82: orbitals: the shells a node leaves out bounded by how far they are, not by how many the system has; r81: one orbital: the blocks of shells that reach a group tested by its threads at once, not in turn; r80: cells, quads and shared corners look at what there is once; r79: one orbital's upper octree levels by the shells' sizes; r78: an orbital made without what only its evaluation on the CPU needs; r77: one orbital: a shell in one load for the corners, the octree model and the projection, IsoOrbShell; r75: one orbital, corners and octree model: the shells of a group as bits, read where they are, not staged; r74: fewer operations: the octree's offsets, nodes, slots and grids by one kernel a level; uploads unordered; r73: what a frame computes on the host per shell, bounded without calls or per radial function; r72: one orbital: one submission, with room by the last extraction's counts; the split edges as masks of the vertices; r70: what the shells of a radial function share kept once, their radii derived once, for the cutoff used; r69: a field's groups hold only their own primitives, their radius in closed form; r68: one orbital: the octree's last two levels tested by a Taylor model of it over each node, iso_octree_model: a third to 0.4 of the bricks are left; r67: a set and its fields made from the distinct radial functions, not shell by shell; r66: the kernels made with the sets that use them, not all with the first; one density of one orbital by the GEMM; r65: orbitals: a shell's angular part one polynomial, the shells along a curve through space, blocks of them passed over by their boxes, one orbital's coefficients together; r64: edges split where the surface strays from them: iso_split_edges, iso_split_vertices, desc.split_tol; the buckets count triangles; r63: LOL and ELF of tiles: the corners decided by a model of the AOs, as a switch, off: iso_comp_model, GTO_ISO_CORNER_MODEL; r62: the tile pairs' index a table of every pair up to 65536 AOs (r58's), two levels past them: dm_fmt; r61's staging cache gone (no gain); r60: LOL and ELF of tiles under Windows' watchdog: their vertex projection in chunks of 8192 vertices every iteration, their corners in 8 times the chunks; r59: the tile pairs' index in two levels, gto_dmat_entry: linear in the tiles kept, not nt^2; iso_dmat_rows by the index's blocks; r58: the D form's matrices read where they are: given tiles and the given pattern not copied, per-matrix tile addresses in a table on the device; r57: the D form to 262143 shells: d_ent's shell in 18 bits, its local AO in 14; the per-item kernels past 4194240 items (vertices, quads, points): rows over y; r56: LOL and ELF of tiles in the D form: iso_dloc_corners, iso_dloc_vertices; r55: the D form past 65535 AOs; r54: densities given as their tiles alone, md_gto_iso_field_create_dmat: the D form only, from their tiles on the device; r53: the D form one kernel pair: eight waves, the lookups staged (r51's 3); r52: the octree D form's row AO clamped; r50: no factorization slack, densities as products only; r49: a density's tiles given with its field: read where they are as the set's only matrix, else copied; r47: the D form in tiles only)"
 
 typedef struct isog_shell_t {        // mirrors IsoShell
     md_gpu_float4 c;
@@ -81,6 +81,7 @@ typedef struct isog_args_t {         // mirrors IsoArgs
     md_gpu_addr_t eslot, eends;
     md_gpu_addr_t shell_box;
     md_gpu_addr_t orb, orb_c;
+    float    pass_reach, pad0;
 } isog_args_t;
 
 enum {
@@ -231,6 +232,9 @@ static int isog_model_levels = 2;
 // The pattern's margin (md_gto_gpu_dmat_desc_t): the AO lists and the pattern take their radii from different
 // bounds; a pair the lists hold and the pattern not is zero in the matrix (both AOs below the cutoff wherever one is)
 #define ISOG_DMAT_MARGIN 1.0
+// The D form's passes: how far (bohr, along an axis) from its first row's point a pass's others are. A pass costs the
+// square of the AOs that reach its box, so two of their own are cheaper than one across a gap; 3 to 6 cost the same
+#define ISOG_PASS_REACH 4.0f
 
 #define ISOG_NEWTON_TOL_EXP 2       // converged within 1e-2 h: the facets' own deviation is about 3e-2 h rms
 #define ISOG_OCTREE_START   2       // the first level the octree tests
@@ -999,8 +1003,8 @@ static const char* isog_set_build(md_gto_iso_gpu_set_t* set, md_gpu_stream_t str
     set->canon = canon;
 
     // a set of orbitals: its shells in the order of a curve through space, so that those of a block are together
-    // (isog_set_boxes) and a group passes over the blocks far from it. Densities keep the basis's order, which their
-    // kernels are measured in.
+    // (isog_set_boxes) and a group passes over the blocks far from it. So with the D form's; other densities keep the
+    // basis's order, which their kernels are measured in.
     uint32_t* order = md_temp_alloc_array(temp, uint32_t, (size_t)nsh + 1);
     float*    centre = md_temp_alloc_array(temp, float, 3 * (size_t)nsh + 1);
     if (!order || !centre) return "out of memory";
@@ -1008,7 +1012,7 @@ static const char* isog_set_build(md_gto_iso_gpu_set_t* set, md_gpu_stream_t str
         order[s] = s;
         for (int k = 0; k < 3; ++k) centre[3 * (size_t)s + k] = (float)B->ao_shells[s].c[k];
     }
-    if (set->orbitals_only) md_sort_spatial(order, centre, 0, nsh);
+    if (set->orbitals_only || dform_ok) md_sort_spatial(order, centre, 0, nsh);
 
     // the radial functions: their primitives and critical intervals (outward rounded), which their shells share
     size_t np = 0, nc = 0;
@@ -1622,6 +1626,7 @@ static void isog_args_set(isog_args_t* a, const md_gto_iso_gpu_set_t* set) {
     a->comp_spins = set->comp_spins;
     a->comp_rho_min = (float)set->comp_rho_min;
     a->comp_d_min = (float)set->comp_d_min;
+    a->pass_reach = ISOG_PASS_REACH;
 }
 
 // The kernel that evaluates value and gradient at a list of vertices (vpos; vinfo.z the field; vdone 0 for the
@@ -1703,7 +1708,7 @@ static uint32_t isog_corner_cols(const md_gto_iso_gpu_set_t* set, bool dform) {
 static isog_vkernel_t isog_vertex_kernel(const md_gto_iso_gpu_set_t* set, bool dform, bool project) {
     if (project && isog_set_one(set)) return (isog_vkernel_t){ISOG_K_PROJ1, 128u};
     if (set->orbitals_only) return (isog_vkernel_t){ISOG_K_EVAL1, 0u};
-    if (dform) return set->comp_kind ? (isog_vkernel_t){ISOG_K_DLOC_VERT, 8u} : (isog_vkernel_t){ISOG_K_DEVAL, 32u};
+    if (dform) return set->comp_kind ? (isog_vkernel_t){ISOG_K_DLOC_VERT, 8u} : (isog_vkernel_t){ISOG_K_DEVAL, 128u};
     const uint32_t nf = set->num_fn;
     const int kw = isog_wide_corners(set, nf);
     if (kw >= 0 && isog_kernel(kw + (ISOG_K_GEVAL_W128 - ISOG_K_GCORN_W128))) return (isog_vkernel_t){kw + (ISOG_K_GEVAL_W128 - ISOG_K_GCORN_W128), 16u};
@@ -2262,7 +2267,7 @@ static void isog_jproject(md_gto_iso_gpu_job_t* j, isog_args_t v, float p0, floa
     // one orbital: the projection in one launch, a group of 128 vertices through every iteration
     // (iso_project_list_f1); other sets of orbitals: a thread per vertex (iso_eval_orbital); densities
     // (and sets with any): the tiled GEMM, 32 vertices (4 channels each) per group, the wide one for
-    // canonical sets of more than 64 functions, 16 per group; or the D form
+    // canonical sets of more than 64 functions, 16 per group; or the D form, 128 per group
     const isog_vkernel_t vk = isog_vertex_kernel(set, v.dform != 0u, true);
     md_gpu_kernel_t k_eval = isog_kernel(vk.k);
     isog_used(vk.k);
@@ -2614,6 +2619,24 @@ static void isog_job_step(md_gto_iso_gpu_job_t* j) {
                 j->points_all += c8[5];
                 isog_mark_set(ck, nkept, c8[5]);
                 isog_prof->corner_points = j->points_all;
+                if (pass == 1) {
+                    // the boxes of the groups the corner kernel takes (consecutive points of the list)
+                    const uint32_t np = c8[5];
+                    md_temp_scope_t temp = md_temp_begin();
+                    uint32_t* pl = md_temp_alloc_array(temp, uint32_t, np + 1);
+                    float* px = md_temp_alloc_array(temp, float, 3 * ((size_t)np + 1));
+                    if (pl && px && np > 0 && isog_read(s, pl, a.plist, sizeof(uint32_t) * np)) {
+                        for (uint32_t i = 0; i < np; ++i) {
+                            const uint32_t b = pl[i] >> 7, k = (pl[i] & 127u) < 124u ? (pl[i] & 127u) : 124u;
+                            const uint32_t g[3] = {bl[b].x * 4u + k % 5u, bl[b].y * 4u + (k / 5u) % 5u, bl[b].z * 4u + k / 25u};
+                            for (int ax = 0; ax < 3; ++ax) px[3 * i + ax] = (float)origin[ax] + (float)g[ax] * (float)h;
+                        }
+                        isog_prof->cgroup_size = wide ? 64u : gemm ? 128u : 256u;     // f1v4: 64 threads x 4 points
+                        isog_prof_groups(set, px, 3, np, isog_prof->cgroup_size, &isog_prof->cgroup_ao_sum, &isog_prof->cgroup_count);
+                    }
+                    md_temp_end(temp);
+                    isog_mark_skip(s, "corner groups' AOs");
+                }
                 isog_mark_skip(s, "corner counts: read");
             } else if (isog_prof) {    // aux: the lattice points evaluated
                 uint32_t c8[8];
@@ -3014,7 +3037,7 @@ static void isog_job_step(md_gto_iso_gpu_job_t* j) {
                 md_memcpy(&ext, &j->ctr[9], sizeof(ext));
                 char msg[256];
                 if (j->ctr[10] == 0xFFFFFFFFu) {
-                    snprintf(msg, sizeof(msg), "md_gto_iso_gpu_extract: more than 2048 shells or 16383 AOs reach a single point (the D form; %u such, the largest box %g bohr)", j->ctr[7], ext);
+                    snprintf(msg, sizeof(msg), "md_gto_iso_gpu_extract: more than 1984 shells or 16383 AOs reach a single point (the D form; %u such, the largest box %g bohr)", j->ctr[7], ext);
                 } else {
                     snprintf(msg, sizeof(msg), "md_gto_iso_gpu_extract: more than 8192 AOs reach a single point (the D form; %u such, up to %u AOs, the largest box %g bohr)", j->ctr[7], j->ctr[10], ext);
                 }
