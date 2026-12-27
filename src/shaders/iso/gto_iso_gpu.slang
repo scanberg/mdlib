@@ -18,6 +18,7 @@
 //   iso_octree_emit the kept nodes' children in Morton order; of the last level, the bricks, also their
 //                   corner slots (one per field with a sheet bit)
 //   iso_hash        brick coordinate -> brick index
+//   iso_owners      the neighbours that share a brick's high faces
 //   iso_points      the lattice points to evaluate, brick by brick (shared corners: a point on a brick's
 //                   high face is evaluated by the neighbour that owns it, iso_corners_fill copies it)
 //   corners         the field values at the listed points, consecutive points per group:
@@ -157,8 +158,7 @@ struct IsoArgs {
     float*    pval;           // iso_points_store: the value at point i to pval[i]
     uint      pts_stride;     // floats from one point to the next
     uint      pts_field;      // iso_points_load: the field the points are evaluated for
-    uint      _pad3;
-    uint      _pad4;
+    uint*     owner;          // 8 a brick: the neighbours that have its high faces' points (iso_owners)
     // A composite set (comp_kind != 0, see "Composite fields"): field 0 a function of fields 1 .. num_fields - 1
     float4*   vsub;           // the vertex values of field f >= 1 at vsub[(f - 1) * comp_stride + v] (gradient xyz, value w)
     uint      comp_kind;      // 0 none, 1 LOL, 2 ELF
@@ -849,11 +849,36 @@ float corner_value(uint slot, int3 lc) {   // lc in [0, 4]^3
 }
 
 // Shared corners: a lattice point on a brick's high face (a local coordinate 4) is the low-face point
-// of the neighbour across it. When that neighbour is present with every field of this brick (and, in
-// a flood, was evaluated by round 'upto'; 0: any), the value is taken from it (iso_corners_fill)
-// instead of evaluated twice. Returns the neighbour, or INVALID when the point is the brick's own to
-// evaluate; *owner_p: the point's index there.
-uint corner_owner_upto(uint4 brick, uint p, out uint owner_p, uint upto) {
+// of the neighbour across it. When that neighbour is present with every field of this brick, the value is
+// taken from it (iso_corners_fill) instead of evaluated twice. Here these neighbours of every brick, by the
+// axes across which they lie (1 x, 2 y, 4 z), and, mode 0, how many points are left to the brick: into scan,
+// their sum to counters[5]. A thread per brick.
+[shader("compute")]
+[numthreads(64, 1, 1)]
+void iso_owners(uint3 tid : SV_DispatchThreadID) {
+    IsoArgs a = MD_ARGS;
+    uint b = item_1d(tid), own = 0u;
+    if (b >= item_count()) return;
+    uint4 brick = a.bricks[b];
+    if (brick.w != 0u) {                                   // else a rejected sibling
+        uint need = field_bits(brick.w);
+        own = 125u;
+        for (uint k = 1u; k < 8u; ++k) {
+            uint nb = brick_lookup(int3(brick.xyz + uint3(k & 1u, (k >> 1u) & 1u, k >> 2u)));
+            uint nmask = a.bricks[nb == INVALID ? 0u : nb].w;      // brick 0 when absent: llvmpipe loads anyway
+            bool has = nb != INVALID && (field_bits(nmask) & need) == need;
+            a.owner[8u * b + k] = has ? nb : INVALID;
+            if (has) own -= 64u >> (2u * countbits(k));            // of the face, edge or corner between them
+        }
+    }
+    if (a.mode != 0u) return;
+    a.scan[b] = own;
+    InterlockedAdd(a.counters[5], own);
+}
+
+// The neighbour that has point p of brick b (in a flood: and was evaluated by round upto; 0: any), or INVALID
+// when it is the brick's own to evaluate; *owner_p: the point's index there.
+uint corner_owner_upto(uint b, uint p, out uint owner_p, uint upto) {
     IsoArgs a = MD_ARGS;
     uint k = min(p, 124u);
     uint3 lc = uint3(k % 5u, (k / 5u) % 5u, k / 25u);
@@ -861,12 +886,9 @@ uint corner_owner_upto(uint4 brick, uint p, out uint owner_p, uint upto) {
     uint3 ol = lc - 4u * dd;
     owner_p = ol.x + ol.y * 5u + ol.z * 25u;
     if (all(dd == uint3(0u))) return INVALID;
-    uint nb = brick_lookup(int3(brick.xyz + dd));
-    uint nmask = a.bricks[nb == INVALID ? 0u : nb].w;      // brick 0 when absent: llvmpipe loads anyway
-    uint need = field_bits(brick.w);
-    bool done = true;
-    if (upto != 0u) { uint st = a.bstate[nb == INVALID ? 0u : nb]; done = st <= upto; }   // FLOOD_NONE is above any round
-    return (nb != INVALID && (field_bits(nmask) & need) == need && done) ? nb : INVALID;
+    uint nb = a.owner[8u * b + (dd.x | (dd.y << 1u) | (dd.z << 2u))];
+    if (upto != 0u && nb != INVALID && a.bstate[nb] > upto) return INVALID;       // FLOOD_NONE is above any round
+    return nb;
 }
 
 // ------------------------------------------------------------------------------------------
@@ -1059,15 +1081,15 @@ bool k_shell_d(uint li, float3 p, out float3 d, out float R, out float R1, out u
 void iso_corners_fill(uint3 gid : SV_GroupID, uint tid : SV_GroupIndex) {
     IsoArgs a = MD_ARGS;
     uint b = node_index(gid);
-    if (b >= item_count() || tid >= 125u) return;
+    if (b >= item_count()) return;                         // uniform per group
     // flood (mode bit 8): only the round's bricks, from neighbours evaluated by then; coarse (bit 16): the
     // brick corners only
     uint upto = 0u;
     if ((a.mode & 8u) != 0u) { if (a.bstate[b] != a.level) return; upto = a.level; }
-    if ((a.mode & 16u) != 0u && !iso_brick_corner(tid)) return;
     uint4 brick = a.bricks[b];
+    if (tid >= 125u || ((a.mode & 16u) != 0u && !iso_brick_corner(tid))) return;
     uint op;
-    uint nb = corner_owner_upto(brick, tid, op, upto);
+    uint nb = corner_owner_upto(b, tid, op, upto);
     if (nb == INVALID) return;
     uint nmask = a.bricks[nb].w;
     uint slot = a.brick_slot[b], nslot0 = a.brick_slot[nb];
@@ -1265,7 +1287,7 @@ void iso_flood_finish(uint3 tid3 : SV_DispatchThreadID) {
 
 
 // One group per brick: its points into plist, in the order of the bricks. mode bit 2: the count, per
-// brick into scan (and the total into counters[5]); else the points at the brick's offset in scan
+// brick into scan (and the total into counters[5]), where iso_owners could not tell (flood, model); else the points at the brick's offset in scan
 // (iso_scan of the counts). mode bit 1: shared corners.
 [shader("compute")]
 [numthreads(128, 1, 1)]
@@ -1280,9 +1302,9 @@ void iso_points(uint3 gid : SV_GroupID, uint tid : SV_GroupIndex) {
     uint upto = 0u;
     if ((a.mode & 8u) != 0u) { mine = mine && a.bstate[b] == a.level; upto = a.level; }
     if ((a.mode & 16u) != 0u) mine = mine && iso_brick_corner(tid);
-    if ((a.mode & 1u) != 0u && mine) {
+    if ((a.mode & 1u) != 0u) {
         uint op;
-        mine = corner_owner_upto(brick, tid, op, upto) == INVALID;
+        mine = mine && corner_owner_upto(b, tid, op, upto) == INVALID;
     }
     // mode bit 32: of a composite set, those iso_comp_model left undecided
     if ((a.mode & 32u) != 0u && mine) mine = a.corners[a.brick_slot[b] * 125u + tid] > 1.0e30;
@@ -3011,7 +3033,7 @@ void iso_octree_dform(uint3 gid : SV_GroupID, uint tid : SV_GroupIndex) {
 // corner instead, its AO a row of M of its own: at most CM_S of them, the threshold raised until they fit. A brick that
 // more AOs reach than the kernel holds, or whose steep ones do not fit, is left undecided.
 //
-// A corner is decided by the one brick that owns it (corner_owner_upto), so the bricks that share it agree.
+// A corner is decided by the one brick that owns it (iso_owners), so the bricks that share it agree.
 // One group per brick, 64 threads: an AO a thread, the AOs in blocks of 64, the pairs of blocks once.
 // ------------------------------------------------------------------------------------------
 
@@ -3259,7 +3281,7 @@ void iso_comp_model(uint3 gid : SV_GroupID, uint tid : SV_GroupIndex) {
     for (uint p0 = 0u; p0 < 125u; p0 += uint(CM_G)) {
         uint p = p0 + tid, op;
         bool mine = p < 125u;
-        if (mine) mine = corner_owner_upto(brick, p, op, 0u) == INVALID;
+        if (mine) mine = corner_owner_upto(bi, p, op, 0u) == INVALID;
         uint n;
         uint at = iso_group_prefix(mine, tid, uint(CM_G), n);
         if (mine) cm_own[min(own + at, 124u)] = p;
@@ -3947,146 +3969,143 @@ static const uint2 CUBE_EDGE[12] = { uint2(0,1), uint2(2,3), uint2(4,5), uint2(6
 
 float sheet_sign(uint s) { return s == 0u ? 1.0 : -1.0; }
 
-groupshared uint c_count[64];
-groupshared uint c_base;
+// Which of a brick's corners are inside each field's surface, for the group (64 threads, two corners each): 8 words a field,
+// bits by point, the positive sheet's in the first four
+groupshared uint c_in[16 * 8];
+void corners_inside(uint4 brick, uint slot, uint tid) {
+    IsoArgs a = MD_ARGS;
+    c_in[tid] = c_in[tid + 64u] = 0u;
+    GroupMemoryBarrierWithGroupSync();
+    for (uint f = 0u; f < a.num_fields; ++f) {
+        if (((brick.w >> (2u * f)) & 3u) == 0u) continue;
+        float iso = a.fields[f].iso;
+        for (uint p = tid; p < 125u; p += 64u) {
+            float v = a.corners[slot * 125u + p];
+            uint w = min(f, 15u) * 8u + (p >> 5u);
+            if (v - iso > 0.0)  InterlockedOr(c_in[w], 1u << (p & 31u));
+            if (-v - iso > 0.0) InterlockedOr(c_in[w + 4u], 1u << (p & 31u));
+        }
+        slot++;
+    }
+    GroupMemoryBarrierWithGroupSync();
+}
+
+// Of those, a cell's for a field and sheet, in CUBE_CORNER's order: they are at 0, 1, 5, 6, 25, 26, 30, 31 from its first.
+// 0 where the cell has no vertex: all of them inside or none, or not a sheet of the brick's.
+uint cell_inside(uint4 brick, int3 lc, uint f, uint s) {
+    if (((brick.w >> (2u * f + s)) & 1u) == 0u) return 0u;
+    uint p = uint(lc.x + lc.y * 5 + lc.z * 25), w = min(f, 15u) * 8u + 4u * s + (p >> 5u), k = p & 31u;
+    uint x = c_in[w] >> k;
+    if (k != 0u) x |= c_in[min(w + 1u, 127u)] << (32u - k);
+    x = (x & 3u) | ((x >> 5u) & 3u) << 2u | ((x >> 25u) & 3u) << 4u | (x >> 30u) << 6u;
+    return x == 0xFFu ? 0u : x;
+}
 
 // One group per brick, one thread per cell. mode 0 counts the vertices (per brick into scan, the total
 // into counters[0]), mode 1 writes them at the brick's offset in scan (iso_scan of the counts): a brick's
-// vertices contiguous, in the order of the bricks.
+// vertices contiguous, in the order of the bricks. cell_vert is INVALID before.
 [shader("compute")]
 [numthreads(64, 1, 1)]
 void iso_cells(uint3 gid : SV_GroupID, uint tid : SV_GroupIndex) {
     IsoArgs a = MD_ARGS;
     uint b = node_index(gid);
-    if (b >= item_count()) return;
+    if (b >= item_count()) return;                         // uniform per group
+    if ((a.mode & 1u) != 0u && a.scan[b] == a.scan[b + 1u]) return;        // none: uniform
     uint4 brick = a.bricks[b];
     uint cell = tid;
     int3 lc = int3(cell & 3u, (cell >> 2) & 3u, cell >> 4);
-    uint slot0 = a.brick_slot[b];
-
-    uint mine = 0u;
-    for (uint f = 0u; f < a.num_fields; ++f) {
-        uint fb = (brick.w >> (2u * f)) & 3u;
-        if (fb == 0u) continue;
-        uint slot = slot0 + field_slot(brick.w, f);
-        float iso = a.fields[f].iso;
-        for (uint s = 0u; s < 2u; ++s) {
-            if ((fb & (1u << s)) == 0u) continue;
-            float sg = sheet_sign(s);
-            uint mask = 0u;
-            for (uint k = 0u; k < 8u; ++k) if (sg * corner_value(slot, lc + CUBE_CORNER[k]) - iso > 0.0) mask |= 1u << k;
-            if (mask != 0u && mask != 0xFFu) mine++;
+    uint slot = a.brick_slot[b];
+    corners_inside(brick, slot, tid);
+    uint mine = 0u, n;
+    for (uint f = 0u; f < a.num_fields; ++f) for (uint s = 0u; s < 2u; ++s) mine += cell_inside(brick, lc, f, s) != 0u ? 1u : 0u;
+    uint at = iso_group_prefix_sum(mine, tid, 64u, n);
+    if ((a.mode & 1u) == 0u) {
+        if (tid == 0u) {
+            a.scan[b] = n;
+            if (n > 0u) InterlockedAdd(a.counters[0], n);
         }
+        return;
     }
-    c_count[tid] = mine;
-    GroupMemoryBarrierWithGroupSync();
-    if (tid == 0u) {
-        uint total = 0u;
-        for (uint k = 0u; k < 64u; ++k) { uint c = c_count[k]; c_count[k] = total; total += c; }
-        if (a.mode == 0u) {
-            a.scan[b] = total;
-            if (total > 0u) InterlockedAdd(a.counters[0], total);
-        } else {
-            c_base = a.scan[b];
-        }
-    }
-    GroupMemoryBarrierWithGroupSync();
-    if ((a.mode & 1u) == 0u) return;
-
-    uint vi = c_base + c_count[tid];
+    if (mine == 0u) return;
+    uint vi = a.scan[b] + at;
     for (uint f = 0u; f < a.num_fields; ++f) {
-        uint fb = (brick.w >> (2u * f)) & 3u;
-        if (fb == 0u) continue;
-        uint slot = slot0 + field_slot(brick.w, f);
+        if (((brick.w >> (2u * f)) & 3u) == 0u) continue;
         float iso = a.fields[f].iso;
-        float cv[8];
-        for (uint k = 0u; k < 8u; ++k) cv[k] = corner_value(slot, lc + CUBE_CORNER[k]);
-        for (uint s = 0u; s < 2u; ++s) {
-            uint out_v = INVALID;
-            if ((fb & (1u << s)) != 0u) {
+        uint mask[2] = { cell_inside(brick, lc, f, 0u), cell_inside(brick, lc, f, 1u) };
+        if ((mask[0] | mask[1]) != 0u) {
+            float cv[8];
+            for (uint k = 0u; k < 8u; ++k) cv[k] = corner_value(slot, lc + CUBE_CORNER[k]);
+            for (uint s = 0u; s < 2u; ++s) {
+                if (mask[s] == 0u) continue;
                 float sg = sheet_sign(s);
                 float fv[8];
-                uint mask = 0u;
-                for (uint k = 0u; k < 8u; ++k) { fv[k] = sg * cv[k] - iso; if (fv[k] > 0.0) mask |= 1u << k; }
-                if (mask != 0u && mask != 0xFFu) {
-                    float3 acc = float3(0.0);
-                    float cnt = 0.0;
-                    for (uint e = 0u; e < 12u; ++e) {
-                        uint e0 = CUBE_EDGE[e].x, e1 = CUBE_EDGE[e].y;
-                        if (((mask >> e0) & 1u) == ((mask >> e1) & 1u)) continue;
-                        float t = fv[e0] / (fv[e0] - fv[e1]);
-                        acc += lerp(float3(CUBE_CORNER[e0]), float3(CUBE_CORNER[e1]), t);
-                        cnt += 1.0;
-                    }
-                    float3 t = acc / cnt;
-                    float3 gcell = float3(brick.xyz * 4u + uint3(lc));
-                    float3 p = a.origin_h.xyz + (gcell + t) * a.origin_h.w;
-                    // the trilinear interpolant's gradient there: the normal the relaxation keeps
-                    // the vertices tangential to before they are projected
-                    float3 g = float3(0.0);
-                    for (uint k = 0u; k < 8u; ++k) {
-                        float3 c = float3(CUBE_CORNER[k]);
-                        float3 w = lerp(1.0 - t, t, c);         // per axis weight of corner k
-                        float3 sgn = 2.0 * c - 1.0;
-                        g += fv[k] * sgn * float3(w.y * w.z, w.x * w.z, w.x * w.y);
-                    }
-                    float gl = length(g);
-                    if (vi < a.cap) {
-                        a.vpos[vi]  = float4(p, sg);
-                        a.vnrm[vi]  = float4(gl > 0.0 ? -g / gl : float3(0.0), 0.0);
-                        a.vinfo[vi] = uint4(b, cell, f, s);
-                        out_v = vi;
-                    } else {
-                        InterlockedAdd(a.counters[3], 1u);
-                    }
-                    vi++;
+                for (uint k = 0u; k < 8u; ++k) fv[k] = sg * cv[k] - iso;
+                float3 acc = float3(0.0);
+                float cnt = 0.0;
+                for (uint e = 0u; e < 12u; ++e) {
+                    uint e0 = CUBE_EDGE[e].x, e1 = CUBE_EDGE[e].y;
+                    if (((mask[s] >> e0) & 1u) == ((mask[s] >> e1) & 1u)) continue;
+                    float t = fv[e0] / (fv[e0] - fv[e1]);
+                    acc += lerp(float3(CUBE_CORNER[e0]), float3(CUBE_CORNER[e1]), t);
+                    cnt += 1.0;
                 }
+                float3 t = acc / cnt;
+                float3 gcell = float3(brick.xyz * 4u + uint3(lc));
+                float3 p = a.origin_h.xyz + (gcell + t) * a.origin_h.w;
+                // the trilinear interpolant's gradient there: the normal the relaxation keeps
+                // the vertices tangential to before they are projected
+                float3 g = float3(0.0);
+                for (uint k = 0u; k < 8u; ++k) {
+                    float3 c = float3(CUBE_CORNER[k]);
+                    float3 w = lerp(1.0 - t, t, c);         // per axis weight of corner k
+                    float3 sgn = 2.0 * c - 1.0;
+                    g += fv[k] * sgn * float3(w.y * w.z, w.x * w.z, w.x * w.y);
+                }
+                float gl = length(g);
+                if (vi < a.cap) {
+                    a.vpos[vi]  = float4(p, sg);
+                    a.vnrm[vi]  = float4(gl > 0.0 ? -g / gl : float3(0.0), 0.0);
+                    a.vinfo[vi] = uint4(b, cell, f, s);
+                    a.cell_vert[slot * 128u + s * 64u + cell] = vi;
+                } else {
+                    InterlockedAdd(a.counters[3], 1u);
+                }
+                vi++;
             }
-            a.cell_vert[slot * 128u + s * 64u + cell] = out_v;
         }
+        slot++;
     }
 }
 
-// One quad per crossing lattice edge, from the four cells around it (thread per brick cell).
+// One quad per crossing lattice edge, from the four cells around it: a thread per vertex, its cell the last of the four.
 [shader("compute")]
 [numthreads(64, 1, 1)]
-void iso_quads(uint3 gid : SV_GroupID, uint tid : SV_GroupIndex) {
+void iso_quads(uint3 tid : SV_DispatchThreadID) {
     IsoArgs a = MD_ARGS;
-    uint b = node_index(gid);
-    if (b >= item_count()) return;
+    uint v0 = item_1d(tid);
+    if (v0 >= item_count()) return;
+    uint4 vi = a.vinfo[v0];
+    uint b = vi.x, f = vi.z, s = vi.w;
     uint4 brick = a.bricks[b];
-    uint cell = tid;
-    int3 lc = int3(cell & 3u, (cell >> 2) & 3u, cell >> 4);
+    uint slot = a.brick_slot[b] + field_slot(brick.w, f);
+    int3 lc = int3(vi.y & 3u, (vi.y >> 2) & 3u, vi.y >> 4);
     int3 gc = int3(brick.xyz * 4u) + lc;
-    uint slot0 = a.brick_slot[b];
-    for (uint f = 0u; f < a.num_fields; ++f) {
-        uint fb = (brick.w >> (2u * f)) & 3u;
-        if (fb == 0u) continue;
-        uint slot = slot0 + field_slot(brick.w, f);
-        float iso = a.fields[f].iso;
-        for (uint s = 0u; s < 2u; ++s) {
-            uint v0 = a.cell_vert[slot * 128u + s * 64u + cell];
-            if (v0 == INVALID) continue;
-            float sg = sheet_sign(s);
-            float f0 = sg * corner_value(slot, lc) - iso;
-            for (uint ax = 0u; ax < 3u; ++ax) {
-                int3 o = int3(ax == 0u ? 1 : 0, ax == 1u ? 1 : 0, ax == 2u ? 1 : 0);
-                float f1 = sg * corner_value(slot, lc + o) - iso;
-                if ((f0 > 0.0) == (f1 > 0.0)) continue;
-                uint u = (ax + 1u) % 3u, w = (ax + 2u) % 3u;
-                int3 eu = int3(u == 0u ? 1 : 0, u == 1u ? 1 : 0, u == 2u ? 1 : 0);
-                int3 ew = int3(w == 0u ? 1 : 0, w == 1u ? 1 : 0, w == 2u ? 1 : 0);
-                uint v1 = cell_vertex(gc - eu, f, s);
-                uint v2 = cell_vertex(gc - eu - ew, f, s);
-                uint v3 = cell_vertex(gc - ew, f, s);
-                if (v1 == INVALID || v2 == INVALID || v3 == INVALID) { InterlockedAdd(a.counters[2], 1u); continue; }
-                uint4 q = (f0 <= 0.0) ? uint4(v0, v3, v2, v1) : uint4(v0, v1, v2, v3);
-                uint qi;
-                InterlockedAdd(a.counters[1], 1u, qi);
-                if (qi < a.cap) a.quads[qi] = q;
-                else InterlockedAdd(a.counters[3], 1u);
-            }
-        }
+    float sg = sheet_sign(s), iso = a.fields[f].iso;
+    float f0 = sg * corner_value(slot, lc) - iso;
+    for (uint ax = 0u; ax < 3u; ++ax) {
+        int3 o = int3(ax == 0u ? 1 : 0, ax == 1u ? 1 : 0, ax == 2u ? 1 : 0);
+        float f1 = sg * corner_value(slot, lc + o) - iso;
+        if ((f0 > 0.0) == (f1 > 0.0)) continue;
+        int3 eu = o.zxy, ew = o.yzx;                       // the axes after it, in turn
+        uint v1 = cell_vertex(gc - eu, f, s);
+        uint v2 = cell_vertex(gc - eu - ew, f, s);
+        uint v3 = cell_vertex(gc - ew, f, s);
+        if (v1 == INVALID || v2 == INVALID || v3 == INVALID) { InterlockedAdd(a.counters[2], 1u); continue; }
+        uint4 q = (f0 <= 0.0) ? uint4(v0, v3, v2, v1) : uint4(v0, v1, v2, v3);
+        uint qi;
+        InterlockedAdd(a.counters[1], 1u, qi);
+        if (qi < a.cap) a.quads[qi] = q;
+        else InterlockedAdd(a.counters[3], 1u);
     }
 }
 

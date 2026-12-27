@@ -4150,7 +4150,8 @@ UTEST(gto_iso_gpu_lib, guessed_counts_like_waited) {
     const size_t of[] = {0, lumo - 1, lumo + 3, lumo};     // a core orbital first: the next needs far more room than it
     static const int guesses[] = {0, 1, 1, 2, 2};
     enum { NG = (int)(sizeof(guesses) / sizeof(guesses[0])) };
-    const int saved = isog_guess;
+    const int saved = isog_guess, chunks = isog_chunks;
+    isog_chunks = 1;        // an octree that takes long, as on a GPU others use too, else makes chunks, which leave no guess
     memset(isog_guesses, 0, sizeof(isog_guesses));
     uint32_t again = 0;
     for (int v = 0; v < 3; ++v) {               // edges split or not; the mesh on the host too
@@ -4216,6 +4217,7 @@ UTEST(gto_iso_gpu_lib, guessed_counts_like_waited) {
     printf("  made again: %u\n", again);
     EXPECT_GT(again, 24u);                      // those of too small a guess, and one of the core orbital's
     isog_guess = saved;
+    isog_chunks = chunks;
     iso_dens_src_free(&s);
     md_gto_iso_gpu_shutdown();
     iso_gpu_free(&g);
