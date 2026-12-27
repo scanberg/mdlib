@@ -12,8 +12,8 @@
 //   panels    the 16 orbitals about the gap, as viamd's Orbital Grid shows them: all in one set, and in a set each, one
 //             after the other
 //
-// The orbitals: the set's creation, the meshes' time, and of a second extraction with the stages timed the corners' and
-// the projection's.
+// The orbitals: their fields' creation (each at a new geometry too: what a frame of a trajectory costs with the set's), the
+// set's, the meshes' time, and the stages' of a second extraction (each waited for: longer than without).
 //
 // ELF and LOL run with every corner evaluated and with the corner model (md_gto_iso_gpu_switches_t.corner_model), the two
 // in turn within each repetition, from one set: the meshes' time, then the corners' and the whole extraction's with the
@@ -176,20 +176,24 @@ static void run_orbitals(bench_t* b, const bench_qm_t* q, const double* rows, ui
     enum { MAX = MD_GTO_ISO_GPU_MAX_FIELDS };
     md_allocator_i* heap = md_get_heap_allocator();
     md_gpu_stream_t st = b->gpu;
+    static const char* stage_name[MD_GTO_ISO_GPU_STAGE_COUNT] = { "octree", "corners", "nets", "project", "relax", "split", "output" };
     md_gto_iso_field_t* field[MAX] = {0};
     bool ok = num <= MAX;
-    for (uint32_t k = 0; k < num && ok; ++k) {
-        field[k] = md_gto_iso_field_create(&q->basis, q->xyz, 0, rows + k * q->num_ao, heap);
-        ok = field[k] != NULL;
-    }
-    bench_times_t t_set = {0}, t_mesh = {0}, t_corners = {0}, t_project = {0};
+    bench_times_t t_field = {0}, t_set = {0}, t_mesh = {0}, t_stage[MD_GTO_ISO_GPU_STAGE_COUNT] = {0};
     uint32_t nv = 0, nt = 0;
     for (int r = -1; r < b->reps && ok; ++r) {
-        double ms_set = 0.0, ms_mesh = 0.0, ms_corners = 0.0, ms_project = 0.0;
+        double ms_set = 0.0, ms_mesh = 0.0, ms_stage[MD_GTO_ISO_GPU_STAGE_COUNT] = {0};
+        md_tick_t t0 = md_tick_now();
+        for (uint32_t k = 0; k < num && ok; ++k) {
+            md_gto_iso_field_destroy(field[k]);
+            field[k] = md_gto_iso_field_create(&q->basis, q->xyz, 0, rows + k * q->num_ao, heap);
+            ok = field[k] != NULL;
+        }
+        const double ms_field = bench_ms_since(t0);
         nv = nt = 0;
         for (uint32_t f0 = 0; f0 < num && ok; f0 += per_set) {
             const uint32_t nf = MD_MIN(per_set, num - f0);
-            md_tick_t t0 = md_tick_now();
+            t0 = md_tick_now();
             md_gto_iso_gpu_set_t* set = md_gto_iso_gpu_set_create(st, &q->basis, q->xyz, 0, (const md_gto_iso_field_t* const*)field + f0, nf, heap);
             md_gpu_stream_sync(st);
             ms_set += bench_ms_since(t0);
@@ -202,8 +206,7 @@ static void run_orbitals(bench_t* b, const bench_qm_t* q, const double* rows, ui
                 ok = md_gto_iso_gpu_extract(st, set, &gd, &m);
                 if (!ok) break;
                 if (staged) {
-                    ms_corners += 1.0e3 * m.seconds[MD_GTO_ISO_GPU_STAGE_CORNERS];
-                    ms_project += 1.0e3 * m.seconds[MD_GTO_ISO_GPU_STAGE_PROJECT];
+                    for (int k = 0; k < MD_GTO_ISO_GPU_STAGE_COUNT; ++k) ms_stage[k] += 1.0e3 * m.seconds[k];
                 } else {
                     ms_mesh += bench_ms_since(t0);
                     nv += m.vertex_count;
@@ -214,15 +217,17 @@ static void run_orbitals(bench_t* b, const bench_qm_t* q, const double* rows, ui
             if (set) md_gto_iso_gpu_set_destroy(st, set);
         }
         if (r < 0 || !ok) continue;
+        bench_add(b, &t_field, ms_field);
         bench_add(b, &t_set, ms_set);
         bench_add(b, &t_mesh, ms_mesh);
-        bench_add(b, &t_corners, ms_corners);
-        bench_add(b, &t_project, ms_project);
+        for (int k = 0; k < MD_GTO_ISO_GPU_STAGE_COUNT; ++k) bench_add(b, &t_stage[k], ms_stage[k]);
     }
     if (ok) {
-        printf("  %-18s set %7.2f / %7.2f ms | meshes %8.2f / %8.2f ms | stages timed: corners %7.2f / %7.2f, projection %7.2f / %7.2f ms | %u vertices, %u triangles\n",
-               label, bench_best(&t_set), bench_median(&t_set), bench_best(&t_mesh), bench_median(&t_mesh),
-               bench_best(&t_corners), bench_median(&t_corners), bench_best(&t_project), bench_median(&t_project), nv, nt);
+        printf("  %-18s fields %7.2f / %7.2f ms | set %7.2f / %7.2f ms | meshes %8.2f / %8.2f ms | %u vertices, %u triangles\n",
+               label, bench_best(&t_field), bench_median(&t_field), bench_best(&t_set), bench_median(&t_set), bench_best(&t_mesh), bench_median(&t_mesh), nv, nt);
+        printf("  %-18s stages, median ms:", "");
+        for (int k = 0; k < MD_GTO_ISO_GPU_STAGE_COUNT; ++k) printf(" %s %.2f", stage_name[k], bench_median(&t_stage[k]));
+        printf("\n");
     } else {
         bench_error(b, "%s: a field, a set or its meshes failed", label);
     }

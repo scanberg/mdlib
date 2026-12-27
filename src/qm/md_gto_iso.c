@@ -202,6 +202,7 @@ struct iso_composite_t;
 typedef struct iso_field_t {
     iso_shell_t* shells;     // md_array
     iso_crit_t*  crit;       // md_array, shared storage
+    bool         has_crit;   // the critical intervals are there (iso_field_crits): what the bounds read
     int          num_shells;
     int          num_input_shells;
     double       atom_min[3], atom_max[3];
@@ -278,6 +279,7 @@ static double iso_crit_rho_end(const iso_shell_t* s, int n, int m1) {
 
 // Range of g_m over [u, v], exact up to the width of a critical interval.
 static inline iv_t iso_g_range(const iso_field_t* f, const iso_shell_t* s, int n, int m, double u, double v) {
+    MD_ASSERT(f->has_crit);
     iv_t r = iv_pt(iso_g(s, n, m, u));
     r = iv_hull(r, iso_g(s, n, m, v));
     const iso_crit_t* c = f->crit + s->crit_off[n][m];
@@ -287,21 +289,50 @@ static inline iv_t iso_g_range(const iso_field_t* f, const iso_shell_t* s, int n
     return r;
 }
 
-// Tail bound for |group| at distance >= r (valid once r is past every radial maximum).
-static double iso_shell_tail(const iso_shell_t* s, double r) {
-    double sum = 0.0;
-    for (int n = 0; n < s->ncart; ++n) {
-        double rad = 0.0;
-        for (int q = 0; q < s->nprim; ++q) rad += fabs(s->w[n][q]) * exp(-s->alpha[q] * r * r);
-        sum += rad;
-    }
-    return pow(r, s->l) * sum;
-}
+// The tail of a group, or of the sum of groups with the same l and exponents: r^l sum_q w_q exp(-a_q r^2), w_q the sum of
+// the |weights| of exponent q over the components. It bounds |group| at distance r, and beyond r0, where the last of its
+// terms has its maximum, it only decreases.
+typedef struct iso_tail_fn_t {
+    int           l, nprim;
+    const double* alpha;
+    double        w[ISO_MAX_PRIM];
+    double        r0;
+} iso_tail_fn_t;
 
 static double iso_shell_tail_r0(const iso_shell_t* s) {
     double amin = DBL_MAX;
     for (int q = 0; q < s->nprim; ++q) amin = fmin(amin, s->alpha[q]);
     return sqrt(s->l / (2.0 * amin));
+}
+
+static void iso_tail_fn_init(iso_tail_fn_t* t, const iso_shell_t* s) {
+    t->l = s->l;
+    t->nprim = s->nprim;
+    t->alpha = s->alpha;
+    t->r0 = iso_shell_tail_r0(s);
+    for (int q = 0; q < s->nprim; ++q) t->w[q] = 0.0;
+}
+
+static void iso_tail_fn_add(iso_tail_fn_t* t, const iso_shell_t* s) {
+    for (int n = 0; n < s->ncart; ++n) for (int q = 0; q < s->nprim; ++q) t->w[q] += fabs(s->w[n][q]);
+}
+
+static double iso_tail_fn_at(const iso_tail_fn_t* t, double r) {
+    double sum = 0.0;
+    for (int q = 0; q < t->nprim; ++q) sum += t->w[q] * exp(-t->alpha[q] * r * r);
+    return pow(r, t->l) * sum;
+}
+
+// The first of r0, r0 + 0.05, r0 + 0.10, .. with the tail at most eps: by doubling and bisection, as it decreases
+static double iso_tail_fn_reach(const iso_tail_fn_t* t, double eps) {
+    int hi = 0;
+    while (iso_tail_fn_at(t, t->r0 + 0.05 * hi) > eps) hi = hi ? 2 * hi : 1;
+    int lo = hi / 2;        // above eps, unless hi is 0
+    while (hi - lo > 1) {
+        const int k = (lo + hi) / 2;
+        if (iso_tail_fn_at(t, t->r0 + 0.05 * k) > eps) lo = k; else hi = k;
+    }
+    return t->r0 + 0.05 * hi;
 }
 
 static void iso_density_free(struct iso_density_t* d);
@@ -314,30 +345,43 @@ static void iso_field_free(iso_field_t* f) {
     memset(f, 0, sizeof(*f));
 }
 
-// Critical intervals of g_0 .. g_(orders-1) for every live component of the group.
-static void iso_shell_finish(iso_field_t* f, iso_shell_t* s, int orders) {
+// Which components of the group have a weight, and how far it reaches
+static void iso_shell_finish(iso_shell_t* s) {
     for (int n = 0; n < s->ncart; ++n) {
         s->live[n] = false;
         for (int q = 0; q < s->nprim; ++q) s->live[n] |= s->w[n][q] != 0.0;
     }
-    double r = iso_shell_tail_r0(s);
-    while (iso_shell_tail(s, r) > ISO_EVAL_EPS) r += 0.05;
+    iso_tail_fn_t t;
+    iso_tail_fn_init(&t, s);
+    iso_tail_fn_add(&t, s);
+    const double r = iso_tail_fn_reach(&t, ISO_EVAL_EPS);
     s->r2_cut = r * r;
-    for (int n = 0; n < s->ncart; ++n) {
-        for (int m = 0; m < ISO_NUM_CRIT; ++m) {
-            const int first = (int)md_array_size(f->crit);
-            s->crit_off[n][m] = first;
-            if (s->live[n] && m < orders) {
-                const double rho_end = iso_crit_rho_end(s, n, m + 1);
-                if (rho_end > 0.0) iso_crit_search(f, s, n, m, first, 0.0, rho_end, 0);
-            }
-            s->crit_num[n][m] = (int)md_array_size(f->crit) - first;
-        }
-    }
 }
 
-// Builds the field from a basis, positions (bohr) and one Cartesian AO coefficient vector.
-static bool iso_field_init(iso_field_t* f, const md_gto_basis_t* basis, const float* atom_xyz, size_t num_atoms, const double* ao_coeffs, const char* name) {
+// Critical intervals of g_0 .. g_(orders-1) for every live component of every group: what the bounds over a box need, and
+// the most of what a field costs, so only where there are bounds to be taken (the CPU's octree, the radial functions of a
+// density or a GPU set).
+static void iso_field_crits(iso_field_t* f, int orders) {
+    for (int si = 0; si < f->num_shells; ++si) {
+        iso_shell_t* s = &f->shells[si];
+        for (int n = 0; n < s->ncart; ++n) {
+            for (int m = 0; m < ISO_NUM_CRIT; ++m) {
+                const int first = (int)md_array_size(f->crit);
+                s->crit_off[n][m] = first;
+                if (s->live[n] && m < orders) {
+                    const double rho_end = iso_crit_rho_end(s, n, m + 1);
+                    if (rho_end > 0.0) iso_crit_search(f, s, n, m, first, 0.0, rho_end, 0);
+                }
+                s->crit_num[n][m] = (int)md_array_size(f->crit) - first;
+            }
+        }
+    }
+    f->has_crit = true;
+}
+
+// Builds the field from a basis, positions (bohr) and one Cartesian AO coefficient vector: its groups, without their
+// critical intervals (iso_field_crits)
+static bool iso_field_init_groups(iso_field_t* f, const md_gto_basis_t* basis, const float* atom_xyz, size_t num_atoms, const double* ao_coeffs, const char* name) {
     memset(f, 0, sizeof(*f));
     md_snprintf(f->name, sizeof(f->name), "%s", name);
     md_allocator_i* heap = md_get_heap_allocator();
@@ -357,6 +401,16 @@ static bool iso_field_init(iso_field_t* f, const md_gto_basis_t* basis, const fl
     for (size_t i = 0; i < num_atoms * L1; ++i) group_of[i] = -1;
 
     size_t ao_idx = 0;
+    size_t num_groups = 0;
+    for (uint32_t si = 0; si < basis->num_shells; ++si) {
+        const md_gto_shell_t* sh = &basis->shells[si];
+        if (sh->l > MD_GTO_MAX_ANGULAR_MOMENTUM) break;
+        num_groups += group_of[sh->atom_idx * L1 + sh->l] == -1;
+        group_of[sh->atom_idx * L1 + sh->l] = -2;
+    }
+    for (size_t i = 0; i < num_atoms * L1; ++i) group_of[i] = -1;
+    md_array_ensure(f->shells, num_groups, heap);       // a group is kilobytes: not copied as they become more
+
     bool ok = true;
     for (uint32_t si = 0; si < basis->num_shells; ++si) {
         const md_gto_shell_t* sh = &basis->shells[si];
@@ -402,8 +456,14 @@ static bool iso_field_init(iso_field_t* f, const md_gto_basis_t* basis, const fl
     free(group_of);
     if (!ok) return false;
     f->num_shells = (int)md_array_size(f->shells);
+    for (int si = 0; si < f->num_shells; ++si) iso_shell_finish(&f->shells[si]);
+    return true;
+}
 
-    for (int si = 0; si < f->num_shells; ++si) iso_shell_finish(f, &f->shells[si], ISO_NUM_CRIT);
+// And with them
+static bool iso_field_init(iso_field_t* f, const md_gto_basis_t* basis, const float* atom_xyz, size_t num_atoms, const double* ao_coeffs, const char* name) {
+    if (!iso_field_init_groups(f, basis, atom_xyz, num_atoms, ao_coeffs, name)) return false;
+    iso_field_crits(f, ISO_NUM_CRIT);
     return true;
 }
 
@@ -553,11 +613,11 @@ typedef struct iso_shell_box_t {
     double eu[ISO_MAX_PRIM], ev[ISO_MAX_PRIM];   // exp(-a_q rho_lo), exp(-a_q rho_hi): shared by every component and order
 } iso_shell_box_t;
 
-static inline void iso_shell_box(iso_shell_box_t* sb, const iso_shell_t* s, const iso_box_t* b) {
+static inline void iso_shell_box(iso_shell_box_t* sb, const iso_shell_t* s, const double c[3], const iso_box_t* b) {
     sb->rho_lo = 0.0;
     sb->rho_hi = 0.0;
     for (int a = 0; a < 3; ++a) {
-        sb->D[a] = iv(b->lo[a] - s->c[a], b->hi[a] - s->c[a]);
+        sb->D[a] = iv(b->lo[a] - c[a], b->hi[a] - c[a]);
         const double l2 = sb->D[a].lo * sb->D[a].lo, h2 = sb->D[a].hi * sb->D[a].hi;
         if (!iv_contains(sb->D[a], 0.0)) sb->rho_lo += fmin(l2, h2);
         sb->rho_hi += fmax(l2, h2);
@@ -571,6 +631,7 @@ static inline void iso_shell_box(iso_shell_box_t* sb, const iso_shell_t* s, cons
 
 // iso_g_range over the box's [rho_lo, rho_hi], from the shared exponentials.
 static inline iv_t iso_g_range_sb(const iso_field_t* f, const iso_shell_t* s, const iso_shell_box_t* sb, int n, int m) {
+    MD_ASSERT(f->has_crit);
     double gu = 0.0, gv = 0.0;
     for (int q = 0; q < s->nprim; ++q) {
         const double w = iso_gw(s, q, n, m);
@@ -603,7 +664,7 @@ static inline iv_t iso_group_interval_sb(const iso_field_t* f, const iso_shell_t
 
 static inline iv_t iso_group_interval(const iso_field_t* f, const iso_shell_t* s, const iso_box_t* b) {
     iso_shell_box_t sb;
-    iso_shell_box(&sb, s, b);
+    iso_shell_box(&sb, s, s->c, b);
     return iso_group_interval_sb(f, s, &sb);
 }
 
@@ -626,7 +687,7 @@ static void iso_enclose(iso_encl_t* out, const iso_field_t* f, const int* active
     for (int si = 0; si < num_active; ++si) {
         const iso_shell_t* s = &f->shells[active[si]];
         iso_shell_box_t sb;
-        iso_shell_box(&sb, s, b);
+        iso_shell_box(&sb, s, s->c, b);
 
         if (want_prim) {
             iv_t pr[3][MD_GTO_MAX_ANGULAR_MOMENTUM + 1][ISO_MAX_PRIM];
@@ -766,15 +827,15 @@ typedef struct iso_density_t {
     double*         C;              // [num_ao][num_fn]: AO coefficients of every function
     double*         Cabs;           // |C|
     iso_ao_shell_t* ao_shells;
-    iso_field_t     radial;         // one group per basis shell: its contracted radial function (ncart 1)
+    iso_field_t     radial;         // the distinct contracted radial functions of the shells, a group each (ncart 1, about no
+                                    // centre): those of the basis' few elements, however many the atoms (iso_radial_init)
+    int*            radial_of;      // [num_ao_shells]: which of them is the shell's
     // A density given as its tiles (md_gto_iso_field_create_dmat), no functions nor terms: f = phi^T D phi
     const md_gto_dmat_t* dmat;      // the caller's; NULL for a density of products
     bool            psd;            // D positive semidefinite, as the caller says
     md_gto_basis_t  dbasis;         // the basis, copied: what md_gto_dmat_evaluate reads
     float*          dxyz;           // the atoms (bohr, packed)
-    int             tnum;           // the distinct radial functions (iso_radial_same)
-    int*            tradial;        // [tnum]: a shell of each (an index into radial.shells)
-    double*         tG;             // [tnum][tnum]: sum over the AO pairs of those radial functions of |D| |nrm| |nrm|
+    double*         tG;             // per pair of radial functions: the sum over their AO pairs of |D| |nrm| |nrm|
 } iso_density_t;
 
 #define ISO_DENSITY_STACK_FN 256
@@ -788,7 +849,7 @@ static void iso_density_free(iso_density_t* d) {
     free(d->dbasis.alpha);
     free(d->dbasis.coeff);
     free(d->dxyz);
-    free(d->tradial);
+    free(d->radial_of);
     free(d->tG);
     md_array_free(d->radial.shells, md_get_heap_allocator());
     md_array_free(d->radial.crit, md_get_heap_allocator());
@@ -877,14 +938,23 @@ static double iso_cart_prim_max(int i, int j, int k, double a) {
 }
 
 // The basis as contracted shells for point evaluation, and max |phi_i| over all space per AO.
+// The same contracted radial function (and l, so the same normalizations and radii)
+static bool iso_ao_shell_same(const iso_ao_shell_t* a, const iso_ao_shell_t* b) {
+    if (a->l != b->l || a->nprim != b->nprim) return false;
+    for (int q = 0; q < a->nprim; ++q) if (a->alpha[q] != b->alpha[q] || a->coef[q] != b->coef[q]) return false;
+    return true;
+}
+
 static bool iso_density_ao_shells(iso_density_t* d, const md_gto_basis_t* basis, const float* atom_xyz, double* out_ao_max) {
     d->num_ao_shells = (int)basis->num_shells;
     d->ao_shells = (iso_ao_shell_t*)calloc(basis->num_shells + 1, sizeof(iso_ao_shell_t));
+    int* distinct = (int*)malloc(sizeof(int) * (basis->num_shells + 1));    // a shell of each radial function so far
+    int num_distinct = 0;
     int ao = 0;
     for (uint32_t si = 0; si < basis->num_shells; ++si) {
         const md_gto_shell_t* sh = &basis->shells[si];
         iso_ao_shell_t* s = &d->ao_shells[si];
-        if (sh->l > MD_GTO_MAX_ANGULAR_MOMENTUM || sh->num_primitives > ISO_MAX_PRIM) return false;
+        if (sh->l > MD_GTO_MAX_ANGULAR_MOMENTUM || sh->num_primitives > ISO_MAX_PRIM) { free(distinct); return false; }
         s->l = (int)sh->l;
         s->ncart = (int)md_gto_num_cart_ao(sh->l);
         s->nprim = (int)sh->num_primitives;
@@ -896,6 +966,17 @@ static bool iso_density_ao_shells(iso_density_t* d, const md_gto_basis_t* basis,
             s->coef[q]  = basis->coeff[sh->primitive_offset + q];
             amin = fmin(amin, s->alpha[q]);
         }
+        int u = 0;
+        while (u < num_distinct && !iso_ao_shell_same(&d->ao_shells[distinct[u]], s)) ++u;
+        if (u < num_distinct && !out_ao_max) {      // what follows from it, already there
+            const iso_ao_shell_t* o = &d->ao_shells[distinct[u]];
+            memcpy(s->nrm, o->nrm, sizeof(s->nrm));
+            memcpy(s->ijk, o->ijk, sizeof(s->ijk));
+            s->r2_cut = o->r2_cut;
+            ao += s->ncart;
+            continue;
+        }
+        if (u == num_distinct) distinct[num_distinct++] = (int)si;
         double nmax = 0.0;
         for (int n = 0; n < s->ncart; ++n) {
             int i, j, k;
@@ -919,27 +1000,39 @@ static bool iso_density_ao_shells(iso_density_t* d, const md_gto_basis_t* basis,
         s->r2_cut = r * r;
         ao += s->ncart;
     }
+    free(distinct);
     d->num_ao = ao;
     return true;
 }
 
-// The contracted radial function of every basis shell as a group (ncart 1, l kept for the monomial
-// powers), with its critical intervals: the AO range bounds use them.
-static void iso_radial_init(iso_field_t* radial, const iso_ao_shell_t* shells, int n) {
+// The distinct contracted radial functions of the density's shells as groups (ncart 1, l kept for the monomial powers), in the
+// order the shells first have them, with their critical intervals: the AO range bounds use them.
+static void iso_radial_init(iso_density_t* d) {
     md_allocator_i* heap = md_get_heap_allocator();
-    for (int si = 0; si < n; ++si) {
-        const iso_ao_shell_t* a = &shells[si];
+    iso_field_t* radial = &d->radial;
+    const int ns = d->num_ao_shells;
+    d->radial_of = (int*)malloc(sizeof(int) * (ns + 1));
+    int* first = (int*)malloc(sizeof(int) * (ns + 1));      // the first shell of each
+    int num = 0;
+    for (int si = 0; si < ns; ++si) {
+        const iso_ao_shell_t* a = &d->ao_shells[si];
+        int u = 0;
+        while (u < num && !iso_ao_shell_same(&d->ao_shells[first[u]], a)) ++u;
+        d->radial_of[si] = u;
+        if (u < num) continue;
+        first[num++] = si;
         iso_shell_t g = {0};
         g.l = a->l;
         g.ncart = 1;
         g.nprim = a->nprim;
-        g.site = si;
-        memcpy(g.c, a->c, sizeof(g.c));
+        g.site = u;
         for (int q = 0; q < a->nprim; ++q) { g.alpha[q] = a->alpha[q]; g.w[0][q] = a->coef[q]; }
+        iso_shell_finish(&g);
         md_array_push(radial->shells, g, heap);
     }
-    radial->num_shells = n;
-    for (int si = 0; si < n; ++si) iso_shell_finish(radial, &radial->shells[si], 1);
+    free(first);
+    radial->num_shells = num;
+    iso_field_crits(radial, 1);
 }
 
 // Whether a density field also gets its functions as (site, function) groups, for the GROUP form of
@@ -979,7 +1072,7 @@ static bool iso_field_init_density(iso_field_t* f, const md_gto_basis_t* basis, 
             d->Cabs[(size_t)i * num_fn + fi] = fabs(rows[(size_t)fi * nao + i]);
         }
     }
-    iso_radial_init(&d->radial, d->ao_shells, d->num_ao_shells);
+    iso_radial_init(d);
 
     // sites: one per (atom, l), the union of the exponents of its shells
     const int L1 = MD_GTO_MAX_ANGULAR_MOMENTUM + 1;
@@ -1055,90 +1148,94 @@ static bool iso_field_init_density(iso_field_t* f, const md_gto_basis_t* basis, 
     if (!ok) return false;
     f->num_shells = (int)md_array_size(f->shells);
     // only g_0 is bounded for a density (the GROUP bound)
-    for (int si = 0; si < f->num_shells; ++si) iso_shell_finish(f, &f->shells[si], 1);
+    for (int si = 0; si < f->num_shells; ++si) iso_shell_finish(&f->shells[si]);
+    iso_field_crits(f, 1);
     return true;
 }
 
 // Bound of |rho| at distance >= r from every atom (r past every radial maximum): every AO is at
 // most nrm r^l sum_q |c_q| exp(-a_q r^2) there, and each function at most sum_i |C_i| times that.
 //
+// An orbital's: the sum of its groups' tails.
+//
 // Asked at a few dozen r for one surface box, over every AO and function each time that is the AOs x
 // functions of |C| read a few dozen times: for a protein's density (2147 orbitals over 9636 AOs) a
 // third of a second, before every extraction. The shells' radial functions are those of the basis'
 // few elements, though: the sum over each one's AOs of |nrm| |C| is taken once (iso_tail_init), and an
-// r costs the distinct radial functions times the functions.
+// r costs the distinct radial functions times the functions. An orbital's groups likewise: those of the same l and
+// exponents are one tail, their weights summed.
 typedef struct iso_tail_t {
-    int     nf, num;            // functions, distinct radial functions
-    int*    radial;             // [num]: a shell of each (an index into radial.shells)
-    double* G;                  // [num][nf]: sum over the shells of the function of sum over their AOs of |nrm| |C|
-    double* fn_tail;            // [nf] scratch
+    iso_tail_fn_t* fn;          // md_array: a density's radial functions, an orbital's distinct groups
+    int     nf;                 // functions
+    double* G;                  // [fn][nf]: sum over the shells of the radial function of sum over their AOs of |nrm| |C|
+    double* fn_tail;            // [nf] scratch; of tiles: per radial function
 } iso_tail_t;
 
-static bool iso_radial_same(const iso_shell_t* a, const iso_shell_t* b) {
-    if (a->l != b->l || a->ncart != b->ncart || a->nprim != b->nprim) return false;
-    for (int q = 0; q < a->nprim; ++q) {
-        if (a->alpha[q] != b->alpha[q]) return false;
-        for (int n = 0; n < a->ncart; ++n) if (a->w[n][q] != b->w[n][q]) return false;
-    }
-    return true;
+static void iso_tail_free(iso_tail_t* t) {
+    md_array_free(t->fn, md_get_heap_allocator());
+    free(t->G);
+    free(t->fn_tail);
+    memset(t, 0, sizeof(*t));
 }
 
-static bool iso_tail_init(iso_tail_t* t, const iso_density_t* d) {
+static bool iso_tail_init(iso_tail_t* t, const iso_field_t* f) {
+    md_allocator_i* heap = md_get_heap_allocator();
     memset(t, 0, sizeof(*t));
-    const int nf = d->num_fn, ns = d->num_ao_shells;
-    t->nf = nf;
-    int* group = (int*)malloc(sizeof(int) * (ns + 1));
-    t->radial = (int*)malloc(sizeof(int) * (ns + 1));
-    if (!group || !t->radial) { free(group); free(t->radial); t->radial = NULL; return false; }
-    for (int si = 0; si < ns; ++si) {
-        const iso_shell_t* r = &d->radial.shells[si];
-        int u = 0;
-        while (u < t->num && !iso_radial_same(&d->radial.shells[t->radial[u]], r)) ++u;
-        if (u == t->num) t->radial[t->num++] = si;
-        group[si] = u;
+    const iso_density_t* d = f->dens;
+    const iso_shell_t* shells = d ? d->radial.shells : f->shells;
+    const int num_shells      = d ? d->radial.num_shells : f->num_shells;
+    for (int si = 0; si < num_shells; ++si) {
+        const iso_shell_t* g = &shells[si];
+        size_t u = d ? md_array_size(t->fn) : 0;        // a density's are distinct
+        while (u < md_array_size(t->fn) && !(t->fn[u].l == g->l && t->fn[u].nprim == g->nprim &&
+                                             memcmp(t->fn[u].alpha, g->alpha, sizeof(double) * g->nprim) == 0)) ++u;
+        if (u == md_array_size(t->fn)) {
+            iso_tail_fn_t fn;
+            iso_tail_fn_init(&fn, g);
+            md_array_push(t->fn, fn, heap);
+        }
+        iso_tail_fn_add(&t->fn[u], g);
     }
-    t->G = (double*)calloc((size_t)t->num * nf + 1, sizeof(double));
+    if (!d) return true;
+    if (d->dmat) {
+        t->fn_tail = (double*)malloc(sizeof(double) * (num_shells + 1));
+        return t->fn_tail != NULL;
+    }
+    const int nf = d->num_fn;
+    t->nf = nf;
+    t->G = (double*)calloc((size_t)num_shells * nf + 1, sizeof(double));
     t->fn_tail = (double*)malloc(sizeof(double) * (nf + 1));
-    if (!t->G || !t->fn_tail) { free(group); free(t->radial); free(t->G); free(t->fn_tail); memset(t, 0, sizeof(*t)); return false; }
-    for (int si = 0; si < ns; ++si) {
+    if (!t->G || !t->fn_tail) return false;
+    for (int si = 0; si < d->num_ao_shells; ++si) {
         const iso_ao_shell_t* a = &d->ao_shells[si];
-        double* g = t->G + (size_t)group[si] * nf;
+        double* g = t->G + (size_t)d->radial_of[si] * nf;
         for (int n = 0; n < a->ncart; ++n) {
             const double* ca = d->Cabs + (size_t)(a->ao + n) * nf;
             const double an = fabs(a->nrm[n]);
             for (int fi = 0; fi < nf; ++fi) g[fi] += ca[fi] * an;
         }
     }
-    free(group);
     return true;
 }
 
-// A density given as its tiles: its radial functions grouped as iso_tail_init groups them, and per pair of groups
+// A density given as its tiles: per pair of its radial functions
 // G_uv = sum over AO pairs (i in u, j in v) of |D_ij| |nrm_i| |nrm_j|, both orders: then |phi^T D phi| <= sum_uv G_uv
-// t_u t_v at a distance r from every atom, t_u the tail of group u (iso_shell_tail), and for r past every r0 that
+// t_u t_v at a distance r from every atom, t_u the tail of radial function u (iso_tail_fn_at), and for r past every r0 that
 // only decreases. Over the kept tiles: the density as it is evaluated, every pair the pattern holds.
 static bool iso_dmat_tail_init(iso_density_t* d) {
     const md_gto_dmat_t* dm = d->dmat;
     const int ns = d->num_ao_shells, nao = d->num_ao;
-    int* group = (int*)malloc(sizeof(int) * (ns + 1));
     int* ao_group = (int*)malloc(sizeof(int) * (nao + 1));
     double* ao_nrm = (double*)malloc(sizeof(double) * (nao + 1));
-    d->tradial = (int*)malloc(sizeof(int) * (ns + 1));
-    bool ok = group && ao_group && ao_nrm && d->tradial;
-    d->tnum = 0;
+    bool ok = ao_group && ao_nrm;
     for (int si = 0; si < ns && ok; ++si) {
-        const iso_shell_t* r = &d->radial.shells[si];
-        int u = 0;
-        while (u < d->tnum && !iso_radial_same(&d->radial.shells[d->tradial[u]], r)) ++u;
-        if (u == d->tnum) d->tradial[d->tnum++] = si;
-        group[si] = u;
         const iso_ao_shell_t* a = &d->ao_shells[si];
         for (int n = 0; n < a->ncart; ++n) {
-            ao_group[a->ao + n] = u;
+            ao_group[a->ao + n] = d->radial_of[si];
             ao_nrm[a->ao + n] = fabs(a->nrm[n]);
         }
     }
-    const int T = d->tnum;
+    const int T = d->radial.num_shells;
     d->tG = ok ? (double*)calloc((size_t)T * T + 1, sizeof(double)) : NULL;
     ok = ok && d->tG;
     for (uint32_t I = 0; ok && I < dm->nt; ++I) {
@@ -1161,32 +1258,25 @@ static bool iso_dmat_tail_init(iso_density_t* d) {
             }
         }
     }
-    free(group);
     free(ao_group);
     free(ao_nrm);
     return ok;
 }
 
-static void iso_tail_free(iso_tail_t* t) {
-    free(t->radial);
-    free(t->G);
-    free(t->fn_tail);
-    memset(t, 0, sizeof(*t));
-}
-
 static double iso_density_tail(const iso_field_t* f, double r, iso_tail_t* tl) {
     const iso_density_t* d = f->dens;
+    const int T = (int)md_array_size(tl->fn);
     if (d->dmat) {
         // |phi^T D phi| <= sum_uv G_uv t_u t_v, t_u the tail of radial function u (iso_dmat_tail_init); tl->fn_tail
         // holds the t_u
         double* tu = tl->fn_tail;
-        for (int u = 0; u < d->tnum; ++u) tu[u] = iso_shell_tail(&d->radial.shells[d->tradial[u]], r);
+        for (int u = 0; u < T; ++u) tu[u] = iso_tail_fn_at(&tl->fn[u], r);
         double t = 0.0;
-        for (int u = 0; u < d->tnum; ++u) {
+        for (int u = 0; u < T; ++u) {
             if (tu[u] == 0.0) continue;
-            const double* g = d->tG + (size_t)u * d->tnum;
+            const double* g = d->tG + (size_t)u * T;
             double s = 0.0;
-            for (int v = 0; v < d->tnum; ++v) s += g[v] * tu[v];
+            for (int v = 0; v < T; ++v) s += g[v] * tu[v];
             t += tu[u] * s;
         }
         return t;
@@ -1194,8 +1284,8 @@ static double iso_density_tail(const iso_field_t* f, double r, iso_tail_t* tl) {
     const int nf = tl->nf;
     double* fn_tail = tl->fn_tail;
     for (int fi = 0; fi < nf; ++fi) fn_tail[fi] = 0.0;
-    for (int u = 0; u < tl->num; ++u) {
-        const double tu = iso_shell_tail(&d->radial.shells[tl->radial[u]], r);
+    for (int u = 0; u < T; ++u) {
+        const double tu = iso_tail_fn_at(&tl->fn[u], r);
         const double* g = tl->G + (size_t)u * nf;
         for (int fi = 0; fi < nf; ++fi) fn_tail[fi] += g[fi] * tu;
     }
@@ -1218,6 +1308,7 @@ typedef struct iso_leaf_t { int32_t x, y, z; uint8_t sheets; } iso_leaf_t;
 
 typedef struct iso_octree_t {
     const iso_field_t* f;
+    iso_field_t own;          // an orbital made without its critical intervals: the field with them, which f is then
     double   iso;             // the smallest iso value served (drop threshold, guarantee check)
     double   iso_lo, iso_hi;  // keep cells whose bound meets [iso_lo, iso_hi] or [-iso_hi, -iso_lo]
     double   h;               // leaf edge
@@ -1331,7 +1422,7 @@ static iv_t iso_density_bound(const iso_field_t* f, const int* act, int nact, co
     int site = -1;
     for (int i = 0; i < nact; ++i) {
         const iso_shell_t* g = &f->shells[act[i]];
-        if (g->site != site) { iso_shell_box(&sb, g, b); site = g->site; }
+        if (g->site != site) { iso_shell_box(&sb, g, g->c, b); site = g->site; }
         const iv_t gi = iso_group_interval_sb(f, g, &sb);
         gint[i] = gi;
         A[g->fn] = iv_add(A[g->fn], gi);
@@ -1385,9 +1476,9 @@ static iv_t iso_density_bound_ao(const iso_field_t* f, const int* act, int nact,
     const double cen[3] = {0.5 * (b->lo[0] + b->hi[0]), 0.5 * (b->lo[1] + b->hi[1]), 0.5 * (b->lo[2] + b->hi[2])};
     for (int k = 0; k < nact; ++k) {
         const iso_ao_shell_t* a = &d->ao_shells[act[k]];
-        const iso_shell_t* g = &d->radial.shells[act[k]];
+        const iso_shell_t* g = &d->radial.shells[d->radial_of[act[k]]];
         iso_shell_box_t sb;
-        iso_shell_box(&sb, g, b);
+        iso_shell_box(&sb, g, a->c, b);
         const iv_t R = iso_g_range_sb(&d->radial, g, &sb, 0, 0);
         const double dc[3] = {cen[0] - a->c[0], cen[1] - a->c[1], cen[2] - a->c[2]};
         const double rc = dc[0] * dc[0] + dc[1] * dc[1] + dc[2] * dc[2];
@@ -1538,11 +1629,11 @@ static void iso_octree_visit_density(iso_octree_t* o, int level, int ix, int iy,
     }
 }
 
-// The sum of all group tails at distance r (tl: a density's, iso_tail_init)
+// The sum of all group tails at distance r (tl: iso_tail_init)
 static double iso_surface_tail(const iso_field_t* f, double r, iso_tail_t* tl) {
     if (f->dens) return iso_density_tail(f, r, tl);
     double t = 0.0;
-    for (int i = 0; i < f->num_shells; ++i) t += iso_shell_tail(&f->shells[i], r);
+    for (size_t u = 0; u < md_array_size(tl->fn); ++u) t += iso_tail_fn_at(&tl->fn[u], r);
     return t;
 }
 
@@ -1554,17 +1645,17 @@ static void iso_surface_box(const iso_field_t* f, double iso, double lo[3], doub
         iso_composite_surface_box(f, lo, hi);
         return;
     }
+    iso_tail_t tl;
+    const bool tail_ok = iso_tail_init(&tl, f);
     double r0 = 0.0;
-    for (int i = 0; i < f->num_shells; ++i) r0 = fmax(r0, iso_shell_tail_r0(&f->shells[i]));
-    if (f->dens) for (int i = 0; i < f->dens->radial.num_shells; ++i) r0 = fmax(r0, iso_shell_tail_r0(&f->dens->radial.shells[i]));
+    for (size_t u = 0; u < md_array_size(tl.fn); ++u) r0 = fmax(r0, tl.fn[u].r0);
     // the first pad = r0 + 0.05 k (k >= 0) with the tails below iso/2. Beyond r0 every tail decreases
     // (r^l exp(-a r^2) does for r^2 >= l / 2a), so k is found by doubling and bisection.
-    iso_tail_t tl = {0};
-    if (f->dens && f->dens->dmat) tl.fn_tail = (double*)malloc(sizeof(double) * (f->dens->tnum + 1));   // the t_u
-    if (f->dens && (f->dens->dmat ? !tl.fn_tail : !iso_tail_init(&tl, f->dens))) {
+    if (!tail_ok) {
         // no memory for it: padded by what no Gaussian tail of a basis reaches past (exp(-0.05 * 20^2) = 2e-9)
         MD_LOG_ERROR("md_gto_iso: out of memory for the surface box");
         for (int a = 0; a < 3; ++a) { lo[a] = f->atom_min[a] - (r0 + 20.0); hi[a] = f->atom_max[a] + (r0 + 20.0); }
+        iso_tail_free(&tl);
         return;
     }
 #define ISO_TAIL_AT(k_) iso_surface_tail(f, r0 + 0.05 * (double)(k_), &tl)
@@ -1957,6 +2048,14 @@ static void iso_octree_visit_composite(iso_octree_t* o, int level, int ix, int i
 static void iso_octree_build_range(iso_octree_t* o, const iso_field_t* f, double iso_lo, double iso_hi, double h, int scheme, uint32_t mask, double t2_max_size) {
     const double iso = iso_lo;
     memset(o, 0, sizeof(*o));
+    if (!f->dens && !f->comp && !f->has_crit) {
+        md_allocator_i* heap = md_get_heap_allocator();
+        o->own = *f;
+        o->own.shells = NULL;
+        md_array_push_array(o->own.shells, f->shells, f->num_shells, heap);
+        iso_field_crits(&o->own, ISO_NUM_CRIT);
+        f = &o->own;
+    }
     o->f = f;
     o->iso = iso;
     o->iso_lo = iso_lo;
@@ -2025,6 +2124,7 @@ static void iso_octree_free(iso_octree_t* o) {
     for (int l = 0; l <= ISO_MAX_LEVEL; ++l) { free(o->active[l]); free(o->fslack[l]); }
     free(o->fiv); free(o->fsens); free(o->gint); free(o->aomag); free(o->facc);
     md_array_free(o->leaves, md_get_heap_allocator());
+    iso_field_free(&o->own);
     memset(o, 0, sizeof(*o));
 }
 
@@ -2633,7 +2733,7 @@ md_gto_iso_field_t* md_gto_iso_field_create(const md_gto_basis_t* basis, const f
     size_t num_atoms;
     float* xyz = iso_pack_atoms(basis, atom_xyz, atom_xyz_stride, &num_atoms);
     iso_field_t f;
-    const bool ok = iso_field_init(&f, basis, xyz, num_atoms, ao_coeffs, "");
+    const bool ok = iso_field_init_groups(&f, basis, xyz, num_atoms, ao_coeffs, "");
     free(xyz);
     md_gto_iso_field_t* field = iso_field_wrap(&f, ok, alloc, "md_gto_iso_field_create");
     if (field) {
@@ -2865,7 +2965,7 @@ void md_gto_iso_field_info(md_gto_iso_field_info_t* out, const md_gto_iso_field_
         if (d->dmat) {      // what it keeps besides the caller's tiles
             out->memory_bytes += sizeof(md_gto_shell_t) * d->dbasis.num_shells + 2 * sizeof(float) * d->dbasis.num_primitives +
                                  sizeof(float) * 3 * md_gto_basis_num_atoms(&d->dbasis) + sizeof(int) * d->num_ao_shells +
-                                 sizeof(double) * (size_t)d->tnum * d->tnum;
+                                 sizeof(double) * (size_t)d->radial.num_shells * d->radial.num_shells;
         }
     } else {
         out->kind = MD_GTO_ISO_FIELD_ORBITAL;

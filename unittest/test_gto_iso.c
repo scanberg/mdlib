@@ -2735,7 +2735,10 @@ static inline float iso_f32_up(double x)   { float f = (float)x; return (double)
 // Radius beyond which |psi_g| < eps (tail bound, valid past every radial maximum).
 static double iso_shell_radius(const iso_shell_t* s, double eps) {
     double r = iso_shell_tail_r0(s);
-    while (iso_shell_tail(s, r) > eps) r += 0.02;
+    iso_tail_fn_t t;
+    iso_tail_fn_init(&t, s);
+    iso_tail_fn_add(&t, s);
+    while (iso_tail_fn_at(&t, r) > eps) r += 0.02;
     return r;
 }
 
@@ -3788,6 +3791,8 @@ UTEST(gto_iso_gpu_lib, orbitals_of_many_shells) {
     for (int nf = 1; nf <= NF; nf += NF - 1) {
         md_gto_iso_gpu_set_t* set = md_gto_iso_gpu_set_create(g.s, &basis, xyz, 0, (const md_gto_iso_field_t* const*)fields, (uint32_t)nf, md_get_heap_allocator());
         ASSERT_TRUE(set != NULL);
+        // the radial functions of the molecule, whatever the number of copies
+        EXPECT_LT(set->num_radial, s.basis.num_shells);
         md_gto_iso_gpu_desc_t gd = {.cell_size = h, .project_iterations = 8, .relax_iterations = 3};
         for (int f = 0; f < nf; ++f) gd.iso[f] = iso;
         md_gto_iso_gpu_mesh_t gm;
