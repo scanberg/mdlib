@@ -657,9 +657,9 @@ static void run_frames(bench_t* b, const bench_qm_t* q, const double* row, const
         bench_add(b, &t[3], ms.mesh);
         bench_add(b, &t[4], ms.end);
     }
-    printf("  %-18s %7.3f / %7.3f ms, 95 %% under %7.3f | medians: field %.3f, set %.3f, mesh %.3f, destroyed in %.3f ms | %u vertices, %u triangles\n",
+    printf("  %-18s %7.3f / %7.3f ms, 95 %% under %7.3f | medians: field %.3f, set %.3f, mesh %.3f, destroyed in %.3f ms | %u vertices, %u triangles of %u bricks\n",
            label, bench_best(&t[0]), bench_median(&t[0]), bench_quantile(&t[0], 0.95), bench_median(&t[1]), bench_median(&t[2]), bench_median(&t[3]), bench_median(&t[4]),
-           m.vertex_count, m.index_count / 3);
+           m.vertex_count, m.index_count / 3, m.num_bricks);
     if (o->profile) run_profile(b, q, row, xyz, o);
 }
 
