@@ -19,7 +19,7 @@
 // The D form's local lists keep a shell's index in 18 bits (gto_iso_gpu.slang, D_SHB)
 #define ISOG_DFORM_MAX_SHELLS ((1u << 18) - 1u)
 
-#define ISOG_REVISION "r68 (one orbital: the octree's last two levels tested by a Taylor model of it over each node, iso_octree_model: a third to 0.4 of the bricks are left; r67: a set and its fields made from the distinct radial functions, not shell by shell; r66: the kernels made with the sets that use them, not all with the first; one density of one orbital by the GEMM; r65: orbitals: a shell's angular part one polynomial, the shells along a curve through space, blocks of them passed over by their boxes, one orbital's coefficients together; r64: edges split where the surface strays from them: iso_split_edges, iso_split_vertices, desc.split_tol; the buckets count triangles; r63: LOL and ELF of tiles: the corners decided by a model of the AOs, as a switch, off: iso_comp_model, GTO_ISO_CORNER_MODEL; r62: the tile pairs' index a table of every pair up to 65536 AOs (r58's), two levels past them: dm_fmt; r61's staging cache gone (no gain); r60: LOL and ELF of tiles under Windows' watchdog: their vertex projection in chunks of 8192 vertices every iteration, their corners in 8 times the chunks; r59: the tile pairs' index in two levels, gto_dmat_entry: linear in the tiles kept, not nt^2; iso_dmat_rows by the index's blocks; r58: the D form's matrices read where they are: given tiles and the given pattern not copied, per-matrix tile addresses in a table on the device; r57: the D form to 262143 shells: d_ent's shell in 18 bits, its local AO in 14; the per-item kernels past 4194240 items (vertices, quads, points): rows over y; r56: LOL and ELF of tiles in the D form: iso_dloc_corners, iso_dloc_vertices; r55: the D form past 65535 AOs; r54: densities given as their tiles alone, md_gto_iso_field_create_dmat: the D form only, from their tiles on the device; r53: the D form one kernel pair: eight waves, the lookups staged (r51's 3); r52: the octree D form's row AO clamped; r50: no factorization slack, densities as products only; r49: a density's tiles given with its field: read where they are as the set's only matrix, else copied; r47: the D form in tiles only)"
+#define ISOG_REVISION "r69 (a field's groups hold only their own primitives, their radius in closed form; r68: one orbital: the octree's last two levels tested by a Taylor model of it over each node, iso_octree_model: a third to 0.4 of the bricks are left; r67: a set and its fields made from the distinct radial functions, not shell by shell; r66: the kernels made with the sets that use them, not all with the first; one density of one orbital by the GEMM; r65: orbitals: a shell's angular part one polynomial, the shells along a curve through space, blocks of them passed over by their boxes, one orbital's coefficients together; r64: edges split where the surface strays from them: iso_split_edges, iso_split_vertices, desc.split_tol; the buckets count triangles; r63: LOL and ELF of tiles: the corners decided by a model of the AOs, as a switch, off: iso_comp_model, GTO_ISO_CORNER_MODEL; r62: the tile pairs' index a table of every pair up to 65536 AOs (r58's), two levels past them: dm_fmt; r61's staging cache gone (no gain); r60: LOL and ELF of tiles under Windows' watchdog: their vertex projection in chunks of 8192 vertices every iteration, their corners in 8 times the chunks; r59: the tile pairs' index in two levels, gto_dmat_entry: linear in the tiles kept, not nt^2; iso_dmat_rows by the index's blocks; r58: the D form's matrices read where they are: given tiles and the given pattern not copied, per-matrix tile addresses in a table on the device; r57: the D form to 262143 shells: d_ent's shell in 18 bits, its local AO in 14; the per-item kernels past 4194240 items (vertices, quads, points): rows over y; r56: LOL and ELF of tiles in the D form: iso_dloc_corners, iso_dloc_vertices; r55: the D form past 65535 AOs; r54: densities given as their tiles alone, md_gto_iso_field_create_dmat: the D form only, from their tiles on the device; r53: the D form one kernel pair: eight waves, the lookups staged (r51's 3); r52: the octree D form's row AO clamped; r50: no factorization slack, densities as products only; r49: a density's tiles given with its field: read where they are as the set's only matrix, else copied; r47: the D form in tiles only)"
 
 typedef struct isog_shell_t {        // mirrors IsoShell
     md_gpu_float4 c;
@@ -710,9 +710,7 @@ static bool isog_dmat_rows(md_gto_iso_gpu_set_t* set, md_gpu_stream_t stream) {
 
 // The basis as iso_density_ao_shells and iso_radial_init make it (heap arrays)
 static void isog_basis_free(iso_density_t* B) {
-    md_allocator_i* heap = md_get_heap_allocator();
-    md_array_free(B->radial.shells, heap);
-    md_array_free(B->radial.crit, heap);
+    iso_field_free(&B->radial);
     free(B->radial_of);
     free(B->ao_shells);
     B->radial_of = NULL;
@@ -962,7 +960,7 @@ static const char* isog_set_build(md_gto_iso_gpu_set_t* set, md_gpu_stream_t str
         *f = (isog_radial_t){ .l = (uint32_t)g->l, .nprim = (uint32_t)g->nprim, .prim = (uint32_t)np, .amin = DBL_MAX };
         for (int q = 0; q < g->nprim; ++q) {
             f->amin = fmin(f->amin, g->alpha[q]);
-            pr[np++] = (md_gpu_float2){(float)g->alpha[q], (float)g->w[0][q]};
+            pr[np++] = (md_gpu_float2){(float)g->alpha[q], (float)g->w[q]};
         }
         crit_off[u] = (uint32_t)nc;
         for (int k = 0; k < g->crit_num[0][0]; ++k) {

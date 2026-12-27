@@ -2765,7 +2765,7 @@ static void iso_gpu_field_upload(iso_gpu_t* g, iso_gpu_field_t* out, const iso_f
         G->info2 = (md_gpu_uint4){(uint32_t)md_array_size(w), (uint32_t)md_array_size(residues), 0, 0};
         for (int q = 0; q < s->nprim; ++q) { float a = (float)s->alpha[q]; md_array_push(alpha, a, heap); }
         for (int n = 0; n < s->ncart; ++n) {
-            for (int q = 0; q < s->nprim; ++q) { float x = (float)s->w[n][q]; md_array_push(w, x, heap); }
+            for (int q = 0; q < s->nprim; ++q) { float x = (float)iso_weights(s, n)[q]; md_array_push(w, x, heap); }
             md_gpu_uint4 cp = {(uint32_t)(s->ijk[n][0] | (s->ijk[n][1] << 4) | (s->ijk[n][2] << 8)), (uint32_t)md_array_size(crit), (uint32_t)s->crit_num[n][0], s->live[n] ? 1u : 0u};
             for (int k = 0; k < s->crit_num[n][0]; ++k) {
                 const iso_crit_t* c = &f->crit[s->crit_off[n][0] + k];
