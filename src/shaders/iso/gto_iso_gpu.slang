@@ -13,7 +13,8 @@
 //                   intersected), the terms per field. Keeps the node when some field may cross its
 //                   iso value; 2 bits per field (positive, negative sheet). Rigorous in float: every
 //                   rounding step is bounded and added. iso_octree_small: up to 4 functions;
-//                   iso_octree_dform: densities as phi^T D phi
+//                   iso_octree_dform: densities as phi^T D phi; one orbital: iso_octree_size, and
+//                   iso_octree_model on the last levels
 //   iso_octree_emit the kept nodes' children in Morton order; of the last level, the bricks, also their
 //                   corner slots (one per field with a sheet bit)
 //   iso_hash        brick coordinate -> brick index
@@ -3682,6 +3683,54 @@ void iso_project_list_f1(uint3 gid : SV_GroupID, uint tid : SV_GroupIndex) {
 // l > 3 has no H here, but the second derivative's remainder. Rounding is added (mag: the terms' sizes anywhere in the
 // node, which covers the corners' own evaluation too), and the shells not listed (fn_tail).
 // ------------------------------------------------------------------------------------------
+
+// One orbital, the levels above the model's: a shell is P(d) sum_q c_q exp(-a_q d^2) with |P(d)| <= M |d|^l, so over a node
+// at most M sum_q |c_q| r^l exp(-a_q r^2) at the r where that is largest: sqrt(l / (2 a_q)), or the node's nearest or
+// farthest distance if that is nearer or farther. A node as wide as the AOs vary holds both signs of nearly every AO, so
+// their ranges (iso_octree_small) say little more.
+groupshared float os_acc[32];
+
+[shader("compute")]
+[numthreads(64, 1, 1)]
+void iso_octree_size(uint3 gid : SV_GroupID, uint tid : SV_GroupIndex) {
+    IsoArgs a = MD_ARGS;
+    uint ni = node_index(gid);
+    if (ni >= min(a.count_in[0], a.cap)) return;           // uniform per group
+    uint4 node = a.nodes_in[ni];
+    float3 lo, hi, cen;
+    octree_box(node, lo, hi, cen);
+    float3 hb = 0.5 * (hi - lo) * (1.0 + 8.0 * U);
+    float acc = 0.0;
+    for (uint s0 = 0u; s0 < a.num_shells; s0 += 64u) {
+        if (!shells_reach(s0, 64u, lo, hi)) continue;      // uniform
+        uint si = min(s0 + tid, a.num_shells - 1u);
+        float4 sc = a.shells[si].c;
+        float3 ad = abs(cen - sc.xyz), near = max(ad - hb, float3(0.0)), far = ad + hb;
+        float rlo = dot(near, near) * (1.0 - 8.0 * U), rhi = dot(far, far) * (1.0 + 8.0 * U);
+        if (s0 + tid >= a.num_shells || rlo > sc.w) continue;
+        IsoOrbShell sh = a.orb[si];
+        uint l = sh.info & 15u;
+        float sum = 0.0;
+        for (uint q = 0u; q < ((sh.info >> 4u) & 255u); ++q) {
+            float2 pr = sh.pr;
+            if (q > 0u) pr = a.prims[(sh.info >> 12u) + q];
+            float x = clamp(0.5 * float(l) / pr.x, rlo, rhi);
+            float t = abs(pr.y) * exp(-pr.x * x), r = sqrt(x);
+            sum += l == 0u ? t : l == 1u ? t * r : l == 2u ? t * x : l == 3u ? t * x * r : t * x * x;
+        }
+        acc += sum * (l == 0u ? abs(sh.k.x) : l == 1u ? sqrt(dot(sh.k.yzw, sh.k.yzw)) : asfloat(a.shells[si].info2.w));
+    }
+    uint lanes = WaveGetLaneCount(), w = min(iso_wave_index(tid, lanes), 31u);
+    float t = WaveActiveSum(acc);
+    if (WaveIsFirstLane()) os_acc[w] = t;
+    GroupMemoryBarrierWithGroupSync();
+    if (tid != 0u) return;
+    uint nw = min(iso_num_waves(64u, lanes), 32u);
+    float sum = 0.0;
+    for (uint k = 0u; k < nw; ++k) sum += os_acc[k];
+    float most = abs(a.terms[a.fields[0].term_off].w) * sum * (1.0 + 2.0 * EXP_REL + (float(a.num_shells) + 64.0) * 2.0 * U) + a.fn_tail[0] + 1.0e-35;
+    octree_keep(ni, most >= a.fields[0].iso ? node.w : 0u);
+}
 
 #define TM_GROUP 64
 

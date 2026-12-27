@@ -4040,8 +4040,9 @@ UTEST(gto_iso_gpu_lib, kernels_made_with_the_set) {
     iso_gpu_free(&g);
 }
 
-// One orbital's mesh with the octree's last levels tested by its Taylor model (iso_octree_model) and with the bricks
-// untested: every surface brick must be there, so the two have the same triangles to the bit (no projection: the
+// One orbital's mesh with the octree by its shells' sizes (iso_octree_size) and on the last levels its Taylor model
+// (iso_octree_model), and with the one by its AOs' intervals (iso_octree_small), the bricks untested: every surface brick
+// must be there, so the two have the same triangles to the bit (no projection: the
 // vertices are the cells'), and the model must have dropped bricks.
 static void iso_gpu_model_check(int* utest_result, iso_gpu_t* g, const char* what, const md_gto_basis_t* basis, const float* xyz, const double* C, const double* iso, int niso, double h) {
     md_allocator_i* heap = md_get_heap_allocator();
