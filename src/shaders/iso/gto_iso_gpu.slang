@@ -13,9 +13,9 @@
 //                   intersected), the terms per field. Keeps the node when some field may cross its
 //                   iso value; 2 bits per field (positive, negative sheet). Rigorous in float: every
 //                   rounding step is bounded and added. iso_octree_small: up to 4 functions;
-//                   iso_octree_dform: densities as phi^T D phi. The kept nodes' children are placed
-//                   in Morton order (iso_scan, iso_octree_emit)
-//   iso_brick_slots per brick its corner slots (one per field with a sheet bit), placed by iso_scan
+//                   iso_octree_dform: densities as phi^T D phi
+//   iso_octree_emit the kept nodes' children in Morton order; of the last level, the bricks, also their
+//                   corner slots (one per field with a sheet bit)
 //   iso_hash        brick coordinate -> brick index
 //   iso_points      the lattice points to evaluate, brick by brick (shared corners: a point on a brick's
 //                   high face is evaluated by the neighbour that owns it, iso_corners_fill copies it)
@@ -298,6 +298,13 @@ uint iso_group_prefix(bool flag, uint tid, uint group_size, out uint total) {
 // rows of 65535 (a grid's x is at most that), so that past 4194240 items (vertices, quads) it still runs
 uint item_1d(uint3 tid) { return tid.x + tid.y * (65535u * 64u); }
 
+void grid_store(uint groups) {
+    IsoArgs a = MD_ARGS;
+    a.grid_out[0] = min(groups, 65535u);
+    a.grid_out[1] = (groups + 65534u) / 65535u;
+    a.grid_out[2] = 1u;
+}
+
 [shader("compute")]
 [numthreads(1, 1, 1)]
 void iso_grid(uint3 tid : SV_DispatchThreadID) {
@@ -306,9 +313,7 @@ void iso_grid(uint3 tid : SV_DispatchThreadID) {
     if (a.cap != 0u) n = min(n, a.cap);
     uint groups = a.grid_div > 1u ? (n + a.grid_div - 1u) / a.grid_div : n * a.grid_mul;
     if (a.grid_max != 0u) groups = groups > a.group_base ? min(groups - a.group_base, a.grid_max) : 0u;   // a chunk
-    a.grid_out[0] = min(groups, 65535u);
-    a.grid_out[1] = (groups + 65534u) / 65535u;
-    a.grid_out[2] = 1u;
+    grid_store(groups);
 }
 
 // ------------------------------------------------------------------------------------------
@@ -605,68 +610,16 @@ void octree_finish(uint4 node, uint ni, uint tid) {
             if (r.x <= iso && r.y >= iso) o_mask = 1u | (0x55555554u & ((1u << (2u * min(a.num_fields, 15u))) - 1u));
         }
     }
-    octree_emit(node, ni, tid);
+    octree_keep_mask(ni, tid);
 }
 
-// A node with sheet bits 'mask': its children (or itself as a brick). One thread. In the order of the
-// nodes: the node keeps its sheet bits and the count of what it emits (8 children, or itself at the
-// brick level) in scan, whose prefix sum (iso_scan) places them (iso_octree_emit). The nodes of the
-// first level come in Morton order, and a node's children in Morton order, so every level, the bricks
-// too, is in Morton order: a parent's eight children together, and bricks close in the list close in
-// space (what the point list of the corners relies on to keep its groups compact).
-void octree_emit_one(uint4 node, uint ni, uint mask) {
-    IsoArgs a = MD_ARGS;
-    a.nodes_in[ni].w = mask;
-    a.scan[ni] = mask == 0u ? 0u : a.level < a.brick_level ? 8u : 1u;
-}
+// A node's sheet bits, in its place: 0, none, drops it (iso_octree_emit)
+void octree_keep(uint ni, uint mask) { MD_ARGS.nodes_in[ni].w = mask; }
 
-// Thread per node of the level: its children (or itself as a brick) at its offset in scan (iso_scan of
-// the counts octree_emit_one left); past cap, an overflow (counters[3]: the octree is made again with
-// more room)
-[shader("compute")]
-[numthreads(64, 1, 1)]
-void iso_octree_emit(uint3 gid : SV_GroupID, uint tid : SV_GroupIndex) {
-    IsoArgs a = MD_ARGS;
-    uint ni = node_index(gid) * 64u + tid;
-    uint n = min(a.count_in[0], a.cap);
-    if (ni >= n) return;
-    ni = min(ni, n - 1u);                                  // llvmpipe loads for inactive lanes too
-    uint4 node = a.nodes_in[ni];
-    if (node.w == 0u) return;
-    uint idx = a.scan[ni];
-    if (a.level < a.brick_level) {
-        if (idx + 8u <= a.cap) {
-            for (uint c = 0u; c < 8u; ++c) {
-                a.nodes_out[idx + c] = uint4(node.xyz * 2u + uint3(c & 1u, (c >> 1) & 1u, (c >> 2) & 1u), node.w);
-            }
-        } else {
-            InterlockedAdd(a.counters[3], 1u);
-        }
-    } else {
-        if (idx < a.cap) a.nodes_out[idx] = node;
-        else InterlockedAdd(a.counters[3], 1u);
-    }
-}
-
-// Thread per brick: its corner slots (one per field with a sheet bit) into scan, for their prefix sum
-// (iso_scan: brick_slot); the bricks with any sheet bit counted in counters[8]
-[shader("compute")]
-[numthreads(64, 1, 1)]
-void iso_brick_slots(uint3 gid : SV_GroupID, uint tid : SV_GroupIndex) {
-    IsoArgs a = MD_ARGS;
-    uint b = node_index(gid) * 64u + tid;
-    uint n = min(a.count_in[0], a.cap);
-    if (b >= n) return;
-    b = min(b, n - 1u);                                    // llvmpipe loads for inactive lanes too
-    uint m = a.bricks[b].w;
-    a.scan[b] = countbits((m | (m >> 1)) & 0x55555555u);
-    if (m != 0u) InterlockedAdd(a.counters[8], 1u);
-}
-
-// The node's sheet bits in o_mask: its children (or itself as a brick)
-void octree_emit(uint4 node, uint ni, uint tid) {
+// The node's sheet bits from o_mask
+void octree_keep_mask(uint ni, uint tid) {
     GroupMemoryBarrierWithGroupSync();
-    if (tid == 0u) octree_emit_one(node, ni, o_mask);
+    if (tid == 0u) octree_keep(ni, o_mask);
 }
 
 [shader("compute")]
@@ -1337,7 +1290,8 @@ void iso_points(uint3 gid : SV_GroupID, uint tid : SV_GroupIndex) {
 // ------------------------------------------------------------------------------------------
 // Exclusive prefix sum over scan[0, count) in place, the total in scan[count]: one group of
 // SC_GROUP threads, SC_PER consecutive entries each per pass. mode bit 64: the entries are masks of 6
-// bits, the sum that of their bits, and goes above them (eslot). The total also to count_out, if given
+// bits, the sum that of their bits, and goes above them (eslot). The total also to count_out, if given,
+// and with grid_div the grid of a launch over that many of it a group to grid_out
 // ------------------------------------------------------------------------------------------
 
 #define SC_GROUP 512
@@ -1370,6 +1324,54 @@ void iso_scan(uint3 gid : SV_GroupID, uint tid : SV_GroupIndex) {
     if (tid == 0u) {
         a.scan[n] = run;
         if (a.count_out != nullptr) a.count_out[0] = run;
+        if (a.grid_div != 0u) grid_store((run + a.grid_div - 1u) / a.grid_div);
+    }
+}
+
+// The octree's next level: the children of the nodes that kept a sheet bit, or at the brick level these nodes themselves,
+// in their order. The first level's nodes come in Morton order, and a node's children in Morton order, so every level, the
+// bricks too, is in Morton order: bricks close in the list are close in space, which the point list of the corners relies
+// on to keep its groups compact. mode 1: what they make are bricks, whose first corner slots go to brick_slot (a slot per
+// field with a sheet bit), and how many slots and bricks to counters[4] and [8]. How many nodes to count_out, and the grid
+// of the next launch over them. Past cap an overflow (counters[3]: the octree is made again with more room).
+[shader("compute")]
+[numthreads(SC_GROUP, 1, 1)]
+void iso_octree_emit(uint3 gid : SV_GroupID, uint tid : SV_GroupIndex) {
+    IsoArgs a = MD_ARGS;
+    uint n = min(a.count_in[0], a.cap);
+    bool inner = a.level < a.brick_level;
+    uint each = inner ? 8u : 1u;
+    uint kept = 0u, slots = 0u;
+    for (uint base = 0u; base < n; base += uint(SC_GROUP * SC_PER)) {
+        uint i0 = base + tid * uint(SC_PER);
+        // per node 1 and, from bit 12 on, its slots: at most 2048 nodes, 16 slots each, a pass
+        uint4 node[SC_PER];
+        uint  v[SC_PER];
+        uint  sum = 0u;
+        [ForceUnroll] for (int k = 0; k < SC_PER; ++k) {
+            node[k] = a.nodes_in[min(i0 + uint(k), n - 1u)];
+            v[k] = i0 + uint(k) < n && node[k].w != 0u ? 1u | countbits(field_bits(node[k].w)) << 12 : 0u;
+            sum += v[k];
+        }
+        uint tot;
+        uint pre = iso_group_prefix_sum(sum, tid, uint(SC_GROUP), tot);
+        [ForceUnroll] for (int k = 0; k < SC_PER; ++k) {
+            if (v[k] == 0u) continue;
+            uint idx = (kept + (pre & 0xFFFu)) * each, slot = (slots + (pre >> 12)) * each;
+            pre += v[k];
+            if (idx + each > a.cap) { InterlockedAdd(a.counters[3], 1u); continue; }
+            for (uint c = 0u; c < each; ++c) {
+                a.nodes_out[idx + c] = inner ? uint4(node[k].xyz * 2u + uint3(c & 1u, (c >> 1) & 1u, (c >> 2) & 1u), node[k].w) : node[k];
+                if (a.mode == 1u) a.brick_slot[idx + c] = slot + c * (v[k] >> 12);
+            }
+        }
+        kept  += tot & 0xFFFu;
+        slots += tot >> 12;
+    }
+    if (tid == 0u) {
+        a.count_out[0] = kept * each;
+        if (a.mode == 1u) { a.counters[4] = slots * each; a.counters[8] = kept * each; }
+        grid_store((min(kept * each, a.cap) + a.grid_div - 1u) / a.grid_div);
     }
 }
 
@@ -2958,7 +2960,7 @@ void iso_octree_dform(uint3 gid : SV_GroupID, uint tid : SV_GroupIndex) {
             if (r.x <= iso && r.y >= iso) o_mask = 1u | (0x55555554u & ((1u << (2u * min(a.num_fields, 15u))) - 1u));
         }
     }
-    octree_emit(node, ni, tid);
+    octree_keep_mask(ni, tid);
 }
 
 // ------------------------------------------------------------------------------------------
@@ -3748,7 +3750,7 @@ void iso_octree_model(uint3 gid : SV_GroupID, uint tid : SV_GroupIndex) {
     float f = tm.w * val, iso = a.fields[0].iso;
     float flo = f - w + dot(min(hd, 0.0), float3(1.0)), fhi = f + w + dot(max(hd, 0.0), float3(1.0));
     uint mask = (flo <= iso && fhi >= iso ? 1u : 0u) | (flo <= -iso && fhi >= -iso ? 2u : 0u);
-    octree_emit_one(node, ni, mask & node.w);
+    octree_keep(ni, mask & node.w);
 }
 
 // ------------------------------------------------------------------------------------------
