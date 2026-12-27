@@ -69,4 +69,45 @@ void gto_shell_poly<T : IGtoShellCoeffs, let V : int>(uint l, T C, float3 d[V], 
     }
 }
 
+// P alone, for about half of that
+void gto_shell_poly_value<T : IGtoShellCoeffs, let V : int>(uint l, T C, float3 d[V], out float P[V]) {
+    switch (l) {
+    case 0u: {
+        const float c = C.at(0u);
+        [ForceUnroll] for (int v = 0; v < V; ++v) P[v] = c;
+    } break;
+    case 1u: {
+        const float3 c = float3(C.at(0u), C.at(1u), C.at(2u));
+        [ForceUnroll] for (int v = 0; v < V; ++v) P[v] = dot(c, d[v]);
+    } break;
+    case 2u: {
+        const float xx = C.at(0u), xy = C.at(1u), xz = C.at(2u), yy = C.at(3u), yz = C.at(4u), zz = C.at(5u);
+        [ForceUnroll] for (int v = 0; v < V; ++v) {
+            const float x = d[v].x, y = d[v].y, z = d[v].z;
+            P[v] = x * (xx * x + xy * y + xz * z) + y * (yy * y + yz * z) + zz * z * z;
+        }
+    } break;
+    case 3u: {
+        const float xxx = C.at(0u), xxy = C.at(1u), xxz = C.at(2u), xyy = C.at(3u), xyz = C.at(4u), xzz = C.at(5u);
+        const float yyy = C.at(6u), yyz = C.at(7u), yzz = C.at(8u), zzz = C.at(9u);
+        [ForceUnroll] for (int v = 0; v < V; ++v) {
+            const float x = d[v].x, y = d[v].y, z = d[v].z, z2 = z * z;
+            P[v] = x * (x * (xxx * x + xxy * y + xxz * z) + y * (xyy * y + xyz * z) + xzz * z2)
+                 + y * (y * (yyy * y + yyz * z) + yzz * z2) + zzz * z2 * z;
+        }
+    } break;
+    default: {
+        const float xxxx = C.at(0u), xxxy = C.at(1u), xxxz = C.at(2u), xxyy = C.at(3u), xxyz = C.at(4u), xxzz = C.at(5u);
+        const float xyyy = C.at(6u), xyyz = C.at(7u), xyzz = C.at(8u), xzzz = C.at(9u);
+        const float yyyy = C.at(10u), yyyz = C.at(11u), yyzz = C.at(12u), yzzz = C.at(13u), zzzz = C.at(14u);
+        [ForceUnroll] for (int v = 0; v < V; ++v) {
+            const float x = d[v].x, y = d[v].y, z = d[v].z, z2 = z * z, z3 = z2 * z;
+            P[v] = x * (x * (x * (xxxx * x + xxxy * y + xxxz * z) + y * (xxyy * y + xxyz * z) + xxzz * z2)
+                        + y * (y * (xyyy * y + xyyz * z) + xyzz * z2) + xzzz * z3)
+                 + y * (y * (y * (yyyy * y + yyyz * z) + yyzz * z2) + yzzz * z3) + zzzz * z3 * z;
+        }
+    } break;
+    }
+}
+
 #endif

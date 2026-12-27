@@ -51,6 +51,15 @@ struct IsoShell {
     uint4  info2;   // first AO, crit offset, crit count, a set of one orbital: M with |P(d)| <= M |d|^l (iso_octree_model; a float)
 };
 
+// A shell of a set of one orbital, all that evaluating it takes in one load, but for its ball (IsoShell.c): what else there
+// is of a shell with more than one primitive is in prims, of one with l > 1 in orb_c.
+struct IsoOrbShell {
+    float4 k;       // l < 2: P(d) = k.x + k.yzw . d; else the first four coefficients (normalizations in them)
+    uint   info;    // l | nprim << 4 | prim offset << 12
+    uint   rest;    // l > 1: the other coefficients, in fours, from orb_c[rest] on
+    float2 pr;      // the first primitive
+};
+
 struct IsoField {
     float iso;      // > 0; the sheets are f = +iso and f = -iso
     float _pad;
@@ -162,6 +171,8 @@ struct IsoArgs {
     uint*     eslot;          // per vertex: which of its edge slots are split (6 bits), then (iso_scan) above them how many before its are
     uint2*    eends;          // per edge slot that is split: its vertices
     float4*   shell_box;      // per SHELL_BLOCK shells: a box which holds their balls (c), its least and greatest corner
+    IsoOrbShell* orb;         // a set of one orbital: its shells, in the order of shells, for evaluating it
+    float4*   orb_c;
 };
 MD_SHADER_ARGS(IsoArgs);
 
@@ -921,7 +932,6 @@ interface IKBuf {
                               default:    NAME##_d1[i] = v; }                       \
         }                                                                           \
     };
-K_BUF(KBuf1, 64)
 
 // The Cartesian monomials of degree l at d, in md_gto's order (gto_*_lmn in md_gto.c)
 void cart_monomials(uint l, float3 d, out float m[15]) {
@@ -1377,9 +1387,9 @@ void iso_octree_emit(uint3 gid : SV_GroupID, uint tid : SV_GroupIndex) {
 
 // One function, four points per thread: 64 threads take 256 consecutive points of the list (four
 // consecutive per thread), so a shell's data, primitives and coefficients are read once for four points,
-// where they are and in turn by the whole group, as the volume path's kernel does (eval_gto_orbital):
-// staging them in groupshared memory first costs more than it saves here, unlike for the vertices
-// (iso_project_list_f1), a point a thread.
+// where they are and in turn by the whole group, as the volume path's kernel does (eval_gto_orbital).
+// What a kernel of one orbital takes most of its time for is waiting for these loads, one after another:
+// a shell is one record (IsoOrbShell), of which most, s and p of one primitive, need nothing more.
 #define L4_GROUP 64
 #define L4_VPT   4
 groupshared float4 l_lohi[2 * 32];       // per wave: the points' box
@@ -1404,6 +1414,13 @@ void k_mask(uint s0, float3 lo, float3 hi, uint tid, uint gs) {
     if (s0 + tid < a.num_shells && box_dist2(c.xyz, lo, hi) <= c.w) InterlockedOr(k_bits[tid >> 5u], 1u << (tid & 31u));
     GroupMemoryBarrierWithGroupSync();
 }
+
+struct IsoOrbCoeffs : IGtoShellCoeffs {
+    float4  k;
+    float4* rest;
+    __init(IsoOrbShell sh) { k = sh.k; rest = MD_ARGS_PTR->orb_c + sh.rest; }
+    float at(uint c) { return c < 4u ? k[c] : rest[(c >> 2u) - 1u][c & 3u]; }
+};
 
 [shader("compute")]
 [numthreads(L4_GROUP, 1, 1)]
@@ -1448,26 +1465,31 @@ void iso_corners_list_f1v4(uint3 gid : SV_GroupID, uint tid : SV_GroupIndex) {
         k_mask(s0, glo, ghi, tid, L4_GROUP);
         for (uint word = 0u; word < uint(L4_GROUP) / 32u; ++word) {
             for (uint left = WaveReadLaneFirst(k_bits[word]); left != 0u; left &= left - 1u) {
-                IsoShell sh = a.shells[min(s0 + 32u * word + firstbitlow(left), a.num_shells - 1u)];
+                uint si = min(s0 + 32u * word + firstbitlow(left), a.num_shells - 1u);
+                float4 sc = a.shells[si].c;
+                IsoOrbShell sh = a.orb[si];
                 float3 d[L4_VPT];
                 float r2[L4_VPT], R[L4_VPT];
                 bool any = false;
                 [ForceUnroll] for (int v = 0; v < L4_VPT; ++v) {
-                    d[v] = p[v] - sh.c.xyz;
+                    d[v] = p[v] - sc.xyz;
                     r2[v] = dot(d[v], d[v]);
-                    R[v] = 0.0;
-                    any = any || r2[v] <= sh.c.w;
+                    any = any || r2[v] <= sc.w;
                 }
                 if (!any) continue;                         // none of the thread's points in reach
-                for (uint q = 0u; q < sh.info.z; ++q) {
-                    float2 pr = a.prims[sh.info.w + q];
+                [ForceUnroll] for (int v = 0; v < L4_VPT; ++v) R[v] = sh.pr.y * exp(-sh.pr.x * r2[v]);
+                for (uint q = 1u; q < ((sh.info >> 4u) & 255u); ++q) {
+                    float2 pr = a.prims[(sh.info >> 12u) + q];
                     [ForceUnroll] for (int v = 0; v < L4_VPT; ++v) R[v] += pr.y * exp(-pr.x * r2[v]);
                 }
                 float P[L4_VPT];
-                float3 G[L4_VPT];
-                gto_shell_poly<IsoColumnCoeffs, L4_VPT>(sh.info.x, IsoColumnCoeffs(a, sh.info2.x, 0u), d, P, G);
+                if ((sh.info & 15u) < 2u) {
+                    [ForceUnroll] for (int v = 0; v < L4_VPT; ++v) P[v] = sh.k.x + dot(sh.k.yzw, d[v]);
+                } else {
+                    gto_shell_poly_value<IsoOrbCoeffs, L4_VPT>(sh.info & 15u, IsoOrbCoeffs(sh), d, P);
+                }
                 [ForceUnroll] for (int v = 0; v < L4_VPT; ++v) {
-                    if (r2[v] <= sh.c.w) acc[v] += P[v] * R[v];   // beyond the cutoff: dropped, as for one point a thread
+                    if (r2[v] <= sc.w) acc[v] += P[v] * R[v];   // beyond the cutoff: dropped, as for one point a thread
                 }
             }
         }
@@ -3489,60 +3511,64 @@ void iso_comp_model(uint3 gid : SV_GroupID, uint tid : SV_GroupIndex) {
     }
 }
 
-// A shell's coefficients in the chunk's rows of C (k_load_chunk<1, KBuf1>)
-struct IsoStagedCoeffs : IGtoShellCoeffs {
-    uint row0;
-    __init(uint row) { row0 = row; }
-    float at(uint c) { return KBuf1::ld(row0 + c); }
-};
-
 #define EL_GROUP 128
 groupshared float4 el_lohi[2 * 32];
 
 // One orbital (one function, one field): the whole Newton projection of 128 consecutive vertices per
 // group (a brick's vertices are contiguous) in one launch, instead of an evaluation and a step
 // (iso_newton) per iteration, each a launch over every vertex and a barrier however few vertices still
-// move. Per iteration the group lists and stages the shells that reach its vertices' box with their
-// coefficients, as for the corners, and evaluates every vertex from groupshared memory; then the vertices
-// still moving take their step (as iso_newton); after a.level steps, or once all of the group's vertices
-// have converged, the normals (iso_newton, mode 1).
+// move. Per iteration the group finds the shells that reach its vertices' box, as for the corners, and
+// evaluates every vertex; then the vertices still moving take their step (as iso_newton); after a.level
+// steps, or once all of the group's vertices have converged, the normals (iso_newton, mode 1).
+#define EP_VPT   2                       // vertices a thread, consecutive: they share a shell's loads
+#define EP_GROUP (EL_GROUP / EP_VPT)
 groupshared uint ep_any;
 
 [shader("compute")]
-[numthreads(EL_GROUP, 1, 1)]
+[numthreads(EP_GROUP, 1, 1)]
 void iso_project_list_f1(uint3 gid : SV_GroupID, uint tid : SV_GroupIndex) {
     IsoArgs a = MD_ARGS;
     uint v0 = node_index(gid) * uint(EL_GROUP);
     uint count = item_count();
     if (v0 >= count) return;                               // uniform per group
-    bool active = v0 + tid < count;
-    uint vi = min(v0 + tid, count - 1u);
-    float4 pv = a.vpos[vi];
-    float3 p = pv.xyz;
-    float sg = pv.w;
-    float iso = a.fields[a.vinfo[vi].z].iso;
     IsoTerm tm = a.terms[a.fields[0].term_off];
-    uint done = active ? 0u : 1u;
-    float4 gv = float4(0.0);
+    bool   active[EP_VPT];
+    uint   vi[EP_VPT], done[EP_VPT];
+    float3 p[EP_VPT];
+    float  sg[EP_VPT], iso[EP_VPT];
+    float4 gv[EP_VPT];
+    [ForceUnroll] for (int v = 0; v < EP_VPT; ++v) {
+        uint i = v0 + tid * uint(EP_VPT) + uint(v);
+        active[v] = i < count;
+        vi[v] = min(i, count - 1u);
+        float4 pv = a.vpos[vi[v]];
+        p[v] = pv.xyz;
+        sg[v] = pv.w;
+        iso[v] = a.fields[a.vinfo[vi[v]].z].iso;
+        done[v] = active[v] ? 0u : 1u;
+        gv[v] = float4(0.0);
+    }
     uint iters = a.level;
     for (uint it = 0u; it <= iters; ++it) {
         // any of the group's vertices still moving? (uniform)
         GroupMemoryBarrierWithGroupSync();
         if (tid == 0u) ep_any = 0u;
         GroupMemoryBarrierWithGroupSync();
-        if (done == 0u) ep_any = 1u;
+        [ForceUnroll] for (int v = 0; v < EP_VPT; ++v) if (done[v] == 0u) ep_any = 1u;
         GroupMemoryBarrierWithGroupSync();
         if (ep_any == 0u) break;
-        // the evaluation: the vertices' box, its shells listed and staged by blocks
+        // the evaluation: the vertices' box, and the shells that reach it by blocks
         {
             uint lanes = WaveGetLaneCount();
             uint w = min(iso_wave_index(tid, lanes), 31u);
-            float3 lo = WaveActiveMin(active ? p : float3(3.0e38));
-            float3 hi = WaveActiveMax(active ? p : float3(-3.0e38));
+            float3 lo = float3(3.0e38), hi = float3(-3.0e38);
+            [ForceUnroll] for (int v = 0; v < EP_VPT; ++v) if (active[v]) { lo = min(lo, p[v]); hi = max(hi, p[v]); }
+            lo = WaveActiveMin(lo);
+            hi = WaveActiveMax(hi);
             if (WaveIsFirstLane()) { el_lohi[2u * w] = float4(lo, 0.0); el_lohi[2u * w + 1u] = float4(hi, 0.0); }
             GroupMemoryBarrierWithGroupSync();
             if (tid == 0u) {
-                uint nw = min(iso_num_waves(EL_GROUP, lanes), 32u);
+                uint nw = min(iso_num_waves(EP_GROUP, lanes), 32u);
                 float3 glo = el_lohi[0].xyz, ghi = el_lohi[1].xyz;
                 for (uint k = 1u; k < nw; ++k) { glo = min(glo, el_lohi[2u * k].xyz); ghi = max(ghi, el_lohi[2u * k + 1u].xyz); }
                 el_lohi[0] = float4(glo, 0.0);
@@ -3551,70 +3577,93 @@ void iso_project_list_f1(uint3 gid : SV_GroupID, uint tid : SV_GroupIndex) {
             GroupMemoryBarrierWithGroupSync();
         }
         float3 glo = el_lohi[0].xyz, ghi = el_lohi[1].xyz;
-        float val = 0.0;
-        float3 grad = float3(0.0);
-        for (uint s0 = 0u; s0 < a.num_shells; s0 += uint(K_LIST)) {
-            if (!shells_reach(s0, uint(K_LIST), glo, ghi)) continue;   // uniform
-            GroupMemoryBarrierWithGroupSync();             // the previous block's lists (and the box) consumed
-            k_list(s0, glo, ghi, tid, EL_GROUP, K_CK);
-            uint nchunk = k_nchunk;
-            for (uint c = 0u; c < nchunk; ++c) {
-                k_load_chunk<1, KBuf1>(c, 0u, tid, EL_GROUP);
-                uint i0 = k_chunk[c], i1 = k_chunk[c + 1];
-                for (uint i = i0; i < i1; ++i) {           // uniform
-                    float3 d;
-                    float R, R1;
-                    uint l, nc;
-                    if (!k_shell_d(i - i0, p, d, R, R1, l, nc)) continue;
-                    float3 q[1] = { d };
-                    float P[1];
-                    float3 G[1];
-                    gto_shell_poly<IsoStagedCoeffs, 1>(l, IsoStagedCoeffs(k_row[i]), q, P, G);
-                    val += P[0] * R;
-                    grad += G[0] * R + (2.0 * P[0] * R1) * d;
+        float  val[EP_VPT];
+        float3 grad[EP_VPT];
+        [ForceUnroll] for (int v = 0; v < EP_VPT; ++v) { val[v] = 0.0; grad[v] = float3(0.0); }
+        for (uint s0 = 0u; s0 < a.num_shells; s0 += uint(EP_GROUP)) {
+            if (!shells_reach(s0, uint(EP_GROUP), glo, ghi)) continue;   // uniform
+            GroupMemoryBarrierWithGroupSync();             // the previous block's bits (and the box) consumed
+            k_mask(s0, glo, ghi, tid, EP_GROUP);
+            for (uint word = 0u; word < uint(EP_GROUP) / 32u; ++word) {
+                for (uint left = WaveReadLaneFirst(k_bits[word]); left != 0u; left &= left - 1u) {
+                    uint si = min(s0 + 32u * word + firstbitlow(left), a.num_shells - 1u);
+                    float4 sc = a.shells[si].c;
+                    IsoOrbShell sh = a.orb[si];
+                    float3 d[EP_VPT];
+                    float  r2[EP_VPT], R[EP_VPT], R1[EP_VPT];
+                    bool   any = false;
+                    [ForceUnroll] for (int v = 0; v < EP_VPT; ++v) {
+                        d[v] = p[v] - sc.xyz;
+                        r2[v] = dot(d[v], d[v]);
+                        R[v] = R1[v] = 0.0;
+                        any = any || r2[v] <= sc.w;
+                    }
+                    if (!any) continue;                    // every AO of it below the evaluation epsilon
+                    for (uint q = 0u; q < ((sh.info >> 4u) & 255u); ++q) {
+                        float2 pr = sh.pr;
+                        if (q > 0u) pr = a.prims[(sh.info >> 12u) + q];
+                        [ForceUnroll] for (int v = 0; v < EP_VPT; ++v) {
+                            float t = pr.y * exp(-pr.x * r2[v]);
+                            R[v] += t;
+                            R1[v] -= pr.x * t;
+                        }
+                    }
+                    float  P[EP_VPT];
+                    float3 G[EP_VPT];
+                    if ((sh.info & 15u) < 2u) {
+                        [ForceUnroll] for (int v = 0; v < EP_VPT; ++v) { G[v] = sh.k.yzw; P[v] = sh.k.x + dot(sh.k.yzw, d[v]); }
+                    } else {
+                        gto_shell_poly<IsoOrbCoeffs, EP_VPT>(sh.info & 15u, IsoOrbCoeffs(sh), d, P, G);
+                    }
+                    [ForceUnroll] for (int v = 0; v < EP_VPT; ++v) {
+                        if (r2[v] > sc.w) continue;      // dropped, as for one vertex a thread
+                        val[v] += P[v] * R[v];
+                        grad[v] += G[v] * R[v] + (2.0 * P[v] * R1[v]) * d[v];
+                    }
                 }
-                GroupMemoryBarrierWithGroupSync();         // the chunk's rows consumed
             }
         }
-        if (active) gv = tm.w * float4(grad, val);
-        if (it == iters) break;                            // uniform: the last evaluation, for the normals
-        // the step of a vertex still moving (iso_newton)
-        if (done == 0u) {
-            float f = sg * gv.w - iso;
-            float3 g = sg * gv.xyz;
+        [ForceUnroll] for (int v = 0; v < EP_VPT; ++v) {
+            if (active[v]) gv[v] = tm.w * float4(grad[v], val[v]);
+            // the step of a vertex still moving (iso_newton); the last evaluation is for the normals
+            if (it == iters || done[v] != 0u) continue;
+            float f = sg[v] * gv[v].w - iso[v];
+            float3 g = sg[v] * gv[v].xyz;
             float g2 = dot(g, g);
             if (g2 > 1.0e-30) {
                 float gl = sqrt(g2);
                 float sd = abs(f) / gl;
                 if (sd < a.tol) {
-                    done = 1u;                             // converged: stays put, its values stay valid
+                    done[v] = 1u;                          // converged: stays put, its values stay valid
                 } else {
                     float step = f / g2;
                     float len = abs(step) * gl;
                     if (len > a.step_max) step *= a.step_max / len;
-                    p = p - step * g;
+                    p[v] = p[v] - step * g;
                     if (len <= a.step_max) {      // the error after the step predicted (iso_newton)
-                        float K = gl / max(abs(sg * gv.w), 1.0e-30);
-                        if (0.5 * K * sd * sd < 0.1 * a.tol) done = 2u;
+                        float K = gl / max(abs(sg[v] * gv[v].w), 1.0e-30);
+                        if (0.5 * K * sd * sd < 0.1 * a.tol) done[v] = 2u;
                     }
                 }
             }
         }
     }
-    if (!active) return;
     // the normals from the last evaluation (iso_newton, mode 1)
-    float f = sg * gv.w - iso;
-    float3 g = sg * gv.xyz;
-    float g2 = dot(g, g);
-    float4 nrm = float4(0.0, 0.0, 0.0, 1.0e30);
-    if (g2 > 1.0e-30) {
-        float gl = sqrt(g2);
-        nrm = float4(-g / gl, abs(f) / gl);                // f > 0 inside: outward is -grad f
+    [ForceUnroll] for (int v = 0; v < EP_VPT; ++v) {
+        if (!active[v]) continue;
+        float f = sg[v] * gv[v].w - iso[v];
+        float3 g = sg[v] * gv[v].xyz;
+        float g2 = dot(g, g);
+        float4 nrm = float4(0.0, 0.0, 0.0, 1.0e30);
+        if (g2 > 1.0e-30) {
+            float gl = sqrt(g2);
+            nrm = float4(-g / gl, abs(f) / gl);            // f > 0 inside: outward is -grad f
+        }
+        a.vpos[vi[v]] = float4(p[v], sg[v]);
+        a.vval[vi[v]] = gv[v];
+        a.vnrm[vi[v]] = nrm;
+        a.vdone[vi[v]] = done[v];
     }
-    a.vpos[vi] = float4(p, sg);
-    a.vval[vi] = gv;
-    a.vnrm[vi] = nrm;
-    a.vdone[vi] = done;
 }
 
 // ------------------------------------------------------------------------------------------
@@ -3689,20 +3738,23 @@ void iso_octree_model(uint3 gid : SV_GroupID, uint tid : SV_GroupIndex) {
         k_mask(s0, glo, ghi, tid, TM_GROUP);
         for (uint word = 0u; word < uint(TM_GROUP) / 32u; ++word) {
             for (uint left = WaveReadLaneFirst(k_bits[word]); left != 0u; left &= left - 1u) {
-                IsoShell sh = a.shells[min(s0 + 32u * word + firstbitlow(left), a.num_shells - 1u)];
-                float3 d[1] = { cen - sh.c.xyz };
+                uint si = min(s0 + 32u * word + firstbitlow(left), a.num_shells - 1u);
+                float4 sc = a.shells[si].c;
+                IsoOrbShell sh = a.orb[si];
+                float3 d[1] = { cen - sc.xyz };
                 float3 ad = abs(d[0]), near = max(ad - hb, float3(0.0)), far = ad + hb;
                 float rlo = dot(near, near) * (1.0 - 8.0 * U);
-                if (rlo > sh.c.w) continue;
-                uint l = sh.info.x;
+                if (rlo > sc.w) continue;
+                uint l = sh.info & 15u;
                 float fl = float(l), r2 = dot(d[0], d[0]), r = sqrt(r2), rf = sqrt(dot(far, far)) * (1.0 + 8.0 * U);
                 float p1 = l == 0u ? 0.0 : l == 1u ? 1.0 : l == 2u ? r : l == 3u ? r2 : r2 * r;                     // r^(l - 1)
                 float f1 = l == 0u ? 0.0 : l == 1u ? 1.0 : l == 2u ? rf : l == 3u ? rf * rf : rf * rf * rf;
                 float p0 = l == 0u ? 1.0 : p1 * r, f0 = l == 0u ? 1.0 : f1 * rf, p3 = l == 3u ? 1.0 : 0.0;
                 float q1 = 2.0 * dot(ad, hb) * (1.0 + 8.0 * U);
                 float R = 0.0, R1 = 0.0, R2 = 0.0, rs = 0.0, ms = 0.0;
-                for (uint q = 0u; q < sh.info.z; ++q) {
-                    float2 pr = a.prims[sh.info.w + q];
+                for (uint q = 0u; q < ((sh.info >> 4u) & 255u); ++q) {
+                    float2 pr = sh.pr;
+                    if (q > 0u) pr = a.prims[(sh.info >> 12u) + q];
                     float t = pr.y * exp(-pr.x * r2), at = abs(t), b = pr.x * q1;
                     float size = abs(pr.y) * exp(-pr.x * rlo) * f0;
                     float eb = exp(min(b, 20.0)), rq;
@@ -3723,14 +3775,15 @@ void iso_octree_model(uint3 gid : SV_GroupID, uint tid : SV_GroupIndex) {
                     R1 -= pr.x * t;
                     R2 += pr.x * pr.x * t;
                 }
-                float M = asfloat(sh.info2.w);
+                float M = l == 0u ? abs(sh.k.x) : l == 1u ? sqrt(dot(sh.k.yzw, sh.k.yzw)) * (1.0 + 8.0 * U) : asfloat(a.shells[si].info2.w);
                 rem += M * rs;
                 mag += M * ms;
                 num += 1.0;
-                IsoColumnCoeffs C = IsoColumnCoeffs(a, sh.info2.x, 0u);
+                IsoOrbCoeffs C = IsoOrbCoeffs(sh);
                 float P[1];
                 float3 G[1];
-                gto_shell_poly<IsoColumnCoeffs, 1>(l, C, d, P, G);
+                if (l < 2u) { G[0] = sh.k.yzw; P[0] = sh.k.x + dot(sh.k.yzw, d[0]); }
+                else gto_shell_poly<IsoOrbCoeffs, 1>(l, C, d, P, G);
                 val  += P[0] * R;
                 grad += G[0] * R + (2.0 * P[0] * R1) * d[0];
                 if (l <= 3u) {
