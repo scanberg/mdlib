@@ -82,15 +82,11 @@ UTEST(topo_gto, water_topology_is_certified) {
     EXPECT_EQ(0u, count[MD_TOPO_JOIN_SADDLE]);
     EXPECT_EQ(0u, count[MD_TOPO_MINIMUM]);
 
-    // The vertices in double with the Hessian there: the float vertices are them rounded, the eigenvalues are
-    // ascending with signs that give the type, the eigenvectors orthonormal. A copy keeps them.
-    ASSERT_TRUE(graph.vertices_f64 != NULL);
+    // The Hessian at each: the eigenvalues are ascending with signs that give the type, the eigenvectors orthonormal. A
+    // copy keeps them.
+    ASSERT_TRUE(graph.vertices != NULL);
     for (uint32_t i = 0; i < graph.num_vertices; ++i) {
-        const md_topo_vert_f64_t* d = &graph.vertices_f64[i];
-        EXPECT_EQ(graph.vertices[i].x, (float)d->x);
-        EXPECT_EQ(graph.vertices[i].y, (float)d->y);
-        EXPECT_EQ(graph.vertices[i].z, (float)d->z);
-        EXPECT_EQ(graph.vertices[i].value, (float)d->value);
+        const md_topo_vert_t* d = &graph.vertices[i];
         EXPECT_LE(d->hessian_eigenvalues[0], d->hessian_eigenvalues[1]);
         EXPECT_LE(d->hessian_eigenvalues[1], d->hessian_eigenvalues[2]);
         int npos = 0;
@@ -105,10 +101,10 @@ UTEST(topo_gto, water_topology_is_certified) {
     {
         md_topo_extremum_graph_t copy = { .alloc = in.t.alloc };
         md_topo_extremum_graph_copy(&copy, &graph);
-        ASSERT_TRUE(copy.vertices_f64 != NULL);
-        EXPECT_EQ(0, memcmp(copy.vertices_f64, graph.vertices_f64, sizeof(md_topo_vert_f64_t) * graph.num_vertices));
+        ASSERT_TRUE(copy.vertices != NULL);
+        EXPECT_EQ(0, memcmp(copy.vertices, graph.vertices, sizeof(md_topo_vert_t) * graph.num_vertices));
         md_topo_extremum_graph_free(&copy);
-        EXPECT_TRUE(copy.vertices_f64 == NULL);
+        EXPECT_TRUE(copy.vertices == NULL);
     }
 
     // Each maximum is a nuclear attractor. A GTO density has no cusp, so attractors are displaced from the
@@ -133,7 +129,7 @@ UTEST(topo_gto, water_topology_is_certified) {
     for (uint32_t i = 0; i < graph.num_vertices; ++i) {
         if (graph.types[i] != MD_TOPO_SPLIT_SADDLE) continue;
         bcp_seen++;
-        EXPECT_GT(graph.vertices[i].value, 0.2f);   // a covalent O-H bond, rho_b ~ 0.37
+        EXPECT_GT(graph.vertices[i].value, 0.2);   // a covalent O-H bond, rho_b ~ 0.37
         int ends[2] = { -1, -1 }, n = 0;
         for (uint32_t e = 0; e < graph.num_edges; ++e) {
             if (graph.edges[e].from == i && n < 2) ends[n++] = (int)graph.edges[e].to;
@@ -212,7 +208,7 @@ UTEST(topo_gto, rho_min_is_respected) {
     md_topo_count_vertex_types(count, &graph);
     EXPECT_EQ(1u, count[MD_TOPO_MAXIMUM]);     // only the O attractor has rho > 0.5
     EXPECT_EQ(0u, count[MD_TOPO_SPLIT_SADDLE]);
-    for (uint32_t i = 0; i < graph.num_vertices; ++i) EXPECT_GE(graph.vertices[i].value, 0.5f);
+    for (uint32_t i = 0; i < graph.num_vertices; ++i) EXPECT_GE(graph.vertices[i].value, 0.5);
 
     md_topo_extremum_graph_free(&graph);
     qm_test_free(&in.t);
@@ -405,13 +401,13 @@ UTEST(topo_gto, grid_matches_certified) {
                 double best = 1e9;
                 uint32_t at = 0;
                 for (uint32_t u = 0; u < c.num_vertices; ++u) {
-                    const double d = fabs(g.vertices_f64[v].x - c.vertices_f64[u].x) + fabs(g.vertices_f64[v].y - c.vertices_f64[u].y) + fabs(g.vertices_f64[v].z - c.vertices_f64[u].z);
+                    const double d = fabs(g.vertices[v].x - c.vertices[u].x) + fabs(g.vertices[v].y - c.vertices[u].y) + fabs(g.vertices[v].z - c.vertices[u].z);
                     if (d < best) { best = d; at = u; }
                 }
                 EXPECT_LT(best, 1.0e-9);
                 for (int k = 0; k < 3; ++k) {
-                    const double e = c.vertices_f64[at].hessian_eigenvalues[k];
-                    EXPECT_NEAR(e, g.vertices_f64[v].hessian_eigenvalues[k], 1.0e-5 * (1.0 + fabs(e)));
+                    const double e = c.vertices[at].hessian_eigenvalues[k];
+                    EXPECT_NEAR(e, g.vertices[v].hessian_eigenvalues[k], 1.0e-5 * (1.0 + fabs(e)));
                 }
             }
         }
@@ -441,7 +437,7 @@ UTEST(topo_gto, grid_deterministic_across_executors) {
         EXPECT_EQ(1, info.poincare_hopf);
         ASSERT_EQ(g[0].num_vertices, g[i].num_vertices);
         ASSERT_EQ(g[0].num_edges, g[i].num_edges);
-        EXPECT_EQ(0, memcmp(g[0].vertices_f64, g[i].vertices_f64, sizeof(md_topo_vert_f64_t) * g[0].num_vertices));
+        EXPECT_EQ(0, memcmp(g[0].vertices, g[i].vertices, sizeof(md_topo_vert_t) * g[0].num_vertices));
         EXPECT_EQ(0, memcmp(g[0].types, g[i].types, sizeof(md_topo_critical_point_type_t) * g[0].num_vertices));
         EXPECT_EQ(0, memcmp(g[0].edges, g[i].edges, sizeof(md_topo_edge_t) * g[0].num_edges));
     }

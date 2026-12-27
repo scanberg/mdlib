@@ -150,20 +150,12 @@ static bool same_bytes(const md_topo_extremum_graph_t* a, const md_topo_extremum
     return !a->num_edges || !memcmp(a->edges, b->edges, sizeof(md_topo_edge_t) * a->num_edges);
 }
 
-// The critical points with positions and densities rounded to 1e-9 (from the double vertices where the graph
-// has them): a hash that does not see the last bits.
+// The critical points with positions and densities rounded to 1e-9: a hash that does not see the last bits.
 static uint64_t cp_hash_rounded(const md_topo_extremum_graph_t* g) {
     uint64_t h = BENCH_HASH;
     for (uint32_t i = 0; i < g->num_vertices; ++i) {
-        double v[4];
-        if (g->vertices_f64) {
-            const md_topo_vert_f64_t* d = &g->vertices_f64[i];
-            v[0] = d->x; v[1] = d->y; v[2] = d->z; v[3] = d->value;
-        } else {
-            const md_topo_vert_t* f = &g->vertices[i];
-            v[0] = f->x; v[1] = f->y; v[2] = f->z; v[3] = f->value;
-        }
-        const int64_t q[5] = { (int64_t)g->types[i], llround(v[0] * 1e9), llround(v[1] * 1e9), llround(v[2] * 1e9), llround(v[3] * 1e9) };
+        const md_topo_vert_t* v = &g->vertices[i];
+        const int64_t q[5] = { (int64_t)g->types[i], llround(v->x * 1e9), llround(v->y * 1e9), llround(v->z * 1e9), llround(v->value * 1e9) };
         h = bench_hash(h, q, sizeof(q));
     }
     return h;
@@ -220,7 +212,7 @@ static void dump_cps(const char* path, const md_topo_extremum_graph_t* g) {
     FILE* f = fopen(path, "w");
     if (!f) { fprintf(stderr, "--dump: cannot write %s\n", path); return; }
     for (uint32_t i = 0; i < g->num_vertices; ++i)
-        fprintf(f, "%d %.9g %.9g %.9g %.9g\n", (int)g->types[i], g->vertices[i].x, g->vertices[i].y, g->vertices[i].z, g->vertices[i].value);
+        fprintf(f, "%d %.17g %.17g %.17g %.17g\n", (int)g->types[i], g->vertices[i].x, g->vertices[i].y, g->vertices[i].z, g->vertices[i].value);
     fclose(f);
 }
 
@@ -230,10 +222,10 @@ static bool load_cps(const char* path, md_topo_extremum_graph_t* g) {
     uint32_t cap = 1024, n = 0;
     md_topo_vert_t* v = (md_topo_vert_t*)malloc(sizeof(md_topo_vert_t) * cap);
     md_topo_critical_point_type_t* t = (md_topo_critical_point_type_t*)malloc(sizeof(*t) * cap);
-    int ty; float x, y, z, r;
-    while (fscanf(f, "%d %f %f %f %f", &ty, &x, &y, &z, &r) == 5) {
+    int ty; double x, y, z, r;
+    while (fscanf(f, "%d %lf %lf %lf %lf", &ty, &x, &y, &z, &r) == 5) {
         if (n == cap) { cap *= 2; v = (md_topo_vert_t*)realloc(v, sizeof(*v) * cap); t = (md_topo_critical_point_type_t*)realloc(t, sizeof(*t) * cap); }
-        v[n] = (md_topo_vert_t){ x, y, z, r };
+        v[n] = (md_topo_vert_t){ .x = x, .y = y, .z = z, .value = r };
         t[n] = (md_topo_critical_point_type_t)ty;
         n++;
     }
@@ -288,16 +280,9 @@ static void compare_cut(const md_topo_extremum_graph_t* a, const md_topo_extremu
         if (best > tol) continue;
         used[bj] = true;
         ++matched;
-        // the double vertices where both have them (the float ones are rounded)
-        if (a->vertices_f64 && b->vertices_f64) {
-            const md_topo_vert_f64_t *p = &a->vertices_f64[i], *q = &b->vertices_f64[bj];
-            const double dx = p->x - q->x, dy = p->y - q->y, dz = p->z - q->z;
-            dpos = fmax(dpos, sqrt(dx * dx + dy * dy + dz * dz));
-            drho = fmax(drho, fabs(p->value - q->value) / fmax(fabs(p->value), 1e-300));
-        } else {
-            dpos = fmax(dpos, best);
-            drho = fmax(drho, fabs((double)a->vertices[i].value - b->vertices[bj].value) / fmax(fabs((double)a->vertices[i].value), 1e-30));
-        }
+        const double p = a->vertices[i].value, q = b->vertices[bj].value;
+        dpos = fmax(dpos, best);
+        drho = fmax(drho, fabs(p - q) / fmax(fabs(p), 1e-300));
     }
     free(used);
     printf("       whole D %u/%u/%u/%u, cut %u/%u/%u/%u (max/bcp/rcp/ccp); %u matched within %.0e Bohr: position at most %.2g Bohr apart, rho %.2g relative\n",

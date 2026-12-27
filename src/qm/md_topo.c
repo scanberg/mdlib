@@ -1,570 +1,27 @@
 ﻿#include <md_topo.h>
 
+#include <md_gto.h>
+#include <md_gto_dmat.h>
+
+#include <core/md_common.h>
 #include <core/md_platform.h>
 #include <core/md_log.h>
+#include <core/md_os.h>
 #include <core/md_allocator.h>
-#include <core/md_arena_allocator.h>
-#include <core/md_grid.h>
 #include <core/md_array.h>
 #include <core/md_executor.h>
+#include <core/md_simd.h>
 
 #include <float.h>
-
-#if MD_DEBUG
-#include <core/md_hash.h>
+#include <math.h>
 #include <stdlib.h>
-
-#endif
-
-static inline void index_to_world_matrix(float out_mat[4][4], const md_grid_t* grid) {
-    out_mat[0][0] = grid->orientation.elem[0][0] * grid->spacing.elem[0];
-    out_mat[0][1] = grid->orientation.elem[0][1] * grid->spacing.elem[0];
-    out_mat[0][2] = grid->orientation.elem[0][2] * grid->spacing.elem[0];
-    out_mat[0][3] = 0.0f;
-    out_mat[1][0] = grid->orientation.elem[1][0] * grid->spacing.elem[1];
-    out_mat[1][1] = grid->orientation.elem[1][1] * grid->spacing.elem[1];
-    out_mat[1][2] = grid->orientation.elem[1][2] * grid->spacing.elem[1];
-    out_mat[1][3] = 0.0f;
-    out_mat[2][0] = grid->orientation.elem[2][0] * grid->spacing.elem[2];
-    out_mat[2][1] = grid->orientation.elem[2][1] * grid->spacing.elem[2];
-    out_mat[2][2] = grid->orientation.elem[2][2] * grid->spacing.elem[2];
-    out_mat[2][3] = 0.0f;
-    out_mat[3][0] = grid->origin.elem[0];
-    out_mat[3][1] = grid->origin.elem[1];
-    out_mat[3][2] = grid->origin.elem[2];
-    out_mat[3][3] = 1.0f;
-
-    // Incorporate a half voxel offset to move to voxel centers
-    out_mat[3][0] += 0.5f * (out_mat[0][0] + out_mat[1][0] + out_mat[2][0]);
-    out_mat[3][1] += 0.5f * (out_mat[0][1] + out_mat[1][1] + out_mat[2][1]);
-    out_mat[3][2] += 0.5f * (out_mat[0][2] + out_mat[1][2] + out_mat[2][2]);
-}
+#include <string.h>
 
 #if MD_ENABLE_GPU
-
 #include <core/md_gpu.h>
-#include <topo_gpu_shaders.inl>
-
-/* ---------------------------------------------------------------------------
-   Kernels. One per Slang file. The generated *_kernel() descriptors carry the
-   group size and argument-struct size, so nothing here repeats [numthreads].
-   --------------------------------------------------------------------------- */
-static md_gpu_kernel_t k_bidirectional_manifold    = NULL;
-static md_gpu_kernel_t k_path_compression          = NULL;
-static md_gpu_kernel_t k_critical_points           = NULL;
-static md_gpu_kernel_t k_critical_point_compaction = NULL;
-static md_gpu_kernel_t k_vertex_edge_extraction    = NULL;
-
-static void ensure_kernel(md_gpu_device_t device, md_gpu_kernel_t* slot, md_gpu_kernel_desc_t desc) {
-    if (*slot) return;
-    *slot = md_gpu_kernel_create(device, &desc);
-    if (!*slot) MD_LOG_ERROR("md_topo: failed to create kernel '%s': %s", desc.label, md_gpu_last_error());
-}
-
-// The GTO kernel, see the GPU sweep at the end of the file.
-static bool topo_gto_gpu_ensure(md_gpu_device_t device);
-static void topo_gto_gpu_release(void);
-
-void md_topo_gpu_initialize(md_gpu_device_t device) {
-    if (!device) return;
-    ensure_kernel(device, &k_bidirectional_manifold,    md_shader_bidirectional_manifold_main_kernel());
-    ensure_kernel(device, &k_path_compression,          md_shader_path_compression_main_kernel());
-    ensure_kernel(device, &k_critical_points,           md_shader_critical_points_main_kernel());
-    ensure_kernel(device, &k_critical_point_compaction, md_shader_critical_point_compaction_main_kernel());
-    ensure_kernel(device, &k_vertex_edge_extraction,    md_shader_vertex_edge_extraction_main_kernel());
-    topo_gto_gpu_ensure(device);
-}
-
-void md_topo_gpu_shutdown(void) {
-    topo_gto_gpu_release();
-    if (k_bidirectional_manifold)    { md_gpu_kernel_destroy(k_bidirectional_manifold);    k_bidirectional_manifold = NULL; }
-    if (k_path_compression)          { md_gpu_kernel_destroy(k_path_compression);          k_path_compression = NULL; }
-    if (k_critical_points)           { md_gpu_kernel_destroy(k_critical_points);           k_critical_points = NULL; }
-    if (k_critical_point_compaction) { md_gpu_kernel_destroy(k_critical_point_compaction); k_critical_point_compaction = NULL; }
-    if (k_vertex_edge_extraction)    { md_gpu_kernel_destroy(k_vertex_edge_extraction);    k_vertex_edge_extraction = NULL; }
-}
-
-// Meta buffer: shared by every kernel in the chain.
-typedef struct {
-    uint32_t vertex_count;  // total CP count (critical_points output)
-    uint32_t edge_count;    // actual edge count (extraction output)
-    uint32_t changed_read;  // path-compression convergence flag, read by shader
-    uint32_t changed_write; // path-compression convergence flag, written by shader
-    uint32_t counter;       // compaction write cursor
-} topo_meta_t;
-
-/* Argument structs, mirroring the kernels in src/shaders/topo/. The leading float4x4
-   is at offset 0, where SPIR-V and MSL agree; md_gpu_float4x4 keeps it that way
-   if anything is ever inserted before it.
-   tools/check_gpu_arg_layout.py verifies these against the compiled shaders. */
-typedef struct {
-    md_gpu_float4x4 index_to_world;
-    md_gpu_uint4    dims;
-    float           scalar_threshold;
-    md_gpu_addr_t   ascending;
-    md_gpu_addr_t   descending;
-    md_gpu_storage_tex_t vol_tex;
-} topo_manifold_args_t;
-
-typedef struct {
-    md_gpu_float4x4 index_to_world;
-    md_gpu_uint4    dims;
-    float           scalar_threshold;
-    md_gpu_addr_t   ascending;
-    md_gpu_addr_t   descending;
-    md_gpu_addr_t   meta;
-} topo_path_args_t;
-
-typedef struct {
-    md_gpu_float4x4 index_to_world;
-    md_gpu_uint4    dims;
-    float           scalar_threshold;
-    md_gpu_addr_t   ascending;
-    md_gpu_addr_t   descending;
-    md_gpu_addr_t   types;
-    md_gpu_addr_t   meta;
-    md_gpu_storage_tex_t vol_tex;
-} topo_critical_args_t;
-
-typedef struct {
-    md_gpu_float4x4 index_to_world;
-    md_gpu_uint4    dims;
-    float           scalar_threshold;
-    md_gpu_addr_t   types;
-    md_gpu_addr_t   cp_indices;
-    md_gpu_addr_t   meta;
-    md_gpu_addr_t   voxel_to_vertex_idx;
-    md_gpu_addr_t   vertex_types;
-} topo_compact_args_t;
-
-typedef struct {
-    md_gpu_float4x4 index_to_world;
-    md_gpu_uint4    dims;
-    float           scalar_threshold;
-    md_gpu_addr_t   cp_indices;
-    md_gpu_addr_t   vertex_types;
-    md_gpu_addr_t   vertex_data;
-    md_gpu_addr_t   edges;
-    md_gpu_addr_t   ascending;
-    md_gpu_addr_t   descending;
-    md_gpu_addr_t   voxel_to_vertex_idx;
-    md_gpu_addr_t   meta;
-    md_gpu_storage_tex_t vol_tex;
-} topo_extract_args_t;
-
-// Worst-case capacity ratios:
-//   vert_cap = num_points / TOPO_VERT_RATIO  (1 CP per 8 voxels is very generous)
-//   edge_cap = vert_cap * TOPO_EDGE_RATIO
-#define TOPO_VERT_RATIO  8
-#define TOPO_EDGE_RATIO  4
-#define TOPO_VERT_CAP_MIN 64
-
-struct md_topo_gpu_context {
-    md_gpu_device_t device;
-    md_gpu_stream_t stream;        // the stream the last record used; frees go here
-    uint32_t        num_points;
-    uint32_t        dim[3];
-    uint32_t        vert_cap;
-    uint32_t        edge_cap;
-
-    // Scratch, device-local, allocated once for the lifetime of the context.
-    md_gpu_addr_t   ascending;
-    md_gpu_addr_t   descending;
-    md_gpu_addr_t   voxel_types;
-    md_gpu_addr_t   voxel_to_vert;
-    md_gpu_addr_t   meta;          // topo_meta_t
-    md_gpu_addr_t   grid_args;     // 3 x uint32, indirect dispatch dimensions
-
-    // Results, device-local, sized to worst case.
-    md_gpu_addr_t   indices;
-    md_gpu_addr_t   verts;         // float4 per vertex
-    md_gpu_addr_t   types;
-    md_gpu_addr_t   edges;         // uint2 per edge
-
-    // Host-readable mirrors, filled at the end of md_topo_gpu_record.
-    md_gpu_mem_t    host_meta;     // topo_meta_t
-    md_gpu_mem_t    host_verts;
-    md_gpu_mem_t    host_types;
-    md_gpu_mem_t    host_edges;
-};
-
-md_topo_gpu_context_t* md_topo_gpu_context_create(md_gpu_device_t device, uint32_t dim_x, uint32_t dim_y, uint32_t dim_z) {
-    if (!device) return NULL;
-
-    struct md_topo_gpu_context* ctx = (struct md_topo_gpu_context*)md_alloc(md_get_heap_allocator(), sizeof(struct md_topo_gpu_context));
-    if (!ctx) return NULL;
-    md_memset(ctx, 0, sizeof(*ctx));
-
-    ctx->device     = device;
-    ctx->num_points = dim_x * dim_y * dim_z;
-    ctx->dim[0] = dim_x; ctx->dim[1] = dim_y; ctx->dim[2] = dim_z;
-
-    uint32_t vert_cap = ctx->num_points / TOPO_VERT_RATIO;
-    if (vert_cap < TOPO_VERT_CAP_MIN) vert_cap = TOPO_VERT_CAP_MIN;
-    ctx->vert_cap = vert_cap;
-    ctx->edge_cap = vert_cap * TOPO_EDGE_RATIO;
-
-    md_gpu_stream_t s = md_gpu_stream_default(device, MD_GPU_STREAM_COMPUTE);
-    ctx->stream = s;
-    const size_t voxel_bytes = (size_t)ctx->num_points * sizeof(uint32_t);
-
-    ctx->ascending     = md_gpu_malloc(s, MD_GPU_MEM_DEVICE, voxel_bytes).gpu;
-    ctx->descending    = md_gpu_malloc(s, MD_GPU_MEM_DEVICE, voxel_bytes).gpu;
-    ctx->voxel_types   = md_gpu_malloc(s, MD_GPU_MEM_DEVICE, voxel_bytes).gpu;
-    ctx->voxel_to_vert = md_gpu_malloc(s, MD_GPU_MEM_DEVICE, voxel_bytes).gpu;
-    ctx->meta          = md_gpu_malloc(s, MD_GPU_MEM_DEVICE, sizeof(topo_meta_t)).gpu;
-    ctx->grid_args     = md_gpu_malloc(s, MD_GPU_MEM_DEVICE, 3 * sizeof(uint32_t)).gpu;
-
-    ctx->indices = md_gpu_malloc(s, MD_GPU_MEM_DEVICE, vert_cap * sizeof(uint32_t)).gpu;
-    ctx->verts   = md_gpu_malloc(s, MD_GPU_MEM_DEVICE, vert_cap * 4 * sizeof(float)).gpu;
-    ctx->types   = md_gpu_malloc(s, MD_GPU_MEM_DEVICE, vert_cap * sizeof(uint32_t)).gpu;
-    ctx->edges   = md_gpu_malloc(s, MD_GPU_MEM_DEVICE, ctx->edge_cap * 2 * sizeof(uint32_t)).gpu;
-
-    ctx->host_meta  = md_gpu_malloc(s, MD_GPU_MEM_HOST_READ, sizeof(topo_meta_t));
-    ctx->host_verts = md_gpu_malloc(s, MD_GPU_MEM_HOST_READ, vert_cap * 4 * sizeof(float));
-    ctx->host_types = md_gpu_malloc(s, MD_GPU_MEM_HOST_READ, vert_cap * sizeof(uint32_t));
-    ctx->host_edges = md_gpu_malloc(s, MD_GPU_MEM_HOST_READ, ctx->edge_cap * 2 * sizeof(uint32_t));
-
-    if (!ctx->ascending || !ctx->descending || !ctx->voxel_types || !ctx->voxel_to_vert ||
-        !ctx->meta || !ctx->grid_args || !ctx->indices || !ctx->verts || !ctx->types || !ctx->edges ||
-        !ctx->host_meta.cpu || !ctx->host_verts.cpu || !ctx->host_types.cpu || !ctx->host_edges.cpu) {
-        MD_LOG_ERROR("md_topo_gpu_context_create: allocation failed: %s", md_gpu_last_error());
-        md_topo_gpu_context_destroy((md_topo_gpu_context_t*)ctx);
-        return NULL;
-    }
-    return (md_topo_gpu_context_t*)ctx;
-}
-
-void md_topo_gpu_context_destroy(md_topo_gpu_context_t* context) {
-    if (!context) return;
-    struct md_topo_gpu_context* ctx = (struct md_topo_gpu_context*)context;
-    // Non-blocking: freed at the end of the stream the context last recorded
-    // into, so the memory is reused only once that work has completed.
-    md_gpu_stream_t s = ctx->stream;
-    if (s) {
-        const md_gpu_addr_t all[] = {
-            ctx->ascending, ctx->descending, ctx->voxel_types, ctx->voxel_to_vert, ctx->meta, ctx->grid_args,
-            ctx->indices, ctx->verts, ctx->types, ctx->edges,
-            ctx->host_meta.gpu, ctx->host_verts.gpu, ctx->host_types.gpu, ctx->host_edges.gpu,
-        };
-        for (size_t i = 0; i < sizeof(all) / sizeof(all[0]); ++i) md_gpu_free(s, all[i]);
-    }
-    md_free(md_get_heap_allocator(), ctx, sizeof(*ctx));
-}
-
-void md_topo_gpu_record(md_gpu_stream_t stream, md_topo_gpu_context_t* context,
-                        md_gpu_texture_t volume, const md_grid_t* grid, float scalar_threshold) {
-    if (!stream || !context || !grid) return;
-    struct md_topo_gpu_context* ctx = (struct md_topo_gpu_context*)context;
-
-    if (!k_bidirectional_manifold || !k_path_compression || !k_critical_points ||
-        !k_critical_point_compaction || !k_vertex_edge_extraction) {
-        MD_LOG_ERROR("md_topo_gpu_record: kernels not initialized");
-        return;
-    }
-    ctx->stream = stream;
-
-    md_gpu_float4x4 i2w;
-    index_to_world_matrix((float(*)[4])i2w.m, grid);
-    const md_gpu_uint4 dims = { grid->dim[0], grid->dim[1], grid->dim[2], 0 };
-
-    const md_gpu_storage_tex_t vol = md_gpu_texture_storage(volume, 0);
-    if (!vol.handle) {
-        MD_LOG_ERROR("md_topo_gpu_record: the volume texture needs MD_GPU_TEX_STORAGE usage");
-        return;
-    }
-    const size_t voxel_bytes = (size_t)ctx->num_points * sizeof(uint32_t);
-
-    /* No barriers anywhere below: everything issued into `stream` runs in
-       order and observes the previous step's writes. */
-
-    // Per-call resets.
-    md_gpu_memset(stream, ctx->voxel_to_vert, 0xFF, voxel_bytes);   // = -1
-    md_gpu_memset(stream, ctx->meta, 0, sizeof(topo_meta_t));
-    md_gpu_memset(stream, ctx->types, 0, ctx->vert_cap * sizeof(uint32_t));
-
-    // Step 1: bidirectional manifold.
-    topo_manifold_args_t ma = {0};
-    ma.index_to_world = i2w; ma.dims = dims; ma.scalar_threshold = scalar_threshold;
-    ma.ascending  = ctx->ascending;
-    ma.descending = ctx->descending;
-    ma.vol_tex    = vol;
-    md_gpu_launch(stream, k_bidirectional_manifold, md_gpu_grid_for(k_bidirectional_manifold, dims.x, dims.y, dims.z), &ma, sizeof(ma));
-
-    // Step 2: path compression, iterated with a GPU-side early-exit flag.
-    uint32_t iterations = 0;
-    {
-        uint32_t max_dim = (uint32_t)MD_MAX(grid->dim[0], MD_MAX(grid->dim[1], grid->dim[2]));
-        while (max_dim > (1U << iterations)) iterations++;
-        iterations *= 2;
-    }
-    md_gpu_memset(stream, ctx->meta + offsetof(topo_meta_t, changed_read), 0xFF, 4);
-
-    topo_path_args_t pa = {0};
-    pa.index_to_world = i2w; pa.dims = dims; pa.scalar_threshold = scalar_threshold;
-    pa.ascending  = ctx->ascending;
-    pa.descending = ctx->descending;
-    pa.meta       = ctx->meta;
-    const md_gpu_grid_t path_grid = md_gpu_grid_for(k_path_compression, dims.x, dims.y, dims.z);
-    for (uint32_t i = 0; i < iterations; ++i) {
-        md_gpu_launch(stream, k_path_compression, path_grid, &pa, sizeof(pa));
-        md_gpu_copy(stream, ctx->meta + offsetof(topo_meta_t, changed_read),
-                            ctx->meta + offsetof(topo_meta_t, changed_write), 4);
-        md_gpu_memset(stream, ctx->meta + offsetof(topo_meta_t, changed_write), 0, 4);
-    }
-
-    // Step 3: critical-point detection.
-    topo_critical_args_t ca = {0};
-    ca.index_to_world = i2w; ca.dims = dims; ca.scalar_threshold = scalar_threshold;
-    ca.ascending  = ctx->ascending;
-    ca.descending = ctx->descending;
-    ca.types      = ctx->voxel_types;
-    ca.meta       = ctx->meta;
-    ca.vol_tex    = vol;
-    md_gpu_launch(stream, k_critical_points, md_gpu_grid_for(k_critical_points, dims.x, dims.y, dims.z), &ca, sizeof(ca));
-
-    // Step 4: compaction.
-    topo_compact_args_t ka = {0};
-    ka.index_to_world = i2w; ka.dims = dims; ka.scalar_threshold = scalar_threshold;
-    ka.types               = ctx->voxel_types;
-    ka.cp_indices          = ctx->indices;
-    ka.meta                = ctx->meta;
-    ka.voxel_to_vertex_idx = ctx->voxel_to_vert;
-    ka.vertex_types        = ctx->types;
-    md_gpu_launch(stream, k_critical_point_compaction, md_gpu_grid_for(k_critical_point_compaction, dims.x, dims.y, dims.z), &ka, sizeof(ka));
-
-    /* Step 5: vertex + edge extraction. This used to be dispatched at
-       worst-case capacity with a per-thread early-out; the vertex count that
-       step 4 produced now drives an indirect launch, so only the compacted
-       vertices are covered and the count never reaches the CPU. */
-    topo_extract_args_t ea = {0};
-    ea.index_to_world = i2w; ea.dims = dims; ea.scalar_threshold = scalar_threshold;
-    ea.cp_indices          = ctx->indices;
-    ea.vertex_types        = ctx->types;
-    ea.vertex_data         = ctx->verts;
-    ea.edges               = ctx->edges;
-    ea.ascending           = ctx->ascending;
-    ea.descending          = ctx->descending;
-    ea.voxel_to_vertex_idx = ctx->voxel_to_vert;
-    ea.meta                = ctx->meta;
-    ea.vol_tex             = vol;
-
-    md_gpu_make_grid(stream, ctx->grid_args, ctx->meta + offsetof(topo_meta_t, vertex_count),
-                     k_vertex_edge_extraction);
-    md_gpu_launch_indirect(stream, k_vertex_edge_extraction, ctx->grid_args, &ea, sizeof(ea));
-
-    // Mirror the results where the CPU can read them.
-    md_gpu_copy(stream, ctx->host_meta.gpu,  ctx->meta,  sizeof(topo_meta_t));
-    md_gpu_copy(stream, ctx->host_verts.gpu, ctx->verts, ctx->vert_cap * 4 * sizeof(float));
-    md_gpu_copy(stream, ctx->host_types.gpu, ctx->types, ctx->vert_cap * sizeof(uint32_t));
-    md_gpu_copy(stream, ctx->host_edges.gpu, ctx->edges, ctx->edge_cap * 2 * sizeof(uint32_t));
-}
-
-bool md_topo_gpu_context_extract(md_topo_extremum_graph_t* out_graph, md_topo_gpu_context_t* context) {
-    if (!context || !out_graph) return false;
-    struct md_topo_gpu_context* ctx = (struct md_topo_gpu_context*)context;
-
-    MD_ASSERT(out_graph->alloc);
-
-    const topo_meta_t* meta = (const topo_meta_t*)ctx->host_meta.cpu;
-    if (!meta) return false;
-
-    const uint32_t num_vertices = meta->vertex_count;
-    const uint32_t num_edges    = meta->edge_count;
-
-    if (meta->changed_read != 0) {
-        MD_LOG_ERROR("md_topo_gpu_context_extract: path compression did not fully converge - results may be approximate");
-    }
-
-    MD_LOG_DEBUG("Topology: %u vertices, %u edges", num_vertices, num_edges);
-
-    if (num_vertices == 0) return false;
-
-    md_allocator_i* alloc = out_graph->alloc;
-    md_memset(out_graph, 0, sizeof(*out_graph));
-    out_graph->alloc        = alloc;
-    out_graph->num_vertices = num_vertices;
-    out_graph->num_edges    = num_edges;
-
-    out_graph->vertices = (md_topo_vert_t*)md_alloc(alloc, num_vertices * sizeof(md_topo_vert_t));
-    out_graph->types    = (md_topo_critical_point_type_t*)md_alloc(alloc, num_vertices * sizeof(md_topo_critical_point_type_t));
-
-    const float* vp = (const float*)ctx->host_verts.cpu;
-    for (uint32_t i = 0; i < num_vertices; i++) {
-        out_graph->vertices[i].x     = vp[i * 4 + 0];
-        out_graph->vertices[i].y     = vp[i * 4 + 1];
-        out_graph->vertices[i].z     = vp[i * 4 + 2];
-        out_graph->vertices[i].value = vp[i * 4 + 3];
-    }
-
-    const uint32_t* tp = (const uint32_t*)ctx->host_types.cpu;
-    for (uint32_t i = 0; i < num_vertices; i++) {
-        out_graph->types[i] = (md_topo_critical_point_type_t)tp[i];
-    }
-
-    if (num_edges > 0) {
-        out_graph->edges = (md_topo_edge_t*)md_alloc(alloc, num_edges * sizeof(md_topo_edge_t));
-        md_memcpy(out_graph->edges, ctx->host_edges.cpu, num_edges * sizeof(md_topo_edge_t));
-    }
-
-    return true;
-}
-
+#include <core/md_grid.h>
+#include <topo_gto_cube_shaders.inl>
 #endif
-
-void md_topo_simplify(md_topo_extremum_graph_t* out_graph, const md_topo_extremum_graph_t* in_graph,
-    float threshold, bool do_prune_duplicate_saddles)
-{
-    MD_ASSERT(out_graph);
-    MD_ASSERT(in_graph);
-
-    md_allocator_i* alloc = out_graph->alloc ? out_graph->alloc : md_get_heap_allocator();
-    md_topo_extremum_graph_free(out_graph);
-    out_graph->alloc = alloc;
-
-    if (!in_graph->vertices || in_graph->num_vertices == 0) return;
-
-    md_temp_scope_t temp_scope = md_temp_begin_avoid(alloc);
-    md_allocator_i* temp_alloc = md_temp_allocator(temp_scope);
-
-    // Working copies (may grow during pruning)
-    md_array(int)             vertex_type = md_array_create(int,            in_graph->num_vertices, temp_alloc);
-    md_array(md_topo_vert_t)  vertex      = md_array_create(md_topo_vert_t, in_graph->num_vertices, temp_alloc);
-    md_array(md_topo_edge_t)  edge        = md_array_create(md_topo_edge_t, in_graph->num_edges,    temp_alloc);
-    md_array(md_array(int))   vertex_adj  = md_array_create(md_array(int),  in_graph->num_vertices, temp_alloc);
-
-    md_memcpy(vertex_type, in_graph->types,    in_graph->num_vertices * sizeof(int));
-    md_memcpy(vertex,      in_graph->vertices, in_graph->num_vertices * sizeof(md_topo_vert_t));
-    md_memset(vertex_adj,  0,                  in_graph->num_vertices * sizeof(md_array(int)));
-    md_memcpy(edge,        in_graph->edges,    in_graph->num_edges    * sizeof(md_topo_edge_t));
-
-    // Build adjacency
-    for (size_t i = 0; i < md_array_size(edge); ++i) {
-        md_topo_edge_t e = edge[i];
-        md_array_push(vertex_adj[e.from], (int)e.to,   temp_alloc);
-        md_array_push(vertex_adj[e.to],   (int)e.from, temp_alloc);
-    }
-
-    // Kill vertices below threshold
-    if (threshold > 0.0f) {
-        for (size_t i = 0; i < md_array_size(vertex); ++i) {
-            if (vertex[i].value < threshold) {
-                vertex_type[i] = 0;
-            }
-        }
-    }
-
-    // Prune duplicate saddles between maxima pairs
-    if (do_prune_duplicate_saddles) {
-        // Split multi-connected saddles (3+ adjacencies) into per-pair saddles
-        for (size_t i = 0; i < md_array_size(vertex); ++i) {
-            if (vertex_type[i] != MD_TOPO_SPLIT_SADDLE) continue;
-            size_t num_adj = md_array_size(vertex_adj[i]);
-            if (num_adj <= 2) continue;
-            for (size_t j = 0; j < num_adj - 1; ++j) {
-                for (size_t k = j + 1; k < num_adj; ++k) {
-                    int max_a = vertex_adj[i][j];
-                    int max_b = vertex_adj[i][k];
-                    md_topo_vert_t new_saddle = vertex[i];
-                    md_array_push(vertex,      new_saddle,           temp_alloc);
-                    md_array_push(vertex_adj,  NULL,                 temp_alloc);
-                    md_array_push(vertex_type, MD_TOPO_SPLIT_SADDLE, temp_alloc);
-                    int ns = (int)(md_array_size(vertex) - 1);
-                    md_array_push(vertex_adj[ns], max_a, temp_alloc);
-                    md_array_push(vertex_adj[ns], max_b, temp_alloc);
-                    md_topo_edge_t ea = { (uint32_t)max_a, (uint32_t)ns };
-                    md_topo_edge_t eb = { (uint32_t)max_b, (uint32_t)ns };
-                    md_array_push(edge, ea, temp_alloc);
-                    md_array_push(edge, eb, temp_alloc);
-                }
-            }
-            vertex_type[i] = 0;  // Kill original multi-saddle
-        }
-
-        // For each maxima pair, keep only the highest-valued connecting saddle
-        md_array(int) saddle_list = 0;
-        for (size_t i = 0; i < md_array_size(vertex) - 1; ++i) {
-            if (vertex_type[i] != MD_TOPO_MAXIMUM) continue;
-            for (size_t j = i + 1; j < md_array_size(vertex); ++j) {
-                if (vertex_type[j] != MD_TOPO_MAXIMUM) continue;
-
-                md_array_shrink(saddle_list, 0);
-                for (size_t k = 0; k < md_array_size(vertex); ++k) {
-                    if (vertex_type[k] != MD_TOPO_SPLIT_SADDLE) continue;
-                    if (md_array_size(vertex_adj[k]) != 2) continue;
-                    bool ci = false, cj = false;
-                    for (size_t m = 0; m < 2; ++m) {
-                        int v = vertex_adj[k][m];
-                        if (v == (int)i) ci = true;
-                        if (v == (int)j) cj = true;
-                    }
-                    if (ci && cj) md_array_push(saddle_list, (int)k, temp_alloc);
-                }
-
-                if (md_array_size(saddle_list) > 1) {
-                    float best_val = -FLT_MAX;
-                    int   best_idx = -1;
-                    for (size_t k = 0; k < md_array_size(saddle_list); ++k) {
-                        int idx = saddle_list[k];
-                        if (vertex[idx].value > best_val) {
-                            best_val = vertex[idx].value;
-                            best_idx = idx;
-                        }
-                    }
-                    for (size_t k = 0; k < md_array_size(saddle_list); ++k) {
-                        int idx = saddle_list[k];
-                        if (idx != best_idx) vertex_type[idx] = 0;
-                    }
-                }
-            }
-        }
-    }
-
-    // Build compact remap: surviving vertices get sequential indices
-    uint32_t num_vertices = 0;
-    md_array(int) vertex_remap = md_array_create(int, md_array_size(vertex), temp_alloc);
-    md_memset(vertex_remap, -1, md_array_bytes(vertex_remap));
-    for (size_t i = 0; i < md_array_size(vertex_type); ++i) {
-        if (vertex_type[i] == 0) continue;
-        vertex_remap[i] = (int)num_vertices++;
-    }
-
-    if (num_vertices == 0) {
-        goto done;
-    }
-
-    out_graph->num_vertices = num_vertices;
-    out_graph->vertices     = (md_topo_vert_t*)md_alloc(alloc, num_vertices * sizeof(md_topo_vert_t));
-    out_graph->types        = (md_topo_critical_point_type_t*)md_alloc(alloc, num_vertices * sizeof(md_topo_critical_point_type_t));
-
-    for (size_t i = 0; i < md_array_size(vertex_type); ++i) {
-        int idx = vertex_remap[i];
-        if (idx == -1) continue;
-        out_graph->vertices[idx] = vertex[i];
-        out_graph->types[idx]    = (md_topo_critical_point_type_t)vertex_type[i];
-    }
-
-    // Count surviving edges
-    uint32_t num_edges = 0;
-    for (size_t i = 0; i < md_array_size(edge); ++i) {
-        if (vertex_remap[edge[i].from] != -1 && vertex_remap[edge[i].to] != -1) num_edges++;
-    }
-    out_graph->num_edges = num_edges;
-    out_graph->edges     = (md_topo_edge_t*)md_alloc(alloc, num_edges * sizeof(md_topo_edge_t));
-
-    uint32_t ec = 0;
-    for (size_t i = 0; i < md_array_size(edge); ++i) {
-        int from = vertex_remap[edge[i].from];
-        int to   = vertex_remap[edge[i].to];
-        if (from != -1 && to != -1) {
-            out_graph->edges[ec].from = (uint32_t)from;
-            out_graph->edges[ec].to   = (uint32_t)to;
-            ec++;
-        }
-    }
-done:
-    md_temp_end(temp_scope);
-}
 
 void md_topo_count_vertex_types(uint32_t out_counts[MD_TOPO_NUM_TYPES], const md_topo_extremum_graph_t* graph) {
     if (!graph || !out_counts) return;
@@ -583,7 +40,6 @@ void md_topo_extremum_graph_free(md_topo_extremum_graph_t* graph) {
         if (graph->vertices) md_free(alloc, graph->vertices, graph->num_vertices * sizeof(md_topo_vert_t));
         if (graph->types)    md_free(alloc, graph->types,    graph->num_vertices * sizeof(md_topo_critical_point_type_t));
         if (graph->edges)    md_free(alloc, graph->edges,    graph->num_edges    * sizeof(md_topo_edge_t));
-        if (graph->vertices_f64) md_free(alloc, graph->vertices_f64, graph->num_vertices * sizeof(md_topo_vert_f64_t));
         md_memset(graph, 0, sizeof(md_topo_extremum_graph_t));
         graph->alloc = alloc;
     }
@@ -603,10 +59,6 @@ void md_topo_extremum_graph_copy(md_topo_extremum_graph_t* out_graph, const md_t
     md_memcpy(out_graph->vertices, src_graph->vertices, src_graph->num_vertices * sizeof(md_topo_vert_t));
     md_memcpy(out_graph->types,    src_graph->types,    src_graph->num_vertices * sizeof(md_topo_critical_point_type_t));
     md_memcpy(out_graph->edges,    src_graph->edges,    src_graph->num_edges    * sizeof(md_topo_edge_t));
-    if (src_graph->vertices_f64) {
-        out_graph->vertices_f64 = (md_topo_vert_f64_t*)md_alloc(alloc, src_graph->num_vertices * sizeof(md_topo_vert_f64_t));
-        md_memcpy(out_graph->vertices_f64, src_graph->vertices_f64, src_graph->num_vertices * sizeof(md_topo_vert_f64_t));
-    }
 }
 
 // =====================================================================================================
@@ -671,8 +123,7 @@ void md_topo_extremum_graph_copy(md_topo_extremum_graph_t* out_graph, const md_t
 //
 // Separatrices (bond paths BCP -> 2 maxima, RCP attractor paths RCP -> CCP) are traced from the saddles
 // along their unique eigen-directions with adaptive Dormand-Prince RK45; they become the graph edges
-// (from = saddle, to = extremum), exactly the edges the voxel pipeline produces. They are a numerical
-// integration, outside the certificate.
+// (from = saddle, to = extremum). They are a numerical integration, outside the certificate.
 //
 // Rigour holds up to floating-point rounding: there is no outward rounding here (the GPU sweep has
 // rounding margins), and the enclosures carry far more slack than rounding error. mdlib builds with IEEE
@@ -680,15 +131,6 @@ void md_topo_extremum_graph_copy(md_topo_extremum_graph_t* out_graph, const md_t
 // Units: Bohr. Multithreaded over cubes (fixed interleaved chunks, results merged in cube order), so the
 // output is bit-identical for any thread count. Atomic core zones (estimated at 20-25% during development;
 // those notes are not in the tree) are not implemented.
-
-#include <md_gto.h>
-#include <md_gto_dmat.h>
-#include <core/md_os.h>
-#include <core/md_common.h>
-#include <core/md_simd.h>
-#include <math.h>
-#include <string.h>
-#include <stdlib.h>
 
 #define CPG_LMAX    MD_GTO_MAX_ANGULAR_MOMENTUM
 #define CPG_NMI     35              // multi-indices of order 0..4
@@ -3901,8 +3343,8 @@ static uint32_t cpg_run_grid_check(cpg_run_t* R, cpg_grid_t* G, const cpg_zero_t
     }
     // per group, at its root: the sum, whether it reaches rho_min, whether it is of a place
     typedef struct { int sum; bool dense, here; } group_t;
-    group_t* group = (group_t*)md_alloc(heap, sizeof(group_t) * n);
-    md_memset(group, 0, sizeof(group_t) * n);
+    group_t* group = (group_t*)md_alloc(heap, sizeof(group_t) * (size_t)n);
+    md_memset(group, 0, sizeof(group_t) * (size_t)n);
     for (int i = 0; i < n; ++i) {
         group_t* g = &group[cpg_find(parent, i)];
         g->sum += all[i].index;
@@ -4185,12 +3627,10 @@ static bool cpg_run_finish(cpg_run_t* R, md_topo_extremum_graph_t* out_graph, md
         out_graph->num_vertices = (uint32_t)ncp;
         out_graph->vertices = (md_topo_vert_t*)md_alloc(galloc, sizeof(md_topo_vert_t) * ncp);
         out_graph->types = (md_topo_critical_point_type_t*)md_alloc(galloc, sizeof(md_topo_critical_point_type_t) * ncp);
-        out_graph->vertices_f64 = (md_topo_vert_f64_t*)md_alloc(galloc, sizeof(md_topo_vert_f64_t) * ncp);
         int count[5] = {0};
         for (int i = 0; i < ncp; ++i) {
-            out_graph->vertices[i] = (md_topo_vert_t){ (float)cps[i].x[0], (float)cps[i].x[1], (float)cps[i].x[2], (float)cps[i].rho };
             out_graph->types[i] = (md_topo_critical_point_type_t)cps[i].type;
-            md_topo_vert_f64_t* v = &out_graph->vertices_f64[i];
+            md_topo_vert_t* v = &out_graph->vertices[i];
             v->x = cps[i].x[0];
             v->y = cps[i].x[1];
             v->z = cps[i].x[2];
@@ -4453,6 +3893,10 @@ static void topo_gto_gpu_release(void) {
     k_topo_gto_device = NULL;
 }
 
+void md_topo_gpu_shutdown(void) {
+    topo_gto_gpu_release();
+}
+
 // Created by md_topo_gpu_initialize, or on first use. Not synchronised: run one GTO search at a time
 // per process, or initialise first.
 static bool topo_gto_gpu_ensure(md_gpu_device_t device) {
@@ -4479,6 +3923,10 @@ static bool topo_gto_gpu_ensure(md_gpu_device_t device) {
     }
     k_topo_gto_device = device;
     return true;
+}
+
+void md_topo_gpu_initialize(md_gpu_device_t device) {
+    if (device) topo_gto_gpu_ensure(device);
 }
 
 uint32_t md_topo_gto_gpu_kernel_count(void) { return CPG_K_COUNT; }
