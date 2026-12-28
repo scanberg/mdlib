@@ -116,6 +116,9 @@ typedef struct md_gl_post_input_t {
     // Of the viewport's size, or smaller: it is then upscaled to it, by TAA where that is on. Its overlay is put over the scene
     const md_gl_gbuffer_t* gbuffer;
     md_gl_camera_t camera;          // It was drawn with. The views rigid, the projections with a near and a far plane
+    // The part of the G-buffer with something in it, in pixels: only that is processed, and written to the target. Of no size: all of
+    // it. It is not used with what looks further than the surfaces themselves: depth of field, FXAA, TAA, and upscaling
+    struct { int x, y, width, height; } region;
     // Blended over the surfaces, of the size of the G-buffer: that of the G-buffer or another, 0 for none
     uint32_t radiance;
     // How far away that is (md_gl_gbuffer_radiance_depth), for the depth of field. 0: it stays sharp

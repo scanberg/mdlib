@@ -174,6 +174,7 @@ typedef struct {
     md_float4_t proj_info, prev_proj_info;
     float pixel_scale;              // The size of a pixel in the world: at depth 1 (perspective), or anywhere (orthographic)
     float z_near, z_far;
+    int region[4];                  // What is processed: from (x, y) to (x, y), in pixels. All 0: everything
 } view_t;
 
 // ### PROGRAMS ###
@@ -284,6 +285,16 @@ static void set_vec2 (GLuint p, const char* name, float x, float y)             
 static void set_vec3 (GLuint p, const char* name, const md_float3_t* v, int count)  { glUniform3fv(glGetUniformLocation(p, name), count, v->elem); }
 static void set_vec4 (GLuint p, const char* name, const md_float4_t* v, int count)  { glUniform4fv(glGetUniformLocation(p, name), count, v->elem); }
 static void set_mat4 (GLuint p, const char* name, const md_float4x4_t* m)           { glUniformMatrix4fv(glGetUniformLocation(p, name), 1, GL_FALSE, &m->elem[0][0]); }
+
+// Limits what is drawn to the region of the view, at the resolution of a mip level, in a target with its origin at (x, y)
+static void region_use(const view_t* v, int level, int x, int y) {
+    const int* r = v->region;
+    if (r[2] <= r[0] || r[3] <= r[1]) return;
+    const int x0 = r[0] >> level, x1 = MD_DIV_UP(r[2], 1 << level);
+    const int y0 = r[1] >> level, y1 = MD_DIV_UP(r[3], 1 << level);
+    glEnable(GL_SCISSOR_TEST);
+    glScissor(x + x0, y + y0, x1 - x0, y1 - y0);
+}
 
 static void draw(void) {
     glDrawArrays(GL_TRIANGLES, 0, 3);
@@ -705,6 +716,7 @@ static GLuint occlusion(md_gl_post_t* post, const view_t* v, const md_gl_gbuffer
     GLuint curr = post->visibility.half[0];
 
     md_gl_section_push("Occlusion");
+    region_use(v, 1, 0, 0);
     target_set(post, half_w, half_h, 0, TEXTURES(curr));
     if (!ao || !shadow) {
         glClearBufferfv(GL_COLOR, 0, visible);
@@ -743,6 +755,13 @@ static GLuint occlusion(md_gl_post_t* post, const view_t* v, const md_gl_gbuffer
         const int source = (ao ? ao_program : 0) + (shadow ? PROGRAM_COUNT : 0) + v->perspective;
         const GLuint dst = other(post->visibility.half, curr);
         target_set(post, half_w, half_h, 0, TEXTURES(h->tex[h->curr ^ 1], dst));
+        if (glIsEnabled(GL_SCISSOR_TEST)) {
+            // The region of the next frame can be another one: there is to be nothing outside of this one
+            static const GLuint background[4] = {0};
+            glDisable(GL_SCISSOR_TEST);
+            glClearBufferuiv(GL_COLOR, 0, background);
+            glEnable(GL_SCISSOR_TEST);
+        }
         const GLuint p = occlusion_program_use(post, v, PROGRAM_VISIBILITY_TEMPORAL, TEXTURES(curr, post->depth, g->normal, h->tex[h->curr], g->velocity));
         set_vec4 (p, "u_proj_info_prev", &v->prev_proj_info, 1);
         set_mat4 (p, "u_curr_to_prev",   &curr_to_prev);
@@ -768,6 +787,7 @@ static GLuint occlusion(md_gl_post_t* post, const view_t* v, const md_gl_gbuffer
     md_gl_section_pop();
 
     md_gl_section_push("Upsample");
+    region_use(v, 0, 0, 0);
     target_set(post, v->width, v->height, 0, TEXTURES(full));
     occlusion_program_use(post, v, PROGRAM_VISIBILITY_UPSAMPLE, TEXTURES(curr, post->depth, g->normal));
     draw();
@@ -1014,6 +1034,7 @@ typedef struct {
     GLint     fbo;
     GLint     viewport[4];
     GLboolean depth_test, blend, scissor_test;
+    GLint scissor[4];
 } gl_state_t;
 
 static gl_state_t state_begin(const md_gl_post_t* post) {
@@ -1022,6 +1043,7 @@ static gl_state_t state_begin(const md_gl_post_t* post) {
         .blend        = glIsEnabled(GL_BLEND),
         .scissor_test = glIsEnabled(GL_SCISSOR_TEST),
     };
+    glGetIntegerv(GL_SCISSOR_BOX, s.scissor);
     glGetIntegerv(GL_DRAW_FRAMEBUFFER_BINDING, &s.fbo);
     glGetIntegerv(GL_VIEWPORT, s.viewport);
     glDisable(GL_DEPTH_TEST);
@@ -1039,7 +1061,8 @@ static void state_bind_target(const gl_state_t* s) {
 static void state_end(const gl_state_t* s) {
     if (s->depth_test)   glEnable(GL_DEPTH_TEST);
     if (s->blend)        glEnable(GL_BLEND);
-    if (s->scissor_test) glEnable(GL_SCISSOR_TEST);
+    if (s->scissor_test) glEnable(GL_SCISSOR_TEST); else glDisable(GL_SCISSOR_TEST);
+    glScissor(s->scissor[0], s->scissor[1], s->scissor[2], s->scissor[3]);
     glBindVertexArray(0);
     glUseProgram(0);
     glActiveTexture(GL_TEXTURE0);
@@ -1100,8 +1123,14 @@ void md_gl_post_process(md_gl_post_t* post, const md_gl_post_input_t* in, const 
     const int out_width  = state.viewport[2];
     const int out_height = state.viewport[3];
     const md_gl_gbuffer_t* g = in->gbuffer;
-    const view_t v = view_make(in, out_width, out_height);
+    view_t v = view_make(in, out_width, out_height);
     const bool upscale = v.width != out_width || v.height != out_height;
+    if (!settings->dof.enabled && !settings->fxaa && !settings->taa.enabled && !upscale) {
+        v.region[0] = MD_CLAMP(in->region.x, 0, v.width);
+        v.region[1] = MD_CLAMP(in->region.y, 0, v.height);
+        v.region[2] = MD_CLAMP(in->region.x + in->region.width,  0, v.width);
+        v.region[3] = MD_CLAMP(in->region.y + in->region.height, 0, v.height);
+    }
 
     if (settings->matte && !post->matte) {
         // All of them again, with alpha. They keep it: views without may come between those with it
@@ -1122,6 +1151,9 @@ void md_gl_post_process(md_gl_post_t* post, const md_gl_post_input_t* in, const 
     if (use_taa && settings->taa.motion_blur != 0.0f) {
         velocity_max(post, g->velocity);
     }
+
+    // The depths are those of all of it: the passes read them from around the region
+    region_use(&v, 0, 0, 0);
 
     // Radiance
     const GLuint visibility = occlusion(post, &v, g, settings);
@@ -1164,6 +1196,7 @@ void md_gl_post_process(md_gl_post_t* post, const md_gl_post_input_t* in, const 
         md_gl_section_pop();
     }
 
+    region_use(&v, 0, state.viewport[0], state.viewport[1]);
     if (settings->keep) {
         state_bind_target(&state);
         copy(post, image, state.viewport[0], state.viewport[1]);

@@ -114,12 +114,15 @@ void main() {
     float px_world = u_px_scale;
 #endif
 
-    // The same 4x4 interleaved pattern, permuted per frame, as the ambient occlusion: k picks the chord, and its bit
-    // reversal the phase of the steps (a Hammersley set over the 16 pixels and frames of a period)
+    // The chord: the same 4x4 interleaved pattern as the ambient occlusion. The phase of the steps: the R2 sequence over the pixels
+    // (Roberts 2018). It matters more than the chord where the light is small, and what is left of it where the blur is cut short (on
+    // thin sticks and small atoms) is to be no grid, as it would be of a pattern which repeats every 4 pixels.
+    // Over the frames the two take the steps of the R2 sequence as well, one each: shifted together, every chord would keep its phase,
+    // and that shows as bands which no number of frames averages out. The pixels of a 4x4 block still have all 16 chords.
     const int BAYER[16] = int[16](0, 8, 2, 10, 12, 4, 14, 6, 3, 11, 1, 9, 15, 7, 13, 5);
-    int   s_ofs = int(bitfieldReverse(uint(u_frame & 15)) >> 28u);
-    int   k     = (BAYER[(hp.y & 3) * 4 + (hp.x & 3)] + s_ofs) & 15;
-    float rk    = float(bitfieldReverse(uint(k)) >> 28u) / 16.0;
+    float rc    = (float(BAYER[(hp.y & 3) * 4 + (hp.x & 3)]) + 0.5) / 16.0;
+    int   k     = int(fract(rc + 0.7548776662 * float(u_frame)) * 16.0);
+    float rk    = fract(0.7548776662 * float(hp.x) + 0.5698402910 * float(hp.y) + 0.5698402910 * float(u_frame));
 
     // The chord of this pixel and frame: the light's direction turned across the plane of V and the light, and the
     // half width of the disk there
