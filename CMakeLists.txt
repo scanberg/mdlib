@@ -150,6 +150,8 @@ set(MD_SYSTEM_FILES
   src/system/md_bond.h
   src/system/md_chem.c
   src/system/md_chem.h
+  src/system/md_color.c
+  src/system/md_color.h
   src/system/md_dssp.c
   src/system/md_dssp.h
   src/system/md_dssp_cg.inl
