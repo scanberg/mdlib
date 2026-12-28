@@ -16,7 +16,10 @@
 #endif
 #define N_STILL     32.0    // history length (frames) for still content: two periods of the 16 frame pattern cycle
 #define N_MOVING    4.0     // history length for content that moves MOVING_PX or more per frame. What is found in screen space
-#define MOVING_PX   1.0     // changes with the view, so a long history lags behind a rotation (full-res px per frame)
+#define MOVING_PX   1.0     // changes with the view, so a long history lags behind (full-res px per frame)
+#define TURN        1.0     // The same for the turn of the view or of the light about a surface, in degrees per frame: what is close
+                            // to the axis of a rotation hardly moves on screen, but how it is lit changes as much as elsewhere. The noise
+                            // of n frames goes with 1 / sqrt(n) and their lag with n * turn, least together for n ~ turn^(-2/3)
 #define TOL_PX      1.5     // tangent-plane distance, in full-res pixel footprints, below which history is fully trusted
 #define MIN_NZ      0.25    // |N.z| floor for the plane test, so a tap far behind a silhouette is not on its plane
 
@@ -34,6 +37,7 @@ uniform vec2  u_full_res;
 uniform float u_px_scale;
 uniform float u_z_max;
 uniform int   u_history_valid;
+uniform float u_light_turn;         // Of the key light in the world since the previous frame (radians)
 
 layout(location = 0) out uvec2 out_history;
 layout(location = 1) out vec4  out_visibility;
@@ -148,6 +152,12 @@ void main() {
 
     // Whole frames: what is left of one after the reduced trust above is worth less than the estimate of this frame
     float n_max = floor(mix(N_STILL, N_MOVING, clamp(length(vel_px) / MOVING_PX, 0.0, 1.0)) + 0.5);
+#if PERSPECTIVE
+    float turn  = max(u_light_turn, length(mat3(u_curr_to_prev) * normalize(P) - normalize(Pp)));
+#else
+    float turn  = max(u_light_turn, length(mat3(u_curr_to_prev) * vec3(0, 0, 1) - vec3(0, 0, 1)));
+#endif
+    n_max       = min(n_max, floor(1.5 + pow(radians(TURN) / max(turn, 1e-6), 2.0 / 3.0)));
     float n     = min(floor(prev.z + 1e-3) + 1.0, n_max);
     vec2  vis   = mix(prev.xy, c, 1.0 / n);
 

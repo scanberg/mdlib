@@ -112,10 +112,20 @@ typedef struct md_gl_marks_style_t {
     int         outline_step;       // Pixels between the taps that find the outline, which is about twice as wide. 0: 1
 } md_gl_marks_style_t;
 
+// What is kept of a view from one frame to the next: what the visibilities and the TAA have accumulated. Several views which take
+// turns, as windows, eyes or the faces of a cube, need one each. It takes no memory of the GPU until one of the two is on
+typedef struct md_gl_post_history_t md_gl_post_history_t;
+
+md_gl_post_history_t* md_gl_post_history_create(void);
+void                  md_gl_post_history_destroy(md_gl_post_history_t* history);
+
 typedef struct md_gl_post_input_t {
     // Of the viewport's size, or smaller: it is then upscaled to it, by TAA where that is on. Its overlay is put over the scene
     const md_gl_gbuffer_t* gbuffer;
     md_gl_camera_t camera;          // It was drawn with. The views rigid, the projections with a near and a far plane
+    // Of this view. It is only used for a camera whose previous view and projection are those of the frame before in it. NULL: that
+    // of md_gl_post_t, for where there is one view
+    md_gl_post_history_t* history;
     // The part of the G-buffer with something in it, in pixels: only that is processed, and written to the target. Of no size: all of
     // it. It is not used with what looks further than the surfaces themselves: depth of field, FXAA, TAA, and upscaling
     struct { int x, y, width, height; } region;
