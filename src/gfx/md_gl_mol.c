@@ -605,24 +605,30 @@ void md_gl_mol_set_xyz(md_gl_mol_t* mol, const md_float3_t* xyz, const float pbc
 
 // ### BATCHES ###
 
-// What the batches of a representation have in common
+// Where the batches of a representation go, and what they have in common
 typedef struct {
-    md_gl_batch_t**     batches;
+    md_gl_batch_t*      out;
+    size_t              cap;
+    size_t              count;      // Those past cap too, which are not written
     const md_gl_rep_t*  rep;
     md_gl_batch_t       base;
-    md_allocator_i*     alloc;
 } emit_t;
 
-static void emit_spheres(const emit_t* e, float scale) {
+static void emit(emit_t* e, const md_gl_batch_t* batch) {
+    if (e->count < e->cap) e->out[e->count] = *batch;
+    e->count += 1;
+}
+
+static void emit_spheres(emit_t* e, float scale) {
     md_gl_batch_t batch = e->base;
     batch.kind          = MD_GL_SPHERES;
     batch.count         = batch.points.count;
     batch.spheres.scale = scale;
-    md_array_push(*e->batches, batch, e->alloc);
+    emit(e, &batch);
 }
 
 // The first count of them
-static void emit_sticks(const emit_t* e, const md_gl_bonds_t* bonds, uint32_t count, uint32_t pick, md_gl_sticks_t sticks) {
+static void emit_sticks(emit_t* e, const md_gl_bonds_t* bonds, uint32_t count, uint32_t pick, float max_length, md_gl_sticks_t sticks) {
     if (count == 0) return;
     sticks.index = bonds->index;
     sticks.style = bonds->style;
@@ -631,18 +637,17 @@ static void emit_sticks(const emit_t* e, const md_gl_bonds_t* bonds, uint32_t co
     batch.kind       = MD_GL_STICKS;
     batch.count      = count;
     batch.pick_prims = pick;
+    batch.max_length = max_length;
     batch.sticks     = sticks;
-    md_array_push(*e->batches, batch, e->alloc);
+    emit(e, &batch);
 }
 
-static void emit_gaps(const emit_t* e, const md_gl_bonds_t* gaps, float radius, md_gl_coloring_t coloring) {
+static void emit_gaps(emit_t* e, const md_gl_bonds_t* gaps, float radius, md_gl_coloring_t coloring) {
     // At any length
-    emit_t any = *e;
-    any.base.max_length = 0.0f;
-    emit_sticks(&any, gaps, gaps->index.count, e->rep->pick.gap, (md_gl_sticks_t){ .styles = &gap_style, .style_count = 1, .radius = radius, .coloring = coloring });
+    emit_sticks(e, gaps, gaps->index.count, e->rep->pick.gap, 0.0f, (md_gl_sticks_t){ .styles = { gap_style }, .style_count = 1, .radius = radius, .coloring = coloring });
 }
 
-static void emit_spline(const emit_t* e, md_gl_spline_t* spline, md_gl_profile_t profile, float s0, float s1, float s2) {
+static void emit_spline(emit_t* e, md_gl_spline_t* spline, md_gl_profile_t profile, float s0, float s1, float s2) {
     if (spline->count == 0) return;
     md_gl_batch_t batch = e->base;
     batch.kind       = MD_GL_SPLINES;
@@ -653,13 +658,11 @@ static void emit_spline(const emit_t* e, md_gl_spline_t* spline, md_gl_profile_t
     batch.splines.scale[0] = s0;
     batch.splines.scale[1] = s1;
     batch.splines.scale[2] = s2;
-    md_array_push(*e->batches, batch, e->alloc);
+    emit(e, &batch);
 }
 
 // The bonds of the molecule: sticks, those of a coordinate bond (and whatever else is weaker) dashed
-static const md_gl_stick_style_t* bond_styles(const emit_t* e) {
-    const md_gl_rep_t* rep = e->rep;
-    md_gl_stick_style_t* styles = md_alloc(e->alloc, KIND_COUNT * sizeof(md_gl_stick_style_t));
+static void bond_styles(md_gl_stick_style_t styles[KIND_COUNT], const md_gl_rep_t* rep) {
     md_memcpy(styles, dashed_styles, KIND_COUNT * sizeof(md_gl_stick_style_t));
     const md_gl_stick_style_t solid = {MD_GL_STICK_ROUND, 1.0f, 0.0f, 0.0f};
     const md_gl_stick_style_t none  = {MD_GL_STICK_ROUND, 0.0f, 0.0f, 0.0f};
@@ -669,34 +672,29 @@ static const md_gl_stick_style_t* bond_styles(const emit_t* e) {
     styles[KIND_ELASTIC]  = rep->elastic_bonds ? solid : none;
     styles[KIND_METALLIC] = none;
     if (rep->solid_coordinate_bonds) styles[KIND_COORDINATE] = solid;
-    return styles;
 }
 
 // The bonds given with a representation: with flat ends, those which are dashed by kind
-static const md_gl_stick_style_t* extra_styles(const emit_t* e) {
-    const md_gl_dashes_t dashes = e->rep->dashes;
-    md_gl_stick_style_t* styles = md_alloc(e->alloc, KIND_COUNT * sizeof(md_gl_stick_style_t));
+static void extra_styles(md_gl_stick_style_t styles[KIND_COUNT], md_gl_dashes_t dashes) {
     for (uint32_t kind = 0; kind < KIND_COUNT; ++kind) {
         const bool covalent = kind == KIND_PLAIN || kind == KIND_ELASTIC || kind == KIND_METALLIC;
         const bool dashed   = dashes == MD_GL_DASHES_ALL || (dashes == MD_GL_DASHES_BY_KIND && !covalent);
         styles[kind] = dashed ? dashed_styles[kind] : (md_gl_stick_style_t){0, 1.0f, 0.0f, 0.0f};
         styles[kind].shape = MD_GL_STICK_CYLINDER;
     }
-    return styles;
 }
 
-void md_gl_mol_batches(md_gl_batch_t** batches, md_gl_mol_t* mol, const md_gl_rep_t* rep, struct md_allocator_i* alloc) {
-    MD_ASSERT(batches);
+// Writes at most cap of them, returns how many there are
+static size_t emit_rep(md_gl_batch_t* out, size_t cap, md_gl_mol_t* mol, const md_gl_rep_t* rep) {
     MD_ASSERT(mol);
     MD_ASSERT(rep);
-    MD_ASSERT(alloc);
-    if (mol->atoms.count == 0 || !mol->atoms.xyz.id) return;
+    if (mol->atoms.count == 0 || !mol->atoms.xyz.id) return 0;
 
     emit_t e = {
-        .batches = batches,
-        .rep     = rep,
-        .alloc   = alloc,
-        .base    = {
+        .out  = out,
+        .cap  = cap,
+        .rep  = rep,
+        .base = {
             .points      = mol->atoms,
             .copies      = rep->copies,
             .subset      = rep->subset,
@@ -713,21 +711,22 @@ void md_gl_mol_batches(md_gl_batch_t** batches, md_gl_mol_t* mol, const md_gl_re
     switch (rep->type) {
     case MD_GL_REP_SPACE_FILL:
         emit_spheres(&e, rep->ball);
-        return;
+        return e.count;
 
     case MD_GL_REP_LICORICE:
     case MD_GL_REP_BALL_AND_STICK: {
         const float spread = ball > 0.0f ? SPREAD_BALL_AND_STICK : SPREAD_LICORICE;
         const uint32_t count = mol->bonds.index.count - (rep->bond_orders ? 0 : mol->partner_count);
-        emit_sticks(&e, &mol->bonds, count, rep->pick.bond, (md_gl_sticks_t){
-            .styles           = bond_styles(&e),
+        md_gl_sticks_t sticks = {
             .style_count      = KIND_COUNT,
             .radius           = stick,
             .spread           = spread,
             .end_radius       = stick,
             .end_radius_scale = ball,
             .coloring         = rep->coloring,
-        });
+        };
+        bond_styles(sticks.styles, rep);
+        emit_sticks(&e, &mol->bonds, count, rep->pick.bond, rep->max_bond_length, sticks);
         if (rep->bond_orders && mol->circles.count) {
             md_gl_batch_t batch = e.base;
             batch.kind       = MD_GL_CIRCLES;
@@ -737,7 +736,7 @@ void md_gl_mol_batches(md_gl_batch_t** batches, md_gl_mol_t* mol, const md_gl_re
             batch.circles.radius   = stick;
             batch.circles.spread   = spread;
             batch.circles.coloring = rep->coloring;
-            md_array_push(*batches, batch, alloc);
+            emit(&e, &batch);
         }
         if (rep->chain_gaps) emit_gaps(&e, &mol->link_gaps, GAP_RADIUS_LINK * stick, rep->coloring);
         if (rep->type == MD_GL_REP_BALL_AND_STICK) emit_spheres(&e, ball);
@@ -747,30 +746,42 @@ void md_gl_mol_batches(md_gl_batch_t** batches, md_gl_mol_t* mol, const md_gl_re
     case MD_GL_REP_RIBBONS:
         emit_spline(&e, &mol->backbone, MD_GL_PROFILE_RIBBON, rep->width, 0.1f * rep->thickness, 0.0f);
         if (rep->chain_gaps) emit_gaps(&e, &mol->trace_gaps, GAP_RADIUS_TRACE * 0.2f * rep->thickness, (md_gl_coloring_t){ .mode = MD_GL_COLOR_SMOOTH });
-        return;
+        return e.count;
 
     case MD_GL_REP_CARTOON:
         emit_spline(&e, &mol->backbone, MD_GL_PROFILE_CARTOON, rep->coil, rep->helix, rep->sheet);
         if (rep->chain_gaps) emit_gaps(&e, &mol->trace_gaps, GAP_RADIUS_TRACE * 0.2f * rep->coil, (md_gl_coloring_t){ .mode = MD_GL_COLOR_SMOOTH });
-        return;
+        return e.count;
 
     case MD_GL_REP_BONDS:
         break;
 
     default:
         MD_LOG_ERROR("Unexpected type of representation (%d), not drawn", (int)rep->type);
-        return;
+        return 0;
     }
 
     if (rep->bonds) {
         // Between the joints or the balls of the sticks they go along with. On their own there are none
-        emit_sticks(&e, rep->bonds, rep->bonds->index.count, rep->pick.extra_bond, (md_gl_sticks_t){
-            .styles           = extra_styles(&e),
+        md_gl_sticks_t sticks = {
             .style_count      = KIND_COUNT,
             .radius           = stick,
             .end_radius       = rep->type == MD_GL_REP_BONDS ? 0.0f : stick,
             .end_radius_scale = ball,
             .coloring         = rep->coloring,
-        });
+        };
+        extra_styles(sticks.styles, rep->dashes);
+        emit_sticks(&e, rep->bonds, rep->bonds->index.count, rep->pick.extra_bond, rep->max_bond_length, sticks);
     }
+    return e.count;
+}
+
+size_t md_gl_mol_batch_count(md_gl_mol_t* mol, const md_gl_rep_t* rep) {
+    return emit_rep(NULL, 0, mol, rep);
+}
+
+size_t md_gl_mol_batches(md_gl_batch_t* out, size_t cap, md_gl_mol_t* mol, const md_gl_rep_t* rep) {
+    MD_ASSERT(out || cap == 0);
+    const size_t count = emit_rep(out, cap, mol, rep);
+    return MD_MIN(count, cap);
 }

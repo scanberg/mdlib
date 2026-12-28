@@ -22,6 +22,7 @@
 #include <stdbool.h>
 
 #include <md_gl_gbuffer.h>
+#include <md_light.h>
 
 #include <core/md_vec.h>
 
@@ -33,8 +34,8 @@ extern "C" {
 
 // How the colors are lit. The values of these enums are stored in files: new ones go at the end.
 typedef enum md_gl_shading_mode_t {
-    // A simplified Cook-Torrance model of the colors under a key light and an environment of sky and ground (md_gl_lighting),
-    // then tone mapped
+    // A simplified Cook-Torrance model of the colors under directional lights and an environment of sky and ground, then
+    // tone mapped
     MD_GL_SHADING_PHYSICAL = 0,
     // The colors as given where a surface faces the light, darkened away from it, with an optional white highlight. Shown
     // without a curve or exposure (the tone mapping is not used), so a color in full light appears as it was picked
@@ -55,24 +56,22 @@ typedef enum md_gl_colors_t {
 typedef struct md_gl_shading_t {
     md_gl_shading_mode_t mode;
     md_gl_colors_t       colors;
-    float light;            // The key light, relative to md_gl_lighting: in either mode
-    float environment;      // The light from the surroundings, relative to md_gl_lighting:                       physical
+    md_lighting_t lighting; // The first of the directional lights is the key light, the only one which casts shadows. Of more than
+                            // MD_GL_MAX_LIGHTS the rest is left out. None: only the environment
+    float light;            // The directional lights, times their irradiance
+    float environment;      // The light from the surroundings, times its radiance:                               physical
     float ambient;          // The fraction of the color left on the side facing away from the light:              basic
     float specular;         // Of the white highlight, 0 for none:                                                 basic
 } md_gl_shading_t;
 
-// The lights of a mode, in view space: they move with the camera.
-// Radiance is in units of reference white, that of a white Lambertian surface under irradiance pi. The physical lights are
-// scaled so that the diffuse reflection of a white surface facing the viewer is 1: the display transform at exposure 1 then
-// shows a color on it close to as it was picked (with the neutral curve, within about 0.02 of reference white).
-typedef struct md_gl_lighting_t {
-    md_float3_t light_dir;          // Toward the key light, normalized
-    md_float3_t light_irradiance;   // At normal incidence
-    md_float3_t sky_radiance;       // The environment above the horizon of the view (y > 0)
-    md_float3_t ground_radiance;    // The environment below it
-} md_gl_lighting_t;
+#define MD_GL_MAX_LIGHTS 4
 
-md_gl_lighting_t md_gl_lighting(md_gl_shading_mode_t mode);
+// The usual lights of a mode, attached to the camera with this view (world to view, column major and rigid): a key light, written to
+// key_light, which is to be there for as long as the lighting is, and an environment. Basic shading only uses the direction of the key
+// light. The physical ones are scaled so that the diffuse reflection of a white surface facing the viewer is 1: the display
+// transform at exposure 1 then shows a color on it close to as it was picked (with the neutral curve, within about 0.02 of
+// reference white).
+md_lighting_t md_gl_lighting(md_directional_light_t* key_light, md_gl_shading_mode_t mode, const float view[16]);
 
 // ### DISPLAY TRANSFORM ###
 
@@ -144,9 +143,10 @@ typedef struct md_gl_post_settings_t {
     // viewport.
     struct {
         bool temporal;              // They accumulate over frames, else they have a fixed sample pattern
+        int  view_height;           // That of the view they reach a fraction of, in pixels, where the image is not all of it but a part, or
+                                    // goes past its edges. 0: that of the image
         struct {
-            bool  enabled;
-            float softness;         // The angular radius of the light in degrees: how shadows soften with distance
+            bool  enabled;          // How soft they are is up to the light (md_directional_light_t radius)
         } shadow;
         struct {
             bool  enabled;

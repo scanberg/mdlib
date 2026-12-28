@@ -13,7 +13,10 @@
 //   md_gl_list_clear(&list);
 //   md_gl_list_box(&list, lo, hi, NULL, 0xFFFFFFFF);
 //   md_gl_list_arrow(&list, from, to, 0.1f, 0.2f, 0.5f, color, pick);
-//   md_gl_list_batches(&batches, &list, frame_alloc);
+//
+//   const size_t cap = md_gl_list_batch_count(&list);
+//   md_gl_batch_t* batches = md_alloc(frame_alloc, cap * sizeof(md_gl_batch_t));
+//   const size_t count = md_gl_list_batches(batches, cap, &list);
 //
 // They are drawn in the order they are given in, which matters where the caller blends them.
 
@@ -66,8 +69,10 @@ void md_gl_list_sphere   (md_gl_list_t* list, md_float3_t center, float radius, 
 void md_gl_list_cone     (md_gl_list_t* list, md_float3_t from, md_float3_t to, float radius_from, float radius_to, uint32_t color, uint32_t pick);
 void md_gl_list_arrow    (md_gl_list_t* list, md_float3_t from, md_float3_t to, float shaft_radius, float head_radius, float head_length, uint32_t color, uint32_t pick);
 
-// Pushed to an array (md_array.h) of alloc. They are of the buffers of the list: for a draw before it changes.
-void md_gl_list_batches  (md_gl_batch_t** batches, md_gl_list_t* list, struct md_allocator_i* alloc);
+// How many batches the list has, and those: written to out, at most cap of them, returns the number written.
+// They are of the buffers of the list: for a draw before it changes.
+size_t md_gl_list_batch_count(const md_gl_list_t* list);
+size_t md_gl_list_batches    (md_gl_batch_t* out, size_t cap, md_gl_list_t* list);
 
 #ifdef __cplusplus
 }

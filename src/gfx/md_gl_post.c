@@ -531,7 +531,22 @@ static void history_swap(history_t* h, const view_t* v, int width, int height, i
 
 // ### SHADING ###
 
-md_gl_lighting_t md_gl_lighting(md_gl_shading_mode_t mode) {
+// The view is rigid: the inverse of its rotation is the transpose
+static md_float3_t direction_to_world(const float view[16], md_float3_t d) {
+    return (md_float3_t){
+        view[0] * d.x + view[1] * d.y + view[2]  * d.z,
+        view[4] * d.x + view[5] * d.y + view[6]  * d.z,
+        view[8] * d.x + view[9] * d.y + view[10] * d.z,
+    };
+}
+
+// Normalized, or 0 of one which was not given
+static md_float3_t direction_to_view(const view_t* v, md_float3_t d) {
+    return md_float3_dot(d, d) > 0.0f ? md_float3_normalize(md_float4x4_mul_float3(v->view, d, 0.0f)) : d;
+}
+
+md_lighting_t md_gl_lighting(md_directional_light_t* key_light, md_gl_shading_mode_t mode, const float view[16]) {
+    MD_ASSERT(key_light && view);
     // Physical: the key light from the upper right, 55 degrees off the view axis, which models the shapes, and light from all
     // around, nearly uniform: a sky a little brighter than the ground, which keeps a hint of up and down. The side away from the
     // key light keeps about 0.37 of the lit side. A white surface facing the viewer:
@@ -542,11 +557,18 @@ md_gl_lighting_t md_gl_lighting(md_gl_shading_mode_t mode) {
     // Basic: from the upper right too, but 27 degrees off the view axis, so the surfaces facing the viewer keep close to their
     // full color. The radiances are not used.
     const md_float3_t dir = mode == MD_GL_SHADING_BASIC ? (md_float3_t){0.3f, 0.4f, 1.0f} : (md_float3_t){1.0f, 1.0f, 1.0f};
-    return (md_gl_lighting_t){
-        .light_dir        = md_float3_normalize(dir),
-        .light_irradiance = md_float3_set1(0.87f * (float)MD_PI),
-        .sky_radiance     = md_float3_set1(0.59f),
-        .ground_radiance  = md_float3_set1(0.49f),
+    *key_light = (md_directional_light_t){
+        .direction  = direction_to_world(view, dir),
+        .irradiance = md_float3_set1(0.87f * (float)MD_PI),
+    };
+    return (md_lighting_t){
+        .directional_lights     = key_light,
+        .num_directional_lights = 1,
+        .environment = {
+            .up              = direction_to_world(view, (md_float3_t){0.0f, 1.0f, 0.0f}),
+            .sky_radiance    = md_float3_set1(0.59f),
+            .ground_radiance = md_float3_set1(0.49f),
+        },
     };
 }
 
@@ -555,10 +577,19 @@ md_gl_lighting_t md_gl_lighting(md_gl_shading_mode_t mode) {
 static void compose(md_gl_post_t* post, const view_t* v, const md_gl_post_input_t* in, const md_gl_shading_t* s, GLuint visibility, GLuint dst) {
     const md_gl_gbuffer_t* g = in->gbuffer;
     md_gl_section_push("Compose");
-    const md_gl_lighting_t light = md_gl_lighting(s->mode);
-    const float env = MD_MAX(s->environment, 0.0f);
-    const md_float3_t sky    = md_float3_mul1(light.sky_radiance, env);
-    const md_float3_t ground = md_float3_mul1(light.ground_radiance, env);
+    const md_environment_light_t* env = &s->lighting.environment;
+    const md_float3_t up     = direction_to_view(v, env->up);
+    const md_float3_t sky    = md_float3_mul1(env->sky_radiance,    MD_MAX(s->environment, 0.0f));
+    const md_float3_t ground = md_float3_mul1(env->ground_radiance, MD_MAX(s->environment, 0.0f));
+
+    md_float3_t light_dir[MD_GL_MAX_LIGHTS] = {0};
+    md_float3_t light_irradiance[MD_GL_MAX_LIGHTS] = {0};
+    const int light_count = (int)MD_MIN(s->lighting.num_directional_lights, MD_GL_MAX_LIGHTS);
+    for (int i = 0; i < light_count; ++i) {
+        const md_directional_light_t* light = &s->lighting.directional_lights[i];
+        light_dir[i]        = direction_to_view(v, light->direction);
+        light_irradiance[i] = light->irradiance;
+    }
 
     target_set(post, v->width, v->height, 0, TEXTURES(dst));
     const GLuint p = program_use(post, PROGRAM_COMPOSE + v->perspective, TEXTURES(post->depth, g->color, g->normal, visibility, in->traced.light ? in->traced.light : visibility, in->traced.visibility ? in->traced.visibility : visibility));
@@ -568,8 +599,10 @@ static void compose(md_gl_post_t* post, const view_t* v, const md_gl_post_input_
     set_vec2 (p, "u_inv_viewport",    1.0f / (float)v->width, 1.0f / (float)v->height);
     set_float(p, "u_linear_colors",   s->colors == MD_GL_COLORS_LINEAR ? 1.0f : 0.0f);
     set_float(p, "u_light_strength",  MD_MAX(s->light, 0.0f));
-    set_vec3 (p, "u_light_dir",       &light.light_dir, 1);
-    set_vec3 (p, "u_dir_radiance",    &light.light_irradiance, 1);
+    set_int  (p, "u_light_count",     light_count);
+    set_vec3 (p, "u_light_dir",       light_dir, MD_GL_MAX_LIGHTS);
+    set_vec3 (p, "u_dir_radiance",    light_irradiance, MD_GL_MAX_LIGHTS);
+    set_vec3 (p, "u_up",              &up, 1);
     set_vec3 (p, "u_sky_radiance",    &sky, 1);
     set_vec3 (p, "u_ground_radiance", &ground, 1);
     set_float(p, "u_roughness",       MATERIAL_ROUGHNESS);
@@ -640,17 +673,17 @@ static GLuint occlusion_program_use(const md_gl_post_t* post, const view_t* v, i
 }
 
 // Writes to one channel of the target
-static GLuint estimator_use(const md_gl_post_t* post, const view_t* v, int program, int channel, GLuint normal, float r_min, float reach, int frame) {
+static GLuint estimator_use(const md_gl_post_t* post, const view_t* v, int program, int channel, GLuint normal, float r_min, float reach, int height, int frame) {
     glColorMask(channel == 0, channel == 1, false, false);
     const GLuint p = occlusion_program_use(post, v, program, TEXTURES(post->depth, normal));
     set_float(p, "u_r_min", r_min);
-    set_float(p, "u_r_max", MD_MAX(reach * (float)v->height, 2.0f * r_min));
+    set_float(p, "u_r_max", MD_MAX(reach * (float)(height > 0 ? height : v->height), 2.0f * r_min));
     set_int  (p, "u_frame", frame);
     return p;
 }
 
 static inline bool use_ao    (const md_gl_post_settings_t* s) { return s->occlusion.ao.enabled; }
-static inline bool use_shadow(const md_gl_post_settings_t* s) { return s->occlusion.shadow.enabled && s->shading.light > 0.0f; }
+static inline bool use_shadow(const md_gl_post_settings_t* s) { return s->occlusion.shadow.enabled && s->shading.light > 0.0f && s->shading.lighting.num_directional_lights > 0; }
 
 // The visibilities over the view, 1 of what is off
 static GLuint occlusion(md_gl_post_t* post, const view_t* v, const md_gl_gbuffer_t* g, const md_gl_post_settings_t* settings) {
@@ -678,18 +711,19 @@ static GLuint occlusion(md_gl_post_t* post, const view_t* v, const md_gl_gbuffer
     }
     if (ao) {
         md_gl_section_push("AO");
-        const GLuint p = estimator_use(post, v, ao_program, 0, g->normal, AO_R_MIN, AO_REACH, frame);
+        const GLuint p = estimator_use(post, v, ao_program, 0, g->normal, AO_R_MIN, AO_REACH, settings->occlusion.view_height, frame);
         set_float(p, "u_intensity", MD_MAX(settings->occlusion.ao.intensity, 0.0f));
         draw();
         md_gl_section_pop();
     }
     if (shadow) {
         md_gl_section_push("Shadow");
-        const GLuint p = estimator_use(post, v, PROGRAM_SHADOW, 1, g->normal, SHADOW_R_MIN, SHADOW_REACH, frame);
-        md_float3_t light_dir = md_gl_lighting(settings->shading.mode).light_dir;
+        const GLuint p = estimator_use(post, v, PROGRAM_SHADOW, 1, g->normal, SHADOW_R_MIN, SHADOW_REACH, settings->occlusion.view_height, frame);
+        const md_directional_light_t* light = &settings->shading.lighting.directional_lights[0];
+        md_float3_t light_dir = direction_to_view(v, light->direction);
         light_dir.z = -light_dir.z;     // The view space of the passes has z into the screen
         set_vec3 (p, "u_light_dir",    &light_dir, 1);
-        set_float(p, "u_light_radius", MD_MAX((float)MD_DEG_TO_RAD(settings->occlusion.shadow.softness), 1.0e-3f));
+        set_float(p, "u_light_radius", MD_MAX((float)MD_DEG_TO_RAD(light->radius), 1.0e-3f));
         draw();
         md_gl_section_pop();
     }

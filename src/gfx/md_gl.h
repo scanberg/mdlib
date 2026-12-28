@@ -273,7 +273,7 @@ typedef struct md_gl_sticks_t {
     md_gl_index_t  index;       //       The points of each.                        {0}: 2i and 2i + 1
     md_gl_buffer_t style;       // U32   Its style | the index of its refs << 4.    {0}: style 0, and its own index
     md_gl_buffer_t ref;         // U32X4 What its shape needs
-    const md_gl_stick_style_t* styles;  // By style, at most MD_GL_MAX_STICK_STYLES
+    md_gl_stick_style_t styles[MD_GL_MAX_STICK_STYLES];     // By style
     uint32_t       style_count;
     float          radius;
     float          spread;              // DOUBLE, TRIPLE, PARTNER: how far they reach, relative to the radius. 1: within the stick

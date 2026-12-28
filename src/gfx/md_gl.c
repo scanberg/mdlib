@@ -1656,7 +1656,7 @@ static bool batch_valid(const md_gl_batch_t* batch) {
     if (!batch->points.xyz.id) return false;
     if (batch->kind == MD_GL_SPLINES) return batch->splines.spline && batch->splines.spline->count > 0;
     if (batch->count == 0) return false;
-    if (batch->kind == MD_GL_STICKS && (!batch->sticks.styles || batch->sticks.style_count == 0 || batch->sticks.style_count > MD_GL_MAX_STICK_STYLES)) {
+    if (batch->kind == MD_GL_STICKS && (batch->sticks.style_count == 0 || batch->sticks.style_count > MD_GL_MAX_STICK_STYLES)) {
         MD_LOG_ERROR("A batch of sticks needs 1 to %i styles, not %u", MD_GL_MAX_STICK_STYLES, batch->sticks.style_count);
         return false;
     }

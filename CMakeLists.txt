@@ -290,6 +290,7 @@ set(MD_GFX_FILES
   src/gfx/md_gl_post.h
   src/gfx/md_gl_util.c
   src/gfx/md_gl_util.h
+  src/gfx/md_light.h
 )
 
 set(MD_SCRIPT_FILES

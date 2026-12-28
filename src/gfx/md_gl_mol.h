@@ -19,9 +19,10 @@
 //   md_gl_mol_set_xyz(&mol, state.xyz, NULL);
 //
 //   md_gl_rep_t rep = { .type = MD_GL_REP_LICORICE, .stick = 1.0f, .bond_orders = true, .color = color };
-//   md_array(md_gl_batch_t) batches = 0;
-//   md_gl_mol_batches(&batches, &mol, &rep, frame_alloc);
-//   md_gl_draw(&(md_gl_frame_t){ .camera = { .view = view, .proj = proj }, .batches = batches, .batch_count = md_array_size(batches) });
+//   const size_t cap = md_gl_mol_batch_count(&mol, &rep);
+//   md_gl_batch_t* batches = md_alloc(frame_alloc, cap * sizeof(md_gl_batch_t));
+//   const size_t count = md_gl_mol_batches(batches, cap, &mol, &rep);
+//   md_gl_draw(&(md_gl_frame_t){ .camera = { .view = view, .proj = proj }, .batches = batches, .batch_count = count });
 
 #include <md_gl.h>
 
@@ -166,9 +167,10 @@ typedef struct md_gl_rep_t {
     } pick;
 } md_gl_rep_t;
 
-// The batches of a representation of the molecule, pushed to an array (md_array.h). What they point to is allocated with alloc or
-// belongs to what is given here: they are for a draw right after.
-void md_gl_mol_batches(md_gl_batch_t** batches, md_gl_mol_t* mol, const md_gl_rep_t* rep, struct md_allocator_i* alloc);
+// How many batches a representation of the molecule has, and those: written to out, at most cap of them, returns the number
+// written. What they point to belongs to what is given here: they are for a draw right after.
+size_t md_gl_mol_batch_count(md_gl_mol_t* mol, const md_gl_rep_t* rep);
+size_t md_gl_mol_batches    (md_gl_batch_t* out, size_t cap, md_gl_mol_t* mol, const md_gl_rep_t* rep);
 
 #ifdef __cplusplus
 }

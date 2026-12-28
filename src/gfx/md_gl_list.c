@@ -150,15 +150,20 @@ static void upload(md_gl_list_t* list) {
     list->uploaded = true;
 }
 
-void md_gl_list_batches(md_gl_batch_t** batches, md_gl_list_t* list, struct md_allocator_i* alloc) {
-    MD_ASSERT(batches);
+size_t md_gl_list_batch_count(const md_gl_list_t* list) {
     MD_ASSERT(list);
-    MD_ASSERT(alloc);
-    if (md_array_size(list->runs) == 0) return;
+    return md_array_size(list->runs);
+}
+
+size_t md_gl_list_batches(md_gl_batch_t* out, size_t cap, md_gl_list_t* list) {
+    MD_ASSERT(out || cap == 0);
+    MD_ASSERT(list);
+    const size_t count = MD_MIN(md_gl_list_batch_count(list), cap);
+    if (count == 0) return 0;
     if (!list->uploaded) upload(list);
 
     static const md_gl_stick_style_t cone = {MD_GL_STICK_CONE, 1.0f, 0.0f, 0.0f};
-    for (size_t i = 0; i < md_array_size(list->runs); ++i) {
+    for (size_t i = 0; i < count; ++i) {
         const md_gl_run_t run = list->runs[i];
         const uint32_t per = vertices_per(run.kind);
         md_gl_batch_t batch = {
@@ -170,10 +175,11 @@ void md_gl_list_batches(md_gl_batch_t** batches, md_gl_list_t* list, struct md_a
         };
         switch (run.kind) {
         case MD_GL_SPHERES:   batch.spheres.scale = 1.0f; break;
-        case MD_GL_STICKS:    batch.sticks = (md_gl_sticks_t){ .styles = &cone, .style_count = 1, .radius = 1.0f }; break;
+        case MD_GL_STICKS:    batch.sticks = (md_gl_sticks_t){ .styles = { cone }, .style_count = 1, .radius = 1.0f }; break;
         case MD_GL_TRIANGLES: batch.triangles.normal = list->normals; break;
         default:              batch.lines.width = list->line_width > 0.0f ? list->line_width : 1.0f; break;
         }
-        md_array_push(*batches, batch, alloc);
+        out[i] = batch;
     }
+    return count;
 }
