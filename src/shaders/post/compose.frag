@@ -2,7 +2,6 @@
 
 uniform vec4  u_proj_info;
 uniform float u_linear_colors;      // 1: the colours are linear reflectances (MD_GL_COLORS_LINEAR), 0: sRGB
-uniform float u_light_strength;     // of the directional lights, relative to u_dir_radiance (and to the basic light)
 uniform vec3  u_sky_radiance;       // the environment above the horizon
 uniform float u_roughness;
 uniform vec3  u_dir_radiance[MAX_LIGHTS];   // the directional lights: irradiance at normal incidence
@@ -11,8 +10,9 @@ uniform vec3  u_light_dir[MAX_LIGHTS];      // toward them. The first is the key
 uniform int   u_light_count;
 uniform vec3  u_up;                 // toward the sky
 uniform float u_basic;              // 1: shade_basic (MD_GL_SHADING_BASIC), 0: shade
-uniform float u_unlit;              // 1: only what the occlusion leaves of the colours
+uniform float u_unlit;              // 1: shade_unlit (MD_GL_SHADING_NONE), only what the occlusion leaves of the colours
 uniform vec3  u_ground_radiance;    // the environment below the horizon
+uniform float u_basic_light;
 uniform float u_basic_ambient;
 uniform float u_basic_specular;
 uniform vec2  u_inv_viewport;       // 1 / the size of the viewport, which can be smaller than the targets
@@ -169,7 +169,7 @@ vec3 shade(vec3 color, vec3 V, vec3 N, float ao, float shadow, vec4 traced) {
         float numerator   = NDF * G * F;
         float denominator = 4.0 * N_dot_V * N_dot_L + 0.0001;
         vec3 specular     = vec3(numerator / denominator);
-        Lo += (diffuse_share(roughness) * (1.0 - F) * albedo * ONE_OVER_PI + specular) * (u_dir_radiance[i] * u_light_strength) * (N_dot_L * (i == 0 ? shadow : 1.0));
+        Lo += (diffuse_share(roughness) * (1.0 - F) * albedo * ONE_OVER_PI + specular) * u_dir_radiance[i] * (N_dot_L * (i == 0 ? shadow : 1.0));
     }
 
     // Environment
@@ -196,7 +196,7 @@ vec3 shade_basic(vec3 color, vec3 V, vec3 N, float shadow) {
     vec3  L = u_light_dir[0];
     float w = 0.5 + 0.5 * dot(N, L);
     // The light strength scales what the light adds over the ambient, and its highlight; the shadow takes both away
-    float light = u_light_count > 0 ? u_light_strength * shadow : 0.0;
+    float light = u_light_count > 0 ? u_basic_light * shadow : 0.0;
     vec3  c = clamp(color, 0.0, 1.0) * (u_basic_ambient + light * (1.0 - u_basic_ambient) * w * w);
     c /= max(1.0, max(c.r, max(c.g, c.b)));     // brighter than the colour (light above 1): keep its hue, not clip per channel
     vec3  H = normalize(L + V);
@@ -211,7 +211,7 @@ vec3 shade_unlit(vec3 color, vec3 N, float ao, float shadow) {
     vec3 irradiance = environment_irradiance(N) + 1.0e-6;   // over pi, and never zero
     vec3 arriving   = irradiance * ao;
     for (int i = 0; i < u_light_count; ++i) {
-        vec3 E = u_dir_radiance[i] * (u_light_strength * max(dot(N, u_light_dir[i]), 0.0) * ONE_OVER_PI);
+        vec3 E = u_dir_radiance[i] * (max(dot(N, u_light_dir[i]), 0.0) * ONE_OVER_PI);
         irradiance += E;
         arriving   += E * (i == 0 ? shadow : 1.0);
     }

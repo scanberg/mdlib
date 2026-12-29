@@ -147,8 +147,6 @@ struct md_gl_post_t {
         GLuint    full;             // What is used
     } visibility;
 
-    md_gl_post_history_t history;   // Of the views which come without their own
-
     struct {
         int    width, height;       // Half res
         GLuint half_color;          // Half res RGBA16F: color + signed circle of confusion (mipmapped)
@@ -468,7 +466,6 @@ void md_gl_post_history_destroy(md_gl_post_history_t* history) {
 
 void md_gl_post_destroy(md_gl_post_t* post) {
     if (!post) return;
-    history_free(&post->history);
     for (int i = 0; i < PROGRAM_COUNT; ++i) {
         glDeleteProgram(post->program[i]);
     }
@@ -581,20 +578,17 @@ static md_float3_t direction_to_view(const view_t* v, md_float3_t d) {
     return md_float3_dot(d, d) > 0.0f ? md_float3_normalize(md_float4x4_mul_float3(v->view, d, 0.0f)) : d;
 }
 
-md_lighting_t md_gl_lighting(md_directional_light_t* key_light, md_gl_shading_mode_t mode, const float view[16]) {
+md_lighting_t md_gl_lighting(md_directional_light_t* key_light, const float view[16]) {
     MD_ASSERT(key_light && view);
-    // Physical: the key light from the upper right, 55 degrees off the view axis, which models the shapes, and light from all
+    // The key light from the upper right, 55 degrees off the view axis, which models the shapes, and light from all
     // around, nearly uniform: a sky a little brighter than the ground, which keeps a hint of up and down. The side away from the
     // key light keeps about 0.37 of the lit side. A white surface facing the viewer:
     //   key: 0.87 * cos(55 deg) = 0.50, environment: (0.59 + 0.49) / 2 = 0.54
     // which, less what the specular reflection takes off the diffuse (Fresnel, about 3.5%), is a diffuse reflection of 1:
     // reference white. The specular reflection adds about 0.02 (the neutral curve takes off 0.04). Facing the key light it is
     // about 1.4.
-    // Basic: from the upper right too, but 27 degrees off the view axis, so the surfaces facing the viewer keep close to their
-    // full color. The radiances are not used.
-    const md_float3_t dir = mode == MD_GL_SHADING_BASIC ? (md_float3_t){0.3f, 0.4f, 1.0f} : (md_float3_t){1.0f, 1.0f, 1.0f};
     *key_light = (md_directional_light_t){
-        .direction  = direction_to_world(view, dir),
+        .direction  = direction_to_world(view, (md_float3_t){1.0f, 1.0f, 1.0f}),
         .irradiance = md_float3_set1(0.87f * (float)MD_PI),
     };
     return (md_lighting_t){
@@ -615,8 +609,8 @@ static void compose(md_gl_post_t* post, const view_t* v, const md_gl_post_input_
     md_gl_section_push("Compose");
     const md_environment_light_t* env = &s->lighting.environment;
     const md_float3_t up     = direction_to_view(v, env->up);
-    const md_float3_t sky    = md_float3_mul1(env->sky_radiance,    MD_MAX(s->environment, 0.0f));
-    const md_float3_t ground = md_float3_mul1(env->ground_radiance, MD_MAX(s->environment, 0.0f));
+    const md_float3_t sky    = env->sky_radiance;
+    const md_float3_t ground = env->ground_radiance;
 
     md_float3_t light_dir[MD_GL_MAX_LIGHTS] = {0};
     md_float3_t light_irradiance[MD_GL_MAX_LIGHTS] = {0};
@@ -634,7 +628,6 @@ static void compose(md_gl_post_t* post, const view_t* v, const md_gl_post_input_
     set_vec4 (p, "u_proj_info",       &v->proj_info, 1);
     set_vec2 (p, "u_inv_viewport",    1.0f / (float)v->width, 1.0f / (float)v->height);
     set_float(p, "u_linear_colors",   s->colors == MD_GL_COLORS_LINEAR ? 1.0f : 0.0f);
-    set_float(p, "u_light_strength",  MD_MAX(s->light, 0.0f));
     set_int  (p, "u_light_count",     light_count);
     set_vec3 (p, "u_light_dir",       light_dir, MD_GL_MAX_LIGHTS);
     set_vec3 (p, "u_dir_radiance",    light_irradiance, MD_GL_MAX_LIGHTS);
@@ -644,9 +637,10 @@ static void compose(md_gl_post_t* post, const view_t* v, const md_gl_post_input_
     set_float(p, "u_roughness",       MATERIAL_ROUGHNESS);
     set_float(p, "u_F0",              MATERIAL_F0);
     set_float(p, "u_basic",           s->mode == MD_GL_SHADING_BASIC ? 1.0f : 0.0f);
-    set_float(p, "u_unlit",           s->unlit ? 1.0f : 0.0f);
-    set_float(p, "u_basic_ambient",   MD_CLAMP(s->ambient, 0.0f, 1.0f));
-    set_float(p, "u_basic_specular",  MD_MAX(s->specular, 0.0f));
+    set_float(p, "u_unlit",           s->mode == MD_GL_SHADING_NONE ? 1.0f : 0.0f);
+    set_float(p, "u_basic_light",     MD_MAX(s->basic.light, 0.0f));
+    set_float(p, "u_basic_ambient",   MD_CLAMP(s->basic.ambient, 0.0f, 1.0f));
+    set_float(p, "u_basic_specular",  MD_MAX(s->basic.specular, 0.0f));
     draw();
     md_gl_section_pop();
 }
@@ -719,16 +713,24 @@ static GLuint estimator_use(const md_gl_post_t* post, const view_t* v, int progr
     return p;
 }
 
-static inline bool use_ao    (const md_gl_post_settings_t* s) { return s->occlusion.ao.enabled; }
-static inline bool use_shadow(const md_gl_post_settings_t* s) { return s->occlusion.shadow.enabled && s->shading.light > 0.0f && s->shading.lighting.num_directional_lights > 0; }
+static inline bool use_ao(const md_gl_post_settings_t* s) { return s->ao.mode != MD_GL_AO_NONE; }
+
+// Of a key light which gives any
+static bool use_shadow(const md_gl_post_settings_t* s) {
+    if (!(s->flags & MD_GL_POST_FLAG_SHADOWS) || s->shading.lighting.num_directional_lights == 0) return false;
+    if (s->shading.mode == MD_GL_SHADING_BASIC) return s->shading.basic.light > 0.0f;
+    const md_float3_t irradiance = s->shading.lighting.directional_lights[0].irradiance;
+    return irradiance.x > 0.0f || irradiance.y > 0.0f || irradiance.z > 0.0f;
+}
 
 // The visibilities over the view, 1 of what is off
-static GLuint occlusion(md_gl_post_t* post, md_gl_post_history_t* history, const view_t* v, const md_gl_gbuffer_t* g, const md_gl_post_settings_t* settings) {
+static GLuint occlusion(md_gl_post_t* post, const view_t* v, const md_gl_post_input_t* in, const md_gl_post_settings_t* settings) {
     static const float visible[4] = {1, 1, 1, 1};
     const bool ao         = use_ao(settings);
     const bool shadow     = use_shadow(settings);
-    const bool temporal   = settings->occlusion.temporal;
-    const int  ao_program = settings->occlusion.ao.mode == MD_GL_AO_QUALITY ? PROGRAM_AO_QUALITY : PROGRAM_AO;
+    const int  ao_program = settings->ao.mode == MD_GL_AO_QUALITY ? PROGRAM_AO_QUALITY : PROGRAM_AO;
+    const md_gl_gbuffer_t* g = in->gbuffer;
+    md_gl_post_history_t* history = in->history;
     const GLuint full = post->visibility.full;
     if (!ao && !shadow) {
         target_set(post, v->width, v->height, 0, TEXTURES(full));
@@ -738,7 +740,7 @@ static GLuint occlusion(md_gl_post_t* post, md_gl_post_history_t* history, const
 
     const int half_w = MD_MAX(v->width / 2, 1);
     const int half_h = MD_MAX(v->height / 2, 1);
-    const int frame  = temporal ? (int)(history->frame++ % SAMPLE_PATTERNS) : 0;
+    const int frame  = history ? (int)(history->frame++ % SAMPLE_PATTERNS) : 0;
     GLuint curr = post->visibility.half[0];
 
     md_gl_section_push("Occlusion");
@@ -749,14 +751,14 @@ static GLuint occlusion(md_gl_post_t* post, md_gl_post_history_t* history, const
     }
     if (ao) {
         md_gl_section_push("AO");
-        const GLuint p = estimator_use(post, v, ao_program, 0, g->normal, AO_R_MIN, AO_REACH, settings->occlusion.view_height, frame);
-        set_float(p, "u_intensity", MD_MAX(settings->occlusion.ao.intensity, 0.0f));
+        const GLuint p = estimator_use(post, v, ao_program, 0, g->normal, AO_R_MIN, AO_REACH, in->view_height, frame);
+        set_float(p, "u_intensity", MD_MAX(settings->ao.intensity, 0.0f));
         draw();
         md_gl_section_pop();
     }
     if (shadow) {
         md_gl_section_push("Shadow");
-        const GLuint p = estimator_use(post, v, PROGRAM_SHADOW, 1, g->normal, SHADOW_R_MIN, SHADOW_REACH, settings->occlusion.view_height, frame);
+        const GLuint p = estimator_use(post, v, PROGRAM_SHADOW, 1, g->normal, SHADOW_R_MIN, SHADOW_REACH, in->view_height, frame);
         const md_directional_light_t* light = &settings->shading.lighting.directional_lights[0];
         md_float3_t light_dir = direction_to_view(v, light->direction);
         light_dir.z = -light_dir.z;     // The view space of the passes has z into the screen
@@ -767,7 +769,7 @@ static GLuint occlusion(md_gl_post_t* post, md_gl_post_history_t* history, const
     }
     glColorMask(true, true, true, true);
 
-    if (temporal) {
+    if (history) {
         md_gl_section_push("Temporal");
         // From the view space of this frame to that of the last. That of the passes has z into the screen, that of OpenGL
         // mirrored: S * M * S with S = diag(1, 1, -1, 1).
@@ -814,9 +816,9 @@ static GLuint occlusion(md_gl_post_t* post, md_gl_post_history_t* history, const
     for (int axis = 0; axis < 2; ++axis) {
         const GLuint dst = other(post->visibility.half, curr);
         target_set(post, half_w, half_h, 0, TEXTURES(dst));
-        const history_t* h = &history->visibility;
-        const GLuint p = occlusion_program_use(post, v, PROGRAM_VISIBILITY_BLUR, TEXTURES(curr, post->depth, g->normal, h->tex[h->curr]));
-        set_int(p, "u_temporal", temporal);
+        const GLuint accumulated = history ? history->visibility.tex[history->visibility.curr] : 0;
+        const GLuint p = occlusion_program_use(post, v, PROGRAM_VISIBILITY_BLUR, TEXTURES(curr, post->depth, g->normal, accumulated));
+        set_int(p, "u_temporal", history != NULL);
         glUniform2i(glGetUniformLocation(p, "u_dir"), axis == 0, axis == 1);
         draw();
         curr = dst;
@@ -980,12 +982,12 @@ static inline float srgb_decode(float x) {
 // With what goes over the scene (radiance) and over the image as it is shown (overlay), or 0: in passes of their own either would
 // take as long as this one. coverage: 0 where the geometry is as sharp as its colors
 static void display_transform(md_gl_post_t* post, const view_t* v, const md_gl_post_settings_t* settings, GLuint src, GLuint coverage, GLuint color, GLuint radiance, GLuint overlay, GLuint dst) {
-    // Basic shading shows the colors as they are, and no tone mapping means no curve: either way there is only the encoding
+    // Only physical shading is tone mapped, the others show the colors as they are: there is only the encoding
     static const int curves[MD_GL_CURVE_COUNT] = {
         [MD_GL_CURVE_NEUTRAL] = 1, [MD_GL_CURVE_ACES] = 2, [MD_GL_CURVE_FILMIC] = 3,    // display.frag
     };
     const md_gl_tonemap_t* t = &settings->tonemap;
-    const bool  on       = t->enabled && settings->shading.mode != MD_GL_SHADING_BASIC;
+    const bool  on       = t->curve != MD_GL_CURVE_NONE && settings->shading.mode == MD_GL_SHADING_PHYSICAL;
     const int   curve    = on && (uint32_t)t->curve < MD_GL_CURVE_COUNT ? curves[t->curve] : 0;
     const float exposure = on ? MD_MAX(t->exposure, 1.0e-6f) : 1.0f;
     const float gamma    = on ? MD_CLAMP(t->gamma, 0.1f, 10.0f) : 2.2f;
@@ -1003,8 +1005,8 @@ static void display_transform(md_gl_post_t* post, const view_t* v, const md_gl_p
     set_int  (p, "u_use_iso",    radiance != 0);
     set_int  (p, "u_use_overlay", overlay != 0);
     set_vec3 (p, "u_background", &background, 1);
-    set_int  (p, "u_matte",      settings->matte);
-    set_int  (p, "u_linear",     settings->linear);
+    set_int  (p, "u_matte",      (settings->flags & MD_GL_POST_FLAG_MATTE) != 0);
+    set_int  (p, "u_linear",     settings->output == MD_GL_OUTPUT_LINEAR);
     set_int  (p, "u_curve",      curve);
     set_float(p, "u_exposure",   exposure);
     set_float(p, "u_gamma",      gamma);
@@ -1028,7 +1030,7 @@ static void fxaa(md_gl_post_t* post, const view_t* v, GLuint src, GLuint dst) {
 }
 
 // Into the history, and with the motion blur, which is only shown, into dst: both of the size of the image shown
-static void taa(md_gl_post_t* post, md_gl_post_history_t* history, const view_t* v, const md_gl_post_settings_t* settings, GLuint velocity, GLuint src, GLuint dst) {
+static void taa(md_gl_post_t* post, md_gl_post_history_t* history, const view_t* v, const md_gl_taa_t* settings, GLuint velocity, GLuint src, GLuint dst) {
     // Sampled over all of it, so it has the very size
     if (history->taa_width != v->out_width || history->taa_height != v->out_height || history->taa_matte != post->matte) {
         for (int i = 0; i < 2; ++i) {
@@ -1041,7 +1043,7 @@ static void taa(md_gl_post_t* post, md_gl_post_history_t* history, const view_t*
     }
 
     const bool  upscale = v->width != v->out_width || v->height != v->out_height;
-    const bool  blur    = settings->taa.motion_blur != 0.0f;
+    const bool  blur    = settings->motion_blur != 0.0f;
     const bool  usable  = history_usable(&history->taa, v, v->out_width, v->out_height, PROGRAM_TAA);
     const float w = (float)post->width;
     const float h = (float)post->height;
@@ -1057,9 +1059,9 @@ static void taa(md_gl_post_t* post, md_gl_post_history_t* history, const view_t*
     set_vec4 (p, "u_out_texel_size", &out_texel_size, 1);
     set_vec4 (p, "u_jitter_uv",      &jitter_uv, 1);
     set_float(p, "u_time",           post->time);
-    set_float(p, "u_feedback_min",   usable ? settings->taa.feedback_min : 0.0f);
-    set_float(p, "u_feedback_max",   usable ? settings->taa.feedback_max : 0.0f);
-    set_float(p, "u_motion_scale",   settings->taa.motion_blur);
+    set_float(p, "u_feedback_min",   usable ? settings->feedback_min : 0.0f);
+    set_float(p, "u_feedback_max",   usable ? settings->feedback_max : 0.0f);
+    set_float(p, "u_motion_scale",   settings->motion_blur);
     set_vec2 (p, "u_pixel_size",     2.0f / (v->proj.elem[1][1] * (float)v->height), v->perspective ? 1.0f : 0.0f);
     draw();
     history_swap(&history->taa, v, v->out_width, v->out_height, PROGRAM_TAA);
@@ -1164,14 +1166,19 @@ void md_gl_post_process(md_gl_post_t* post, const md_gl_post_input_t* in, const 
     const md_gl_gbuffer_t* g = in->gbuffer;
     view_t v = view_make(in, out_width, out_height);
     const bool upscale = v.width != out_width || v.height != out_height;
-    if (!settings->dof.enabled && !settings->fxaa && !settings->taa.enabled && !upscale) {
+    const bool linear   = settings->output == MD_GL_OUTPUT_LINEAR;
+    const bool matte    = settings->flags & MD_GL_POST_FLAG_MATTE;
+    const bool use_dof  = settings->dof.aperture > 0.0f;
+    const bool use_fxaa = settings->aa.mode == MD_GL_AA_FXAA && !linear;
+    const bool use_taa  = settings->aa.mode == MD_GL_AA_TAA  && !linear && in->history;
+    if (!use_dof && !use_fxaa && !use_taa && !upscale) {
         v.region[0] = MD_CLAMP(in->region.x, 0, v.width);
         v.region[1] = MD_CLAMP(in->region.y, 0, v.height);
         v.region[2] = MD_CLAMP(in->region.x + in->region.width,  0, v.width);
         v.region[3] = MD_CLAMP(in->region.y + in->region.height, 0, v.height);
     }
 
-    if ((settings->matte || settings->linear) && !post->matte) {
+    if ((matte || linear) && !post->matte) {
         // All of them again, with alpha. They keep it: views without may come between those with it
         post->matte = true;
         post->width = post->height = post->out_width = post->out_height = 0;
@@ -1183,11 +1190,8 @@ void md_gl_post_process(md_gl_post_t* post, const md_gl_post_input_t* in, const 
     }
     time_advance(post);
 
-    const bool use_taa = settings->taa.enabled;
-    md_gl_post_history_t* history = in->history ? in->history : &post->history;
-
     linearize_depth(post, &v, g->depth, use_ao(settings) || use_shadow(settings));
-    if (use_taa && settings->taa.motion_blur != 0.0f) {
+    if (use_taa && settings->aa.taa.motion_blur != 0.0f) {
         velocity_max(post, g->velocity);
     }
 
@@ -1195,12 +1199,12 @@ void md_gl_post_process(md_gl_post_t* post, const md_gl_post_input_t* in, const 
     region_use(&v, 0, 0, 0);
 
     // Radiance
-    const GLuint visibility = occlusion(post, history, &v, g, settings);
+    const GLuint visibility = occlusion(post, &v, in, settings);
     GLuint image = post->hdr[0];
     compose(post, &v, in, &settings->shading, visibility, image);
 
     GLuint coverage = 0, radiance = in->radiance;
-    if (settings->dof.enabled) {
+    if (use_dof) {
         const bool layer = in->radiance && in->radiance_depth;
         depth_of_field(post, &v, settings->dof.focus_depth, settings->dof.aperture, image, g->color, layer ? in->radiance : 0, in->radiance_depth, post->hdr[1], post->coverage);
         image    = post->hdr[1];
@@ -1211,7 +1215,7 @@ void md_gl_post_process(md_gl_post_t* post, const md_gl_post_input_t* in, const 
     // Display colors
     display_transform(post, &v, settings, image, coverage, g->color, radiance, g->overlay, post->ldr[0]);
     image = post->ldr[0];
-    if (settings->fxaa) {
+    if (use_fxaa) {
         fxaa(post, &v, image, post->ldr[1]);
         image = post->ldr[1];
     }
@@ -1220,7 +1224,7 @@ void md_gl_post_process(md_gl_post_t* post, const md_gl_post_input_t* in, const 
     const GLuint* out = upscale ? post->out : post->ldr;
     if (use_taa) {
         const GLuint dst = other(out, image);
-        taa(post, history, &v, settings, g->velocity, image, dst);
+        taa(post, in->history, &v, &settings->aa.taa, g->velocity, image, dst);
         image = dst;
     } else if (upscale) {
         // Each frame on its own
@@ -1236,11 +1240,11 @@ void md_gl_post_process(md_gl_post_t* post, const md_gl_post_input_t* in, const 
     }
 
     region_use(&v, 0, state.viewport[0], state.viewport[1]);
-    if (settings->keep || settings->linear) {
+    if (settings->output != MD_GL_OUTPUT_DISPLAY) {
         state_bind_target(&state);
         copy(post, image, state.viewport[0], state.viewport[1]);
     } else {
-        present(post, &state, image, in->marks, in->marks_style, settings->matte ? &settings->background : NULL);
+        present(post, &state, image, in->marks, in->marks_style, matte ? &settings->background : NULL);
     }
     state_end(&state);
 }

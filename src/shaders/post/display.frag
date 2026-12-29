@@ -13,7 +13,7 @@
 // so the background shows as picked whatever the curve, and a translucent surface over it is blended with it, not
 // with a luminous wall bright enough to come out white.
 // The curves:
-//   0 none:    clip to [0, 1], no W (the basic shading mode, and tone mapping off)
+//   0 none:    clip to [0, 1], no W (MD_GL_CURVE_NONE and MD_GL_CURVE_EXPOSURE_GAMMA, and any shading but the physical one)
 //   1 neutral: Khronos PBR Neutral. Below its highlight compression the colours pass through as they are, but
 //              for a small offset in the darkest ones (the 4% a dielectric reflects of a white environment),
 //              so the base colours are reproduced; only the highlights are compressed, toward white.
