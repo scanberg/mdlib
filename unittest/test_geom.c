@@ -351,6 +351,35 @@ UTEST(geom, min_image) {
     EXPECT_NEAR(dx4[1].w, 8.0f, 1.0e-4f);
 }
 
+// In a sheared cell the shortest image is that of a search through all of the images around it, whether the separation is short
+// (which md_geom_min_image does not search for) or long
+UTEST(geom, min_image_triclinic) {
+    md_unitcell_t cell = md_unitcell_from_basis_parameters(10, 9, 8, 4, 3, -4);
+    float A[3][3] = {0};
+    md_unitcell_A_extract_float(A, &cell);
+
+    float worst = 0.0f;
+    for (int i = 0; i < 4000; ++i) {
+        // Within a cube of half a cell to one of several
+        const float scale = 4.0f + 16.0f * (float)(i % 4) / 3.0f;
+        const md_float3_t in = {
+            scale * ((float)(i * 7919 % 1009) / 504.0f - 1.0f),
+            scale * ((float)(i * 6271 % 1013) / 506.0f - 1.0f),
+            scale * ((float)(i * 4409 % 1019) / 509.0f - 1.0f),
+        };
+        float shortest = FLT_MAX;
+        for (int a = -6; a <= 6; ++a) for (int b = -6; b <= 6; ++b) for (int c = -6; c <= 6; ++c) {
+            md_float3_t d = in;
+            for (int k = 0; k < 3; ++k) d.elem[k] += (float)a * A[0][k] + (float)b * A[1][k] + (float)c * A[2][k];
+            shortest = MD_MIN(shortest, md_float3_length(d));
+        }
+        md_float3_t out = in;
+        md_geom_min_image(out.elem, 0, 1, &cell);
+        worst = MD_MAX(worst, fabsf(md_float3_length(out) - shortest));
+    }
+    EXPECT_LT(worst, 1.0e-3f);
+}
+
 // ---- periodic image selection -------------------------------------------------------------
 
 #define PBC_NP 12

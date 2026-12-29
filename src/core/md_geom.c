@@ -104,8 +104,10 @@ static inline void min_image_triclinic(float dx[3], const float box[3][3]) {
     // trajectory which has diffused out of the cell - silently gets a wrong image.
     // Reduce along c, then b, then a: the box is lower triangular, so each step leaves the
     // components already reduced untouched.
+    float shortest = FLT_MAX;
     for (int i = 2; i >= 0; --i) {
         if (box[i][i] != 0.0f) {
+            shortest = MD_MIN(shortest, fabsf(box[i][i]));
             const float n = roundf(dx[i] / box[i][i]);
             if (n != 0.0f) {
                 for (int j = i; j >= 0; --j) {
@@ -114,6 +116,10 @@ static inline void min_image_triclinic(float dx[3], const float box[3][3]) {
             }
         }
     }
+
+    // No lattice vector is shorter than the shortest of the diagonal, as the box is lower triangular. Within half of that dx is the
+    // minimum image already, which is what most separations within a molecule are
+    if (4.0f * (dx[0] * dx[0] + dx[1] * dx[1] + dx[2] * dx[2]) < shortest * shortest) return;
 
     double dx_min[3] = {0.0, 0.0, 0.0};
     double dsq_min = FLT_MAX;
