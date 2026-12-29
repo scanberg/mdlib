@@ -31,7 +31,7 @@
 // Units are Ångström. Matrices are column major float[16].
 //
 // A draw of few of the points, a subset or what is marked, costs about as much as those, not as all of them: it goes through the
-// blocks of primitives which have one of these, which it finds on the CPU.
+// blocks of primitives which have one of these, which it finds on the CPU. Not so of points with a source.
 
 #include <stdint.h>
 #include <stddef.h>
@@ -120,6 +120,8 @@ typedef struct md_gl_points_t {
     md_gl_buffer_t flags;       // U8    MD_GL_FLAG_*                                       {0}: 0
     md_gl_buffer_t pick;        // U32   What it picks as (md_gl_batch_t pick_points),
                                 //       UINT32_MAX for nothing.                            {0}: its index
+    md_gl_buffer_t source;      // U32   Of points derived from others (the center of some atoms): the one of those whose color,
+                                //       flags and place in a subset it has, which are then given for those. {0}: itself
     float          max_radius;  // Of radius
     md_float3_t    box[2];      // Of xyz, lower and upper corner: copies out of view are not drawn. All 0 for not known
     md_gl_subset_t marked;      // Those flagged selected or highlighted (md_gl_points_set_flags)
@@ -314,8 +316,8 @@ typedef struct md_gl_batch_t {
 
     // Point i picks as pick_points + i (or what it is given, points.pick), primitive i as pick_prims + i (its id, where it has
     // one): a sphere as its point, a stick as its points at either end and as itself in the middle, the rest as the primitive.
-    // pick_prims of UINT32_MAX: a stick picks as its points all over, a line and a triangle as the first of theirs. What is
-    // counted from is the buffers, not first.
+    // pick_prims of UINT32_MAX: a stick picks as its points all over, a line and a triangle as the first of theirs, a spline as
+    // the point of each control point. What is counted from is the buffers, not first.
     uint32_t        pick_points;
     uint32_t        pick_prims;
 

@@ -70,6 +70,7 @@ enum {
     UNIT_POINT_FLAGS,
     UNIT_POINT_VISIBLE,
     UNIT_POINT_PICK,
+    UNIT_POINT_SOURCE,
     UNIT_INSTANCES,
     UNIT_BLOCKS,
     UNIT_PRIM,                          // Three, of what the primitives of the kind are made of
@@ -89,6 +90,7 @@ static const struct {
     {"u_point_flags",       UNIT_POINT_FLAGS},
     {"u_point_visible",     UNIT_POINT_VISIBLE},
     {"u_point_pick",        UNIT_POINT_PICK},
+    {"u_point_source",      UNIT_POINT_SOURCE},
     {"u_instances",         UNIT_INSTANCES},
     {"u_blocks",            UNIT_BLOCKS},
     {"u_index",             UNIT_PRIM + 0},
@@ -159,6 +161,7 @@ enum {
     HAS_INDEX    = 64,
     HAS_STYLE    = 128,
     HAS_NORMAL   = 256,
+    HAS_SOURCE   = 512,
 };
 
 // ### CONTEXT ###
@@ -928,6 +931,7 @@ void md_gl_points_free(md_gl_points_t* points) {
     md_gl_buffer_free(&points->color);
     md_gl_buffer_free(&points->flags);
     md_gl_buffer_free(&points->pick);
+    md_gl_buffer_free(&points->source);
     md_gl_subset_free(&points->marked);
     *points = (md_gl_points_t){0};
 }
@@ -1672,7 +1676,8 @@ static gl_batch_t batch_uniforms(const md_gl_batch_t* batch) {
     const md_gl_points_t* p = &batch->points;
     gl_batch_t u = {
         .has = (p->velocity.id ? HAS_VELOCITY : 0) | (p->radius.id ? HAS_RADIUS : 0) | (p->color.id ? HAS_COLOR : 0) |
-               (p->flags.id ? HAS_FLAGS : 0) | (batch->subset ? HAS_VISIBLE : 0) | (p->pick.id ? HAS_PICK : 0),
+               (p->flags.id ? HAS_FLAGS : 0) | (batch->subset ? HAS_VISIBLE : 0) | (p->pick.id ? HAS_PICK : 0) |
+               (p->source.id ? HAS_SOURCE : 0),
         .prim_count  = batch->count,
         .block_count = (uint32_t)MD_DIV_UP(batch->count, BLOCK),
         .block_list  = -1,
@@ -1769,7 +1774,8 @@ static bool draw_find_blocks(draw_t* draw, bool marks, md_allocator_i* alloc) {
     const md_gl_batch_t*  batch  = draw->batch;
     const md_gl_subset_t* subset = batch->subset;
     const md_gl_subset_t* marked = marks && batch->points.marked.count ? &batch->points.marked : NULL;
-    if (!subset && !marked) return true;
+    // A subset and marks are of the sources, which a block does not know its span of
+    if ((!subset && !marked) || batch->points.source.id) return true;
 
     const bool spline = batch->kind == MD_GL_SPLINES;
     const md_gl_index_t* index = batch_index(batch);
@@ -2047,6 +2053,7 @@ static void draw_batch(const program_t programs[PROGRAM_COUNT], const draw_t* dr
     unit_bind(UNIT_POINT_FLAGS,    points->flags,    true);
     unit_bind(UNIT_POINT_VISIBLE,  batch->subset ? batch->subset->visible : (md_gl_buffer_t){0}, true);
     unit_bind(UNIT_POINT_PICK,     points->pick,     true);
+    unit_bind(UNIT_POINT_SOURCE,   points->source,   true);
     unit_bind(UNIT_PRIM + 0, prim[0], true);
     unit_bind(UNIT_PRIM + 1, prim[1], true);
     unit_bind(UNIT_PRIM + 2, prim[2], true);

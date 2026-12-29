@@ -1,8 +1,7 @@
-#include <md_gl_cartoon.h>
+#include <md_gl_cartoon_internal.h>
 
 #include <core/md_common.h>
 #include <core/md_allocator.h>
-#include <core/md_array.h>
 #include <core/md_geom.h>
 #include <core/md_str.h>
 #include <core/md_unitcell.h>
@@ -39,50 +38,71 @@
 
 // ### BUILDING ###
 
+// What is being built: the points which are added are of the lipid or nucleotide whose reference atom is ref, and pick as pick
+typedef struct {
+    md_gl_cartoon_t*   cartoon;
+    const md_system_t* sys;
+    md_temp_scope_t    temp;
+    int32_t            ref;
+    uint32_t           pick;
+} build_t;
+
 // The weighted sum of n atoms, or their mean without weights
-static uint32_t add_point(md_gl_cartoon_t* c, const int32_t* atoms, const float* weights, size_t n, int32_t ref, int32_t color_atom, float radius, md_gl_cartoon_kind_t kind) {
+static uint32_t add_point(build_t* b, const int32_t* atoms, const float* weights, size_t n, int32_t source, float radius, float split_radius) {
+    md_gl_cartoon_t* c = b->cartoon;
     md_array_push_array(c->point.atom, atoms, n, c->alloc);
     for (size_t i = 0; i < n; ++i) {
         const float weight = weights ? weights[i] : 1.0f / (float)n;
         md_array_push(c->point.weight, weight, c->alloc);
     }
     md_array_push(c->point.offset, (uint32_t)md_array_size(c->point.atom), c->alloc);
-    md_array_push(c->point.ref, ref, c->alloc);
-    md_array_push(c->point.color_atom, color_atom, c->alloc);
+    md_array_push(c->point.ref, b->ref, c->alloc);
+    md_array_push(c->point.source, (uint32_t)source, c->alloc);
+    md_array_push(c->point.pick, b->pick, c->alloc);
     md_array_push(c->point.radius, radius, c->alloc);
-    md_array_push(c->point.kind, (uint8_t)kind, c->alloc);
-    c->sphere_count += radius > 0.0f;
+    md_array_push(c->point.split_radius, split_radius, c->alloc);
     return c->point.count++;
 }
 
 // The mean of n atoms, which a tube or a slab goes through: without a sphere
-static uint32_t add_joint(md_gl_cartoon_t* c, const int32_t* atoms, size_t n, int32_t ref, int32_t color_atom, md_gl_cartoon_kind_t kind) {
-    return add_point(c, atoms, NULL, n, ref, color_atom, 0.0f, kind);
+static uint32_t add_joint(build_t* b, const int32_t* atoms, size_t n, int32_t source) {
+    return add_point(b, atoms, NULL, n, source, 0.0f, 0.0f);
 }
 
 static uint32_t atom_count(const md_gl_cartoon_t* c, uint32_t point) {
     return c->point.offset[point + 1] - c->point.offset[point];
 }
 
+// One where another point is
+static uint32_t add_joint_at(build_t* b, uint32_t point) {
+    const md_gl_cartoon_t* c = b->cartoon;
+    const uint32_t n = atom_count(c, point);
+    int32_t* atoms = md_temp_alloc_array(b->temp, int32_t, n);
+    md_memcpy(atoms, c->point.atom + c->point.offset[point], n * sizeof(int32_t));
+    return add_joint(b, atoms, n, (int32_t)c->point.source[point]);
+}
+
 // A control point of the current tube, which end_tube closes. flags: how its profile lies towards the point to (MD_GL_SPLINE_*)
-static void add_tube_point(md_gl_cartoon_t* c, uint32_t point, float radius, float flat, uint32_t to, uint32_t flags) {
+static void add_tube_point(md_gl_cartoon_tubes_t* tubes, uint32_t point, float radius, float flat, uint32_t to, uint32_t flags, md_allocator_i* alloc) {
     const md_gl_spline_point_t p = { .point = point, .from = point, .to = to != NONE ? to : point, .flags = flags };
-    md_array_push(c->tube.point, p, c->alloc);
-    md_array_push(c->tube.radius, radius, c->alloc);
-    md_array_push(c->tube.flat, flat, c->alloc);
+    md_array_push(tubes->point, p, alloc);
+    md_array_push(tubes->radius, radius, alloc);
+    md_array_push(tubes->flat, flat, alloc);
 }
 
-static void end_tube(md_gl_cartoon_t* c) {
-    md_array_push(c->tube.offset, (uint32_t)md_array_size(c->tube.point), c->alloc);
-    c->tube.count += 1;
+static void end_tube(md_gl_cartoon_tubes_t* tubes, md_allocator_i* alloc) {
+    md_array_push(tubes->offset, (uint32_t)md_array_size(tubes->point), alloc);
 }
 
-static void add_slab(md_gl_cartoon_t* c, const uint32_t* points, size_t n) {
+static void add_tail_point(build_t* b, uint32_t point, float radius, float flat, uint32_t side) {
+    add_tube_point(&b->cartoon->tails, point, radius, flat, side, side != NONE ? MD_GL_SPLINE_SIDE : 0, b->cartoon->alloc);
+}
+
+static void add_slab(build_t* b, const uint32_t* points, size_t n) {
     MD_ASSERT(2 <= n && n <= MD_RING_MAX_SIZE);
-    md_gl_polygon_t polygon = { .id = c->slab.count, .count = (uint32_t)n };
+    md_gl_polygon_t polygon = { .id = b->pick, .count = (uint32_t)n };
     md_memcpy(polygon.point, points, n * sizeof(uint32_t));
-    md_array_push(c->slab.polygon, polygon, c->alloc);
-    c->slab.count += 1;
+    md_array_push(b->cartoon->slabs, polygon, b->cartoon->alloc);
 }
 
 static bool is_bead(const md_system_t* sys, int32_t atom) {
@@ -118,11 +138,11 @@ static int32_t head_color_atom(const md_system_t* sys, const int32_t* atoms, siz
     return best;
 }
 
-// The sphere of a head, or of a part of one
-static uint32_t add_head(md_gl_cartoon_t* c, const md_system_t* sys, const int32_t* atoms, size_t n, int32_t ref, md_gl_cartoon_kind_t kind) {
-    const float heavy  = (float)n * (is_bead(sys, atoms[0]) ? HEAVY_ATOMS_PER_BEAD : 1.0f);
+// The sphere of a head (whole), of a part of one (split), or of one which does not split (both)
+static uint32_t add_head(build_t* b, const int32_t* atoms, size_t n, bool whole, bool split) {
+    const float heavy  = (float)n * (is_bead(b->sys, atoms[0]) ? HEAVY_ATOMS_PER_BEAD : 1.0f);
     const float radius = MD_CLAMP(HEAD_RADIUS_SCALE * cbrtf(heavy), HEAD_RADIUS_MIN, HEAD_RADIUS_MAX);
-    return add_point(c, atoms, NULL, n, ref, head_color_atom(sys, atoms, n), radius, kind);
+    return add_point(b, atoms, NULL, n, head_color_atom(b->sys, atoms, n), whole ? radius : 0.0f, split ? radius : 0.0f);
 }
 
 // The index of an atom in ascending ones, -1 for none
@@ -205,15 +225,14 @@ static bool is_sterol_dummy(const md_system_t* sys, int32_t atom) {
 }
 
 // Along a chain: a control point per bead, or per two atoms, which is on the axis of the zigzag, and the tip
-static void add_chain(md_gl_cartoon_t* c, const md_system_t* sys, const int32_t* spine, size_t n, int32_t ref, float radius, uint32_t side, md_gl_cartoon_kind_t kind) {
+static void add_chain(build_t* b, const int32_t* spine, size_t n, float radius, uint32_t side) {
     if (n == 0) return;
-    const uint32_t flags = side != NONE ? MD_GL_SPLINE_SIDE : 0;
-    const size_t   step  = is_bead(sys, spine[0]) ? 1 : 2;
+    const size_t step = is_bead(b->sys, spine[0]) ? 1 : 2;
     for (size_t i = 0; i + step <= n; i += step) {
-        add_tube_point(c, add_joint(c, spine + i, step, ref, spine[i], kind), radius, 0.0f, side, flags);
+        add_tail_point(b, add_joint(b, spine + i, step, spine[i]), radius, 0.0f, side);
     }
     if (step > 1) {
-        add_tube_point(c, add_joint(c, spine + n - 1, 1, ref, spine[n - 1], kind), radius, 0.0f, side, flags);
+        add_tail_point(b, add_joint(b, spine + n - 1, 1, spine[n - 1]), radius, 0.0f, side);
     }
 }
 
@@ -230,7 +249,9 @@ static void sort_by_key(int32_t* idx, size_t n, const float* key) {
 // once, from the reference of the system: along the first principal axis of their atoms, and as wide as the second. A section has a
 // share of the atoms on either side of the first, so that its middle is on that axis, and the middle of those on the one side is
 // across from it. False without the rings for this
-static bool add_sterol(md_gl_cartoon_t* c, const md_system_t* sys, uint32_t tail, uint32_t head, int32_t ref, const uint8_t* in_ring, md_temp_scope_t temp) {
+static bool add_sterol(build_t* b, uint32_t tail, uint32_t head, const uint8_t* in_ring) {
+    const md_system_t* sys = b->sys;
+    const md_temp_scope_t temp = b->temp;
     const md_system_state_t* state = &sys->reference;
     const int32_t* atoms = md_lipid_tail_atoms(&sys->lipid, tail);
     const int32_t* spine = md_lipid_tail_spine(&sys->lipid, tail);
@@ -281,49 +302,53 @@ static bool add_sterol(md_gl_cartoon_t* c, const md_system_t* sys, uint32_t tail
         for (size_t i = s * side_count[0] / sections; i < (s + 1) * side_count[0] / sections; ++i) group[size++] = ring[side[0][i]];
         const size_t one_side = size;
         for (size_t i = s * side_count[1] / sections; i < (s + 1) * side_count[1] / sections; ++i) group[size++] = ring[side[1][i]];
-        const uint32_t middle = add_joint(c, group, size,     ref, group[0], MD_GL_CARTOON_STEROL);
-        across                = add_joint(c, group, one_side, ref, group[0], MD_GL_CARTOON_STEROL);
-        if (s == 0) add_tube_point(c, head, STEROL_RADIUS, 0.0f, across, MD_GL_SPLINE_SIDE);
-        add_tube_point(c, middle, STEROL_RADIUS, STEROL_FLAT, across, MD_GL_SPLINE_SIDE);
+        const uint32_t middle = add_joint(b, group, size, group[0]);
+        across                = add_joint(b, group, one_side, group[0]);
+        if (s == 0) add_tail_point(b, add_joint_at(b, head), STEROL_RADIUS, 0.0f, across);
+        add_tail_point(b, middle, STEROL_RADIUS, STEROL_FLAT, across);
     }
 
     // The side chain: what of the spine is past the rings
     size_t beg = len;
     while (beg > 0 && !is_sterol_ring(sys, in_ring, spine[beg - 1]) && !is_sterol_dummy(sys, spine[beg - 1])) --beg;
-    add_chain(c, sys, spine + beg, len - beg, ref, TAIL_RADIUS, across, MD_GL_CARTOON_STEROL);
-    end_tube(c);
+    add_chain(b, spine + beg, len - beg, TAIL_RADIUS, across);
+    end_tube(&b->cartoon->tails, b->cartoon->alloc);
     return true;
 }
 
 // A lipid whose heads and tails are not known: a sphere for all of it
-static void add_unknown_lipid(md_gl_cartoon_t* c, const md_system_t* sys, size_t lipid, md_temp_scope_t temp) {
-    const int32_t* residues = md_lipid_residues(&sys->lipid, lipid);
+static void add_unknown_lipid(build_t* b, size_t lipid) {
+    const int32_t* residues = md_lipid_residues(&b->sys->lipid, lipid);
     md_array(int32_t) atoms = NULL;
-    for (size_t r = 0; r < md_lipid_residue_count(&sys->lipid, lipid); ++r) {
-        const md_urange_t range = md_system_residue_atom_range(sys, (size_t)residues[r]);
+    for (size_t r = 0; r < md_lipid_residue_count(&b->sys->lipid, lipid); ++r) {
+        const md_urange_t range = md_system_residue_atom_range(b->sys, (size_t)residues[r]);
         for (int32_t i = (int32_t)range.beg; i < (int32_t)range.end; ++i) {
-            if (!is_hydrogen(sys, i)) md_array_push(atoms, i, temp.arena);
+            if (!is_hydrogen(b->sys, i)) md_array_push(atoms, i, b->temp.arena);
         }
     }
-    if (atoms) add_head(c, sys, atoms, md_array_size(atoms), atoms[0], MD_GL_CARTOON_LIPID_HEAD);
+    if (!atoms) return;
+    b->ref  = atoms[0];
+    b->pick = NONE;
+    add_head(b, atoms, md_array_size(atoms), true, true);
 }
 
-static void add_lipid(md_gl_cartoon_t* c, const md_system_t* sys, size_t lipid, const uint8_t* in_ring, md_temp_scope_t temp) {
-    const md_lipid_data_t* L = &sys->lipid;
+static void add_lipid(build_t* b, size_t lipid, const uint8_t* in_ring) {
+    const md_lipid_data_t* L = &b->sys->lipid;
     const uint32_t tail_beg = L->tail_offset[lipid];
     const uint32_t tail_end = L->tail_offset[lipid + 1];
     const size_t   end_cap  = 2 * (size_t)(tail_end - tail_beg);
-    const int32_t  ref      = md_lipid_head_atoms(L, L->head_offset[lipid])[0];
+    b->ref = md_lipid_head_atoms(L, L->head_offset[lipid])[0];
 
     // The points the two ends of each tail are at: a head, or the backbone of one which splits
-    uint32_t* root    = md_temp_alloc_array(temp, uint32_t, end_cap);
-    uint32_t* ends    = md_temp_alloc_array(temp, uint32_t, end_cap);
-    int32_t*  anchors = md_temp_alloc_array(temp, int32_t, end_cap);
+    uint32_t* root    = md_temp_alloc_array(b->temp, uint32_t, end_cap);
+    uint32_t* ends    = md_temp_alloc_array(b->temp, uint32_t, end_cap);
+    int32_t*  anchors = md_temp_alloc_array(b->temp, int32_t, end_cap);
     for (size_t i = 0; i < end_cap; ++i) root[i] = NONE;
 
     for (uint32_t h = L->head_offset[lipid]; h < L->head_offset[lipid + 1]; ++h) {
         const int32_t* atoms = md_lipid_head_atoms(L, h);
         const size_t n = md_lipid_head_atom_count(L, h);
+        b->pick = h;
 
         size_t end_count = 0;
         for (uint32_t t = tail_beg; t < tail_end; ++t) {
@@ -336,29 +361,21 @@ static void add_lipid(md_gl_cartoon_t* c, const md_system_t* sys, size_t lipid, 
             }
         }
 
-        int32_t* label = md_temp_alloc_array(temp, int32_t, n);
+        int32_t* label = md_temp_alloc_array(b->temp, int32_t, n);
         int32_t  backbone_count = 0;
-        const int32_t part_count = split_head(label, &backbone_count, sys, atoms, n, anchors, end_count, temp);
-        if (part_count == 0) {
-            const uint32_t point = add_head(c, sys, atoms, n, ref, MD_GL_CARTOON_LIPID_HEAD);
-            for (size_t i = 0; i < end_count; ++i) root[ends[i]] = point;
-            continue;
-        }
+        const int32_t  part_count = split_head(label, &backbone_count, b->sys, atoms, n, anchors, end_count, b->temp);
+        const uint32_t point      = add_head(b, atoms, n, true, part_count == 0);
+        for (size_t i = 0; i < end_count; ++i) root[ends[i]] = point;
 
-        c->split_head_count += 1;
-        add_head(c, sys, atoms, n, ref, MD_GL_CARTOON_LIPID_SPLIT_HEAD);
-        int32_t* part = md_temp_alloc_array(temp, int32_t, n);
+        int32_t* part = md_temp_alloc_array(b->temp, int32_t, n);
         for (int32_t p = 0; p < part_count; ++p) {
             size_t size = 0;
             for (size_t i = 0; i < n; ++i) {
                 if (label[i] == p) part[size++] = atoms[i];
             }
-            add_head(c, sys, part, size, ref, p < backbone_count ? MD_GL_CARTOON_LIPID_BACKBONE : MD_GL_CARTOON_LIPID_HEAD_GROUP);
-            if (p >= backbone_count) continue;
-            // The tails start here whether the head is shown as one or as two: at a point without a sphere, which is always shown
-            const uint32_t point = add_joint(c, part, size, ref, head_color_atom(sys, part, size), MD_GL_CARTOON_LIPID_TAIL);
-            for (size_t i = 0; i < end_count; ++i) {
-                if (find_atom(part, size, anchors[i]) >= 0) root[ends[i]] = point;
+            const uint32_t part_point = add_head(b, part, size, false, true);
+            for (size_t i = 0; i < end_count && p < backbone_count; ++i) {
+                if (find_atom(part, size, anchors[i]) >= 0) root[ends[i]] = part_point;
             }
         }
     }
@@ -369,25 +386,25 @@ static void add_lipid(md_gl_cartoon_t* c, const md_system_t* sys, size_t lipid, 
         const uint32_t beg   = root[2 * (t - tail_beg)];
         const uint32_t end   = root[2 * (t - tail_beg) + 1];
         const bool     rings = L->tail.kind[t] == MD_LIPID_TAIL_SKELETON;
+        b->pick = t;
         if (len == 0 || beg == NONE) continue;
-        if (rings && add_sterol(c, sys, t, beg, ref, in_ring, temp)) continue;
+        if (rings && add_sterol(b, t, beg, in_ring)) continue;
 
-        const md_gl_cartoon_kind_t kind = rings ? MD_GL_CARTOON_STEROL : MD_GL_CARTOON_LIPID_TAIL;
-        const float radius = rings ? STEROL_ROUND_RADIUS : TAIL_RADIUS;
         // From the center of the head over its atom the tail hangs off, unless that is all of it, and for a spanning chain into the
         // other head the same way
-        add_tube_point(c, beg, radius, 0.0f, NONE, 0);
-        if (atom_count(c, beg) > 1) {
-            add_tube_point(c, add_joint(c, &L->tail.anchor_beg[t], 1, ref, spine[0], kind), radius, 0.0f, NONE, 0);
+        const float radius = rings ? STEROL_ROUND_RADIUS : TAIL_RADIUS;
+        add_tail_point(b, add_joint_at(b, beg), radius, 0.0f, NONE);
+        if (atom_count(b->cartoon, beg) > 1) {
+            add_tail_point(b, add_joint(b, &L->tail.anchor_beg[t], 1, spine[0]), radius, 0.0f, NONE);
         }
-        add_chain(c, sys, spine, len, ref, radius, NONE, kind);
+        add_chain(b, spine, len, radius, NONE);
         if (end != NONE) {
-            if (atom_count(c, end) > 1) {
-                add_tube_point(c, add_joint(c, &L->tail.anchor_end[t], 1, ref, spine[len - 1], kind), radius, 0.0f, NONE, 0);
+            if (atom_count(b->cartoon, end) > 1) {
+                add_tail_point(b, add_joint(b, &L->tail.anchor_end[t], 1, spine[len - 1]), radius, 0.0f, NONE);
             }
-            add_tube_point(c, end, radius, 0.0f, NONE, 0);
+            add_tail_point(b, add_joint_at(b, end), radius, 0.0f, NONE);
         }
-        end_tube(c);
+        end_tube(&b->cartoon->tails, b->cartoon->alloc);
     }
 }
 
@@ -399,10 +416,11 @@ static void add_lipids(md_gl_cartoon_t* c, const md_system_t* sys) {
         const int32_t* atoms = md_ring_atoms(&sys->ring, r);
         for (size_t i = 0; i < md_ring_size(&sys->ring, r); ++i) in_ring[atoms[i]] = 1;
     }
+    build_t b = { .cartoon = c, .sys = sys, .temp = temp };
     const md_temp_mark_t mark = md_temp_mark(temp);
     for (size_t i = 0; i < sys->lipid.count; ++i) {
-        if (sys->lipid.head_offset[i] < sys->lipid.head_offset[i + 1]) add_lipid(c, sys, i, in_ring, temp);
-        else add_unknown_lipid(c, sys, i, temp);
+        if (sys->lipid.head_offset[i] < sys->lipid.head_offset[i + 1]) add_lipid(&b, i, in_ring);
+        else add_unknown_lipid(&b, i);
         md_temp_reset(temp, mark);
     }
     md_temp_end(temp);
@@ -509,7 +527,8 @@ static char base_of_name(md_str_t name) {
 }
 
 // The rings of a coarse grained base. Returns the point of its N next to the sugar, NONE for a base which is not known: it is not drawn
-static uint32_t add_coarse_grained_base(md_gl_cartoon_t* c, const md_system_t* sys, int32_t res, int32_t ref) {
+static uint32_t add_coarse_grained_base(build_t* b, int32_t res) {
+    const md_system_t* sys = b->sys;
     if (res < 0) return NONE;
     const char base = base_of_name(md_system_residue_name(sys, (size_t)res));
     const md_urange_t range = md_system_residue_atom_range(sys, (size_t)res);
@@ -534,31 +553,33 @@ static uint32_t add_coarse_grained_base(md_gl_cartoon_t* c, const md_system_t* s
 
     uint32_t p[NUCLEOBASE_MAX_CORNERS];
     for (uint32_t k = 0; k < ideal->corner_count; ++k) {
-        p[k] = add_point(c, real, ideal->weight[k], ideal->real_count, ref, real[0], 0.0f, MD_GL_CARTOON_NUCLEIC_BASE);
+        p[k] = add_point(b, real, ideal->weight[k], ideal->real_count, real[0], 0.0f, 0.0f);
     }
-    add_slab(c, p, 6);
+    add_slab(b, p, 6);
     if (ideal->corner_count < NUCLEOBASE_MAX_CORNERS) return p[0];
-    add_slab(c, (uint32_t[]){ p[3], p[4], p[6], p[7], p[8] }, 5);
+    add_slab(b, (uint32_t[]){ p[3], p[4], p[6], p[7], p[8] }, 5);
     return p[8];
 }
 
 // The point of an atom of the nucleotide, whose points are from first on. What goes through the same atom shares it
-static uint32_t atom_point(md_gl_cartoon_t* c, uint32_t first, int32_t atom, int32_t ref, md_gl_cartoon_kind_t kind) {
+static uint32_t atom_point(build_t* b, uint32_t first, int32_t atom) {
+    const md_gl_cartoon_t* c = b->cartoon;
     for (uint32_t i = first; i < c->point.count; ++i) {
         if (atom_count(c, i) == 1 && c->point.atom[c->point.offset[i]] == atom) return i;
     }
-    return add_joint(c, &atom, 1, ref, atom, kind);
+    return add_joint(b, &atom, 1, atom);
 }
 
-static void add_nucleotide(md_gl_cartoon_t* c, const md_system_t* sys, const md_nucleic_acid_atoms_t* atoms, int32_t res, bool coarse_grained, const atom_rings_t* of) {
-    const uint32_t first = c->point.count;
-    const int32_t  ref   = atoms->c4;
-    const uint32_t c4    = atom_point(c, first, atoms->c4, ref, MD_GL_CARTOON_NUCLEIC_BACKBONE);
+static void add_nucleotide(build_t* b, const md_nucleic_acid_atoms_t* atoms, int32_t res, bool coarse_grained, const atom_rings_t* of) {
+    const md_system_t* sys = b->sys;
+    b->ref = atoms->c4;
+    const uint32_t first = b->cartoon->point.count;
+    const uint32_t c4    = atom_point(b, first, atoms->c4);
     uint32_t stick[2] = { NONE, NONE };     // From the sugar, or the band without one, to the base
 
     if (coarse_grained) {
         stick[0] = c4;
-        stick[1] = add_coarse_grained_base(c, sys, res, ref);
+        stick[1] = add_coarse_grained_base(b, res);
     } else {
         const nucleotide_rings_t rings = nucleotide_rings(sys, of, atoms->c1);
         for (size_t r = 0; r < rings.count; ++r) {
@@ -570,20 +591,19 @@ static void add_nucleotide(md_gl_cartoon_t* c, const md_system_t* sys, const md_
             size_t start = 0;
             while (start < n && !(sugar ? ring[start] == atoms->c1 : md_atom_atomic_number(&sys->atom, (size_t)ring[start]) == MD_Z_C)) ++start;
             uint32_t corners[MD_RING_MAX_SIZE];
-            for (size_t i = 0; i < n; ++i) {
-                corners[i] = atom_point(c, first, ring[(start + i) % n], ref, sugar ? MD_GL_CARTOON_NUCLEIC_SUGAR : MD_GL_CARTOON_NUCLEIC_BASE);
-            }
-            add_slab(c, corners, n);
+            for (size_t i = 0; i < n; ++i) corners[i] = atom_point(b, first, ring[(start + i) % n]);
+            add_slab(b, corners, n);
             if (sugar) stick[0] = corners[0];
         }
-        if (rings.base_atom >= 0) stick[1] = atom_point(c, first, rings.base_atom, ref, MD_GL_CARTOON_NUCLEIC_BASE);
+        if (rings.base_atom >= 0) stick[1] = atom_point(b, first, rings.base_atom);
     }
-    if (stick[0] != NONE && stick[1] != NONE) add_slab(c, stick, 2);
+    if (stick[0] != NONE && stick[1] != NONE) add_slab(b, stick, 2);
 
     // The band faces the base, or without one the sugar. It passes through the C4', which the sugar hangs off
     uint32_t face = stick[1];
-    if (face == NONE && atoms->c1 >= 0) face = atom_point(c, first, atoms->c1, ref, MD_GL_CARTOON_NUCLEIC_SUGAR);
-    add_tube_point(c, c4, BAND_RADIUS, BAND_FLAT, face, MD_GL_SPLINE_THROUGH | (face != NONE ? MD_GL_SPLINE_FACE : 0));
+    if (face == NONE && atoms->c1 >= 0) face = atom_point(b, first, atoms->c1);
+    const uint32_t flags = MD_GL_SPLINE_THROUGH | (face != NONE ? MD_GL_SPLINE_FACE : 0);
+    add_tube_point(&b->cartoon->bands, c4, BAND_RADIUS, BAND_FLAT, face, flags, b->cartoon->alloc);
 }
 
 static void add_nucleic_acids(md_gl_cartoon_t* c, const md_system_t* sys) {
@@ -591,17 +611,19 @@ static void add_nucleic_acids(md_gl_cartoon_t* c, const md_system_t* sys) {
     if (backbone->range.count == 0) return;
     md_temp_scope_t temp = md_temp_begin_avoid(c->alloc);
     const atom_rings_t of = atom_rings(sys, temp);
+    build_t b = { .cartoon = c, .sys = sys, .temp = temp };
     for (size_t r = 0; r < backbone->range.count; ++r) {
         const bool coarse_grained = md_nucleic_backbone_range_is_coarse_grained(backbone, r);
         bool open = false;
         for (uint32_t s = backbone->range.offset[r]; s < backbone->range.offset[r + 1]; ++s) {
             // A band ends where a C4' is missing
             const bool on_band = backbone->segment.atoms[s].c4 >= 0;
-            if (on_band) add_nucleotide(c, sys, &backbone->segment.atoms[s], backbone->segment.res_idx[s], coarse_grained, &of);
-            if (open && !on_band) end_tube(c);
+            b.pick = s;
+            if (on_band) add_nucleotide(&b, &backbone->segment.atoms[s], backbone->segment.res_idx[s], coarse_grained, &of);
+            if (open && !on_band) end_tube(&c->bands, c->alloc);
             open = on_band;
         }
-        if (open) end_tube(c);
+        if (open) end_tube(&c->bands, c->alloc);
     }
     md_temp_end(temp);
 }
@@ -614,129 +636,58 @@ void md_gl_cartoon_init(md_gl_cartoon_t* cartoon, const md_system_t* sys, md_all
     MD_ASSERT(alloc);
     *cartoon = (md_gl_cartoon_t){ .alloc = alloc };
     md_array_push(cartoon->point.offset, 0, alloc);
-    md_array_push(cartoon->tube.offset, 0, alloc);
+    md_array_push(cartoon->tails.offset, 0, alloc);
+    md_array_push(cartoon->bands.offset, 0, alloc);
     add_lipids(cartoon, sys);
     add_nucleic_acids(cartoon, sys);
 }
 
+static void tubes_free(md_gl_cartoon_tubes_t* tubes, md_allocator_i* alloc) {
+    md_array_free(tubes->offset, alloc);
+    md_array_free(tubes->point, alloc);
+    md_array_free(tubes->radius, alloc);
+    md_array_free(tubes->flat, alloc);
+}
+
 void md_gl_cartoon_free(md_gl_cartoon_t* cartoon) {
     MD_ASSERT(cartoon);
-    md_gl_points_free(&cartoon->points);
-    md_gl_spline_free(&cartoon->tubes);
-    md_gl_index_free(&cartoon->slabs);
     md_allocator_i* alloc = cartoon->alloc;
     md_array_free(cartoon->point.offset, alloc);
     md_array_free(cartoon->point.atom, alloc);
     md_array_free(cartoon->point.weight, alloc);
     md_array_free(cartoon->point.ref, alloc);
-    md_array_free(cartoon->point.color_atom, alloc);
+    md_array_free(cartoon->point.source, alloc);
+    md_array_free(cartoon->point.pick, alloc);
     md_array_free(cartoon->point.radius, alloc);
-    md_array_free(cartoon->point.kind, alloc);
-    md_array_free(cartoon->tube.offset, alloc);
-    md_array_free(cartoon->tube.point, alloc);
-    md_array_free(cartoon->tube.radius, alloc);
-    md_array_free(cartoon->tube.flat, alloc);
-    md_array_free(cartoon->slab.polygon, alloc);
+    md_array_free(cartoon->point.split_radius, alloc);
+    tubes_free(&cartoon->tails, alloc);
+    tubes_free(&cartoon->bands, alloc);
+    md_array_free(cartoon->slabs, alloc);
     *cartoon = (md_gl_cartoon_t){0};
 }
 
-size_t md_gl_cartoon_points(md_float3_t* out, size_t cap, const md_gl_cartoon_t* cartoon, const md_float3_t* xyz, const md_unitcell_t* cell) {
+void md_gl_cartoon_place(md_float3_t* out, const md_gl_cartoon_t* cartoon, const md_float3_t* xyz, const md_unitcell_t* cell) {
     MD_ASSERT(cartoon);
-    const size_t count = MD_MIN((size_t)cartoon->point.count, cap);
-    if (count == 0) return 0;
+    const uint32_t  count  = cartoon->point.count;
+    const uint32_t* offset = cartoon->point.offset;
+    if (count == 0) return;
     MD_ASSERT(out);
     MD_ASSERT(xyz);
-    md_temp_scope_t temp = md_temp_begin();
-    const uint32_t* offset = cartoon->point.offset;
 
     // The atoms from the reference of their point, in the image nearest to it
+    md_temp_scope_t temp = md_temp_begin();
     md_float3_t* d = md_temp_alloc_array(temp, md_float3_t, offset[count]);
-    for (size_t i = 0; i < count; ++i) {
+    for (uint32_t i = 0; i < count; ++i) {
         for (uint32_t j = offset[i]; j < offset[i + 1]; ++j) {
             d[j] = md_float3_sub(xyz[cartoon->point.atom[j]], xyz[cartoon->point.ref[i]]);
         }
     }
     md_geom_min_image(d->elem, 0, offset[count], cell);
-    for (size_t i = 0; i < count; ++i) {
+    for (uint32_t i = 0; i < count; ++i) {
         out[i] = xyz[cartoon->point.ref[i]];
         for (uint32_t j = offset[i]; j < offset[i + 1]; ++j) {
             out[i] = md_float3_add(out[i], md_float3_mul1(d[j], cartoon->point.weight[j]));
         }
     }
     md_temp_end(temp);
-    return count;
-}
-
-void md_gl_cartoon_set_xyz(md_gl_cartoon_t* cartoon, const md_float3_t* xyz, const md_unitcell_t* cell, const float pbc_ext[3]) {
-    MD_ASSERT(cartoon);
-    if (cartoon->point.count == 0) return;
-    if (cartoon->points.radius.count == 0) {
-        md_gl_points_set_radius(&cartoon->points, cartoon->point.radius, cartoon->point.count);
-        md_gl_spline_init(&cartoon->tubes, cartoon->tube.count, cartoon->tube.offset, cartoon->tube.point, cartoon->alloc);
-        md_gl_spline_set_tube(&cartoon->tubes, cartoon->tube.radius, cartoon->tube.flat);
-        md_gl_index_set_polygons(&cartoon->slabs, cartoon->slab.polygon, cartoon->slab.count, cartoon->alloc);
-    }
-    md_temp_scope_t temp = md_temp_begin_avoid(cartoon->alloc);
-    md_float3_t* points = md_temp_alloc_array(temp, md_float3_t, cartoon->point.count);
-    md_gl_cartoon_points(points, cartoon->point.count, cartoon, xyz, cell);
-    md_gl_points_set_xyz(&cartoon->points, points, cartoon->point.count, pbc_ext);
-    md_gl_spline_touch(&cartoon->tubes, points);
-    md_temp_end(temp);
-}
-
-void md_gl_cartoon_set_flags(md_gl_cartoon_t* cartoon, const uint8_t* atom_flags) {
-    MD_ASSERT(cartoon);
-    if (cartoon->point.count == 0) return;
-    MD_ASSERT(atom_flags);
-    md_temp_scope_t temp = md_temp_begin_avoid(cartoon->alloc);
-    uint8_t* flags = md_temp_alloc_zero(temp, cartoon->point.count);
-    for (uint32_t i = 0; i < cartoon->point.count; ++i) {
-        for (uint32_t j = cartoon->point.offset[i]; j < cartoon->point.offset[i + 1]; ++j) {
-            flags[i] |= atom_flags[cartoon->point.atom[j]];
-        }
-    }
-    md_gl_points_set_flags(&cartoon->points, flags, cartoon->point.count, cartoon->alloc);
-    md_temp_end(temp);
-}
-
-bool md_gl_cartoon_colors(md_gl_buffer_t* color, const md_gl_cartoon_t* cartoon, const uint32_t* atom_colors, bool split_heads) {
-    MD_ASSERT(color);
-    MD_ASSERT(cartoon);
-    if (cartoon->point.count == 0) return false;
-    MD_ASSERT(atom_colors);
-    const uint32_t alpha = 0xFF000000U;
-    md_temp_scope_t temp = md_temp_begin();
-    uint32_t* colors = md_temp_alloc_array(temp, uint32_t, cartoon->point.count);
-    bool any = false;
-    for (uint32_t i = 0; i < cartoon->point.count; ++i) {
-        const uint8_t kind = cartoon->point.kind[i];
-        const bool part = kind == MD_GL_CARTOON_LIPID_HEAD_GROUP || kind == MD_GL_CARTOON_LIPID_BACKBONE;
-        bool shown = false;
-        if (split_heads ? kind != MD_GL_CARTOON_LIPID_SPLIT_HEAD : !part) {
-            for (uint32_t j = cartoon->point.offset[i]; j < cartoon->point.offset[i + 1]; ++j) {
-                shown |= (atom_colors[cartoon->point.atom[j]] & alpha) != 0;
-            }
-        }
-        // One not shown keeps its color: a tube blends towards it
-        colors[i] = (atom_colors[cartoon->point.color_atom[i]] & ~alpha) | (shown ? alpha : 0);
-        any |= shown;
-    }
-    md_gl_buffer_set(color, MD_GL_RGBA8, cartoon->point.count, colors);
-    md_temp_end(temp);
-    return any;
-}
-
-uint32_t md_gl_cartoon_pick_count(const md_gl_cartoon_t* cartoon) {
-    MD_ASSERT(cartoon);
-    return cartoon->point.count + cartoon->tube.offset[cartoon->tube.count] + cartoon->slab.count;
-}
-
-uint32_t md_gl_cartoon_pick_point(const md_gl_cartoon_t* cartoon, uint32_t idx) {
-    MD_ASSERT(cartoon);
-    const uint32_t tube_points = cartoon->tube.offset[cartoon->tube.count];
-    if (idx < cartoon->point.count) return idx;
-    idx -= cartoon->point.count;
-    if (idx < tube_points) return cartoon->tube.point[idx].point;
-    idx -= tube_points;
-    return idx < cartoon->slab.count ? cartoon->slab.polygon[idx].point[0] : NONE;
 }

@@ -7,8 +7,9 @@
 
 // Molecules, as batches of primitives: the high tier of md_gl.h. It draws nothing itself.
 //
-//   A MOLECULE         What there is to draw of a system, in buffers: its atoms, bonds, aromatic rings, backbone and the gaps
-//                      of its chains. Owned by the caller, made of the system once and moved with every frame.
+//   A MOLECULE         What there is to draw of a system, in buffers: its atoms, bonds, aromatic rings, backbone, lipids and
+//                      nucleic acids, and the gaps of its chains. Owned by the caller, made of the system once and moved with
+//                      every frame.
 //   A REPRESENTATION   How it is shown: a type, its scales and options, the colors of the atoms, and where (in copies, a
 //                      part of it). A plain struct, made anew for every frame and free to throw away.
 //
@@ -16,7 +17,7 @@
 //
 //   md_gl_mol_t mol;
 //   md_gl_mol_init(&mol, &sys, alloc);
-//   md_gl_mol_set_xyz(&mol, state.xyz, NULL);
+//   md_gl_mol_set_xyz(&mol, state.xyz, &state.unitcell, true);
 //
 //   md_gl_rep_t rep = { .type = MD_GL_REP_LICORICE, .stick = 1.0f, .bond_orders = true, .color = color };
 //   const size_t cap = md_gl_mol_batch_count(&mol, &rep);
@@ -25,12 +26,12 @@
 //   md_gl_draw(&(md_gl_frame_t){ .camera = { .view = view, .proj = proj }, .batches = batches, .batch_count = count });
 
 #include <md_gl.h>
-#include <md_gl_cartoon.h>
 
 #include <md_backbone.h>
 #include <md_bond.h>
 
 struct md_system_t;
+struct md_unitcell_t;
 struct md_chem_delta_t;
 
 #ifdef __cplusplus
@@ -64,14 +65,16 @@ typedef struct md_gl_mol_t {
     md_gl_spline_t backbone;        // A control point per protein backbone segment
     md_gl_bonds_t  trace_gaps;      // The gaps of the chains: between the ends of the backbone
     md_gl_bonds_t  link_gaps;       // and between the atoms a bond would join
+    struct md_gl_mol_cartoon_t* cartoon;    // Of its lipids and nucleic acids. NULL: it has none
 } md_gl_mol_t;
 
-// Of a system: the atoms where it has them (its reference), their radii, its bonds and its chains
+// Of a system: the atoms where it has them (its reference), their radii, its bonds, its chains, its lipids and nucleic acids
 void md_gl_mol_init(md_gl_mol_t* mol, const struct md_system_t* sys, struct md_allocator_i* alloc);
 void md_gl_mol_free(md_gl_mol_t* mol);
 
-// The atoms moved, [the number of atoms], with velocities as of md_gl_points_set_xyz
-void md_gl_mol_set_xyz(md_gl_mol_t* mol, const md_float3_t* xyz, const float pbc_ext[3]);
+// The atoms are at xyz, [the number of atoms], in a cell (NULL: not periodic). They moved there from where they were, which their
+// velocities are from, or are at rest
+void md_gl_mol_set_xyz(md_gl_mol_t* mol, const md_float3_t* xyz, const struct md_unitcell_t* cell, bool moved);
 
 // The bonds of the system changed. In a frame which has others than the system: delta, those broken and formed, and chem, the
 // chemistry of the region they reach (md_chem_perceive_delta). Either may be NULL: without chem the bonds formed are plain.
@@ -138,17 +141,11 @@ typedef struct md_gl_rep_t {
     float ball;                     // SPACE_FILL: of the radii. BALL_AND_STICK: of 0.2 of them
     float stick;                    // LICORICE, BALL_AND_STICK, BONDS: of 0.2 Å
     float width, thickness;         // RIBBONS
-    float coil, sheet, helix;       // CARTOON
-
-    // CARTOON: the lipids and nucleic acids, which go along with the backbone of the proteins
-    struct {
-        md_gl_cartoon_t*      shapes;   // Placed where the atoms are. NULL: only the proteins
-        md_gl_buffer_t        color;    // md_gl_cartoon_colors
-        const md_gl_subset_t* subset;   // As that of the atoms, of its points (md_gl_subset_set_mapped from its point.ref)
-        float scale;                    // All of it
-        float band;                     // and the thickness of the bands of nucleic acids: of 0.5 Å
-        float rim;                      // and the radius of the rims of their rings: of 0.2 Å
-    } cartoon;
+    float coil, sheet, helix;       // CARTOON, of the proteins
+    float lipid;                    // of the lipids: spheres for their heads and tubes for their tails
+    float nucleic, band, rim;       // of the nucleic acids: all of it, and on top of that how thick their bands are and the rims of
+                                    // their rings
+    bool  split_heads;              // The head of a lipid as two spheres, on either side of its phosphate
 
     // LICORICE, BALL_AND_STICK, BONDS
     md_gl_coloring_t coloring;
@@ -175,7 +172,8 @@ typedef struct md_gl_rep_t {
         uint32_t segment;           // Of the protein backbone
         uint32_t gap;               // The residue before it
         uint32_t extra_bond;        // Of bonds
-        uint32_t cartoon;           // md_gl_cartoon_pick_point
+        uint32_t head, tail;        // Of the lipids (md_system_t lipid)
+        uint32_t nucleotide;        // Of the segments of the nucleic backbone
     } pick;
 } md_gl_rep_t;
 

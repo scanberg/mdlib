@@ -7,6 +7,7 @@ uniform samplerBuffer  u_point_color;       // RGBA8,  HAS_COLOR
 uniform usamplerBuffer u_point_flags;       // R8UI,   HAS_FLAGS
 uniform usamplerBuffer u_point_visible;     // R32UI,  HAS_VISIBLE: a bit per point, those of a subset
 uniform usamplerBuffer u_point_pick;        // R32UI,  HAS_PICK
+uniform usamplerBuffer u_point_source;      // R32UI,  HAS_SOURCE: the point it has its color, flags and place in the subset from
 
 vec3  point_xyz     (uint i) { return texelFetch(u_point_xyz, int(i)).xyz; }
 vec3  point_velocity(uint i) { return (u_has & HAS_VELOCITY) != 0u ? texelFetch(u_point_velocity, int(i)).xyz : vec3(0.0); }
@@ -22,6 +23,7 @@ uint point_pick(uint i) {
 
 // Whether point i is shown: of the subset, not transparent and, in the marks, marked. A primitive is shown when all its points are.
 bool point_shown(uint i, out vec4 color, out uint flags) {
+    if ((u_has & HAS_SOURCE) != 0u) i = texelFetch(u_point_source, int(i)).x;
     flags = point_flags(i);
     color = point_color(i);
     if ((u_has & HAS_VISIBLE) != 0u && ((texelFetch(u_point_visible, int(i >> 5u)).x >> (i & 31u)) & 1u) == 0u) return false;

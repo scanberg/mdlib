@@ -6,7 +6,7 @@ A Martini base is a rigid body of three to six beads in the plane of its rings, 
 where it is. The cartoon draws it with the rings of an ideal base, placed where its beads are. Each ring atom is in the
 plane of the beads, and so a fixed affine combination of three of them (weights that sum to 1): the one which gives the
 ring atom from the beads of the ideal base mapped as the force field maps it. A rigid motion of the beads moves the rings
-with them, and the combination is a point of the cartoon (md_gl_cartoon_points), evaluated in every frame.
+with them, and the combination is a point of the cartoon (md_gl_cartoon_place), evaluated in every frame.
 The weights are those of the real beads, the least squares ones where there are more than three (the four of a purine of
 Martini 2, whose quadrangle of beads is not quite rigid): virtual sites follow from them, and a trajectory may lack them.
 

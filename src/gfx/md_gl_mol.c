@@ -1,4 +1,5 @@
 #include <md_gl_mol.h>
+#include <md_gl_cartoon_internal.h>
 
 #include <core/md_common.h>
 #include <core/md_log.h>
@@ -6,6 +7,7 @@
 #include <core/md_arena_allocator.h>
 #include <core/md_array.h>
 #include <core/md_bitset.h>
+#include <core/md_unitcell.h>
 #include <core/md_vec_math.h>
 
 #include <md_system.h>
@@ -44,6 +46,10 @@ MD_STATIC_ASSERT(KIND_COUNT <= MD_GL_MAX_STICK_STYLES, "A style per kind");
 // The radius of a stick and of a ball at a scale of 1 (Ångström, and of the radius of the atom)
 #define STICK_RADIUS 0.2f
 #define BALL_SCALE   0.2f
+
+// The rim of the rings of nucleic acids, and how thick the plate within it is relative to it
+#define RIM_RADIUS   0.2f
+#define RIM_PLATE    0.6f
 
 // How far the sticks of a multiple bond reach (md_gl_sticks_t spread): within the stick, so that their ends stay within the joints
 // of a licorice, or further, as balls are larger
@@ -563,6 +569,76 @@ void md_gl_mol_set_chains(md_gl_mol_t* mol, const struct md_system_t* sys) {
     set_gaps(mol, sys);
 }
 
+// ### LIPIDS AND NUCLEIC ACIDS ###
+//
+// Their points are derived from the atoms, whose colors, flags and subsets they have. They are placed when they are first shown
+// where the atoms are, as that takes time and most representations do not show them.
+
+typedef struct md_gl_mol_cartoon_t {
+    md_gl_cartoon_t parts;
+    md_gl_points_t  points;
+    md_gl_buffer_t  split_radius;
+    md_gl_spline_t  tails;
+    md_gl_spline_t  bands;
+    md_gl_index_t   slabs;
+
+    // Where the atoms are
+    md_float3_t*    xyz;
+    size_t          atom_count;
+    md_unitcell_t   cell;
+    bool            moved;
+    bool            placed;
+} md_gl_mol_cartoon_t;
+
+static void tubes_set(md_gl_spline_t* spline, const md_gl_cartoon_tubes_t* tubes, md_allocator_i* alloc) {
+    md_gl_spline_init(spline, (uint32_t)md_array_size(tubes->offset) - 1, tubes->offset, tubes->point, alloc);
+    md_gl_spline_set_tube(spline, tubes->radius, tubes->flat);
+}
+
+static void set_cartoon(md_gl_mol_t* mol, const md_system_t* sys) {
+    md_gl_cartoon_t parts;
+    md_gl_cartoon_init(&parts, sys, mol->alloc);
+    if (parts.point.count == 0) {
+        md_gl_cartoon_free(&parts);
+        return;
+    }
+    md_gl_mol_cartoon_t* c = md_alloc(mol->alloc, sizeof(md_gl_mol_cartoon_t));
+    *c = (md_gl_mol_cartoon_t){ .parts = parts, .atom_count = sys->atom.count, .xyz = md_alloc(mol->alloc, sys->atom.count * sizeof(md_float3_t)) };
+    md_gl_points_set_radius(&c->points, parts.point.radius, parts.point.count);
+    md_gl_buffer_set(&c->split_radius,  MD_GL_F32, parts.point.count, parts.point.split_radius);
+    md_gl_buffer_set(&c->points.source, MD_GL_U32, parts.point.count, parts.point.source);
+    md_gl_buffer_set(&c->points.pick,   MD_GL_U32, parts.point.count, parts.point.pick);
+    tubes_set(&c->tails, &parts.tails, mol->alloc);
+    tubes_set(&c->bands, &parts.bands, mol->alloc);
+    md_gl_index_set_polygons(&c->slabs, parts.slabs, md_array_size(parts.slabs), mol->alloc);
+    mol->cartoon = c;
+}
+
+static void cartoon_free(md_gl_mol_cartoon_t* c, md_allocator_i* alloc) {
+    md_gl_cartoon_free(&c->parts);
+    md_gl_points_free(&c->points);
+    md_gl_buffer_free(&c->split_radius);
+    md_gl_spline_free(&c->tails);
+    md_gl_spline_free(&c->bands);
+    md_gl_index_free(&c->slabs);
+    md_free(alloc, c->xyz, c->atom_count * sizeof(md_float3_t));
+    md_free(alloc, c, sizeof(md_gl_mol_cartoon_t));
+}
+
+static void cartoon_place(md_gl_mol_cartoon_t* c) {
+    if (c->placed) return;
+    float pbc_ext[3];
+    md_unitcell_diag_extract_float(pbc_ext, &c->cell);
+    md_temp_scope_t temp = md_temp_begin();
+    md_float3_t* xyz = md_temp_alloc_array(temp, md_float3_t, c->parts.point.count);
+    md_gl_cartoon_place(xyz, &c->parts, c->xyz, &c->cell);
+    md_gl_points_set_xyz(&c->points, xyz, c->parts.point.count, c->moved ? pbc_ext : NULL);
+    md_gl_spline_touch(&c->tails, xyz);
+    md_gl_spline_touch(&c->bands, xyz);
+    md_temp_end(temp);
+    c->placed = true;
+}
+
 // ### MOLECULE ###
 
 void md_gl_mol_init(md_gl_mol_t* mol, const struct md_system_t* sys, struct md_allocator_i* alloc) {
@@ -580,10 +656,11 @@ void md_gl_mol_init(md_gl_mol_t* mol, const struct md_system_t* sys, struct md_a
 
     md_gl_mol_set_bonds(mol, sys, NULL, NULL);
     md_gl_mol_set_chains(mol, sys);
+    set_cartoon(mol, sys);
 
     mol->atoms.count = (uint32_t)count;
     if (md_system_state_has_coords(&sys->reference) && sys->reference.num_atoms >= count) {
-        md_gl_mol_set_xyz(mol, sys->reference.xyz, NULL);
+        md_gl_mol_set_xyz(mol, sys->reference.xyz, &sys->reference.unitcell, false);
     }
 }
 
@@ -594,13 +671,24 @@ void md_gl_mol_free(md_gl_mol_t* mol) {
     md_gl_bonds_free(&mol->link_gaps);
     md_gl_spline_free(&mol->backbone);
     md_gl_points_free(&mol->atoms);
+    if (mol->cartoon) cartoon_free(mol->cartoon, mol->alloc);
     *mol = (md_gl_mol_t){0};
 }
 
-void md_gl_mol_set_xyz(md_gl_mol_t* mol, const md_float3_t* xyz, const float pbc_ext[3]) {
+void md_gl_mol_set_xyz(md_gl_mol_t* mol, const md_float3_t* xyz, const md_unitcell_t* cell, bool moved) {
     MD_ASSERT(mol);
-    md_gl_points_set_xyz(&mol->atoms, xyz, mol->atoms.count, pbc_ext);
+    float pbc_ext[3] = {0};
+    if (cell) md_unitcell_diag_extract_float(pbc_ext, cell);
+    md_gl_points_set_xyz(&mol->atoms, xyz, mol->atoms.count, moved ? pbc_ext : NULL);
     md_gl_spline_touch(&mol->backbone, xyz);
+
+    md_gl_mol_cartoon_t* c = mol->cartoon;
+    if (c) {
+        md_memcpy(c->xyz, xyz, c->atom_count * sizeof(md_float3_t));
+        c->cell   = cell ? *cell : md_unitcell_none();
+        c->moved  = moved && c->placed;     // Else they are not where the atoms were
+        c->placed = false;
+    }
 }
 
 // ### BATCHES ###
@@ -661,30 +749,35 @@ static void emit_spline(emit_t* e, md_gl_spline_t* spline, uint32_t pick, md_gl_
     emit(e, &batch);
 }
 
-// The lipids and nucleic acids, which go through points of their own
-static void emit_cartoon(emit_t* e) {
+static void emit_cartoon(emit_t* e, md_gl_mol_t* mol) {
     const md_gl_rep_t* rep = e->rep;
-    md_gl_cartoon_t* shapes = rep->cartoon.shapes;
-    if (!shapes || shapes->points.count == 0 || rep->cartoon.color.count != shapes->points.count) return;
+    md_gl_mol_cartoon_t* c = mol->cartoon;
+    if (!c || (rep->lipid <= 0.0f && rep->nucleic <= 0.0f)) return;
+    cartoon_place(c);
+    e->base.points        = c->points;
+    e->base.points.color  = rep->color;
+    e->base.points.flags  = mol->atoms.flags;
+    if (rep->split_heads) e->base.points.radius = c->split_radius;
 
-    const uint32_t pick_tubes = rep->pick.cartoon + shapes->points.count;
-    e->base.points       = shapes->points;
-    e->base.points.color = rep->cartoon.color;
-    e->base.subset       = rep->cartoon.subset;
-    e->base.pick_points  = rep->pick.cartoon;
-
-    if (shapes->sphere_count > 0) emit_spheres(e, rep->cartoon.scale);
-    emit_spline(e, &shapes->tubes, pick_tubes, MD_GL_PROFILE_TUBE, rep->cartoon.scale, rep->cartoon.band, 0.0f);
-    if (shapes->slabs.count > 0) {
-        md_gl_batch_t batch = e->base;
-        batch.kind       = MD_GL_SLABS;
-        batch.count      = shapes->slabs.count;
-        batch.pick_prims = pick_tubes + shapes->tubes.count;
-        batch.max_length = rep->max_bond_length;
-        batch.slabs.index  = shapes->slabs;
-        batch.slabs.radius = 0.2f * rep->cartoon.rim * rep->cartoon.scale;
-        batch.slabs.plate  = 0.6f;
-        emit(e, &batch);
+    if (rep->lipid > 0.0f && c->points.max_radius > 0.0f) {
+        e->base.pick_points = rep->pick.head;
+        emit_spheres(e, rep->lipid);
+        e->base.pick_points = rep->pick.tail;
+        emit_spline(e, &c->tails, UINT32_MAX, MD_GL_PROFILE_TUBE, rep->lipid, 1.0f, 0.0f);
+    }
+    if (rep->nucleic > 0.0f) {
+        e->base.pick_points = rep->pick.nucleotide;
+        emit_spline(e, &c->bands, UINT32_MAX, MD_GL_PROFILE_TUBE, rep->nucleic, rep->band, 0.0f);
+        if (c->slabs.count > 0) {
+            md_gl_batch_t batch = e->base;
+            batch.kind       = MD_GL_SLABS;
+            batch.count      = c->slabs.count;
+            batch.pick_prims = rep->pick.nucleotide;
+            batch.slabs.index  = c->slabs;
+            batch.slabs.radius = RIM_RADIUS * rep->rim * rep->nucleic;
+            batch.slabs.plate  = RIM_PLATE;
+            emit(e, &batch);
+        }
     }
 }
 
@@ -778,7 +871,7 @@ static size_t emit_rep(md_gl_batch_t* out, size_t cap, md_gl_mol_t* mol, const m
     case MD_GL_REP_CARTOON:
         emit_spline(&e, &mol->backbone, rep->pick.segment, MD_GL_PROFILE_CARTOON, rep->coil, rep->helix, rep->sheet);
         if (rep->chain_gaps) emit_gaps(&e, &mol->trace_gaps, GAP_RADIUS_TRACE * 0.2f * rep->coil, (md_gl_coloring_t){ .mode = MD_GL_COLOR_SMOOTH });
-        emit_cartoon(&e);
+        emit_cartoon(&e, mol);
         return e.count;
 
     case MD_GL_REP_BONDS:

@@ -43,6 +43,7 @@ layout (std140) uniform Frame {
 #define HAS_INDEX    64u
 #define HAS_STYLE    128u
 #define HAS_NORMAL   256u
+#define HAS_SOURCE   512u
 
 // How a primitive between points takes their colors (md_gl_color_mode_t)
 #define COLOR_NEAREST 0u

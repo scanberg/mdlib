@@ -1,6 +1,6 @@
 #include "utest.h"
 
-#include <md_gl_cartoon.h>
+#include <md_gl_cartoon_internal.h>
 
 #include <md_system.h>
 #include <md_element.h>
@@ -23,12 +23,23 @@
 // The cartoon of the lipids and nucleic acids: the points, which atoms each stands for, and what goes through them. It is found and
 // placed on the CPU, which is what these check. Only drawing it takes GL.
 
-static uint32_t count_points(const md_gl_cartoon_t* g, md_gl_cartoon_kind_t kind, bool sphere) {
+typedef enum { NO_SPHERE = 0, WHOLE = 1, SPLIT = 2, EITHER = 3 } sphere_t;
+
+// Where the point has a sphere: with whole heads, with split ones, or either way
+static sphere_t sphere_of(const md_gl_cartoon_t* g, uint32_t p) {
+    return (sphere_t)((g->point.radius[p] > 0.0f ? WHOLE : 0) | (g->point.split_radius[p] > 0.0f ? SPLIT : 0));
+}
+
+static uint32_t count_spheres(const md_gl_cartoon_t* g, sphere_t sphere) {
     uint32_t n = 0;
-    for (uint32_t i = 0; i < g->point.count; ++i) {
-        if (g->point.kind[i] == kind && (g->point.radius[i] > 0.0f) == sphere) ++n;
-    }
+    for (uint32_t i = 0; i < g->point.count; ++i) n += sphere_of(g, i) == sphere;
     return n;
+}
+
+static uint32_t tube_count(const md_gl_cartoon_tubes_t* tubes) { return (uint32_t)md_array_size(tubes->offset) - 1; }
+
+static bool is_of_base(const md_gl_cartoon_t* g, const md_system_t* sys, uint32_t p) {
+    return (md_atom_flags(&sys->atom, g->point.source[p]) & MD_ATOM_FLAG_NUCLEOBASE) != 0;
 }
 
 static bool point_has_atom_named(const md_gl_cartoon_t* g, const md_system_t* sys, uint32_t p, const char* name) {
@@ -57,45 +68,40 @@ UTEST(gl_cartoon, dppc_heads_split_at_the_phosphate) {
     md_gl_cartoon_init(&g, &sys, alloc);
 
     // Every head splits: one sphere for it, or the phosphocholine and the glycerol with its esters
-    EXPECT_EQ(64u, g.split_head_count);
-    EXPECT_EQ(64u, count_points(&g, MD_GL_CARTOON_LIPID_SPLIT_HEAD, true));
-    EXPECT_EQ(64u, count_points(&g, MD_GL_CARTOON_LIPID_HEAD_GROUP, true));
-    EXPECT_EQ(64u, count_points(&g, MD_GL_CARTOON_LIPID_BACKBONE, true));
-    // The tubes start at the backbone in either case, at a point without a sphere
-    EXPECT_EQ(0u, count_points(&g, MD_GL_CARTOON_LIPID_BACKBONE, false));
-    // A head sphere per lipid, and the two of each split head
-    EXPECT_EQ(64u * 3u, g.sphere_count);
-
+    EXPECT_EQ(64u, count_spheres(&g, WHOLE));
+    EXPECT_EQ(128u, count_spheres(&g, SPLIT));
+    EXPECT_EQ(0u, count_spheres(&g, EITHER));
     for (uint32_t i = 0; i < g.point.count; ++i) {
         const uint32_t n = g.point.offset[i + 1] - g.point.offset[i];
-        if (g.point.kind[i] == MD_GL_CARTOON_LIPID_SPLIT_HEAD) {
+        const sphere_t sphere = sphere_of(&g, i);
+        if (sphere == NO_SPHERE) continue;
+        // It has the color of the phosphorus, and picks as the head of the system
+        ASSERT_LT(g.point.pick[i], (uint32_t)sys.lipid.head.count);
+        EXPECT_EQ(md_lipid_head_atoms(&sys.lipid, g.point.pick[i])[0], g.point.ref[i]);
+        if (sphere == WHOLE) {
             EXPECT_EQ(20u, n);
-        } else if (g.point.radius[i] > 0.0f) {
+            EXPECT_EQ(15, (int)md_atom_atomic_number(&sys.atom, g.point.source[i]));
+        } else {
             // Choline, its O, the P and the two free O of the phosphate; the O to the glycerol, the glycerol, the esters
             EXPECT_EQ(10u, n);
-            const bool outer = g.point.kind[i] == MD_GL_CARTOON_LIPID_HEAD_GROUP;
-            EXPECT_EQ(outer, point_has_element(&g, &sys, i, 15));  // P
-            EXPECT_EQ(outer, point_has_element(&g, &sys, i, 7));   // N
+            EXPECT_EQ(point_has_element(&g, &sys, i, 15), point_has_element(&g, &sys, i, 7));   // P and N
         }
     }
 
     // Two tubes per lipid, each from a backbone root
-    ASSERT_EQ(128u, g.tube.count);
-    for (uint32_t t = 0; t < g.tube.count; ++t) {
-        const uint32_t first = g.tube.point[g.tube.offset[t]].point;
+    ASSERT_EQ(128u, tube_count(&g.tails));
+    EXPECT_EQ(0u, tube_count(&g.bands));
+    for (uint32_t t = 0; t < 128; ++t) {
+        const uint32_t first = g.tails.point[g.tails.offset[t]].point;
         EXPECT_EQ(10u, g.point.offset[first + 1] - g.point.offset[first]);
         EXPECT_FALSE(point_has_element(&g, &sys, first, 15));
-        EXPECT_GE(g.tube.offset[t + 1] - g.tube.offset[t], 8u);
-        for (uint32_t k = g.tube.offset[t]; k < g.tube.offset[t + 1]; ++k) {
-            EXPECT_EQ((uint8_t)MD_GL_CARTOON_LIPID_TAIL, g.point.kind[g.tube.point[k].point]);
-            EXPECT_EQ(0.0f, g.point.radius[g.tube.point[k].point]);
+        EXPECT_GE(g.tails.offset[t + 1] - g.tails.offset[t], 8u);
+        for (uint32_t k = g.tails.offset[t]; k < g.tails.offset[t + 1]; ++k) {
+            // It picks as the tail of the system, all of it
+            EXPECT_EQ(t, g.point.pick[g.tails.point[k].point]);
+            EXPECT_EQ(NO_SPHERE, sphere_of(&g, g.tails.point[k].point));
         }
     }
-
-    // A tube picks as its control point, after the points
-    EXPECT_EQ(g.point.count + g.tube.offset[g.tube.count], md_gl_cartoon_pick_count(&g));
-    EXPECT_EQ(g.tube.point[0].point, md_gl_cartoon_pick_point(&g, g.point.count));
-    EXPECT_EQ(UINT32_MAX, md_gl_cartoon_pick_point(&g, md_gl_cartoon_pick_count(&g)));
 
     md_gl_cartoon_free(&g);
     md_arena_allocator_destroy(alloc);
@@ -112,17 +118,14 @@ UTEST(gl_cartoon, martini_phospholipids_split_and_sterols_do_not) {
     md_gl_cartoon_init(&g, &sys, alloc);
 
     // POPC, POPE and POPS at their PO4: the head group bead and PO4, GL1 and GL2. CHOL has no phosphate.
-    EXPECT_EQ(32u + 16u + 8u, g.split_head_count);
+    EXPECT_EQ(32u + 16u + 8u, count_spheres(&g, WHOLE));
     for (uint32_t i = 0; i < g.point.count; ++i) {
-        if (g.point.kind[i] != MD_GL_CARTOON_LIPID_HEAD_GROUP && g.point.kind[i] != MD_GL_CARTOON_LIPID_BACKBONE) continue;
-        const uint32_t n = g.point.offset[i + 1] - g.point.offset[i];
-        EXPECT_EQ(2u, n);
-        const bool outer = g.point.kind[i] == MD_GL_CARTOON_LIPID_HEAD_GROUP;
-        EXPECT_EQ(outer, point_has_atom_named(&g, &sys, i, "PO4"));
-        EXPECT_EQ(!outer, point_has_atom_named(&g, &sys, i, "GL1"));
+        if (sphere_of(&g, i) != SPLIT) continue;
+        EXPECT_EQ(2u, g.point.offset[i + 1] - g.point.offset[i]);
+        EXPECT_NE(point_has_atom_named(&g, &sys, i, "PO4"), point_has_atom_named(&g, &sys, i, "GL1"));
     }
-    // The heads of the sterols are one sphere, whatever a representation asks
-    EXPECT_EQ(16u, count_points(&g, MD_GL_CARTOON_LIPID_HEAD, true));
+    // The heads of the sterols are one sphere either way
+    EXPECT_EQ(16u, count_spheres(&g, EITHER));
 
     md_gl_cartoon_free(&g);
     md_arena_allocator_destroy(alloc);
@@ -167,16 +170,16 @@ UTEST(gl_cartoon, martini_cholesterol_of_dummies_drawn_as_of_beads) {
 
     md_gl_cartoon_t g;
     md_gl_cartoon_init(&g, &sys, alloc);
-    ASSERT_EQ(2u, g.tube.count);
+    ASSERT_EQ(2u, tube_count(&g.tails));
     // Alike: the head, the sections of the slab, C1 and C2
-    EXPECT_EQ(g.tube.offset[2] - g.tube.offset[1], g.tube.offset[1] - g.tube.offset[0]);
+    EXPECT_EQ(g.tails.offset[2] - g.tails.offset[1], g.tails.offset[1] - g.tails.offset[0]);
     for (uint32_t t = 0; t < 2; ++t) {
-        const uint32_t beg = g.tube.offset[t], end = g.tube.offset[t + 1];
+        const uint32_t beg = g.tails.offset[t], end = g.tails.offset[t + 1];
         ASSERT_GE(end - beg, 3u);
-        EXPECT_TRUE(point_has_atom_named(&g, &sys, g.tube.point[end - 1].point, "C2"));
-        EXPECT_TRUE(point_has_atom_named(&g, &sys, g.tube.point[end - 2].point, "C1"));
+        EXPECT_TRUE(point_has_atom_named(&g, &sys, g.tails.point[end - 1].point, "C2"));
+        EXPECT_TRUE(point_has_atom_named(&g, &sys, g.tails.point[end - 2].point, "C1"));
         for (uint32_t k = beg; k < end; ++k) {
-            const uint32_t p = g.tube.point[k].point;
+            const uint32_t p = g.tails.point[k].point;
             const bool dummy = g.point.offset[p + 1] - g.point.offset[p] == 1 && md_atom_name(&sys.atom, g.point.atom[g.point.offset[p]]).ptr[0] == 'V';
             EXPECT_FALSE(dummy);
         }
@@ -208,31 +211,31 @@ UTEST(gl_cartoon, nucleic_acids_are_a_band_with_sugar_and_base_slabs) {
 
     md_gl_cartoon_t g;
     md_gl_cartoon_init(&g, &sys, alloc);
-    EXPECT_EQ(expected_slabs, g.slab.count);
+    const uint32_t slab_count = (uint32_t)md_array_size(g.slabs);
+    EXPECT_EQ(expected_slabs, slab_count);
     // A control point per nucleotide, which faces its base and which the band passes through
-    EXPECT_EQ(nucleotides, g.tube.offset[g.tube.count]);
+    EXPECT_EQ((size_t)nucleotides, md_array_size(g.bands.point));
     // No spheres: the points are control points and corners
-    EXPECT_EQ(0u, g.sphere_count);
-    for (uint32_t i = 0; i < g.tube.offset[g.tube.count]; ++i) {
-        EXPECT_GT(g.tube.flat[i], 0.0f);
-        EXPECT_EQ((uint32_t)(MD_GL_SPLINE_THROUGH | MD_GL_SPLINE_FACE), g.tube.point[i].flags);
-        ASSERT_LT(g.tube.point[i].to, g.point.count);
-        EXPECT_EQ((uint8_t)MD_GL_CARTOON_NUCLEIC_BASE, g.point.kind[g.tube.point[i].to]);
+    EXPECT_EQ(0u, g.point.count - count_spheres(&g, NO_SPHERE));
+    for (size_t i = 0; i < md_array_size(g.bands.point); ++i) {
+        EXPECT_GT(g.bands.flat[i], 0.0f);
+        EXPECT_EQ((uint32_t)(MD_GL_SPLINE_THROUGH | MD_GL_SPLINE_FACE), g.bands.point[i].flags);
+        ASSERT_LT(g.bands.point[i].to, g.point.count);
+        EXPECT_TRUE(is_of_base(&g, &sys, g.bands.point[i].to));
     }
     uint32_t sticks = 0;
-    for (uint32_t s = 0; s < g.slab.count; ++s) {
-        const uint32_t n = g.slab.polygon[s].count;
+    for (uint32_t s = 0; s < slab_count; ++s) {
+        const uint32_t n = g.slabs[s].count;
         EXPECT_TRUE(n == 2 || n == 5 || n == 6);
         // Corners without spheres
         for (uint32_t k = 0; k < n; ++k) {
-            EXPECT_EQ(0.0f, g.point.radius[g.slab.polygon[s].point[k]]);
+            EXPECT_EQ(0.0f, g.point.radius[g.slabs[s].point[k]]);
         }
         if (n == 2) {
             // A stick: a capsule from the C1' of the sugar to the glycosidic N of the base, each a corner of its ring
-            const uint32_t c1 = g.slab.polygon[s].point[0];
-            const uint32_t n9 = g.slab.polygon[s].point[1];
-            EXPECT_EQ((uint8_t)MD_GL_CARTOON_NUCLEIC_SUGAR, g.point.kind[c1]);
-            EXPECT_EQ((uint8_t)MD_GL_CARTOON_NUCLEIC_BASE,  g.point.kind[n9]);
+            const uint32_t c1 = g.slabs[s].point[0];
+            const uint32_t n9 = g.slabs[s].point[1];
+            EXPECT_TRUE(is_of_base(&g, &sys, n9));
             EXPECT_TRUE(point_has_atom_named(&g, &sys, c1, "C1'"));
             EXPECT_TRUE(point_has_element(&g, &sys, n9, 7));
             sticks += 1;
@@ -240,10 +243,16 @@ UTEST(gl_cartoon, nucleic_acids_are_a_band_with_sugar_and_base_slabs) {
     }
     EXPECT_EQ(nucleotides, sticks);
 
-    // A slab picks as its first corner, after the points and the control points
-    const uint32_t first_slab = g.point.count + g.tube.offset[g.tube.count];
-    EXPECT_EQ(g.slab.polygon[0].point[0], md_gl_cartoon_pick_point(&g, first_slab));
-    EXPECT_EQ(UINT32_MAX, md_gl_cartoon_pick_point(&g, first_slab + g.slab.count));
+    // All of a nucleotide picks as its segment of the backbone
+    for (uint32_t s = 0; s < slab_count; ++s) {
+        for (uint32_t k = 0; k < g.slabs[s].count; ++k) {
+            EXPECT_EQ((uint32_t)g.slabs[s].id, g.point.pick[g.slabs[s].point[k]]);
+        }
+    }
+    for (size_t i = 0; i < md_array_size(g.bands.point); ++i) {
+        const uint32_t p = g.bands.point[i].point;
+        EXPECT_EQ(bb->segment.atoms[g.point.pick[p]].c4, (int32_t)g.point.source[p]);
+    }
 
     md_gl_cartoon_free(&g);
     md_arena_allocator_destroy(alloc);
@@ -257,10 +266,10 @@ static int compare_u64(const void* a, const void* b) {
 // The atoms of the corners of each slab, each slab a key of its atoms in order of index, sorted: the slabs as a set
 static md_array(uint64_t) slab_keys(const md_gl_cartoon_t* g, md_allocator_i* alloc) {
     md_array(uint64_t) keys = NULL;
-    for (uint32_t s = 0; s < g->slab.count; ++s) {
+    for (size_t s = 0; s < md_array_size(g->slabs); ++s) {
         int32_t atoms[8];
-        const uint32_t m = g->slab.polygon[s].count;
-        for (uint32_t k = 0; k < m && k < 8; ++k) atoms[k] = g->point.atom[g->point.offset[g->slab.polygon[s].point[k]]];
+        const uint32_t m = g->slabs[s].count;
+        for (uint32_t k = 0; k < m && k < 8; ++k) atoms[k] = g->point.atom[g->point.offset[g->slabs[s].point[k]]];
         for (uint32_t i = 1; i < m && i < 8; ++i) {
             for (uint32_t j = i; j > 0 && atoms[j - 1] > atoms[j]; --j) {
                 const int32_t t = atoms[j]; atoms[j] = atoms[j - 1]; atoms[j - 1] = t;
@@ -302,20 +311,20 @@ UTEST(gl_cartoon, nucleic_acids_without_residues) {
     md_gl_cartoon_t g;
     md_gl_cartoon_init(&g_ref, &ref, alloc);
     md_gl_cartoon_init(&g, &sys, alloc);
-    ASSERT_GT(g_ref.slab.count, 0u);
+    ASSERT_GT(md_array_size(g_ref.slabs), (size_t)0);
     EXPECT_EQ(g_ref.point.count, g.point.count);
-    EXPECT_EQ(g_ref.tube.count, g.tube.count);
-    EXPECT_EQ(g_ref.tube.offset[g_ref.tube.count], g.tube.offset[g.tube.count]);
-    EXPECT_EQ(g_ref.slab.count, g.slab.count);
+    EXPECT_EQ(tube_count(&g_ref.bands), tube_count(&g.bands));
+    EXPECT_EQ(md_array_size(g_ref.bands.point), md_array_size(g.bands.point));
+    EXPECT_EQ(md_array_size(g_ref.slabs), md_array_size(g.slabs));
 
     md_array(uint64_t) keys_ref = slab_keys(&g_ref, alloc);
     md_array(uint64_t) keys = slab_keys(&g, alloc);
     ASSERT_EQ(md_array_size(keys_ref), md_array_size(keys));
     EXPECT_EQ(0, memcmp(keys_ref, keys, md_array_bytes(keys)));
 
-    for (uint32_t i = 0; i < g.tube.offset[g.tube.count]; ++i) {
-        ASSERT_LT(g.tube.point[i].to, g.point.count);
-        EXPECT_EQ((uint8_t)MD_GL_CARTOON_NUCLEIC_BASE, g.point.kind[g.tube.point[i].to]);
+    for (size_t i = 0; i < md_array_size(g.bands.point); ++i) {
+        ASSERT_LT(g.bands.point[i].to, g.point.count);
+        EXPECT_TRUE(is_of_base(&g, &sys, g.bands.point[i].to));
     }
 
     md_gl_cartoon_free(&g);
@@ -339,7 +348,7 @@ UTEST(gl_cartoon, lipids_are_whole_across_the_periodic_boundary) {
     md_float3_t* before = md_alloc(alloc, sizeof(md_float3_t) * g.point.count);
     md_float3_t* after  = md_alloc(alloc, sizeof(md_float3_t) * g.point.count);
     md_float3_t* moved  = md_alloc(alloc, sizeof(md_float3_t) * sys.atom.count);
-    EXPECT_EQ((size_t)g.point.count, md_gl_cartoon_points(before, g.point.count, &g, st.xyz, &st.unitcell));
+    md_gl_cartoon_place(before, &g, st.xyz, &st.unitcell);
 
     float A[3][3];
     md_unitcell_A_extract_float(A, &st.unitcell);
@@ -350,7 +359,7 @@ UTEST(gl_cartoon, lipids_are_whole_across_the_periodic_boundary) {
             for (int k = 0; k < 3; ++k) moved[i].elem[k] += A[c][k] * n[c];
         }
     }
-    EXPECT_EQ((size_t)g.point.count, md_gl_cartoon_points(after, g.point.count, &g, moved, &st.unitcell));
+    md_gl_cartoon_place(after, &g, moved, &st.unitcell);
     float worst = 0.0f;
     for (uint32_t i = 0; i < g.point.count; ++i) {
         const int32_t ref = g.point.ref[i];
@@ -358,11 +367,6 @@ UTEST(gl_cartoon, lipids_are_whole_across_the_periodic_boundary) {
         worst = MD_MAX(worst, md_float3_distance(after[i], md_float3_add(before[i], shift)));
     }
     EXPECT_LT(worst, 1.0e-3f);
-
-    // No more than there is room for
-    after[1] = md_float3_zero();
-    EXPECT_EQ((size_t)1, md_gl_cartoon_points(after, 1, &g, moved, &st.unitcell));
-    EXPECT_EQ(0.0f, md_float3_length(after[1]));
 
     md_gl_cartoon_free(&g);
     md_arena_allocator_destroy(alloc);
@@ -378,9 +382,8 @@ UTEST(gl_cartoon, nothing_of_water) {
     md_gl_cartoon_t g;
     md_gl_cartoon_init(&g, &sys, alloc);
     EXPECT_EQ(0u, g.point.count);
-    EXPECT_EQ(0u, md_gl_cartoon_pick_count(&g));
-    EXPECT_EQ(UINT32_MAX, md_gl_cartoon_pick_point(&g, 0));
-    EXPECT_EQ((size_t)0, md_gl_cartoon_points(NULL, 0, &g, st.xyz, &st.unitcell));
+    EXPECT_EQ((size_t)0, md_array_size(g.slabs));
+    md_gl_cartoon_place(NULL, &g, st.xyz, &st.unitcell);
     md_gl_cartoon_free(&g);
     md_arena_allocator_destroy(alloc);
 }
@@ -410,10 +413,11 @@ UTEST(gl_cartoon, martini_nucleic_acids_have_the_rings_of_ideal_bases) {
 
         md_gl_cartoon_t g;
         md_gl_cartoon_init(&g, &sys, alloc);
-        EXPECT_EQ_MSG(expected_slabs, g.slab.count, names[n]);
-        EXPECT_EQ(2u, g.tube.count);
-        EXPECT_EQ((uint32_t)bb->segment.count, g.tube.offset[g.tube.count]);
-        EXPECT_EQ(0u, g.sphere_count);
+        const uint32_t slab_count = (uint32_t)md_array_size(g.slabs);
+        EXPECT_EQ_MSG(expected_slabs, slab_count, names[n]);
+        EXPECT_EQ(2u, tube_count(&g.bands));
+        EXPECT_EQ(bb->segment.count, md_array_size(g.bands.point));
+        EXPECT_EQ(0u, g.point.count - count_spheres(&g, NO_SPHERE));
 
         // Every point a weighted sum of its atoms: the weights sum to 1
         for (uint32_t i = 0; i < g.point.count; ++i) {
@@ -422,26 +426,24 @@ UTEST(gl_cartoon, martini_nucleic_acids_have_the_rings_of_ideal_bases) {
             EXPECT_NEAR(1.0f, sum, 1e-3f);
         }
         // The band through the BB2, facing the glycosidic N
-        for (uint32_t i = 0; i < g.tube.offset[g.tube.count]; ++i) {
-            const uint32_t p = g.tube.point[i].point;
-            EXPECT_EQ((uint8_t)MD_GL_CARTOON_NUCLEIC_BACKBONE, g.point.kind[p]);
+        for (size_t i = 0; i < md_array_size(g.bands.point); ++i) {
+            const uint32_t p = g.bands.point[i].point;
             EXPECT_TRUE(point_has_atom_named(&g, &sys, p, "BB2"));
-            ASSERT_LT(g.tube.point[i].to, g.point.count);
-            EXPECT_EQ((uint8_t)MD_GL_CARTOON_NUCLEIC_BASE, g.point.kind[g.tube.point[i].to]);
+            ASSERT_LT(g.bands.point[i].to, g.point.count);
+            EXPECT_TRUE(is_of_base(&g, &sys, g.bands.point[i].to));
         }
 
         md_float3_t* xyz = md_alloc(alloc, sizeof(md_float3_t) * g.point.count);
-        EXPECT_EQ((size_t)g.point.count, md_gl_cartoon_points(xyz, g.point.count, &g, st.xyz, &st.unitcell));
+        md_gl_cartoon_place(xyz, &g, st.xyz, &st.unitcell);
         uint32_t sticks = 0;
         float shortest_edge = FLT_MAX, longest_edge = 0.0f, worst_plane = 0.0f, longest_stick = 0.0f;
-        for (uint32_t s = 0; s < g.slab.count; ++s) {
-            const uint32_t m = g.slab.polygon[s].count;
-            const uint32_t* corner = g.slab.polygon[s].point;
+        for (uint32_t s = 0; s < slab_count; ++s) {
+            const uint32_t m = g.slabs[s].count;
+            const uint32_t* corner = g.slabs[s].point;
             ASSERT_TRUE(m == 2 || m == 5 || m == 6);
             if (m == 2) {
                 // From the band to the glycosidic N, the corner of a ring
-                EXPECT_EQ((uint8_t)MD_GL_CARTOON_NUCLEIC_BACKBONE, g.point.kind[corner[0]]);
-                EXPECT_EQ((uint8_t)MD_GL_CARTOON_NUCLEIC_BASE, g.point.kind[corner[1]]);
+                EXPECT_TRUE(is_of_base(&g, &sys, corner[1]));
                 longest_stick = MD_MAX(longest_stick, md_float3_distance(xyz[corner[0]], xyz[corner[1]]));
                 sticks += 1;
                 continue;
@@ -449,7 +451,7 @@ UTEST(gl_cartoon, martini_nucleic_acids_have_the_rings_of_ideal_bases) {
             md_float3_t c[6];
             md_float3_t mid = md_float3_zero();
             for (uint32_t k = 0; k < m; ++k) {
-                EXPECT_EQ((uint8_t)MD_GL_CARTOON_NUCLEIC_BASE, g.point.kind[corner[k]]);
+                EXPECT_TRUE(is_of_base(&g, &sys, corner[k]));
                 c[k] = xyz[corner[k]];
                 mid = md_float3_add(mid, md_float3_mul1(c[k], 1.0f / (float)m));
             }

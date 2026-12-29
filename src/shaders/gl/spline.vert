@@ -324,9 +324,8 @@ void main() {
     OUT.color       = color;
     // A rigid transform: its inverse transpose is itself
     OUT.view_normal = mat3(u_world_to_view_normal) * instance_vector(normal);
-    // The instance is the part of the spline that belongs to one control point: it picks as that, not as the point it
-    // follows, which other batches may show and pick as a point of its own
-    OUT.pick        = u_pick_prims + c;
+    // The instance is the part of the spline that belongs to one control point: it picks as that, or as the point it follows
+    OUT.pick        = u_pick_prims != NONE ? u_pick_prims + c : point_pick(texelFetch(u_spline_points, int(c) * 3).w);
     OUT.flags       = flags;
     gl_Position     = u_view_to_clip * vec4(OUT.view_coord, 1.0);
 }
