@@ -11,6 +11,7 @@ uniform vec3  u_light_dir[MAX_LIGHTS];      // toward them. The first is the key
 uniform int   u_light_count;
 uniform vec3  u_up;                 // toward the sky
 uniform float u_basic;              // 1: shade_basic (MD_GL_SHADING_BASIC), 0: shade
+uniform float u_unlit;              // 1: only what the occlusion leaves of the colours
 uniform vec3  u_ground_radiance;    // the environment below the horizon
 uniform float u_basic_ambient;
 uniform float u_basic_specular;
@@ -204,6 +205,20 @@ vec3 shade_basic(vec3 color, vec3 V, vec3 N, float shadow) {
     return (u_linear_colors > 0.5) ? c : srgb_to_linear(c);     // linear colours are lit as they are
 }
 
+// Not lit: the colour times the fraction of the diffuse light that arrives. What lights it afterwards, by the normals, gives the
+// irradiance without occlusion, so its product with this has the occlusion of each light by its share
+vec3 shade_unlit(vec3 color, vec3 N, float ao, float shadow) {
+    vec3 irradiance = environment_irradiance(N) + 1.0e-6;   // over pi, and never zero
+    vec3 arriving   = irradiance * ao;
+    for (int i = 0; i < u_light_count; ++i) {
+        vec3 E = u_dir_radiance[i] * (u_light_strength * max(dot(N, u_light_dir[i]), 0.0) * ONE_OVER_PI);
+        irradiance += E;
+        arriving   += E * (i == 0 ? shadow : 1.0);
+    }
+    vec3 albedo = (u_linear_colors > 0.5) ? clamp(color, 0.0, 1.0) : srgb_to_linear(color);
+    return albedo * arriving / irradiance;
+}
+
 void main() {
     // Nothing behind the geometry: the display transform puts the background there, by the coverage
     vec3 result = vec3(0.0);
@@ -234,7 +249,7 @@ void main() {
             visibility = mix(visibility, t.rg, t.ba);
         }
         // Basic: the occlusion darkens all of it, as the depth cue it is there
-        color.rgb = (u_basic > 0.5) ? shade_basic(color.rgb, V, N, visibility.y) * visibility.x : shade(color.rgb, V, N, visibility.x, visibility.y, traced);
+        color.rgb = (u_unlit > 0.5) ? shade_unlit(color.rgb, N, visibility.x, visibility.y) : (u_basic > 0.5) ? shade_basic(color.rgb, V, N, visibility.y) * visibility.x : shade(color.rgb, V, N, visibility.x, visibility.y, traced);
         result = color.rgb;
     }
 

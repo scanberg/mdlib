@@ -644,6 +644,7 @@ static void compose(md_gl_post_t* post, const view_t* v, const md_gl_post_input_
     set_float(p, "u_roughness",       MATERIAL_ROUGHNESS);
     set_float(p, "u_F0",              MATERIAL_F0);
     set_float(p, "u_basic",           s->mode == MD_GL_SHADING_BASIC ? 1.0f : 0.0f);
+    set_float(p, "u_unlit",           s->unlit ? 1.0f : 0.0f);
     set_float(p, "u_basic_ambient",   MD_CLAMP(s->ambient, 0.0f, 1.0f));
     set_float(p, "u_basic_specular",  MD_MAX(s->specular, 0.0f));
     draw();

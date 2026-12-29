@@ -62,6 +62,9 @@ typedef struct md_gl_shading_t {
     float environment;      // The light from the surroundings, times its radiance:                               physical
     float ambient;          // The fraction of the color left on the side facing away from the light:              basic
     float specular;         // Of the white highlight, 0 for none:                                                 basic
+    // Not lit, for a renderer which lights the colors itself by the normals of the G-buffer: the colors times how much of the
+    // diffuse light of the lighting arrives, that is what the ambient occlusion and the shadow leave of it. The mode is not used
+    bool unlit;
 } md_gl_shading_t;
 
 #define MD_GL_MAX_LIGHTS 4
