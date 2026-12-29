@@ -31,6 +31,7 @@ uniform int   u_use_overlay = 0;
 uniform int   u_use_iso = 0;
 uniform vec3  u_background = vec3(1.0); // display referred linear: what the encoding shows as the colour picked
 uniform int   u_curve = 1;
+uniform int   u_linear = 0;              // The radiance as it is, premultiplied, and its coverage
 uniform int   u_matte = 0;               // How much is hidden of the background goes into alpha
 uniform float u_exposure = 1.0;
 uniform float u_gamma = 2.2;
@@ -117,6 +118,10 @@ void main() {
         a_iso = clamp(iso.a, 0.0, 1.0);
     }
     float a = 1.0 - (1.0 - a_geom) * (1.0 - a_iso);
+    if (u_linear != 0) {
+        out_frag = vec4(L, a);
+        return;
+    }
 
     vec3 scene = (a > 1.0e-4) ? curve(max(L * (u_exposure / a), vec3(0.0))) : vec3(0.0);
     scene = clamp(scene, 0.0, 1.0);

@@ -189,6 +189,11 @@ typedef struct md_gl_post_settings_t {
     // background, through all the averages over pixels and frames, and md_gl_post_present takes the background out. The target it is
     // kept in is to have 8 bits of alpha or more. Not through FXAA
     bool matte;
+
+    // The light itself, for a renderer with a display transform of its own: linear radiance, premultiplied by how much the scene
+    // covers, which is in alpha. Kept, and without the background, the tone mapping and the overlay. The target is to be of
+    // floating point. Not through FXAA or TAA
+    bool linear;
 } md_gl_post_settings_t;
 
 typedef struct md_gl_post_t md_gl_post_t;

@@ -1003,6 +1003,7 @@ static void display_transform(md_gl_post_t* post, const view_t* v, const md_gl_p
     set_int  (p, "u_use_overlay", overlay != 0);
     set_vec3 (p, "u_background", &background, 1);
     set_int  (p, "u_matte",      settings->matte);
+    set_int  (p, "u_linear",     settings->linear);
     set_int  (p, "u_curve",      curve);
     set_float(p, "u_exposure",   exposure);
     set_float(p, "u_gamma",      gamma);
@@ -1169,7 +1170,7 @@ void md_gl_post_process(md_gl_post_t* post, const md_gl_post_input_t* in, const 
         v.region[3] = MD_CLAMP(in->region.y + in->region.height, 0, v.height);
     }
 
-    if (settings->matte && !post->matte) {
+    if ((settings->matte || settings->linear) && !post->matte) {
         // All of them again, with alpha. They keep it: views without may come between those with it
         post->matte = true;
         post->width = post->height = post->out_width = post->out_height = 0;
@@ -1234,7 +1235,7 @@ void md_gl_post_process(md_gl_post_t* post, const md_gl_post_input_t* in, const 
     }
 
     region_use(&v, 0, state.viewport[0], state.viewport[1]);
-    if (settings->keep) {
+    if (settings->keep || settings->linear) {
         state_bind_target(&state);
         copy(post, image, state.viewport[0], state.viewport[1]);
     } else {
