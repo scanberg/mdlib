@@ -15,11 +15,12 @@ float point_radius  (uint i) { return (u_has & HAS_RADIUS)   != 0u ? texelFetch(
 vec4  point_color   (uint i) { return (u_has & HAS_COLOR)    != 0u ? texelFetch(u_point_color, int(i)) : vec4(1.0); }
 uint  point_flags   (uint i) { return (u_has & HAS_FLAGS)    != 0u ? texelFetch(u_point_flags, int(i)).x : 0u; }
 
-// What point i picks as
+// What point i picks as, and a primitive as itself
 uint point_pick(uint i) {
     uint pick = (u_has & HAS_PICK) != 0u ? texelFetch(u_point_pick, int(i)).x : i;
-    return pick == NONE ? NONE : u_pick_points + pick;
+    return pick == NONE || u_pick_points == NONE ? NONE : u_pick_points + pick;
 }
+uint prim_pick(uint id) { return u_pick_prims == NONE ? NONE : u_pick_prims + id; }
 
 // Whether point i is shown: of the subset, not transparent and, in the marks, marked. A primitive is shown when all its points are.
 bool point_shown(uint i, out vec4 color, out uint flags) {

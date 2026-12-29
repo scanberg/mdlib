@@ -69,7 +69,7 @@ void main() {
     OUT.tangent  = tng;
     OUT.count    = uint(n);
     OUT.color    = poly.color[0];
-    OUT.pick     = u_pick_prims + poly.id;
+    OUT.pick     = prim_pick(poly.id);
     OUT.flags    = poly.flags;
     OUT.view_vel = poly.view_vel;
 

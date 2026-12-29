@@ -317,7 +317,8 @@ typedef struct md_gl_batch_t {
     // Point i picks as pick_points + i (or what it is given, points.pick), primitive i as pick_prims + i (its id, where it has
     // one): a sphere as its point, a stick as its points at either end and as itself in the middle, the rest as the primitive.
     // pick_prims of UINT32_MAX: a stick picks as its points all over, a line and a triangle as the first of theirs, a spline as
-    // the point of each control point. What is counted from is the buffers, not first.
+    // the point of each control point, a polygon as nothing. pick_points of UINT32_MAX: the points pick as nothing. What is
+    // counted from is the buffers, not first.
     uint32_t        pick_points;
     uint32_t        pick_prims;
 

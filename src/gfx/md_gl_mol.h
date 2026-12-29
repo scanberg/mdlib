@@ -29,6 +29,7 @@
 
 #include <md_backbone.h>
 #include <md_bond.h>
+#include <md_types.h>
 
 struct md_system_t;
 struct md_unitcell_t;
@@ -62,9 +63,11 @@ typedef struct md_gl_mol_t {
     md_gl_bonds_t  bonds;           // Then the dashed partners of those which are delocalized (partner_count)
     uint32_t       partner_count;
     md_gl_index_t  circles;         // Of the aromatic rings
+    uint32_t       ring_count;      // Of all the rings, aromatic or not (md_gl_mol_pick_t ring)
     md_gl_spline_t backbone;        // A control point per protein backbone segment
     md_gl_bonds_t  trace_gaps;      // The gaps of the chains: between the ends of the backbone
     md_gl_bonds_t  link_gaps;       // and between the atoms a bond would join
+    uint32_t       residue_count;   // (md_gl_mol_pick_t gap)
     struct md_gl_mol_cartoon_t* cartoon;    // Of its lipids and nucleic acids. NULL: it has none
 } md_gl_mol_t;
 
@@ -133,6 +136,20 @@ typedef enum md_gl_dashes_t {
     MD_GL_DASHES_ALL,               // The covalent ones too, in a style of their own
 } md_gl_dashes_t;
 
+// What the elements of a molecule pick as: element i as beg + i. One without a range, or with one too short for all of its
+// elements, is not picked: {0} for nothing at all. Bonds and segments pick as their atoms then.
+typedef struct md_gl_mol_pick_t {
+    md_urange_t atom;
+    md_urange_t bond;               // Of the molecule (md_gl_mol_set_bonds). The quarters at either end are of the atoms
+    md_urange_t ring;               // Of the system (md_system_t ring), then those of the region (md_gl_mol_set_bonds)
+    md_urange_t segment;            // Of the protein backbone
+    md_urange_t gap;                // The residue before it
+    md_urange_t head, tail;         // Of the lipids (md_system_t lipid)
+    md_urange_t lipid;              // One whose heads and tails are not known, which is a sphere
+    md_urange_t nucleotide;         // Of the segments of the nucleic backbone
+    md_urange_t extra_bond;         // Of md_gl_rep_t bonds
+} md_gl_mol_pick_t;
+
 typedef struct md_gl_rep_t {
     md_gl_rep_type_t type;
     md_gl_buffer_t   color;         // RGBA8 per atom. An atom of alpha 0 is not shown, nor is what it is part of
@@ -164,17 +181,7 @@ typedef struct md_gl_rep_t {
     md_gl_copies_t        copies;
     const md_gl_subset_t* subset;   // Only what is of these atoms. NULL: all
 
-    // What the elements pick as: each this + its index. UINT32_MAX for bonds: as their atoms
-    struct {
-        uint32_t atom;
-        uint32_t bond;              // Of the molecule. The quarters at either end are of the atoms
-        uint32_t ring;              // Of the system (md_system_t ring)
-        uint32_t segment;           // Of the protein backbone
-        uint32_t gap;               // The residue before it
-        uint32_t extra_bond;        // Of bonds
-        uint32_t head, tail;        // Of the lipids (md_system_t lipid)
-        uint32_t nucleotide;        // Of the segments of the nucleic backbone
-    } pick;
+    md_gl_mol_pick_t pick;
 } md_gl_rep_t;
 
 // How many batches a representation of the molecule has, and those: written to out, at most cap of them, returns the number

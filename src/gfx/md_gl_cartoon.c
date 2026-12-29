@@ -328,7 +328,7 @@ static void add_unknown_lipid(build_t* b, size_t lipid) {
     }
     if (!atoms) return;
     b->ref  = atoms[0];
-    b->pick = NONE;
+    b->pick = (uint32_t)lipid;
     add_head(b, atoms, md_array_size(atoms), true, true);
 }
 
@@ -420,9 +420,14 @@ static void add_lipids(md_gl_cartoon_t* c, const md_system_t* sys) {
     const md_temp_mark_t mark = md_temp_mark(temp);
     for (size_t i = 0; i < sys->lipid.count; ++i) {
         if (sys->lipid.head_offset[i] < sys->lipid.head_offset[i + 1]) add_lipid(&b, i, in_ring);
-        else add_unknown_lipid(&b, i);
         md_temp_reset(temp, mark);
     }
+    c->unknown.beg = c->point.count;
+    for (size_t i = 0; i < sys->lipid.count; ++i) {
+        if (sys->lipid.head_offset[i] == sys->lipid.head_offset[i + 1]) add_unknown_lipid(&b, i);
+        md_temp_reset(temp, mark);
+    }
+    c->unknown.end = c->point.count;
     md_temp_end(temp);
 }
 

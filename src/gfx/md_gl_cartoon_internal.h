@@ -14,6 +14,8 @@
 
 #include <md_gl.h>
 
+#include <md_types.h>
+
 #include <core/md_array.h>
 
 struct md_system_t;
@@ -36,10 +38,12 @@ typedef struct md_gl_cartoon_t {
         md_array(int32_t)  ref;             // The atom next to whose image the others are taken: one for all of a lipid or a
                                             // nucleotide, which keeps it whole across the periodic boundary
         md_array(uint32_t) source;          // The atom it has its color from
-        md_array(uint32_t) pick;            // The head, tail or nucleotide of the system it is of, UINT32_MAX for none
+        md_array(uint32_t) pick;            // The head, tail or nucleotide of the system it is of, or the lipid (unknown)
         md_array(float)    radius;          // Of its sphere, 0 for none
         md_array(float)    split_radius;    // The same where heads are split
     } point;
+    md_urange_t unknown;                    // The points of the lipids whose heads and tails are not known, one each. The heads of
+                                            // the others are before them
     md_gl_cartoon_tubes_t tails;
     md_gl_cartoon_tubes_t bands;
     md_array(md_gl_polygon_t) slabs;        // The rings, and the sticks between the sugars and the bases. The id is the nucleotide

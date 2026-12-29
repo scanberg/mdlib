@@ -104,7 +104,7 @@ void main() {
     OUT.radii    = vec2(R, r);
     OUT.count    = uint(n);
     OUT.dashes   = dashes;
-    OUT.pick     = u_pick_prims + poly.id;
+    OUT.pick     = prim_pick(poly.id);
     OUT.flags    = poly.flags;
     OUT.view_vel = poly.view_vel;
 

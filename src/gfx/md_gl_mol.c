@@ -312,6 +312,7 @@ static void bonds_clear(md_gl_mol_t* mol) {
     md_gl_bonds_free(&mol->bonds);
     md_gl_index_free(&mol->circles);
     mol->partner_count = 0;
+    mol->ring_count = 0;
 }
 
 void md_gl_mol_set_bonds(md_gl_mol_t* mol, const struct md_system_t* sys, const struct md_bond_delta_t* delta, const struct md_chem_delta_t* chem) {
@@ -448,6 +449,7 @@ void md_gl_mol_set_bonds(md_gl_mol_t* mol, const struct md_system_t* sys, const 
 
     bonds_upload(&mol->bonds, (const uint32_t (*)[2])pair, style, (const uint32_t (*)[4])ref, ref_count, count, mol->alloc);
     mol->partner_count = count - bond_count;
+    mol->ring_count    = ring_count;
     md_gl_index_set_polygons(&mol->circles, circles, circle_count, mol->alloc);
 
     md_temp_end(temp);
@@ -484,6 +486,7 @@ static void set_backbone(md_gl_mol_t* mol, const md_protein_backbone_data_t* bac
 static void set_gaps(md_gl_mol_t* mol, const md_system_t* sys) {
     md_gl_bonds_free(&mol->trace_gaps);
     md_gl_bonds_free(&mol->link_gaps);
+    mol->residue_count = (uint32_t)sys->residue.count;
     if (!sys->residue.flags || sys->residue.count < 2) return;
 
     const size_t residue_count = MD_MIN(sys->residue.count, md_array_size(sys->residue.flags));
@@ -582,6 +585,9 @@ typedef struct md_gl_mol_cartoon_t {
     md_gl_spline_t  bands;
     md_gl_index_t   slabs;
 
+    // Of the system, which its points pick as
+    uint32_t        head_count, tail_count, lipid_count, nucleotide_count;
+
     // Where the atoms are
     md_float3_t*    xyz;
     size_t          atom_count;
@@ -603,7 +609,15 @@ static void set_cartoon(md_gl_mol_t* mol, const md_system_t* sys) {
         return;
     }
     md_gl_mol_cartoon_t* c = md_alloc(mol->alloc, sizeof(md_gl_mol_cartoon_t));
-    *c = (md_gl_mol_cartoon_t){ .parts = parts, .atom_count = sys->atom.count, .xyz = md_alloc(mol->alloc, sys->atom.count * sizeof(md_float3_t)) };
+    *c = (md_gl_mol_cartoon_t){
+        .parts            = parts,
+        .head_count       = (uint32_t)sys->lipid.head.count,
+        .tail_count       = (uint32_t)sys->lipid.tail.count,
+        .lipid_count      = (uint32_t)sys->lipid.count,
+        .nucleotide_count = (uint32_t)sys->nucleic_backbone.segment.count,
+        .atom_count       = sys->atom.count,
+        .xyz              = md_alloc(mol->alloc, sys->atom.count * sizeof(md_float3_t)),
+    };
     md_gl_points_set_radius(&c->points, parts.point.radius, parts.point.count);
     md_gl_buffer_set(&c->split_radius,  MD_GL_F32, parts.point.count, parts.point.split_radius);
     md_gl_buffer_set(&c->points.source, MD_GL_U32, parts.point.count, parts.point.source);
@@ -702,15 +716,23 @@ typedef struct {
     md_gl_batch_t       base;
 } emit_t;
 
+// What count elements pick as (md_gl_batch_t pick_points, pick_prims): UINT32_MAX where the range is too short for them
+static uint32_t pick_base(md_urange_t range, uint32_t count) {
+    return range.beg < range.end && range.end - range.beg >= count ? range.beg : UINT32_MAX;
+}
+
 static void emit(emit_t* e, const md_gl_batch_t* batch) {
     if (e->count < e->cap) e->out[e->count] = *batch;
     e->count += 1;
 }
 
-static void emit_spheres(emit_t* e, float scale) {
+// Of the points [beg, end)
+static void emit_spheres(emit_t* e, uint32_t beg, uint32_t end, float scale) {
+    if (beg == end) return;
     md_gl_batch_t batch = e->base;
     batch.kind          = MD_GL_SPHERES;
-    batch.count         = batch.points.count;
+    batch.first         = beg;
+    batch.count         = end - beg;
     batch.spheres.scale = scale;
     emit(e, &batch);
 }
@@ -730,9 +752,9 @@ static void emit_sticks(emit_t* e, const md_gl_bonds_t* bonds, uint32_t count, u
     emit(e, &batch);
 }
 
-static void emit_gaps(emit_t* e, const md_gl_bonds_t* gaps, float radius, md_gl_coloring_t coloring) {
+static void emit_gaps(emit_t* e, const md_gl_mol_t* mol, const md_gl_bonds_t* gaps, float radius, md_gl_coloring_t coloring) {
     // At any length
-    emit_sticks(e, gaps, gaps->index.count, e->rep->pick.gap, 0.0f, (md_gl_sticks_t){ .styles = { gap_style }, .style_count = 1, .radius = radius, .coloring = coloring });
+    emit_sticks(e, gaps, gaps->index.count, pick_base(e->rep->pick.gap, mol->residue_count), 0.0f, (md_gl_sticks_t){ .styles = { gap_style }, .style_count = 1, .radius = radius, .coloring = coloring });
 }
 
 static void emit_spline(emit_t* e, md_gl_spline_t* spline, uint32_t pick, md_gl_profile_t profile, float s0, float s1, float s2) {
@@ -760,19 +782,22 @@ static void emit_cartoon(emit_t* e, md_gl_mol_t* mol) {
     if (rep->split_heads) e->base.points.radius = c->split_radius;
 
     if (rep->lipid > 0.0f && c->points.max_radius > 0.0f) {
-        e->base.pick_points = rep->pick.head;
-        emit_spheres(e, rep->lipid);
-        e->base.pick_points = rep->pick.tail;
+        const md_urange_t unknown = c->parts.unknown;
+        e->base.pick_points = pick_base(rep->pick.head, c->head_count);
+        emit_spheres(e, 0, unknown.beg, rep->lipid);
+        e->base.pick_points = pick_base(rep->pick.lipid, c->lipid_count);
+        emit_spheres(e, unknown.beg, unknown.end, rep->lipid);
+        e->base.pick_points = pick_base(rep->pick.tail, c->tail_count);
         emit_spline(e, &c->tails, UINT32_MAX, MD_GL_PROFILE_TUBE, rep->lipid, 1.0f, 0.0f);
     }
     if (rep->nucleic > 0.0f) {
-        e->base.pick_points = rep->pick.nucleotide;
+        e->base.pick_points = pick_base(rep->pick.nucleotide, c->nucleotide_count);
         emit_spline(e, &c->bands, UINT32_MAX, MD_GL_PROFILE_TUBE, rep->nucleic, rep->band, 0.0f);
         if (c->slabs.count > 0) {
             md_gl_batch_t batch = e->base;
             batch.kind       = MD_GL_SLABS;
             batch.count      = c->slabs.count;
-            batch.pick_prims = rep->pick.nucleotide;
+            batch.pick_prims = e->base.pick_points;
             batch.slabs.index  = c->slabs;
             batch.slabs.radius = RIM_RADIUS * rep->rim * rep->nucleic;
             batch.slabs.plate  = RIM_PLATE;
@@ -818,7 +843,7 @@ static size_t emit_rep(md_gl_batch_t* out, size_t cap, md_gl_mol_t* mol, const m
             .points      = mol->atoms,
             .copies      = rep->copies,
             .subset      = rep->subset,
-            .pick_points = rep->pick.atom,
+            .pick_points = pick_base(rep->pick.atom, mol->atoms.count),
             .pick_prims  = UINT32_MAX,
             .max_length  = rep->max_bond_length,
         },
@@ -830,7 +855,7 @@ static size_t emit_rep(md_gl_batch_t* out, size_t cap, md_gl_mol_t* mol, const m
 
     switch (rep->type) {
     case MD_GL_REP_SPACE_FILL:
-        emit_spheres(&e, rep->ball);
+        emit_spheres(&e, 0, mol->atoms.count, rep->ball);
         return e.count;
 
     case MD_GL_REP_LICORICE:
@@ -846,31 +871,31 @@ static size_t emit_rep(md_gl_batch_t* out, size_t cap, md_gl_mol_t* mol, const m
             .coloring         = rep->coloring,
         };
         bond_styles(sticks.styles, rep);
-        emit_sticks(&e, &mol->bonds, count, rep->pick.bond, rep->max_bond_length, sticks);
+        emit_sticks(&e, &mol->bonds, count, pick_base(rep->pick.bond, mol->bonds.index.count - mol->partner_count), rep->max_bond_length, sticks);
         if (rep->bond_orders && mol->circles.count) {
             md_gl_batch_t batch = e.base;
             batch.kind       = MD_GL_CIRCLES;
             batch.count      = mol->circles.count;
-            batch.pick_prims = rep->pick.ring;
+            batch.pick_prims = pick_base(rep->pick.ring, mol->ring_count);
             batch.circles.index    = mol->circles;
             batch.circles.radius   = stick;
             batch.circles.spread   = spread;
             batch.circles.coloring = rep->coloring;
             emit(&e, &batch);
         }
-        if (rep->chain_gaps) emit_gaps(&e, &mol->link_gaps, GAP_RADIUS_LINK * stick, rep->coloring);
-        if (rep->type == MD_GL_REP_BALL_AND_STICK) emit_spheres(&e, ball);
+        if (rep->chain_gaps) emit_gaps(&e, mol, &mol->link_gaps, GAP_RADIUS_LINK * stick, rep->coloring);
+        if (rep->type == MD_GL_REP_BALL_AND_STICK) emit_spheres(&e, 0, mol->atoms.count, ball);
         break;
     }
 
     case MD_GL_REP_RIBBONS:
-        emit_spline(&e, &mol->backbone, rep->pick.segment, MD_GL_PROFILE_RIBBON, rep->width, 0.1f * rep->thickness, 0.0f);
-        if (rep->chain_gaps) emit_gaps(&e, &mol->trace_gaps, GAP_RADIUS_TRACE * 0.2f * rep->thickness, (md_gl_coloring_t){ .mode = MD_GL_COLOR_SMOOTH });
+        emit_spline(&e, &mol->backbone, pick_base(rep->pick.segment, mol->backbone.count), MD_GL_PROFILE_RIBBON, rep->width, 0.1f * rep->thickness, 0.0f);
+        if (rep->chain_gaps) emit_gaps(&e, mol, &mol->trace_gaps, GAP_RADIUS_TRACE * 0.2f * rep->thickness, (md_gl_coloring_t){ .mode = MD_GL_COLOR_SMOOTH });
         return e.count;
 
     case MD_GL_REP_CARTOON:
-        emit_spline(&e, &mol->backbone, rep->pick.segment, MD_GL_PROFILE_CARTOON, rep->coil, rep->helix, rep->sheet);
-        if (rep->chain_gaps) emit_gaps(&e, &mol->trace_gaps, GAP_RADIUS_TRACE * 0.2f * rep->coil, (md_gl_coloring_t){ .mode = MD_GL_COLOR_SMOOTH });
+        emit_spline(&e, &mol->backbone, pick_base(rep->pick.segment, mol->backbone.count), MD_GL_PROFILE_CARTOON, rep->coil, rep->helix, rep->sheet);
+        if (rep->chain_gaps) emit_gaps(&e, mol, &mol->trace_gaps, GAP_RADIUS_TRACE * 0.2f * rep->coil, (md_gl_coloring_t){ .mode = MD_GL_COLOR_SMOOTH });
         emit_cartoon(&e, mol);
         return e.count;
 
@@ -892,7 +917,7 @@ static size_t emit_rep(md_gl_batch_t* out, size_t cap, md_gl_mol_t* mol, const m
             .coloring         = rep->coloring,
         };
         extra_styles(sticks.styles, rep->dashes);
-        emit_sticks(&e, rep->bonds, rep->bonds->index.count, rep->pick.extra_bond, rep->max_bond_length, sticks);
+        emit_sticks(&e, rep->bonds, rep->bonds->index.count, pick_base(rep->pick.extra_bond, rep->bonds->index.count), rep->max_bond_length, sticks);
     }
     return e.count;
 }

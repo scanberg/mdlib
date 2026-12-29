@@ -131,6 +131,38 @@ UTEST(gl_cartoon, martini_phospholipids_split_and_sterols_do_not) {
     md_arena_allocator_destroy(alloc);
 }
 
+// A hopanoid is all rings, whose head is not known: one sphere for the lipid, which picks as it
+UTEST(gl_cartoon, lipids_without_a_known_head_are_a_sphere_each) {
+    md_allocator_i* alloc = md_arena_allocator_create(md_get_heap_allocator(), MD_MEGABYTES(4));
+    md_system_t sys = { .alloc = alloc };
+    md_system_state_t st = { .alloc = alloc };
+    ASSERT_TRUE(md_tpr_system_init_from_file(&sys, &st, MD_STR_LIT(MD_UNITTEST_DATA_DIR "/martini/martini2_lipids.tpr"), NULL));
+    ASSERT_TRUE(md_system_infer(&sys, &st, NULL));
+
+    md_gl_cartoon_t g;
+    md_gl_cartoon_init(&g, &sys, alloc);
+
+    uint32_t p = g.unknown.beg;
+    for (uint32_t i = 0; i < sys.lipid.count; ++i) {
+        if (sys.lipid.head_offset[i] < sys.lipid.head_offset[i + 1]) continue;
+        ASSERT_LT(p, g.unknown.end);
+        EXPECT_EQ(i, g.point.pick[p]);
+        EXPECT_EQ(EITHER, sphere_of(&g, p));
+        p += 1;
+    }
+    EXPECT_GT(p, g.unknown.beg);
+    EXPECT_EQ(p, g.unknown.end);
+    // The other spheres are of heads, before them
+    for (uint32_t i = 0; i < g.point.count; ++i) {
+        if (sphere_of(&g, i) == NO_SPHERE || (g.unknown.beg <= i && i < g.unknown.end)) continue;
+        EXPECT_LT(i, g.unknown.beg);
+        EXPECT_LT(g.point.pick[i], (uint32_t)sys.lipid.head.count);
+    }
+
+    md_gl_cartoon_free(&g);
+    md_arena_allocator_destroy(alloc);
+}
+
 // The optimal LINCS cholesterol of Martini 2 carries the mass of its rings on dummies which do not interact (VOH V1 V2
 // V3), its ring beads virtual sites of them, so the spine of its skeleton runs over the dummies to the side chain. It is
 // drawn as the cholesterol of 8 beads is: the slab of its ring beads, then the side chain C1 C2, and no control point on

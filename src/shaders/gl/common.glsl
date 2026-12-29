@@ -58,7 +58,7 @@ layout (std140) uniform Batch {
     uint  u_prim_count;
     uint  u_block_count;        // Blocks per copy (quad_primitive)
     int   u_block_list;         // Where they are listed in u_blocks, -1 for all of them in order
-    uint  u_pick_points;        // Point i picks as this + i, or + what it is given
+    uint  u_pick_points;        // Point i picks as this + i, or + what it is given, or NONE for as nothing
     uint  u_pick_prims;         // Primitive i as this + i, or NONE for as its points
     float u_max_d2;             // The longest distance between points a primitive joins, squared
     float u_radius;             // Of the sticks, of the rim of a slab. Of spheres: times that of the point. Of lines: half their

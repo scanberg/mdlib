@@ -268,7 +268,7 @@ void main() {
 
     // What it picks as: a partner as its stick and a gap as what it is of, which their refs name
     uint id = (shape == SHAPE_PARTNER || shape == SHAPE_GAP) ? ref.z : prim;
-    OUT.pick          = u_pick_prims != NONE ? u_pick_prims + id : NONE;
+    OUT.pick          = prim_pick(id);
     OUT.pick_point[0] = point_pick(pair.x);
     OUT.pick_point[1] = point_pick(pair.y);
     OUT.color[0]      = color_a;
