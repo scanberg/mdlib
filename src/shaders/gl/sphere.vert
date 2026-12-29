@@ -58,7 +58,7 @@ void main() {
 
 #if ORTHO
     OUT.view_pos = sphere.xyz + vec3(uv * r, 0.0);
-    gl_Position  = u_view_to_clip * vec4(OUT.view_pos + vec3(0.0, 0.0, r), 1.0);
+    gl_Position  = clip_position(u_view_to_clip * vec4(OUT.view_pos + vec3(0.0, 0.0, r), 1.0));
 #else
     // On the plane of the sphere's nearest point. Taken back to view space from its image and that depth rather than through
     // the inverse projection, which has few digits left for what is far away.
@@ -67,6 +67,6 @@ void main() {
     vec2  ndc    = vec2(uv.x < 0.0 ? aabb.x : aabb.y, uv.y < 0.0 ? aabb.z : aabb.w);
     vec2  at     = (ndc + u_view_to_clip[2].xy) / vec2(u_view_to_clip[0][0], u_view_to_clip[1][1]);
     OUT.view_pos = vec3(at * -z, z);
-    gl_Position  = vec4(ndc, -u_view_to_clip[2][2] - u_view_to_clip[3][2] / z, 1.0);
+    gl_Position  = clip_position(vec4(ndc, -u_view_to_clip[2][2] - u_view_to_clip[3][2] / z, 1.0));
 #endif
 }

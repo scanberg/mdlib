@@ -6,7 +6,8 @@
 // of several strings, so none of the files is a shader of its own.
 //
 // ORTHO: 1 for an orthographic projection, 0 for a perspective one: every program exists for both. MARKS: 1 for the marks of
-// the selection and the highlight (md_gl_marks_t), 0 for the G-buffer. FLAG_*: those of md_gl.h.
+// the selection and the highlight (md_gl_marks_t), 0 for the G-buffer. CLIP_CONTROL: 1 where clip space has a z from 0 to w, 0
+// where it is from -w to w. FLAG_*: those of md_gl.h.
 
 #ifndef ORTHO
 #define ORTHO 0
@@ -19,9 +20,8 @@ layout (std140) uniform Frame {
     mat4  u_world_to_view;
     mat4  u_world_to_view_normal;
     mat4  u_world_to_clip;
-    mat4  u_view_to_clip;
+    mat4  u_view_to_clip;       // z / w is the depth: 1 at the near plane, 0 at the far plane
     mat4  u_view_to_world;
-    mat4  u_clip_to_view;
     mat4  u_prev_world_to_clip;
     mat4  u_curr_view_to_prev_clip;
     vec4  u_jitter_uv;          // Of this frame (xy) and of the previous one (zw)

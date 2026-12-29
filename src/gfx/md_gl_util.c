@@ -13,6 +13,13 @@ md_float2_t md_gl_jitter_uv(const md_float4x4_t* proj) {
     return (md_float2_t){c[0] * s, c[1] * s};
 }
 
+md_float4x4_t md_gl_reverse_depth(const md_float4x4_t* proj) {
+    // From z / w in [-1, 1], where the near plane is -1
+    md_float4x4_t r = *proj;
+    for (int i = 0; i < 4; ++i) r.elem[i][2] = 0.5f * (r.elem[i][3] - r.elem[i][2]);
+    return r;
+}
+
 static void debug_group_push(const char* label) {
     if (glPushDebugGroup) glPushDebugGroup(GL_DEBUG_SOURCE_APPLICATION, 0, -1, label);
 }

@@ -17,6 +17,7 @@
 #include <math.h>
 #include <stddef.h>     // offsetof
 #include <stdio.h>      // snprintf
+#include <string.h>     // strcmp
 
 #include <GL/gl3w.h>
 
@@ -117,7 +118,6 @@ typedef struct {
     md_float4x4_t world_to_clip;
     md_float4x4_t view_to_clip;
     md_float4x4_t view_to_world;
-    md_float4x4_t clip_to_view;
     md_float4x4_t prev_world_to_clip;
     md_float4x4_t curr_view_to_prev_clip;
     md_float4_t   jitter_uv;
@@ -148,7 +148,7 @@ typedef struct {
     float    style[MD_GL_MAX_STICK_STYLES][4];
 } gl_batch_t;
 
-MD_STATIC_ASSERT(sizeof(gl_frame_t) == 8 * 64 + 32, "std140 layout of Frame");
+MD_STATIC_ASSERT(sizeof(gl_frame_t) == 7 * 64 + 32, "std140 layout of Frame");
 MD_STATIC_ASSERT(offsetof(gl_batch_t, scale) == 64 && sizeof(gl_batch_t) == 80 + MD_GL_MAX_STICK_STYLES * 16, "std140 layout of Batch");
 
 enum {
@@ -199,6 +199,7 @@ typedef struct {
 static struct {
     program_t program[2][2][PROGRAM_COUNT];     // [into the marks][of an orthographic projection]
     GLuint vao;                 // Without attributes: core GL draws nothing without one
+    bool   clip_control;        // There is glClipControl (GL 4.5): not on macOS
     GLuint quad_index;          // u16, BLOCK quads
     GLuint quad_index_capture;  // The first triangle of each
     GLuint uniform_buffer;      // Of the last draw: a gl_frame_t, then a gl_batch_t for each batch
@@ -673,9 +674,9 @@ static bool program_create(program_t* program, uint32_t kind, bool ortho, bool m
     }
 
     char defines[256];
-    const int len = snprintf(defines, sizeof(defines), "#version 410 core\n#define ORTHO %d\n#define RAYCAST %d\n#define PROFILE %d\n#define MARKS %d\n"
+    const int len = snprintf(defines, sizeof(defines), "#version 410 core\n#define ORTHO %d\n#define RAYCAST %d\n#define PROFILE %d\n#define MARKS %d\n#define CLIP_CONTROL %d\n"
                              "#define FLAG_HIGHLIGHTED %du\n#define FLAG_SELECTED %du\n#define FLAG_DIMMED %du\n#define FLAG_GROUP_SHIFT %du\n",
-                             (int)ortho, (int)raycast, spline ? (int)(kind - PROGRAM_SPLINE) : 0, (int)marks,
+                             (int)ortho, (int)raycast, spline ? (int)(kind - PROGRAM_SPLINE) : 0, (int)marks, (int)ctx.clip_control,
                              MD_GL_FLAG_HIGHLIGHTED, MD_GL_FLAG_SELECTED, MD_GL_FLAG_DIMMED, MD_GL_FLAG_GROUP_SHIFT);
     const md_str_t head = {defines, (size_t)len};
 
@@ -1321,6 +1322,15 @@ static void spline_mesh_create(spline_mesh_t* mesh, md_gl_profile_t profile, uin
 
 // ### INITIALIZE ###
 
+static bool has_extension(const char* name) {
+    GLint count = 0;
+    glGetIntegerv(GL_NUM_EXTENSIONS, &count);
+    for (GLint i = 0; i < count; ++i) {
+        if (strcmp((const char*)glGetStringi(GL_EXTENSIONS, (GLuint)i), name) == 0) return true;
+    }
+    return false;
+}
+
 bool md_gl_initialize(void) {
     if (ctx.vao) return true;
 
@@ -1329,6 +1339,7 @@ bool md_gl_initialize(void) {
         return false;
     }
 
+    ctx.clip_control = glClipControl && (gl3wIsSupported(4, 5) || has_extension("GL_ARB_clip_control"));
     glGetIntegerv(GL_UNIFORM_BUFFER_OFFSET_ALIGNMENT, &ctx.uniform_align);
     glGenVertexArrays(1, &ctx.vao);
     glGenBuffers(1, &ctx.uniform_buffer);
@@ -1576,9 +1587,8 @@ static gl_frame_t frame_uniforms(const md_gl_frame_t* frame, float viewport_widt
     gl_frame_t f = {
         .world_to_view      = view,
         .world_to_clip      = md_float4x4_mul(proj, view),
-        .view_to_clip       = proj,
+        .view_to_clip       = md_gl_reverse_depth(&proj),
         .view_to_world      = md_float4x4_inverse(view),
-        .clip_to_view       = md_float4x4_inverse(proj),
         .prev_world_to_clip = md_float4x4_mul(prev_proj, prev_view),
         .saturation         = MD_CLAMP(frame->saturation, 0.0f, 1.0f),
         .near_plane         = is_ortho(&proj) ? (proj.elem[3][2] + 1.0f) / proj.elem[2][2] : proj.elem[3][2] / (proj.elem[2][2] - 1.0f),
@@ -2159,6 +2169,13 @@ static void frame_draw(const md_gl_frame_t* frame, bool marks) {
         GLint front_face = GL_CCW;
         if (mirrored) glGetIntegerv(GL_FRONT_FACE, &front_face);
 
+        GLint clip_origin = GL_LOWER_LEFT, clip_depth = GL_NEGATIVE_ONE_TO_ONE;
+        if (ctx.clip_control) {
+            glGetIntegerv(GL_CLIP_ORIGIN, &clip_origin);
+            glGetIntegerv(GL_CLIP_DEPTH_MODE, &clip_depth);
+            glClipControl((GLenum)clip_origin, GL_ZERO_TO_ONE);
+        }
+
         glBindVertexArray(ctx.vao);
         unit_bind(UNIT_INSTANCES, ctx.instances, false);
         unit_bind(UNIT_BLOCKS,    ctx.blocks,    true);
@@ -2176,6 +2193,7 @@ static void frame_draw(const md_gl_frame_t* frame, bool marks) {
         glBindVertexArray(0);
         glUseProgram(0);
         units_unbind(UNIT_COUNT);
+        if (ctx.clip_control) glClipControl((GLenum)clip_origin, (GLenum)clip_depth);
     }
 
     md_temp_end(temp);

@@ -1,13 +1,13 @@
 // RAYCAST: the program raycasts within quads, which lie in front of what is hit (common_vert.glsl): the depth only
-// increases, so the depth test can run before the shader.
+// decreases, so the depth test can run before the shader.
 #if RAYCAST
 #ifdef GL_ARB_conservative_depth
-layout (depth_greater) out float gl_FragDepth;
+layout (depth_less) out float gl_FragDepth;
 #endif
 
 void write_depth(vec3 view_coord) {
     vec4 clip = u_view_to_clip * vec4(view_coord, 1.0);
-    gl_FragDepth = (clip.z / clip.w) * 0.5 + 0.5;
+    gl_FragDepth = clip.z / clip.w;
 }
 #endif
 

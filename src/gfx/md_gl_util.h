@@ -33,6 +33,9 @@ uint32_t md_gl_program_create(const md_gl_program_desc_t* desc);
 // How far a projection is off center, which is the jitter of the frame, as a fraction of the view
 md_float2_t md_gl_jitter_uv(const md_float4x4_t* proj);
 
+// The projection, with z / w the depth of the G-buffer: 1 at the near plane, 0 at the far plane
+md_float4x4_t md_gl_reverse_depth(const md_float4x4_t* proj);
+
 // Sections of a frame, for md_gl_set_profiler
 void md_gl_section_push(const char* label);
 void md_gl_section_pop(void);

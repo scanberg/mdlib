@@ -327,5 +327,5 @@ void main() {
     // The instance is the part of the spline that belongs to one control point: it picks as that, or as the point it follows
     OUT.pick        = u_pick_prims != NONE ? u_pick_prims + c : point_pick(texelFetch(u_spline_points, int(c) * 3).w);
     OUT.flags       = flags;
-    gl_Position     = u_view_to_clip * vec4(OUT.view_coord, 1.0);
+    gl_Position     = clip_position(u_view_to_clip * vec4(OUT.view_coord, 1.0));
 }

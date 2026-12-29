@@ -54,7 +54,7 @@ bool md_gl_gbuffer_resize(md_gl_gbuffer_t* g, int width, int height) {
 
     g->width  = width;
     g->height = height;
-    texture_make(&g->depth,    GL_DEPTH_COMPONENT24, GL_DEPTH_COMPONENT, GL_UNSIGNED_INT,   width, height, GL_NEAREST);
+    texture_make(&g->depth,    GL_DEPTH_COMPONENT32F, GL_DEPTH_COMPONENT, GL_FLOAT,         width, height, GL_NEAREST);
     texture_make(&g->color,    GL_RGBA8,             GL_RGBA,            GL_UNSIGNED_BYTE,  width, height, GL_NEAREST);
     texture_make(&g->normal,   GL_RG16,              GL_RG,              GL_UNSIGNED_SHORT, width, height, GL_NEAREST);
     texture_make(&g->velocity, GL_RG16F,             GL_RG,              GL_HALF_FLOAT,     width, height, GL_NEAREST);
@@ -107,7 +107,7 @@ static void framebuffer_bind(uint32_t fbo, int width, int height) {
 
 static void state_surfaces(void) {
     glEnable(GL_DEPTH_TEST);
-    glDepthFunc(GL_LESS);
+    glDepthFunc(GL_GREATER);
     glDepthMask(GL_TRUE);
     glDisable(GL_BLEND);
     glEnable(GL_CULL_FACE);
@@ -153,7 +153,7 @@ void md_gl_gbuffer_begin(const md_gl_gbuffer_t* g) {
     static const GLenum pick = GL_COLOR_ATTACHMENT0 + MD_GL_GBUFFER_PICK;
     static const GLfloat zero[4]    = {0, 0, 0, 0};
     static const GLuint  nothing[4] = {UINT32_MAX, UINT32_MAX, UINT32_MAX, UINT32_MAX};
-    static const GLfloat far_plane  = 1.0f;
+    static const GLfloat far_plane  = 0.0f;
     framebuffer_bind(g->fbo, g->width, g->height);
     state_surfaces();
     glDrawBuffers((GLsizei)MD_COUNTOF(colors), colors);
@@ -240,12 +240,13 @@ void md_gl_gbuffer_set_uniforms(uint32_t program, const md_gl_camera_t* camera) 
     const md_float4x4_t prev_proj = camera->prev_proj ? md_float4x4_load(camera->prev_proj) : proj;
 
     // As the frame block has them (frame_uniforms in md_gl.c)
+    const md_float4x4_t view_to_clip           = md_gl_reverse_depth(&proj);
     const md_float4x4_t curr_view_to_prev_clip = md_float4x4_mul(md_float4x4_mul(prev_proj, prev_view), md_float4x4_inverse(view));
     const md_float2_t jitter      = md_gl_jitter_uv(&proj);
     const md_float2_t prev_jitter = md_gl_jitter_uv(&prev_proj);
 
     // One which the program does not have is at -1, which is ignored
-    glUniformMatrix4fv(glGetUniformLocation(program, "u_view_to_clip"), 1, GL_FALSE, &proj.elem[0][0]);
+    glUniformMatrix4fv(glGetUniformLocation(program, "u_view_to_clip"), 1, GL_FALSE, &view_to_clip.elem[0][0]);
     glUniformMatrix4fv(glGetUniformLocation(program, "u_curr_view_to_prev_clip"), 1, GL_FALSE, &curr_view_to_prev_clip.elem[0][0]);
     glUniform4f(glGetUniformLocation(program, "u_jitter_uv"), jitter.x, jitter.y, prev_jitter.x, prev_jitter.y);
 }

@@ -122,7 +122,7 @@ void                  md_gl_post_history_destroy(md_gl_post_history_t* history);
 typedef struct md_gl_post_input_t {
     // Of the viewport's size, or smaller: it is then upscaled to it, by TAA where that is on. Its overlay is put over the scene
     const md_gl_gbuffer_t* gbuffer;
-    md_gl_camera_t camera;          // It was drawn with. The views rigid, the projections with a near and a far plane
+    md_gl_camera_t camera;          // It was drawn with. The views rigid. The far plane can be at infinity
     // Of this view. It is only used for a camera whose previous view and projection are those of the frame before in it. NULL: that
     // of md_gl_post_t, for where there is one view
     md_gl_post_history_t* history;

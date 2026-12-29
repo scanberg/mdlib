@@ -5,15 +5,16 @@
 #endif
 
 uniform sampler2D u_tex_depth;
-uniform vec3 u_clip_info;           // z_n * z_f, z_n - z_f, z_f
+uniform vec2 u_depth_row;           // Of the projection: the depth times w is x * z + y, z in view space
+uniform float u_z_far;              // Where the depth is 0
 
 out vec4 out_frag;
 
 void main() {
     float d = texelFetch(u_tex_depth, ivec2(gl_FragCoord.xy), 0).x;
 #if PERSPECTIVE
-    out_frag = vec4(u_clip_info.x / (d * u_clip_info.y + u_clip_info.z));
+    out_frag = vec4(d > 0.0 ? u_depth_row.y / (d + u_depth_row.x) : u_z_far);
 #else
-    out_frag = vec4(u_clip_info.y + u_clip_info.z - d * u_clip_info.y);
+    out_frag = vec4((u_depth_row.y - d) / u_depth_row.x);
 #endif
 }

@@ -13,12 +13,12 @@ bool mark_in_view(vec3 view_coord, vec3 view_normal) {
     ivec2 size  = textureSize(u_scene_depth, 0);
     ivec2 texel = clamp(ivec2(uv * vec2(size)), ivec2(0), size - 1);
     float depth = texelFetch(u_scene_depth, texel, 0).r;
-    vec4  scene = u_clip_to_view * vec4(uv * 2.0 - 1.0, depth * 2.0 - 1.0, 1.0);
-    float scene_z = -scene.z / scene.w;
+    bool  ortho = u_view_to_clip[3][3] != 0.0;
+    vec2  row   = vec2(u_view_to_clip[2][2], u_view_to_clip[3][2]);
+    float scene_z = ortho ? (row.y - depth) / row.x : row.y / (depth + row.x);
     float z = -view_coord.z;
 
     // The size of a pixel of the scene where the fragment is, and the slope of its surface to the view
-    bool  ortho  = u_view_to_clip[3][3] != 0.0;
     float pixel  = 2.0 * (ortho ? 1.0 : z) / (u_view_to_clip[1][1] * float(size.y));
     float facing = abs(dot(view_normal, ortho ? vec3(0.0, 0.0, 1.0) : normalize(view_coord)));
     float slope = sqrt(max(1.0 - facing * facing, 0.0)) / max(facing, 0.125);

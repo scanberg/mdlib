@@ -51,7 +51,8 @@ typedef struct md_gl_gbuffer_t {
     uint32_t fbo;
 
     // The nearest surface
-    uint32_t depth;         // DEPTH_COMPONENT24
+    uint32_t depth;         // DEPTH_COMPONENT32F. Reversed: 1 at the near plane, 0 at the far plane and where nothing is, for the
+                            //          relative precision to be the same at all distances
     uint32_t color;         // RGBA8.   Alpha 0: nothing there, 1/255: shown as it is, not lit
     uint32_t normal;        // RG16.    In view space, as a spheremap: n.xy / sqrt(8 n.z + 8) + 0.5
     uint32_t velocity;      // RG16F.   The displacement since the last frame as a fraction of the view, without that of the jitter
@@ -73,8 +74,8 @@ void md_gl_gbuffer_free(md_gl_gbuffer_t* gbuffer);
 uint32_t md_gl_gbuffer_radiance(md_gl_gbuffer_t* gbuffer);
 uint32_t md_gl_gbuffer_radiance_depth(md_gl_gbuffer_t* gbuffer);
 
-// For surfaces, all of the viewport: depth tested and written, back faces culled, not blended. begin also clears it, but for the
-// radiance
+// For surfaces, all of the viewport: depth tested (GL_GREATER) and written, back faces culled, not blended. begin also clears it,
+// but for the radiance
 void md_gl_gbuffer_begin(const md_gl_gbuffer_t* gbuffer);
 void md_gl_gbuffer_bind(const md_gl_gbuffer_t* gbuffer);
 // For what goes over the image, in display colors with a straight alpha: blended in the order it is drawn, without depth nor
@@ -113,7 +114,7 @@ void md_gl_marks_end(void);
 //   void write_gbuffer(vec3 view_coord, vec3 view_vel, vec3 view_normal, vec4 color, uint pick);
 //
 // view_vel is the displacement since the previous frame. It has the uniform u_view_to_clip (mat4), for a shader which writes its
-// depth.
+// depth: that of a point in clip space is z / w.
 md_str_t md_gl_gbuffer_glsl(void);
 
 // Sets those uniforms of the program, which has to be in use, for what it draws with this camera

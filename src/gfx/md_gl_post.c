@@ -180,7 +180,8 @@ typedef struct {
     md_float2_t jitter, prev_jitter;            // In pixels of the G-buffer
     md_float4_t proj_info, prev_proj_info;
     float pixel_scale;              // The size of a pixel in the world: at depth 1 (perspective), or anywhere (orthographic)
-    float z_near, z_far;
+    md_float2_t depth_row;          // Of the projection: the depth times w is x * z + y, z in view space
+    float z_far;
     int region[4];                  // What is processed: from (x, y) to (x, y), in pixels. All 0: everything
 } view_t;
 
@@ -517,6 +518,9 @@ static md_float4x4_t matrix_load(const float* m) {
     return r;
 }
 
+// Instead of the distance to a far plane at infinity: its square is still a number
+#define Z_INFINITE 1.0e18f
+
 static view_t view_make(const md_gl_post_input_t* in, int out_width, int out_height) {
     const md_gl_camera_t* c = &in->camera;
     const int width  = in->gbuffer->width;
@@ -530,10 +534,9 @@ static view_t view_make(const md_gl_post_input_t* in, int out_width, int out_hei
     v.perspective    = is_perspective(&v.proj);
     // As the depths were made: of a far plane far away there is little left in the projection, but what is lost of it is lost there
     // too
-    const float a = v.proj.elem[2][2];
-    const float b = v.proj.elem[3][2];
-    v.z_near         = v.perspective ? b / (a - 1.0f) : (b + 1.0f) / a;
-    v.z_far          = v.perspective ? b / (a + 1.0f) : (b - 1.0f) / a;
+    const md_float4x4_t view_to_clip = md_gl_reverse_depth(&v.proj);
+    v.depth_row      = (md_float2_t){view_to_clip.elem[2][2], view_to_clip.elem[3][2]};
+    v.z_far          = MD_MIN(v.depth_row.y / v.depth_row.x, Z_INFINITE);      // Where the depth is 0
     v.jitter         = jitter_make(&v.proj, width, height);
     v.prev_jitter    = jitter_make(&v.prev_proj, width, height);
     v.proj_info      = proj_info_make(&v.proj);
@@ -653,8 +656,8 @@ static void linearize_depth(md_gl_post_t* post, const view_t* v, GLuint depth, b
     md_gl_section_push("Linearize Depth");
     target_set(post, v->width, v->height, 0, TEXTURES(post->depth));
     const GLuint p = program_use(post, PROGRAM_DEPTH_LINEAR + v->perspective, TEXTURES(depth));
-    const md_float3_t clip_info = {v->z_near * v->z_far, v->z_near - v->z_far, v->z_far};
-    set_vec3(p, "u_clip_info", &clip_info, 1);
+    set_vec2(p, "u_depth_row", v->depth_row.x, v->depth_row.y);
+    set_float(p, "u_z_far", v->z_far);
     draw();
     md_gl_section_pop();
 

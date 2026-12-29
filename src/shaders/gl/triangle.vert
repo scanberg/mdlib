@@ -45,5 +45,5 @@ void main() {
     OUT.view_normal = mat3(u_world_to_view_normal) * instance_vector(normal);
     OUT.pick        = u_pick_prims != NONE ? u_pick_prims + prim : point_pick(point[0]);
     OUT.flags       = flags;
-    gl_Position     = u_view_to_clip * vec4(OUT.view_coord, 1.0);
+    gl_Position     = clip_position(u_view_to_clip * vec4(OUT.view_coord, 1.0));
 }

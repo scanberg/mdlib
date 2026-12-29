@@ -85,6 +85,15 @@ uint quad_primitive() {
     return p < u_prim_count ? u_first + p : NONE;
 }
 
+// gl_Position of a point in clip space (u_view_to_clip). Without clip control GL maps the depth back from [-1, 1], which rounds
+// it to 24 bits: no worse than a fixed point depth, but without what the reversed one gains.
+vec4 clip_position(vec4 clip) {
+#if !CLIP_CONTROL
+    clip.z = 2.0 * clip.z - clip.w;
+#endif
+    return clip;
+}
+
 // All vertices of a primitive which is not drawn are here: no area, no fragments
 void cull() {
     gl_Position = vec4(2.0, 2.0, 2.0, 1.0);
@@ -96,11 +105,11 @@ void cull() {
 #define MARGIN (u_pixel * (1.0 / 32.0))
 
 // A corner of such a quad. The quad is in front of what is raycast within it, so the depth the fragment shader writes only
-// increases (layout (depth_greater)); it is kept behind the near plane, its depth does not change its image.
+// decreases (layout (depth_less)); it is kept behind the near plane, its depth does not change its image.
 void emit_corner(vec3 view_pos) {
     vec4 clip = u_view_to_clip * vec4(view_pos, 1.0);
-    clip.z = max(clip.z, -clip.w * (1.0 - 1.0e-6));
-    gl_Position = clip;
+    clip.z = min(clip.z, clip.w * (1.0 - 1.0e-6));
+    gl_Position = clip_position(clip);
 }
 
 // The image of a point in front of the eye, on the image plane z = -1 (orthographic: the view plane)
