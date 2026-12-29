@@ -25,6 +25,7 @@
 //   md_gl_draw(&(md_gl_frame_t){ .camera = { .view = view, .proj = proj }, .batches = batches, .batch_count = count });
 
 #include <md_gl.h>
+#include <md_gl_cartoon.h>
 
 #include <md_backbone.h>
 #include <md_bond.h>
@@ -139,6 +140,16 @@ typedef struct md_gl_rep_t {
     float width, thickness;         // RIBBONS
     float coil, sheet, helix;       // CARTOON
 
+    // CARTOON: the lipids and nucleic acids, which go along with the backbone of the proteins
+    struct {
+        md_gl_cartoon_t*      shapes;   // Placed where the atoms are. NULL: only the proteins
+        md_gl_buffer_t        color;    // md_gl_cartoon_colors
+        const md_gl_subset_t* subset;   // As that of the atoms, of its points (md_gl_subset_set_mapped from its point.ref)
+        float scale;                    // All of it
+        float band;                     // and the thickness of the bands of nucleic acids: of 0.5 Å
+        float rim;                      // and the radius of the rims of their rings: of 0.2 Å
+    } cartoon;
+
     // LICORICE, BALL_AND_STICK, BONDS
     md_gl_coloring_t coloring;
     float max_bond_length;          // A longer one is across the periodic boundary, and is not drawn. 0: any
@@ -164,6 +175,7 @@ typedef struct md_gl_rep_t {
         uint32_t segment;           // Of the protein backbone
         uint32_t gap;               // The residue before it
         uint32_t extra_bond;        // Of bonds
+        uint32_t cartoon;           // md_gl_cartoon_pick_point
     } pick;
 } md_gl_rep_t;
 

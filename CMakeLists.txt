@@ -282,6 +282,9 @@ set(MD_IO_FILES
 set(MD_GFX_FILES
   src/gfx/md_gl.c
   src/gfx/md_gl.h
+  src/gfx/md_gl_cartoon.c
+  src/gfx/md_gl_cartoon.h
+  src/gfx/md_gl_cartoon_nucleobases.inl
   src/gfx/md_gl_gbuffer.c
   src/gfx/md_gl_gbuffer.h
   src/gfx/md_gl_list.c

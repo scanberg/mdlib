@@ -647,18 +647,45 @@ static void emit_gaps(emit_t* e, const md_gl_bonds_t* gaps, float radius, md_gl_
     emit_sticks(e, gaps, gaps->index.count, e->rep->pick.gap, 0.0f, (md_gl_sticks_t){ .styles = { gap_style }, .style_count = 1, .radius = radius, .coloring = coloring });
 }
 
-static void emit_spline(emit_t* e, md_gl_spline_t* spline, md_gl_profile_t profile, float s0, float s1, float s2) {
+static void emit_spline(emit_t* e, md_gl_spline_t* spline, uint32_t pick, md_gl_profile_t profile, float s0, float s1, float s2) {
     if (spline->count == 0) return;
     md_gl_batch_t batch = e->base;
     batch.kind       = MD_GL_SPLINES;
     batch.count      = spline->count;
-    batch.pick_prims = e->rep->pick.segment;
+    batch.pick_prims = pick;
     batch.splines.spline   = spline;
     batch.splines.profile  = profile;
     batch.splines.scale[0] = s0;
     batch.splines.scale[1] = s1;
     batch.splines.scale[2] = s2;
     emit(e, &batch);
+}
+
+// The lipids and nucleic acids, which go through points of their own
+static void emit_cartoon(emit_t* e) {
+    const md_gl_rep_t* rep = e->rep;
+    md_gl_cartoon_t* shapes = rep->cartoon.shapes;
+    if (!shapes || shapes->points.count == 0 || rep->cartoon.color.count != shapes->points.count) return;
+
+    const uint32_t pick_tubes = rep->pick.cartoon + shapes->points.count;
+    e->base.points       = shapes->points;
+    e->base.points.color = rep->cartoon.color;
+    e->base.subset       = rep->cartoon.subset;
+    e->base.pick_points  = rep->pick.cartoon;
+
+    if (shapes->sphere_count > 0) emit_spheres(e, rep->cartoon.scale);
+    emit_spline(e, &shapes->tubes, pick_tubes, MD_GL_PROFILE_TUBE, rep->cartoon.scale, rep->cartoon.band, 0.0f);
+    if (shapes->slabs.count > 0) {
+        md_gl_batch_t batch = e->base;
+        batch.kind       = MD_GL_SLABS;
+        batch.count      = shapes->slabs.count;
+        batch.pick_prims = pick_tubes + shapes->tubes.count;
+        batch.max_length = rep->max_bond_length;
+        batch.slabs.index  = shapes->slabs;
+        batch.slabs.radius = 0.2f * rep->cartoon.rim * rep->cartoon.scale;
+        batch.slabs.plate  = 0.6f;
+        emit(e, &batch);
+    }
 }
 
 // The bonds of the molecule: sticks, those of a coordinate bond (and whatever else is weaker) dashed
@@ -744,13 +771,14 @@ static size_t emit_rep(md_gl_batch_t* out, size_t cap, md_gl_mol_t* mol, const m
     }
 
     case MD_GL_REP_RIBBONS:
-        emit_spline(&e, &mol->backbone, MD_GL_PROFILE_RIBBON, rep->width, 0.1f * rep->thickness, 0.0f);
+        emit_spline(&e, &mol->backbone, rep->pick.segment, MD_GL_PROFILE_RIBBON, rep->width, 0.1f * rep->thickness, 0.0f);
         if (rep->chain_gaps) emit_gaps(&e, &mol->trace_gaps, GAP_RADIUS_TRACE * 0.2f * rep->thickness, (md_gl_coloring_t){ .mode = MD_GL_COLOR_SMOOTH });
         return e.count;
 
     case MD_GL_REP_CARTOON:
-        emit_spline(&e, &mol->backbone, MD_GL_PROFILE_CARTOON, rep->coil, rep->helix, rep->sheet);
+        emit_spline(&e, &mol->backbone, rep->pick.segment, MD_GL_PROFILE_CARTOON, rep->coil, rep->helix, rep->sheet);
         if (rep->chain_gaps) emit_gaps(&e, &mol->trace_gaps, GAP_RADIUS_TRACE * 0.2f * rep->coil, (md_gl_coloring_t){ .mode = MD_GL_COLOR_SMOOTH });
+        emit_cartoon(&e);
         return e.count;
 
     case MD_GL_REP_BONDS:

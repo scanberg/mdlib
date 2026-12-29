@@ -52,6 +52,7 @@ set (SRC_FILES
     test_point_cloud.c
     test_ring.c
     test_lipid.c
+    test_gl_cartoon.c
     test_monomer.c
     test_geom.c
     test_sort.c
