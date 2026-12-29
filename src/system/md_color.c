@@ -99,7 +99,7 @@ size_t md_system_atom_colors(uint32_t out[], size_t cap, const md_system_t* sys,
         }
         return sys->atom.count;
     }
-    if (by == MD_COLOR_BY_ATOM_INDEX) {
+    if (by == MD_COLOR_BY_PARTICLE_INDEX) {
         for (size_t i = 0; i < count; ++i) out[i] = md_color_of_value((uint32_t)i);
         return sys->atom.count;
     }

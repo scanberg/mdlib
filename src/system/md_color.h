@@ -12,7 +12,7 @@ struct md_system_t;
 // the same value has the same color in any system, and values next to each other have colors which are easy to tell apart.
 typedef enum md_color_by_t {
     MD_COLOR_BY_PARTICLE_TYPE,
-    MD_COLOR_BY_ATOM_INDEX,
+    MD_COLOR_BY_PARTICLE_INDEX,
     MD_COLOR_BY_RESIDUE_TYPE,
     MD_COLOR_BY_RESIDUE_NAME,
     MD_COLOR_BY_RESIDUE_SEQ_ID,

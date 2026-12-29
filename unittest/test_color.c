@@ -51,7 +51,7 @@ UTEST(color, atoms) {
     EXPECT_EQ(c[1], c[5]);      // CA
     EXPECT_NE(c[0], c[1]);
 
-    md_system_atom_colors(c, N, &sys, MD_COLOR_BY_ATOM_INDEX);
+    md_system_atom_colors(c, N, &sys, MD_COLOR_BY_PARTICLE_INDEX);
     for (uint32_t i = 0; i < N; ++i) EXPECT_EQ(md_color_of_value(i), c[i]);
 
     const md_color_by_t same[] = {MD_COLOR_BY_RESIDUE_TYPE, MD_COLOR_BY_RESIDUE_NAME, MD_COLOR_BY_CHAIN_ID, MD_COLOR_BY_CHAIN_INDEX, MD_COLOR_BY_PART_INDEX};
