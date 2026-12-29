@@ -23,6 +23,8 @@ void main() {
     float h  = b * b - (dot(center, center) - radius * radius);
     if (h < 0.0) discard;
     vec3 view_coord = rd * (-b - sqrt(h));
+    // Cut by the near plane. This is also what the line hits behind the eye
+    if (view_coord.z > -u_near) discard;
 #endif
 
     write_depth(view_coord);
