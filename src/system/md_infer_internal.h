@@ -150,14 +150,6 @@ typedef struct {
     bool     martini;   // A Martini system: residues of several beads which are Martini's, Martini water or polymers
 } martini_system_t;
 
-static inline md_str_t label_of_array(const void* data, size_t i) {
-    return ((const md_str_t*)data)[i];
-}
-
-static inline md_str_t label_of_atom(const void* data, size_t i) {
-    return md_atom_name((const md_atom_data_t*)data, i);
-}
-
 static inline void set_residue_kind(md_system_t* sys, size_t res_idx, md_residue_kind_t kind) {
     md_system_set_residue_kind(sys, res_idx, kind);
 }
@@ -224,15 +216,15 @@ bool mdi_polymer_chain_ends_between(const md_system_t* sys, size_t a, size_t b);
 // The atoms a link over a gap after residue res_idx joins (md_backbone.c): C and N, O3' and P, backbone beads
 md_atom_pair_t mdi_chain_gap_link(const md_system_t* sys, size_t res_idx);
 
-// md_martini.c
+// md_martini.c. names: those of the atoms, one each
 const martini_db_bead_t* mdi_martini_db_bead(const martini_db_residue_t* res, size_t k);
 const martini_db_residue_t* mdi_martini_db_match_molecule(uint32_t version, md_str_t res_name, const md_str_t labels[], size_t num_labels, uint8_t map[]);
 const martini_db_residue_t* mdi_martini_db_match_beads(uint32_t version, const md_str_t labels[], const float masses[], size_t num_labels, uint8_t map[]);
 const martini_db_residue_t* mdi_martini_db_unknown_variant(md_str_t res_name, const md_str_t labels[], size_t num_labels);
 bool mdi_martini_db_linked(md_str_t name);
 const martini_db_bead_t* mdi_martini_db_biopolymer_bead(uint32_t version, md_str_t res_name, const md_str_t labels[], size_t num_labels, size_t idx);
-martini_system_t mdi_martini_system_ex(const md_system_t* sys, md_str_t (*label)(const void*, size_t), const void* data, const struct md_executor_t* ex);
-martini_system_t mdi_martini_system(const md_system_t* sys, md_str_t (*label)(const void*, size_t), const void* data);
+martini_system_t mdi_martini_system_ex(const md_system_t* sys, md_str_source_t names, const struct md_executor_t* ex);
+martini_system_t mdi_martini_system(const md_system_t* sys, md_str_source_t names);
 void mdi_infer_coarse_grained_bonds(md_array(bond_pair_t)* candidates, const md_system_t* sys, const md_system_state_t* state, md_allocator_i* alloc);
 
 // CHEMISTRY in two steps (md_chem_perceive): computed from the system, which it only reads, and the rings given (the

@@ -26,6 +26,7 @@ set (SRC_FILES
     test_nonbonded.c
     test_infer_atomic_number.c
     test_str.c
+    test_str_source.c
     test_hash.c
     test_handle.c
     test_edr.c

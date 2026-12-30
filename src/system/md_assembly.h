@@ -40,7 +40,7 @@ typedef struct md_assembly_data_t {
 // One row of the description of an assembly, as the files give them: the instances which each of the operators copies
 // (mmCIF pdbx_struct_assembly_gen, a group of chains of REMARK 350 with its BIOMT)
 typedef struct md_assembly_gen_t {
-    md_name8_t                  assembly_id;
+    md_str_t                    assembly_id;    // Rows of the same id are of one assembly
     const md_instance_idx_t*    inst;
     size_t                      inst_count;
     const uint32_t*             oper;       // Indices of operators

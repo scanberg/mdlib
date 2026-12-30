@@ -161,7 +161,7 @@ typedef struct martini_votes_t {
     bool   martini;
 } martini_votes_t;
 
-static martini_votes_t martini_votes(const md_system_t* sys, md_str_t (*label)(const void*, size_t), const void* data, size_t res_beg, size_t res_end) {
+static martini_votes_t martini_votes(const md_system_t* sys, md_str_source_t names, size_t res_beg, size_t res_end) {
     martini_votes_t v = {0};
     md_str_t labels[256];
     uint8_t map[256];
@@ -191,7 +191,7 @@ static martini_votes_t martini_votes(const md_system_t* sys, md_str_t (*label)(c
         bool fits = false;
         for (size_t k = beg; k < end && !fits; ++k) fits = martini_db_residues[k].num_beads == n;
         if (!fits) continue;
-        for (size_t i = 0; i < n; ++i) labels[i] = label(data, range.beg + i);
+        md_str_source_extract(labels, names, range.beg, n);
         uint32_t versions = 0;
         for (size_t k = beg; k < end; ++k) {
             const martini_db_residue_t* res = &martini_db_residues[k];
@@ -213,8 +213,7 @@ static martini_votes_t martini_votes(const md_system_t* sys, md_str_t (*label)(c
 
 typedef struct martini_vote_task_t {
     const md_system_t* sys;
-    md_str_t (*label)(const void*, size_t);
-    const void* data;
+    md_str_source_t names;
     martini_votes_t* chunk;
 } martini_vote_task_t;
 
@@ -223,17 +222,17 @@ static void martini_vote_chunks(void* arg, uint32_t beg, uint32_t end, uint32_t 
     martini_vote_task_t* t = (martini_vote_task_t*)arg;
     for (uint32_t c = beg; c < end; ++c) {
         const size_t r_beg = (size_t)c * MARTINI_VOTE_CHUNK;
-        t->chunk[c] = martini_votes(t->sys, t->label, t->data, r_beg, MD_MIN(r_beg + MARTINI_VOTE_CHUNK, t->sys->residue.count));
+        t->chunk[c] = martini_votes(t->sys, t->names, r_beg, MD_MIN(r_beg + MARTINI_VOTE_CHUNK, t->sys->residue.count));
     }
 }
 
-martini_system_t mdi_martini_system_ex(const md_system_t* sys, md_str_t (*label)(const void*, size_t), const void* data, const md_executor_t* ex) {
+martini_system_t mdi_martini_system_ex(const md_system_t* sys, md_str_source_t names, const md_executor_t* ex) {
     martini_votes_t v = {0};
     const size_t num_chunks = MD_DIV_UP(sys->residue.count, MARTINI_VOTE_CHUNK);
     if (md_executor_num_threads(ex) > 1 && num_chunks > 1) {
         // A count of each chunk, summed: exact, whichever thread had which
         md_temp_scope_t temp = md_temp_begin();
-        martini_vote_task_t task = { sys, label, data, md_temp_alloc(temp, num_chunks * sizeof(martini_votes_t)) };
+        martini_vote_task_t task = { sys, names, md_temp_alloc(temp, num_chunks * sizeof(martini_votes_t)) };
         md_memset(task.chunk, 0, num_chunks * sizeof(martini_votes_t));
         md_parallel_for(ex, (uint32_t)num_chunks, 1, martini_vote_chunks, &task);
         for (size_t c = 0; c < num_chunks; ++c) {
@@ -242,7 +241,7 @@ martini_system_t mdi_martini_system_ex(const md_system_t* sys, md_str_t (*label)
         }
         md_temp_end(temp);
     } else {
-        v = martini_votes(sys, label, data, 0, sys->residue.count);
+        v = martini_votes(sys, names, 0, sys->residue.count);
     }
     martini_system_t result = { .version = MARTINI_3, .martini = v.martini };
     if (v.votes[0] > v.votes[2] && v.votes[0] >= v.votes[1]) result.version = MARTINI_2;
@@ -250,8 +249,8 @@ martini_system_t mdi_martini_system_ex(const md_system_t* sys, md_str_t (*label)
     return result;
 }
 
-martini_system_t mdi_martini_system(const md_system_t* sys, md_str_t (*label)(const void*, size_t), const void* data) {
-    return mdi_martini_system_ex(sys, label, data, NULL);
+martini_system_t mdi_martini_system(const md_system_t* sys, md_str_source_t names) {
+    return mdi_martini_system_ex(sys, names, NULL);
 }
 
 // Lipids by name: those of the Martini lipidomes (whose names the atomistic force fields mostly share: POPC, DPPC, CHOL,
@@ -318,7 +317,7 @@ static const martini_db_residue_t* martini_db_match_residue(const md_system_t* s
     if (n == 0 || n > 255) return NULL;
     const md_residue_kind_t kind = md_system_residue_kind(sys, res_idx);
     const bool biopolymer = kind == MD_RESIDUE_KIND_AMINO_ACID || kind == MD_RESIDUE_KIND_NUCLEOTIDE;
-    for (size_t i = 0; i < n; ++i) labels[i] = md_atom_name(&sys->atom, range.beg + i);
+    md_str_source_extract(labels, md_atom_name_source(&sys->atom), range.beg, n);
     size_t beg, end;
     martini_db_find(md_system_residue_name(sys, res_idx), &beg, &end);
     const martini_db_residue_t* other = NULL;
@@ -388,7 +387,7 @@ void mdi_infer_coarse_grained_bonds(md_array(bond_pair_t)* candidates, const md_
 
     md_str_t* labels = md_alloc(alloc, sizeof(md_str_t) * (max_len + 1));
     uint8_t map[256];
-    const uint32_t version = mdi_martini_system(sys, label_of_atom, &sys->atom).version;
+    const uint32_t version = mdi_martini_system(sys, md_atom_name_source(&sys->atom)).version;
 
     for (size_t ci = 0; ci < sys->residue.count; ++ci) {
         const md_residue_kind_t kind = md_system_residue_kind(sys, ci);
@@ -432,7 +431,7 @@ void mdi_infer_coarse_grained_bonds(md_array(bond_pair_t)* candidates, const md_
                     for (size_t i = p; i < n_res && same; ++i) same = md_str_eq(md_atom_name(&sys->atom, range.beg + i), md_atom_name(&sys->atom, range.beg + i % p));
                     if (same) period = p;
                 }
-                for (size_t i = 0; i < period; ++i) labels[i] = md_atom_name(&sys->atom, range.beg + i);
+                md_str_source_extract(labels, md_atom_name_source(&sys->atom), range.beg, period);
                 if (period && !mdi_martini_db_unknown_variant(md_system_residue_name(sys, ci), labels, period)) {
                     const int n = (int)period;
                     for (uint32_t c = range.beg; c < range.end; c += (uint32_t)period) {

@@ -132,6 +132,8 @@ set(MD_CORE_FILES
   src/core/md_sphere_union.c
   src/core/md_sphere_union.h
   src/core/md_str.h
+  src/core/md_str_source.c
+  src/core/md_str_source.h
   src/core/md_tracking_allocator.c
   src/core/md_tracking_allocator.h
   src/core/md_unit.c

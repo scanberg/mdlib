@@ -4,7 +4,6 @@
     md_label_t, md_label_make, MD_LABEL, ...     -> md_name8_t, md_name8_make, MD_NAME8, ...
     md_label16_t, md_label16_make, ...           -> md_name16_t, md_name16_make, ...
     core/md_label.h                              -> core/md_name.h
-    md_system_infer_particle_types_from_labels   -> md_system_infer_particle_types_from_name8
 
 md_label_t is now a text at a point of a scene (gfx/md_label.h). So run this over a branch made before the rename, and
 merge or rebase it after, not the other way around:
@@ -14,6 +13,15 @@ merge or rebase it after, not the other way around:
 
 Files which use the labels of a scene are left alone and reported. Comments are rewritten where they name the type, and
 else are not. The header itself is to be moved with git mv.
+
+Two functions changed besides, whose calls are reported and are to be changed by hand:
+
+    md_system_infer_particle_types_from_labels(sys, labels, ex)
+        -> md_system_infer_particle_types(sys, md_name8_source(names, count), ex)
+    md_system_assemblies_init(sys, gen, gen_count, transform, id, oper_count)
+        -> md_system_assemblies_init(sys, gen, gen_count, transform, md_name8_source(id, oper_count), oper_count)
+    and in the rows it is given, md_assembly_gen_t: .assembly_id = md_name8_make(str)
+        -> .assembly_id = str
 """
 
 import os
@@ -23,13 +31,13 @@ import sys
 SOURCE_EXT = ('.c', '.h', '.cpp', '.hpp', '.inl', '.cc')
 
 NAMES = {
-    'md_system_infer_particle_types_from_labels': 'md_system_infer_particle_types_from_name8',
     'MD_LABEL': 'MD_NAME8', 'MD_LABEL_STR': 'MD_NAME8_STR',
 }
 for _f in ('t', 'key', 'len', 'str', 'eq', 'empty', 'make'): NAMES['md_label_' + _f] = 'md_name8_' + _f
 for _f in ('t', 'len', 'str', 'make'): NAMES['md_label16_' + _f] = 'md_name16_' + _f
 
 IDENT = re.compile(r'\b(' + '|'.join(sorted(NAMES, key=len, reverse=True)) + r')\b(\*?)(  +)?')
+BY_HAND = re.compile(r'\b(?:md_system_infer_particle_types_from_labels|md_system_assemblies_init)\([^;]*;')
 SCENE = re.compile(r'#include\s*[<"](?:gfx/)?(?:md_label|md_gl_label)\.h[>"]')
 
 
@@ -64,6 +72,8 @@ def main(argv):
         if SCENE.search(text) or path.replace(os.sep, '/').endswith(('gfx/md_label.c', 'gfx/md_label.h')):
             print(f"{path}: uses the labels of a scene, left as it is")
             continue
+        for m in BY_HAND.finditer(text):
+            if '_source' not in m[0]: print(f"{path}:{text.count(chr(10), 0, m.start()) + 1}: by hand: {m[0].split('(')[0]}")
         new = rename(text)
         if new == text: continue
         n = sum(a != b for a, b in zip(text.split('\n'), new.split('\n')))

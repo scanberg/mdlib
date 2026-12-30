@@ -1085,7 +1085,7 @@ static void mmcif_assemblies(md_system_t* sys, const md_array(mmcif_assembly_gen
         }
 
         const md_assembly_gen_t g = {
-            .assembly_id = md_name8_make(rows[r].assembly_id),
+            .assembly_id = rows[r].assembly_id,
             .inst        = inst,
             .inst_count  = md_array_size(inst),
             .oper        = ops,
@@ -1096,12 +1096,12 @@ static void mmcif_assemblies(md_system_t* sys, const md_array(mmcif_assembly_gen
 
     const size_t oper_count = md_array_size(opers);
     md_float4x4_t*     transform = md_alloc(temp_alloc, oper_count * sizeof(md_float4x4_t));
-    md_name8_t* id        = md_alloc(temp_alloc, oper_count * sizeof(md_name8_t));
+    md_str_t*          id        = md_alloc(temp_alloc, oper_count * sizeof(md_str_t));
     for (size_t i = 0; i < oper_count; ++i) {
         transform[i] = opers[i].transform;
-        id[i] = md_name8_make(opers[i].id);
+        id[i] = opers[i].id;
     }
-    md_system_assemblies_init(sys, gen, md_array_size(gen), transform, id, oper_count);
+    md_system_assemblies_init(sys, gen, md_array_size(gen), transform, md_str_source(id, oper_count), oper_count);
 }
 
 // The tokens of a row which is a line of its own (from beg, its first token, to end), as mmcif_fetch_token gives them:

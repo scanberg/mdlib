@@ -254,7 +254,7 @@ typedef struct {
     md_array(md_instance_idx_t) inst;   // Ascending, unique
 } assembly_group_t;
 
-bool md_system_assemblies_init(md_system_t* sys, const md_assembly_gen_t* gen, size_t gen_count, const md_float4x4_t* oper_transform, const md_name8_t* oper_id, size_t oper_count) {
+bool md_system_assemblies_init(md_system_t* sys, const md_assembly_gen_t* gen, size_t gen_count, const md_float4x4_t* oper_transform, md_str_source_t oper_id, size_t oper_count) {
     MD_ASSERT(sys);
     md_system_assemblies_free(sys);
     if (gen_count == 0 || oper_count == 0) {
@@ -262,6 +262,10 @@ bool md_system_assemblies_init(md_system_t* sys, const md_assembly_gen_t* gen, s
     }
     if (!gen || !oper_transform) {
         MD_LOG_ERROR("Assemblies: missing rows or operators");
+        return false;
+    }
+    if (oper_id.count > 0 && oper_id.count != oper_count) {
+        MD_LOG_ERROR("Assemblies: %zu ids for %zu operators", oper_id.count, oper_count);
         return false;
     }
     if (oper_count >= UINT32_MAX) {
@@ -278,8 +282,8 @@ bool md_system_assemblies_init(md_system_t* sys, const md_assembly_gen_t* gen, s
     md_array_push_array(A->oper_transform, oper_transform, oper_count, alloc);
     for (size_t i = 0; i < oper_count; ++i) {
         md_name8_t id = {0};
-        if (oper_id) {
-            id = oper_id[i];
+        if (oper_id.count > 0) {
+            id = md_name8_make(md_str_source_get(oper_id, i));
         } else {
             char buf[16];
             const int len = snprintf(buf, sizeof(buf), "%zu", i + 1);
@@ -314,18 +318,18 @@ bool md_system_assemblies_init(md_system_t* sys, const md_assembly_gen_t* gen, s
 
     for (size_t g0 = 0; g0 < gen_count; ++g0) {
         if (row_done[g0]) continue;
-        const md_name8_t asm_id = gen[g0].assembly_id;
+        const md_str_t asm_id = gen[g0].assembly_id;
 
         // The (operator, row) pairs of the rows of the assembly, and the operators in the order they first appear
         md_array(uint64_t) pairs = 0;
         md_array(uint32_t) opers = 0;
         for (size_t g = g0; g < gen_count; ++g) {
-            if (row_done[g] || !md_name8_eq(gen[g].assembly_id, asm_id)) continue;
+            if (row_done[g] || !md_str_eq(gen[g].assembly_id, asm_id)) continue;
             row_done[g] = true;
             for (size_t k = 0; k < gen[g].oper_count; ++k) {
                 const uint32_t o = gen[g].oper[k];
                 if (o >= oper_count) {
-                    MD_LOG_ERROR("Assemblies: assembly '" MD_STR_FMT "' names operator %u of %zu", MD_STR_ARG(MD_NAME8_STR(asm_id)), o, oper_count);
+                    MD_LOG_ERROR("Assemblies: assembly '" MD_STR_FMT "' names operator %u of %zu", MD_STR_ARG(asm_id), o, oper_count);
                     continue;
                 }
                 md_array_push(pairs, ((uint64_t)o << 32) | (uint64_t)g, ta);
@@ -427,10 +431,10 @@ bool md_system_assemblies_init(md_system_t* sys, const md_assembly_gen_t* gen, s
             A->group_count += 1;
         }
         if (A->group_count == first_group) {
-            MD_LOG_INFO("Assemblies: assembly '" MD_STR_FMT "' holds none of the instances of the system and was left out", MD_STR_ARG(MD_NAME8_STR(asm_id)));
+            MD_LOG_INFO("Assemblies: assembly '" MD_STR_FMT "' holds none of the instances of the system and was left out", MD_STR_ARG(asm_id));
             continue;
         }
-        md_array_push(A->id, asm_id, alloc);
+        md_array_push(A->id, md_name8_make(asm_id), alloc);
         md_array_push(A->group_offset, (uint32_t)A->group_count, alloc);
         A->count += 1;
     }

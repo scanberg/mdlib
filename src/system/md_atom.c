@@ -1,7 +1,7 @@
 ﻿#include "md_infer_internal.h"
 #include <core/md_executor.h>
 #include <core/md_hash.h>
-#include <core/md_xxhash.h>     // XXH3 of the residues' labels, in the loop of infer_residue_keys
+#include <core/md_xxhash.h>     // XXH3 of the names of each residue, in the loop of infer_residue_keys
 #include <core/md_log.h>
 
 // Particle type inference: the types of the atoms and beads from their names and residues (md_util.h).
@@ -288,18 +288,19 @@ static void add_residue_template(md_hashmap32_t* cache, md_array(residue_templat
 // The key of each residue and whether its atoms have no types yet (untyped), a chunk of INFER_KEY_CHUNK at a time: what
 // the typing of a residue looks up the typing of the first of its key by. Of each residue alone, so in parallel.
 #define INFER_KEY_CHUNK 4096
+#define INFER_NAME_CHUNK 64     // Names at a time: most residues in one
 
 typedef struct infer_keys_t {
     const md_system_t* sys;
-    md_str_t (*label)(const void*, size_t);
-    const void* label_data;
-    const md_name8_t* words;    // The labels where they are md_name8_t (else NULL)
+    md_str_source_t names;
     uint64_t* key;
     uint8_t*  untyped;
 } infer_keys_t;
 
-static md_str_t label_of_name8(const void* data, size_t i) {
-    return md_name8_str(&((const md_name8_t*)data)[i]);
+// A name as a word, so that those of a residue are hashed in one go: its characters, or its hash where they are more
+// than the word has room for
+static inline uint64_t name_word(md_str_t name) {
+    return name.len <= sizeof(md_name8_t) ? md_name8_key(md_name8_make(name)) : md_hash64_str(name, 0);
 }
 
 static void infer_residue_keys(void* arg, uint32_t beg, uint32_t end, uint32_t thread_idx) {
@@ -307,22 +308,26 @@ static void infer_residue_keys(void* arg, uint32_t beg, uint32_t end, uint32_t t
     const infer_keys_t* t = (const infer_keys_t*)arg;
     const md_system_t* sys = t->sys;
     const size_t r_end = MD_MIN((size_t)end * INFER_KEY_CHUNK, sys->residue.count);
+    const char* text = (const char*)t->names.data;
+    const size_t stride = t->names.stride;
     for (size_t res_idx = (size_t)beg * INFER_KEY_CHUNK; res_idx < r_end; ++res_idx) {
         const md_urange_t range = md_system_residue_atom_range(sys, res_idx);
         const size_t res_size = range.end - range.beg;
-        // The labels are part of the key, as which of them a name stands for can depend on the others; and
+        // The names are part of the key, as which bead or atom one stands for can depend on the others; and
         // everything the types of the residue's atoms come from is in it, so the atoms of a residue of a key seen
         // before (a water among thousands) take what the first one's did, without a look at each atom
         const md_str_t res_name = md_system_residue_name(sys, res_idx);
         uint64_t key = XXH3_64bits_withSeed(res_name.ptr, res_name.len, res_size);
-        if (t->words) {
-            // Labels as words (zero padded, of no zero byte): equal bytes are equal labels, so the residue's are hashed
-            // in one go
-            key = XXH3_64bits_withSeed(t->words + range.beg, res_size * sizeof(md_name8_t), key);
+        if (stride) {
+            // Packed, as a loader keeps them: from where they are, as a large system has millions
+            key = XXH3_64bits_withSeed(text + range.beg * stride, res_size * stride, key);
         } else {
-            for (size_t i = range.beg; i < range.end; ++i) {
-                const md_str_t lbl = t->label(t->label_data, i);
-                key = XXH3_64bits_withSeed(lbl.ptr, lbl.len, key);
+            for (size_t i = range.beg; i < range.end; i += INFER_NAME_CHUNK) {
+                md_str_t names[INFER_NAME_CHUNK];
+                uint64_t words[INFER_NAME_CHUNK];
+                const size_t n = md_str_source_extract(names, t->names, i, MD_MIN(range.end - i, INFER_NAME_CHUNK));
+                for (size_t k = 0; k < n; ++k) words[k] = name_word(names[k]);
+                key = XXH3_64bits_withSeed(words, n * sizeof(uint64_t), key);
             }
         }
         bool untyped = true;
@@ -355,15 +360,29 @@ static void infer_apply_templates(void* arg, uint32_t beg, uint32_t end, uint32_
     }
 }
 
-// The labels of the atoms through an accessor: an array of strings, or of md_name8_t. The residues are typed in order, each
-// the first of its key: the others take what it got, over the threads of ex (NULL: the calling thread), as do the keys.
-static void infer_particle_types(md_system_t* sys, md_str_t (*label)(const void*, size_t), const void* label_data, const md_executor_t* ex) {
+static void extract_atom_names(md_str_t out[], const md_str_source_t* src, size_t beg, size_t count) {
+    const md_atom_data_t* atom = (const md_atom_data_t*)src->data;
+    for (size_t i = 0; i < count; ++i) out[i] = md_atom_name(atom, beg + i);
+}
+
+md_str_source_t md_atom_name_source(const md_atom_data_t* atom) {
+    MD_ASSERT(atom);
+    return (md_str_source_t){ .extract = extract_atom_names, .data = atom, .count = atom->count };
+}
+
+// The residues are typed in order, each the first of its key: the others take what it got, over the threads of ex (NULL:
+// the calling thread), as do the keys.
+void md_system_infer_particle_types(md_system_t* sys, md_str_source_t atom_names, const md_executor_t* ex) {
     if (!sys) {
         MD_LOG_ERROR("system was null");
         return;
     }
     if (!sys->alloc) {
         MD_LOG_ERROR("System allocator was null");
+        return;
+    }
+    if (atom_names.count != sys->atom.count) {
+        MD_LOG_ERROR("Particle types: %zu names for %zu atoms", atom_names.count, sys->atom.count);
         return;
     }
     md_allocator_i* alloc = sys->alloc;
@@ -382,7 +401,7 @@ static void infer_particle_types(md_system_t* sys, md_str_t (*label)(const void*
 
     if (sys->residue.count > 0) {
         // The masses and sizes of Martini beads depend on the version of Martini
-        const martini_system_t martini = mdi_martini_system_ex(sys, label, label_data, ex);
+        const martini_system_t martini = mdi_martini_system_ex(sys, atom_names, ex);
         // The molecules of the force field of beads of none of its topologies, by name and size: the first and how many
         typedef struct { md_str_t name; size_t size; size_t first; size_t count; } unknown_variant_t;
         md_array(unknown_variant_t) unknown_variants = 0;
@@ -398,8 +417,7 @@ static void infer_particle_types(md_system_t* sys, md_str_t (*label)(const void*
         uint8_t*  res_untyped = md_temp_alloc(temp, num_res);
         uint32_t* tmpl_of = md_temp_alloc(temp, num_res * sizeof(uint32_t));
         {
-            const md_name8_t* words = label == label_of_name8 ? (const md_name8_t*)label_data : NULL;
-            infer_keys_t task = { sys, label, label_data, words, res_keys, res_untyped };
+            infer_keys_t task = { sys, atom_names, res_keys, res_untyped };
             md_parallel_for(ex, num_chunks, 1, infer_residue_keys, &task);
         }
         // The template a residue of the key before was given: a run of one key (the waters, the lipids) looks it up once
@@ -438,7 +456,7 @@ static void infer_particle_types(md_system_t* sys, md_str_t (*label)(const void*
 
             // The labels of the residue, by its atoms from 0
             md_array_resize(res_labels, res_size, temp_alloc);
-            for (size_t k = 0; k < res_size; ++k) res_labels[k] = label(label_data, res_range.beg + k);
+            md_str_source_extract(res_labels, atom_names, res_range.beg, res_size);
             const md_str_t* labels = res_labels;
 
             // What the residue's atoms got, for those to follow of its key
@@ -632,8 +650,10 @@ static void infer_particle_types(md_system_t* sys, md_str_t (*label)(const void*
             char beads[256];
             size_t len = 0;
             beads[0] = '\0';
-            for (uint32_t i = range.beg; i < range.end && len + 8 < sizeof(beads); ++i) {
-                len += (size_t)snprintf(beads + len, sizeof(beads) - len, "%s" MD_STR_FMT, len ? " " : "", MD_STR_ARG(label(label_data, i)));
+            md_str_t names[128];    // More than fit: a name takes two characters or more
+            const size_t num_names = md_str_source_extract(names, atom_names, range.beg, MD_MIN(range.end - range.beg, MD_COUNTOF(names)));
+            for (size_t k = 0; k < num_names && len + 8 < sizeof(beads); ++k) {
+                len += (size_t)snprintf(beads + len, sizeof(beads) - len, "%s" MD_STR_FMT, len ? " " : "", MD_STR_ARG(names[k]));
             }
             MD_LOG_INFO(MD_STR_FMT " of %zu beads (%s), %zu of them: no Martini topology of the name has these beads; shown as regular beads, without bonds",
                 MD_STR_ARG(v->name), v->size, beads, v->count);
@@ -642,7 +662,7 @@ static void infer_particle_types(md_system_t* sys, md_str_t (*label)(const void*
         for (size_t i = 0; i < sys->atom.count; ++i) {
             if (sys->atom.type_idx[i] != 0) continue;
 
-            const md_str_t atom_label = label(label_data, i);
+            const md_str_t atom_label = md_str_source_get(atom_names, i);
             uint64_t key = md_hash64_str(atom_label, 0);
             uint32_t* cached_type = md_hashmap_get(&particle_type_cache, key);
             if (cached_type) {
@@ -661,22 +681,6 @@ static void infer_particle_types(md_system_t* sys, md_str_t (*label)(const void*
 
     typed_end(sys);
     md_temp_end(temp);
-}
-
-void md_system_infer_particle_types(md_system_t* sys, const md_str_t atom_labels[], const md_executor_t* ex) {
-    if (!atom_labels) {
-        MD_LOG_ERROR("Must provide atom_labels");
-        return;
-    }
-    infer_particle_types(sys, label_of_array, atom_labels, ex);
-}
-
-void md_system_infer_particle_types_from_name8(md_system_t* sys, const md_name8_t atom_labels[], const md_executor_t* ex) {
-    if (!atom_labels) {
-        MD_LOG_ERROR("Must provide atom_labels");
-        return;
-    }
-    infer_particle_types(sys, label_of_name8, atom_labels, ex);
 }
 
 // The predefined types (the tables above) of the atoms whose types have no element, by the names of their types and

@@ -5,6 +5,7 @@
 #include <md_types.h>
 #include <core/md_array.h>
 #include <core/md_name.h>
+#include <core/md_str_source.h>
 
 struct md_system_t;
 struct md_executor_t;
@@ -328,6 +329,9 @@ static inline md_str_t md_atom_name(const md_atom_data_t* atom, size_t atom_idx)
     return MD_STR_LIT("");
 }
 
+// The names of all atoms, those of their types. It reads them from atom, which has to stay where it is
+md_str_source_t md_atom_name_source(const md_atom_data_t* atom);
+
 // Formal charge of the atom, 0 when unknown
 static inline int md_atom_formal_charge(const md_atom_data_t* atom, size_t atom_idx) {
     MD_ASSERT(atom);
@@ -399,15 +403,15 @@ static inline void md_atom_extract_atomic_numbers(md_atomic_number_t out_z[], si
 // lookup rather than a search of the types.
 md_particle_type_idx_t md_system_particle_type_find_or_add(struct md_system_t* sys, struct md_hashmap32_t* map, md_str_t name, md_atomic_number_t z);
 
-// Identify particle types within the system from the atom labels and the names of their residues. Coarse grained beads
+// Identify particle types within the system from the names of the atoms and of their residues. Coarse grained beads
 // come from predefined tables. Martini beads of amino acids (BB, SC#) and nucleotides (BB#, SC#) are recognized in any
 // residue named as one, and get the masses and sizes of the version of Martini (2, polarizable 2 or 3) the names of
 // the system's residues and beads tell (Martini 3 when they tell nothing); a massless bead is a virtual site. Atoms of
-// one label with a different element, mass, size or particle kind are of different types. The kinds the tables and
+// one name with a different element, mass, size or particle kind are of different types. The kinds the tables and
 // the Martini molecules give the residues are md_residue_data_t::typed_kind.
-void md_system_infer_particle_types(struct md_system_t* sys, const md_str_t atom_labels[], const struct md_executor_t* ex);
-// The same, with the labels as md_name8_t: what a loader keeps per atom at half the size of a string.
-void md_system_infer_particle_types_from_name8(struct md_system_t* sys, const md_name8_t atom_labels[], const struct md_executor_t* ex);
+// atom_names: one for each atom of the system. A loader keeps them as md_name8_t (md_name8_source), at half the size of
+// a string. Without them (another count than that of the atoms) no atom gets a type.
+void md_system_infer_particle_types(struct md_system_t* sys, md_str_source_t atom_names, const struct md_executor_t* ex);
 
 // Applies the predefined particle type tables (coarse grained beads) to atoms that already have a type,
 // for loaders that know more about their atoms than a name does (a tpr carries the mass and the LJ

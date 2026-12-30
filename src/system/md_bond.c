@@ -1995,7 +1995,7 @@ size_t md_system_infer_elastic_bonds(md_system_t* sys) {
     int32_t* first_bb = md_alloc(arena, sizeof(int32_t) * C);
     int32_t* last_bb  = md_alloc(arena, sizeof(int32_t) * C);
     int32_t* also_bb  = md_alloc(arena, sizeof(int32_t) * C);
-    const uint32_t version = mdi_martini_system(sys, label_of_atom, &sys->atom).version;
+    const uint32_t version = mdi_martini_system(sys, md_atom_name_source(&sys->atom)).version;
     const bool m3 = (version & (MARTINI_2 | MARTINI_2P)) == 0;
     for (size_t ci = 0; ci < C; ++ci) {
         first_bb[ci] = last_bb[ci] = also_bb[ci] = -1;

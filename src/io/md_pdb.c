@@ -410,7 +410,7 @@ static void pdb_assemblies(md_system_t* sys, const pdb_extras_t* x, md_allocator
         char buf[16];
         const int len = snprintf(buf, sizeof(buf), "%d", group->id);
         const md_assembly_gen_t row = {
-            .assembly_id = md_name8_make((md_str_t){buf, (size_t)MD_MAX(len, 0)}),
+            .assembly_id = md_alloc_str(temp_alloc, (md_str_t){buf, (size_t)MD_MAX(len, 0)}),
             .inst        = inst,
             .inst_count  = md_array_size(inst),
             .oper        = oper,
@@ -419,7 +419,7 @@ static void pdb_assemblies(md_system_t* sys, const pdb_extras_t* x, md_allocator
         md_array_push(gen, row, temp_alloc);
     }
 
-    md_system_assemblies_init(sys, gen, md_array_size(gen), transform, oper_id, md_array_size(transform));
+    md_system_assemblies_init(sys, gen, md_array_size(gen), transform, md_name8_source(oper_id, md_array_size(oper_id)), md_array_size(transform));
 }
 
 // ---------------------------------------------------------------------------------------------------------------------
@@ -1453,7 +1453,7 @@ static bool pdb_make_system(pdb_load_t* L, const md_executor_t* ex) {
 
     if (L->unassigned) {
         if (!md_parallel_for(ex, (uint32_t)MD_DIV_UP(num_atoms, PDB_NAME_CHUNK), 1, pdb_fill_names, L)) return false;
-        md_system_infer_particle_types_from_name8(sys, L->atom_name, ex);
+        md_system_infer_particle_types(sys, md_name8_source(L->atom_name, num_atoms), ex);
     }
     pdb_lap(L, PDB_PHASE_TYPING, &t);
 
