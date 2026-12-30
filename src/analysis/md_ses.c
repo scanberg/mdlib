@@ -5,6 +5,7 @@
 #include <core/md_common.h>
 #include <core/md_executor.h>
 #include <core/md_log.h>
+#include <core/md_simd.h>
 #include <core/md_spatial_acc.h>
 
 #include <math.h>
@@ -43,10 +44,8 @@ typedef struct ses_ball_t {
     double r;               // Radius of the atom and the probe, with the jitter
 } ses_ball_t;
 
-typedef struct ses_nbor_t {
-    uint32_t idx;
-    double   d2;
-} ses_nbor_t;
+// The square of its distance, as the bits of a float, above its index: as a number it is in the order they are taken in
+typedef uint64_t ses_nbor_t;
 
 // What a sphere covers of a circle: [beg, end], beg in [-pi, pi) and end < beg + 2 pi
 typedef struct ses_span_t {
@@ -70,11 +69,26 @@ typedef struct ses_piece_t {
     size_t   probe_off;
 } ses_piece_t;
 
+// Where a span begins and ends, to within a sector or two, for each of eight neighbours. The sectors [in_beg, in_end) are surely
+// covered, and its ends surely lie in [out_beg, in_beg) and [in_end, out_end)
+typedef struct ses_screen_t {
+    int32_t out_beg[8], in_beg[8], in_end[8], out_end[8];
+    float   beg[8], end[8];
+    uint32_t cuts;          // A bit for each neighbour which may cover some of the circle
+} ses_screen_t;
+
 typedef struct ses_thread_t {
     md_array(ses_raw_arc_t)  arc;
     md_array(md_ses_probe_t) probe;
     md_array(ses_nbor_t)     nbor;
     md_array(ses_span_t)     span;
+
+    // The neighbours again, as they are relative to the atom, which are looked at eight at a time (ses_screen)
+    md_array(float) nx;     // [num neighbours, up to a multiple of 8]
+    md_array(float) ny;
+    md_array(float) nz;
+    md_array(float) nk;     // d^2 + r^2 - rk^2
+    md_array(ses_screen_t) screen;
 
     // The query under way
     const ses_ball_t* ball;
@@ -105,6 +119,13 @@ typedef struct ses_pass_t {
     uint32_t*               out_near;
 } ses_pass_t;
 
+static inline ses_nbor_t ses_nbor(uint32_t idx, double d2) {
+    union { float f; uint32_t u; } bits = { (float)d2 };
+    return ((uint64_t)bits.u << 32) | idx;
+}
+
+static inline uint32_t ses_nbor_idx(ses_nbor_t n) { return (uint32_t)n; }
+
 static void ses_neighbour_callback(const uint32_t* idx, const float* x, const float* y, const float* z, size_t num, void* user) {
     (void)x; (void)y; (void)z;
     ses_thread_t* t = (ses_thread_t*)user;
@@ -123,17 +144,16 @@ static void ses_neighbour_callback(const uint32_t* idx, const float* x, const fl
             if (diff > 0 || (diff == 0 && j < t->self)) t->buried = true;
             continue;
         }
-        md_array_push(t->nbor, ((ses_nbor_t){ j, d2 }), md_get_heap_allocator());
+        md_array_push(t->nbor, ses_nbor(j, d2), md_get_heap_allocator());
     }
 }
 
 // Nearest first: they cover the most, so a circle which is covered is found to be early. Ties by index, so that the
 // order, and with it the result, does not depend on how the search visits the cells.
 static int ses_compare_nbor(const void* a, const void* b) {
-    const ses_nbor_t* x = (const ses_nbor_t*)a;
-    const ses_nbor_t* y = (const ses_nbor_t*)b;
-    if (x->d2 != y->d2) return x->d2 < y->d2 ? -1 : 1;
-    return (x->idx > y->idx) - (x->idx < y->idx);
+    const ses_nbor_t x = *(const ses_nbor_t*)a;
+    const ses_nbor_t y = *(const ses_nbor_t*)b;
+    return (x > y) - (x < y);
 }
 
 static void ses_sort_nbors(ses_nbor_t* n, size_t count) {
@@ -144,7 +164,7 @@ static void ses_sort_nbors(ses_nbor_t* n, size_t count) {
     for (size_t i = 1; i < count; ++i) {
         const ses_nbor_t v = n[i];
         size_t j = i;
-        for (; j > 0 && ses_compare_nbor(&n[j - 1], &v) > 0; --j) n[j] = n[j - 1];
+        for (; j > 0 && n[j - 1] > v; --j) n[j] = n[j - 1];
         n[j] = v;
     }
 }
@@ -158,24 +178,147 @@ static void ses_sort_spans(ses_span_t* s, size_t count) {
     }
 }
 
-// The 64 equal sectors of the circle which lie wholly within [beg, end], as bits. Rounded inwards.
-static inline uint64_t ses_sectors(double beg, double end) {
-    const double scl = 64.0 / (2.0 * SES_PI);
-    const int lo = (int)ceil ((beg + SES_PI) * scl + 1.0e-6);
-    const int hi = (int)floor((end + SES_PI) * scl - 1.0e-6);      // One past the last
-    if (hi <= lo) return 0;
-    const int n = hi - lo;
-    if (n >= 64) return ~0ULL;
+// SCREENING. Most circles are covered, and nearly all of the work is to find that they are. That takes no more than knowing it
+// roughly: the circle is divided into 64 sectors, and what a neighbour surely covers of them is found in single precision, for
+// eight at a time, with bounds on the error. A circle which has all sectors covered is done. Of the others, only the ends of a
+// span which are in a sector no other covers can be those of an arc, and only these are worked out exactly.
+
+#define SES_SECTORS 64
+
+// The sectors [beg, end) as bits, around the circle
+static inline uint64_t ses_sectors(int beg, int end) {
+    const int n = end - beg;
+    if (n <= 0) return 0;
+    if (n >= SES_SECTORS) return ~0ULL;
     const uint64_t bits = (1ULL << n) - 1;
-    const int s = lo & 63;
-    return s ? (bits << s) | (bits >> (64 - s)) : bits;
+    const int s = beg & (SES_SECTORS - 1);
+    return s ? (bits << s) | (bits >> (SES_SECTORS - s)) : bits;
+}
+
+// To within 1e-4 (Abramowitz & Stegun 4.4.45), x in [-1, 1]
+static inline md_256 ses_acos(md_256 x) {
+    const md_256 a = md_mm256_abs_ps(x);
+    md_256 p = md_mm256_set1_ps(-0.0187293f);
+    p = md_mm256_fmadd_ps(p, a, md_mm256_set1_ps( 0.0742610f));
+    p = md_mm256_fmadd_ps(p, a, md_mm256_set1_ps(-0.2121144f));
+    p = md_mm256_fmadd_ps(p, a, md_mm256_set1_ps( 1.5707288f));
+    p = md_mm256_mul_ps(p, md_mm256_sqrt_ps(md_mm256_sub_ps(md_mm256_set1_ps(1.0f), a)));
+    return md_mm256_blendv_ps(p, md_mm256_sub_ps(md_mm256_set1_ps((float)SES_PI), p), md_mm256_cmplt_ps(x, md_mm256_setzero_ps()));
+}
+
+// To within 3e-4, and anything for (0, 0)
+static inline md_256 ses_atan2(md_256 y, md_256 x) {
+    const md_256 zero = md_mm256_setzero_ps();
+    const md_256 ax = md_mm256_abs_ps(x), ay = md_mm256_abs_ps(y);
+    const md_256 a  = md_mm256_div_ps(md_mm256_min_ps(ax, ay), md_mm256_max_ps(md_mm256_max_ps(ax, ay), md_mm256_set1_ps(1.0e-20f)));
+    const md_256 s  = md_mm256_mul_ps(a, a);
+    md_256 p = md_mm256_set1_ps(-0.0464964749f);
+    p = md_mm256_fmadd_ps(p, s, md_mm256_set1_ps( 0.15931422f));
+    p = md_mm256_fmadd_ps(p, s, md_mm256_set1_ps(-0.327622764f));
+    p = md_mm256_fmadd_ps(md_mm256_mul_ps(p, s), a, a);
+    p = md_mm256_blendv_ps(p, md_mm256_sub_ps(md_mm256_set1_ps((float)(0.5 * SES_PI)), p), md_mm256_cmpgt_ps(ay, ax));
+    p = md_mm256_blendv_ps(p, md_mm256_sub_ps(md_mm256_set1_ps((float)SES_PI), p), md_mm256_cmplt_ps(x, zero));
+    return md_mm256_blendv_ps(p, md_mm256_sub_ps(zero, p), md_mm256_cmplt_ps(y, zero));
+}
+
+static inline void ses_store_floor(int32_t out[8], md_256 x) { md_mm256_storeu_si256((md_256i*)out, md_mm256_cvttps_epi32(md_mm256_floor_ps(x))); }
+static inline void ses_store_ceil (int32_t out[8], md_256 x) { md_mm256_storeu_si256((md_256i*)out, md_mm256_cvttps_epi32(md_mm256_ceil_ps(x))); }
+
+// The neighbours of an atom for ses_screen, in the order they are in
+static void ses_screen_prepare(ses_thread_t* t, const ses_ball_t* ball, ses_ball_t a) {
+    md_allocator_i* heap = md_get_heap_allocator();
+    const size_t num = md_array_size(t->nbor);
+    const size_t cap = MD_DIV_UP(num, 8) * 8;
+    md_array_resize(t->nx, cap, heap);
+    md_array_resize(t->ny, cap, heap);
+    md_array_resize(t->nz, cap, heap);
+    md_array_resize(t->nk, cap, heap);
+    md_array_resize(t->screen, cap / 8, heap);
+    for (size_t n = 0; n < cap; ++n) {
+        if (n < num) {
+            const ses_ball_t k = ball[ses_nbor_idx(t->nbor[n])];
+            const dvec_t d = dv_sub(k.p, a.p);
+            t->nx[n] = (float)d.x;
+            t->ny[n] = (float)d.y;
+            t->nz[n] = (float)d.z;
+            t->nk[n] = (float)(dv_dot(d, d) + a.r * a.r - k.r * k.r);
+        } else {
+            // Passes every circle by
+            t->nx[n] = t->ny[n] = t->nz[n] = 0.0f;
+            t->nk[n] = 1.0e6f;
+        }
+    }
+}
+
+// The sectors which are covered of a circle about the axis u, at h from the atom and of radius r, by all neighbours but the one
+// at skip. All of them as soon as that is known. Else t->screen has what it knows of each neighbour.
+static uint64_t ses_screen(ses_thread_t* t, dvec_t u, dvec_t e1, dvec_t e2, double h, double r, size_t skip) {
+    const md_256 ux = md_mm256_set1_ps((float)u.x),  uy = md_mm256_set1_ps((float)u.y),  uz = md_mm256_set1_ps((float)u.z);
+    const md_256 ax = md_mm256_set1_ps((float)e1.x), ay = md_mm256_set1_ps((float)e1.y), az = md_mm256_set1_ps((float)e1.z);
+    const md_256 bx = md_mm256_set1_ps((float)e2.x), by = md_mm256_set1_ps((float)e2.y), bz = md_mm256_set1_ps((float)e2.z);
+    const md_256 h2   = md_mm256_set1_ps((float)(2.0 * h));
+    const md_256 r2   = md_mm256_set1_ps((float)(2.0 * r));
+    const md_256 one  = md_mm256_set1_ps(1.0f);
+    const md_256 err  = md_mm256_set1_ps(2.0e-4f);      // Of what is squared, some 100 at the most
+    const md_256 pi   = md_mm256_set1_ps((float)SES_PI);
+    const md_256 scl  = md_mm256_set1_ps((float)(SES_SECTORS / (2.0 * SES_PI)));
+
+    uint64_t covered = 0;
+    const size_t num = md_array_size(t->screen);
+    for (size_t g = 0; g < num; ++g) {
+        const md_256 x = md_mm256_loadu_ps(t->nx + 8 * g);
+        const md_256 y = md_mm256_loadu_ps(t->ny + 8 * g);
+        const md_256 z = md_mm256_loadu_ps(t->nz + 8 * g);
+        const md_256 k = md_mm256_loadu_ps(t->nk + 8 * g);
+        const md_256 pu = md_mm256_fmadd_ps(x, ux, md_mm256_fmadd_ps(y, uy, md_mm256_mul_ps(z, uz)));
+        const md_256 px = md_mm256_fmadd_ps(x, ax, md_mm256_fmadd_ps(y, ay, md_mm256_mul_ps(z, az)));
+        const md_256 py = md_mm256_fmadd_ps(x, bx, md_mm256_fmadd_ps(y, by, md_mm256_mul_ps(z, bz)));
+
+        // As in ses_circle, with the center of the circle on the axis
+        const md_256 q   = md_mm256_max_ps(md_mm256_sqrt_ps(md_mm256_fmadd_ps(px, px, md_mm256_mul_ps(py, py))), md_mm256_set1_ps(1.0e-6f));
+        const md_256 lhs = md_mm256_mul_ps(r2, q);
+        const md_256 rhs = md_mm256_fnmadd_ps(h2, pu, k);
+
+        const uint32_t other = ~(g == skip / 8 ? 1u << (skip & 7) : 0u);
+        const uint32_t whole = (uint32_t)md_mm256_movemask_ps(md_mm256_cmplt_ps(md_mm256_add_ps(rhs, err), md_mm256_sub_ps(md_mm256_setzero_ps(), lhs)));
+        if (whole & other) return ~0ULL;
+        const uint32_t cuts = other & (uint32_t)md_mm256_movemask_ps(md_mm256_cmplt_ps(md_mm256_sub_ps(rhs, err), lhs));
+        ses_screen_t* out = &t->screen[g];
+        out->cuts = cuts;
+        if (!cuts) continue;
+
+        const md_256 inv = md_mm256_div_ps(one, lhs);
+        const md_256 tol = md_mm256_fmadd_ps(md_mm256_div_ps(one, q), md_mm256_set1_ps(2.0e-5f), md_mm256_set1_ps(1.0e-3f));
+        const md_256 c_in  = md_mm256_max_ps(md_mm256_min_ps(md_mm256_mul_ps(md_mm256_add_ps(rhs, err), inv), one), md_mm256_set1_ps(-1.0f));
+        const md_256 c_out = md_mm256_max_ps(md_mm256_min_ps(md_mm256_mul_ps(md_mm256_sub_ps(rhs, err), inv), one), md_mm256_set1_ps(-1.0f));
+        const md_256 half_in  = md_mm256_max_ps(md_mm256_sub_ps(ses_acos(c_in), tol), md_mm256_setzero_ps());
+        const md_256 half_out = md_mm256_add_ps(ses_acos(c_out), tol);
+        const md_256 phi  = ses_atan2(py, px);
+        const md_256 from = md_mm256_add_ps(phi, pi);
+        const md_256 beg  = md_mm256_sub_ps(phi, half_in);
+        const md_256 end  = md_mm256_add_ps(phi, half_in);
+        ses_store_floor(out->out_beg, md_mm256_mul_ps(md_mm256_sub_ps(from, half_out), scl));
+        ses_store_ceil (out->in_beg,  md_mm256_mul_ps(md_mm256_sub_ps(from, half_in),  scl));
+        ses_store_floor(out->in_end,  md_mm256_mul_ps(md_mm256_add_ps(from, half_in),  scl));
+        ses_store_ceil (out->out_end, md_mm256_mul_ps(md_mm256_add_ps(from, half_out), scl));
+        md_mm256_storeu_ps(out->beg, beg);
+        md_mm256_storeu_ps(out->end, end);
+
+        for (uint32_t m = cuts; m; m &= m - 1) {
+            const uint32_t i = md_ctz32(m);
+            covered |= ses_sectors(out->in_beg[i], out->in_end[i]);
+        }
+        if (covered == ~0ULL) return covered;
+    }
+    return covered;
 }
 
 // The arcs of the circle of a and its neighbour b, and the probes which have a and b as their first two atoms
-static void ses_circle(ses_thread_t* t, const ses_ball_t* ball, uint32_t ia, uint32_t ib) {
+static void ses_circle(ses_thread_t* t, const ses_ball_t* ball, uint32_t ia, size_t nb) {
     md_allocator_i* heap = md_get_heap_allocator();
-    const ses_ball_t a = ball[ia];
-    const ses_ball_t b = ball[ib];
+    const uint32_t   ib = ses_nbor_idx(t->nbor[nb]);
+    const ses_ball_t a  = ball[ia];
+    const ses_ball_t b  = ball[ib];
 
     const dvec_t ab  = dv_sub(b.p, a.p);
     const double len = dv_len(ab);
@@ -192,16 +335,29 @@ static void ses_circle(ses_thread_t* t, const ses_ball_t* ball, uint32_t ia, uin
     e1 = dv_mul(e1, 1.0 / dv_len(e1));
     const dvec_t e2 = dv_cross(u, e1);
 
+    const uint64_t covered = ses_screen(t, u, e1, e2, h, r, nb);
+    if (covered == ~0ULL) return;
+
     md_array_shrink(t->span, 0);
-    uint64_t covered = 0;
     const size_t num_nbors = md_array_size(t->nbor);
     for (size_t n = 0; n < num_nbors; ++n) {
-        const uint32_t k = t->nbor[n].idx;
-        if (k == ib) continue;
+        const ses_screen_t* screen = &t->screen[n / 8];
+        const uint32_t i = n & 7;
+        if (!(screen->cuts & (1u << i))) continue;
+        const uint32_t k = ses_nbor_idx(t->nbor[n]);
+
+        // Both of its ends are well within what others cover: neither is that of an arc, and roughly where they are will do
+        const uint64_t ends = ses_sectors(screen->out_beg[i], screen->in_beg[i]) | ses_sectors(screen->in_end[i], screen->out_end[i]);
+        if ((ends & ~covered) == 0) {
+            ses_span_t s = { screen->beg[i], screen->end[i], k };
+            if (s.beg < -SES_PI) { s.beg += 2.0 * SES_PI; s.end += 2.0 * SES_PI; }
+            md_array_push(t->span, s, heap);
+            continue;
+        }
+
         const double rk = ball[k].r;
         const dvec_t w  = dv_sub(ball[k].p, c);
         const double w2 = dv_dot(w, w);
-        if (w2 >= (rk + r) * (rk + r)) continue;
 
         // The point at angle t is within rk of k when 2 r q cos(t - phi) > w2 + r2 - rk^2, (q, phi) being where k is in the plane
         const double x = dv_dot(w, e1);
@@ -214,9 +370,6 @@ static void ses_circle(ses_thread_t* t, const ses_ball_t* ball, uint32_t ia, uin
         const double half = acos(rhs / lhs);
         ses_span_t s = { phi - half, phi + half, k };
         if (s.beg < -SES_PI) { s.beg += 2.0 * SES_PI; s.end += 2.0 * SES_PI; }
-
-        covered |= ses_sectors(s.beg, s.end);
-        if (covered == ~0ULL) return;
         md_array_push(t->span, s, heap);
     }
 
@@ -276,8 +429,9 @@ static void ses_atom_range(void* arg, uint32_t beg, uint32_t end, uint32_t threa
             continue;
         }
         ses_sort_nbors(t->nbor, num_nbors);
+        ses_screen_prepare(t, pass->ball, a);
         for (size_t n = 0; n < num_nbors; ++n) {
-            if (t->nbor[n].idx > i) ses_circle(t, pass->ball, i, t->nbor[n].idx);
+            if (ses_nbor_idx(t->nbor[n]) > i) ses_circle(t, pass->ball, i, n);
         }
         piece->num_arcs   = (uint32_t)(md_array_size(t->arc)   - piece->arc_off);
         piece->num_probes = (uint32_t)(md_array_size(t->probe) - piece->probe_off);
@@ -490,6 +644,11 @@ static bool ses_build(md_ses_t* out, uint64_t* num_lost, ses_ball_t* ball, const
         md_array_free(thread[t].probe, heap);
         md_array_free(thread[t].nbor, heap);
         md_array_free(thread[t].span, heap);
+        md_array_free(thread[t].nx, heap);
+        md_array_free(thread[t].ny, heap);
+        md_array_free(thread[t].nz, heap);
+        md_array_free(thread[t].nk, heap);
+        md_array_free(thread[t].screen, heap);
         md_array_free(thread[t].near_probe, heap);
     }
     md_free(heap, off, 2 * ((size_t)count + 1) * sizeof(size_t));
