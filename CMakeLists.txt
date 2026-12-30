@@ -293,6 +293,8 @@ set(MD_GFX_FILES
   src/gfx/md_gl_cartoon_nucleobases.inl
   src/gfx/md_gl_gbuffer.c
   src/gfx/md_gl_gbuffer.h
+  src/gfx/md_gl_glyph.c
+  src/gfx/md_gl_glyph.h
   src/gfx/md_gl_list.c
   src/gfx/md_gl_list.h
   src/gfx/md_gl_mol.c
