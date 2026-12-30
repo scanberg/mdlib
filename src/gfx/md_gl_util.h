@@ -1,6 +1,6 @@
 #pragma once
 
-// What md_gl.c, md_gl_post.c and md_gl_surface.c have in common. Not part of either API.
+// What md_gl.c, md_gl_post.c, md_gl_surface.c and md_gl_volume.c have in common. Not part of either API.
 
 #include <stdint.h>
 #include <stdbool.h>
@@ -38,6 +38,27 @@ md_float2_t md_gl_jitter_uv(const md_float4x4_t* proj);
 
 // The projection, with z / w the depth of the G-buffer: 1 at the near plane, 0 at the far plane
 md_float4x4_t md_gl_reverse_depth(const md_float4x4_t* proj);
+
+// The state of GL that the passes of a renderer change, for it to be put back after them. Not the textures bound
+typedef struct md_gl_state_t {
+    int32_t fbo, read_fbo;
+    int32_t viewport[4];
+    int32_t draw_buffer[8];
+    int     draw_buffer_count;
+    uint8_t depth_test, blend, cull_face, scissor_test, depth_mask;
+    uint8_t color_mask[4];
+    int32_t depth_func, front_face;
+    int32_t blend_src_rgb, blend_dst_rgb, blend_src_alpha, blend_dst_alpha, blend_eq_rgb, blend_eq_alpha;
+    int32_t program, vao, active_texture;
+    float   clear_color[4];
+    double  clear_depth;
+} md_gl_state_t;
+
+md_gl_state_t md_gl_state_save(void);
+void md_gl_state_restore(const md_gl_state_t* state);
+
+// To the unit, which is the active one after
+void md_gl_bind_texture(int unit, uint32_t target, uint32_t texture);
 
 // Sections of a frame, for md_gl_set_profiler
 void md_gl_section_push(const char* label);

@@ -46,6 +46,76 @@ void md_gl_section_pop(void) {
     section_pop();
 }
 
+md_gl_state_t md_gl_state_save(void) {
+    md_gl_state_t s = {0};
+    glGetIntegerv(GL_DRAW_FRAMEBUFFER_BINDING, &s.fbo);
+    glGetIntegerv(GL_READ_FRAMEBUFFER_BINDING, &s.read_fbo);
+    glGetIntegerv(GL_VIEWPORT, s.viewport);
+    for (int i = 0; i < (int)MD_COUNTOF(s.draw_buffer); ++i) {
+        glGetIntegerv(GL_DRAW_BUFFER0 + i, &s.draw_buffer[i]);
+        if (s.draw_buffer[i] != GL_NONE) s.draw_buffer_count = i + 1;
+    }
+    s.depth_test   = glIsEnabled(GL_DEPTH_TEST);
+    s.blend        = glIsEnabled(GL_BLEND);
+    s.cull_face    = glIsEnabled(GL_CULL_FACE);
+    s.scissor_test = glIsEnabled(GL_SCISSOR_TEST);
+    glGetBooleanv(GL_DEPTH_WRITEMASK, &s.depth_mask);
+    glGetBooleanv(GL_COLOR_WRITEMASK, s.color_mask);
+    glGetIntegerv(GL_DEPTH_FUNC, &s.depth_func);
+    glGetIntegerv(GL_FRONT_FACE, &s.front_face);
+    glGetIntegerv(GL_BLEND_SRC_RGB, &s.blend_src_rgb);
+    glGetIntegerv(GL_BLEND_DST_RGB, &s.blend_dst_rgb);
+    glGetIntegerv(GL_BLEND_SRC_ALPHA, &s.blend_src_alpha);
+    glGetIntegerv(GL_BLEND_DST_ALPHA, &s.blend_dst_alpha);
+    glGetIntegerv(GL_BLEND_EQUATION_RGB, &s.blend_eq_rgb);
+    glGetIntegerv(GL_BLEND_EQUATION_ALPHA, &s.blend_eq_alpha);
+    glGetIntegerv(GL_CURRENT_PROGRAM, &s.program);
+    glGetIntegerv(GL_VERTEX_ARRAY_BINDING, &s.vao);
+    glGetIntegerv(GL_ACTIVE_TEXTURE, &s.active_texture);
+    glGetFloatv(GL_COLOR_CLEAR_VALUE, s.clear_color);
+    glGetDoublev(GL_DEPTH_CLEAR_VALUE, &s.clear_depth);
+    return s;
+}
+
+static void state_enable(GLenum cap, GLboolean on) {
+    if (on) glEnable(cap);
+    else    glDisable(cap);
+}
+
+void md_gl_state_restore(const md_gl_state_t* s) {
+    glBindFramebuffer(GL_DRAW_FRAMEBUFFER, (GLuint)s->fbo);
+    glBindFramebuffer(GL_READ_FRAMEBUFFER, (GLuint)s->read_fbo);
+    glViewport(s->viewport[0], s->viewport[1], s->viewport[2], s->viewport[3]);
+    // glDrawBuffers does not take the front and back buffers of the window's framebuffer
+    if (s->fbo == 0) {
+        glDrawBuffer(s->draw_buffer_count > 0 ? (GLenum)s->draw_buffer[0] : GL_NONE);
+    } else if (s->draw_buffer_count > 0) {
+        glDrawBuffers(s->draw_buffer_count, (const GLenum*)s->draw_buffer);
+    } else {
+        glDrawBuffer(GL_NONE);
+    }
+    state_enable(GL_DEPTH_TEST,   s->depth_test);
+    state_enable(GL_BLEND,        s->blend);
+    state_enable(GL_CULL_FACE,    s->cull_face);
+    state_enable(GL_SCISSOR_TEST, s->scissor_test);
+    glDepthMask(s->depth_mask);
+    glColorMask(s->color_mask[0], s->color_mask[1], s->color_mask[2], s->color_mask[3]);
+    glDepthFunc((GLenum)s->depth_func);
+    glFrontFace((GLenum)s->front_face);
+    glBlendFuncSeparate((GLenum)s->blend_src_rgb, (GLenum)s->blend_dst_rgb, (GLenum)s->blend_src_alpha, (GLenum)s->blend_dst_alpha);
+    glBlendEquationSeparate((GLenum)s->blend_eq_rgb, (GLenum)s->blend_eq_alpha);
+    glUseProgram((GLuint)s->program);
+    glBindVertexArray((GLuint)s->vao);
+    glActiveTexture((GLenum)s->active_texture);
+    glClearColor(s->clear_color[0], s->clear_color[1], s->clear_color[2], s->clear_color[3]);
+    glClearDepth(s->clear_depth);
+}
+
+void md_gl_bind_texture(int unit, uint32_t target, uint32_t texture) {
+    glActiveTexture(GL_TEXTURE0 + unit);
+    glBindTexture(target, texture);
+}
+
 static const char* stage_name(GLenum stage) {
     switch (stage) {
     case GL_VERTEX_SHADER:          return "vertex";

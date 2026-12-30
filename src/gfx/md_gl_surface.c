@@ -615,92 +615,7 @@ static bool history_resize(md_gl_surfaces_history_t* h, int width, int height) {
     return ok;
 }
 
-// ### STATE ###
-
-// What the passes change, put back afterwards
-typedef struct {
-    GLint     fbo, read_fbo;
-    GLint     viewport[4];
-    GLint     draw_buffer[8];
-    int       draw_buffer_count;
-    GLboolean depth_test, blend, cull_face, scissor_test, depth_mask;
-    GLboolean color_mask[4];
-    GLint     depth_func, front_face;
-    GLint     blend_src_rgb, blend_dst_rgb, blend_src_alpha, blend_dst_alpha, blend_eq_rgb, blend_eq_alpha;
-    GLint     program, vao, active_texture;
-    GLfloat   clear_color[4];
-    GLdouble  clear_depth;
-} state_t;
-
-static state_t state_save(void) {
-    state_t s = {0};
-    glGetIntegerv(GL_DRAW_FRAMEBUFFER_BINDING, &s.fbo);
-    glGetIntegerv(GL_READ_FRAMEBUFFER_BINDING, &s.read_fbo);
-    glGetIntegerv(GL_VIEWPORT, s.viewport);
-    for (int i = 0; i < (int)MD_COUNTOF(s.draw_buffer); ++i) {
-        glGetIntegerv(GL_DRAW_BUFFER0 + i, &s.draw_buffer[i]);
-        if (s.draw_buffer[i] != GL_NONE) s.draw_buffer_count = i + 1;
-    }
-    s.depth_test   = glIsEnabled(GL_DEPTH_TEST);
-    s.blend        = glIsEnabled(GL_BLEND);
-    s.cull_face    = glIsEnabled(GL_CULL_FACE);
-    s.scissor_test = glIsEnabled(GL_SCISSOR_TEST);
-    glGetBooleanv(GL_DEPTH_WRITEMASK, &s.depth_mask);
-    glGetBooleanv(GL_COLOR_WRITEMASK, s.color_mask);
-    glGetIntegerv(GL_DEPTH_FUNC, &s.depth_func);
-    glGetIntegerv(GL_FRONT_FACE, &s.front_face);
-    glGetIntegerv(GL_BLEND_SRC_RGB, &s.blend_src_rgb);
-    glGetIntegerv(GL_BLEND_DST_RGB, &s.blend_dst_rgb);
-    glGetIntegerv(GL_BLEND_SRC_ALPHA, &s.blend_src_alpha);
-    glGetIntegerv(GL_BLEND_DST_ALPHA, &s.blend_dst_alpha);
-    glGetIntegerv(GL_BLEND_EQUATION_RGB, &s.blend_eq_rgb);
-    glGetIntegerv(GL_BLEND_EQUATION_ALPHA, &s.blend_eq_alpha);
-    glGetIntegerv(GL_CURRENT_PROGRAM, &s.program);
-    glGetIntegerv(GL_VERTEX_ARRAY_BINDING, &s.vao);
-    glGetIntegerv(GL_ACTIVE_TEXTURE, &s.active_texture);
-    glGetFloatv(GL_COLOR_CLEAR_VALUE, s.clear_color);
-    glGetDoublev(GL_DEPTH_CLEAR_VALUE, &s.clear_depth);
-    return s;
-}
-
-static void state_enable(GLenum cap, GLboolean on) {
-    if (on) glEnable(cap);
-    else    glDisable(cap);
-}
-
-static void state_restore(const state_t* s) {
-    glBindFramebuffer(GL_DRAW_FRAMEBUFFER, (GLuint)s->fbo);
-    glBindFramebuffer(GL_READ_FRAMEBUFFER, (GLuint)s->read_fbo);
-    glViewport(s->viewport[0], s->viewport[1], s->viewport[2], s->viewport[3]);
-    // glDrawBuffers does not take the front and back buffers of the window's framebuffer
-    if (s->fbo == 0) {
-        glDrawBuffer(s->draw_buffer_count > 0 ? (GLenum)s->draw_buffer[0] : GL_NONE);
-    } else if (s->draw_buffer_count > 0) {
-        glDrawBuffers(s->draw_buffer_count, (const GLenum*)s->draw_buffer);
-    } else {
-        glDrawBuffer(GL_NONE);
-    }
-    state_enable(GL_DEPTH_TEST,   s->depth_test);
-    state_enable(GL_BLEND,        s->blend);
-    state_enable(GL_CULL_FACE,    s->cull_face);
-    state_enable(GL_SCISSOR_TEST, s->scissor_test);
-    glDepthMask(s->depth_mask);
-    glColorMask(s->color_mask[0], s->color_mask[1], s->color_mask[2], s->color_mask[3]);
-    glDepthFunc((GLenum)s->depth_func);
-    glFrontFace((GLenum)s->front_face);
-    glBlendFuncSeparate((GLenum)s->blend_src_rgb, (GLenum)s->blend_dst_rgb, (GLenum)s->blend_src_alpha, (GLenum)s->blend_dst_alpha);
-    glBlendEquationSeparate((GLenum)s->blend_eq_rgb, (GLenum)s->blend_eq_alpha);
-    glUseProgram((GLuint)s->program);
-    glBindVertexArray((GLuint)s->vao);
-    glActiveTexture((GLenum)s->active_texture);
-    glClearColor(s->clear_color[0], s->clear_color[1], s->clear_color[2], s->clear_color[3]);
-    glClearDepth(s->clear_depth);
-}
-
-static void bind_texture(int unit, GLenum target, GLuint tex) {
-    glActiveTexture(GL_TEXTURE0 + unit);
-    glBindTexture(target, tex);
-}
+// ### TARGETS ###
 
 // The first 'count' color attachments
 static void draw_buffers(int count) {
@@ -776,14 +691,14 @@ static void surfaces_draw(const mesh_program_t* p, const md_gl_surface_t* surfac
         GLint coloring = 0;
         if (s->coloring == MD_GL_SURFACE_COLOR_VOLUME && s->color_volume) {
             coloring = 1;
-            bind_texture(UNIT_COLOR_VOLUME, GL_TEXTURE_3D, s->color_volume);
+            md_gl_bind_texture(UNIT_COLOR_VOLUME, GL_TEXTURE_3D, s->color_volume);
         } else if (s->coloring == MD_GL_SURFACE_FIELD && s->field_volume && s->field_colormap) {
             coloring = 2;
-            bind_texture(UNIT_FIELD, GL_TEXTURE_3D, s->field_volume);
-            bind_texture(UNIT_FIELD_COLORMAP, GL_TEXTURE_2D, s->field_colormap);
+            md_gl_bind_texture(UNIT_FIELD, GL_TEXTURE_3D, s->field_volume);
+            md_gl_bind_texture(UNIT_FIELD_COLORMAP, GL_TEXTURE_2D, s->field_colormap);
         } else if (s->coloring == MD_GL_SURFACE_VERTEX_FIELD && s->mesh->vbo_value && s->field_colormap) {
             coloring = 3;
-            bind_texture(UNIT_FIELD_COLORMAP, GL_TEXTURE_2D, s->field_colormap);
+            md_gl_bind_texture(UNIT_FIELD_COLORMAP, GL_TEXTURE_2D, s->field_colormap);
         }
         const float ext = s->field_range_end - s->field_range_beg;
         glUniformMatrix4fv(p->loc[U_MODEL], 1, GL_FALSE, &s->model.elem[0][0]);
@@ -964,8 +879,8 @@ static void pass_draw(md_gl_surfaces_t* ctx, const frame_t* f, pass_t pass) {
 static void frame_draw(md_gl_surfaces_t* ctx, const md_gl_surfaces_history_t* h, const frame_t* f) {
     const bool media = f->medium_count > 0;
     glViewport(0, 0, h->width, h->height);
-    bind_texture(UNIT_SCENE_DEPTH, GL_TEXTURE_2D, f->desc->target.depth);
-    bind_texture(UNIT_BLUE_NOISE,  GL_TEXTURE_2D, ctx->blue_noise);
+    md_gl_bind_texture(UNIT_SCENE_DEPTH, GL_TEXTURE_2D, f->desc->target.depth);
+    md_gl_bind_texture(UNIT_BLUE_NOISE,  GL_TEXTURE_2D, ctx->blue_noise);
 
     // The two nearest layers, exactly: their depths and opacities
     md_gl_section_push("Peel");
@@ -981,7 +896,7 @@ static void frame_draw(md_gl_surfaces_t* ctx, const md_gl_surfaces_history_t* h,
         if (k == 0) clear_color(0, 0.0f);       // Opacity 0: no layer
         glClear(GL_DEPTH_BUFFER_BIT);
         glColorMask(k == 0, k == 1, GL_FALSE, GL_FALSE);
-        if (k == 1) bind_texture(UNIT_PEEL_DEPTH0, GL_TEXTURE_2D, h->peel_depth[0]);
+        if (k == 1) md_gl_bind_texture(UNIT_PEEL_DEPTH0, GL_TEXTURE_2D, h->peel_depth[0]);
         pass_draw(ctx, f, k == 0 ? PASS_PEEL0 : PASS_PEEL1);
         md_gl_section_pop();
     }
@@ -994,9 +909,9 @@ static void frame_draw(md_gl_surfaces_t* ctx, const md_gl_surfaces_history_t* h,
     draw_buffers(1);
     clear_color(0, 1.0f);
     glClear(GL_DEPTH_BUFFER_BIT);
-    bind_texture(UNIT_PEEL_DEPTH1, GL_TEXTURE_2D, h->peel_depth[1]);
+    md_gl_bind_texture(UNIT_PEEL_DEPTH1, GL_TEXTURE_2D, h->peel_depth[1]);
     pass_draw(ctx, f, PASS_DEPTH);
-    bind_texture(UNIT_STOCHASTIC_DEPTH, GL_TEXTURE_2D, h->depth_read);
+    md_gl_bind_texture(UNIT_STOCHASTIC_DEPTH, GL_TEXTURE_2D, h->depth_read);
     md_gl_section_pop();
 
     glDisable(GL_DEPTH_TEST);
@@ -1031,12 +946,12 @@ static void frame_draw(md_gl_surfaces_t* ctx, const md_gl_surfaces_history_t* h,
     clear_color(1, 0.0f);
     if (f->eye_outside) glEnable(GL_DEPTH_TEST);
     glDepthFunc(GL_LEQUAL);
-    bind_texture(UNIT_OPTICAL_DEPTH, GL_TEXTURE_2D, h->optical_depth);
-    bind_texture(UNIT_PEEL_OPACITY,  GL_TEXTURE_2D, h->peel_opacity);
-    bind_texture(UNIT_MEDIUM_LAST,   GL_TEXTURE_2D, h->medium[0]);
-    bind_texture(UNIT_MEDIUM_FIRST,  GL_TEXTURE_2D, h->medium[1]);
+    md_gl_bind_texture(UNIT_OPTICAL_DEPTH, GL_TEXTURE_2D, h->optical_depth);
+    md_gl_bind_texture(UNIT_PEEL_OPACITY,  GL_TEXTURE_2D, h->peel_opacity);
+    md_gl_bind_texture(UNIT_MEDIUM_LAST,   GL_TEXTURE_2D, h->medium[0]);
+    md_gl_bind_texture(UNIT_MEDIUM_FIRST,  GL_TEXTURE_2D, h->medium[1]);
     pass_draw(ctx, f, PASS_ACCUMULATE);
-    for (int unit = UNIT_PEEL_DEPTH0; unit < MESH_UNIT_COUNT; ++unit) bind_texture(unit, GL_TEXTURE_2D, 0);
+    for (int unit = UNIT_PEEL_DEPTH0; unit < MESH_UNIT_COUNT; ++unit) md_gl_bind_texture(unit, GL_TEXTURE_2D, 0);
     glDisable(GL_DEPTH_TEST);
     glDepthFunc(GL_LESS);
     glDisable(GL_BLEND);
@@ -1053,12 +968,12 @@ static void target_attach(GLenum first, uint32_t radiance, uint32_t radiance_dep
 static void mean_draw(const md_gl_surfaces_t* ctx, const mean_program_t* p, const md_gl_surfaces_history_t* h, const frame_t* f) {
     const md_gl_surfaces_desc_t* desc = f->desc;
     const md_float4x4_t* P = &f->proj;
-    bind_texture(MEAN_UNIT_COLOR,         GL_TEXTURE_2D, h->mean_color[h->curr]);
-    bind_texture(MEAN_UNIT_TRANSMITTANCE, GL_TEXTURE_2D, h->mean_transmittance[h->curr]);
-    bind_texture(MEAN_UNIT_SCENE_DEPTH,   GL_TEXTURE_2D, desc->target.depth);
-    bind_texture(MEAN_UNIT_PEEL_DEPTH0,   GL_TEXTURE_2D, h->peel_depth[0]);
-    bind_texture(MEAN_UNIT_PEEL_DEPTH1,   GL_TEXTURE_2D, h->peel_depth[1]);
-    bind_texture(MEAN_UNIT_PEEL_OPACITY,  GL_TEXTURE_2D, h->peel_opacity);
+    md_gl_bind_texture(MEAN_UNIT_COLOR,         GL_TEXTURE_2D, h->mean_color[h->curr]);
+    md_gl_bind_texture(MEAN_UNIT_TRANSMITTANCE, GL_TEXTURE_2D, h->mean_transmittance[h->curr]);
+    md_gl_bind_texture(MEAN_UNIT_SCENE_DEPTH,   GL_TEXTURE_2D, desc->target.depth);
+    md_gl_bind_texture(MEAN_UNIT_PEEL_DEPTH0,   GL_TEXTURE_2D, h->peel_depth[0]);
+    md_gl_bind_texture(MEAN_UNIT_PEEL_DEPTH1,   GL_TEXTURE_2D, h->peel_depth[1]);
+    md_gl_bind_texture(MEAN_UNIT_PEEL_OPACITY,  GL_TEXTURE_2D, h->peel_opacity);
     glUniform1i(p->loc[U_MEAN_USE_DEPTH], desc->target.depth != 0 ? 1 : 0);
     glUniform1i(p->loc[U_MEAN_USE_DISTANCE], desc->target.radiance_depth != 0 ? 1 : 0);
     glUniform4f(p->loc[U_MEAN_PROJ_ZW], P->elem[2][2], P->elem[3][2], P->elem[2][3], P->elem[3][3]);
@@ -1115,9 +1030,9 @@ static bool mean_update(const md_gl_surfaces_t* ctx, md_gl_surfaces_history_t* h
 
     const mean_program_t* p = &ctx->accumulate;
     glUseProgram(p->id);
-    bind_texture(MEAN_UNIT_FRAME_COLOR,         GL_TEXTURE_2D, h->color);
-    bind_texture(MEAN_UNIT_FRAME_TRANSMITTANCE, GL_TEXTURE_2D, h->transmittance);
-    bind_texture(MEAN_UNIT_FRAME_BEHIND,        GL_TEXTURE_2D, h->behind);
+    md_gl_bind_texture(MEAN_UNIT_FRAME_COLOR,         GL_TEXTURE_2D, h->color);
+    md_gl_bind_texture(MEAN_UNIT_FRAME_TRANSMITTANCE, GL_TEXTURE_2D, h->transmittance);
+    md_gl_bind_texture(MEAN_UNIT_FRAME_BEHIND,        GL_TEXTURE_2D, h->behind);
     glUniform1i(p->loc[U_MEAN_SMOOTH], h->frame < SMOOTH_FRAMES ? SMOOTH_RADIUS : 0);
     glUniform1f(p->loc[U_MEAN_WEIGHT], 1.0f / (float)(MD_MIN(h->frame, MD_GL_SURFACES_MAX_FRAMES - 1) + 1));    // Past the last: keep_drawing
     mean_draw(ctx, p, h, f);
@@ -1126,7 +1041,7 @@ static bool mean_update(const md_gl_surfaces_t* ctx, md_gl_surfaces_history_t* h
         target_attach(kept ? GL_COLOR_ATTACHMENT2 : GL_COLOR_ATTACHMENT0, 0, 0);
         glDisable(GL_BLEND);
     }
-    for (int unit = 0; unit < MEAN_UNIT_COUNT; ++unit) bind_texture(unit, GL_TEXTURE_2D, 0);
+    for (int unit = 0; unit < MEAN_UNIT_COUNT; ++unit) md_gl_bind_texture(unit, GL_TEXTURE_2D, 0);
     md_gl_section_pop();
 
     if (kept) {
@@ -1173,9 +1088,9 @@ bool md_gl_surfaces_draw(md_gl_surfaces_t* ctx, md_gl_surfaces_history_t* h, con
     if (!ctx || !desc->target.radiance || width <= 0 || height <= 0) return false;
     MD_ASSERT(desc->camera.view && desc->camera.proj);
 
-    const state_t state = state_save();
+    const md_gl_state_t state = md_gl_state_save();
     if (!history_resize(h, width, height)) {
-        state_restore(&state);
+        md_gl_state_restore(&state);
         return false;
     }
 
@@ -1224,11 +1139,11 @@ bool md_gl_surfaces_draw(md_gl_surfaces_t* ctx, md_gl_surfaces_history_t* h, con
     if (!done) done = mean_composite(ctx, h, &f);
 
     for (int unit = 0; unit < MEAN_UNIT_COUNT; ++unit) {
-        bind_texture(unit, GL_TEXTURE_2D, 0);
-        bind_texture(unit, GL_TEXTURE_3D, 0);
+        md_gl_bind_texture(unit, GL_TEXTURE_2D, 0);
+        md_gl_bind_texture(unit, GL_TEXTURE_3D, 0);
     }
     md_gl_section_pop();
-    state_restore(&state);
+    md_gl_state_restore(&state);
 
     if (converged) *converged = !f.drawn || (h->frame >= MD_GL_SURFACES_MAX_FRAMES && !desc->keep_drawing);
     return done;
@@ -1237,7 +1152,7 @@ bool md_gl_surfaces_draw(md_gl_surfaces_t* ctx, md_gl_surfaces_history_t* h, con
 void md_gl_surfaces_draw_opaque(md_gl_surfaces_t* ctx, const md_gl_surface_t* surfaces, size_t count, const md_gl_camera_t* camera, const md_gl_gbuffer_t* gbuffer) {
     if (!ctx || count == 0) return;
     MD_ASSERT(surfaces && camera && gbuffer);
-    const state_t state = state_save();
+    const md_gl_state_t state = md_gl_state_save();
 
     md_gl_section_push("SURFACES");
     md_gl_gbuffer_bind(gbuffer);
@@ -1262,7 +1177,7 @@ void md_gl_surfaces_draw_opaque(md_gl_surfaces_t* ctx, const md_gl_surface_t* su
     surfaces_draw(p, surfaces, count, flat);
     md_gl_section_pop();
 
-    state_restore(&state);
+    md_gl_state_restore(&state);
 }
 
 // ### SHADING ###

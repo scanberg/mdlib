@@ -1,5 +1,6 @@
 #include <core/md_colormap.h>
 
+#include <core/md_allocator.h>
 #include <core/md_common.h>
 
 #include <math.h>
@@ -111,4 +112,66 @@ float md_color_scale_param(const md_color_scale_t* scale, float value) {
 uint32_t md_color_scale_color(const md_color_scale_t* scale, float value) {
     MD_ASSERT(scale);
     return md_colormap_sample(scale->map, md_color_scale_param(scale, value));
+}
+
+// ### VALUES ###
+
+// v is put in such an order that the one at k is the one it would be sorted, none before it larger and none after it smaller
+static float value_select(float* v, size_t count, size_t k) {
+    size_t lo = 0, hi = count - 1;
+    while (lo < hi) {
+        const float pivot = v[lo + (hi - lo) / 2];
+        size_t i = lo, j = hi;
+        for (;;) {
+            while (v[i] < pivot) ++i;
+            while (pivot < v[j]) --j;
+            if (i >= j) break;
+            const float t = v[i];
+            v[i++] = v[j];
+            v[j--] = t;
+        }
+        // Up to j none is larger than the pivot, and after it none is smaller
+        if (k <= j) hi = j;
+        else        lo = j + 1;
+    }
+    return v[k];
+}
+
+static size_t values_copy(float* out, const float* values, size_t count, bool magnitude) {
+    size_t n = 0;
+    for (size_t i = 0; i < count; ++i) {
+        if (!isfinite(values[i])) continue;
+        out[n++] = magnitude ? fabsf(values[i]) : values[i];
+    }
+    return n;
+}
+
+md_value_span_t md_value_span(const float* values, size_t count) {
+    md_value_span_t span = {0};
+    if (!values || count == 0) return span;
+    md_temp_scope_t temp = md_temp_begin();
+    float* v = md_temp_alloc_array(temp, float, count);
+    const size_t n = values_copy(v, values, count, false);
+    if (n > 0) {
+        span.count = n;
+        span.min = span.max = v[0];
+        for (size_t i = 1; i < n; ++i) {
+            span.min = MD_MIN(span.min, v[i]);
+            span.max = MD_MAX(span.max, v[i]);
+        }
+        span.lo = value_select(v, n, (size_t)(0.01 * (double)(n - 1)));
+        span.hi = value_select(v, n, (size_t)(0.99 * (double)(n - 1)));
+    }
+    md_temp_end(temp);
+    return span;
+}
+
+float md_value_quantile(const float* values, size_t count, double q, bool magnitude) {
+    if (!values || count == 0) return 0.0f;
+    md_temp_scope_t temp = md_temp_begin();
+    float* v = md_temp_alloc_array(temp, float, count);
+    const size_t n = values_copy(v, values, count, magnitude);
+    const float value = n > 0 ? value_select(v, n, MD_MIN(n - 1, (size_t)(MD_CLAMP(q, 0.0, 1.0) * (double)n))) : 0.0f;
+    md_temp_end(temp);
+    return value;
 }

@@ -99,6 +99,8 @@ set(MD_CORE_FILES
   src/core/md_handle.h
   src/core/md_hash.c
   src/core/md_hash.h
+  src/core/md_transfer_function.c
+  src/core/md_transfer_function.h
   src/core/md_xxhash.h
   src/core/md_json.c
   src/core/md_json.h
@@ -301,6 +303,8 @@ set(MD_GFX_FILES
   src/gfx/md_gl_surface.h
   src/gfx/md_gl_util.c
   src/gfx/md_gl_util.h
+  src/gfx/md_gl_volume.c
+  src/gfx/md_gl_volume.h
   src/gfx/md_light.h
 )
 
@@ -424,6 +428,20 @@ set(GL_SURFACE_SHADER_FILES
   src/shaders/surface/surface_mesh.tese
   src/shaders/surface/surface_mesh.frag
   src/shaders/surface/surface_mean.frag
+)
+
+set(GL_VOLUME_SHADER_FILES
+  src/shaders/volume/volume.frag
+  src/shaders/volume/volume_shown.frag
+  src/shaders/volume/volume_enlarge.frag
+  src/shaders/volume/volume_blocks.frag
+  src/shaders/volume/volume_proxy.vert
+  src/shaders/volume/volume_proxy.frag
+  src/shaders/volume/volume_iso.glsl
+  src/shaders/volume/volume_iso.frag
+  src/shaders/volume/volume_histogram.vert
+  src/shaders/volume/volume_histogram.frag
+  src/shaders/volume/volume_point_colors.comp
 )
 
 # The GTO critical point search: its kernels share one argument struct.
@@ -551,6 +569,7 @@ create_resources("${GL_SHADER_FILES}"         "gen/gl_shaders.inl")
 create_resources("${GL_GBUFFER_SHADER_FILES}" "gen/gl_gbuffer_shaders.inl")
 create_resources("${GL_POST_SHADER_FILES}"    "gen/gl_post_shaders.inl")
 create_resources("${GL_SURFACE_SHADER_FILES}" "gen/gl_surface_shaders.inl")
+create_resources("${GL_VOLUME_SHADER_FILES}"  "gen/gl_volume_shaders.inl")
 create_resources("${CMAKE_CURRENT_SOURCE_DIR}/src/vial/prelude.vial" "gen/vial_prelude.inl")
 
 # Detect AppleClang vs other Clang
@@ -777,7 +796,7 @@ if (MD_ENABLE_HDF5 AND NOT MD_HAS_PARENT AND (TARGET md_unittest OR TARGET md_be
   endforeach()
 endif()
 
-set(SHADER_FILES ${GL_PRELUDE_SHADER_FILES} ${GL_SHADER_FILES} ${GL_GBUFFER_SHADER_FILES} ${GL_POST_SHADER_FILES} ${GL_SURFACE_SHADER_FILES} ${TOPO_GTO_SLANG_FILE} ${GTO_SLANG_FILES} ${GTO_LOC_CORE_SLANG_FILES}
+set(SHADER_FILES ${GL_PRELUDE_SHADER_FILES} ${GL_SHADER_FILES} ${GL_GBUFFER_SHADER_FILES} ${GL_POST_SHADER_FILES} ${GL_SURFACE_SHADER_FILES} ${GL_VOLUME_SHADER_FILES} ${TOPO_GTO_SLANG_FILE} ${GTO_SLANG_FILES} ${GTO_LOC_CORE_SLANG_FILES}
     src/shaders/gto/gto_gemm_core.slang src/shaders/gto/eval_gto_density_core.slang src/shaders/gto/eval_gto_density_grad_core.slang
     src/shaders/gto/eval_gto_localization_core.slang
     src/shaders/gto/gto_common.slang src/shaders/gto/gto_shell_poly.slang src/shaders/gto/gto_gemm_args.slang

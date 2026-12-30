@@ -42,6 +42,14 @@ typedef struct md_color_scale_t {
     float beg, end;             // The values which have the first and the last color of the map
 } md_color_scale_t;
 
+// What values reach: all of them, and all but the hundredth at either end, which a scale is better made for when a few are far from
+// the rest. Those which are no value (NAN) are not counted
+typedef struct md_value_span_t {
+    float min, max;
+    float lo, hi;
+    size_t count;               // 0: there are none, and the rest is 0
+} md_value_span_t;
+
 // The color of what has no value: a NAN, which is how attributes mark it, or of what is no map
 #define MD_COLOR_NO_VALUE 0xFF808080u
 
@@ -63,6 +71,12 @@ uint32_t md_colormap_sample(md_colormap_t map, float t);
 
 // Writes count colors evenly from the first to the last: the pixels of a texture, or of a legend
 void md_colormap_write(uint32_t* out_colors, size_t count, md_colormap_t map);
+
+md_value_span_t md_value_span(const float* values, size_t count);
+
+// The value which the fraction q of them, from 0 to 1, are below: of the values as they are or, when magnitude, without their sign.
+// Not counting those which are no value. 0 for none
+float md_value_quantile(const float* values, size_t count, double q, bool magnitude);
 
 // The range of a scale for values from lo to hi: that, or when symmetric the one around 0 which reaches the larger of them.
 // Zero has the middle color of the map then, as a diverging map needs it.
