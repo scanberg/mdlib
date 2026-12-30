@@ -150,7 +150,7 @@ UTEST(monomer, residue_types_nucleosome) {
     // Each name and kind once
     for (size_t a = 0; a < type->count; ++a) {
         for (size_t b = a + 1; b < type->count; ++b) {
-            EXPECT_FALSE(type->kind[a] == type->kind[b] && md_str_eq(MD_LABEL_STR(type->name[a]), MD_LABEL_STR(type->name[b])));
+            EXPECT_FALSE(type->kind[a] == type->kind[b] && md_str_eq(MD_NAME8_STR(type->name[a]), MD_NAME8_STR(type->name[b])));
         }
     }
 
@@ -550,7 +550,7 @@ UTEST(monomer, residue_classified_anew) {
     EXPECT_EQ((unsigned)(MD_RESIDUE_FLAG_RESOLVED | MD_RESIDUE_FLAG_TERMINAL_BEG | MD_RESIDUE_FLAG_TERMINAL_END),
               (unsigned)md_system_residue_flags(&sys, trp) & (MD_RESIDUE_FLAG_RESOLVED | MD_RESIDUE_FLAG_TERMINAL_BEG | MD_RESIDUE_FLAG_TERMINAL_END));
 
-    sys.residue.name[trp] = md_label_make(MD_STR_LIT("LIG"));
+    sys.residue.name[trp] = md_name8_make(MD_STR_LIT("LIG"));
     md_system_topology_changed(&sys);
     ASSERT_TRUE(md_system_infer(&sys, &state, NULL));
     EXPECT_EQ(MD_RESIDUE_KIND_OTHER, md_system_residue_kind(&sys, trp));

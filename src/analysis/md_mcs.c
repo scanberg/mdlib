@@ -10,7 +10,7 @@
 #include <core/md_bitset.h>
 #include <core/md_common.h>
 #include <core/md_geom.h>
-#include <core/md_label.h>
+#include <core/md_name.h>
 #include <core/md_log.h>
 #include <core/md_simd.h>
 #include <core/md_sort.h>
@@ -24,14 +24,14 @@
 
 // ### ATOMS ###
 
-// What an atom is matched by: its element, and with MD_MCS_FLAG_BY_NAME its name as well (the 8 bytes of its label)
+// What an atom is matched by: its element, and with MD_MCS_FLAG_BY_NAME its name as well (the 8 bytes of a md_name8_t)
 typedef struct mcs_label_t {
     uint64_t name;
     uint32_t z;
 } mcs_label_t;
 
 static inline uint64_t name_key(md_str_t name) {
-    return md_label_key(md_label_make(name));
+    return md_name8_key(md_name8_make(name));
 }
 
 static inline mcs_label_t atom_label(const md_system_t* sys, int32_t a, bool by_name) {
@@ -475,10 +475,10 @@ static void least_rmsd(const md_mcs_desc_t* desc, const int32_t* a, int32_t* b, 
 typedef struct res_list_t {
     uint32_t    n;          // Residues
     uint32_t*   res;        // [n] the residues of the set, in order
-    uint64_t*   res_name;   // [n] their names, as label keys
+    uint64_t*   res_name;   // [n] their names, as keys (md_name8_key)
     uint32_t*   beg;        // [n + 1] the atoms of each, atoms[beg[i], beg[i + 1])
     int32_t*    atoms;      // [beg[n]] the atoms of the set, ascending, each once
-    uint64_t*   name;       // [beg[n]] the name of each, as a label key
+    uint64_t*   name;       // [beg[n]] the name of each, as a key
     bool*       heavy;      // [beg[n]]
 } res_list_t;
 

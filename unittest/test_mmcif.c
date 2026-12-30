@@ -14,7 +14,7 @@
 // The atom of an instance (by its label asym id), a residue of it (by its seq id) and a name, or -1
 static int conn_atom(const md_system_t* sys, const char* asym, int seq, const char* name) {
     for (size_t i = 0; i < sys->instance.count; ++i) {
-        if (!md_str_eq_cstr(MD_LABEL_STR(sys->instance.id[i]), asym)) continue;
+        if (!md_str_eq_cstr(MD_NAME8_STR(sys->instance.id[i]), asym)) continue;
         for (uint32_t r = sys->instance.res_offset[i]; r < sys->instance.res_offset[i + 1]; ++r) {
             if (sys->residue.seq_id[r] != seq) continue;
             for (uint32_t a = sys->residue.atom_offset[r]; a < sys->residue.atom_offset[r + 1]; ++a) {
@@ -307,8 +307,8 @@ UTEST(mmcif, assemblies) {
     EXPECT_STREQ("4", md_str_ptr(md_assembly_id(a, 3)));
     // The three operators, and the two of the product (1)(3), (2)(3)
     ASSERT_EQ(5, a->oper_count);
-    EXPECT_STREQ("1x3", md_str_ptr(MD_LABEL_STR(a->oper_id[3])));
-    EXPECT_STREQ("2x3", md_str_ptr(MD_LABEL_STR(a->oper_id[4])));
+    EXPECT_STREQ("1x3", md_str_ptr(MD_NAME8_STR(a->oper_id[3])));
+    EXPECT_STREQ("2x3", md_str_ptr(MD_NAME8_STR(a->oper_id[4])));
 
     // 1: A and the waters by the identity, B by the other
     {

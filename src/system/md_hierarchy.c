@@ -53,8 +53,8 @@ bool md_system_instances_from_chain_ids(md_system_t* sys, const md_str_t res_cha
         const md_str_t id = md_str_trim(res_chain_id[i]);
         size_t j = i + 1;
         while (j < num_res && md_str_eq(id, md_str_trim(res_chain_id[j])) && !(res_unit_begins && res_unit_begins[j])) ++j;
-        md_array_push(sys->instance.id, (md_label_t){0}, alloc);
-        md_array_push(sys->instance.auth_id, md_label_make(id), alloc);
+        md_array_push(sys->instance.id, (md_name8_t){0}, alloc);
+        md_array_push(sys->instance.auth_id, md_name8_make(id), alloc);
         md_array_push(sys->instance.res_offset, (uint32_t)i, alloc);
         md_array_push(sys->instance.part_type_idx, -1, alloc);
         md_array_push(sys->instance.mol_type_idx, -1, alloc);
@@ -99,7 +99,7 @@ bool md_chain_infer(md_chain_data_t* out, const md_system_t* sys, md_allocator_i
             chain = (md_chain_idx_t)*found;
         } else {
             chain = (md_chain_idx_t)out->count++;
-            md_array_push(out->id, md_label_make(id), alloc);
+            md_array_push(out->id, md_name8_make(id), alloc);
             md_hashmap_add(&chain_of_id, key, (uint32_t)chain);
         }
         md_array_push(runs, residues, temp_arena);
@@ -1400,21 +1400,21 @@ void md_system_set_residue_kind(md_system_t* sys, size_t res_idx, md_residue_kin
         md_array_resize(res->type_idx, res->count, md_system_derived_alloc(sys));
         for (size_t i = size; i < res->count; ++i) res->type_idx[i] = -1;
     }
-    const md_label_t name = res->name[res_idx];
+    const md_name8_t name = res->name[res_idx];
     const md_residue_type_idx_t cur = res->type_idx[res_idx];
-    if (cur >= 0 && (size_t)cur < res->type.count && res->type.kind[cur] == kind && md_label_eq(res->type.name[cur], name)) return;
+    if (cur >= 0 && (size_t)cur < res->type.count && res->type.kind[cur] == kind && md_name8_eq(res->type.name[cur], name)) return;
 
     // The type of the residue before it is most often the one (a solvent, a membrane), else one of the types
     md_residue_type_idx_t type_idx = -1;
     const md_residue_type_idx_t prev = res_idx > 0 ? res->type_idx[res_idx - 1] : -1;
-    if (prev >= 0 && (size_t)prev < res->type.count && res->type.kind[prev] == kind && md_label_eq(res->type.name[prev], name)) {
+    if (prev >= 0 && (size_t)prev < res->type.count && res->type.kind[prev] == kind && md_name8_eq(res->type.name[prev], name)) {
         type_idx = prev;
     }
     for (size_t t = 0; t < res->type.count && type_idx < 0; ++t) {
-        if (res->type.kind[t] == kind && md_label_eq(res->type.name[t], name)) type_idx = (md_residue_type_idx_t)t;
+        if (res->type.kind[t] == kind && md_name8_eq(res->type.name[t], name)) type_idx = (md_residue_type_idx_t)t;
     }
     if (type_idx < 0) {
-        const md_str_t name_str = MD_LABEL_STR(res->name[res_idx]);
+        const md_str_t name_str = MD_NAME8_STR(res->name[res_idx]);
         const md_monomer_t monomer = md_monomer_from_residue_name(name_str, kind);
         const uint32_t color = residue_type_default_color(sys, res_idx, name_str, kind, monomer);
         type_idx = md_residue_type_add(&res->type, name_str, kind, monomer, color, md_system_derived_alloc(sys));

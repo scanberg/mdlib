@@ -576,7 +576,7 @@ void md_itp_data_free(md_itp_data_t* data, md_allocator_i* alloc) {
 
 static inline bool names_match(md_str_t sys_name, md_str_t top_name) {
     if (md_str_eq(sys_name, top_name)) return true;
-    // Structure formats truncate: gro keeps 5 characters, pdb 4 (3 for residues), the system label 6
+    // Structure formats truncate: gro keeps 5 characters, pdb 4 (3 for residues), the system 8 (md_name8_t)
     return sys_name.len >= 3 && top_name.len > sys_name.len && md_str_begins_with(top_name, sys_name);
 }
 
@@ -842,7 +842,7 @@ static void split_residues(md_system_t* sys, const res_split_t* splits, size_t n
     if (!added) return;
     const size_t old_count = res->count;
     const size_t new_count = old_count + added;
-    md_label_t* name = 0;
+    md_name8_t* name = 0;
     md_sequence_id_t* seq_id = 0;
     uint32_t* atom_offset = 0;
     uint8_t* typed_kind = 0;
@@ -1203,8 +1203,8 @@ bool md_itp_system_supplement(md_system_t* sys, const md_itp_data_t* data) {
                 break;
             }
             if (covered_res < (uint32_t)res_beg) {
-                md_array_push(sys->instance.id, (md_label_t){0}, sys->alloc);
-                md_array_push(sys->instance.auth_id, (md_label_t){0}, sys->alloc);
+                md_array_push(sys->instance.id, (md_name8_t){0}, sys->alloc);
+                md_array_push(sys->instance.auth_id, (md_name8_t){0}, sys->alloc);
                 md_array_push(sys->instance.res_offset, covered_res, sys->alloc);
                 md_array_push(sys->instance.part_type_idx, -1, sys->alloc);
                 md_array_push(sys->instance.mol_type_idx, -1, sys->alloc);
@@ -1213,8 +1213,8 @@ bool md_itp_system_supplement(md_system_t* sys, const md_itp_data_t* data) {
             if (mol_type[t] < 0) {
                 mol_type[t] = md_molecule_type_data_push(&sys->instance.mol_type, data->moleculetypes[t].name, MD_MOLECULE_TYPE_FLAG_NONE, sys->alloc);
             }
-            md_array_push(sys->instance.id, (md_label_t){0}, sys->alloc);
-            md_array_push(sys->instance.auth_id, (md_label_t){0}, sys->alloc);
+            md_array_push(sys->instance.id, (md_name8_t){0}, sys->alloc);
+            md_array_push(sys->instance.auth_id, (md_name8_t){0}, sys->alloc);
             md_array_push(sys->instance.res_offset, (uint32_t)res_beg, sys->alloc);
             md_array_push(sys->instance.part_type_idx, -1, sys->alloc);
             md_array_push(sys->instance.mol_type_idx, mol_type[t], sys->alloc);
@@ -1223,8 +1223,8 @@ bool md_itp_system_supplement(md_system_t* sys, const md_itp_data_t* data) {
         }
         if (ok && sys->instance.count) {
             if (covered_res < num_res) {
-                md_array_push(sys->instance.id, (md_label_t){0}, sys->alloc);
-                md_array_push(sys->instance.auth_id, (md_label_t){0}, sys->alloc);
+                md_array_push(sys->instance.id, (md_name8_t){0}, sys->alloc);
+                md_array_push(sys->instance.auth_id, (md_name8_t){0}, sys->alloc);
                 md_array_push(sys->instance.res_offset, covered_res, sys->alloc);
                 md_array_push(sys->instance.part_type_idx, -1, sys->alloc);
                 md_array_push(sys->instance.mol_type_idx, -1, sys->alloc);

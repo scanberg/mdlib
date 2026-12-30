@@ -4,7 +4,7 @@
 #include <core/md_format.h>
 #include <core/md_allocator.h>
 #include <core/md_writer.h>
-#include <core/md_label.h>
+#include <core/md_name.h>
 #include <core/md_parse.h>
 #include <float.h>
 #include <math.h>
@@ -345,27 +345,27 @@ UTEST(str, swap) {
     EXPECT_TRUE(md_str_eq_cstr(b, "a"));
 }
 
-// A label holds up to 8 characters (md_label16_t 16), zero after them: its length is where the first zero byte is,
-// all of it when there is none, and two labels are equal when their bytes are
-UTEST(str, labels) {
+// A md_name8_t holds up to 8 characters (md_name16_t 16), zero after them: its length is where the first zero byte is,
+// all of it when there is none, and two are equal when their bytes are
+UTEST(str, names) {
     static const char text[] = "ABCDEFGHIJKLMNOPQRS";
     for (size_t n = 0; n <= 10; ++n) {
-        const md_label_t l = md_label_make((md_str_t){text, n});
-        EXPECT_EQ(MD_MIN(n, 8), md_label_len(&l));
-        EXPECT_TRUE(md_str_eq(md_label_str(&l), (md_str_t){text, MD_MIN(n, 8)}));
-        EXPECT_EQ(n == 0, md_label_empty(l));
+        const md_name8_t l = md_name8_make((md_str_t){text, n});
+        EXPECT_EQ(MD_MIN(n, 8), md_name8_len(&l));
+        EXPECT_TRUE(md_str_eq(md_name8_str(&l), (md_str_t){text, MD_MIN(n, 8)}));
+        EXPECT_EQ(n == 0, md_name8_empty(l));
     }
     for (size_t n = 0; n <= 18; ++n) {
-        const md_label16_t l = md_label16_make((md_str_t){text, n});
-        EXPECT_EQ(MD_MIN(n, 16), md_label16_len(&l));
-        EXPECT_TRUE(md_str_eq(md_label16_str(&l), (md_str_t){text, MD_MIN(n, 16)}));
+        const md_name16_t l = md_name16_make((md_str_t){text, n});
+        EXPECT_EQ(MD_MIN(n, 16), md_name16_len(&l));
+        EXPECT_TRUE(md_str_eq(md_name16_str(&l), (md_str_t){text, MD_MIN(n, 16)}));
     }
     // Bytes past ASCII count as characters
-    const md_label_t u = md_label_make(MD_STR_LIT("C\xc3\xa5\x80\xff"));
-    EXPECT_EQ(5, md_label_len(&u));
+    const md_name8_t u = md_name8_make(MD_STR_LIT("C\xc3\xa5\x80\xff"));
+    EXPECT_EQ(5, md_name8_len(&u));
 
-    EXPECT_TRUE(md_label_eq(md_label_make(MD_STR_LIT("CA")), md_label_make(MD_STR_LIT("CA"))));
-    EXPECT_FALSE(md_label_eq(md_label_make(MD_STR_LIT("CA")), md_label_make(MD_STR_LIT("CA1"))));
-    EXPECT_TRUE(md_label_eq(md_label_make(MD_STR_LIT("ABCDEFGH")), md_label_make(MD_STR_LIT("ABCDEFGHI"))));
-    EXPECT_NE(md_label_key(md_label_make(MD_STR_LIT("CA"))), md_label_key(md_label_make(MD_STR_LIT("CB"))));
+    EXPECT_TRUE(md_name8_eq(md_name8_make(MD_STR_LIT("CA")), md_name8_make(MD_STR_LIT("CA"))));
+    EXPECT_FALSE(md_name8_eq(md_name8_make(MD_STR_LIT("CA")), md_name8_make(MD_STR_LIT("CA1"))));
+    EXPECT_TRUE(md_name8_eq(md_name8_make(MD_STR_LIT("ABCDEFGH")), md_name8_make(MD_STR_LIT("ABCDEFGHI"))));
+    EXPECT_NE(md_name8_key(md_name8_make(MD_STR_LIT("CA"))), md_name8_key(md_name8_make(MD_STR_LIT("CB"))));
 }

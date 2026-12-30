@@ -64,8 +64,8 @@ static int frag_implicit_h(const md_smiles_t* g, size_t i) {
     return 0;
 }
 
-static md_label_t frag_label(const char* s) {
-    md_label_t l = {0};
+static md_name8_t frag_name(const char* s) {
+    md_name8_t l = {0};
     snprintf(l.buf, sizeof(l.buf), "%s", s);
     return l;
 }
@@ -139,7 +139,7 @@ static bool frag_system_from_smiles(md_system_t* sys, const char* smiles, const 
         for (int r = 0; r < num_res; ++r) {
             heavy += (size_t)res_heavy[r];
             const uint32_t end = heavy < g.num_atoms ? (uint32_t)map[heavy] : (uint32_t)n;
-            md_array_push(sys->residue.name, frag_label(res_names[r]), alloc);
+            md_array_push(sys->residue.name, frag_name(res_names[r]), alloc);
             md_array_push(sys->residue.seq_id, r + 1, alloc);
             md_array_push(sys->residue.flags, MD_RESIDUE_FLAG_NONE, alloc);
             md_array_push(sys->residue.atom_offset, end, alloc);

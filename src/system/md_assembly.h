@@ -3,7 +3,7 @@
 #include <stdint.h>
 #include <stdbool.h>
 #include <md_types.h>
-#include <core/md_label.h>
+#include <core/md_name.h>
 
 struct md_float4x4_t;
 
@@ -23,7 +23,7 @@ struct md_float4x4_t;
 // system's, shared by its assemblies; a product of operators (mmCIF "(1-60)(61-88)") is an operator of its own.
 typedef struct md_assembly_data_t {
     size_t              count;              // Assemblies
-    md_label_t*         id;                 // [count] As the file names them ("1", "2", "PAU")
+    md_name8_t*         id;                 // [count] As the file names them ("1", "2", "PAU")
     uint32_t*           group_offset;       // [count + 1] The groups of assembly i: [group_offset[i], group_offset[i + 1])
 
     size_t              group_count;
@@ -33,14 +33,14 @@ typedef struct md_assembly_data_t {
     uint32_t*           oper;               // Operator indices, in the order the file gives them
 
     size_t              oper_count;
-    md_label_t*         oper_id;            // [oper_count] As the file names it ("1", "X0"); a product its factors ("1x61")
+    md_name8_t*         oper_id;            // [oper_count] As the file names it ("1", "X0"); a product its factors ("1x61")
     struct md_float4x4_t*             oper_transform;     // [oper_count] Rigid: a rotation (possibly improper) and a translation
 } md_assembly_data_t;
 
 // One row of the description of an assembly, as the files give them: the instances which each of the operators copies
 // (mmCIF pdbx_struct_assembly_gen, a group of chains of REMARK 350 with its BIOMT)
 typedef struct md_assembly_gen_t {
-    md_label_t                  assembly_id;
+    md_name8_t                  assembly_id;
     const md_instance_idx_t*    inst;
     size_t                      inst_count;
     const uint32_t*             oper;       // Indices of operators
@@ -93,7 +93,7 @@ static inline md_str_t md_assembly_id(const md_assembly_data_t* a, size_t asm_id
     MD_ASSERT(a);
     md_str_t id = MD_STR_INIT("");
     if (a->id && asm_idx < a->count) {
-        id = MD_LABEL_STR(a->id[asm_idx]);
+        id = MD_NAME8_STR(a->id[asm_idx]);
     }
     return id;
 }

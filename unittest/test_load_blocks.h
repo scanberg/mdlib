@@ -35,7 +35,7 @@ static size_t load_blocks_diff(const md_system_t* a, const md_system_state_t* as
         LOAD_BLOCKS_CHECK(a->atom.type.z[t] == b->atom.type.z[t], "type element");
     }
     LOAD_BLOCKS_CHECK(load_blocks_eq(a->residue.atom_offset, b->residue.atom_offset, (r + 1) * sizeof(uint32_t)), "residue.atom_offset");
-    LOAD_BLOCKS_CHECK(load_blocks_eq(a->residue.name, b->residue.name, r * sizeof(md_label_t)), "residue.name");
+    LOAD_BLOCKS_CHECK(load_blocks_eq(a->residue.name, b->residue.name, r * sizeof(md_name8_t)), "residue.name");
     LOAD_BLOCKS_CHECK(load_blocks_eq(a->residue.seq_id, b->residue.seq_id, r * sizeof(md_sequence_id_t)), "residue.seq_id");
     LOAD_BLOCKS_CHECK(load_blocks_eq(a->residue.flags, b->residue.flags, r * sizeof(md_residue_flags_t)), "residue.flags");
     LOAD_BLOCKS_CHECK(a->bond.count == b->bond.count, "bond count");

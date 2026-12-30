@@ -3399,8 +3399,8 @@ static void vlx_read_mm_environment(vlx_t* vlx, hid_t scf_handle, md_str_t filen
 
 // The fragment's residue. VeloxChem names the fragments it writes '<residue>_pe' and '<residue>_npe'
 // (EnsembleDriver.write_pot_files): the tag says HOW a fragment is embedded, which the polarizability
-// column carries, not WHAT it is, which is what a component's name says - and a label holds 6
-// characters, so 'HOH_npe' would not survive anyway. A name without the tag is used as written.
+// column carries, not WHAT it is, which is what a component's name says. A name without the tag is
+// used as written.
 static md_str_t vlx_mm_residue_name(md_str_t fragment_name) {
 	if (md_str_ends_with(fragment_name, MD_STR_LIT("_npe")) && fragment_name.len > 4) {
 		return md_str_substr(fragment_name, 0, fragment_name.len - 4);
@@ -3428,7 +3428,7 @@ static void vlx_system_append_mm(vlx_t* vlx, md_system_state_t* state, size_t of
 
 	MD_ASSERT(sys->residue.count == 0);
 	md_array_push(sys->residue.atom_offset, 0u, sys->alloc);
-	md_array_push(sys->residue.name,     md_label_make(MD_STR_LIT("QM")), sys->alloc);
+	md_array_push(sys->residue.name,     md_name8_make(MD_STR_LIT("QM")), sys->alloc);
 	md_array_push(sys->residue.seq_id, (md_sequence_id_t)0, sys->alloc);
 	sys->residue.count += 1;
 
@@ -3451,7 +3451,7 @@ static void vlx_system_append_mm(vlx_t* vlx, md_system_state_t* state, size_t of
 		// sites are adjacent in this order however the file scattered them
 		if (k == 0 || site->fragment_id != pot->sites[vlx->mm.order[k - 1]].fragment_id) {
 			md_array_push(sys->residue.atom_offset, (uint32_t)atom_idx, sys->alloc);
-			md_array_push(sys->residue.name,     md_label_make(vlx_mm_residue_name(site->fragment_name)), sys->alloc);
+			md_array_push(sys->residue.name,     md_name8_make(vlx_mm_residue_name(site->fragment_name)), sys->alloc);
 			md_array_push(sys->residue.seq_id, (md_sequence_id_t)site->fragment_id, sys->alloc);
 					sys->residue.count += 1;
 		}

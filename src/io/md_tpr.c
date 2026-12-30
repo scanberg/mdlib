@@ -1853,7 +1853,7 @@ bool md_tpr_system_init_from_data(md_system_t* sys, md_system_state_t* state, co
     }
 
     md_hashmap32_t type_map = { .allocator = md_temp_allocator(temp) };
-    bool names_cut = false;     // A name past the 8 characters of a label, or a type past the 16 of its label
+    bool names_cut = false;     // A name past the 8 characters of a md_name8_t, or a type past the 16 of a md_name16_t
     md_particle_type_idx_t** moltype_type = md_temp_alloc_array(temp, md_particle_type_idx_t*, data->num_moltypes + 1);
     for (size_t t = 0; t < data->num_moltypes; ++t) {
         const md_tpr_moltype_t* mt = &data->moltypes[t];
@@ -1896,7 +1896,7 @@ bool md_tpr_system_init_from_data(md_system_t* sys, md_system_state_t* state, co
             const md_particle_type_flags_t flags = md_particle_type_flags_set_particle_kind(MD_PARTICLE_TYPE_FLAG_NONE, kind);
 
             const md_particle_type_idx_t type = md_particle_type_add(&sys->atom.type, atom->name, atom->type, z, atom->mass, radius, color, flags, alloc);
-            names_cut |= atom->name.len > sizeof(md_label_t) || atom->type.len > sizeof(md_label16_t);
+            names_cut |= atom->name.len > sizeof(md_name8_t) || atom->type.len > sizeof(md_name16_t);
 
             md_hashmap_add(&type_map, key, (uint32_t)type);
             moltype_type[t][i] = type;
@@ -1924,8 +1924,8 @@ bool md_tpr_system_init_from_data(md_system_t* sys, md_system_state_t* state, co
         }
 
         for (int32_t m = 0; m < mb->nmol; ++m) {
-            md_array_push(sys->instance.id, (md_label_t){0}, alloc);
-            md_array_push(sys->instance.auth_id, (md_label_t){0}, alloc);
+            md_array_push(sys->instance.id, (md_name8_t){0}, alloc);
+            md_array_push(sys->instance.auth_id, (md_name8_t){0}, alloc);
             md_array_push(sys->instance.res_offset, (uint32_t)sys->residue.count, alloc);
             md_array_push(sys->instance.part_type_idx, -1, alloc);
             md_array_push(sys->instance.mol_type_idx, moltype_mol_type[mb->moltype], alloc);
@@ -1938,7 +1938,7 @@ bool md_tpr_system_init_from_data(md_system_t* sys, md_system_state_t* state, co
                     const md_tpr_residue_t* res = &mt->residues[atom->residue];
                     const md_sequence_id_t seq_id = renumber ? next_renum + m * (int32_t)mt->num_residues + atom->residue : res->nr;
                     md_array_push(sys->residue.atom_offset, (uint32_t)ai, alloc);
-                    md_array_push(sys->residue.name, md_label_make(res->name), alloc);
+                    md_array_push(sys->residue.name, md_name8_make(res->name), alloc);
                     md_array_push(sys->residue.seq_id, seq_id, alloc);
                     sys->residue.count += 1;
                     prev_res = atom->residue;

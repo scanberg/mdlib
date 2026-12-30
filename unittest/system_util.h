@@ -82,7 +82,7 @@ static inline void cg_add_residue(md_system_t* sys, const char* res_name, int se
         md_array_push(sys->atom.flags, flags, dalloc);
         sys->atom.count += 1;
     }
-    md_array_push(sys->residue.name, md_label_make(md_str_from_cstr(res_name)), alloc);
+    md_array_push(sys->residue.name, md_name8_make(md_str_from_cstr(res_name)), alloc);
     md_array_push(sys->residue.seq_id, seq_id, alloc);
     md_array_push(sys->residue.flags, MD_RESIDUE_FLAG_NONE, dalloc);
     md_array_push(sys->residue.atom_offset, (uint32_t)sys->atom.count, alloc);

@@ -207,10 +207,10 @@ UTEST(backbone, ramachandran_classify) {
     //   chain 0: PRO GLY PRO ALA PRO PRO SER
     //   chain 1: PRO ALA
     const char* names[9] = { "PRO", "GLY", "PRO", "ALA", "PRO", "PRO", "SER", "PRO", "ALA" };
-    md_label_t labels[9];
+    md_name8_t labels[9];
     md_residue_idx_t res_idx[9];
     for (int i = 0; i < 9; ++i) {
-        labels[i]   = md_label_make(md_str_from_cstr(names[i]));
+        labels[i]   = md_name8_make(md_str_from_cstr(names[i]));
         res_idx[i] = i;
     }
     uint32_t range_offset[3] = { 0, 7, 9 };
@@ -444,10 +444,10 @@ UTEST(backbone, backbones_from_bonds_with_residues) {
             for (size_t t = 0; t < sys.atom.type.count; ++t) {
                 char buf[16];
                 snprintf(buf, sizeof(buf), "%u", (unsigned)(t + 1));
-                sys.atom.type.name[t] = md_label_make(md_str_from_cstr(buf));
+                sys.atom.type.name[t] = md_name8_make(md_str_from_cstr(buf));
             }
             if (rename_residues) {
-                for (size_t r = 0; r < sys.residue.count; ++r) sys.residue.name[r] = md_label_make(MD_STR_LIT("MOL"));
+                for (size_t r = 0; r < sys.residue.count; ++r) sys.residue.name[r] = md_name8_make(MD_STR_LIT("MOL"));
             }
             ASSERT_TRUE(md_system_infer(&ref, &ref_state, NULL));
             ASSERT_TRUE(md_system_infer(&sys, &state, NULL));

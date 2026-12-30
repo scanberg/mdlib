@@ -6,7 +6,7 @@
 
 #include <core/md_str.h>
 #include <md_types.h>
-#include <core/md_label.h>
+#include <core/md_name.h>
 
 struct md_bitset_t;
 
@@ -256,7 +256,7 @@ typedef struct md_match_atom_t {
     uint8_t            h_min;           // All hydrogens of the atom, those given as query atoms included
     uint8_t            h_max;
     int8_t             charge;
-    md_label_t         name;
+    md_name8_t         name;
     int32_t            source;          // Where the atom came from: its character offset in a SMILES string, its index
                                         // in the reference system. -1 for none. Not used by the search.
     uint16_t           tag;             // The atom class of a SMILES, 0 for none. Not used by the search.

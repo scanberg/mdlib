@@ -7,7 +7,7 @@
 #include <core/md_common.h>
 #include <core/md_str.h>
 #include <core/md_array.h>
-#include <core/md_label.h>
+#include <core/md_name.h>
 
 struct md_system_t;
 
@@ -134,7 +134,7 @@ static inline md_part_type_flags_t md_part_type_flags_set_kind(md_part_type_flag
 // (md_system_infer_residue_types). Like the particle types they carry what the residues look like, their color.
 typedef struct md_residue_type_data_t {
     size_t count;
-    md_label_t*        name;
+    md_name8_t*        name;
     md_residue_kind_t* kind;
     md_monomer_t*      monomer;     // The standard monomer it is a form of, MD_MONOMER_NONE if none (md_monomer_from_residue_name)
     uint32_t*          color;
@@ -143,7 +143,7 @@ typedef struct md_residue_type_data_t {
 // Residue: a contiguous range of atoms
 typedef struct md_residue_data_t {
     size_t count;
-    md_label_t* name;
+    md_name8_t* name;
     md_sequence_id_t* seq_id;
     uint32_t* atom_offset;          // [count + 1]
     md_residue_flags_t* flags;      // Place in the chain and whether its backbone was found, see md_residue_flags_t
@@ -191,7 +191,7 @@ typedef struct md_residue_data_t {
 // (md_part_data_t::type) are those, in their order, then the inferred.
 typedef struct md_part_type_data_t {
     size_t count;
-    md_label_t* id;                     // [count] The data's id (an mmCIF entity id), else its position
+    md_name8_t* id;                     // [count] The data's id (an mmCIF entity id), else its position
     md_part_type_flags_t* flags;        // [count] Kind (peptide, DNA, water, ...) and whether it was inferred, see md_types.h
     md_str_t* description;                 // [count]
 } md_part_type_data_t;
@@ -207,8 +207,8 @@ typedef struct md_molecule_type_data_t {
 
 typedef struct md_instance_data_t {
     size_t count;
-    md_label_t* id;
-    md_label_t* auth_id;
+    md_name8_t* id;
+    md_name8_t* auth_id;
     uint32_t* res_offset;                   // [count + 1]
     md_part_type_idx_t* part_type_idx;      // [count] The part type the data gives it (an mmCIF entity), -1 for none
     md_molecule_type_idx_t* mol_type_idx;   // [count] The molecule type the data gives it (a molecule type of a topology),
@@ -229,7 +229,7 @@ typedef struct md_instance_data_t {
 // (md_chain_infer), whose author ids hold the identifiers.
 typedef struct md_chain_data_t {
     size_t count;
-    md_label_t* id;                 // [count] The author's identifier
+    md_name8_t* id;                 // [count] The author's identifier
     uint32_t* run_offset;           // [count + 1] The runs of chain c: run[run_offset[c], run_offset[c + 1])
     md_urange_t* run;               // Runs of consecutive residues, ascending within each chain
     md_chain_idx_t* res_chain;      // [residue count] The chain of each residue, -1 for one in none
@@ -413,7 +413,7 @@ static inline size_t md_residue_type_count(const md_residue_type_data_t* type) {
 static inline md_residue_type_idx_t md_residue_type_find(const md_residue_type_data_t* type, md_str_t name, md_residue_kind_t kind) {
     MD_ASSERT(type);
     for (size_t i = 0; i < type->count; ++i) {
-        if (type->kind[i] == kind && md_str_eq(MD_LABEL_STR(type->name[i]), name)) {
+        if (type->kind[i] == kind && md_str_eq(MD_NAME8_STR(type->name[i]), name)) {
             return (md_residue_type_idx_t)i;
         }
     }
@@ -423,7 +423,7 @@ static inline md_residue_type_idx_t md_residue_type_find(const md_residue_type_d
 static inline md_residue_type_idx_t md_residue_type_add(md_residue_type_data_t* type, md_str_t name, md_residue_kind_t kind, md_monomer_t monomer, uint32_t color, struct md_allocator_i* alloc) {
     MD_ASSERT(type);
     MD_ASSERT(alloc);
-    md_array_push(type->name, md_label_make(name), alloc);
+    md_array_push(type->name, md_name8_make(name), alloc);
     md_array_push(type->kind, kind, alloc);
     md_array_push(type->monomer, monomer, alloc);
     md_array_push(type->color, color, alloc);
@@ -433,7 +433,7 @@ static inline md_residue_type_idx_t md_residue_type_add(md_residue_type_data_t* 
 
 static inline md_str_t md_residue_type_name(const md_residue_type_data_t* type, size_t type_idx) {
     MD_ASSERT(type);
-    if (type_idx < type->count) return MD_LABEL_STR(type->name[type_idx]);
+    if (type_idx < type->count) return MD_NAME8_STR(type->name[type_idx]);
     return MD_STR_LIT("");
 }
 

@@ -254,7 +254,7 @@ typedef struct {
     md_array(md_instance_idx_t) inst;   // Ascending, unique
 } assembly_group_t;
 
-bool md_system_assemblies_init(md_system_t* sys, const md_assembly_gen_t* gen, size_t gen_count, const md_float4x4_t* oper_transform, const md_label_t* oper_id, size_t oper_count) {
+bool md_system_assemblies_init(md_system_t* sys, const md_assembly_gen_t* gen, size_t gen_count, const md_float4x4_t* oper_transform, const md_name8_t* oper_id, size_t oper_count) {
     MD_ASSERT(sys);
     md_system_assemblies_free(sys);
     if (gen_count == 0 || oper_count == 0) {
@@ -277,13 +277,13 @@ bool md_system_assemblies_init(md_system_t* sys, const md_assembly_gen_t* gen, s
     // shear, digits lost) would be drawn wrongly, its normals and radii are not transformed as positions are.
     md_array_push_array(A->oper_transform, oper_transform, oper_count, alloc);
     for (size_t i = 0; i < oper_count; ++i) {
-        md_label_t id = {0};
+        md_name8_t id = {0};
         if (oper_id) {
             id = oper_id[i];
         } else {
             char buf[16];
             const int len = snprintf(buf, sizeof(buf), "%zu", i + 1);
-            id = md_label_make((md_str_t){buf, (size_t)MD_MAX(len, 0)});
+            id = md_name8_make((md_str_t){buf, (size_t)MD_MAX(len, 0)});
         }
         md_array_push(A->oper_id, id, alloc);
 
@@ -296,7 +296,7 @@ bool md_system_assemblies_init(md_system_t* sys, const md_assembly_gen_t* gen, s
             }
         }
         if (dev > 1.0e-3f || M.elem[0][3] != 0.0f || M.elem[1][3] != 0.0f || M.elem[2][3] != 0.0f || M.elem[3][3] != 1.0f) {
-            MD_LOG_INFO("Assemblies: operator '" MD_STR_FMT "' is not rigid (off by %g)", MD_STR_ARG(MD_LABEL_STR(id)), dev);
+            MD_LOG_INFO("Assemblies: operator '" MD_STR_FMT "' is not rigid (off by %g)", MD_STR_ARG(MD_NAME8_STR(id)), dev);
         }
     }
     A->oper_count = oper_count;
@@ -314,18 +314,18 @@ bool md_system_assemblies_init(md_system_t* sys, const md_assembly_gen_t* gen, s
 
     for (size_t g0 = 0; g0 < gen_count; ++g0) {
         if (row_done[g0]) continue;
-        const md_label_t asm_id = gen[g0].assembly_id;
+        const md_name8_t asm_id = gen[g0].assembly_id;
 
         // The (operator, row) pairs of the rows of the assembly, and the operators in the order they first appear
         md_array(uint64_t) pairs = 0;
         md_array(uint32_t) opers = 0;
         for (size_t g = g0; g < gen_count; ++g) {
-            if (row_done[g] || !md_label_eq(gen[g].assembly_id, asm_id)) continue;
+            if (row_done[g] || !md_name8_eq(gen[g].assembly_id, asm_id)) continue;
             row_done[g] = true;
             for (size_t k = 0; k < gen[g].oper_count; ++k) {
                 const uint32_t o = gen[g].oper[k];
                 if (o >= oper_count) {
-                    MD_LOG_ERROR("Assemblies: assembly '" MD_STR_FMT "' names operator %u of %zu", MD_STR_ARG(MD_LABEL_STR(asm_id)), o, oper_count);
+                    MD_LOG_ERROR("Assemblies: assembly '" MD_STR_FMT "' names operator %u of %zu", MD_STR_ARG(MD_NAME8_STR(asm_id)), o, oper_count);
                     continue;
                 }
                 md_array_push(pairs, ((uint64_t)o << 32) | (uint64_t)g, ta);
@@ -427,7 +427,7 @@ bool md_system_assemblies_init(md_system_t* sys, const md_assembly_gen_t* gen, s
             A->group_count += 1;
         }
         if (A->group_count == first_group) {
-            MD_LOG_INFO("Assemblies: assembly '" MD_STR_FMT "' holds none of the instances of the system and was left out", MD_STR_ARG(MD_LABEL_STR(asm_id)));
+            MD_LOG_INFO("Assemblies: assembly '" MD_STR_FMT "' holds none of the instances of the system and was left out", MD_STR_ARG(MD_NAME8_STR(asm_id)));
             continue;
         }
         md_array_push(A->id, asm_id, alloc);
@@ -485,19 +485,19 @@ void md_part_type_data_shrink(md_part_type_data_t* type, size_t count, md_alloca
 
 md_part_type_idx_t md_part_type_data_push(md_part_type_data_t* type, md_str_t id, md_part_type_flags_t flags, md_str_t description, md_allocator_i* alloc) {
     MD_ASSERT(type);
-    md_label_t lbl = md_label_make(id);
+    md_name8_t name = md_name8_make(id);
     if (md_str_empty(id)) {
         // Its position, or the first number after it which no type has for an id (the ids of a file need not be 1..n)
         for (size_t n = type->count + 1;; ++n) {
             char buf[16];
             const int len = snprintf(buf, sizeof(buf), "%zu", n);
-            lbl = md_label_make((md_str_t){buf, (size_t)MD_MAX(len, 0)});
+            name = md_name8_make((md_str_t){buf, (size_t)MD_MAX(len, 0)});
             bool taken = false;
-            for (size_t i = 0; i < md_array_size(type->id) && !taken; ++i) taken = md_label_eq(type->id[i], lbl);
+            for (size_t i = 0; i < md_array_size(type->id) && !taken; ++i) taken = md_name8_eq(type->id[i], name);
             if (!taken) break;
         }
     }
-    md_array_push(type->id, lbl, alloc);
+    md_array_push(type->id, name, alloc);
     md_array_push(type->flags, flags, alloc);
     md_array_push(type->description, md_alloc_str(alloc, description), alloc);
     return (md_part_type_idx_t)(type->count++);

@@ -1013,8 +1013,8 @@ static void lammps_molecules_as_instances(md_system_t* sys) {
 			md_hashmap_add(&type_map, key, (uint32_t)type_idx);
 		}
 
-		md_array_push(sys->instance.id, (md_label_t){0}, sys->alloc);
-		md_array_push(sys->instance.auth_id, (md_label_t){0}, sys->alloc);
+		md_array_push(sys->instance.id, (md_name8_t){0}, sys->alloc);
+		md_array_push(sys->instance.auth_id, (md_name8_t){0}, sys->alloc);
 		md_array_push(sys->instance.res_offset, (uint32_t)c, sys->alloc);
 		md_array_push(sys->instance.part_type_idx, -1, sys->alloc);
 		md_array_push(sys->instance.mol_type_idx, type_idx, sys->alloc);
@@ -1124,7 +1124,7 @@ bool md_lammps_system_init_from_data(md_system_t* sys, md_system_state_t* state,
 				md_array_push(sys->residue.seq_id, resid, sys->alloc);
 				// No name in the file: the generic one (a number would not fit a residue name past 99, and a formula
 				// may read as a residue of its own, "C" a cytidine)
-				md_array_push(sys->residue.name, md_label_make(MD_STR_LIT("MOL")), sys->alloc);
+				md_array_push(sys->residue.name, md_name8_make(MD_STR_LIT("MOL")), sys->alloc);
 				sys->residue.count += 1;
 			}
 		}

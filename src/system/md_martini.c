@@ -174,7 +174,7 @@ static martini_votes_t martini_votes(const md_system_t* sys, md_str_t (*label)(c
         const size_t n = range.end - range.beg;
         if (n == 0 || n > 255) continue;
         size_t beg, end;
-        const uint64_t key = sys->residue.name ? md_label_key(sys->residue.name[res_idx]) : 0;
+        const uint64_t key = sys->residue.name ? md_name8_key(sys->residue.name[res_idx]) : 0;
         const size_t slot = (size_t)((key * 0x9E3779B97F4A7C15ull) >> 56);
         if (key != 0 && found[slot].key == key) {
             beg = found[slot].beg;

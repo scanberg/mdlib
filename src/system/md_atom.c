@@ -21,7 +21,7 @@ md_particle_type_idx_t mdi_find_or_add_particle_type(md_particle_type_data_t* ty
 md_particle_type_idx_t md_system_particle_type_find_or_add(md_system_t* sys, md_hashmap32_t* map, md_str_t name, md_atomic_number_t z) {
     MD_ASSERT(sys && map);
     // The name as the type keeps it, its first 8 characters
-    const uint64_t kv[2] = { md_label_key(md_label_make(name)), (uint64_t)z };
+    const uint64_t kv[2] = { md_name8_key(md_name8_make(name)), (uint64_t)z };
     const uint64_t key = md_hash64(kv, sizeof(kv), 0);
     const uint32_t* found = md_hashmap_get(map, key);
     if (found) return (md_particle_type_idx_t)*found;
@@ -233,7 +233,7 @@ static bool martini_biopolymer_bead_name(md_str_t name) {
 }
 
 static particle_type_t* find_predefined_particle_type(md_str_t res_name, md_str_t atom_name) {
-    // The patterns are matched against C strings, and the names need not end in a zero (a label of 8 characters, a
+    // The patterns are matched against C strings, and the names need not end in a zero (a md_name8_t of 8 characters, a
     // name read from a file)
     char res_buf[32], atom_buf[32];
     md_str_copy_to_char_buf(res_buf, sizeof(res_buf), res_name);
@@ -293,13 +293,13 @@ typedef struct infer_keys_t {
     const md_system_t* sys;
     md_str_t (*label)(const void*, size_t);
     const void* label_data;
-    const md_label_t* words;    // The labels as md_label_t, when they are (else NULL)
+    const md_name8_t* words;    // The labels where they are md_name8_t (else NULL)
     uint64_t* key;
     uint8_t*  untyped;
 } infer_keys_t;
 
-static md_str_t label_of_labels(const void* data, size_t i) {
-    return md_label_str(&((const md_label_t*)data)[i]);
+static md_str_t label_of_name8(const void* data, size_t i) {
+    return md_name8_str(&((const md_name8_t*)data)[i]);
 }
 
 static void infer_residue_keys(void* arg, uint32_t beg, uint32_t end, uint32_t thread_idx) {
@@ -318,7 +318,7 @@ static void infer_residue_keys(void* arg, uint32_t beg, uint32_t end, uint32_t t
         if (t->words) {
             // Labels as words (zero padded, of no zero byte): equal bytes are equal labels, so the residue's are hashed
             // in one go
-            key = XXH3_64bits_withSeed(t->words + range.beg, res_size * sizeof(md_label_t), key);
+            key = XXH3_64bits_withSeed(t->words + range.beg, res_size * sizeof(md_name8_t), key);
         } else {
             for (size_t i = range.beg; i < range.end; ++i) {
                 const md_str_t lbl = t->label(t->label_data, i);
@@ -355,7 +355,7 @@ static void infer_apply_templates(void* arg, uint32_t beg, uint32_t end, uint32_
     }
 }
 
-// The labels of the atoms through an accessor: an array of strings, or of labels. The residues are typed in order, each
+// The labels of the atoms through an accessor: an array of strings, or of md_name8_t. The residues are typed in order, each
 // the first of its key: the others take what it got, over the threads of ex (NULL: the calling thread), as do the keys.
 static void infer_particle_types(md_system_t* sys, md_str_t (*label)(const void*, size_t), const void* label_data, const md_executor_t* ex) {
     if (!sys) {
@@ -398,7 +398,7 @@ static void infer_particle_types(md_system_t* sys, md_str_t (*label)(const void*
         uint8_t*  res_untyped = md_temp_alloc(temp, num_res);
         uint32_t* tmpl_of = md_temp_alloc(temp, num_res * sizeof(uint32_t));
         {
-            const md_label_t* words = label == label_of_labels ? (const md_label_t*)label_data : NULL;
+            const md_name8_t* words = label == label_of_name8 ? (const md_name8_t*)label_data : NULL;
             infer_keys_t task = { sys, label, label_data, words, res_keys, res_untyped };
             md_parallel_for(ex, num_chunks, 1, infer_residue_keys, &task);
         }
@@ -671,12 +671,12 @@ void md_system_infer_particle_types(md_system_t* sys, const md_str_t atom_labels
     infer_particle_types(sys, label_of_array, atom_labels, ex);
 }
 
-void md_system_infer_particle_types_from_labels(md_system_t* sys, const md_label_t atom_labels[], const md_executor_t* ex) {
+void md_system_infer_particle_types_from_name8(md_system_t* sys, const md_name8_t atom_labels[], const md_executor_t* ex) {
     if (!atom_labels) {
         MD_LOG_ERROR("Must provide atom_labels");
         return;
     }
-    infer_particle_types(sys, label_of_labels, atom_labels, ex);
+    infer_particle_types(sys, label_of_name8, atom_labels, ex);
 }
 
 // The predefined types (the tables above) of the atoms whose types have no element, by the names of their types and

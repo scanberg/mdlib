@@ -83,7 +83,7 @@ typedef struct target_t {
 
     const md_particle_type_idx_t* type_idx;
     const md_atomic_number_t* type_z;
-    const md_label_t*         type_name;
+    const md_name8_t*         type_name;
     size_t                    num_types;
 
     // Chemistry, NULL when the system has none (see md_chem.h)
@@ -175,13 +175,13 @@ static inline md_atomic_number_t target_z(const target_t* tg, int32_t a) {
     return t < tg->num_types ? tg->type_z[t] : 0;
 }
 
-static inline md_label_t target_name(const target_t* tg, int32_t a) {
-    md_label_t lbl = {0};
+static inline md_name8_t target_name(const target_t* tg, int32_t a) {
+    md_name8_t name = {0};
     if (tg->type_idx && tg->type_name) {
         const md_particle_type_idx_t t = tg->type_idx[a];
-        if (t < tg->num_types) lbl = tg->type_name[t];
+        if (t < tg->num_types) name = tg->type_name[t];
     }
-    return lbl;
+    return name;
 }
 
 static inline uint32_t conn_beg(const target_t* tg, int32_t a) {
@@ -474,7 +474,7 @@ typedef struct pos_atom_t {
     uint8_t            h_hi;
     int8_t             charge;
     uint16_t           degree;  // Bonds to searched atoms which are not hydrogens
-    md_label_t         name;
+    md_name8_t         name;
 } pos_atom_t;
 
 typedef struct plan_t {
@@ -1641,7 +1641,7 @@ static inline bool atom_props_ok(const search_t* s, const pos_atom_t* pa, int32_
     const md_atomic_number_t z = target_z(s->tg, t);
     if (pa->is_h != (z == MD_Z_H)) return false;
     if ((pa->flags & MD_MATCH_ATOM_ELEMENT) && pa->z != z) return false;
-    if ((pa->flags & MD_MATCH_ATOM_NAME) && !md_label_eq(pa->name, target_name(s->tg, t))) return false;
+    if ((pa->flags & MD_MATCH_ATOM_NAME) && !md_name8_eq(pa->name, target_name(s->tg, t))) return false;
     if ((pa->flags & (MD_MATCH_ATOM_AROMATIC | MD_MATCH_ATOM_ALIPHATIC)) && s->bond_orders != MD_MATCH_RESOLVE_NEVER) {
         const int aromatic = target_aromatic(s->tg, t);
         if (pa->flags & MD_MATCH_ATOM_AROMATIC) {

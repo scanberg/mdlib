@@ -118,19 +118,19 @@ bool md_topology_system_init(md_system_t* sys, md_system_state_t* state, const m
         const uint32_t color = md_atomic_number_cpk_color(z[i]);
         const md_particle_type_flags_t flags = md_particle_type_flags_set_particle_kind(MD_PARTICLE_TYPE_FLAG_NONE, kind);
         const md_particle_type_idx_t type = md_particle_type_add(&sys->atom.type, d.atom_name[i], ff, z[i], mass, radius, color, flags, alloc);
-        names_cut |= d.atom_name[i].len > sizeof(md_label_t) || ff.len > sizeof(md_label16_t);
+        names_cut |= d.atom_name[i].len > sizeof(md_name8_t) || ff.len > sizeof(md_name16_t);
         md_hashmap_add(&type_map, key, (uint32_t)type);
         sys->atom.type_idx[i] = type;
     }
     sys->atom.count = N;
     if (names_cut) {
-        TOPO_LOG_INFO(d.format, "names longer than a label are shown cut short; the types stay apart");
+        TOPO_LOG_INFO(d.format, "names longer than 8 characters, or 16 of a type, are shown cut short; the types stay apart");
     }
 
     // ## Residues
     for (size_t r = 0; r < R; ++r) {
         md_array_push(sys->residue.atom_offset, d.res_offset[r], alloc);
-        md_array_push(sys->residue.name, md_label_make(d.res_name[r]), alloc);
+        md_array_push(sys->residue.name, md_name8_make(d.res_name[r]), alloc);
         md_array_push(sys->residue.seq_id, (md_sequence_id_t)(d.res_number ? d.res_number[r] : (int64_t)r + 1), alloc);
     }
     md_array_push(sys->residue.atom_offset, (uint32_t)N, alloc);

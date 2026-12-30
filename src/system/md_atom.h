@@ -4,7 +4,7 @@
 #include <stdbool.h>
 #include <md_types.h>
 #include <core/md_array.h>
-#include <core/md_label.h>
+#include <core/md_name.h>
 
 struct md_system_t;
 struct md_executor_t;
@@ -110,12 +110,12 @@ const char* md_hybridization_name(md_hybridization_t hyb);
 typedef struct md_particle_type_data_t {
     size_t count;
 
-    md_label_t*     name;
+    md_name8_t*     name;
     // The force field's own name for the type ('opls_135', 'CT', or a Martini bead type such as
     // 'Q5'), when the source has one; empty otherwise. It is what separates two types with the same
     // name that are different particles - a Martini SC1 is a different bead in every residue. Up to 16
-    // characters (md_label16_t), which every naming scheme of a force field fits.
-    md_label16_t*   ff_type;
+    // characters (md_name16_t), which every naming scheme of a force field fits.
+    md_name16_t*    ff_type;
     md_atomic_number_t* z;
     float*          mass;
     float*          radius;
@@ -173,9 +173,9 @@ static inline size_t md_particle_type_count(const md_particle_type_data_t* parti
 static inline md_particle_type_idx_t md_particle_type_find(const md_particle_type_data_t* particle_type, md_str_t name, md_atomic_number_t z) {
     MD_ASSERT(particle_type);
     // The name as a type keeps it, its first 8 characters, compared as one word
-    const uint64_t key = md_label_key(md_label_make(name));
+    const uint64_t key = md_name8_key(md_name8_make(name));
     for (size_t i = 1; i < particle_type->count; ++i) {
-        if (md_label_key(particle_type->name[i]) == key && particle_type->z[i] == z) {
+        if (md_name8_key(particle_type->name[i]) == key && particle_type->z[i] == z) {
             return (md_particle_type_idx_t)i;
         }
     }
@@ -188,8 +188,8 @@ static inline md_particle_type_idx_t md_particle_type_add(md_particle_type_data_
     MD_ASSERT(particle_type);
     MD_ASSERT(alloc);
 
-    md_array_push(particle_type->name, md_label_make(name), alloc);
-    md_array_push(particle_type->ff_type, md_label16_make(ff_type), alloc);
+    md_array_push(particle_type->name, md_name8_make(name), alloc);
+    md_array_push(particle_type->ff_type, md_name16_make(ff_type), alloc);
     md_array_push(particle_type->z, z, alloc);
     md_array_push(particle_type->mass, mass, alloc);
     md_array_push(particle_type->radius, radius, alloc);
@@ -261,7 +261,7 @@ static inline uint32_t md_particle_type_color(const md_particle_type_data_t* typ
 static inline md_str_t md_particle_type_name(const md_particle_type_data_t* type_data, size_t type_idx) {
     MD_ASSERT(type_data);
     if (type_idx < type_data->count) {
-        return MD_LABEL_STR(type_data->name[type_idx]);
+        return MD_NAME8_STR(type_data->name[type_idx]);
     }
     return MD_STR_LIT("");
 }
@@ -270,7 +270,7 @@ static inline md_str_t md_particle_type_name(const md_particle_type_data_t* type
 static inline md_str_t md_particle_type_ff_type(const md_particle_type_data_t* type_data, size_t type_idx) {
     MD_ASSERT(type_data);
     if (type_data->ff_type && type_idx < type_data->count) {
-        return md_label16_str(&type_data->ff_type[type_idx]);
+        return md_name16_str(&type_data->ff_type[type_idx]);
     }
     return MD_STR_LIT("");
 }
@@ -406,8 +406,8 @@ md_particle_type_idx_t md_system_particle_type_find_or_add(struct md_system_t* s
 // one label with a different element, mass, size or particle kind are of different types. The kinds the tables and
 // the Martini molecules give the residues are md_residue_data_t::typed_kind.
 void md_system_infer_particle_types(struct md_system_t* sys, const md_str_t atom_labels[], const struct md_executor_t* ex);
-// The same, with the labels as labels (8 characters): what a loader keeps per atom at half the size of a string.
-void md_system_infer_particle_types_from_labels(struct md_system_t* sys, const md_label_t atom_labels[], const struct md_executor_t* ex);
+// The same, with the labels as md_name8_t: what a loader keeps per atom at half the size of a string.
+void md_system_infer_particle_types_from_name8(struct md_system_t* sys, const md_name8_t atom_labels[], const struct md_executor_t* ex);
 
 // Applies the predefined particle type tables (coarse grained beads) to atoms that already have a type,
 // for loaders that know more about their atoms than a name does (a tpr carries the mass and the LJ

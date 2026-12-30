@@ -44,12 +44,12 @@ static md_particle_type_idx_t mol_ti[] = {0, 4, 0, 1, 2, 4, 2, 4, 0, 4, 0, 1, 2,
 
 #define PARTICLE_TYPE_COUNT 5
 static md_atomic_number_t particle_type_z[] = {1, 2, 6, 7, 8};
-static md_label_t particle_type_id[] = {
-    MD_LABEL("H1"),
-    MD_LABEL("HE"),
-    MD_LABEL("CA"),
-    MD_LABEL("N"),
-    MD_LABEL("O")
+static md_name8_t particle_type_id[] = {
+    MD_NAME8("H1"),
+    MD_NAME8("HE"),
+    MD_NAME8("CA"),
+    MD_NAME8("N"),
+    MD_NAME8("O")
 };
 static float particle_type_mass[] = {
     1.008f,
@@ -67,18 +67,18 @@ static float particle_type_radius[] = {
 };
 
 #define RES_COUNT 4
-static md_label_t r_name[] = {MD_LABEL("SOL"), MD_LABEL("LYS"), MD_LABEL("PFT"), MD_LABEL("PFT")};
+static md_name8_t r_name[] = {MD_NAME8("SOL"), MD_NAME8("LYS"), MD_NAME8("PFT"), MD_NAME8("PFT")};
 static md_sequence_id_t  r_id[] = {1, 2, 3, 4};
 static uint32_t    r_off[] = {0, 3, 8, 12, 16};
 
 #define ENT_COUNT 3
-static md_label_t    e_id[] = {MD_LABEL("WAT"), MD_LABEL("LYS"), MD_LABEL("PFT")};
+static md_name8_t    e_id[] = {MD_NAME8("WAT"), MD_NAME8("LYS"), MD_NAME8("PFT")};
 // The kind is the low bits of the entity flags
 static md_part_type_flags_t e_flags[] = {(md_part_type_flags_t)MD_PART_KIND_WATER, (md_part_type_flags_t)MD_PART_KIND_PEPTIDE, (md_part_type_flags_t)MD_PART_KIND_NON_POLYMER};
-static md_str_t       e_desc[] = {MD_LABEL("water"), MD_LABEL("polypeptide"), MD_LABEL("non-polymer")};
+static md_str_t       e_desc[] = {MD_NAME8("water"), MD_NAME8("polypeptide"), MD_NAME8("non-polymer")};
 
 #define INST_COUNT 4
-static md_label_t        i_id[] = {MD_LABEL("A"), MD_LABEL("B"), MD_LABEL("C"), MD_LABEL("D")};
+static md_name8_t        i_id[] = {MD_NAME8("A"), MD_NAME8("B"), MD_NAME8("C"), MD_NAME8("D")};
 static uint32_t         i_off[] = {0, 3, 8, 12, 16};
 static md_part_type_idx_t i_eidx[] = {0, 1, 2, 2};
 

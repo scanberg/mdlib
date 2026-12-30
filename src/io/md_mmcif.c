@@ -111,7 +111,7 @@ typedef struct {
     float b_iso_or_equiv;
     float formal_charge;
 
-    // As long as a label holds (md_label_t): large entries have asym ids of four characters, which the assemblies name
+    // As long as a md_name8_t holds: large entries have asym ids of four characters, which the assemblies name
     char label_asym_id[8];
     char auth_asym_id[8];
     char type_symbol[3];
@@ -1085,7 +1085,7 @@ static void mmcif_assemblies(md_system_t* sys, const md_array(mmcif_assembly_gen
         }
 
         const md_assembly_gen_t g = {
-            .assembly_id = md_label_make(rows[r].assembly_id),
+            .assembly_id = md_name8_make(rows[r].assembly_id),
             .inst        = inst,
             .inst_count  = md_array_size(inst),
             .oper        = ops,
@@ -1096,10 +1096,10 @@ static void mmcif_assemblies(md_system_t* sys, const md_array(mmcif_assembly_gen
 
     const size_t oper_count = md_array_size(opers);
     md_float4x4_t*     transform = md_alloc(temp_alloc, oper_count * sizeof(md_float4x4_t));
-    md_label_t* id        = md_alloc(temp_alloc, oper_count * sizeof(md_label_t));
+    md_name8_t* id        = md_alloc(temp_alloc, oper_count * sizeof(md_name8_t));
     for (size_t i = 0; i < oper_count; ++i) {
         transform[i] = opers[i].transform;
-        id[i] = md_label_make(opers[i].id);
+        id[i] = md_name8_make(opers[i].id);
     }
     md_system_assemblies_init(sys, gen, md_array_size(gen), transform, id, oper_count);
 }
@@ -1707,7 +1707,7 @@ static bool mmcif_parse(md_system_t* sys, md_system_state_t* out_state, md_reade
                 const md_part_type_data_t* given = &sys->instance.part_type;
                 entity_idx = -1;
                 for (size_t t = 0; t < given->count && entity_idx == -1; ++t) {
-                    if (md_str_eq(MD_LABEL_STR(given->id[t]), id)) entity_idx = (md_part_type_idx_t)t;
+                    if (md_str_eq(MD_NAME8_STR(given->id[t]), id)) entity_idx = (md_part_type_idx_t)t;
                 }
             }
 
@@ -1743,7 +1743,7 @@ static bool mmcif_parse(md_system_t* sys, md_system_state_t* out_state, md_reade
                 // --- New residue boundary ---
                 // Start residue (store atom offset before adding any residue atoms)
                 md_array_push(sys->residue.atom_offset, (uint32_t)sys->atom.count, alloc);
-                md_array_push(sys->residue.name, md_label_make(comp_id), alloc);
+                md_array_push(sys->residue.name, md_name8_make(comp_id), alloc);
                 md_array_push(sys->residue.seq_id, seq_id, alloc);
 
                 // Instance handling. An instance is what the file gives: an asym, a polymer chain or a branched
@@ -1752,8 +1752,8 @@ static bool mmcif_parse(md_system_t* sys, md_system_state_t* out_state, md_reade
                 const md_part_kind_t entity_kind = entity_idx != -1 ? md_part_type_flags_kind(sys->instance.part_type.flags[entity_idx]) : MD_PART_KIND_UNKNOWN;
                 const bool one_per_residue = entity_kind == MD_PART_KIND_WATER || entity_kind == MD_PART_KIND_NON_POLYMER;
                 if (sys->instance.count == 0 || new_inst || one_per_residue) {
-                    md_array_push(sys->instance.id, md_label_make(label_asym_id), alloc);
-                    md_array_push(sys->instance.auth_id, md_label_make(auth_asym_id), alloc);
+                    md_array_push(sys->instance.id, md_name8_make(label_asym_id), alloc);
+                    md_array_push(sys->instance.auth_id, md_name8_make(auth_asym_id), alloc);
                     md_array_push(sys->instance.res_offset, (uint32_t)sys->residue.count, alloc);
                     md_array_push(sys->instance.part_type_idx, entity_idx, alloc);
                     md_array_push(sys->instance.mol_type_idx, -1, alloc);

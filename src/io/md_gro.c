@@ -186,10 +186,10 @@ static MD_FORCE_INLINE bool gro_res_fields_eq(gro_res_fields_t a, gro_res_fields
     return a.lo == b.lo && a.hi == b.hi && a.len == b.len;
 }
 
-// The field of 5 characters at offset as a label, without the whitespace around it: md_label_make(md_str_trim()) of it. As one
+// The field of 5 characters at offset as a name, without the whitespace around it: md_name8_make(md_str_trim()) of it. As one
 // word where the line goes on for 8 characters from there and the field has no control character (whose blanks are
-// spaces alone, which a byte above ' ' bounds: no scan); else as md_label_make(md_str_trim()).
-static MD_FORCE_INLINE md_label_t gro_label5(md_str_t line, size_t offset) {
+// spaces alone, which a byte above ' ' bounds: no scan); else as md_name8_make(md_str_trim()).
+static MD_FORCE_INLINE md_name8_t gro_name5(md_str_t line, size_t offset) {
     if (line.len >= offset + 8) {
         uint64_t w;
         md_memcpy(&w, line.ptr + offset, 8);
@@ -199,17 +199,17 @@ static MD_FORCE_INLINE md_label_t gro_label5(md_str_t line, size_t offset) {
         if ((((x + 0x6060606060606060ull) | w) & field) == field) {
             // 0x80 in each byte above ' '
             const uint64_t mark = ((x + 0x5F5F5F5F5F5F5F5Full) | w) & field;
-            md_label_t lbl = {0};
+            md_name8_t name = {0};
             if (mark) {
                 const uint32_t lo = md_ctz64(mark) >> 3;
                 const uint32_t hi = (63 - md_clz64(mark)) >> 3;
                 const uint64_t v = (w >> (8 * lo)) & (~UINT64_C(0) >> (64 - 8 * (hi - lo + 1)));
-                md_memcpy(lbl.buf, &v, sizeof(v));
+                md_memcpy(name.buf, &v, sizeof(v));
             }
-            return lbl;
+            return name;
         }
     }
-    return md_label_make(md_str_trim(md_str_substr(line, offset, 5)));
+    return md_name8_make(md_str_trim(md_str_substr(line, offset, 5)));
 }
 
 // The residue number of a line (columns 0 to 4): md_parse_int(md_str_trim()) of it. Blanks and then digits up to its end
@@ -266,7 +266,7 @@ static bool gro_parse_box(md_unitcell_t* cell, md_str_t line) {
 typedef struct gro_residue_start_t {
     uint32_t         atom;
     md_sequence_id_t seq_id;
-    md_label_t       name;
+    md_name8_t       name;
 } gro_residue_start_t;
 
 typedef struct gro_piece_t {
@@ -295,7 +295,7 @@ typedef struct gro_load_t {
     size_t                width, decimals;
     md_float3_t*               xyz;
     float*                velocity;         // NULL when the file has none
-    md_label_t*           atom_names;
+    md_name8_t*           atom_names;
     md_particle_type_idx_t* type_idx;       // none yet: typed by the names once all are read
 } gro_load_t;
 
@@ -333,7 +333,7 @@ static void gro_parse_lines(void* arg, uint32_t beg, uint32_t end, uint32_t thre
             if (atom == 0 || !gro_res_fields_eq(prev, fields)) {
                 res->atom   = (uint32_t)atom;
                 res->seq_id = (md_sequence_id_t)gro_res_number(line);
-                res->name   = gro_label5(line, 5);
+                res->name   = gro_name5(line, 5);
                 ++res;
             }
             prev = fields;
@@ -347,7 +347,7 @@ static void gro_parse_lines(void* arg, uint32_t beg, uint32_t end, uint32_t thre
                 L->velocity[atom * 3 + 1] = vel[1];
                 L->velocity[atom * 3 + 2] = vel[2];
             }
-            L->atom_names[atom] = gro_label5(line, 10);
+            L->atom_names[atom] = gro_name5(line, 10);
             L->type_idx[atom] = 0;
             ++atom;
         }
@@ -510,7 +510,7 @@ static bool gro_load(md_system_t* sys, md_system_state_t* state, md_reader_i* sr
     L.num_atoms = num_atoms;
     L.xyz = state->xyz;
     L.res = res;
-    L.atom_names = md_alloc(temp, num_atoms * sizeof(md_label_t));
+    L.atom_names = md_alloc(temp, num_atoms * sizeof(md_name8_t));
     L.type_idx = sys->atom.type_idx;
     {
         const char* fc = c;
@@ -574,7 +574,7 @@ static bool gro_load(md_system_t* sys, md_system_state_t* state, md_reader_i* sr
     if (L.velocity) {
         md_attributes_commit_atom_column(&sys->attributes, velocity_id);
     }
-    md_system_infer_particle_types_from_labels(sys, L.atom_names, ex);
+    md_system_infer_particle_types_from_name8(sys, L.atom_names, ex);
     state->num_atoms = num_atoms;
     result = true;
 

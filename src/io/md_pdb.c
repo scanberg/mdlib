@@ -218,15 +218,15 @@ static inline int32_t conect_serial(md_str_t line, size_t beg) {
 // A bond of a LINK or SSBOND record: its two atoms by their residues (chain, sequence number, insertion code and name)
 // and their names, as the atom lines have them. An SSBOND record names two cysteines, whose SG are bonded.
 typedef struct pdb_link_t {
-    md_label_t atom[2];
-    md_label_t res[2];
+    md_name8_t atom[2];
+    md_name8_t res[2];
     int32_t    seq[2];
     char       chain[2];        // As the file has it: ' ' for none
     char       ins[2];          // ' ' for none
     bool       ssbond;
 } pdb_link_t;
 
-static MD_FORCE_INLINE md_label_t pdb_label(md_str_t line, size_t offset, size_t width);
+static MD_FORCE_INLINE md_name8_t pdb_name(md_str_t line, size_t offset, size_t width);
 
 // The bond of a LINK or SSBOND record; false for one to a symmetry mate (an operator other than 1555), to an alternate
 // location other than the first (which is not loaded) or of a line too short for its atoms
@@ -242,13 +242,13 @@ static bool pdb_link_record(pdb_link_t* out, md_str_t line, bool ssbond) {
     for (int p = 0; p < 2; ++p) {
         if (line.len < c[p][4] + 3) return false;
         if (ssbond) {
-            link.atom[p] = md_label_make(MD_STR_LIT("SG"));
+            link.atom[p] = md_name8_make(MD_STR_LIT("SG"));
         } else {
             const char alt = extract_char(line, c[p][1]);
             if (alt != ' ' && alt != 'A') return false;
-            link.atom[p] = pdb_label(line, c[p][0] - 1, 4);
+            link.atom[p] = pdb_name(line, c[p][0] - 1, 4);
         }
-        link.res[p] = pdb_label(line, c[p][2] - 1, 4);
+        link.res[p] = pdb_name(line, c[p][2] - 1, 4);
         uint32_t bad = 0;
         link.seq[p] = parse_id(line, c[p][4], c[p][4] + 3, &bad);
         if (bad) return false;
@@ -365,7 +365,7 @@ static void pdb_assemblies(md_system_t* sys, const pdb_extras_t* x, md_allocator
     if (num_groups == 0 || num_transforms == 0) return;
 
     md_array(md_float4x4_t)     transform = 0;
-    md_array(md_label_t) oper_id = 0;
+    md_array(md_name8_t) oper_id = 0;
     md_array(md_assembly_gen_t) gen = 0;
 
     for (size_t a = 0; a < num_groups; ++a) {
@@ -402,7 +402,7 @@ static void pdb_assemblies(md_system_t* sys, const pdb_extras_t* x, md_allocator
                 char buf[16];
                 const int len = snprintf(buf, sizeof(buf), "%u", t + 1);
                 md_array_push(transform, M, temp_alloc);
-                md_array_push(oper_id, md_label_make((md_str_t){buf, (size_t)MD_MAX(len, 0)}), temp_alloc);
+                md_array_push(oper_id, md_name8_make((md_str_t){buf, (size_t)MD_MAX(len, 0)}), temp_alloc);
             }
             md_array_push(oper, (uint32_t)k, temp_alloc);
         }
@@ -410,7 +410,7 @@ static void pdb_assemblies(md_system_t* sys, const pdb_extras_t* x, md_allocator
         char buf[16];
         const int len = snprintf(buf, sizeof(buf), "%d", group->id);
         const md_assembly_gen_t row = {
-            .assembly_id = md_label_make((md_str_t){buf, (size_t)MD_MAX(len, 0)}),
+            .assembly_id = md_name8_make((md_str_t){buf, (size_t)MD_MAX(len, 0)}),
             .inst        = inst,
             .inst_count  = md_array_size(inst),
             .oper        = oper,
@@ -533,13 +533,13 @@ static void pdb_link_bonds(md_system_t* sys, const pdb_link_t* links, size_t num
     // The atoms of the residues the records name, of which there are few
     md_hashmap32_t res_map = { .allocator = temp_arena };
     for (size_t i = 0; i < num_links; ++i) {
-        for (int p = 0; p < 2; ++p) md_hashmap_add(&res_map, pdb_res_key(links[i].chain[p], links[i].seq[p], links[i].ins[p], MD_LABEL_STR(links[i].res[p])), 1u);
+        for (int p = 0; p < 2; ++p) md_hashmap_add(&res_map, pdb_res_key(links[i].chain[p], links[i].seq[p], links[i].ins[p], MD_NAME8_STR(links[i].res[p])), 1u);
     }
     uint32_t* res_of = md_alloc(temp_arena, MD_MAX(num_atoms, 1) * sizeof(uint32_t));
     md_hashmap32_t atom_map = { .allocator = temp_arena };
     for (size_t r = 0; r < sys->residue.count; ++r) {
         const char chain = res_chain_ids[r].len ? res_chain_ids[r].ptr[0] : ' ';
-        const uint64_t res_key = pdb_res_key(chain, sys->residue.seq_id[r], res_ins[r], MD_LABEL_STR(sys->residue.name[r]));
+        const uint64_t res_key = pdb_res_key(chain, sys->residue.seq_id[r], res_ins[r], MD_NAME8_STR(sys->residue.name[r]));
         if (!md_hashmap_get(&res_map, res_key)) continue;
         for (uint32_t a = sys->residue.atom_offset[r]; a < sys->residue.atom_offset[r + 1] && a < num_atoms; ++a) {
             res_of[a] = (uint32_t)r;
@@ -560,13 +560,13 @@ static void pdb_link_bonds(md_system_t* sys, const pdb_link_t* links, size_t num
         uint32_t idx[2] = {0};
         bool found = true;
         for (int p = 0; p < 2 && found; ++p) {
-            const md_str_t res = MD_LABEL_STR(l->res[p]), name = MD_LABEL_STR(l->atom[p]);
+            const md_str_t res = MD_NAME8_STR(l->res[p]), name = MD_NAME8_STR(l->atom[p]);
             const uint32_t* a = md_hashmap_get(&atom_map, pdb_atom_key(pdb_res_key(l->chain[p], l->seq[p], l->ins[p], res), name));
             if (a) {
                 const size_t r = res_of[*a];
                 const char chain = res_chain_ids[r].len ? res_chain_ids[r].ptr[0] : ' ';
                 found = chain == l->chain[p] && sys->residue.seq_id[r] == l->seq[p] && res_ins[r] == l->ins[p] &&
-                    md_str_eq(MD_LABEL_STR(sys->residue.name[r]), res) && md_str_eq(md_atom_name(&sys->atom, *a), name);
+                    md_str_eq(MD_NAME8_STR(sys->residue.name[r]), res) && md_str_eq(md_atom_name(&sys->atom, *a), name);
             } else {
                 found = false;
             }
@@ -683,9 +683,9 @@ static MD_FORCE_INLINE char pdb_res_fields_chain(const pdb_res_fields_t* f) {
     return (char)(f->lo >> (8 * (21 - PDB_RES_FIELDS_BEG)));
 }
 
-// A field of up to 4 columns from offset (from 0) as a label, without the blanks around it: what is at or below ' ' (a
+// A field of up to 4 columns from offset (from 0) as a name, without the blanks around it: what is at or below ' ' (a
 // tab, a carriage return, a nul) at its ends, which no name has. One word, no loop over its characters.
-static MD_FORCE_INLINE md_label_t pdb_label(md_str_t line, size_t offset, size_t width) {
+static MD_FORCE_INLINE md_name8_t pdb_name(md_str_t line, size_t offset, size_t width) {
     uint32_t w = 0x20202020u;
     if (line.len >= offset + width) {
         if (width == 4) md_memcpy(&w, line.ptr + offset, 4);
@@ -695,14 +695,14 @@ static MD_FORCE_INLINE md_label_t pdb_label(md_str_t line, size_t offset, size_t
     }
     // 0x80 in every byte above ' ': its low 7 bits are, or its high bit is set (no borrow crosses a byte)
     const uint32_t mark = (((w | 0x80808080u) - 0x21212121u) | w) & 0x80808080u;
-    md_label_t lbl = {0};
+    md_name8_t name = {0};
     if (mark) {
         const uint32_t lo = md_ctz32(mark) >> 3;
         const uint32_t hi = (31 - md_clz32(mark)) >> 3;
         const uint64_t v = ((uint64_t)w >> (8 * lo)) & ((UINT64_C(1) << (8 * (hi - lo + 1))) - 1);
-        md_memcpy(lbl.buf, &v, sizeof(v));
+        md_memcpy(name.buf, &v, sizeof(v));
     }
-    return lbl;
+    return name;
 }
 
 // The three coordinates of an atom line, "%8.3f" each from column 31: at once (md_parse_fixed_float3_w8), and one by one
@@ -720,7 +720,7 @@ static MD_FORCE_INLINE void pdb_coords(float out[3], md_str_t line) {
 typedef struct pdb_residue_start_t {
     uint32_t         atom;      // of the load
     md_sequence_id_t seq_id;    // INT_MAX where the field is not a number of the format
-    md_label_t       name;
+    md_name8_t       name;
     char             chain_id;  // As the file has it: ' ' for none
     char             ins_code;  // ' ' for none
     bool             begins_unit; // A TER record before it, or another segment than the atom before's: it begins a unit of the file
@@ -744,14 +744,14 @@ typedef struct pdb_types_t {
     uint32_t    count;
     bool        overflow;
     uint16_t    slot[PDB_TYPE_SLOTS];       // entry + 1, 0 for none
-    uint64_t    key[PDB_PIECE_TYPES];       // md_label_key of the name
-    md_label_t  name[PDB_PIECE_TYPES];
+    uint64_t    key[PDB_PIECE_TYPES];       // md_name8_key of the name
+    md_name8_t  name[PDB_PIECE_TYPES];
     uint8_t     z[PDB_PIECE_TYPES];
     md_particle_type_idx_t type[PDB_PIECE_TYPES];  // The system's, once made
 } pdb_types_t;
 
-static inline md_particle_type_idx_t pdb_types_find_or_add(pdb_types_t* t, md_label_t name, uint8_t z) {
-    const uint64_t key = md_label_key(name);
+static inline md_particle_type_idx_t pdb_types_find_or_add(pdb_types_t* t, md_name8_t name, uint8_t z) {
+    const uint64_t key = md_name8_key(name);
     uint32_t h = (uint32_t)(((key ^ ((uint64_t)z << 56)) * 0x9E3779B97F4A7C15ull) >> 53) & (PDB_TYPE_SLOTS - 1);
     for (;;) {
         const uint32_t s = t->slot[h];
@@ -856,7 +856,7 @@ typedef struct pdb_load_t {
 
     // Of the load, by atom (the coordinates, types and flags where the state and the system keep them)
     md_array(int32_t)    serial;        // what CONECT records refer to atoms by
-    md_array(md_label_t) atom_name;     // of the atoms without an element (pdb_fill_names gives the others theirs)
+    md_array(md_name8_t) atom_name;     // of the atoms without an element (pdb_fill_names gives the others theirs)
     md_array(float)      column[PDB_NUM_COLUMNS];  // occupancy, b factor, formal charge: of the pieces where they vary
     md_array(pdb_col_run_t) col_runs;   // what each piece left of the columns (pdb_fill_columns writes the rest)
     md_array(pdb_residue_start_t) res_starts;
@@ -1017,7 +1017,7 @@ static void pdb_parse_lines(void* arg, uint32_t beg, uint32_t end, uint32_t thre
                 piece->num_bad_seq += bad;
                 res->atom      = (uint32_t)atom;
                 res->seq_id    = bad ? INT_MAX : seq_id;
-                res->name      = pdb_label(line, 17, 4);
+                res->name      = pdb_name(line, 17, 4);
                 const pdb_res_fields_t fields = pdb_res_fields(line);
                 res->chain_id  = pdb_res_fields_chain(&fields);
                 res->ins_code  = line.len >= 27 ? line.ptr[26] : ' ';
@@ -1026,16 +1026,16 @@ static void pdb_parse_lines(void* arg, uint32_t beg, uint32_t end, uint32_t thre
             }
 
             pdb_coords(xyz[atom].elem, line);
-            const md_label_t name = pdb_label(line, 12, 4);
-            const md_label_t element = pdb_label(line, 76, 2);
+            const md_name8_t name = pdb_name(line, 12, 4);
+            const md_name8_t element = pdb_name(line, 76, 2);
             if (element.buf[0] == 0) {
                 // Typed by its name with the others of its residue, once all are read
                 L->atom_name[atom] = name;
                 type_idx[atom] = 0;
                 piece->unassigned = true;
             } else {
-                const uint8_t z = (uint8_t)md_atomic_number_from_symbol(md_label_str(&element), true);
-                const uint64_t key = md_label_key(name);
+                const uint8_t z = (uint8_t)md_atomic_number_from_symbol(md_name8_str(&element), true);
+                const uint64_t key = md_name8_key(name);
                 if (key != prev_key || z != prev_z || prev_type == 0) {
                     prev_type = pdb_types_find_or_add(types, name, z);
                     prev_key = key;
@@ -1176,7 +1176,7 @@ static void pdb_gather_pieces(pdb_load_t* L) {
         const pdb_piece_t* piece = &L->pieces[p];
         pdb_types_t* t = piece->types;
         for (uint32_t e = 0; e < t->count; ++e) {
-            t->type[e] = md_system_particle_type_find_or_add(L->sys, &L->type_map, md_label_str(&t->name[e]), (md_atomic_number_t)t->z[e]);
+            t->type[e] = md_system_particle_type_find_or_add(L->sys, &L->type_map, md_name8_str(&t->name[e]), (md_atomic_number_t)t->z[e]);
         }
         if (piece->num_atoms) {
             const bool first = piece->first_atom == 0;
@@ -1309,7 +1309,7 @@ static void pdb_first_model(pdb_load_t* L) {
     md_memmove(L->state->xyz,         L->state->xyz + beg,         n * sizeof(md_float3_t));
     md_memmove(L->sys->atom.type_idx, L->sys->atom.type_idx + beg, n * sizeof(md_particle_type_idx_t));
     md_memmove(L->serial,             L->serial + beg,             n * sizeof(int32_t));
-    if (L->unassigned) md_memmove(L->atom_name, L->atom_name + beg, n * sizeof(md_label_t));
+    if (L->unassigned) md_memmove(L->atom_name, L->atom_name + beg, n * sizeof(md_name8_t));
     for (int c = 0; c < PDB_NUM_COLUMNS; ++c) {
         if (L->col_varies[c]) md_memmove(L->column[c], L->column[c] + beg, n * sizeof(float));
     }
@@ -1453,7 +1453,7 @@ static bool pdb_make_system(pdb_load_t* L, const md_executor_t* ex) {
 
     if (L->unassigned) {
         if (!md_parallel_for(ex, (uint32_t)MD_DIV_UP(num_atoms, PDB_NAME_CHUNK), 1, pdb_fill_names, L)) return false;
-        md_system_infer_particle_types_from_labels(sys, L->atom_name, ex);
+        md_system_infer_particle_types_from_name8(sys, L->atom_name, ex);
     }
     pdb_lap(L, PDB_PHASE_TYPING, &t);
 

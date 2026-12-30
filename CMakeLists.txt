@@ -104,12 +104,12 @@ set(MD_CORE_FILES
   src/core/md_xxhash.h
   src/core/md_json.c
   src/core/md_json.h
-  src/core/md_label.h
   src/core/md_linalg.c
   src/core/md_linalg.h
   src/core/md_log.c
   src/core/md_log.h
   src/core/md_lru_cache.inl
+  src/core/md_name.h
   src/core/md_os.c
   src/core/md_os.h
   src/core/md_pair_frames.c
