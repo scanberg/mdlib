@@ -147,7 +147,7 @@ typedef struct md_tpr_nonbonded_t {
 
 typedef struct md_tpr_atom_t {
     md_str_t    name;
-    md_str_t    type;           // Force field particle type (e.g. 'opls_135')
+    md_str_t    type;           // Force field particle type (e.g. 'opls_135'), empty when the file has those of other atoms
     float    mass;
     float    charge;
     int32_t  residue;        // Index into the molecule type's residues
@@ -185,6 +185,9 @@ typedef struct md_tpr_moltype_t {
     // excl[excl_offset[i + 1] - 1], ascending, without i itself. Symmetric. NULL when the molecule type has none.
     uint32_t* excl_offset;      // [num_atoms + 1]
     uint32_t* excl;
+    // The molecule type has exclusions, but the file does not say between which atoms: a system that gmx convert-tpr cut
+    // out of a larger one, before GROMACS 2021. The two above are NULL.
+    bool excl_unknown;
 } md_tpr_moltype_t;
 
 // Lennard-Jones parameters of a pair of non-bonded types, in kJ/mol nm^6 and kJ/mol nm^12.
@@ -212,10 +215,11 @@ typedef enum md_tpr_group_type_t {
 
 // The groups of one type: a partition of the atoms, in the order of the mdp option. grompp puts the atoms the option
 // leaves out in a group of their own, named 'rest', which is last; an option not given at all is that group alone.
+// comm-grps is the exception: the atoms it leaves out, and those frozen in every dimension, are in no group.
 typedef struct md_tpr_groups_t {
-    size_t   count;
+    size_t   count;                 // 0 when the file has the groups of other atoms (cut out of a larger system by gmx convert-tpr)
     int32_t* name_idx;              // [count] Index into md_tpr_data_t::group_names
-    uint8_t* atom_group;            // [num_atoms] The group (0 .. count - 1) of each atom; NULL: every atom is in group 0
+    uint8_t* atom_group;            // [num_atoms] The group (0 .. count - 1) of each atom, count: in none; NULL: every atom is in group 0
 } md_tpr_groups_t;
 
 // nmol consecutive molecules of type moltype
@@ -294,7 +298,8 @@ static inline md_tpr_lj_t md_tpr_lj_pair(const md_tpr_data_t* data, size_t type_
 }
 
 // Whether the non-bonded interaction between two atoms (global, zero based indices) is excluded. Exclusions are
-// only ever between atoms of the same molecule, and an atom is excluded from itself.
+// only ever between atoms of the same molecule, and an atom is excluded from itself. Where the exclusions are not known
+// (md_tpr_moltype_t::excl_unknown), that is all this can tell.
 bool md_tpr_atoms_excluded(const md_tpr_data_t* data, size_t atom_a, size_t atom_b);
 
 // The non-bonded potential mdrun used (md_nonbonded.h). Fails (and says why) for what is not a sum over pairs or not
@@ -303,7 +308,7 @@ bool md_tpr_atoms_excluded(const md_tpr_data_t* data, size_t atom_a, size_t atom
 bool md_tpr_nb_potential_init(struct md_nb_potential_t* pot, const md_tpr_data_t* data);
 
 // The non-bonded force field of the system (md_nb_forcefield_t). Fails, quietly, when its interactions are not
-// supported by md_nb_potential_t.
+// supported by md_nb_potential_t, or the exclusions are not known (md_tpr_moltype_t::excl_unknown).
 bool md_tpr_nb_forcefield_init(struct md_nb_forcefield_t* ff, const md_tpr_data_t* data, struct md_allocator_i* alloc);
 
 // Builds a system from the tpr: atoms, residues, bonds (of origin MD_BOND_ORIGIN_TOPOLOGY), coordinates

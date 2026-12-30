@@ -299,15 +299,22 @@ static md_str_t rd_string(tpr_reader_t* r) {
 typedef struct tpr_symtab_t {
     size_t count;
     md_str_t* str;
+    int32_t* type_idx;      // [count] The non-bonded type of the atoms which have the string as their type's name, -1: no atom yet
 } tpr_symtab_t;
 
-static md_str_t rd_symstr(tpr_reader_t* r, const tpr_symtab_t* symtab) {
+// The index of a string, -1 when it is not one
+static int32_t rd_symidx(tpr_reader_t* r, const tpr_symtab_t* symtab) {
     const int32_t idx = rd_int(r);
-    if (idx < 0 || (size_t)idx >= symtab->count) {
+    if (!rd_ok(r) || idx < 0 || (size_t)idx >= symtab->count) {
         rd_fail(r);
-        return (md_str_t){0};
+        return -1;
     }
-    return symtab->str[idx];
+    return idx;
+}
+
+static md_str_t rd_symstr(tpr_reader_t* r, const tpr_symtab_t* symtab) {
+    const int32_t idx = rd_symidx(r, symtab);
+    return idx < 0 ? (md_str_t){0} : symtab->str[idx];
 }
 
 static inline bool ftype_absent(int ftype, int version) {
@@ -621,8 +628,65 @@ static size_t sort_unique_pairs(md_atom_pair_t* pairs, size_t count) {
     return out;
 }
 
-static void rd_moltype(tpr_reader_t* r, md_tpr_moltype_t* mt, const tpr_symtab_t* symtab, md_allocator_i* alloc) {
+// ## Systems cut out of a larger one
+// 'gmx convert-tpr -n' (once tpbconv) writes the atoms of an index group as one molecule type, named as the system. The
+// atoms, their names, charges, bonds and coordinates are right. The rest is not (src/gromacs/tools/convert_tpr.cpp):
+//   - Exclusions, until GROMACS 2021: a removed atom keeps its list when an atom it excluded is left. There are then more
+//     lists than atoms, and nothing says which list is whose.
+//   - Residues: the number of an atom's residue is compared with the new number of the residue before it. After a removed
+//     residue the two differ within a residue also, and each atom starts a residue, until the new numbers have caught up.
+//   - Force field types: the names are left as they were, so atom i has the type name of atom i of the larger system. The
+//     indices of the types are right.
+//   - Groups: also left as they were, one number for each atom of the larger system.
+static bool is_cut_system(const md_tpr_data_t* data) {
+    return data->num_moltypes == 1 && md_str_eq(data->moltypes[0].name, data->name);
+}
+
+// Joins the residues which cutting split (is_cut_system): in a row, with the same name, number and insertion code, and no
+// atom name twice. grompp starts a residue where one of the three changes, so it never writes two alike in a row. The
+// atom names tell apart those which became neighbors by what was removed between them.
+static void join_split_residues(md_tpr_moltype_t* mt) {
+    // Only residues in the order of their atoms, all with atoms
+    int32_t last = -1;
+    for (size_t i = 0; i < mt->num_atoms; ++i) {
+        const int32_t k = mt->atoms[i].residue;
+        if (k != last && k != last + 1) return;
+        last = k;
+    }
+    if ((size_t)(last + 1) != mt->num_residues) return;
+
+    size_t count = 0;       // Residues so far
+    size_t beg = 0;         // First atom of the last of them
+    int32_t prev = -1;      // Residue in the file of the atom before
+    for (size_t i = 0; i < mt->num_atoms; ++i) {
+        const int32_t k = mt->atoms[i].residue;
+        if (k != prev) {
+            const md_tpr_residue_t res = mt->residues[k];
+            const md_tpr_residue_t* cur = count ? &mt->residues[count - 1] : NULL;
+            bool join = cur && cur->nr == res.nr && cur->ic == res.ic && md_str_eq(cur->name, res.name);
+            for (size_t a = i; join && a < mt->num_atoms && mt->atoms[a].residue == k; ++a) {
+                for (size_t b = beg; join && b < i; ++b) {
+                    join = !md_str_eq(mt->atoms[a].name, mt->atoms[b].name);
+                }
+            }
+            if (!join) {
+                mt->residues[count++] = res;
+                beg = i;
+            }
+            prev = k;
+        }
+        mt->atoms[i].residue = (int32_t)count - 1;
+    }
+    if (count < mt->num_residues) {
+        MD_LOG_INFO("TPR: The system was cut out of a larger one (gmx convert-tpr), which split residues: %zu were joined to %zu", mt->num_residues, count);
+        md_array_shrink(mt->residues, count);
+        mt->num_residues = count;
+    }
+}
+
+static void rd_moltype(tpr_reader_t* r, md_tpr_moltype_t* mt, const md_tpr_data_t* data, const tpr_symtab_t* symtab, md_allocator_i* alloc) {
     mt->name = rd_symstr(r, symtab);
+    const bool cut = is_cut_system(data);
 
     const size_t num_atoms = rd_count(r);
     const size_t num_res   = rd_count(r);
@@ -656,7 +720,18 @@ static void rd_moltype(tpr_reader_t* r, md_tpr_moltype_t* mt, const tpr_symtab_t
         }
     }
     for (size_t i = 0; i < num_atoms; ++i) mt->atoms[i].name = rd_symstr(r, symtab);
-    for (size_t i = 0; i < num_atoms; ++i) mt->atoms[i].type = rd_symstr(r, symtab);
+    bool types_agree = true;                        // A type's name is the name of one type
+    for (size_t i = 0; i < num_atoms; ++i) {
+        const int32_t sym = rd_symidx(r, symtab);
+        if (sym < 0) return;
+        mt->atoms[i].type = symtab->str[sym];
+        if (symtab->type_idx[sym] == -1) symtab->type_idx[sym] = mt->atoms[i].type_idx;
+        types_agree &= symtab->type_idx[sym] == mt->atoms[i].type_idx;
+    }
+    if (cut && !types_agree) {
+        MD_LOG_INFO("TPR: The system was cut out of a larger one (gmx convert-tpr), which left the names of the force field types to the wrong atoms: they are not read");
+        for (size_t i = 0; i < num_atoms; ++i) mt->atoms[i].type = (md_str_t){0};
+    }
     for (size_t i = 0; i < num_atoms; ++i) rd_symstr(r, symtab);    // B state type name
 
     for (size_t i = 0; i < num_res; ++i) {
@@ -670,6 +745,9 @@ static void rd_moltype(tpr_reader_t* r, md_tpr_moltype_t* mt, const tpr_symtab_t
             res->nr = (int32_t)i + 1;
             res->ic = ' ';
         }
+    }
+    if (cut && rd_ok(r)) {
+        join_split_residues(mt);
     }
 
     md_array(md_atom_pair_t) bonds = 0;
@@ -689,7 +767,9 @@ static void rd_moltype(tpr_reader_t* r, md_tpr_moltype_t* mt, const tpr_symtab_t
     // Exclusions: a list of lists, one list per atom, each including the atom itself
     const size_t num_lists = rd_count(r);
     const size_t num_elem  = rd_count(r);
-    if (!rd_ok(r) || num_lists > num_atoms || num_elem > md_xdr_remaining(&r->xdr) / 4) {
+    const bool lists_lost = cut && num_lists > 0 && num_lists != num_atoms;
+    if (!rd_ok(r) || (num_lists > num_atoms && !lists_lost) || num_elem > md_xdr_remaining(&r->xdr) / 4) {
+        if (rd_ok(r)) MD_LOG_ERROR("TPR: Molecule type '" MD_STR_FMT "' has %zu exclusion lists with %zu entries for %zu atoms", MD_STR_ARG(mt->name), num_lists, num_elem, num_atoms);
         rd_fail(r);
         return;
     }
@@ -697,6 +777,11 @@ static void rd_moltype(tpr_reader_t* r, md_tpr_moltype_t* mt, const tpr_symtab_t
     const uint8_t* elems  = md_xdr_take(&r->xdr, num_elem * 4);
     if (!ranges || (num_elem && !elems)) {
         rd_fail(r);
+        return;
+    }
+    if (lists_lost) {
+        MD_LOG_INFO("TPR: The system was cut out of a larger one (gmx convert-tpr), which left %zu exclusion lists for %zu atoms: the exclusions are not known", num_lists, num_atoms);
+        mt->excl_unknown = true;
         return;
     }
     if (num_elem > 0 && num_atoms) {
@@ -773,6 +858,8 @@ static void rd_mtop(tpr_reader_t* r, md_tpr_data_t* data, md_str_t version_strin
         *dst = '\0';
         symtab.count = count;
         symtab.str = views;
+        symtab.type_idx = md_alloc(temp_alloc, (count + 1) * sizeof(int32_t));
+        for (size_t i = 0; i < count; ++i) symtab.type_idx[i] = -1;
     }
 
     data->name = rd_symstr(r, &symtab);
@@ -847,7 +934,7 @@ static void rd_mtop(tpr_reader_t* r, md_tpr_data_t* data, md_str_t version_strin
         if (count) md_memset(data->moltypes, 0, count * sizeof(md_tpr_moltype_t));
         data->num_moltypes = count;
         for (size_t i = 0; i < count && rd_ok(r); ++i) {
-            rd_moltype(r, &data->moltypes[i], &symtab, alloc);
+            rd_moltype(r, &data->moltypes[i], data, &symtab, alloc);
         }
     }
 
@@ -959,6 +1046,15 @@ static void rd_mtop(tpr_reader_t* r, md_tpr_data_t* data, md_str_t version_strin
             }
         }
         const size_t count = rd_count(r);
+        if (rd_ok(r) && count > num_atoms && is_cut_system(data)) {
+            // The groups of the atoms of the larger system
+            if (g->count > 1) {
+                MD_LOG_INFO("TPR: The system was cut out of a larger one (gmx convert-tpr), which left the groups of type %d as those of %zu atoms: they are not read", i, count);
+            }
+            skip_bytes(r, count, r->in_memory ? 1 : 4);
+            g->count = 0;
+            continue;
+        }
         if (!rd_ok(r) || (count && count != num_atoms)) {
             MD_LOG_ERROR("TPR: The groups of type %d are given for %zu atoms of %zu", i, count, num_atoms);
             rd_fail(r);
@@ -971,8 +1067,10 @@ static void rd_mtop(tpr_reader_t* r, md_tpr_data_t* data, md_str_t version_strin
         }
         g->atom_group = md_array_create(uint8_t, count, alloc);
         for (size_t a = 0; a < count; ++a) {
+            // The number after the last group is that of the atoms in none: comm-grps leaves out the atoms the option
+            // does not name, and those frozen in every dimension
             const uint8_t v = rd_uchar(r);
-            if (v >= g->count) {
+            if (v > g->count) {
                 MD_LOG_ERROR("TPR: Atom %zu is in group %u of type %d, which has %zu", a, v, i, g->count);
                 rd_fail(r);
                 return;
@@ -1498,6 +1596,7 @@ static void tpr_system_add_groups(md_system_t* sys, const md_tpr_data_t* data) {
         if (g->atom_group) {
             for (uint32_t a = 0; a < (uint32_t)N; ++a) {
                 const uint8_t k = g->atom_group[a];
+                if (k >= g->count) continue;        // In none
                 if (a < beg[k]) beg[k] = a;
                 end[k] = a + 1;
             }
@@ -1636,6 +1735,12 @@ bool md_tpr_nb_forcefield_init(md_nb_forcefield_t* ff, const md_tpr_data_t* tpr,
     if (tpr->num_atoms > UINT32_MAX - 1) return false;
 
     const size_t T = tpr->num_nb_types, N = tpr->num_atoms, M = tpr->num_moltypes;
+    for (size_t t = 0; t < M; ++t) {
+        if (tpr->moltypes[t].excl_unknown) {
+            MD_LOG_INFO("Non-bonded potential: the exclusions of the system are not known");
+            return false;
+        }
+    }
     ff->alloc = alloc;
     ff->num_types = T;
     ff->num_atoms = N;

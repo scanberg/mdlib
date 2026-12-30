@@ -7,6 +7,7 @@
 #include <md_xdr.h>
 #include <md_system.h>
 #include <md_infer.h>
+#include <md_nonbonded.h>
 
 #include <core/md_allocator.h>
 #include <core/md_arena_allocator.h>
@@ -315,6 +316,305 @@ UTEST(tpr, corrupt) {
     EXPECT_FALSE(md_tpr_data_parse_file(&data, MD_STR_LIT(TPR_DIR "does_not_exist.tpr"), arena));
 
     md_free(heap, buf, size);
+    md_arena_allocator_destroy(arena);
+}
+
+// ### SMALL FILES WRITTEN HERE ###
+// Two residues of three atoms bonded in a row (N CA C), GLY 1 and GLY 3, as a file of GROMACS 2019 (tpx 116, all of it
+// XDR). What the tests vary is given; the rest is the least a file has.
+
+#define SMALL_ATOMS 6
+
+typedef struct small_tpr_t {
+    const char* moltype;                    // The system is named 'Small'
+    int residue[SMALL_ATOMS];               // Of each atom
+    int num_residues;
+    int residue_nr[SMALL_ATOMS];            // Of each residue
+    const char* type_name[SMALL_ATOMS];
+    int num_lists;
+    uint8_t list[8];                        // Exclusion lists: a bit for each atom
+    int num_tc;                             // Groups of tc-grps, named 'Protein' and 'LIG', and the number of each atom
+    int num_tc_atoms;
+    int tc[8];
+    int num_comm_atoms;                     // The one group of comm-grps, 'Protein'
+    int comm[8];
+} small_tpr_t;
+
+typedef struct xdr_out_t {
+    uint8_t* buf;
+    size_t   len;
+} xdr_out_t;
+
+static void put_i32(xdr_out_t* o, int32_t v) {
+    for (int s = 24; s >= 0; s -= 8) o->buf[o->len++] = (uint8_t)((uint32_t)v >> s);
+}
+
+static void put_f32(xdr_out_t* o, float v) {
+    int32_t i;
+    memcpy(&i, &v, 4);
+    put_i32(o, i);
+}
+
+static void put_str(xdr_out_t* o, const char* str) {
+    const size_t len = strlen(str);
+    put_i32(o, (int32_t)len + 1);
+    put_i32(o, (int32_t)len);
+    for (size_t i = 0; i < (len + 3) / 4 * 4; ++i) o->buf[o->len++] = i < len ? (uint8_t)str[i] : 0;
+}
+
+static const char* small_names[] = { "Small", "MOL", "GLY", "N", "CA", "C", "tN", "tCA", "tC", "tX", "tY", "Protein", "LIG", "rest" };
+
+static void put_sym(xdr_out_t* o, const char* str) {
+    int32_t i = 0;
+    while (strcmp(small_names[i], str) != 0) ++i;
+    put_i32(o, i);
+}
+
+// Into a buffer of SMALL_TPR_CAP bytes. The number of bytes written.
+#define SMALL_TPR_CAP 4096
+static size_t write_small_tpr(uint8_t* buf, const small_tpr_t* t) {
+    static const char* atom_name[SMALL_ATOMS] = { "N", "CA", "C", "N", "CA", "C" };
+    static const int bond[4][2] = { {0, 1}, {1, 2}, {3, 4}, {4, 5} };
+    xdr_out_t o = { buf, 0 };
+
+    // Header: precision, version, generation, atoms, tc groups, free energy state, lambda, and that there are a topology
+    // and coordinates, and no simulation parameters, velocities, forces or box
+    put_str(&o, "VERSION 2019.6");
+    put_i32(&o, 4);
+    put_i32(&o, 116);
+    put_i32(&o, 26);
+    put_str(&o, "release");
+    put_i32(&o, SMALL_ATOMS);
+    put_i32(&o, 0);
+    put_i32(&o, 0);
+    put_f32(&o, 0.0f);
+    const int has[6] = { 0, 1, 1, 0, 0, 0 };
+    for (int i = 0; i < 6; ++i) put_i32(&o, has[i]);
+
+    put_i32(&o, (int32_t)MD_COUNTOF(small_names));
+    for (size_t i = 0; i < MD_COUNTOF(small_names); ++i) put_str(&o, small_names[i]);
+    put_sym(&o, "Small");
+
+    // Three non-bonded types (function 37, Lennard-Jones) and one bond (function 0). The repulsion power, 12, is a double.
+    put_i32(&o, 3);
+    put_i32(&o, 10);
+    for (int i = 0; i < 10; ++i) put_i32(&o, i < 9 ? 37 : 0);
+    put_i32(&o, 0x40280000);
+    put_i32(&o, 0);
+    put_f32(&o, 1.0f);
+    for (int i = 0; i < 9; ++i) { put_f32(&o, 1.0e-3f); put_f32(&o, 1.0e-6f); }
+    for (int i = 0; i < 4; ++i) put_f32(&o, 0.15f);
+
+    // The molecule type
+    put_i32(&o, 1);
+    put_sym(&o, t->moltype);
+    put_i32(&o, SMALL_ATOMS);
+    put_i32(&o, t->num_residues);
+    for (int i = 0; i < SMALL_ATOMS; ++i) {
+        for (int state = 0; state < 2; ++state) {
+            put_f32(&o, i % 3 == 0 ? 14.007f : 12.011f);
+            put_f32(&o, 0.1f * (float)(i - 2));
+        }
+        put_i32(&o, i % 3);
+        put_i32(&o, i % 3);
+        put_i32(&o, 0);
+        put_i32(&o, t->residue[i]);
+        put_i32(&o, i % 3 == 0 ? 7 : 6);
+    }
+    for (int i = 0; i < SMALL_ATOMS; ++i) put_sym(&o, atom_name[i]);
+    for (int state = 0; state < 2; ++state) {
+        for (int i = 0; i < SMALL_ATOMS; ++i) put_sym(&o, t->type_name[i]);
+    }
+    for (int i = 0; i < t->num_residues; ++i) {
+        put_sym(&o, "GLY");
+        put_i32(&o, t->residue_nr[i]);
+        put_i32(&o, ' ');
+    }
+    // The bonds, and the 90 other kinds of interactions of the version, of which there are none
+    put_i32(&o, 4 * 3);
+    for (int i = 0; i < 4; ++i) { put_i32(&o, 9); put_i32(&o, bond[i][0]); put_i32(&o, bond[i][1]); }
+    for (int i = 0; i < 90; ++i) put_i32(&o, 0);
+    // Charge groups, each atom one
+    put_i32(&o, SMALL_ATOMS);
+    for (int i = 0; i <= SMALL_ATOMS; ++i) put_i32(&o, i);
+    // Exclusions
+    int32_t offset[9] = {0};
+    for (int i = 0; i < t->num_lists; ++i) {
+        offset[i + 1] = offset[i];
+        for (int k = 0; k < SMALL_ATOMS; ++k) offset[i + 1] += (t->list[i] >> k) & 1;
+    }
+    put_i32(&o, t->num_lists);
+    put_i32(&o, offset[t->num_lists]);
+    for (int i = 0; i <= t->num_lists; ++i) put_i32(&o, offset[i]);
+    for (int i = 0; i < t->num_lists; ++i) {
+        for (int k = 0; k < SMALL_ATOMS; ++k) if ((t->list[i] >> k) & 1) put_i32(&o, k);
+    }
+
+    // One molecule, without position restraints. No intermolecular interactions, particle types or CMAP grids.
+    const int block[] = { 1, 0, 1, SMALL_ATOMS, 0, 0, SMALL_ATOMS, 0, 0, 0, 0 };
+    for (size_t i = 0; i < MD_COUNTOF(block); ++i) put_i32(&o, block[i]);
+
+    // Groups: tc-grps is type 0, comm-grps 6. The others are 'rest'.
+    for (int i = 0; i < MD_TPR_GROUP_TYPE_COUNT; ++i) {
+        const int count = i == MD_TPR_GROUP_TC ? t->num_tc : 1;
+        put_i32(&o, count);
+        for (int k = 0; k < count; ++k) put_i32(&o, i == MD_TPR_GROUP_TC || i == MD_TPR_GROUP_COMM ? k : 2);
+    }
+    put_i32(&o, 3);
+    put_sym(&o, "Protein");
+    put_sym(&o, "LIG");
+    put_sym(&o, "rest");
+    for (int i = 0; i < MD_TPR_GROUP_TYPE_COUNT; ++i) {
+        const int  count = i == MD_TPR_GROUP_TC ? t->num_tc_atoms : i == MD_TPR_GROUP_COMM ? t->num_comm_atoms : 0;
+        const int* group = i == MD_TPR_GROUP_TC ? t->tc : t->comm;
+        put_i32(&o, count);
+        for (int k = 0; k < count; ++k) put_i32(&o, group[k]);
+    }
+
+    for (int i = 0; i < SMALL_ATOMS * 3; ++i) put_f32(&o, 0.1f * (float)i);
+    return o.len;
+}
+
+// As grompp writes it
+static const small_tpr_t small_whole = {
+    .moltype = "MOL",
+    .residue = { 0, 0, 0, 1, 1, 1 },
+    .num_residues = 2,
+    .residue_nr = { 1, 3 },
+    .type_name = { "tN", "tCA", "tC", "tN", "tCA", "tC" },
+    .num_lists = 6,
+    .list = { 0x07, 0x07, 0x07, 0x38, 0x38, 0x38 },
+    .num_tc = 1,
+};
+
+// What a small file holds whatever its groups, exclusions and types: the atoms and the bonds
+static void expect_small_system(int* utest_result, const md_tpr_data_t* data, md_system_t* sys, md_allocator_i* arena) {
+    md_system_state_t state = { .alloc = arena };
+    ASSERT_TRUE(md_tpr_system_init_from_data(sys, &state, data));
+    ASSERT_EQ(6u, sys->atom.count);
+    ASSERT_EQ(2u, sys->residue.count);
+    EXPECT_EQ(1, sys->residue.seq_id[0]);
+    EXPECT_EQ(3, sys->residue.seq_id[1]);
+    for (uint32_t i = 0; i < 3; ++i) EXPECT_EQ(3 * i, sys->residue.atom_offset[i]);
+    const md_str_t name[3] = { MD_STR_LIT("N"), MD_STR_LIT("CA"), MD_STR_LIT("C") };
+    for (int i = 0; i < 6; ++i) {
+        EXPECT_TRUE(md_str_eq(name[i % 3], md_atom_name(&sys->atom, i)));
+        EXPECT_NEAR(0.1f * (float)(i - 2), data->moltypes[0].atoms[i].charge, 1.0e-6f);
+        EXPECT_NEAR(0.3f * (float)i, data->x[i * 3], 1.0e-6f);      // The last of the file: all before it was read right
+    }
+    ASSERT_EQ(4u, md_bond_list_count(&sys->given_bond));
+    const md_atom_pair_t bonds[4] = { {{0, 1}}, {{1, 2}}, {{3, 4}}, {{4, 5}} };
+    for (int i = 0; i < 4; ++i) {
+        EXPECT_EQ(bonds[i].idx[0], sys->given_bond.pairs[i].idx[0]);
+        EXPECT_EQ(bonds[i].idx[1], sys->given_bond.pairs[i].idx[1]);
+    }
+}
+
+// An atom can be in none of the groups of comm-grps: one the option does not name, or one frozen in every dimension. Its
+// number is then the one after the last group.
+UTEST(tpr, atoms_in_no_group) {
+    md_allocator_i* arena = md_arena_allocator_create(md_get_heap_allocator(), MD_MEGABYTES(4));
+    uint8_t buf[SMALL_TPR_CAP];
+    small_tpr_t t = small_whole;
+    t.num_comm_atoms = 6;
+    for (int i = 0; i < 6; ++i) t.comm[i] = i < 4 ? 0 : 1;
+
+    md_tpr_data_t data = {0};
+    ASSERT_TRUE(md_tpr_data_parse_buffer(&data, buf, write_small_tpr(buf, &t), arena));
+    const md_tpr_groups_t* comm = &data.groups[MD_TPR_GROUP_COMM];
+    ASSERT_EQ(1u, comm->count);
+    ASSERT_TRUE(comm->atom_group != NULL);
+    EXPECT_EQ(0, comm->atom_group[3]);
+    EXPECT_EQ(1, comm->atom_group[4]);
+
+    md_system_t sys = { .alloc = arena };
+    expect_small_system(utest_result, &data, &sys, arena);
+    size_t n;
+    const uint32_t* order = md_system_group_role_order(&sys.group, MD_GROUP_ROLE_COMM, &n);
+    ASSERT_EQ(1u, n);
+    EXPECT_TRUE(md_str_eq(MD_STR_LIT("Protein"), sys.group.name[order[0]]));
+    EXPECT_TRUE(md_bitset_equal(md_bitset_range(0, 4), sys.group.atoms[order[0]]));
+
+    // A number past that is no group's
+    t.comm[5] = 2;
+    EXPECT_FALSE(md_tpr_data_parse_buffer(&data, buf, write_small_tpr(buf, &t), arena));
+
+    md_arena_allocator_destroy(arena);
+}
+
+// The same six atoms cut by 'gmx convert-tpr -n' out of a system of eight: a residue LIG 2 of two atoms (types tX and tY)
+// was between the two GLY, bonded to both, with nrexcl 2. It leaves exclusion lists of the removed atoms, residues split
+// into atoms until the new residue numbers have caught up, and the names of the types and the numbers of the groups as
+// they were. The atoms and the bonds are right.
+UTEST(tpr, cut_out_of_larger_system) {
+    md_allocator_i* arena = md_arena_allocator_create(md_get_heap_allocator(), MD_MEGABYTES(4));
+    uint8_t buf[SMALL_TPR_CAP];
+    const small_tpr_t cut = {
+        .moltype = "Small",
+        .residue = { 0, 0, 0, 1, 2, 2 },
+        .num_residues = 3,
+        .residue_nr = { 1, 3, 3 },
+        .type_name = { "tN", "tCA", "tC", "tX", "tY", "tN" },
+        .num_lists = 8,
+        .list = { 0x07, 0x07, 0x07, 0x0E, 0x1C, 0x38, 0x38, 0x38 },
+        .num_tc = 2,
+        .num_tc_atoms = 8,
+        .tc = { 0, 0, 0, 1, 1, 0, 0, 0 },
+    };
+    const md_tpr_nonbonded_t settings = {
+        .valid = true,
+        .vdw_type = MD_TPR_VDW_CUT, .vdw_modifier = MD_TPR_MODIFIER_NONE, .rvdw = 1.0f,
+        .coulomb_type = MD_TPR_COULOMB_CUT, .coulomb_modifier = MD_TPR_MODIFIER_NONE, .rcoulomb = 1.0f,
+        .epsilon_r = 1.0f, .epsilon_rf = 1.0f,
+    };
+
+    md_tpr_data_t data = {0};
+    ASSERT_TRUE(md_tpr_data_parse_buffer(&data, buf, write_small_tpr(buf, &cut), arena));
+    ASSERT_EQ(1u, data.num_moltypes);
+    ASSERT_EQ(2u, data.moltypes[0].num_residues);
+    for (int i = 0; i < 6; ++i) EXPECT_EQ(i / 3, data.moltypes[0].atoms[i].residue);
+    // What is another atom's is not given to these
+    for (int i = 0; i < 6; ++i) EXPECT_TRUE(md_str_empty(data.moltypes[0].atoms[i].type));
+    EXPECT_TRUE(data.moltypes[0].excl_unknown);
+    EXPECT_TRUE(data.moltypes[0].excl_offset == NULL);
+    EXPECT_EQ(0u, data.groups[MD_TPR_GROUP_TC].count);
+    md_system_t sys = { .alloc = arena };
+    expect_small_system(utest_result, &data, &sys, arena);
+    size_t n;
+    md_system_group_role_order(&sys.group, MD_GROUP_ROLE_TC, &n);
+    EXPECT_EQ(0u, n);
+    // Without exclusions, bonded atoms would interact
+    data.nonbonded = settings;
+    md_nb_forcefield_t ff = {0};
+    EXPECT_FALSE(md_tpr_nb_forcefield_init(&ff, &data, arena));
+
+    // The system as grompp writes it: all of it is read
+    ASSERT_TRUE(md_tpr_data_parse_buffer(&data, buf, write_small_tpr(buf, &small_whole), arena));
+    EXPECT_TRUE(md_str_eq(MD_STR_LIT("tN"), data.moltypes[0].atoms[3].type));
+    EXPECT_FALSE(data.moltypes[0].excl_unknown);
+    EXPECT_TRUE(md_tpr_atoms_excluded(&data, 3, 5));
+    EXPECT_FALSE(md_tpr_atoms_excluded(&data, 2, 3));
+    md_system_t whole = { .alloc = arena };
+    expect_small_system(utest_result, &data, &whole, arena);
+    data.nonbonded = settings;
+    EXPECT_TRUE(md_tpr_nb_forcefield_init(&ff, &data, arena));
+
+    // Residues alike in a row which are not the parts of one: the same residue of two chains, what was between them removed
+    small_tpr_t t = small_whole;
+    t.moltype = "Small";
+    t.residue_nr[1] = 1;
+    ASSERT_TRUE(md_tpr_data_parse_buffer(&data, buf, write_small_tpr(buf, &t), arena));
+    EXPECT_EQ(2u, data.moltypes[0].num_residues);
+
+    // Lists or groups of more atoms than there are, in a file which was not cut: corrupt
+    t = small_whole;
+    t.num_lists = 8;
+    EXPECT_FALSE(md_tpr_data_parse_buffer(&data, buf, write_small_tpr(buf, &t), arena));
+    t = small_whole;
+    t.num_tc = 2;
+    t.num_tc_atoms = 8;
+    EXPECT_FALSE(md_tpr_data_parse_buffer(&data, buf, write_small_tpr(buf, &t), arena));
+
     md_arena_allocator_destroy(arena);
 }
 
