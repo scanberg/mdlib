@@ -1,14 +1,12 @@
 // What is rasterized as it is: splines, lines and triangles.
 
-in VS_FS {
-    smooth vec3 view_coord;
-    smooth vec3 view_vel;
-    smooth vec4 color;
-    smooth vec3 view_normal;
-    flat   uint pick;
-    flat   uint flags;
-} IN;
+smooth in vec3 vf_view_coord;
+smooth in vec3 vf_view_vel;
+smooth in vec4 vf_color;
+smooth in vec3 vf_view_normal;
+flat   in uint vf_pick;
+flat   in uint vf_flags;
 
 void main() {
-    write_fragment(IN.view_coord, IN.view_vel, normalize(IN.view_normal), IN.color, IN.pick, IN.flags);
+    write_fragment(vf_view_coord, vf_view_vel, normalize(vf_view_normal), vf_color, vf_pick, vf_flags);
 }

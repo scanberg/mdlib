@@ -1,14 +1,12 @@
 // LINES. A quad per line in the image plane, as wide on screen all along (u_radius pixels to either side), and as far past its
 // ends, so that lines which meet join. It is at the depth of the line, and faces the eye.
 
-out VS_FS {
-    smooth vec3 view_coord;
-    smooth vec3 view_vel;
-    smooth vec4 color;
-    smooth vec3 view_normal;
-    flat   uint pick;
-    flat   uint flags;
-} OUT;
+smooth out vec3 vf_view_coord;
+smooth out vec3 vf_view_vel;
+smooth out vec4 vf_color;
+smooth out vec3 vf_view_normal;
+flat   out uint vf_pick;
+flat   out uint vf_flags;
 
 void main() {
     uint prim = quad_primitive();
@@ -50,15 +48,15 @@ void main() {
     float t  = end ? tb : ta;
     vec2  at = (end ? ib + g * half_width : ia - g * half_width) + vec2(-g.y, g.x) * (left ? half_width : -half_width);
 
-    OUT.view_coord  = unproject(at, (pa + d * t).z);
-    OUT.view_vel    = mix(view_velocity(point_xyz(pair.x), point_velocity(pair.x)), view_velocity(point_xyz(pair.y), point_velocity(pair.y)), t);
-    OUT.color       = mix(color_a, color_b, t);
+    vf_view_coord  = unproject(at, (pa + d * t).z);
+    vf_view_vel    = mix(view_velocity(point_xyz(pair.x), point_velocity(pair.x)), view_velocity(point_xyz(pair.y), point_velocity(pair.y)), t);
+    vf_color       = mix(color_a, color_b, t);
 #if ORTHO
-    OUT.view_normal = vec3(0.0, 0.0, 1.0);
+    vf_view_normal = vec3(0.0, 0.0, 1.0);
 #else
-    OUT.view_normal = -OUT.view_coord;
+    vf_view_normal = -vf_view_coord;
 #endif
-    OUT.pick        = u_pick_prims != NONE ? u_pick_prims + prim : point_pick(pair.x);
-    OUT.flags       = flags_a & flags_b;
-    emit_corner(OUT.view_coord);
+    vf_pick        = u_pick_prims != NONE ? u_pick_prims + prim : point_pick(pair.x);
+    vf_flags       = flags_a & flags_b;
+    emit_corner(vf_view_coord);
 }

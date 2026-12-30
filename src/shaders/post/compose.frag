@@ -47,12 +47,12 @@ vec3 linear_depth_to_view_coord(vec2 tex_coord, float linear_depth) {
 
 // https://aras-p.info/texts/CompactNormalStorage.html
 vec3 decode_normal(vec2 enc) {
-    vec2 fenc = enc*4-2;
+    vec2 fenc = enc*4.0-2.0;
     float f = dot(fenc,fenc);
-    float g = sqrt(1-f/4.0);
+    float g = sqrt(1.0-f/4.0);
     vec3 n;
     n.xy = fenc*g;
-    n.z = 1-f/2.0;
+    n.z = 1.0-f/2.0;
     return n;
 }
 
@@ -225,11 +225,11 @@ void main() {
 
     ivec2 pixel = ivec2(gl_FragCoord.xy);
     vec4 color = texelFetch(u_texture_color, pixel, 0);
-    if (color.a > 0 && color.a < 1.5 / 255.0) {
+    if (color.a > 0.0 && color.a < 1.5 / 255.0) {
         // Unlit (an alpha of 1/255, which the coverage still reads as geometry): the colour as the radiance of a white
         // Lambertian surface under the reference irradiance, so that it is seen as given, whatever the light
         result = (u_linear_colors > 0.5) ? clamp(color.rgb, 0.0, 1.0) : srgb_to_linear(color.rgb);
-    } else if (color.a > 0) {
+    } else if (color.a > 0.0) {
         float linear_depth = texelFetch(u_texture_depth, pixel, 0).x;
         vec3 normal = decode_normal(texelFetch(u_texture_normal, pixel, 0).xy);
 

@@ -34,7 +34,7 @@ void main() {
     float depthEps = 0.01 * minD; // tweak; could be constant too
 
     vec2 mv = vec2(0);
-    float mv2 = 0;
+    float mv2 = 0.0;
     for (int j = STRIDE / 2; j < TILE_SIZE; j += STRIDE)
     for (int i = STRIDE / 2; i < TILE_SIZE; i += STRIDE) {
         ivec2 p = tileBase + ivec2(i,j);

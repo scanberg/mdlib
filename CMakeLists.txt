@@ -348,6 +348,11 @@ set(MD_SCRIPT_FILES
   src/vial/volume.h
 )
 
+# In front of every shader of md_gl. The one of WebGL2, prelude_webgl2.glsl, is for a page and not in the library
+set(GL_PRELUDE_SHADER_FILES
+  src/shaders/prelude_gl41.glsl
+)
+
 set(GL_SHADER_FILES
   src/shaders/gl/common.glsl
   src/shaders/gl/marks.glsl
@@ -526,6 +531,7 @@ if (MD_ENABLE_HDF5)
   list(APPEND MD_DEFINES MD_HDF5 MD_VLX_BASIS_FOLDER="${MD_VLX_BASIS_FOLDER}")
 endif()
 
+create_resources("${GL_PRELUDE_SHADER_FILES}" "gen/gl_prelude.inl")
 create_resources("${GL_SHADER_FILES}"         "gen/gl_shaders.inl")
 create_resources("${GL_GBUFFER_SHADER_FILES}" "gen/gl_gbuffer_shaders.inl")
 create_resources("${GL_POST_SHADER_FILES}"    "gen/gl_post_shaders.inl")
@@ -755,7 +761,7 @@ if (MD_ENABLE_HDF5 AND NOT MD_HAS_PARENT AND (TARGET md_unittest OR TARGET md_be
   endforeach()
 endif()
 
-set(SHADER_FILES ${GL_SHADER_FILES} ${GL_GBUFFER_SHADER_FILES} ${GL_POST_SHADER_FILES} ${TOPO_GTO_SLANG_FILE} ${GTO_SLANG_FILES} ${GTO_LOC_CORE_SLANG_FILES}
+set(SHADER_FILES ${GL_PRELUDE_SHADER_FILES} ${GL_SHADER_FILES} ${GL_GBUFFER_SHADER_FILES} ${GL_POST_SHADER_FILES} ${TOPO_GTO_SLANG_FILE} ${GTO_SLANG_FILES} ${GTO_LOC_CORE_SLANG_FILES}
     src/shaders/gto/gto_gemm_core.slang src/shaders/gto/eval_gto_density_core.slang src/shaders/gto/eval_gto_density_grad_core.slang
     src/shaders/gto/eval_gto_localization_core.slang
     src/shaders/gto/gto_common.slang src/shaders/gto/gto_shell_poly.slang src/shaders/gto/gto_gemm_args.slang

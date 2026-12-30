@@ -1,4 +1,3 @@
-#extension GL_ARB_explicit_attrib_location : enable
 #pragma optionNV(unroll all)
 
 // This is ported straight from the implementation given by playdeadgames (MIT License)
@@ -74,12 +73,12 @@ uniform vec4 u_out_texel_size;     // of the output and the history: the current
 uniform vec4 u_jitter_uv;
 
 uniform float u_time;
-uniform float u_feedback_min = 0.88;
-uniform float u_feedback_max = 0.97;
-uniform float u_motion_scale = 0.1;
+uniform float u_feedback_min;
+uniform float u_feedback_max;
+uniform float u_motion_scale;
 
 // A pixel's height in view space: x at linear depth 1 (y = 1, perspective) or at any (y = 0, orthographic)
-uniform vec2  u_pixel_size = vec2(0.0, 1.0);
+uniform vec2  u_pixel_size;
 
 float g_prefilter_debug = 0.0;
 
@@ -360,7 +359,7 @@ vec2 sample_velocity_dilated(sampler2D tex, vec2 uv, int support) {
 	{
 		for (int j = -support; j != end; j++)
 		{
-			vec2 v = texture(tex, uv + i * dv + j * du).xy;
+			vec2 v = texture(tex, uv + float(i) * dv + float(j) * du).xy;
 			float rv = dot(v, v);
 			if (rv > rmv)
 			{
@@ -380,16 +379,16 @@ vec4 sample_color_motion(sampler2D tex, vec2 uv, vec2 ss_vel) {
 	// Apply some noise offset
 	// This breaks up some of the 'trailing shell' artifacts and makes it more noise like
 	float srand = PDsrand(uv + vec2(u_time, u_time));
-	vec2 vtap = v / taps;
+	vec2 vtap = v / float(taps);
 	vec2 pos0 = uv + srand * vtap * 0.5;
 	vec4 accu = vec4(0);
 	float wsum = 0.0;
 
 	for (int i = -taps; i <= taps; i++) {
         //float w = 1.0;// box
-        float w = taps - abs(i) + 1;// triangle
+        float w = float(taps - abs(i) + 1);// triangle
         //float w = 1.0 / (1 + abs(i));// pointy triangle
-        accu += w * sample_color(tex, pos0 + i * vtap);
+        accu += w * sample_color(tex, pos0 + float(i) * vtap);
         wsum += w;
 	}
 
@@ -411,7 +410,7 @@ float soft_depth_compare(float z_a, float z_b) {
 }
 
 vec2 round_to_nearest(vec2 uv) {
-	return ivec2(uv * u_texel_size.zw) * u_texel_size.xy;
+	return vec2(ivec2(uv * u_texel_size.zw)) * u_texel_size.xy;
 }
 
 vec4 reconstruct_color(sampler2D color_tex, vec2 uv0, vec2 ss_vel_max) {
@@ -422,7 +421,7 @@ vec4 reconstruct_color(sampler2D color_tex, vec2 uv0, vec2 ss_vel_max) {
     }
 
     float srand = PDsrand(uv0 + vec2(u_time, u_time));
-    vec2 vtap = 0.5 * ss_vel_max / taps;
+    vec2 vtap = 0.5 * ss_vel_max / float(taps);
     vec2 p0 = uv0 + vtap * (0.5 * srand);
     float d0 = depth_sample_linear(p0);
     float v0 = length(sample_velocity(p0));
@@ -432,7 +431,7 @@ vec4 reconstruct_color(sampler2D color_tex, vec2 uv0, vec2 ss_vel_max) {
 
     for (int i = 1; i <= taps; i++)
     {
-        vec2 uv = p0 - i * vtap; // Round to nearest?
+        vec2 uv = p0 - float(i) * vtap; // Round to nearest?
         float d = depth_sample_linear(uv);
         float v = length(sample_velocity(uv));
         float f = soft_depth_compare(d0, d);
@@ -446,7 +445,7 @@ vec4 reconstruct_color(sampler2D color_tex, vec2 uv0, vec2 ss_vel_max) {
 
     for (int i = 1; i <= taps; i++)
     {
-        vec2 uv = p0 + i * vtap; // Round to nearest?
+        vec2 uv = p0 + float(i) * vtap; // Round to nearest?
         float d = depth_sample_linear(uv);
         float v = length(sample_velocity(uv));
         float f = soft_depth_compare(d0, d);

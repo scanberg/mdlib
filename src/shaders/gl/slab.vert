@@ -16,18 +16,16 @@
 // The quad lies at the depth of the point of the spheres closest to the image plane (or at the near plane, if that is in
 // front of it).
 
-out VS_FS {
-    flat vec3  center;          // View space
-    flat vec3  normal;          // Unit, the corners go counter clockwise about it
-    flat vec3  tangent;         // Unit, in the plane towards the first corner
-    flat vec4  corner[4];       // The corners in the plane, (x, y) of corner 2i in .xy and of 2i + 1 in .zw
-    flat uint  count;
-    flat vec4  color;
-    flat uint  pick;
-    flat uint  flags;
-    flat vec3  view_vel;
-    smooth vec3 view_pos;       // On the quad, the ray of the fragment starts here
-} OUT;
+flat   out vec3 vf_center;    // View space
+flat   out vec3 vf_normal;    // Unit, the corners go counter clockwise about it
+flat   out vec3 vf_tangent;   // Unit, in the plane towards the first corner
+flat   out vec4 vf_corner[4]; // The corners in the plane, (x, y) of corner 2i in .xy and of 2i + 1 in .zw
+flat   out uint vf_count;
+flat   out vec4 vf_color;
+flat   out uint vf_pick;
+flat   out uint vf_flags;
+flat   out vec3 vf_view_vel;
+smooth out vec3 vf_view_pos;  // On the quad, the ray of the fragment starts here
 
 void main() {
     uint prim = quad_primitive();
@@ -46,14 +44,14 @@ void main() {
     vec3 p[MAX_CORNERS];
     vec3 box_lo = vec3( 3.4e38);
     vec3 box_hi = vec3(-3.4e38);
-    OUT.corner = vec4[4](vec4(0.0), vec4(0.0), vec4(0.0), vec4(0.0));
+    vf_corner = vec4[4](vec4(0.0), vec4(0.0), vec4(0.0), vec4(0.0));
     for (int k = 0; k < MAX_CORNERS; ++k) {
         p[k] = c;
         if (k >= n) continue;
         vec3 d = poly.p[k] - c;
         vec2 q = vec2(dot(d, tng), dot(d, bit));
-        OUT.corner[k / 2][2 * (k % 2) + 0] = q.x;
-        OUT.corner[k / 2][2 * (k % 2) + 1] = q.y;
+        vf_corner[k / 2][2 * (k % 2) + 0] = q.x;
+        vf_corner[k / 2][2 * (k % 2) + 1] = q.y;
         p[k]   = c + tng * q.x + bit * q.y;
         box_lo = min(box_lo, p[k] - r);
         box_hi = max(box_hi, p[k] + r);
@@ -64,14 +62,14 @@ void main() {
         return;
     }
 
-    OUT.center   = c;
-    OUT.normal   = poly.normal;
-    OUT.tangent  = tng;
-    OUT.count    = uint(n);
-    OUT.color    = poly.color[0];
-    OUT.pick     = prim_pick(poly.id);
-    OUT.flags    = poly.flags;
-    OUT.view_vel = poly.view_vel;
+    vf_center   = c;
+    vf_normal   = poly.normal;
+    vf_tangent  = tng;
+    vf_count    = uint(n);
+    vf_color    = poly.color[0];
+    vf_pick     = prim_pick(poly.id);
+    vf_flags    = poly.flags;
+    vf_view_vel = poly.view_vel;
 
     // The rectangle (g, gp) of the image: (sg, st) its extents along g and gp
     vec2 g  = vec2(1.0, 0.0);
@@ -120,6 +118,6 @@ void main() {
 
     uint corner = uint(gl_VertexID) & 3u;
     vec2 at = ((corner & 1u) != 0u ? sg.y : sg.x) * g + ((corner & 2u) != 0u ? st.y : st.x) * gp;
-    OUT.view_pos = unproject(at, min(box_hi.z, -u_near));
-    emit_corner(OUT.view_pos);
+    vf_view_pos = unproject(at, min(box_hi.z, -u_near));
+    emit_corner(vf_view_pos);
 }

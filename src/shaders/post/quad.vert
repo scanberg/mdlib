@@ -1,7 +1,7 @@
 // The viewport as one triangle, which its edges cut the rest off
 out vec2 tc;
 
-uniform vec2 u_tc_scl = vec2(1.0);
+uniform vec2 u_tc_scl;
 
 void main() {
     uint idx = uint(gl_VertexID) % 3u;

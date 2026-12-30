@@ -1,6 +1,3 @@
-#extension GL_ARB_conservative_depth : enable
-#extension GL_ARB_shading_language_packing : enable
-
 // In front of every shader of md_gl which draws (md_gl.c, program_create), after its version and its defines: the uniforms of
 // the frame and of the batch. common_vert.glsl or common_frag.glsl follows, for its stage, then the shader itself: a source
 // of several strings, so none of the files is a shader of its own.

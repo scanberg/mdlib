@@ -7,21 +7,19 @@
 // is to the left of every edge, which go counter clockwise. A concave one would get its plate filled in at the concave
 // corners, under the rim. A slab of two corners has no plate, its rim is the one capsule between them.
 
-in VS_FS {
-    flat vec3  center;
-    flat vec3  normal;
-    flat vec3  tangent;
-    flat vec4  corner[4];
-    flat uint  count;
-    flat vec4  color;
-    flat uint  pick;
-    flat uint  flags;
-    flat vec3  view_vel;
-    smooth vec3 view_pos;
-} IN;
+flat   in vec3 vf_center;
+flat   in vec3 vf_normal;
+flat   in vec3 vf_tangent;
+flat   in vec4 vf_corner[4];
+flat   in uint vf_count;
+flat   in vec4 vf_color;
+flat   in uint vf_pick;
+flat   in uint vf_flags;
+flat   in vec3 vf_view_vel;
+smooth in vec3 vf_view_pos;
 
 vec2 corner_pos(int k) {
-    vec4 c = IN.corner[k / 2];
+    vec4 c = vf_corner[k / 2];
     return (k % 2) == 0 ? c.xy : c.zw;
 }
 
@@ -31,13 +29,13 @@ float cross2(vec2 a, vec2 b) {
 
 void main() {
     // The ray of the fragment, from its point on the quad, which is in front of the slab, in the frame of the slab
-    vec3 ro    = IN.view_pos;
+    vec3 ro    = vf_view_pos;
     vec3 rd    = ray_direction(ro);
-    mat3 basis = mat3(IN.tangent, cross(IN.normal, IN.tangent), IN.normal);
-    vec3 lo    = (ro - IN.center) * basis;      // transpose(basis) * v: view -> local
+    mat3 basis = mat3(vf_tangent, cross(vf_normal, vf_tangent), vf_normal);
+    vec3 lo    = (ro - vf_center) * basis;      // transpose(basis) * v: view -> local
     vec3 ld    = rd * basis;
 
-    int   n = int(IN.count);
+    int   n = int(vf_count);
     float r = u_radius;
     float h = clamp(u_plate, 0.0, r);
 
@@ -84,7 +82,7 @@ void main() {
         discard;
     }
 
-    vec3 view_coord = IN.center + basis * (lo + ld * t_hit);
+    vec3 view_coord = vf_center + basis * (lo + ld * t_hit);
     write_depth(view_coord);
-    write_fragment(view_coord, IN.view_vel, normalize(basis * n_hit), IN.color, IN.pick, IN.flags);
+    write_fragment(view_coord, vf_view_vel, normalize(basis * n_hit), vf_color, vf_pick, vf_flags);
 }

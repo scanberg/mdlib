@@ -28,20 +28,18 @@
 
 #define DASH_FILL 0.5   // Of each dash and its gap, the dash (as circle.vert)
 
-in VS_FS {
-    flat vec3  center;
-    flat vec3  normal;
-    flat vec3  tangent;
-    flat vec2  radii;
-    flat vec4  angle[2];
-    flat uvec4 color[2];
-    flat uint  count;
-    flat uint  dashes;
-    flat uint  pick;
-    flat uint  flags;
-    flat vec3  view_vel;
-    smooth vec3 view_pos;
-} IN;
+flat   in vec3  vf_center;
+flat   in vec3  vf_normal;
+flat   in vec3  vf_tangent;
+flat   in vec2  vf_radii;
+flat   in vec4  vf_angle[2];
+flat   in uvec4 vf_color[2];
+flat   in uint  vf_count;
+flat   in uint  vf_dashes;
+flat   in uint  vf_pick;
+flat   in uint  vf_flags;
+flat   in vec3  vf_view_vel;
+smooth in vec3  vf_view_pos;
 
 // Ray (ro, rd) against the torus about the z axis of major radius tor.x and tube radius tor.y. rd is unit length.
 // Writes the t where the ray crosses the surface to t in increasing order (1e20 past them) and returns how many there
@@ -137,11 +135,11 @@ vec3 torNormal(in vec3 pos, in vec2 tor) {
 }
 
 float point_angle(int k) {
-    return IN.angle[k / 4][k % 4];
+    return vf_angle[k / 4][k % 4];
 }
 
 vec4 point_color(int k) {
-    return unpackUnorm4x8(IN.color[k / 4][k % 4]);
+    return unpackUnorm4x8(vf_color[k / 4][k % 4]);
 }
 
 // The angle about the normal of a point of the frame of the torus, in [0, 2 pi), increasing from 0 at the first point
@@ -244,18 +242,18 @@ bool dashed_tube_hit(vec3 lo, vec3 ld, vec2 tor, float t_in, float t_out, float 
 
 void main() {
     // The ray of the fragment, from its point on the quad, which is in front of the ring
-    vec3 ro = IN.view_pos;
+    vec3 ro = vf_view_pos;
     vec3 rd = ray_direction(ro);
 
     // Frame of the torus (local -> view), scaled by 1 / R: the torus is (1, r / R)
-    vec3  nrm   = IN.normal;
-    vec3  tng   = IN.tangent;
+    vec3  nrm   = vf_normal;
+    vec3  tng   = vf_tangent;
     mat3  basis = mat3(tng, cross(nrm, tng), nrm);
-    float R     = IN.radii.x;
+    float R     = vf_radii.x;
     float inv_R = 1.0 / R;
-    vec2  tor   = vec2(1.0, IN.radii.y * inv_R);
+    vec2  tor   = vec2(1.0, vf_radii.y * inv_R);
 
-    vec3 lo = (ro - IN.center) * basis * inv_R;    // transpose(basis) * v: view -> local
+    vec3 lo = (ro - vf_center) * basis * inv_R;    // transpose(basis) * v: view -> local
     vec3 ld = rd * basis;                               // Still unit length
 
     // Re-origin on a sphere about the torus, a tube radius clear of it, so the quartic sees |lo| ~ 1 and k0 away from 0
@@ -274,12 +272,12 @@ void main() {
 
     float roots[4];
     int   count = torRoots(lo, ld, tor, roots);
-    int   n     = int(IN.count);
+    int   n     = int(vf_count);
 
     float t = -1.0;
     bool  side = true;
     vec3  end_normal = vec3(0.0);
-    if (IN.dashes == 0u) {
+    if (vf_dashes == 0u) {
         // Solid: the nearest crossing ahead
         for (int i = 0; i < 4; ++i) {
             if (i < count && roots[i] > 0.0) {
@@ -289,7 +287,7 @@ void main() {
         }
     } else {
         // Dashed: through the tube where the ray is within it, the near side of the circle and then the far side
-        float m = float(IN.dashes);
+        float m = float(vf_dashes);
         for (int i = 0; i < 4; i += 2) {
             if (i + 1 >= count) break;
             if (dashed_tube_hit(lo, ld, tor, roots[i], roots[i + 1], m, n, t, end_normal, side)) break;
@@ -315,7 +313,7 @@ void main() {
         lp          = lo + ld * t;
         view_normal = basis * end_normal;
     }
-    vec3 view_coord = IN.center + basis * (lp * R);
+    vec3 view_coord = vf_center + basis * (lp * R);
 
     // Between points k and k + 1 in angle, at seg_t from k. The angles increase from 0 at the first point.
     int   k;
@@ -324,5 +322,5 @@ void main() {
     vec4 color = color_between(point_color(k), point_color(k + 1 < n ? k + 1 : 0), seg_t);
 
     write_depth(view_coord);
-    write_fragment(view_coord, IN.view_vel, view_normal, color, IN.pick, IN.flags);
+    write_fragment(view_coord, vf_view_vel, view_normal, color, vf_pick, vf_flags);
 }

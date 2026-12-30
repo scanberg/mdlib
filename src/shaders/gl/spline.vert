@@ -45,22 +45,20 @@
 #define TUBE_RADIUS_MAX 8.0
 #define RADIUS_T_SCALE 8.0
 
-uniform uvec2 u_run;                            // Of the control points: the first and how many
-uniform uvec4 u_mesh;                           // (S: segments per residue, P: profile vertex count, O: cap outline vertex count, K: ribbon face subdivisions or D: dome rings of a tube cap)
-uniform uvec2 u_rings;                          // (R: rings per control point in the ring buffer, stride = R / S)
+uniform uvec2 u_run;   // Of the control points: the first and how many
+uniform uvec4 u_mesh;  // (S: segments per residue, P: profile vertex count, O: cap outline vertex count, K: ribbon face subdivisions or D: dome rings of a tube cap)
+uniform uvec2 u_rings; // (R: rings per control point in the ring buffer, stride = R / S)
 
-uniform usamplerBuffer u_spline_rings;          // Ring records (spline_subdivide.vert), 3 x uvec4, R per control point
-uniform usamplerBuffer u_spline_points;         // Oriented control points, 3 x uvec4 (spline_orient.vert)
-uniform usamplerBuffer u_spline_neighbors;      // uvec4(prev, next, prev2, next2) per control point, clamped to the chain
+uniform UBUFFER u_spline_rings;     // Ring records (spline_subdivide.vert), 3 x uvec4, R per control point
+uniform UBUFFER u_spline_points;    // Oriented control points, 3 x uvec4 (spline_orient.vert)
+uniform UBUFFER u_spline_neighbors; // uvec4(prev, next, prev2, next2) per control point, clamped to the chain
 
-out VS_FS {
-    smooth vec3 view_coord;
-    smooth vec3 view_vel;
-    smooth vec4 color;
-    smooth vec3 view_normal;
-    flat   uint pick;
-    flat   uint flags;
-} OUT;
+smooth out vec3 vf_view_coord;
+smooth out vec3 vf_view_vel;
+smooth out vec4 vf_color;
+smooth out vec3 vf_view_normal;
+flat   out uint vf_pick;
+flat   out uint vf_flags;
 
 float unpack_unorm8 (uint v) { return float(v & 0xFFu) * (1.0 / 255.0); }
 float unpack_snorm8 (uint v) { return clamp(float(int(v << 24u) >> 24) * (1.0 / 127.0), -1.0, 1.0); }
@@ -82,9 +80,9 @@ struct Ring {
 
 Ring load_ring(uint idx) {
     int base = int(idx) * 3;
-    uvec4 w0 = texelFetch(u_spline_rings, base + 0);
-    uvec4 w1 = texelFetch(u_spline_rings, base + 1);
-    uvec4 w2 = texelFetch(u_spline_rings, base + 2);
+    uvec4 w0 = FETCH(u_spline_rings, base + 0);
+    uvec4 w1 = FETCH(u_spline_rings, base + 1);
+    uvec4 w2 = FETCH(u_spline_rings, base + 2);
 
     Ring r;
     r.position = uintBitsToFloat(w0.xyz);
@@ -101,12 +99,12 @@ Ring load_ring(uint idx) {
 }
 
 uint load_flags(uint c) {
-    return (texelFetch(u_spline_points, int(c) * 3 + 2).x >> 24u) & 0xFFu;
+    return (FETCH(u_spline_points, int(c) * 3 + 2).x >> 24u) & 0xFFu;
 }
 
 // Whether the point of control point c is shown
 bool cp_shown(uint c, out vec4 color, out uint flags) {
-    return point_shown(texelFetch(u_spline_points, int(c) * 3).w, color, flags);
+    return point_shown(FETCH(u_spline_points, int(c) * 3).w, color, flags);
 }
 
 bool cp_shown(uint c) {
@@ -216,7 +214,7 @@ void main() {
     uint c    = u_run.x + uint(gl_InstanceID) - copy * u_run.y;
     instance_load(copy);
 
-    uvec4 nb = texelFetch(u_spline_neighbors, int(c));
+    uvec4 nb = FETCH(u_spline_neighbors, int(c));
     bool chain_beg = nb.x == c;
     bool chain_end = nb.y == c;
     vec4 color;
@@ -319,13 +317,13 @@ void main() {
 #endif
     }
 
-    OUT.view_coord  = view_point(position);
-    OUT.view_vel    = view_velocity(position, r.velocity);
-    OUT.color       = color;
+    vf_view_coord  = view_point(position);
+    vf_view_vel    = view_velocity(position, r.velocity);
+    vf_color       = color;
     // A rigid transform: its inverse transpose is itself
-    OUT.view_normal = mat3(u_world_to_view_normal) * instance_vector(normal);
+    vf_view_normal = mat3(u_world_to_view_normal) * instance_vector(normal);
     // The instance is the part of the spline that belongs to one control point: it picks as that, or as the point it follows
-    OUT.pick        = u_pick_prims != NONE ? u_pick_prims + c : point_pick(texelFetch(u_spline_points, int(c) * 3).w);
-    OUT.flags       = flags;
-    gl_Position     = clip_position(u_view_to_clip * vec4(OUT.view_coord, 1.0));
+    vf_pick        = u_pick_prims != NONE ? u_pick_prims + c : point_pick(FETCH(u_spline_points, int(c) * 3).w);
+    vf_flags       = flags;
+    gl_Position    = clip_position(u_view_to_clip * vec4(vf_view_coord, 1.0));
 }

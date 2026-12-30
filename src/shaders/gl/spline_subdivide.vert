@@ -25,13 +25,13 @@
 #define TUBE_RADIUS_MAX 8.0     // And md_gl.c, spline_extract.vert
 #define RADIUS_T_SCALE 8.0
 
-uniform usamplerBuffer u_points;        // RGBA32UI, 3 per control point, oriented (spline_orient.vert)
-uniform usamplerBuffer u_neighbors;     // RGBA32UI, (prev, next, prev2, next2), clamped to the chain
-uniform int u_segments;
+uniform UBUFFER u_points;    // RGBA32UI, 3 per control point, oriented (spline_orient.vert)
+uniform UBUFFER u_neighbors; // RGBA32UI, (prev, next, prev2, next2), clamped to the chain
+uniform int     u_segments;
 
-out uvec4 out_ring_0;
-out uvec4 out_ring_1;
-out uvec4 out_ring_2;
+flat   out uvec4 out_ring_0;
+flat   out uvec4 out_ring_1;
+flat   out uvec4 out_ring_2;
 
 uint pack_unorm8 (float v) { return uint(round(clamp(v, 0.0, 1.0) * 255.0)); }
 uint pack_snorm8 (float v) { return uint(int(round(clamp(v, -1.0, 1.0) * 127.0))) & 0xFFu; }
@@ -54,9 +54,9 @@ struct ControlPoint {
 
 ControlPoint load_cp(uint idx) {
     int base = int(idx) * 3;
-    uvec4 w0 = texelFetch(u_points, base + 0);
-    uvec4 w1 = texelFetch(u_points, base + 1);
-    uvec4 w2 = texelFetch(u_points, base + 2);
+    uvec4 w0 = FETCH(u_points, base + 0);
+    uvec4 w1 = FETCH(u_points, base + 1);
+    uvec4 w2 = FETCH(u_points, base + 2);
 
     ControlPoint cp;
     cp.position = uintBitsToFloat(w0.xyz);
@@ -109,7 +109,7 @@ vec3 any_perpendicular(vec3 v) {
 
 void main() {
     uint c = uint(gl_InstanceID);
-    uvec4 nb = texelFetch(u_neighbors, int(c));
+    uvec4 nb = FETCH(u_neighbors, int(c));
 
     // Segment (cp.y, cp.z) with its clamped neighbours cp.x and cp.w
     uvec4 cp;

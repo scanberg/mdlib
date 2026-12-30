@@ -33,17 +33,17 @@
 #define FLAG_THROUGH    64u
 #define FLAG_FIXED_SIDE 128u
 
-uniform usamplerBuffer u_points;        // RGBA32UI, 3 per control point (spline_extract.vert)
-uniform usamplerBuffer u_points_prev;   // As oriented by the previous computation
-uniform usamplerBuffer u_neighbors;     // RGBA32UI, (prev, next, prev2, next2), clamped to the chain
-uniform bool  u_has_history;            // u_points_prev holds valid data
-uniform float u_flip_threshold;         // -sin(hysteresis angle)
+uniform UBUFFER u_points;         // RGBA32UI, 3 per control point (spline_extract.vert)
+uniform UBUFFER u_points_prev;    // As oriented by the previous computation
+uniform UBUFFER u_neighbors;      // RGBA32UI, (prev, next, prev2, next2), clamped to the chain
+uniform bool    u_has_history;    // u_points_prev holds valid data
+uniform float   u_flip_threshold; // -sin(hysteresis angle)
 
-out uvec4 out_0;    // position, point
-out uvec4 out_1;    // velocity, radius
-out uvec4 out_2;    // profile | flags << 24, support and tangent as snorm16
+flat   out uvec4 out_0; // position, point
+flat   out uvec4 out_1; // velocity, radius
+flat   out uvec4 out_2; // profile | flags << 24, support and tangent as snorm16
 
-#ifndef GL_ARB_shading_language_packing
+#if !defined(GL_ARB_shading_language_packing) && !defined(GL_ES)
 uint packSnorm2x16(in vec2 v) {
     ivec2 iv = ivec2(round(clamp(v, -1.0f, 1.0f) * 32767.0f));
     return uint(iv.y << 16) | uint(iv.x & 0xFFFF);
@@ -55,13 +55,13 @@ vec2 unpackSnorm2x16(uint p) {
 }
 #endif
 
-vec3 load_position(uint c) { return uintBitsToFloat(texelFetch(u_points, int(c) * 3 + 0).xyz); }
-vec3 load_velocity(uint c) { return uintBitsToFloat(texelFetch(u_points, int(c) * 3 + 1).xyz); }
-uint load_flags   (uint c) { return texelFetch(u_points, int(c) * 3 + 2).x >> 24u; }
+vec3 load_position(uint c) { return uintBitsToFloat(FETCH(u_points, int(c) * 3 + 0).xyz); }
+vec3 load_velocity(uint c) { return uintBitsToFloat(FETCH(u_points, int(c) * 3 + 1).xyz); }
+uint load_flags   (uint c) { return FETCH(u_points, int(c) * 3 + 2).x >> 24u; }
 
 // The direction the extraction gives it, unit length: O - C of a residue
 vec3 load_direction(uint c) {
-    uvec4 w = texelFetch(u_points, int(c) * 3 + 2);
+    uvec4 w = FETCH(u_points, int(c) * 3 + 2);
     return vec3(unpackSnorm2x16(w.y), unpackSnorm2x16(w.z).x);
 }
 
@@ -71,7 +71,7 @@ vec3 any_perpendicular(vec3 t) {
 }
 
 void frame_at(uint j, out vec3 tangent, out vec3 support) {
-    uvec4 nb = texelFetch(u_neighbors, int(j));
+    uvec4 nb = FETCH(u_neighbors, int(j));
 
     // Ends of a chain borrow the curvature of their neighbour
     uint a = nb.x, b = j, c = nb.y;
@@ -128,15 +128,15 @@ void frame_at(uint j, out vec3 tangent, out vec3 support) {
 
 void main() {
     uint  c  = uint(gl_VertexID);
-    uvec4 w0 = texelFetch(u_points, int(c) * 3 + 0);
-    uvec4 w1 = texelFetch(u_points, int(c) * 3 + 1);
-    uvec4 w2 = texelFetch(u_points, int(c) * 3 + 2);
+    uvec4 w0 = FETCH(u_points, int(c) * 3 + 0);
+    uvec4 w1 = FETCH(u_points, int(c) * 3 + 1);
+    uvec4 w2 = FETCH(u_points, int(c) * 3 + 2);
     vec3  x  = uintBitsToFloat(w0.xyz);
     vec3  v  = uintBitsToFloat(w1.xyz);
     vec3  position = x;
     vec3  velocity = v;
 
-    uvec4 nb = texelFetch(u_neighbors, int(c));
+    uvec4 nb = FETCH(u_neighbors, int(c));
 
     vec3 tangent, support;
     frame_at(c, tangent, support);
@@ -165,7 +165,7 @@ void main() {
 
         bool flip = d < 0.0;
         if (u_has_history) {
-            bool prev_flip = ((texelFetch(u_points_prev, int(c) * 3 + 2).x >> 24u) & FLAG_FLIP_NEXT) != 0u;
+            bool prev_flip = ((FETCH(u_points_prev, int(c) * 3 + 2).x >> 24u) & FLAG_FLIP_NEXT) != 0u;
             float sigma = prev_flip ? -1.0 : 1.0;
             flip = (sigma * d < u_flip_threshold) ? !prev_flip : prev_flip;
         }

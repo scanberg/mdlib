@@ -58,28 +58,26 @@
 #define PARTNER_OFFSET  1.9     // * envelope, axis to axis
 #define PARTNER_GAP     0.08    // * length of the stick, added to the inset of either end
 
-uniform usamplerBuffer u_index;         // RG32UI, HAS_INDEX: the points of each. Consecutive ones without
-uniform usamplerBuffer u_stick_style;   // R32UI, HAS_STYLE: its style | the index of its refs << 4
-uniform usamplerBuffer u_stick_ref;     // RGBA32UI, by that index, or without styles by that of the stick
+uniform UBUFFER u_index;       // RG32UI, HAS_INDEX: the points of each. Consecutive ones without
+uniform UBUFFER u_stick_style; // R32UI, HAS_STYLE: its style | the index of its refs << 4
+uniform UBUFFER u_stick_ref;   // RGBA32UI, by that index, or without styles by that of the stick
 
-out VS_FS {
-    flat vec3  pa;
-    flat vec3  pb;
-    flat float radius;                  // Of the capsule, or of the joints
-    flat int   shape;
-    flat vec4  color[2];
-    flat vec3  view_vel[2];
-    flat uint  flags[2];                // Of the points, a half each
-    flat uint  pick_point[2];
-    flat uint  pick;                    // NONE for as its points
-    flat vec3  side;                    // DOUBLE, TRIPLE: unit, perpendicular to the axis, in the plane of the stick
-    flat vec2  sub;                     // DOUBLE, TRIPLE: (offset, radius) of the thinner sticks. CONE: the radius at either end.
-                                        // Else the part of the stick drawn, in [0, 1]
-    flat uint  dash_count;              // 0 for none
-    flat vec4  dash;                    // Of the dashes: radius, the fraction of the period they cover, and where they
-                                        // start and end, as the fractions of the length of the line before and after
-    smooth vec3 view_pos;               // On the quad, the ray of the fragment starts here
-} OUT;
+flat   out vec3  vf_pa;
+flat   out vec3  vf_pb;
+flat   out float vf_radius;        // Of the capsule, or of the joints
+flat   out int   vf_shape;
+flat   out vec4  vf_color[2];
+flat   out vec3  vf_view_vel[2];
+flat   out uint  vf_flags[2];      // Of the points, a half each
+flat   out uint  vf_pick_point[2];
+flat   out uint  vf_pick;          // NONE for as its points
+flat   out vec3  vf_side;          // DOUBLE, TRIPLE: unit, perpendicular to the axis, in the plane of the stick
+flat   out vec2  vf_sub;           // DOUBLE, TRIPLE: (offset, radius) of the thinner sticks. CONE: the radius at either end.
+                                   // Else the part of the stick drawn, in [0, 1]
+flat   out uint  vf_dash_count;    // 0 for none
+flat   out vec4  vf_dash;          // Of the dashes: radius, the fraction of the period they cover, and where they
+                                   // start and end, as the fractions of the length of the line before and after
+smooth out vec3  vf_view_pos;      // On the quad, the ray of the fragment starts here
 
 // Unit direction perpendicular to the axis ax and to the view of the stick (pa, pb)
 vec3 view_side(vec3 ax, vec3 pa, vec3 pb) {
@@ -210,8 +208,8 @@ void set_dashes(float len, float rd, float dash, float gap, float ia, float ib) 
         bool left_out = span <= 0.0 || (ia + ib > 0.0 && span <= 0.5 * dash);
         n = left_out ? 0u : uint(clamp(floor((span + gap) / (dash + gap) + 0.5), 2.0, 4096.0));
     }
-    OUT.dash_count = n;
-    OUT.dash = vec4(rd, fill, ia / len, ib / len);
+    vf_dash_count = n;
+    vf_dash = vec4(rd, fill, ia / len, ib / len);
 }
 
 void main() {
@@ -221,12 +219,12 @@ void main() {
         return;
     }
 
-    uint  word  = (u_has & HAS_STYLE) != 0u ? texelFetch(u_stick_style, int(prim)).x : 0u;
+    uint  word  = (u_has & HAS_STYLE) != 0u ? FETCH(u_stick_style, int(prim)).x : 0u;
     uint  entry = (u_has & HAS_STYLE) != 0u ? word >> 4u : prim;
     vec4  style = u_style[word & 15u];
     int   shape = int(style.w);
     float r     = u_radius * style.x;
-    uvec2 pair  = (u_has & HAS_INDEX) != 0u ? texelFetch(u_index, int(prim)).xy : uvec2(2u * prim, 2u * prim + 1u);
+    uvec2 pair  = (u_has & HAS_INDEX) != 0u ? FETCH(u_index, int(prim)).xy : uvec2(2u * prim, 2u * prim + 1u);
 
     vec2  cone  = vec2(r);
     if (shape == SHAPE_CONE) {
@@ -247,7 +245,7 @@ void main() {
     vec3 vb = point_velocity(pair.y);
     uvec4 ref = uvec4(NONE);
     if (SHAPE_DOUBLE <= shape && shape <= SHAPE_GAP) {
-        ref = texelFetch(u_stick_ref, int(entry));
+        ref = FETCH(u_stick_ref, int(entry));
     }
     if (shape == SHAPE_GAP) {
         xa = (5.0 * xa + point_xyz(ref.x)) * (1.0 / 6.0);
@@ -268,19 +266,19 @@ void main() {
 
     // What it picks as: a partner as its stick and a gap as what it is of, which their refs name
     uint id = (shape == SHAPE_PARTNER || shape == SHAPE_GAP) ? ref.z : prim;
-    OUT.pick          = prim_pick(id);
-    OUT.pick_point[0] = point_pick(pair.x);
-    OUT.pick_point[1] = point_pick(pair.y);
-    OUT.color[0]      = color_a;
-    OUT.color[1]      = color_b;
-    OUT.flags[0]      = flags_a;
-    OUT.flags[1]      = flags_b;
-    OUT.view_vel[0]   = view_velocity(xa, va);
-    OUT.view_vel[1]   = view_velocity(xb, vb);
-    OUT.side          = vec3(0.0);
-    OUT.sub           = vec2(0.0, 1.0);
-    OUT.dash_count    = 0u;
-    OUT.dash          = vec4(0.0);
+    vf_pick          = prim_pick(id);
+    vf_pick_point[0] = point_pick(pair.x);
+    vf_pick_point[1] = point_pick(pair.y);
+    vf_color[0]      = color_a;
+    vf_color[1]      = color_b;
+    vf_flags[0]      = flags_a;
+    vf_flags[1]      = flags_b;
+    vf_view_vel[0]   = view_velocity(xa, va);
+    vf_view_vel[1]   = view_velocity(xb, vb);
+    vf_side          = vec3(0.0);
+    vf_sub           = vec2(0.0, 1.0);
+    vf_dash_count    = 0u;
+    vf_dash          = vec4(0.0);
 
     float dash  = style.y * u_radius;
     float gap   = style.z * u_radius;
@@ -293,7 +291,7 @@ void main() {
         }
     } else if (shape == SHAPE_CYLINDER) {
         set_dashes(len, r, dash, gap, dash_inset(pair.x, r), dash_inset(pair.y, r));
-        if (OUT.dash_count == 0u) {
+        if (vf_dash_count == 0u) {
             // Within the spheres at its points
             cull();
             return;
@@ -301,8 +299,8 @@ void main() {
     } else if (shape == SHAPE_DOUBLE || shape == SHAPE_TRIPLE) {
         float envelope = u_spread * r;
         float rs = (shape == SHAPE_DOUBLE ? DOUBLE_RADIUS : TRIPLE_RADIUS) * envelope;
-        OUT.side = bond_side(d / len, pa, pb, ref);
-        OUT.sub  = vec2(envelope - rs, rs);
+        vf_side = bond_side(d / len, pa, pb, ref);
+        vf_sub  = vec2(envelope - rs, rs);
         r = max(envelope, joint);
     } else if (shape == SHAPE_PARTNER) {
         // On the side of its surroundings, in their plane
@@ -323,7 +321,7 @@ void main() {
         float k  = min(1.0, 0.8 * len / (ia + ib));
         ia *= k;
         ib *= k;
-        OUT.sub = vec2(ia / len, 1.0 - ib / len);
+        vf_sub = vec2(ia / len, 1.0 - ib / len);
         // From here on the primitive is the partner
         pa = pa + side * offset + ax * ia;
         pb = pb + side * offset - ax * ib;
@@ -331,14 +329,14 @@ void main() {
         d2 = dot(d, d);
         set_dashes(sqrt(d2), r, dash, gap, 0.0, 0.0);
     } else if (shape == SHAPE_CONE) {
-        OUT.sub = cone;
+        vf_sub = cone;
     } else {
         set_dashes(len, r, dash, gap, 0.0, 0.0);
     }
-    OUT.pa     = pa;
-    OUT.pb     = pb;
-    OUT.radius = joint;
-    OUT.shape  = shape;
+    vf_pa     = pa;
+    vf_pb     = pb;
+    vf_radius = joint;
+    vf_shape  = shape;
 
     // THE QUAD. re are the radii of the spheres at the ends, whose hull holds what is drawn: those of the capsule, or of a cone
     vec2 re = shape == SHAPE_CONE ? cone : vec2(r);
@@ -489,6 +487,6 @@ void main() {
 
 #endif
 
-    OUT.view_pos = unproject(s * g + t * gp, z_quad);
-    emit_corner(OUT.view_pos);
+    vf_view_pos = unproject(s * g + t * gp, z_quad);
+    emit_corner(vf_view_pos);
 }

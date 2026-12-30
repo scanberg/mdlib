@@ -1,33 +1,33 @@
 // POINTS. What a batch is drawn over, read by index.
 
-uniform samplerBuffer  u_point_xyz;         // RGB32F
-uniform samplerBuffer  u_point_velocity;    // RGB32F, HAS_VELOCITY
-uniform samplerBuffer  u_point_radius;      // R32F,   HAS_RADIUS
-uniform samplerBuffer  u_point_color;       // RGBA8,  HAS_COLOR
-uniform usamplerBuffer u_point_flags;       // R8UI,   HAS_FLAGS
-uniform usamplerBuffer u_point_visible;     // R32UI,  HAS_VISIBLE: a bit per point, those of a subset
-uniform usamplerBuffer u_point_pick;        // R32UI,  HAS_PICK
-uniform usamplerBuffer u_point_source;      // R32UI,  HAS_SOURCE: the point it has its color, flags and place in the subset from
+uniform BUFFER  u_point_xyz;      // RGB32F
+uniform BUFFER  u_point_velocity; // RGB32F, HAS_VELOCITY
+uniform BUFFER  u_point_radius;   // R32F,   HAS_RADIUS
+uniform BUFFER  u_point_color;    // RGBA8,  HAS_COLOR
+uniform UBUFFER u_point_flags;    // R8UI,   HAS_FLAGS
+uniform UBUFFER u_point_visible;  // R32UI,  HAS_VISIBLE: a bit per point, those of a subset
+uniform UBUFFER u_point_pick;     // R32UI,  HAS_PICK
+uniform UBUFFER u_point_source;   // R32UI,  HAS_SOURCE: the point it has its color, flags and place in the subset from
 
-vec3  point_xyz     (uint i) { return texelFetch(u_point_xyz, int(i)).xyz; }
-vec3  point_velocity(uint i) { return (u_has & HAS_VELOCITY) != 0u ? texelFetch(u_point_velocity, int(i)).xyz : vec3(0.0); }
-float point_radius  (uint i) { return (u_has & HAS_RADIUS)   != 0u ? texelFetch(u_point_radius, int(i)).x : 1.0; }
-vec4  point_color   (uint i) { return (u_has & HAS_COLOR)    != 0u ? texelFetch(u_point_color, int(i)) : vec4(1.0); }
-uint  point_flags   (uint i) { return (u_has & HAS_FLAGS)    != 0u ? texelFetch(u_point_flags, int(i)).x : 0u; }
+vec3  point_xyz     (uint i) { return FETCH(u_point_xyz, int(i)).xyz; }
+vec3  point_velocity(uint i) { return (u_has & HAS_VELOCITY) != 0u ? FETCH(u_point_velocity, int(i)).xyz : vec3(0.0); }
+float point_radius  (uint i) { return (u_has & HAS_RADIUS)   != 0u ? FETCH(u_point_radius, int(i)).x : 1.0; }
+vec4  point_color   (uint i) { return (u_has & HAS_COLOR)    != 0u ? FETCH(u_point_color, int(i)) : vec4(1.0); }
+uint  point_flags   (uint i) { return (u_has & HAS_FLAGS)    != 0u ? FETCH(u_point_flags, int(i)).x : 0u; }
 
 // What point i picks as, and a primitive as itself
 uint point_pick(uint i) {
-    uint pick = (u_has & HAS_PICK) != 0u ? texelFetch(u_point_pick, int(i)).x : i;
+    uint pick = (u_has & HAS_PICK) != 0u ? FETCH(u_point_pick, int(i)).x : i;
     return pick == NONE || u_pick_points == NONE ? NONE : u_pick_points + pick;
 }
 uint prim_pick(uint id) { return u_pick_prims == NONE ? NONE : u_pick_prims + id; }
 
 // Whether point i is shown: of the subset, not transparent and, in the marks, marked. A primitive is shown when all its points are.
 bool point_shown(uint i, out vec4 color, out uint flags) {
-    if ((u_has & HAS_SOURCE) != 0u) i = texelFetch(u_point_source, int(i)).x;
+    if ((u_has & HAS_SOURCE) != 0u) i = FETCH(u_point_source, int(i)).x;
     flags = point_flags(i);
     color = point_color(i);
-    if ((u_has & HAS_VISIBLE) != 0u && ((texelFetch(u_point_visible, int(i >> 5u)).x >> (i & 31u)) & 1u) == 0u) return false;
+    if ((u_has & HAS_VISIBLE) != 0u && ((FETCH(u_point_visible, int(i >> 5u)).x >> (i & 31u)) & 1u) == 0u) return false;
 #if MARKS
     if ((flags & (FLAG_SELECTED | FLAG_HIGHLIGHTED)) == 0u) return false;
 #endif
@@ -39,14 +39,14 @@ bool point_shown(uint i, out vec4 color, out uint flags) {
 // motion of the point (v, in the frame of the points) carried by the transform of the previous frame, and the motion of the
 // copy itself, which is 0 when the transform did not change.
 
-uniform samplerBuffer u_instances;          // RGBA32F, 6 per copy: the rows of its transform and of the previous one
-uniform int           u_instance_base;
+uniform BUFFER u_instances;     // RGBA32F, 6 per copy: the rows of its transform and of the previous one
+uniform int    u_instance_base;
 
 vec4 instance_row[6];
 
 void instance_load(uint i) {
     int base = (u_instance_base + int(i)) * 6;
-    for (int k = 0; k < 6; ++k) instance_row[k] = texelFetch(u_instances, base + k);
+    for (int k = 0; k < 6; ++k) instance_row[k] = FETCH(u_instances, base + k);
 }
 
 vec3 instance_point(vec3 p) {
@@ -74,14 +74,14 @@ vec3 view_velocity(vec3 p, vec3 v) { return mat3(u_world_to_view) * instance_vel
 
 #define BLOCK 128u
 
-uniform usamplerBuffer u_blocks;            // R32UI
+uniform UBUFFER u_blocks; // R32UI
 
 // The primitive of the vertex, NONE past the count, with its copy loaded
 uint quad_primitive() {
     uint i = uint(gl_InstanceID) / u_block_count;
     uint b = uint(gl_InstanceID) - i * u_block_count;
     instance_load(i);
-    if (u_block_list >= 0) b = texelFetch(u_blocks, u_block_list + int(b)).x;
+    if (u_block_list >= 0) b = FETCH(u_blocks, u_block_list + int(b)).x;
     uint p = b * BLOCK + (uint(gl_VertexID) >> 2u);
     return p < u_prim_count ? u_first + p : NONE;
 }

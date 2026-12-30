@@ -291,13 +291,13 @@ static const struct {
     size_t      size;               // Of a vertex, 0: not captured
     const char* varyings[MD_GL_PROGRAM_MAX_VARYINGS];
 } capture_layout[] = {
-    [MD_GL_SPHERES]   = {sizeof(capture_sphere_t), {"gl_Position", "VS_FS.view_sphere", "VS_FS.color"}},
-    [MD_GL_STICKS]    = {sizeof(capture_stick_t),  {"gl_Position", "VS_FS.pa", "VS_FS.pb", "VS_FS.radius", "VS_FS.shape", "VS_FS.side", "VS_FS.sub", "VS_FS.dash_count", "VS_FS.dash", "VS_FS.color"}},
-    [MD_GL_CIRCLES]   = {sizeof(capture_circle_t), {"gl_Position", "VS_FS.center", "VS_FS.normal", "VS_FS.tangent", "VS_FS.radii", "VS_FS.count", "VS_FS.dashes", "VS_FS.color"}},
-    [MD_GL_SLABS]     = {sizeof(capture_slab_t),   {"gl_Position", "VS_FS.center", "VS_FS.normal", "VS_FS.tangent", "VS_FS.corner", "VS_FS.count", "VS_FS.color"}},
-    [MD_GL_SPLINES]   = {sizeof(capture_vertex_t), {"gl_Position", "VS_FS.view_coord", "VS_FS.color"}},
+    [MD_GL_SPHERES]   = {sizeof(capture_sphere_t), {"gl_Position", "vf_view_sphere", "vf_color"}},
+    [MD_GL_STICKS]    = {sizeof(capture_stick_t),  {"gl_Position", "vf_pa", "vf_pb", "vf_radius", "vf_shape", "vf_side", "vf_sub", "vf_dash_count", "vf_dash", "vf_color"}},
+    [MD_GL_CIRCLES]   = {sizeof(capture_circle_t), {"gl_Position", "vf_center", "vf_normal", "vf_tangent", "vf_radii", "vf_count", "vf_dashes", "vf_color"}},
+    [MD_GL_SLABS]     = {sizeof(capture_slab_t),   {"gl_Position", "vf_center", "vf_normal", "vf_tangent", "vf_corner", "vf_count", "vf_color"}},
+    [MD_GL_SPLINES]   = {sizeof(capture_vertex_t), {"gl_Position", "vf_view_coord", "vf_color"}},
     [MD_GL_LINES]     = {0},
-    [MD_GL_TRIANGLES] = {sizeof(capture_vertex_t), {"gl_Position", "VS_FS.view_coord", "VS_FS.color"}},
+    [MD_GL_TRIANGLES] = {sizeof(capture_vertex_t), {"gl_Position", "vf_view_coord", "vf_color"}},
 };
 
 #define CAPTURE_BYTES (64u << 20)   // Read back at a time, about
@@ -674,7 +674,7 @@ static bool program_create(program_t* program, uint32_t kind, bool ortho, bool m
     }
 
     char defines[256];
-    const int len = snprintf(defines, sizeof(defines), "#version 410 core\n#define ORTHO %d\n#define RAYCAST %d\n#define PROFILE %d\n#define MARKS %d\n#define CLIP_CONTROL %d\n"
+    const int len = snprintf(defines, sizeof(defines), "#define ORTHO %d\n#define RAYCAST %d\n#define PROFILE %d\n#define MARKS %d\n#define CLIP_CONTROL %d\n"
                              "#define FLAG_HIGHLIGHTED %du\n#define FLAG_SELECTED %du\n#define FLAG_DIMMED %du\n#define FLAG_GROUP_SHIFT %du\n",
                              (int)ortho, (int)raycast, spline ? (int)(kind - PROGRAM_SPLINE) : 0, (int)marks, (int)ctx.clip_control,
                              MD_GL_FLAG_HIGHLIGHTED, MD_GL_FLAG_SELECTED, MD_GL_FLAG_DIMMED, MD_GL_FLAG_GROUP_SHIFT);
@@ -728,10 +728,10 @@ static bool program_create(program_t* program, uint32_t kind, bool ortho, bool m
 static GLuint capture_program_create(const char* name, md_str_t src, const char* const varyings[], size_t varying_count) {
     md_gl_program_desc_t desc = {
         .name = name,
-        .vert = {MD_STR_LIT("#version 410 core\n#extension GL_ARB_shading_language_packing : enable\n"), src},
+        .vert = {src},
         // Shades nothing, but has to be there: without one, the GL of macOS refuses the draw (GL_INVALID_OPERATION) while an
         // integer color buffer is bound, as the picking of the G-buffer is, even though the rasterizer is off
-        .frag = {MD_STR_LIT("#version 410 core\nvoid main() {}\n")},
+        .frag = {MD_STR_LIT("void main() {}\n")},
     };
     for (size_t i = 0; i < varying_count; ++i) {
         desc.varyings[i] = varyings[i];

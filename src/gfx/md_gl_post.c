@@ -189,11 +189,10 @@ typedef struct {
 #define SAMPLERS(...) (const char* const[MAX_SAMPLERS]){__VA_ARGS__}
 
 static GLuint program_create(const char* name, md_str_t frag, const char* defines, const char* const samplers[MAX_SAMPLERS]) {
-    const md_str_t version = MD_STR_LIT("#version 410 core\n");
     const GLuint program = md_gl_program_create(&(md_gl_program_desc_t){
         .name = name,
-        .vert = {version, MD_GL_SRC(quad_vert)},
-        .frag = {version, md_str_from_cstr(defines), frag},
+        .vert = {MD_GL_SRC(quad_vert)},
+        .frag = {md_str_from_cstr(defines), frag},
     });
     if (program) {
         // The unit of a sampler is its place in the list, which is that of its texture in program_use
@@ -201,6 +200,8 @@ static GLuint program_create(const char* name, md_str_t frag, const char* define
         for (int i = 0; i < MAX_SAMPLERS && samplers[i]; ++i) {
             glUniform1i(glGetUniformLocation(program, samplers[i]), i);
         }
+        // All of the textures, but for the pass which reads a part of one
+        glUniform2f(glGetUniformLocation(program, "u_tc_scl"), 1.0f, 1.0f);
         glUseProgram(0);
     }
     return program;

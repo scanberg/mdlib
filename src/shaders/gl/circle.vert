@@ -26,20 +26,18 @@
 #define IDEAL_EDGE      1.39    // Å, of the ring the number of dashes is decided on
 #define MIN_DASH        1.0     // * the diameter of the tube, the shortest dash (otherwise one dash per edge)
 
-out VS_FS {
-    flat vec3  center;          // View space
-    flat vec3  normal;          // Unit, the points go counter clockwise about it
-    flat vec3  tangent;         // Unit, in the plane towards the first point: the x axis of the frame of the torus
-    flat vec2  radii;           // Major, tube
-    flat vec4  angle[2];        // Of point k (in angle[k / 4][k % 4]) about the normal from the tangent, increasing from 0
-    flat uvec4 color[2];        // RGBA8 of point k (in color[k / 4][k % 4])
-    flat uint  count;
-    flat uint  dashes;          // Over each edge, 0 for a solid circle
-    flat uint  pick;
-    flat uint  flags;
-    flat vec3  view_vel;
-    smooth vec3 view_pos;       // On the quad, the ray of the fragment starts here
-} OUT;
+flat   out vec3  vf_center;   // View space
+flat   out vec3  vf_normal;   // Unit, the points go counter clockwise about it
+flat   out vec3  vf_tangent;  // Unit, in the plane towards the first point: the x axis of the frame of the torus
+flat   out vec2  vf_radii;    // Major, tube
+flat   out vec4  vf_angle[2]; // Of point k (in angle[k / 4][k % 4]) about the normal from the tangent, increasing from 0
+flat   out uvec4 vf_color[2]; // RGBA8 of point k (in color[k / 4][k % 4])
+flat   out uint  vf_count;
+flat   out uint  vf_dashes;   // Over each edge, 0 for a solid circle
+flat   out uint  vf_pick;
+flat   out uint  vf_flags;
+flat   out vec3  vf_view_vel;
+smooth out vec3  vf_view_pos; // On the quad, the ray of the fragment starts here
 
 // From the center of a ring to the axis of its circle, of the apothem a
 float circle_radius(float a, float stick) {
@@ -90,23 +88,23 @@ void main() {
         dashes = dash >= MIN_DASH * 2.0 * r ? DASHED_PER_EDGE : 1u;
     }
 
-    OUT.angle = vec4[2](vec4(0.0), vec4(0.0));
-    OUT.color = uvec4[2](uvec4(0u), uvec4(0u));
+    vf_angle = vec4[2](vec4(0.0), vec4(0.0));
+    vf_color = uvec4[2](uvec4(0u), uvec4(0u));
     for (int k = 0; k < n; ++k) {
         vec3  q = poly.p[k] - c;
         float a = k > 0 ? atan(dot(q, bit), dot(q, tng)) : 0.0;
-        OUT.angle[k / 4][k % 4] = a < 0.0 ? a + 2.0 * PI : a;
-        OUT.color[k / 4][k % 4] = packUnorm4x8(poly.color[k]);
+        vf_angle[k / 4][k % 4] = a < 0.0 ? a + 2.0 * PI : a;
+        vf_color[k / 4][k % 4] = packUnorm4x8(poly.color[k]);
     }
-    OUT.center   = c;
-    OUT.normal   = nrm;
-    OUT.tangent  = tng;
-    OUT.radii    = vec2(R, r);
-    OUT.count    = uint(n);
-    OUT.dashes   = dashes;
-    OUT.pick     = prim_pick(poly.id);
-    OUT.flags    = poly.flags;
-    OUT.view_vel = poly.view_vel;
+    vf_center   = c;
+    vf_normal   = nrm;
+    vf_tangent  = tng;
+    vf_radii    = vec2(R, r);
+    vf_count    = uint(n);
+    vf_dashes   = dashes;
+    vf_pick     = prim_pick(poly.id);
+    vf_flags    = poly.flags;
+    vf_view_vel = poly.view_vel;
 
     // The box of the torus in view space: half extents R + r along the tangent and bitangent, r along the normal
     vec3 ext = abs(tng) * (R + r) + abs(bit) * (R + r) + abs(nrm) * r;
@@ -147,6 +145,6 @@ void main() {
 
     uint corner = uint(gl_VertexID) & 3u;
     vec2 at = vec2((corner & 1u) != 0u ? hi.x : lo.x, (corner & 2u) != 0u ? hi.y : lo.y);
-    OUT.view_pos = unproject(at, min(box_hi.z, -u_near));
-    emit_corner(OUT.view_pos);
+    vf_view_pos = unproject(at, min(box_hi.z, -u_near));
+    emit_corner(vf_view_pos);
 }

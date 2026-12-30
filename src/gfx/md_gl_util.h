@@ -18,8 +18,9 @@ extern "C" {
 #define MD_GL_PROGRAM_MAX_SRC      8
 #define MD_GL_PROGRAM_MAX_VARYINGS 12
 
-// Each stage is the strings of it one after another, up to the first empty one: a prelude, what is shared, its own. The
-// first begins with the version. An error names the string by its number.
+// Each stage is the strings of it one after another, up to the first empty one: its defines, what is shared, its own. In front of
+// them goes what is so for every shader, its version among it (prelude_gl41.glsl). An error names the string by its number, the
+// prelude is 0.
 typedef struct md_gl_program_desc_t {
     const char* name;                                   // For errors, and debuggers
     md_str_t    vert[MD_GL_PROGRAM_MAX_SRC];

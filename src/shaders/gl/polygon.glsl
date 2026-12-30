@@ -10,7 +10,7 @@
 
 #define MAX_CORNERS 7
 
-uniform usamplerBuffer u_polygons;  // RGBA32UI, two per polygon: id | dashed << 28 | count << 29, then its points
+uniform UBUFFER u_polygons; // RGBA32UI, two per polygon: id | dashed << 28 | count << 29, then its points
 
 struct Polygon {
     uint id;
@@ -26,11 +26,15 @@ struct Polygon {
 };
 
 bool polygon_load(uint prim, out Polygon poly) {
-    uvec4 e0 = texelFetch(u_polygons, int(2u * prim + 0u));
-    uvec4 e1 = texelFetch(u_polygons, int(2u * prim + 1u));
+    uvec4 e0 = FETCH(u_polygons, int(2u * prim + 0u));
+    uvec4 e1 = FETCH(u_polygons, int(2u * prim + 1u));
     uint point[MAX_CORNERS] = uint[MAX_CORNERS](e0.y, e0.z, e0.w, e1.x, e1.y, e1.z, e1.w);
     int  n = int(e0.x >> 29u);
     if (n < 2) return false;
+
+    // Not written in the struct: D3D, which WebGL is on Windows, writes no array of a struct by a variable index
+    vec3 p[MAX_CORNERS];
+    vec4 color[MAX_CORNERS];
 
     poly.id     = e0.x & ((1u << 28u) - 1u);
     poly.dashed = ((e0.x >> 28u) & 1u) != 0u;
@@ -41,15 +45,15 @@ bool polygon_load(uint prim, out Polygon poly) {
     vec3 xyz      = vec3(0.0);      // Of the points as they are, for the velocity
     vec3 velocity = vec3(0.0);
     for (int k = 0; k < MAX_CORNERS; ++k) {
-        poly.p[k]     = vec3(0.0);
-        poly.color[k] = vec4(0.0);
+        p[k]     = vec3(0.0);
+        color[k] = vec4(0.0);
         if (k >= n) continue;
         uint flags;
-        if (!point_shown(point[k], poly.color[k], flags)) return false;
+        if (!point_shown(point[k], color[k], flags)) return false;
         poly.flags &= flags;
         vec3 w    = point_xyz(point[k]);
-        poly.p[k] = view_point(w);
-        center   += poly.p[k];
+        p[k] = view_point(w);
+        center   += p[k];
         xyz      += w;
         velocity += point_velocity(point[k]);
     }
@@ -57,16 +61,16 @@ bool polygon_load(uint prim, out Polygon poly) {
 
     vec3 N = vec3(0.0);
     for (int k = 0; k < n; ++k) {
-        vec3 a = poly.p[k];
-        vec3 b = poly.p[(k + 1) % n];
+        vec3 a = p[k];
+        vec3 b = p[(k + 1) % n];
         vec3 e = b - a;
         if (u_max_d2 <= dot(e, e)) return false;
         N += cross(a - center, b - center);
     }
-    vec3 q0 = poly.p[0] - center;
+    vec3 q0 = p[0] - center;
     if (n == 2) {
         // The plane through its axis and the coordinate axis furthest from it
-        vec3 e = poly.p[1] - poly.p[0];
+        vec3 e = p[1] - p[0];
         vec3 a = abs(e);
         N = cross(e, (a.x <= a.y && a.x <= a.z) ? vec3(1.0, 0.0, 0.0) : (a.y <= a.z ? vec3(0.0, 1.0, 0.0) : vec3(0.0, 0.0, 1.0)));
     }
@@ -76,6 +80,8 @@ bool polygon_load(uint prim, out Polygon poly) {
 
     vec3 normal = N * inversesqrt(N2);
     q0 -= normal * dot(q0, normal);
+    poly.p        = p;
+    poly.color    = color;
     poly.center   = center;
     poly.normal   = normal;
     poly.tangent  = dot(q0, q0) > 0.0 ? normalize(q0) : normalize(cross(normal, abs(normal.x) < 0.9 ? vec3(1.0, 0.0, 0.0) : vec3(0.0, 1.0, 0.0)));

@@ -6,6 +6,8 @@
 
 #include <GL/gl3w.h>
 
+#include <gl_prelude.inl>
+
 md_float2_t md_gl_jitter_uv(const md_float4x4_t* proj) {
     const bool   ortho = proj->elem[2][3] == 0.0f;
     const float* c = proj->elem[ortho ? 3 : 2];
@@ -45,12 +47,13 @@ void md_gl_section_pop(void) {
 }
 
 static bool shader_attach(GLuint program, GLenum stage, const md_str_t src[MD_GL_PROGRAM_MAX_SRC], const char* name) {
-    const GLchar* str[MD_GL_PROGRAM_MAX_SRC];
-    GLint         len[MD_GL_PROGRAM_MAX_SRC];
-    GLsizei count = 0;
-    for (; count < MD_GL_PROGRAM_MAX_SRC && src[count].len > 0; ++count) {
-        str[count] = src[count].ptr;
-        len[count] = (GLint)src[count].len;
+    const md_str_t prelude = MD_GL_SRC(prelude_gl41_glsl);
+    const GLchar* str[1 + MD_GL_PROGRAM_MAX_SRC] = {prelude.ptr};
+    GLint         len[1 + MD_GL_PROGRAM_MAX_SRC] = {(GLint)prelude.len};
+    GLsizei count = 1;
+    for (int i = 0; i < MD_GL_PROGRAM_MAX_SRC && src[i].len > 0; ++i, ++count) {
+        str[count] = src[i].ptr;
+        len[count] = (GLint)src[i].len;
     }
 
     const GLuint shader = glCreateShader(stage);

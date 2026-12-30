@@ -26,15 +26,15 @@ uniform sampler2D u_texture_coverage;   // r: coverage of the geometry, as the d
                                         // much is not beyond their blurred edge
 uniform sampler2D u_texture_iso;        // of the isosurfaces, over the scene: premultiplied radiance and coverage. After DOF
 uniform sampler2D u_texture_overlay;    // display colors, over the image as it is shown (premultiplied)
-uniform int   u_covers_color = 0;
-uniform int   u_use_overlay = 0;
-uniform int   u_use_iso = 0;
-uniform vec3  u_background = vec3(1.0); // display referred linear: what the encoding shows as the colour picked
-uniform int   u_curve = 1;
-uniform int   u_linear = 0;              // The radiance as it is, premultiplied, and its coverage
-uniform int   u_matte = 0;               // How much is hidden of the background goes into alpha
-uniform float u_exposure = 1.0;
-uniform float u_gamma = 2.2;
+uniform int   u_covers_color;
+uniform int   u_use_overlay;
+uniform int   u_use_iso;
+uniform vec3  u_background;              // display referred linear: what the encoding shows as the colour picked
+uniform int   u_curve;
+uniform int   u_linear;                  // The radiance as it is, premultiplied, and its coverage
+uniform int   u_matte;                   // How much is hidden of the background goes into alpha
+uniform float u_exposure;
+uniform float u_gamma;
 
 const float WHITE_POINT = 8.0;          // three stops above reference white
 const float HABLE_SCALE = 2.0;          // Hable's published input scale and white point

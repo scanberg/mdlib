@@ -11,7 +11,7 @@
 
 uniform sampler2D u_texture;
 uniform float u_time;
-uniform int   u_matte = 0;          // the image without its background, which alpha has how much is hidden of
+uniform int   u_matte;              // the image without its background, which alpha has how much is hidden of
 uniform vec3  u_background;         // as it is shown
 uniform vec2  u_origin;             // the viewport's corner in the target: the textures' first pixel
 

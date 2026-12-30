@@ -10,22 +10,20 @@
 #define SHAPE_CONE      6
 #define SHAPE_DASHED    7
 
-in VS_FS {
-    flat vec3  pa;
-    flat vec3  pb;
-    flat float radius;
-    flat int   shape;
-    flat vec4  color[2];
-    flat vec3  view_vel[2];
-    flat uint  flags[2];
-    flat uint  pick_point[2];
-    flat uint  pick;
-    flat vec3  side;
-    flat vec2  sub;
-    flat uint  dash_count;
-    flat vec4  dash;
-    smooth vec3 view_pos;
-} IN;
+flat   in vec3  vf_pa;
+flat   in vec3  vf_pb;
+flat   in float vf_radius;
+flat   in int   vf_shape;
+flat   in vec4  vf_color[2];
+flat   in vec3  vf_view_vel[2];
+flat   in uint  vf_flags[2];
+flat   in uint  vf_pick_point[2];
+flat   in uint  vf_pick;
+flat   in vec3  vf_side;
+flat   in vec2  vf_sub;
+flat   in uint  vf_dash_count;
+flat   in vec4  vf_dash;
+smooth in vec3  vf_view_pos;
 
 // Ray (ro, rd) against the dashed cylinder from pa to pb of radius r. rd is unit length.
 // Returns (t, normal), t < 0 for a miss, and the coordinate along the axis in [0, 1] in seg_t.
@@ -120,18 +118,18 @@ struct Hit {
 
 // The dashes of the line
 void hit_dashes(inout Hit hit, vec3 ro, vec3 rd) {
-    if (IN.dash_count == 0u) return;
+    if (vf_dash_count == 0u) return;
     float s;
-    float s0 = IN.dash.z;
-    float s1 = 1.0 - IN.dash.w;
-    vec4 h = dashed_cylinder_intersect(ro, rd, mix(IN.pa, IN.pb, s0), mix(IN.pa, IN.pb, s1), IN.dash.x, IN.dash_count, IN.dash.y, s);
+    float s0 = vf_dash.z;
+    float s1 = 1.0 - vf_dash.w;
+    vec4 h = dashed_cylinder_intersect(ro, rd, mix(vf_pa, vf_pb, s0), mix(vf_pa, vf_pb, s1), vf_dash.x, vf_dash_count, vf_dash.y, s);
     if (h.x >= 0.0) hit = Hit(h.x, h.yzw, mix(s0, s1, s));
 }
 
 // The capsule of radius r, moved by o
 void hit_capsule(inout Hit hit, vec3 ro, vec3 rd, vec3 o, float r) {
-    vec3  pa = IN.pa + o;
-    vec3  pb = IN.pb + o;
+    vec3  pa = vf_pa + o;
+    vec3  pb = vf_pb + o;
     float t  = capsule_intersect(ro, rd, pa, pb, r);
     if (t < 0.0 || (hit.t >= 0.0 && hit.t <= t)) return;
     vec3  p  = ro + rd * t - pa;
@@ -140,14 +138,14 @@ void hit_capsule(inout Hit hit, vec3 ro, vec3 rd, vec3 o, float r) {
     hit = Hit(t, (p - s * ba) / r, s);
 }
 
-// The cone between the discs of the radii IN.sub at the ends, its radius linear along its axis: the nearest of its side and
+// The cone between the discs of the radii vf_sub at the ends, its radius linear along its axis: the nearest of its side and
 // its discs. In the frame of the axis, from the point of the ray closest to the axis line, so that every term is of the size
 // of the radius however long the cone and far the ray's origin. (The general form, its terms the length to the fourth
 // power times distances squared, cancels to noise in float for a long thin cone, such as an edge of the cell near the camera.)
 void hit_cone(inout Hit hit, vec3 ro, vec3 rd) {
-    float ra  = IN.sub.x;
-    float rb  = IN.sub.y;
-    vec3  ba  = IN.pb - IN.pa;
+    float ra  = vf_sub.x;
+    float rb  = vf_sub.y;
+    vec3  ba  = vf_pb - vf_pa;
     float len = length(ba);
     if (!(len > 0.0)) return;
     vec3  ax  = ba / len;
@@ -156,7 +154,7 @@ void hit_cone(inout Hit hit, vec3 ro, vec3 rd) {
     float k  = dot(rd, ax);         // rate of the axial coordinate along the ray
     vec3  q  = rd - ax * k;         // the part of the ray across the axis
     float qq = dot(q, q);
-    vec3  oc = ro - IN.pa;
+    vec3  oc = ro - vf_pa;
     float t0 = qq > 1.0e-12 ? -dot(q, oc - ax * dot(oc, ax)) / qq : 0.0;
     oc += rd * t0;                  // from the point of the ray closest to the axis: t counts from there
     float y0 = dot(oc, ax);
@@ -210,34 +208,34 @@ void hit_cone(inout Hit hit, vec3 ro, vec3 rd) {
 // The spheres at the ends: the joints a stick has at its points, within the balls of a ball and stick
 void hit_joints(inout Hit hit, vec3 ro, vec3 rd) {
     for (int e = 0; e < 2; ++e) {
-        vec3  c = e == 0 ? IN.pa : IN.pb;
-        float t = sphere_intersect(ro, rd, c, IN.radius);
+        vec3  c = e == 0 ? vf_pa : vf_pb;
+        float t = sphere_intersect(ro, rd, c, vf_radius);
         if (t < 0.0 || (hit.t >= 0.0 && hit.t <= t)) continue;
-        hit = Hit(t, (ro + rd * t - c) / IN.radius, float(e));
+        hit = Hit(t, (ro + rd * t - c) / vf_radius, float(e));
     }
 }
 
 void main() {
     // The ray of the fragment, from its point on the quad, which is in front of the stick
-    vec3 ro = IN.view_pos;
+    vec3 ro = vf_view_pos;
     vec3 rd = ray_direction(ro);
 
     Hit hit = Hit(-1.0, vec3(0.0), 0.0);
-    if (IN.shape == SHAPE_ROUND) {
-        hit_capsule(hit, ro, rd, vec3(0.0), IN.radius);
-    } else if (IN.shape == SHAPE_CONE) {
+    if (vf_shape == SHAPE_ROUND) {
+        hit_capsule(hit, ro, rd, vec3(0.0), vf_radius);
+    } else if (vf_shape == SHAPE_CONE) {
         hit_cone(hit, ro, rd);
-    } else if (IN.shape == SHAPE_DOUBLE || IN.shape == SHAPE_TRIPLE) {
-        vec3 o = IN.side * IN.sub.x;
-        hit_capsule(hit, ro, rd, -o, IN.sub.y);
-        if (IN.shape == SHAPE_TRIPLE) hit_capsule(hit, ro, rd, vec3(0.0), IN.sub.y);
-        hit_capsule(hit, ro, rd, o, IN.sub.y);
+    } else if (vf_shape == SHAPE_DOUBLE || vf_shape == SHAPE_TRIPLE) {
+        vec3 o = vf_side * vf_sub.x;
+        hit_capsule(hit, ro, rd, -o, vf_sub.y);
+        if (vf_shape == SHAPE_TRIPLE) hit_capsule(hit, ro, rd, vec3(0.0), vf_sub.y);
+        hit_capsule(hit, ro, rd, o, vf_sub.y);
         hit_joints(hit, ro, rd);
     } else {
         hit_dashes(hit, ro, rd);
-        if (IN.shape == SHAPE_DASHED) hit_joints(hit, ro, rd);
+        if (vf_shape == SHAPE_DASHED) hit_joints(hit, ro, rd);
         // A partner spans a part of its stick
-        if (IN.shape == SHAPE_PARTNER) hit.s = mix(IN.sub.x, IN.sub.y, hit.s);
+        if (vf_shape == SHAPE_PARTNER) hit.s = mix(vf_sub.x, vf_sub.y, hit.s);
     }
     if (hit.t < 0.0) {
         discard;
@@ -247,10 +245,10 @@ void main() {
     // whatever it is drawn as; without an index of its own all of it as its points. A gap is nothing of its points: all of
     // it picks as the gap.
     int  half_at = int(hit.s + 0.5);
-    bool middle  = IN.shape == SHAPE_GAP || (abs(0.5 - hit.s) <= 0.25 && IN.pick != NONE);
+    bool middle  = vf_shape == SHAPE_GAP || (abs(0.5 - hit.s) <= 0.25 && vf_pick != NONE);
 
     vec3 view_coord = ro + rd * hit.t;
     write_depth(view_coord);
-    write_fragment(view_coord, mix(IN.view_vel[0], IN.view_vel[1], hit.s), hit.normal, color_between(IN.color[0], IN.color[1], hit.s),
-                   middle ? IN.pick : IN.pick_point[half_at], IN.flags[half_at]);
+    write_fragment(view_coord, mix(vf_view_vel[0], vf_view_vel[1], hit.s), hit.normal, color_between(vf_color[0], vf_color[1], hit.s),
+                   middle ? vf_pick : vf_pick_point[half_at], vf_flags[half_at]);
 }
