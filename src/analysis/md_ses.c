@@ -1,0 +1,573 @@
+#include <md_ses.h>
+
+#include <core/md_allocator.h>
+#include <core/md_array.h>
+#include <core/md_common.h>
+#include <core/md_executor.h>
+#include <core/md_log.h>
+#include <core/md_spatial_acc.h>
+
+#include <math.h>
+#include <stdlib.h>
+
+// HOW IT WORKS
+//
+// The centre of the probe is confined to the spheres of radius r + probe radius about the atoms (the solvent accessible
+// surface). Two of them meet in a circle, and the arcs are what no third sphere covers of it. A third sphere covers one
+// interval of a circle, so for the circle of a and b:
+//
+//   - the neighbours of a give the intervals (one which cuts the circle holds a point of the sphere of a, so it is a
+//     neighbour of a), and the gaps between them are the arcs;
+//   - a gap begins where the interval of some atom ends and ends where that of another begins: at a probe which touches
+//     a, b and that atom.
+//
+// Each probe is found on three circles. The one of its first two atoms emits it, and the arcs of all three look it up
+// by its atoms and side, so that arcs and probes are joined by what they are and not by where they came out. That holds
+// as long as the three circles agree on whether it is covered. They do, in double precision, unless a fourth sphere
+// passes through it: hence the jitter.
+
+typedef struct { double x, y, z; } dvec_t;
+
+static inline dvec_t dv_sub(dvec_t a, dvec_t b)    { return (dvec_t){a.x - b.x, a.y - b.y, a.z - b.z}; }
+static inline dvec_t dv_madd(dvec_t a, dvec_t b, double s) { return (dvec_t){a.x + b.x * s, a.y + b.y * s, a.z + b.z * s}; }
+static inline dvec_t dv_mul(dvec_t a, double s)    { return (dvec_t){a.x * s, a.y * s, a.z * s}; }
+static inline double dv_dot(dvec_t a, dvec_t b)    { return a.x * b.x + a.y * b.y + a.z * b.z; }
+static inline dvec_t dv_cross(dvec_t a, dvec_t b)  { return (dvec_t){a.y * b.z - a.z * b.y, a.z * b.x - a.x * b.z, a.x * b.y - a.y * b.x}; }
+static inline double dv_len(dvec_t a)              { return sqrt(dv_dot(a, a)); }
+
+#define SES_PI 3.14159265358979323846
+
+// An atom which was kept: the position in the arrays of these is what the passes know it by
+typedef struct ses_ball_t {
+    dvec_t p;
+    double r;               // Radius of the atom and the probe, with the jitter
+} ses_ball_t;
+
+typedef struct ses_nbor_t {
+    uint32_t idx;
+    double   d2;
+} ses_nbor_t;
+
+// What a sphere covers of a circle: [beg, end], beg in [-pi, pi) and end < beg + 2 pi
+typedef struct ses_span_t {
+    double   beg, end;
+    uint32_t idx;
+} ses_span_t;
+
+// An arc before its probes are looked up: the third atom at its beginning and at its end
+typedef struct ses_raw_arc_t {
+    uint32_t atom[2];
+    uint32_t third[2];
+} ses_raw_arc_t;
+
+// Where the output of an atom is: in the arrays of the thread which had it
+typedef struct ses_piece_t {
+    uint32_t thread;
+    uint32_t num_arcs;
+    uint32_t num_probes;
+    uint32_t whole;         // Touches no other sphere, and is inside none: a surface of its own
+    size_t   arc_off;
+    size_t   probe_off;
+} ses_piece_t;
+
+typedef struct ses_thread_t {
+    md_array(ses_raw_arc_t)  arc;
+    md_array(md_ses_probe_t) probe;
+    md_array(ses_nbor_t)     nbor;
+    md_array(ses_span_t)     span;
+
+    // The query under way
+    const ses_ball_t* ball;
+    uint32_t          self;
+    bool              buried;
+
+    md_array(uint32_t) near_probe;
+} ses_thread_t;
+
+typedef struct ses_pass_t {
+    const md_spatial_acc_t* acc;
+    const ses_ball_t*       ball;
+    double                  max_r;
+    double                  probe_radius;
+    ses_thread_t*           thread;
+    ses_piece_t*            piece;
+
+    // Joining
+    const size_t*           arc_off;
+    const size_t*           probe_off;
+    md_ses_arc_t*           out_arc;
+    md_ses_probe_t*         out_probe;
+    volatile uint64_t       num_lost;
+
+    // Near probes
+    ses_piece_t*            near_piece;     // [num probes], arc_off and num_arcs as those of near_probe
+    const uint32_t*         near_off;
+    uint32_t*               out_near;
+} ses_pass_t;
+
+static void ses_neighbour_callback(const uint32_t* idx, const float* x, const float* y, const float* z, size_t num, void* user) {
+    (void)x; (void)y; (void)z;
+    ses_thread_t* t = (ses_thread_t*)user;
+    const ses_ball_t a = t->ball[t->self];
+    for (size_t k = 0; k < num; ++k) {
+        const uint32_t j = idx[k];
+        if (j == t->self) continue;
+        const ses_ball_t b = t->ball[j];
+        const dvec_t d = dv_sub(b.p, a.p);
+        const double d2 = dv_dot(d, d);
+        const double sum = a.r + b.r;
+        if (d2 >= sum * sum) continue;
+        const double diff = b.r - a.r;
+        if (d2 <= diff * diff) {
+            // One is inside the other. Equal ones, which only the same atom twice can be with the jitter, keep the first.
+            if (diff > 0 || (diff == 0 && j < t->self)) t->buried = true;
+            continue;
+        }
+        md_array_push(t->nbor, ((ses_nbor_t){ j, d2 }), md_get_heap_allocator());
+    }
+}
+
+// Nearest first: they cover the most, so a circle which is covered is found to be early. Ties by index, so that the
+// order, and with it the result, does not depend on how the search visits the cells.
+static int ses_compare_nbor(const void* a, const void* b) {
+    const ses_nbor_t* x = (const ses_nbor_t*)a;
+    const ses_nbor_t* y = (const ses_nbor_t*)b;
+    if (x->d2 != y->d2) return x->d2 < y->d2 ? -1 : 1;
+    return (x->idx > y->idx) - (x->idx < y->idx);
+}
+
+static void ses_sort_nbors(ses_nbor_t* n, size_t count) {
+    if (count > 128) {
+        qsort(n, count, sizeof(ses_nbor_t), ses_compare_nbor);
+        return;
+    }
+    for (size_t i = 1; i < count; ++i) {
+        const ses_nbor_t v = n[i];
+        size_t j = i;
+        for (; j > 0 && ses_compare_nbor(&n[j - 1], &v) > 0; --j) n[j] = n[j - 1];
+        n[j] = v;
+    }
+}
+
+static void ses_sort_spans(ses_span_t* s, size_t count) {
+    for (size_t i = 1; i < count; ++i) {
+        const ses_span_t v = s[i];
+        size_t j = i;
+        for (; j > 0 && (s[j - 1].beg > v.beg || (s[j - 1].beg == v.beg && s[j - 1].idx > v.idx)); --j) s[j] = s[j - 1];
+        s[j] = v;
+    }
+}
+
+// The 64 equal sectors of the circle which lie wholly within [beg, end], as bits. Rounded inwards.
+static inline uint64_t ses_sectors(double beg, double end) {
+    const double scl = 64.0 / (2.0 * SES_PI);
+    const int lo = (int)ceil ((beg + SES_PI) * scl + 1.0e-6);
+    const int hi = (int)floor((end + SES_PI) * scl - 1.0e-6);      // One past the last
+    if (hi <= lo) return 0;
+    const int n = hi - lo;
+    if (n >= 64) return ~0ULL;
+    const uint64_t bits = (1ULL << n) - 1;
+    const int s = lo & 63;
+    return s ? (bits << s) | (bits >> (64 - s)) : bits;
+}
+
+// The arcs of the circle of a and its neighbour b, and the probes which have a and b as their first two atoms
+static void ses_circle(ses_thread_t* t, const ses_ball_t* ball, uint32_t ia, uint32_t ib) {
+    md_allocator_i* heap = md_get_heap_allocator();
+    const ses_ball_t a = ball[ia];
+    const ses_ball_t b = ball[ib];
+
+    const dvec_t ab  = dv_sub(b.p, a.p);
+    const double len = dv_len(ab);
+    const dvec_t u   = dv_mul(ab, 1.0 / len);
+    const double h   = (len * len + a.r * a.r - b.r * b.r) / (2.0 * len);
+    const double r2  = a.r * a.r - h * h;
+    if (r2 <= 0.0) return;
+    const double r   = sqrt(r2);
+    const dvec_t c   = dv_madd(a.p, u, h);
+
+    // e1, e2, u is right handed: angles are counter clockwise about u
+    const dvec_t ref = fabs(u.x) < 0.8 ? (dvec_t){1, 0, 0} : (dvec_t){0, 1, 0};
+    dvec_t e1 = dv_cross(u, ref);
+    e1 = dv_mul(e1, 1.0 / dv_len(e1));
+    const dvec_t e2 = dv_cross(u, e1);
+
+    md_array_shrink(t->span, 0);
+    uint64_t covered = 0;
+    const size_t num_nbors = md_array_size(t->nbor);
+    for (size_t n = 0; n < num_nbors; ++n) {
+        const uint32_t k = t->nbor[n].idx;
+        if (k == ib) continue;
+        const double rk = ball[k].r;
+        const dvec_t w  = dv_sub(ball[k].p, c);
+        const double w2 = dv_dot(w, w);
+        if (w2 >= (rk + r) * (rk + r)) continue;
+
+        // The point at angle t is within rk of k when 2 r q cos(t - phi) > w2 + r2 - rk^2, (q, phi) being where k is in the plane
+        const double x = dv_dot(w, e1);
+        const double y = dv_dot(w, e2);
+        const double lhs = 2.0 * r * sqrt(x * x + y * y);
+        const double rhs = w2 + r2 - rk * rk;
+        if (rhs <= -lhs) return;        // Covers all of it
+        if (rhs >=  lhs) continue;      // Passes it by
+        const double phi  = atan2(y, x);
+        const double half = acos(rhs / lhs);
+        ses_span_t s = { phi - half, phi + half, k };
+        if (s.beg < -SES_PI) { s.beg += 2.0 * SES_PI; s.end += 2.0 * SES_PI; }
+
+        covered |= ses_sectors(s.beg, s.end);
+        if (covered == ~0ULL) return;
+        md_array_push(t->span, s, heap);
+    }
+
+    const size_t num_spans = md_array_size(t->span);
+    if (num_spans == 0) {
+        md_array_push(t->arc, ((ses_raw_arc_t){ {ia, ib}, {MD_SES_NONE, MD_SES_NONE} }), heap);
+        return;
+    }
+    ses_sort_spans(t->span, num_spans);
+
+    // How far the circle is covered from its start: by the spans which reach around it
+    double   end  = -INFINITY;
+    uint32_t last = MD_SES_NONE;
+    for (size_t i = 0; i < num_spans; ++i) {
+        const double e = t->span[i].end - 2.0 * SES_PI;
+        if (e > end) { end = e; last = t->span[i].idx; }
+    }
+    for (size_t i = 0; i < num_spans; ++i) {
+        const ses_span_t s = t->span[i];
+        if (s.beg > end) {
+            md_array_push(t->arc, ((ses_raw_arc_t){ {ia, ib}, {last, s.idx} }), heap);
+            // At the end of the span of k the circle leaves it on the side that ab x ak points to, and enters on the other
+            if (last > ib) {
+                const dvec_t p = dv_madd(dv_madd(c, e1, r * cos(end)), e2, r * sin(end));
+                md_array_push(t->probe, ((md_ses_probe_t){ {{{(float)p.x, (float)p.y, (float)p.z}}}, {ia, ib, last} }), heap);
+            }
+            if (s.idx > ib) {
+                const dvec_t p = dv_madd(dv_madd(c, e1, r * cos(s.beg)), e2, r * sin(s.beg));
+                md_array_push(t->probe, ((md_ses_probe_t){ {{{(float)p.x, (float)p.y, (float)p.z}}}, {ia, s.idx, ib} }), heap);
+            }
+        }
+        if (s.end > end) { end = s.end; last = s.idx; }
+    }
+}
+
+static void ses_atom_range(void* arg, uint32_t beg, uint32_t end, uint32_t thread_idx) {
+    ses_pass_t* pass = (ses_pass_t*)arg;
+    ses_thread_t* t = &pass->thread[thread_idx];
+    t->ball = pass->ball;
+    for (uint32_t i = beg; i < end; ++i) {
+        const ses_ball_t a = pass->ball[i];
+        ses_piece_t* piece = &pass->piece[i];
+        *piece = (ses_piece_t){ .thread = thread_idx, .arc_off = md_array_size(t->arc), .probe_off = md_array_size(t->probe) };
+
+        t->self = i;
+        t->buried = false;
+        md_array_shrink(t->nbor, 0);
+        const double cen[3] = { a.p.x, a.p.y, a.p.z };
+        const double ext = a.r + pass->max_r;
+        const double rad[3] = { ext, ext, ext };
+        md_spatial_acc_for_each_point_in_aabb(pass->acc, cen, rad, ses_neighbour_callback, t);
+        if (t->buried) continue;
+
+        const size_t num_nbors = md_array_size(t->nbor);
+        if (num_nbors == 0) {
+            piece->whole = 1;
+            continue;
+        }
+        ses_sort_nbors(t->nbor, num_nbors);
+        for (size_t n = 0; n < num_nbors; ++n) {
+            if (t->nbor[n].idx > i) ses_circle(t, pass->ball, i, t->nbor[n].idx);
+        }
+        piece->num_arcs   = (uint32_t)(md_array_size(t->arc)   - piece->arc_off);
+        piece->num_probes = (uint32_t)(md_array_size(t->probe) - piece->probe_off);
+    }
+}
+
+static void ses_copy_probe_range(void* arg, uint32_t beg, uint32_t end, uint32_t thread_idx) {
+    (void)thread_idx;
+    ses_pass_t* pass = (ses_pass_t*)arg;
+    for (uint32_t i = beg; i < end; ++i) {
+        const ses_piece_t* piece = &pass->piece[i];
+        if (piece->num_probes == 0) continue;
+        md_memcpy(pass->out_probe + pass->probe_off[i], pass->thread[piece->thread].probe + piece->probe_off, piece->num_probes * sizeof(md_ses_probe_t));
+    }
+}
+
+// The probe at rest against a, b and c, on the side that ab x ac points to
+static uint32_t ses_find_probe(const ses_pass_t* pass, uint32_t a, uint32_t b, uint32_t c) {
+    // The first atom to the front, which keeps the orientation
+    while (a > b || a > c) {
+        const uint32_t tmp = a;
+        a = b; b = c; c = tmp;
+    }
+    for (size_t i = pass->probe_off[a]; i < pass->probe_off[a + 1]; ++i) {
+        const md_ses_probe_t* p = &pass->out_probe[i];
+        if (p->atom[1] == b && p->atom[2] == c) return (uint32_t)i;
+    }
+    return MD_SES_NONE;
+}
+
+static void ses_join_arc_range(void* arg, uint32_t beg, uint32_t end, uint32_t thread_idx) {
+    (void)thread_idx;
+    ses_pass_t* pass = (ses_pass_t*)arg;
+    uint64_t num_lost = 0;
+    for (uint32_t i = beg; i < end; ++i) {
+        const ses_piece_t* piece = &pass->piece[i];
+        if (piece->num_arcs == 0) continue;
+        const ses_raw_arc_t* src = pass->thread[piece->thread].arc + piece->arc_off;
+        md_ses_arc_t* dst = pass->out_arc + pass->arc_off[i];
+        for (uint32_t k = 0; k < piece->num_arcs; ++k) {
+            const uint32_t a = src[k].atom[0];
+            const uint32_t b = src[k].atom[1];
+            dst[k] = (md_ses_arc_t){ {a, b}, {MD_SES_NONE, MD_SES_NONE} };
+            if (src[k].third[0] == MD_SES_NONE) continue;
+            dst[k].probe[0] = ses_find_probe(pass, a, b, src[k].third[0]);
+            dst[k].probe[1] = ses_find_probe(pass, a, src[k].third[1], b);
+            num_lost += (dst[k].probe[0] == MD_SES_NONE) + (dst[k].probe[1] == MD_SES_NONE);
+        }
+    }
+    if (num_lost) md_atomic_fetch_add64(&pass->num_lost, num_lost);
+}
+
+typedef struct ses_near_query_t {
+    ses_thread_t* t;
+    dvec_t        p;
+    uint32_t      self;
+    double        max_d2;
+} ses_near_query_t;
+
+static void ses_near_callback(const uint32_t* idx, const float* x, const float* y, const float* z, size_t num, void* user) {
+    ses_near_query_t* q = (ses_near_query_t*)user;
+    for (size_t k = 0; k < num; ++k) {
+        if (idx[k] == q->self) continue;
+        const dvec_t d = dv_sub((dvec_t){x[k], y[k], z[k]}, q->p);
+        if (dv_dot(d, d) < q->max_d2) md_array_push(q->t->near_probe, idx[k], md_get_heap_allocator());
+    }
+}
+
+static int ses_compare_u32(const void* a, const void* b) {
+    const uint32_t x = *(const uint32_t*)a;
+    const uint32_t y = *(const uint32_t*)b;
+    return (x > y) - (x < y);
+}
+
+static void ses_near_range(void* arg, uint32_t beg, uint32_t end, uint32_t thread_idx) {
+    ses_pass_t* pass = (ses_pass_t*)arg;
+    ses_thread_t* t = &pass->thread[thread_idx];
+    const double rp = pass->probe_radius;
+    for (uint32_t i = beg; i < end; ++i) {
+        const md_ses_probe_t* pr = &pass->out_probe[i];
+        const size_t off = md_array_size(t->near_probe);
+        pass->near_piece[i] = (ses_piece_t){ .thread = thread_idx, .arc_off = off };
+
+        const dvec_t p = { pr->pos.x, pr->pos.y, pr->pos.z };
+        const dvec_t a = pass->ball[pr->atom[0]].p;
+        const dvec_t n = dv_cross(dv_sub(pass->ball[pr->atom[1]].p, a), dv_sub(pass->ball[pr->atom[2]].p, a));
+        const double nn = dv_len(n);
+        // The patch is between the probe and the plane. The margin is for the rounding of its position to float.
+        if (nn > 0.0 && dv_dot(dv_sub(p, a), n) / nn > rp + 1.0e-3) continue;
+
+        const double cen[3] = { p.x, p.y, p.z };
+        const double rad[3] = { 2.0 * rp, 2.0 * rp, 2.0 * rp };
+        ses_near_query_t q = { t, p, i, 4.0 * rp * rp };
+        md_spatial_acc_for_each_point_in_aabb(pass->acc, cen, rad, ses_near_callback, &q);
+
+        const size_t num = md_array_size(t->near_probe) - off;
+        if (num > 1) qsort(t->near_probe + off, num, sizeof(uint32_t), ses_compare_u32);
+        pass->near_piece[i].num_arcs = (uint32_t)num;
+    }
+}
+
+static void ses_copy_near_range(void* arg, uint32_t beg, uint32_t end, uint32_t thread_idx) {
+    (void)thread_idx;
+    ses_pass_t* pass = (ses_pass_t*)arg;
+    for (uint32_t i = beg; i < end; ++i) {
+        const ses_piece_t* piece = &pass->near_piece[i];
+        if (piece->num_arcs == 0) continue;
+        md_memcpy(pass->out_near + pass->near_off[i], pass->thread[piece->thread].near_probe + piece->arc_off, piece->num_arcs * sizeof(uint32_t));
+    }
+}
+
+static uint32_t ses_hash(uint32_t x) {
+    x ^= x >> 16; x *= 0x45d9f3bu;
+    x ^= x >> 16; x *= 0x45d9f3bu;
+    x ^= x >> 16;
+    return x;
+}
+
+#define SES_GRAIN 256
+
+// One attempt, with the jitter of seed. False if it was cancelled. The primitives are of the atoms as they were kept.
+static bool ses_build(md_ses_t* out, uint64_t* num_lost, ses_ball_t* ball, const float* xyz, const float* radius, const uint32_t* source, uint32_t count,
+                      double probe_radius, uint32_t seed, const md_executor_t* ex, md_allocator_i* alloc) {
+    md_allocator_i* heap = md_get_heap_allocator();
+    const uint32_t num_threads = md_executor_num_threads(ex);
+
+    double max_r = 0.0;
+    for (uint32_t i = 0; i < count; ++i) {
+        const double jitter = MD_SES_RADIUS_JITTER * (ses_hash(i + 1 + seed * 0x9e3779b9u) / 4294967296.0);
+        ball[i].p = (dvec_t){ xyz[3 * i + 0], xyz[3 * i + 1], xyz[3 * i + 2] };
+        ball[i].r = (double)radius[source[i]] + probe_radius + jitter;
+        max_r = MD_MAX(max_r, ball[i].r);
+    }
+
+    md_spatial_acc_t acc = { .alloc = heap };
+    md_spatial_acc_init(&acc, &(md_spatial_acc_desc_t){ .xyz = xyz, .count = count, .cutoff = 2.0 * max_r, .executor = ex });
+
+    ses_thread_t* thread = md_alloc(heap, num_threads * sizeof(ses_thread_t));
+    md_memset(thread, 0, num_threads * sizeof(ses_thread_t));
+    ses_piece_t* piece = md_alloc(heap, count * sizeof(ses_piece_t));
+    size_t* off = md_alloc(heap, 2 * ((size_t)count + 1) * sizeof(size_t));
+    size_t* arc_off   = off;
+    size_t* probe_off = off + count + 1;
+
+    ses_pass_t pass = {
+        .acc = &acc, .ball = ball, .max_r = max_r, .probe_radius = probe_radius, .thread = thread, .piece = piece,
+        .arc_off = arc_off, .probe_off = probe_off,
+    };
+    bool ok = md_parallel_for(ex, count, SES_GRAIN, ses_atom_range, &pass);
+    md_spatial_acc_free(&acc);
+
+    if (ok) {
+        arc_off[0] = probe_off[0] = 0;
+        for (uint32_t i = 0; i < count; ++i) {
+            arc_off[i + 1]   = arc_off[i]   + piece[i].num_arcs;
+            probe_off[i + 1] = probe_off[i] + piece[i].num_probes;
+        }
+        out->num_arcs   = arc_off[count];
+        out->num_probes = probe_off[count];
+        md_array_resize(out->arc,   out->num_arcs,   alloc);
+        md_array_resize(out->probe, out->num_probes, alloc);
+        pass.out_arc   = out->arc;
+        pass.out_probe = out->probe;
+        ok = md_parallel_for(ex, count, SES_GRAIN * 4, ses_copy_probe_range, &pass) &&
+             md_parallel_for(ex, count, SES_GRAIN * 4, ses_join_arc_range, &pass);
+        *num_lost = md_atomic_load64(&pass.num_lost);
+    }
+
+    if (ok) {
+        // An atom has a convex patch if an arc bounds it, or if nothing does
+        uint8_t* exposed = md_alloc(heap, count);
+        for (uint32_t i = 0; i < count; ++i) exposed[i] = (uint8_t)piece[i].whole;
+        for (size_t i = 0; i < out->num_arcs; ++i) {
+            exposed[out->arc[i].atom[0]] = 1;
+            exposed[out->arc[i].atom[1]] = 1;
+        }
+        size_t num = 0;
+        for (uint32_t i = 0; i < count; ++i) num += exposed[i];
+        md_array_resize(out->atom, num, alloc);
+        out->num_atoms = num;
+        num = 0;
+        for (uint32_t i = 0; i < count; ++i) if (exposed[i]) out->atom[num++] = i;
+        md_free(heap, exposed, count);
+    }
+
+    if (ok) {
+        const size_t num_probes = out->num_probes;
+        md_array_resize(out->near_off, num_probes + 1, alloc);
+        out->near_off[0] = 0;
+        if (num_probes) {
+            md_spatial_acc_t pacc = { .alloc = heap };
+            md_spatial_acc_init(&pacc, &(md_spatial_acc_desc_t){ .xyz = out->probe[0].pos.elem, .stride = sizeof(md_ses_probe_t), .count = num_probes, .cutoff = 2.0 * probe_radius, .executor = ex });
+            pass.acc = &pacc;
+            pass.near_piece = md_alloc(heap, num_probes * sizeof(ses_piece_t));
+            ok = md_parallel_for(ex, (uint32_t)num_probes, SES_GRAIN, ses_near_range, &pass);
+            if (ok) {
+                for (size_t i = 0; i < num_probes; ++i) out->near_off[i + 1] = out->near_off[i] + pass.near_piece[i].num_arcs;
+                md_array_resize(out->near_probe, out->near_off[num_probes], alloc);
+                pass.near_off = out->near_off;
+                pass.out_near = out->near_probe;
+                ok = md_parallel_for(ex, (uint32_t)num_probes, SES_GRAIN * 4, ses_copy_near_range, &pass);
+            }
+            md_free(heap, pass.near_piece, num_probes * sizeof(ses_piece_t));
+            md_spatial_acc_free(&pacc);
+        }
+    }
+
+    for (uint32_t t = 0; t < num_threads; ++t) {
+        md_array_free(thread[t].arc, heap);
+        md_array_free(thread[t].probe, heap);
+        md_array_free(thread[t].nbor, heap);
+        md_array_free(thread[t].span, heap);
+        md_array_free(thread[t].near_probe, heap);
+    }
+    md_free(heap, off, 2 * ((size_t)count + 1) * sizeof(size_t));
+    md_free(heap, piece, count * sizeof(ses_piece_t));
+    md_free(heap, thread, num_threads * sizeof(ses_thread_t));
+    return ok;
+}
+
+bool md_ses_extract(md_ses_t* out, const md_ses_desc_t* desc, md_allocator_i* alloc) {
+    MD_ASSERT(out);
+    MD_ASSERT(desc);
+    MD_ASSERT(alloc);
+    MD_ASSERT(desc->probe_radius > 0.0);
+    MD_ASSERT(desc->count == 0 || (desc->xyz && desc->radius));
+    MD_ASSERT(desc->count < MD_SES_NONE);
+
+    md_memset(out, 0, sizeof(*out));
+    out->alloc = alloc;
+    out->probe_radius = (float)desc->probe_radius;
+
+    md_allocator_i* heap = md_get_heap_allocator();
+    const size_t cap = desc->count;
+    const size_t stride = desc->stride ? desc->stride : 3 * sizeof(float);
+    float*      xyz    = md_alloc(heap, MD_MAX(cap, 1) * 3 * sizeof(float));
+    uint32_t*   source = md_alloc(heap, MD_MAX(cap, 1) * sizeof(uint32_t));
+    ses_ball_t* ball   = md_alloc(heap, MD_MAX(cap, 1) * sizeof(ses_ball_t));
+
+    uint32_t count = 0;
+    for (size_t k = 0; k < cap; ++k) {
+        const uint32_t i = desc->idx ? (uint32_t)desc->idx[k] : (uint32_t)k;
+        if (!(desc->radius[i] > 0.0f)) continue;
+        const float* p = (const float*)((const char*)desc->xyz + i * stride);
+        xyz[3 * count + 0] = p[0];
+        xyz[3 * count + 1] = p[1];
+        xyz[3 * count + 2] = p[2];
+        source[count++] = i;
+    }
+
+    bool ok = true;
+    if (count) {
+        uint64_t num_lost = 0;
+        for (uint32_t seed = 0; seed < 4; ++seed) {
+            num_lost = 0;
+            ok = ses_build(out, &num_lost, ball, xyz, desc->radius, source, count, desc->probe_radius, seed, desc->executor, alloc);
+            if (!ok || num_lost == 0) break;
+        }
+        if (ok && num_lost) MD_LOG_ERROR("SES: %zu arcs have an end without a probe", (size_t)num_lost);
+    } else {
+        md_array_resize(out->near_off, 1, alloc);
+        out->near_off[0] = 0;
+    }
+
+    if (ok) {
+        for (size_t i = 0; i < out->num_atoms; ++i) out->atom[i] = source[out->atom[i]];
+        for (size_t i = 0; i < out->num_arcs; ++i) {
+            for (int k = 0; k < 2; ++k) out->arc[i].atom[k] = source[out->arc[i].atom[k]];
+        }
+        for (size_t i = 0; i < out->num_probes; ++i) {
+            for (int k = 0; k < 3; ++k) out->probe[i].atom[k] = source[out->probe[i].atom[k]];
+        }
+    } else {
+        md_ses_free(out);
+    }
+
+    md_free(heap, ball,   MD_MAX(cap, 1) * sizeof(ses_ball_t));
+    md_free(heap, source, MD_MAX(cap, 1) * sizeof(uint32_t));
+    md_free(heap, xyz,    MD_MAX(cap, 1) * 3 * sizeof(float));
+    return ok;
+}
+
+void md_ses_free(md_ses_t* ses) {
+    MD_ASSERT(ses);
+    if (ses->alloc) {
+        md_array_free(ses->atom, ses->alloc);
+        md_array_free(ses->arc, ses->alloc);
+        md_array_free(ses->probe, ses->alloc);
+        md_array_free(ses->near_off, ses->alloc);
+        md_array_free(ses->near_probe, ses->alloc);
+    }
+    md_memset(ses, 0, sizeof(*ses));
+}

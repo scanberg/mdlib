@@ -205,6 +205,8 @@ set(MD_ANALYSIS_FILES
   src/analysis/md_point_cloud.h
   src/analysis/md_pucker.c
   src/analysis/md_pucker.h
+  src/analysis/md_ses.c
+  src/analysis/md_ses.h
 )
 
 set(MD_QM_FILES
