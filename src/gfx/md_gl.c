@@ -13,6 +13,8 @@
 #include <core/md_os.h>
 #include <core/md_vec_math.h>
 
+#include <md_ses.h>
+
 #include <float.h>      // FLT_MAX
 #include <math.h>
 #include <stddef.h>     // offsetof
@@ -98,6 +100,8 @@ static const struct {
     {"u_stick_style",       UNIT_PRIM + 1},
     {"u_stick_ref",         UNIT_PRIM + 2},
     {"u_polygons",          UNIT_PRIM + 0},
+    {"u_ses_probes",        UNIT_PRIM + 1},
+    {"u_ses_near",          UNIT_PRIM + 2},
     {"u_spline_rings",      UNIT_PRIM + 0},
     {"u_spline_points",     UNIT_PRIM + 1},
     {"u_spline_neighbors",  UNIT_PRIM + 2},
@@ -180,6 +184,8 @@ enum {
     PROGRAM_STICK,
     PROGRAM_CIRCLE,
     PROGRAM_SLAB,
+    PROGRAM_SADDLE,
+    PROGRAM_PROBE,
     PROGRAM_LINE,
     PROGRAM_TRIANGLE,
     PROGRAM_SPLINE,                     // One per profile
@@ -364,6 +370,8 @@ static const struct {
     [MD_GL_SPLINES]   = {sizeof(capture_vertex_t), {"gl_Position", "vf_view_coord", "vf_color"}},
     [MD_GL_LINES]     = {0},
     [MD_GL_TRIANGLES] = {sizeof(capture_vertex_t), {"gl_Position", "vf_view_coord", "vf_color"}},
+    [MD_GL_SADDLES]   = {0},
+    [MD_GL_PROBES]    = {0},
 };
 
 #define CAPTURE_BYTES (64u << 20)   // Read back at a time, about
@@ -723,10 +731,11 @@ static bool capture_layout_valid(GLuint program, md_gl_prim_t kind) {
 }
 
 static bool program_create(program_t* program, uint32_t kind, bool ortho, bool marks) {
-    static const char* names[PROGRAM_COUNT] = {"sphere", "stick", "circle", "slab", "line", "triangle", "cartoon", "ribbon", "tube"};
+    static const char* names[PROGRAM_COUNT] = {"sphere", "stick", "circle", "slab", "saddle", "probe", "line", "triangle", "cartoon", "ribbon", "tube"};
     const bool spline  = kind >= PROGRAM_SPLINE;
-    const bool raycast = kind <= PROGRAM_SLAB;
+    const bool raycast = kind <= PROGRAM_PROBE;
     const bool polygon = kind == PROGRAM_CIRCLE || kind == PROGRAM_SLAB;
+    const bool ses     = kind == PROGRAM_SADDLE || kind == PROGRAM_PROBE;
 
     md_str_t vert, frag;
     switch (kind) {
@@ -734,6 +743,8 @@ static bool program_create(program_t* program, uint32_t kind, bool ortho, bool m
     case PROGRAM_STICK:    vert = MD_GL_SRC(stick_vert);    frag = MD_GL_SRC(stick_frag);   break;
     case PROGRAM_CIRCLE:   vert = MD_GL_SRC(circle_vert);   frag = MD_GL_SRC(circle_frag);  break;
     case PROGRAM_SLAB:     vert = MD_GL_SRC(slab_vert);     frag = MD_GL_SRC(slab_frag);    break;
+    case PROGRAM_SADDLE:   vert = MD_GL_SRC(saddle_vert);   frag = MD_GL_SRC(saddle_frag);  break;
+    case PROGRAM_PROBE:    vert = MD_GL_SRC(probe_vert);    frag = MD_GL_SRC(probe_frag);   break;
     case PROGRAM_LINE:     vert = MD_GL_SRC(line_vert);     frag = MD_GL_SRC(surface_frag); break;
     case PROGRAM_TRIANGLE: vert = MD_GL_SRC(triangle_vert); frag = MD_GL_SRC(surface_frag); break;
     default:               vert = MD_GL_SRC(spline_vert);   frag = MD_GL_SRC(surface_frag); break;
@@ -747,9 +758,10 @@ static bool program_create(program_t* program, uint32_t kind, bool ortho, bool m
     const md_str_t head = {defines, (size_t)len};
     md_str_t shared = {0};
     if (polygon) shared = MD_GL_SRC(polygon_glsl);
+    if (ses) shared = MD_GL_SRC(ses_glsl);
     if (kind == PROGRAM_SPHERE) shared = md_gl_sphere_bounds_glsl();
 
-    static const md_gl_prim_t prims[PROGRAM_COUNT] = {MD_GL_SPHERES, MD_GL_STICKS, MD_GL_CIRCLES, MD_GL_SLABS, MD_GL_LINES, MD_GL_TRIANGLES, MD_GL_SPLINES, MD_GL_SPLINES, MD_GL_SPLINES};
+    static const md_gl_prim_t prims[PROGRAM_COUNT] = {MD_GL_SPHERES, MD_GL_STICKS, MD_GL_CIRCLES, MD_GL_SLABS, MD_GL_SADDLES, MD_GL_PROBES, MD_GL_LINES, MD_GL_TRIANGLES, MD_GL_SPLINES, MD_GL_SPLINES, MD_GL_SPLINES};
     const md_gl_prim_t prim = prims[kind];
     const bool captures = ortho && !marks && capture_layout[prim].size > 0;     // md_gl_capture_begin
 
@@ -1067,6 +1079,60 @@ void md_gl_index_set_polygons(md_gl_index_t* index, const md_gl_polygon_t* polyg
     if (!index_begin(index, count, alloc)) return;
     for (size_t i = 0; i < count; ++i) span_add(index->span, i, polygons[i].point, polygons[i].count);
     md_gl_buffer_set(&index->buffer, MD_GL_U32X4, 2 * count, polygons);
+}
+
+// ### SURFACES ###
+
+void md_gl_ses_free(md_gl_ses_t* surface) {
+    MD_ASSERT(surface);
+    md_gl_subset_free(&surface->exposed);
+    md_gl_index_free(&surface->saddles);
+    md_gl_index_free(&surface->probes);
+    md_gl_buffer_free(&surface->near_probe);
+    *surface = (md_gl_ses_t){0};
+}
+
+void md_gl_ses_set(md_gl_ses_t* surface, const struct md_ses_t* ses, size_t point_count, struct md_allocator_i* alloc) {
+    MD_ASSERT(surface);
+    MD_ASSERT(ses);
+    MD_STATIC_ASSERT(sizeof(md_ses_arc_t) == 16, "An arc is read as one U32X4");
+
+    surface->probe_radius = ses->probe_radius;
+    surface->saddle_count = (uint32_t)ses->num_arcs;
+    surface->probe_count  = (uint32_t)ses->num_probes;
+    md_gl_subset_set(&surface->exposed, ses->atom, ses->num_atoms, point_count, alloc);
+
+    if (index_begin(&surface->saddles, ses->num_arcs, alloc)) {
+        for (size_t i = 0; i < ses->num_arcs; ++i) span_add(surface->saddles.span, i, ses->arc[i].atom, 2);
+        md_gl_buffer_set(&surface->saddles.buffer, MD_GL_U32X4, ses->num_arcs, ses->arc);
+    }
+
+    if (index_begin(&surface->probes, ses->num_probes, alloc)) {
+        typedef struct {
+            md_float3_t pos;
+            uint32_t    near_first;
+            uint32_t    atom[3];
+            uint32_t    near_count;
+        } gl_probe_t;
+        MD_STATIC_ASSERT(sizeof(gl_probe_t) == 32, "A probe is read as two U32X4");
+
+        gl_probe_t* data = md_alloc(alloc, ses->num_probes * sizeof(gl_probe_t));
+        for (size_t i = 0; i < ses->num_probes; ++i) {
+            const md_ses_probe_t* p = &ses->probe[i];
+            data[i] = (gl_probe_t){
+                .pos        = p->pos,
+                .near_first = ses->near_off[i],
+                .atom       = {p->atom[0], p->atom[1], p->atom[2]},
+                .near_count = ses->near_off[i + 1] - ses->near_off[i],
+            };
+            span_add(surface->probes.span, i, p->atom, 3);
+        }
+        md_gl_buffer_set(&surface->probes.buffer, MD_GL_U32X4, 2 * ses->num_probes, data);
+        md_free(alloc, data, ses->num_probes * sizeof(gl_probe_t));
+        md_gl_buffer_set(&surface->near_probe, MD_GL_U32, ses->near_off[ses->num_probes], ses->near_probe);
+    } else {
+        md_gl_buffer_free(&surface->near_probe);
+    }
 }
 
 // ### SPLINES ###
@@ -1713,6 +1779,11 @@ static float batch_reach(const md_gl_batch_t* batch) {
     case MD_GL_LINES:
     case MD_GL_TRIANGLES:
         break;
+    case MD_GL_SADDLES:
+    case MD_GL_PROBES:
+        // On a probe, which touches one of the spheres
+        reach = (batch->points.radius.id ? batch->points.max_radius : 1.0f) + 2.0f * batch->ses.surface->probe_radius;
+        break;
     }
     return fabsf(reach) * 1.01f + 1.0e-2f;
 }
@@ -1723,6 +1794,8 @@ static const md_gl_index_t* batch_index(const md_gl_batch_t* batch) {
     case MD_GL_STICKS:  return batch->sticks.index.count ? &batch->sticks.index : NULL;
     case MD_GL_CIRCLES: return &batch->circles.index;
     case MD_GL_SLABS:   return &batch->slabs.index;
+    case MD_GL_SADDLES: return &batch->ses.surface->saddles;
+    case MD_GL_PROBES:  return &batch->ses.surface->probes;
     default:            return NULL;
     }
 }
@@ -1732,6 +1805,7 @@ static bool batch_valid(const md_gl_batch_t* batch) {
     if (!batch->points.xyz.id) return false;
     if (batch->kind == MD_GL_SPLINES) return batch->splines.spline && batch->splines.spline->count > 0;
     if (batch->count == 0) return false;
+    if ((batch->kind == MD_GL_SADDLES || batch->kind == MD_GL_PROBES) && !batch->ses.surface) return false;
     if (batch->kind == MD_GL_STICKS && (batch->sticks.style_count == 0 || batch->sticks.style_count > MD_GL_MAX_STICK_STYLES)) {
         MD_LOG_ERROR("A batch of sticks needs 1 to %i styles, not %u", MD_GL_MAX_STICK_STYLES, batch->sticks.style_count);
         return false;
@@ -1796,6 +1870,11 @@ static gl_batch_t batch_uniforms(const md_gl_batch_t* batch) {
         break;
     case MD_GL_TRIANGLES:
         u.has |= batch->triangles.normal.id ? HAS_NORMAL : 0;
+        break;
+    case MD_GL_SADDLES:
+    case MD_GL_PROBES:
+        u.radius = batch->ses.surface->probe_radius;
+        coloring = batch->ses.coloring;
         break;
     }
     u.color_mode      = (uint32_t)coloring.mode;
@@ -2114,6 +2193,16 @@ static void draw_batch(const program_t programs[PROGRAM_COUNT], const draw_t* dr
         kind    = PROGRAM_TRIANGLE;
         normal  = batch->triangles.normal;
         break;
+    case MD_GL_SADDLES:
+        kind    = PROGRAM_SADDLE;
+        prim[0] = batch->ses.surface->saddles.buffer;
+        prim[1] = batch->ses.surface->probes.buffer;
+        break;
+    case MD_GL_PROBES:
+        kind    = PROGRAM_PROBE;
+        prim[1] = batch->ses.surface->probes.buffer;
+        prim[2] = batch->ses.surface->near_probe;
+        break;
     }
     const program_t* program = &programs[kind];
 
@@ -2241,7 +2330,7 @@ static void frame_draw(const md_gl_frame_t* frame, bool marks) {
         glBindVertexArray(ctx.vao);
         unit_bind(UNIT_INSTANCES, ctx.instances, false);
         unit_bind(UNIT_BLOCKS,    ctx.blocks,    true);
-        static const char* const kind_name[] = {"Spheres", "Sticks", "Circles", "Slabs", "Splines", "Lines", "Triangles"};
+        static const char* const kind_name[] = {"Spheres", "Sticks", "Circles", "Slabs", "Splines", "Lines", "Triangles", "Saddles", "Probes"};
         for (uint32_t i = 0; i < draw_count; ++i) {
             const md_gl_prim_t kind = draws[i].batch->kind;
             if (i == 0 || draws[i - 1].batch->kind != kind) md_gl_section_push(kind_name[kind]);

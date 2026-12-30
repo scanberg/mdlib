@@ -313,3 +313,38 @@ UTEST(gl_mol, secondary_structure_is_continuous) {
     }
     md_arena_allocator_destroy(arena);
 }
+
+UTEST(gl_mol, a_surface_is_spheres_saddles_and_probes) {
+    md_gl_mol_t mol = some_molecule();
+    const md_gl_ses_t surface = { .probe_radius = 1.4f, .saddle_count = 7, .probe_count = 5 };
+    md_gl_rep_t rep = {
+        .type = MD_GL_REP_SES, .ses = &surface,
+        .pick = { .atom = {100, 110} },
+    };
+    md_gl_batch_t batches[8];
+    size_t count = md_gl_mol_batches(batches, MD_COUNTOF(batches), &mol, &rep);
+    ASSERT_EQ(3u, count);
+    const md_gl_batch_t* spheres = find_batch(batches, count, MD_GL_SPHERES);
+    const md_gl_batch_t* saddles = find_batch(batches, count, MD_GL_SADDLES);
+    const md_gl_batch_t* probes  = find_batch(batches, count, MD_GL_PROBES);
+    ASSERT_TRUE(spheres && saddles && probes);
+
+    // The atoms as they are, those with a patch of their own. The rest is of all points: it is shown when the atoms are
+    EXPECT_EQ(1.0f, spheres->spheres.scale);
+    EXPECT_TRUE(spheres->subset == &surface.exposed);
+    EXPECT_TRUE(saddles->subset == NULL);
+    EXPECT_EQ(7u, saddles->count);
+    EXPECT_EQ(5u, probes->count);
+    for (size_t i = 0; i < count; ++i) EXPECT_EQ(100u, batches[i].pick_points);
+
+    // Of a part of the molecule
+    const md_gl_subset_t part = { .count = 10, .size = 4 };
+    rep.subset = &part;
+    count = md_gl_mol_batches(batches, MD_COUNTOF(batches), &mol, &rep);
+    EXPECT_EQ(3u, count);
+    for (size_t i = 0; i < count; ++i) EXPECT_TRUE(batches[i].subset == &part);
+
+    // None was given
+    rep.ses = NULL;
+    EXPECT_EQ(0u, md_gl_mol_batch_count(&mol, &rep));
+}
