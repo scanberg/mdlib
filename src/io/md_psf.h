@@ -30,7 +30,8 @@ extern "C" {
 //
 // Read: the atoms (segments become the chains), their charges and masses, and the bonds. Elements are inferred from
 // names and masses: a PSF has none. Massless particles (lone pairs, the fourth site of a TIP4P water) are virtual sites,
-// but in a file which gives no particle a mass. The angles, dihedrals and the rest are not read.
+// but in a file which gives no particle a mass. Masses which were repartitioned to the hydrogens, as CHARMM-GUI writes them,
+// are kept, and tell the elements all the same. The angles, dihedrals and the rest are not read.
 //
 // A PSF holds no coordinates. These come from another file - a PDB file of the same atoms, a NAMD binary coordinate
 // file (md_namdbin.h), or the first frame of a DCD trajectory - in whatever order they are loaded.

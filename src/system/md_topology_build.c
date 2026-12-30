@@ -19,16 +19,8 @@
 #define TOPO_LOG_INFO(prefix, fmt, ...)  MD_LOG_INFO("%s: " fmt, prefix, ##__VA_ARGS__)
 #define TOPO_LOG_ERROR(prefix, fmt, ...) MD_LOG_ERROR("%s: " fmt, prefix, ##__VA_ARGS__)
 
-// The element of an atom from its name and mass, for a topology without ATOMIC_NUMBER. The name first when its
-// element is of about the mass (hydrogen mass repartitioning puts some 3 Da on a hydrogen), else the mass alone.
-static md_atomic_number_t topology_infer_element(md_str_t name, md_str_t res_name, size_t res_size, double mass) {
-    const md_atomic_number_t z = md_atomic_number_infer_from_label(name, res_name, res_size);
-    if (z) {
-        const double m = md_atomic_number_mass(z);
-        // Within what hydrogen mass repartitioning moves (some 2 Da from a heavy atom, onto a hydrogen of up to 4):
-        // a name that reads as another element than the mass (SIA, silicon not sulfur) is not trusted
-        if (mass <= 0.0 || fabs(mass - m) <= 2.5 || (z == 1 && mass < 4.5)) return z;
-    }
+// The element of an atom from its mass alone, 0 for none
+static md_atomic_number_t topology_element_of_mass(double mass) {
     if (!(mass > 0.0)) return 0;
     const md_atomic_number_t exact = md_atomic_number_infer_from_mass((float)mass);
     if (exact) return exact;
@@ -43,6 +35,25 @@ static md_atomic_number_t topology_infer_element(md_str_t name, md_str_t res_nam
         }
     }
     return best;
+}
+
+// The element of an atom from its name and mass, for a topology without ATOMIC_NUMBER. The name first when its
+// element is of about the mass, else the mass alone. The mass is that of the topology, and that before hydrogen mass
+// repartitioning, where there was any (topology_undo_repartitioning).
+static md_atomic_number_t topology_infer_element(md_str_t name, md_str_t res_name, size_t res_size, double mass, double mass_before) {
+    const md_atomic_number_t z = md_atomic_number_infer_from_label(name, res_name, res_size);
+    if (z) {
+        const double m = md_atomic_number_mass(z);
+        // Within what it moves from an atom to one hydrogen, for those whose bonds are not given: a name that reads as
+        // another element than the mass (SIA, silicon not sulfur) is not trusted. Of a hydrogen which was given some only
+        // the mass before counts: HE1 is no helium
+        if (mass <= 0.0 || fabs(mass_before - m) <= 2.5 || (mass <= mass_before && fabs(mass - m) <= 2.5) || (z == 1 && mass < 4.5)) return z;
+    }
+    // A mass which is an element's own has nothing taken from it, also next to a hydrogen of 2 Da or 3: that is an isotope
+    const md_atomic_number_t exact = md_atomic_number_infer_from_mass((float)mass);
+    if (exact) return exact;
+    const md_atomic_number_t before = topology_element_of_mass(mass_before);
+    return before ? before : topology_element_of_mass(mass);
 }
 
 // Whether any of the atoms has a mass. A file which gives all of them as 0 does not know them: they are then not used
@@ -104,19 +115,47 @@ static bool topology_check(const md_topology_desc_t* d) {
     return true;
 }
 
-// The bonds of the topology, after those list has: each pair once, in their order, and none of a virtual site of sys
-static size_t topology_push_bonds(md_bond_list_t* list, const md_system_t* sys, const md_topology_desc_t* d, md_temp_scope_t temp) {
-    const size_t n = d->num_bonds, before = md_bond_list_count(list);
-    if (n == 0) return 0;
-    const md_bond_flags_t flags = md_bond_flags_set_origin(MD_BOND_FLAG_NONE, d->bonds_complete ? MD_BOND_ORIGIN_TOPOLOGY : MD_BOND_ORIGIN_FILE);
-
+// Of each bond of the topology whether its pair was given before. NULL without bonds
+static uint8_t* topology_bonds_again(const md_topology_desc_t* d, md_temp_scope_t temp) {
+    const size_t n = d->num_bonds;
+    if (n == 0) return NULL;
     uint64_t* key   = md_temp_alloc_array(temp, uint64_t, n);
     uint32_t* order = md_temp_alloc_array(temp, uint32_t, n);
     uint8_t*  again = md_temp_alloc_array(temp, uint8_t, n);
-    for (size_t b = 0; b < n; ++b) key[b] = md_bond_key(d->bonds[b], flags);
+    for (size_t b = 0; b < n; ++b) key[b] = md_bond_key(d->bonds[b], MD_BOND_FLAG_NONE);
     md_argsort_radix_u64(order, key, n);    // stable: the first of a pair comes first
     again[order[0]] = 0;
     for (size_t k = 1; k < n; ++k) again[order[k]] = key[order[k]] == key[order[k - 1]];
+    return again;
+}
+
+// The masses before hydrogen mass repartitioning, for longer time steps: it moves some 2 Da to each hydrogen from the atom
+// it is bonded to, 6 of the 12 of a methyl carbon. What a hydrogen has too much is given back to that atom. The bonds tell
+// what the masses do not: a sulfur which gave to two hydrogens is as heavy as a silicon.
+static const double* topology_undo_repartitioning(const md_topology_desc_t* d, const uint8_t* again, md_temp_scope_t temp) {
+    if (!d->mass || d->num_bonds == 0) return d->mass;
+    const double hydrogen = md_atomic_number_mass(1);
+    double* before = md_temp_alloc_array(temp, double, d->num_atoms);
+    md_memcpy(before, d->mass, d->num_atoms * sizeof(double));
+    for (size_t b = 0; b < d->num_bonds; ++b) {
+        if (again[b]) continue;
+        size_t h = (size_t)d->bonds[b].idx[0], x = (size_t)d->bonds[b].idx[1];
+        if (d->mass[h] > d->mass[x]) { const size_t t = h; h = x; x = t; }
+        // The lighter of the two, of up to 4 Da. Of two alike (the hydrogens of a rigid water) neither gave to the other
+        if (d->mass[h] > hydrogen + 0.1 && d->mass[h] < 4.5 && d->mass[h] < d->mass[x]) {
+            before[x] += d->mass[h] - hydrogen;
+            before[h] = hydrogen;
+        }
+    }
+    return before;
+}
+
+// The bonds of the topology, after those list has: each pair once (again: topology_bonds_again), in their order, and none
+// of a virtual site of sys
+static size_t topology_push_bonds(md_bond_list_t* list, const md_system_t* sys, const md_topology_desc_t* d, const uint8_t* again) {
+    const size_t n = d->num_bonds, before = md_bond_list_count(list);
+    if (n == 0) return 0;
+    const md_bond_flags_t flags = md_bond_flags_set_origin(MD_BOND_FLAG_NONE, d->bonds_complete ? MD_BOND_ORIGIN_TOPOLOGY : MD_BOND_ORIGIN_FILE);
 
     md_array_ensure(list->pairs, before + n, sys->alloc);
     md_array_ensure(list->flags, before + n, sys->alloc);
@@ -158,6 +197,7 @@ bool md_topology_system_init(md_system_t* sys, const md_topology_desc_t* desc) {
     md_system_reset(sys);
     md_allocator_i* alloc = sys->alloc;
     const size_t N = d.num_atoms, R = d.res_name.count;
+    const uint8_t* again = topology_bonds_again(&d, temp);
 
     // ## Residues
     if (R) {
@@ -185,6 +225,7 @@ bool md_topology_system_init(md_system_t* sys, const md_topology_desc_t* desc) {
     } else {
         // Elements
         md_atomic_number_t* z = md_temp_alloc_array(temp, md_atomic_number_t, N);
+        const double* before = topology_undo_repartitioning(&d, again, temp);
         size_t num_inferred = 0;
         for (size_t r = 0; r < MD_MAX(R, 1); ++r) {
             const size_t beg = R ? d.res_offset[r] : 0, end = R ? d.res_offset[r + 1] : N;
@@ -196,7 +237,8 @@ bool md_topology_system_init(md_system_t* sys, const md_topology_desc_t* desc) {
                 } else if (d.mass && d.mass[i] == 0.0) {
                     z[i] = 0;   // an extra point, whatever its name reads as: OM of CHARMM's TIP4P is no oxygen
                 } else {
-                    z[i] = topology_infer_element(md_str_source_get(d.atom_name, i), res_name, R ? end - beg : 0, d.mass ? d.mass[i] : 0.0);
+                    z[i] = topology_infer_element(md_str_source_get(d.atom_name, i), res_name, R ? end - beg : 0,
+                                                  d.mass ? d.mass[i] : 0.0, d.mass ? before[i] : 0.0);
                     num_inferred += z[i] != 0;
                 }
             }
@@ -246,7 +288,7 @@ bool md_topology_system_init(md_system_t* sys, const md_topology_desc_t* desc) {
     }
 
     // ## Bonds
-    topology_push_bonds(&sys->given_bond, sys, &d, temp);
+    topology_push_bonds(&sys->given_bond, sys, &d, again);
     if (d.bonds_complete) md_system_set_bonds_complete(sys);
 
     if (!by_name) md_system_augment_particle_types(sys);
@@ -347,7 +389,7 @@ bool md_topology_system_supplement(md_system_t* sys, const md_topology_desc_t* d
         md_bond_list_t given = {0};
         md_array_ensure(given.pairs, d.num_bonds + num_interactions, sys->alloc);
         md_array_ensure(given.flags, d.num_bonds + num_interactions, sys->alloc);
-        const size_t num_topology = topology_push_bonds(&given, sys, &d, temp);
+        const size_t num_topology = topology_push_bonds(&given, sys, &d, topology_bonds_again(&d, temp));
         for (size_t i = 0; i < old_count; ++i) {
             if (!md_bond_is_interaction(old->flags[i])) continue;
             md_array_push_no_grow(given.pairs, old->pairs[i]);

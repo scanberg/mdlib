@@ -320,6 +320,58 @@ UTEST(topology, without_an_element) {
 }
 
 // What does not hold together is refused, and the system is as it was
+// Masses as hydrogen mass repartitioning leaves them, of which the bonds tell where they went: CHARMM-GUI writes PSF files so
+UTEST(topology, repartitioned_masses) {
+    md_allocator_i* arena = md_arena_allocator_create(md_get_heap_allocator(), MD_MEGABYTES(1));
+    // Of an ammonium, a methylene, a silicon as heavy as a sulfur is not, and a methyl. Some of the names tell another
+    // element (CE, HE1, CD) or none (X9, Y1)
+    enum { ATOMS = 17 };
+    static const char* name[ATOMS] = { "NZ", "HZ1", "HZ2", "HZ3", "CE", "HE1", "HE2", "SD", "SIA", "HA1", "HA2", "X9", "Y1", "Y2", "Y3", "CD", "O1" };
+    static const int      z[ATOMS] = {  7,    1,     1,     1,     6,    1,     1,     16,   14,    1,     1,     6,    1,    1,    1,    6,    8   };
+    static const double mass[ATOMS] = { 7.959, 3.024, 3.024, 3.024, 7.979, 3.024, 3.024, 32.06, 24.053, 3.024, 3.024, 5.963, 3.024, 3.024, 3.024, 12.011, 15.999 };
+    static const md_atom_pair_t bonds[] = { {{0, 1}}, {{0, 2}}, {{0, 3}}, {{0, 4}}, {{4, 5}}, {{6, 4}}, {{4, 7}}, {{7, 8}}, {{8, 9}}, {{8, 10}}, {{8, 11}}, {{11, 12}}, {{13, 11}}, {{11, 14}}, {{0, 15}}, {{15, 16}} };
+    const size_t num_bonds = sizeof(bonds) / sizeof(bonds[0]);
+    md_str_t names[ATOMS];
+    for (size_t i = 0; i < ATOMS; ++i) names[i] = md_str_from_cstr(name[i]);
+
+    // And the same with every bond from both of its atoms
+    md_atom_pair_t both[2 * sizeof(bonds) / sizeof(bonds[0])];
+    for (size_t b = 0; b < num_bonds; ++b) {
+        both[2 * b] = bonds[b];
+        both[2 * b + 1].idx[0] = bonds[b].idx[1];
+        both[2 * b + 1].idx[1] = bonds[b].idx[0];
+    }
+    for (int twice = 0; twice < 2; ++twice) {
+        md_system_t sys = { .alloc = arena };
+        const md_topology_desc_t desc = {
+            .num_atoms = ATOMS, .atom_name = md_str_source(names, ATOMS), .mass = mass,
+            .bonds = twice ? both : bonds, .num_bonds = twice ? 2 * num_bonds : num_bonds, .bonds_complete = true,
+        };
+        ASSERT_TRUE(md_topology_system_init(&sys, &desc));
+        for (size_t i = 0; i < ATOMS; ++i) {
+            EXPECT_EQ(z[i], md_atom_atomic_number(&sys.atom, i));
+            EXPECT_EQ(MD_PARTICLE_ATOM, md_atom_particle_kind(&sys.atom, i));
+            EXPECT_NEAR((float)mass[i], md_atom_mass(&sys.atom, i), 1e-4f);     // Which is what the run had
+        }
+        EXPECT_EQ(num_bonds, md_bond_list_count(&sys.given_bond));
+        md_system_free(&sys);
+    }
+
+    // Deuterium is as heavy as such a hydrogen can be, but took nothing: the carbon has all of its mass
+    static const char* deuterated_name[4] = { "X1", "D1", "D2", "D3" };
+    static const double deuterated_mass[4] = { 12.011, 2.014, 2.014, 2.014 };
+    static const md_atom_pair_t deuterated_bonds[3] = { {{0, 1}}, {{0, 2}}, {{0, 3}} };
+    for (size_t n = 3; n <= 4; ++n) {       // Two of them, which would make a nitrogen of it, and three
+        for (size_t i = 0; i < n; ++i) names[i] = md_str_from_cstr(deuterated_name[i]);
+        md_system_t sys = { .alloc = arena };
+        ASSERT_TRUE(md_topology_system_init(&sys, &(md_topology_desc_t){ .num_atoms = n, .atom_name = md_str_source(names, n), .mass = deuterated_mass, .bonds = deuterated_bonds, .num_bonds = n - 1 }));
+        EXPECT_EQ(6, md_atom_atomic_number(&sys.atom, 0));
+        for (size_t i = 1; i < n; ++i) EXPECT_EQ(1, md_atom_atomic_number(&sys.atom, i));
+        md_system_free(&sys);
+    }
+    md_arena_allocator_destroy(arena);
+}
+
 UTEST(topology, refused) {
     md_allocator_i* arena = md_arena_allocator_create(md_get_heap_allocator(), MD_MEGABYTES(1));
     md_system_t sys = { .alloc = arena };
