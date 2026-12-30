@@ -34,11 +34,11 @@ typedef struct md_topology_desc_t {
 
     // The atoms: atomic_number or atom_name, or both. A source of strings is of nothing ({0}) or of one for each atom
     size_t num_atoms;
-    const int64_t*  atomic_number;  // NULL for none, <= 0 for one not known: inferred from the name and the mass. One they
-                                    // do not tell is a virtual site if its mass is 0, or without masses its number is
+    const int64_t*  atomic_number;  // NULL for none, <= 0 for one not known: inferred from the name and the mass. One of no
+                                    // mass is a virtual site, and without masses one given as 0 whose name does not tell
     md_str_source_t atom_name;      // none: the symbols of the elements
     md_str_source_t atom_type;      // force field types, or none
-    const double*   mass;           // Da, NULL for none: those of the elements
+    const double*   mass;           // Da, NULL for none, which all of them 0 is as well: those of the elements
     const double*   charge;         // e, NULL for none
 
     // The residues, as many as have a name: none for a system without

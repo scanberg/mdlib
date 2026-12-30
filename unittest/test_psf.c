@@ -79,6 +79,93 @@ UTEST(psf, builds_a_system_without_coordinates) {
     md_arena_allocator_destroy(arena);
 }
 
+// CHARMM's TIP4P: its fourth site has no mass, and a name which reads as an oxygen
+UTEST(psf, massless_sites) {
+    static const char* text =
+        "PSF EXT\n"
+        "\n"
+        "         1 !NTITLE\n"
+        " REMARKS two waters of four sites\n"
+        "\n"
+        "         8 !NATOM\n"
+        "         1 WAT      1        TP4      OH2      OWT4      0.000000       15.9994           0\n"
+        "         2 WAT      1        TP4      H1       HWT4      0.520000        1.0080           0\n"
+        "         3 WAT      1        TP4      H2       HWT4      0.520000        1.0080           0\n"
+        "         4 WAT      1        TP4      OM       MWT4     -1.040000        0.0000           0\n"
+        "         5 WAT      2        TP4      OH2      OWT4      0.000000       15.9994           0\n"
+        "         6 WAT      2        TP4      H1       HWT4      0.520000        1.0080           0\n"
+        "         7 WAT      2        TP4      H2       HWT4      0.520000        1.0080           0\n"
+        "         8 WAT      2        TP4      OM       MWT4     -1.040000        0.0000           0\n"
+        "\n"
+        "         8 !NBOND: bonds\n"
+        "         1         2         1         3         2         3         1         4\n"
+        "         5         6         5         7         6         7         5         8\n";
+    md_allocator_i* arena = md_arena_allocator_create(md_get_heap_allocator(), MD_MEGABYTES(4));
+    const md_str_t path = MD_STR_LIT("md_unittest_massless.psf");
+    ASSERT_TRUE(psf_write_text(path, text));
+    md_system_t sys = { .alloc = arena };
+    md_system_state_t state = { .alloc = arena };
+    ASSERT_TRUE(md_psf_system_init_from_file(&sys, &state, path, NULL));
+    ASSERT_EQ(8u, sys.atom.count);
+    static const int z[4] = { 8, 1, 1, 0 };
+    for (size_t i = 0; i < 8; ++i) {
+        EXPECT_EQ(z[i % 4], md_atom_atomic_number(&sys.atom, i));
+        EXPECT_EQ(i % 4 == 3 ? MD_PARTICLE_VIRTUAL_SITE : MD_PARTICLE_ATOM, md_atom_particle_kind(&sys.atom, i));
+    }
+    EXPECT_EQ(0.0f, md_atom_radius(&sys.atom, 3));
+    EXPECT_TRUE(md_str_eq_cstr(md_atom_name(&sys.atom, 3), "OM"));
+    EXPECT_EQ(6u, md_bond_list_count(&sys.given_bond));     // Without the two to the sites
+    const md_attribute_t* charge = md_attributes_find(&sys.attributes, MD_STR_LIT("atom/charge"));
+    ASSERT_TRUE(charge != NULL);
+    EXPECT_NEAR(-1.04f, ((const float*)charge->data)[3], 1e-5f);    // Which is where its charge is
+
+    // Each site is of its water, which is one
+    ASSERT_TRUE(md_system_infer(&sys, &state, NULL));
+    EXPECT_EQ(2u, sys.molecule.count);
+    EXPECT_EQ(MD_RESIDUE_KIND_WATER, md_system_residue_kind(&sys, 0));
+    ASSERT_TRUE(md_psf_system_supplement_from_file(&sys, path, NULL));
+    EXPECT_EQ(6u, sys.bond.count);
+    md_system_free(&sys);
+    remove(path.ptr);
+    md_arena_allocator_destroy(arena);
+}
+
+// A file which gives every particle a mass of 0 has none to give: its atoms are atoms, of the masses of their elements
+UTEST(psf, no_masses) {
+    static const char* text =
+        "PSF EXT\n"
+        "\n"
+        "         1 !NTITLE\n"
+        " REMARKS no masses\n"
+        "\n"
+        "         3 !NATOM\n"
+        "         1 WAT      1        TIP3     OH2      OT       -0.834000        0.0000           0\n"
+        "         2 WAT      1        TIP3     H1       HT        0.417000        0.0000           0\n"
+        "         3 WAT      1        TIP3     H2       HT        0.417000        0.0000           0\n"
+        "\n"
+        "         2 !NBOND: bonds\n"
+        "         1         2         1         3\n";
+    md_allocator_i* arena = md_arena_allocator_create(md_get_heap_allocator(), MD_MEGABYTES(4));
+    const md_str_t path = MD_STR_LIT("md_unittest_no_masses.psf");
+    ASSERT_TRUE(psf_write_text(path, text));
+    md_system_t sys = { .alloc = arena };
+    md_system_state_t state = { .alloc = arena };
+    ASSERT_TRUE(md_psf_system_init_from_file(&sys, &state, path, NULL));
+    ASSERT_EQ(3u, sys.atom.count);
+    EXPECT_EQ(8, md_atom_atomic_number(&sys.atom, 0));
+    EXPECT_EQ(1, md_atom_atomic_number(&sys.atom, 2));
+    EXPECT_EQ(MD_PARTICLE_ATOM, md_atom_particle_kind(&sys.atom, 0));
+    EXPECT_NEAR(15.999f, md_atom_mass(&sys.atom, 0), 0.01f);
+    EXPECT_EQ(2u, md_bond_list_count(&sys.given_bond));
+    EXPECT_TRUE(md_attributes_find(&sys.attributes, MD_STR_LIT("atom/charge")) != NULL);
+    EXPECT_TRUE(md_attributes_find(&sys.attributes, MD_STR_LIT("atom/mass")) == NULL);
+    ASSERT_TRUE(md_psf_system_supplement_from_file(&sys, path, NULL));
+    EXPECT_TRUE(md_attributes_find(&sys.attributes, MD_STR_LIT("atom/mass")) == NULL);
+    md_system_free(&sys);
+    remove(path.ptr);
+    md_arena_allocator_destroy(arena);
+}
+
 UTEST(namdbin, coordinates_in_either_byte_order) {
     md_allocator_i* arena = md_arena_allocator_create(md_get_heap_allocator(), MD_MEGABYTES(4));
     const md_str_t path = MD_STR_LIT("md_unittest.coor");

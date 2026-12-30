@@ -45,6 +45,14 @@ static md_atomic_number_t topology_infer_element(md_str_t name, md_str_t res_nam
     return best;
 }
 
+// Whether any of the atoms has a mass. A file which gives all of them as 0 does not know them: they are then not used
+static bool topology_has_mass(const md_topology_desc_t* d) {
+    for (size_t i = 0; d->mass && i < d->num_atoms; ++i) {
+        if (d->mass[i] > 0.0) return true;
+    }
+    return false;
+}
+
 // Particles without an element and without a mass are virtual sites (extra points); bonds to them are dropped, as
 // for a GROMACS topology: a site is tied to its atom by its construction, and kept with its molecule by inference.
 // Without masses it is those whose atomic number is given as 0: one which is not given at all is only not known.
@@ -141,6 +149,7 @@ bool md_topology_system_init(md_system_t* sys, const md_topology_desc_t* desc) {
         return false;
     }
     if (!topology_check(&d)) return false;
+    if (!topology_has_mass(&d)) d.mass = NULL;
 
     md_temp_scope_t temp = md_temp_begin_avoid(sys->alloc);
     md_allocator_i* temp_alloc = md_temp_allocator(temp);
@@ -184,8 +193,8 @@ bool md_topology_system_init(md_system_t* sys, const md_topology_desc_t* desc) {
                 const int64_t given = d.atomic_number ? d.atomic_number[i] : -1;
                 if (given > 0 && given <= 118) {
                     z[i] = (md_atomic_number_t)given;
-                } else if (given == 0 && d.mass && d.mass[i] == 0.0) {
-                    z[i] = 0;   // an extra point
+                } else if (d.mass && d.mass[i] == 0.0) {
+                    z[i] = 0;   // an extra point, whatever its name reads as: OM of CHARMM's TIP4P is no oxygen
                 } else {
                     z[i] = topology_infer_element(md_str_source_get(d.atom_name, i), res_name, R ? end - beg : 0, d.mass ? d.mass[i] : 0.0);
                     num_inferred += z[i] != 0;
@@ -288,6 +297,7 @@ bool md_topology_system_supplement(md_system_t* sys, const md_topology_desc_t* d
         return false;
     }
     if (!topology_check(&d)) return false;
+    if (!topology_has_mass(&d)) d.mass = NULL;
     if (d.atom_name.count == 0) {
         TOPO_LOG_ERROR(d.format, "without the names of its atoms nothing tells whether they are those of the loaded system");
         return false;
