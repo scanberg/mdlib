@@ -3751,6 +3751,64 @@ static double iso_mesh_volume(const md_gto_iso_mesh_t* m) {
     return v / 6.0;
 }
 
+// Every vertex of an orbital's surface, and not some of them: within the tolerance of the projection of where the field is
+// the iso value, and its normal along the gradient there. Near a saddle the gradient is small and turns fast, and the
+// last step of the projection is not a small error (step_is_last). One orbital alone and several have kernels of their own.
+UTEST(gto_iso_gpu_lib, every_vertex_is_on_the_surface) {
+    iso_gpu_t g;
+    if (!iso_gpu_init(&g)) { iso_gpu_free(&g); UTEST_SKIP(iso_gpu_no_device()); }
+    md_gto_iso_gpu_initialize(g.dev);
+    iso_dens_src_t s;
+    ASSERT_TRUE(iso_dens_src_load(&s, "mol.h5"));
+    enum { NF = 12 };
+    const size_t lumo = vlx_test_lumo_idx(&s.t, MD_STR_LIT("orbital/alpha/occupation"));
+    const double iso = 0.03, h = 0.2;
+    md_allocator_i* alloc = md_get_heap_allocator();
+    md_gto_iso_field_t* fields[NF];
+    for (int f = 0; f < NF; ++f) {
+        fields[f] = md_gto_iso_field_create(&s.basis, s.xyz, 0, s.C + (lumo - NF / 2 + f) * s.num_ao, alloc);
+        ASSERT_TRUE(fields[f] != NULL);
+    }
+    for (int nf = 1; nf <= 4; nf += 3) {
+        double off = 0.0, turned = 0.0;
+        size_t count = 0;
+        for (int first = 0; first < NF; first += nf) {
+            md_gto_iso_gpu_set_t* set = md_gto_iso_gpu_set_create(g.s, &s.basis, s.xyz, 0, (const md_gto_iso_field_t* const*)fields + first, (uint32_t)nf, alloc);
+            ASSERT_TRUE(set != NULL);
+            md_gto_iso_gpu_desc_t gd = {.cell_size = h, .project_iterations = 8, .relax_iterations = 3};
+            for (int f = 0; f < nf; ++f) gd.iso[f] = iso;
+            md_gto_iso_gpu_mesh_t gm;
+            ASSERT_TRUE(md_gto_iso_gpu_extract(g.s, set, &gd, &gm));
+            for (int f = 0; f < nf; ++f) {
+                md_gto_iso_mesh_t m;
+                ASSERT_TRUE(md_gto_iso_gpu_mesh_read(g.s, &gm, (uint32_t)f, &m, alloc));
+                double* val  = md_alloc(alloc, sizeof(double) * 4 * m.vertex_count);
+                double* grad = val + m.vertex_count;
+                md_gto_iso_field_evaluate(fields[first + f], m.position, m.vertex_count, 0, val, grad);
+                for (size_t v = 0; v < m.vertex_count; ++v) {
+                    const double* gr = grad + 3 * v;
+                    const double len = sqrt(gr[0] * gr[0] + gr[1] * gr[1] + gr[2] * gr[2]);
+                    const double c   = -(m.normal[3 * v] * gr[0] + m.normal[3 * v + 1] * gr[1] + m.normal[3 * v + 2] * gr[2]) / len * (val[v] < 0.0 ? -1.0 : 1.0);
+                    off    = MD_MAX(off, fabs(fabs(val[v]) - iso) / len);
+                    turned = MD_MAX(turned, acos(MD_CLAMP(c, -1.0, 1.0)));
+                }
+                count += m.vertex_count;
+                md_free(alloc, val, sizeof(double) * 4 * m.vertex_count);
+                md_gto_iso_mesh_free(&m);
+            }
+            md_gto_iso_gpu_mesh_free(g.s, &gm);
+            md_gto_iso_gpu_set_destroy(g.s, set);
+        }
+        printf("  %d at once: %zu vertices, at most %.4f h off the surface, normals %.2f degrees\n", nf, count, off / h, MD_RAD_TO_DEG(turned));
+        EXPECT_LT(off, 1.5e-2 * h);     // converged within 1e-2 h (ISOG_NEWTON_TOL_EXP), or predicted to be
+        EXPECT_LT(turned, 0.1);
+    }
+    for (int f = 0; f < NF; ++f) md_gto_iso_field_destroy(fields[f]);
+    iso_dens_src_free(&s);
+    md_gto_iso_gpu_shutdown();
+    iso_gpu_free(&g);
+}
+
 // Sets of orbitals, one and several, on a system of thousands of shells (copies of a molecule side by side, each with
 // some of its frontier orbitals): the shells ordered in space with their blocks passed over, the angular part as one
 // polynomial. Closed surfaces of the CPU's Euler characteristic, which a piece passed over would change, enclosing the

@@ -3793,6 +3793,19 @@ void iso_comp_model(uint3 gid : SV_GroupID, uint tid : SV_GroupIndex) {
 #define EL_GROUP 128
 groupshared float4 el_lohi[2 * 32];
 
+// The error after a Newton step of length s from where the field is f with a gradient of length gl, predicted instead of
+// checked by another evaluation: about |f''| / (2 |f'|) s^2 along the gradient, with |f''| / |f'| ~ |f'| / |f| for the
+// exponentially decaying fields here. Predicted well below the tolerance: done (its normal and values then those of the
+// evaluation before the step). Where the gradient is small for the value (a saddle near the surface) f'' does not fall
+// with it: |f''| ~ 4 |f| / bohr^2, a decay of 2 per bohr. And K s is about what the gradient turns by over the step: it
+// is evaluated again where that is much for a normal
+bool step_is_last(float f, float gl, float s) {
+    IsoArgs a = MD_ARGS;
+    f = max(abs(f), 1.0e-30);
+    float K = max(gl / f, 4.0 * f / gl);
+    return 0.5 * K * s * s < 0.1 * a.tol && K * s < 0.03;
+}
+
 // One orbital (one function, one field): the whole Newton projection of 128 consecutive vertices per
 // group (a brick's vertices are contiguous) in one launch, instead of an evaluation and a step
 // (iso_newton) per iteration, each a launch over every vertex and a barrier however few vertices still
@@ -3918,10 +3931,7 @@ void iso_project_list_f1(uint3 gid : SV_GroupID, uint tid : SV_GroupIndex) {
                     float len = abs(step) * gl;
                     if (len > a.step_max) step *= a.step_max / len;
                     p[v] = p[v] - step * g;
-                    if (len <= a.step_max) {      // the error after the step predicted (iso_newton)
-                        float K = gl / max(abs(sg[v] * gv[v].w), 1.0e-30);
-                        if (0.5 * K * sd * sd < 0.1 * a.tol) done[v] = 2u;
-                    }
+                    if (len <= a.step_max && step_is_last(gv[v].w, gl, sd)) done[v] = 2u;
                 }
             }
         }
@@ -4419,15 +4429,11 @@ void iso_newton(uint3 tid : SV_DispatchThreadID) {
     if (len > a.step_max) step *= a.step_max / len;
     a.vpos[v] = float4(pv.xyz - step * g, sg);
     if (len <= a.step_max) {
-        // the error after this step predicted instead of checked by another evaluation: about
-        // |f''| / (2 |f'|) s^2 along the gradient, with |f''| / |f'| ~ |f'| / |f| for the exponentially
-        // decaying fields here. Predicted well below the tolerance: done (its normal and values then
-        // those of the evaluation before the step). A density's (field_decays), where the gradient is small for the value (a saddle near the
-        // surface) f'' does not fall with it: |f''| ~ 4 |f| / bohr^2, a decay of 2 per bohr. And K s is about what the
-        // gradient turns by over the step: it is evaluated again where that is much for a normal
-        float K = gl / max(abs(sg * gv.w), 1.0e-30), turn = 0.0;
-        if (field_decays()) { K = max(K, 4.0 * abs(gv.w) / gl); turn = K * s; }
-        if (0.5 * K * s * s < 0.1 * a.tol && turn < 0.03) a.vdone[v] = 2u;
+        if (a.comp_kind == 0u) {
+            if (step_is_last(gv.w, gl, s)) a.vdone[v] = 2u;
+        } else if (0.5 * gl / max(abs(gv.w), 1.0e-30) * s * s < 0.1 * a.tol) {
+            a.vdone[v] = 2u;
+        }
     }
 }
 
