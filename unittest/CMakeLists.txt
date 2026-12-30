@@ -58,6 +58,7 @@ set (SRC_FILES
     test_gl_cartoon.c
     test_gl_glyph.c
     test_gl_mol.c
+    test_label.c
     test_monomer.c
     test_geom.c
     test_sort.c

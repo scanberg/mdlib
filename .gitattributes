@@ -5,3 +5,5 @@ unittest/vial_golden/** text eol=lf
 # vial_spec.prelude_matches)
 docs/vial_reference.md text eol=lf
 src/vial/prelude.vial text eol=lf
+# The texture of the font of the labels (tools/gen_label_font.py)
+src/gfx/md_label_font.r8 binary

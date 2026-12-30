@@ -299,6 +299,8 @@ set(MD_GFX_FILES
   src/gfx/md_gl_gbuffer.h
   src/gfx/md_gl_glyph.c
   src/gfx/md_gl_glyph.h
+  src/gfx/md_gl_label.c
+  src/gfx/md_gl_label.h
   src/gfx/md_gl_list.c
   src/gfx/md_gl_list.h
   src/gfx/md_gl_mol.c
@@ -311,6 +313,9 @@ set(MD_GFX_FILES
   src/gfx/md_gl_util.h
   src/gfx/md_gl_volume.c
   src/gfx/md_gl_volume.h
+  src/gfx/md_label.c
+  src/gfx/md_label.h
+  src/gfx/md_label_font.inl
   src/gfx/md_light.h
 )
 
@@ -452,6 +457,11 @@ set(GL_VOLUME_SHADER_FILES
   src/shaders/volume/volume_point_colors.comp
 )
 
+set(GL_LABEL_SHADER_FILES
+  src/shaders/label/label.vert
+  src/shaders/label/label.frag
+)
+
 # The GTO critical point search: its kernels share one argument struct.
 set(TOPO_GTO_SLANG_FILE src/shaders/topo/topo_gto_cube.slang)
 
@@ -578,6 +588,8 @@ create_resources("${GL_GBUFFER_SHADER_FILES}" "gen/gl_gbuffer_shaders.inl")
 create_resources("${GL_POST_SHADER_FILES}"    "gen/gl_post_shaders.inl")
 create_resources("${GL_SURFACE_SHADER_FILES}" "gen/gl_surface_shaders.inl")
 create_resources("${GL_VOLUME_SHADER_FILES}"  "gen/gl_volume_shaders.inl")
+create_resources("${GL_LABEL_SHADER_FILES}"   "gen/gl_label_shaders.inl")
+create_resources("src/gfx/md_label_font.r8"   "gen/label_font.inl")
 create_resources("${CMAKE_CURRENT_SOURCE_DIR}/src/vial/prelude.vial" "gen/vial_prelude.inl")
 
 # Detect AppleClang vs other Clang
@@ -804,7 +816,7 @@ if (MD_ENABLE_HDF5 AND NOT MD_HAS_PARENT AND (TARGET md_unittest OR TARGET md_be
   endforeach()
 endif()
 
-set(SHADER_FILES ${GL_PRELUDE_SHADER_FILES} ${GL_SHADER_FILES} ${GL_GBUFFER_SHADER_FILES} ${GL_POST_SHADER_FILES} ${GL_SURFACE_SHADER_FILES} ${GL_VOLUME_SHADER_FILES} ${TOPO_GTO_SLANG_FILE} ${GTO_SLANG_FILES} ${GTO_LOC_CORE_SLANG_FILES}
+set(SHADER_FILES ${GL_PRELUDE_SHADER_FILES} ${GL_SHADER_FILES} ${GL_GBUFFER_SHADER_FILES} ${GL_POST_SHADER_FILES} ${GL_SURFACE_SHADER_FILES} ${GL_VOLUME_SHADER_FILES} ${GL_LABEL_SHADER_FILES} ${TOPO_GTO_SLANG_FILE} ${GTO_SLANG_FILES} ${GTO_LOC_CORE_SLANG_FILES}
     src/shaders/gto/gto_gemm_core.slang src/shaders/gto/eval_gto_density_core.slang src/shaders/gto/eval_gto_density_grad_core.slang
     src/shaders/gto/eval_gto_localization_core.slang
     src/shaders/gto/gto_common.slang src/shaders/gto/gto_shell_poly.slang src/shaders/gto/gto_gemm_args.slang
