@@ -16,7 +16,9 @@ set (SRC_FILES
     test_pair_frames.c
     test_bonds.c
     test_chem.c
+    test_camera.c
     test_color.c
+    test_colormap.c
     test_contact.c
     test_hbond.c
     test_interaction.c

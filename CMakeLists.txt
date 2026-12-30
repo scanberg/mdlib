@@ -79,6 +79,8 @@ set(MD_CORE_FILES
   src/core/md_base64.h
   src/core/md_bitset.c
   src/core/md_bitset.h
+  src/core/md_colormap.c
+  src/core/md_colormap.h
   src/core/md_common.c
   src/core/md_common.h
   src/core/md_compiler.h
@@ -280,6 +282,8 @@ set(MD_IO_FILES
 )
 
 set(MD_GFX_FILES
+  src/gfx/md_camera.c
+  src/gfx/md_camera.h
   src/gfx/md_gl.c
   src/gfx/md_gl.h
   src/gfx/md_gl_cartoon.c
