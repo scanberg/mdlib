@@ -775,6 +775,56 @@ UTEST(gto_iso, sparse_surface_nets_equals_dense) {
     }
 }
 
+// A mesh from elsewhere has no residuals (iso_mesh_t.res): its edges are split like those of one that was projected here
+UTEST(gto_iso, split_without_residuals) {
+    md_allocator_i* heap = md_get_heap_allocator();
+    const iso_case_t* tc = &iso_cases[0];
+    const double h = 0.3;
+    iso_field_t f;
+    ASSERT_TRUE(iso_load(&f, tc->file, tc->which, tc->name));
+    iso_octree_t o;
+    iso_octree_build_ex(&o, &f, tc->iso, 4 * h, ISO_BOUND_SHELL, 0, 0.0);
+    int nc = 0;
+    iso_leaf_t* cells = iso_bricks_to_cells(&o, 2, &nc);
+    iso_lattice_t lat = {.f = &f, .h = h};
+    memcpy(lat.origin, o.origin, sizeof(lat.origin));
+    iso_map_init(&lat.corner_map, (uint32_t)nc * 2);
+
+    iso_mesh_t m[2];    // projected here, and without its residuals
+    ASSERT_TRUE(iso_surface_nets(&m[0], &lat, cells, nc, 1, tc->iso, NULL));
+    ASSERT_TRUE(iso_mesh_project(&m[0], &f, 8, NULL));
+    iso_mesh_triangulate(&m[0]);
+    const int nv = iso_mesh_nv(&m[0]);
+    ASSERT_GT(nv, 0);
+    m[1] = m[0];
+    m[1].pos = NULL; m[1].nrm = NULL; m[1].res = NULL; m[1].quad = NULL; m[1].tri = NULL;
+    md_array_push_array(m[1].pos,  m[0].pos,  md_array_size(m[0].pos),  heap);
+    md_array_push_array(m[1].nrm,  m[0].nrm,  md_array_size(m[0].nrm),  heap);
+    md_array_push_array(m[1].quad, m[0].quad, md_array_size(m[0].quad), heap);
+    md_array_push_array(m[1].tri,  m[0].tri,  md_array_size(m[0].tri),  heap);
+
+    int splits[2];
+    for (int i = 0; i < 2; ++i) {
+        splits[i] = iso_mesh_split(&m[i], &f, 0.02 * h, 8, NULL);
+        EXPECT_EQ(iso_mesh_nv(&m[i]), nv + splits[i]);
+        ASSERT_EQ(md_array_size(m[i].res), (size_t)(nv + splits[i]));
+    }
+    EXPECT_GT(splits[0], 0);
+    ASSERT_EQ(splits[1], splits[0]);
+    ASSERT_EQ(md_array_size(m[1].tri), md_array_size(m[0].tri));
+    EXPECT_EQ(memcmp(m[1].pos, m[0].pos, sizeof(double) * md_array_size(m[0].pos)), 0);
+    EXPECT_EQ(memcmp(m[1].nrm, m[0].nrm, sizeof(double) * md_array_size(m[0].nrm)), 0);
+    EXPECT_EQ(memcmp(m[1].tri, m[0].tri, sizeof(uint32_t) * md_array_size(m[0].tri)), 0);
+    EXPECT_EQ(memcmp(m[1].res + nv, m[0].res + nv, sizeof(double) * (size_t)splits[0]), 0);
+
+    for (int i = 0; i < 2; ++i) iso_mesh_free(&m[i]);
+    free(cells);
+    iso_map_free(&lat.corner_map);
+    md_array_free(lat.corner_val, heap);
+    iso_octree_free(&o);
+    iso_field_free(&f);
+}
+
 // ---------------------------------------------------------------------------------------------
 // Which bound should drive the octree: work, kept leaves vs leaves that really cross
 // ---------------------------------------------------------------------------------------------

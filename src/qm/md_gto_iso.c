@@ -2851,6 +2851,7 @@ static int iso_mesh_split(iso_mesh_t* m, const iso_field_t* f, double tol, int i
     iso_map_t mid;      // per split edge: its new vertex
     iso_map_init(&mid, (uint32_t)(nt * 2));
     const int nv = iso_mesh_nv(m);
+    while (md_array_size(m->res) < (size_t)nv) md_array_push(m->res, 0.0, heap);     // a mesh from elsewhere has none, and the new ones go behind
     int splits = 0;
     for (int t = 0; t < nt; ++t) {
         for (int e = 0; e < 3; ++e) {
