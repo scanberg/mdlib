@@ -82,6 +82,22 @@ typedef struct md_gl_buffer_t {
 void md_gl_buffer_set (md_gl_buffer_t* buffer, md_gl_format_t format, size_t count, const void* data);
 void md_gl_buffer_free(md_gl_buffer_t* buffer);
 
+// Without a context: a buffer first set between these two is kept in memory and not by GL, for batches which are not drawn here but
+// are to be read: written to a file, drawn by something else. Nothing of GL is needed for one, md_gl_initialize neither. It stays there, and is set and freed as any
+// other, also after the end. A draw takes it for empty. They can be nested
+void md_gl_memory_begin(void);
+void md_gl_memory_end(void);
+
+typedef struct md_gl_buffer_data_t {
+    const void*    data;            // Until the buffer is set or freed. NULL: what the GPU would write (a spline's points)
+    size_t         size;            // Bytes
+    md_gl_format_t format;
+    uint32_t       count;           // Elements
+} md_gl_buffer_data_t;
+
+// What is in a buffer which is in memory. False for any other
+bool md_gl_buffer_data(md_gl_buffer_data_t* out_data, md_gl_buffer_t buffer);
+
 // ### SUBSETS ###
 //
 // Some of the points, for the batches which show only what is of these (md_gl_batch_t subset): a part of an assembly, drawn in

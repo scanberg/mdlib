@@ -231,7 +231,69 @@ static const struct {
     [MD_GL_RGBA8] = {GL_RGBA8,    4},
 };
 
+// The buffers without a context. The id of one is its place here and this bit, which no id of GL has: they count up from 1
+#define MEMORY_BIT 0x80000000u
+
+static struct {
+    int                            depth;       // Of md_gl_memory_begin
+    uint32_t                       used;        // Of buffers
+    md_array(md_gl_buffer_data_t)  buffers;     // Of no count: free
+} memory;
+
+void md_gl_memory_begin(void) {
+    memory.depth += 1;
+}
+
+void md_gl_memory_end(void) {
+    MD_ASSERT(memory.depth > 0);
+    memory.depth -= 1;
+}
+
+static void memory_free(uint32_t id) {
+    md_gl_buffer_data_t* b = &memory.buffers[id & ~MEMORY_BIT];
+    MD_ASSERT(b->count > 0);
+    if (b->data) md_free(md_get_heap_allocator(), (void*)b->data, b->size);
+    *b = (md_gl_buffer_data_t){0};
+    memory.used -= 1;
+    if (memory.used == 0) md_array_free(memory.buffers, md_get_heap_allocator());
+}
+
+// Id 0: a new one
+static uint32_t memory_set(uint32_t id, md_gl_format_t format, size_t count, const void* data) {
+    md_allocator_i* alloc = md_get_heap_allocator();
+    const size_t size = count * formats[format].size;
+    void* copy = NULL;
+    if (data) {
+        copy = md_alloc(alloc, size);
+        md_memcpy(copy, data, size);
+    }
+    size_t i = id & ~MEMORY_BIT;
+    if (id) {
+        if (memory.buffers[i].data) md_free(alloc, (void*)memory.buffers[i].data, memory.buffers[i].size);
+    } else {
+        // As many are made and freed again, the first which is free is near
+        for (i = 0; i < md_array_size(memory.buffers) && memory.buffers[i].count; ++i) {}
+        if (i == md_array_size(memory.buffers)) md_array_push(memory.buffers, (md_gl_buffer_data_t){0}, alloc);
+        memory.used += 1;
+    }
+    memory.buffers[i] = (md_gl_buffer_data_t){ .data = copy, .size = size, .format = format, .count = (uint32_t)count };
+    return (uint32_t)i | MEMORY_BIT;
+}
+
+bool md_gl_buffer_data(md_gl_buffer_data_t* out_data, md_gl_buffer_t buffer) {
+    MD_ASSERT(out_data);
+    *out_data = (md_gl_buffer_data_t){0};
+    if (!(buffer.id & MEMORY_BIT)) return false;
+    *out_data = memory.buffers[buffer.id & ~MEMORY_BIT];
+    return true;
+}
+
 void md_gl_buffer_free(md_gl_buffer_t* buffer) {
+    if (buffer->id & MEMORY_BIT) {
+        memory_free(buffer->id);
+        *buffer = (md_gl_buffer_t){0};
+        return;
+    }
     if (buffer->tex) glDeleteTextures(1, &buffer->tex);
     if (buffer->id)  glDeleteBuffers(1, &buffer->id);
     *buffer = (md_gl_buffer_t){0};
@@ -242,6 +304,10 @@ void md_gl_buffer_set(md_gl_buffer_t* buffer, md_gl_format_t format, size_t coun
     MD_ASSERT(MD_GL_F32 <= format && format <= MD_GL_RGBA8);
     if (count == 0) {
         md_gl_buffer_free(buffer);
+        return;
+    }
+    if (buffer->id ? (buffer->id & MEMORY_BIT) != 0 : memory.depth > 0) {
+        *buffer = (md_gl_buffer_t){ .id = memory_set(buffer->id, format, count, data), .count = (uint32_t)count };
         return;
     }
     // One that is set more than once is likely to be again
@@ -888,7 +954,7 @@ void md_gl_points_set_xyz(md_gl_points_t* points, const md_float3_t* xyz, size_t
         md_geom_aabb(points->box[0].elem, points->box[1].elem, (const float*)xyz, 0, NULL, count);
     }
 
-    if (!moved || count == 0) {
+    if (!moved || count == 0 || (points->xyz.id & MEMORY_BIT)) {
         md_gl_buffer_free(&points->velocity);
         return;
     }
