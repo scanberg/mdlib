@@ -16,6 +16,22 @@ float instance_mirrored() {
     return dot(cross(instance_row[0].xyz, instance_row[1].xyz), instance_row[2].xyz) < 0.0 ? -1.0 : 1.0;
 }
 
+// Whether a patch faces away from the eye all over. It is on a tube or a probe with the center c in reach r of it, in directions
+// d from there within a cone about m (c_a, the cosine of its half angle), and is seen from the side of the center: where
+// d.(c + r d) > 0. Half of the patches do not, and need no quad.
+bool faces_away(vec3 m, float c_a, vec3 c, float r) {
+#if ORTHO
+    c = vec3(0.0, 0.0, -1.0);
+    r = 0.0;
+#endif
+    if (c_a <= 0.0) return false;
+    float along = dot(m, c);
+    float l     = length(c);
+    if (along >= l * c_a) return false;     // The ray through the center is in the cone
+    float most = along * c_a + sqrt(max((l - along) * (l + along), 0.0) * (1.0 - c_a * c_a));
+    return most + r < -1.0e-3 * max(l, 1.0);
+}
+
 // A corner of a quad in front of the box about c with the half axes e, bounding its image, as the point of it in view space.
 // False if all of the box is in front of the near plane. The quad is along the axis whose image makes it the smallest.
 bool box_corner(vec3 c, vec3 e[3], out vec3 view_pos) {

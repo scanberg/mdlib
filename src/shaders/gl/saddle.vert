@@ -90,6 +90,13 @@ void main() {
         sh  = sqrt(1.0 - ch * ch);
     }
 
+    // From the center of the tube the patch is towards the axis, by at least the cosine near_c, which the tube is off c by too
+    float near_c = R / max(ra, rb);
+    if (faces_away(-mid, near_c * ch, c, rp - R * near_c)) {
+        cull();
+        return;
+    }
+
     // Its box. Where the probe touches the atoms, as distances from the axis and along it, and the nearest it is to the axis
     vec2  ta = vec2(R, 0.0) + (rp / ra) * vec2(-R, za);
     vec2  tb = vec2(R, 0.0) + (rp / rb) * vec2(-R, zb);

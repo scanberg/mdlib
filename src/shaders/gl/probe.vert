@@ -65,6 +65,10 @@ void main() {
     ch = clamp(ch, 0.0, 1.0);
 
     float r  = u_radius;
+    if (faces_away(m, ch, c, r)) {
+        cull();
+        return;
+    }
     float sh = sqrt(1.0 - ch * ch);
     vec3  t  = d[0] - m * dot(d[0], m);
     t = dot(t, t) > 1.0e-8 ? normalize(t) : normalize(cross(m, abs(m.x) < 0.7 ? vec3(1.0, 0.0, 0.0) : vec3(0.0, 1.0, 0.0)));
