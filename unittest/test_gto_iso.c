@@ -1196,28 +1196,17 @@ static void iso_api_free(iso_api_case_t* c) {
 // the corners it has evaluated, so every iso value after the first costs only the Surface Nets.
 typedef struct iso_dense_t {
     iso_lattice_t lat;
+    iso_field_t   own;      // iso_field_with_groups
     iso_leaf_t*   cells;
     int           num_cells;
 } iso_dense_t;
-
-// The field as the CPU evaluates it: an orbital's with its groups, made where it is made without (iso_field_with_groups)
-static const iso_field_t* iso_api_field(const md_gto_iso_field_t* field) {
-    iso_field_t own, *f = (iso_field_t*)&field->f;
-    if (f->of && !f->num_shells && iso_field_with_groups(&own, f)) {
-        f->shells = own.shells;
-        f->numbers = own.numbers;
-        f->num_shells = own.num_shells;
-        f->has_reach = true;
-    }
-    return f;
-}
 
 static void iso_dense_init(iso_dense_t* d, const md_gto_iso_field_t* field, const md_gto_iso_cache_info_t* info) {
     const int N = (int)info->cells_per_axis;
     d->cells = (iso_leaf_t*)malloc(sizeof(iso_leaf_t) * (size_t)N * N * N);
     d->num_cells = 0;
     for (int z = 0; z < N; ++z) for (int y = 0; y < N; ++y) for (int x = 0; x < N; ++x) d->cells[d->num_cells++] = (iso_leaf_t){x, y, z, 3};
-    d->lat = (iso_lattice_t){.f = iso_api_field(field), .h = info->cell_size};
+    d->lat = (iso_lattice_t){.f = iso_field_with_groups(&d->own, &field->f), .h = info->cell_size};
     memcpy(d->lat.origin, info->origin, sizeof(d->lat.origin));
     iso_map_init(&d->lat.corner_map, (uint32_t)((N + 1) * (N + 1) * (N + 1)));
 }
@@ -1235,6 +1224,7 @@ static void iso_dense_counts(iso_dense_t* d, double iso, int out_nv[2], int out_
 static void iso_dense_free(iso_dense_t* d) {
     iso_map_free(&d->lat.corner_map);
     md_array_free(d->lat.corner_val, md_get_heap_allocator());
+    iso_field_free(&d->own);
     free(d->cells);
     memset(d, 0, sizeof(*d));
 }
@@ -1332,14 +1322,17 @@ UTEST(gto_iso_api, display_meshes_are_closed_and_on_the_surface) {
         EXPECT_EQ(raw.vertex_count, q.vertex_count);
         EXPECT_EQ(raw.index_count, q.index_count);
 
+        iso_field_t own;
+        const iso_field_t* f = iso_field_with_groups(&own, &c.field->f);
+        ASSERT_TRUE(f != NULL);
         for (int s = 0; s < 2; ++s) {
             if (!q.sheet_vertex_count[s]) continue;
             iso_mesh_t mr, mq;
             iso_api_sheet(&mr, &raw, s, iso, h);
             iso_api_sheet(&mq, &q, s, iso, h);
             iso_metrics_t er, eq;
-            iso_mesh_metrics(&er, &mr, iso_api_field(c.field));
-            iso_mesh_metrics(&eq, &mq, iso_api_field(c.field));
+            iso_mesh_metrics(&er, &mr, f);
+            iso_mesh_metrics(&eq, &mq, f);
             printf("     sheet %c raw      ", s == 0 ? '+' : '-'); iso_print_metrics("", &er);
             printf("     sheet %c display  ", s == 0 ? '+' : '-'); iso_print_metrics("", &eq);
             EXPECT_EQ(eq.boundary_edges, 0);
@@ -1352,7 +1345,7 @@ UTEST(gto_iso_api, display_meshes_are_closed_and_on_the_surface) {
             iso_mesh_t ms;
             iso_metrics_t es;
             iso_api_sheet(&ms, &sp, s, iso, h);
-            iso_mesh_metrics(&es, &ms, iso_api_field(c.field));
+            iso_mesh_metrics(&es, &ms, f);
             printf("     sheet %c split    ", s == 0 ? '+' : '-'); iso_print_metrics("", &es);
             EXPECT_GT(es.nv, eq.nv);
             EXPECT_EQ(es.boundary_edges, 0);
@@ -1364,6 +1357,7 @@ UTEST(gto_iso_api, display_meshes_are_closed_and_on_the_surface) {
             iso_mesh_free(&mr);
             iso_mesh_free(&mq);
         }
+        iso_field_free(&own);
         md_gto_iso_mesh_free(&raw);
         md_gto_iso_mesh_free(&q);
         md_gto_iso_mesh_free(&sp);
@@ -3391,7 +3385,10 @@ UTEST(gto_iso_gpu_lib, matches_cpu_reference) {
         long crossing = 0, missed = 0, compared = 0, sign_flips = 0;
         double max_err = 0.0, max_val = 0.0;
         const iso_brick_store_t* st = &cache->store;
-        iso_lattice_t lat = {.f = iso_api_field(field), .h = h, .store = st};
+        iso_field_t own;
+        const iso_field_t* f = iso_field_with_groups(&own, &field->f);
+        ASSERT_TRUE(f != NULL);
+        iso_lattice_t lat = {.f = f, .h = h, .store = st};
         memcpy(lat.origin, cache->origin, sizeof(lat.origin));
         for (uint32_t b = 0; b < st->num_bricks; ++b) {
             const int32_t* bc = st->coord + 4 * b;
@@ -3444,8 +3441,8 @@ UTEST(gto_iso_gpu_lib, matches_cpu_reference) {
             iso_api_sheet(&mg, &hm, sh, gc->iso, h);
             iso_api_sheet(&mc, &cm, sh, gc->iso, h);
             iso_metrics_t eg, ec;
-            iso_mesh_metrics(&eg, &mg, iso_api_field(field));
-            iso_mesh_metrics(&ec, &mc, iso_api_field(field));
+            iso_mesh_metrics(&eg, &mg, f);
+            iso_mesh_metrics(&ec, &mc, f);
             printf("     sheet %c GPU  ", sh == 0 ? '+' : '-'); iso_print_metrics("", &eg);
             printf("     sheet %c CPU  ", sh == 0 ? '+' : '-'); iso_print_metrics("", &ec);
             EXPECT_EQ(eg.boundary_edges, 0);
@@ -3457,6 +3454,7 @@ UTEST(gto_iso_gpu_lib, matches_cpu_reference) {
             iso_mesh_free(&mg);
             iso_mesh_free(&mc);
         }
+        iso_field_free(&own);
         md_gto_iso_mesh_free(&hm);
         md_gto_iso_gpu_mesh_free(g.s, &gm);
         md_gto_iso_gpu_set_destroy(g.s, set);
@@ -3530,7 +3528,7 @@ UTEST(gto_iso_gpu_lib, composite_matches_cpu) {
         long crossing = 0, missed = 0, compared = 0, sign_flips = 0;
         double max_err = 0.0;
         const iso_brick_store_t* st = &cache->store;
-        iso_lattice_t lat = {.f = iso_api_field(field), .h = h, .store = st};
+        iso_lattice_t lat = {.f = &field->f, .h = h, .store = st};
         memcpy(lat.origin, cache->origin, sizeof(lat.origin));
         for (uint32_t b = 0; b < st->num_bricks; ++b) {
             const int32_t* bc = st->coord + 4 * b;
@@ -3572,8 +3570,8 @@ UTEST(gto_iso_gpu_lib, composite_matches_cpu) {
             iso_api_sheet(&mg, &hm, 0, c->iso, h);
             iso_api_sheet(&mc, &cm, 0, c->iso, h);
             iso_metrics_t eg, ec;
-            iso_mesh_metrics(&eg, &mg, iso_api_field(field));
-            iso_mesh_metrics(&ec, &mc, iso_api_field(field));
+            iso_mesh_metrics(&eg, &mg, &field->f);
+            iso_mesh_metrics(&ec, &mc, &field->f);
             printf("     GPU  "); iso_print_metrics("", &eg);
             printf("     CPU  "); iso_print_metrics("", &ec);
             EXPECT_EQ(eg.boundary_edges, 0);
@@ -4945,7 +4943,9 @@ UTEST(gto_iso_gpu_lib, split_matches_cpu) {
             for (int i = 0; i < 2; ++i) ASSERT_TRUE(md_gto_iso_gpu_mesh_read(g.s, &gm[i], (uint32_t)k, &hm[i], heap));
             nv += hm[1].vertex_count;
             ni += hm[1].index_count;
-            const iso_field_t* f = iso_api_field(by[k]);
+            iso_field_t groups;
+            const iso_field_t* f = iso_field_with_groups(&groups, &by[k]->f);
+            ASSERT_TRUE(f != NULL);
             for (int sh = 0; sh < 2; ++sh) {
                 if (!hm[0].sheet_vertex_count[sh]) { EXPECT_EQ(hm[1].sheet_vertex_count[sh], 0u); continue; }
                 iso_mesh_t m[2];
@@ -4987,6 +4987,7 @@ UTEST(gto_iso_gpu_lib, split_matches_cpu) {
                 iso_mesh_free(&m[0]);
                 iso_mesh_free(&m[1]);
             }
+            iso_field_free(&groups);
             for (int i = 0; i < 2; ++i) md_gto_iso_mesh_free(&hm[i]);
         }
         EXPECT_EQ(nv, gm[1].vertex_count);
