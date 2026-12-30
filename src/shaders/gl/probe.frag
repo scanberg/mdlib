@@ -1,6 +1,9 @@
 // PROBES raycast within the quads of probe.vert: the triangle of a sphere, seen from within it, which is where the solvent is. So
 // the hit is where the ray leaves the sphere. What is inside of a probe near it is not of the surface: the solvent is there too.
 //
+// CUT: 1 for the probes which others cut into, 0 for the rest, most of them. Those have a program without a loop: with one the
+// GL of NVIDIA does not test the depth before the shader, and all that is hidden is shaded.
+//
 // The color, and what it picks as, is of the atom whose direction the hit has the most of (saddle.frag).
 
 in VS_FS {
@@ -20,7 +23,7 @@ uniform usamplerBuffer u_ses_near;      // R32UI
 uniform samplerBuffer  u_instances;     // common_vert.glsl
 uniform int            u_instance_base;
 
-#define SES_SLACK 1.0e-4                // saddle.frag
+#define SES_SLACK 5.0e-4                // saddle.frag
 
 void main() {
     vec3  ro = IN.view_pos;
@@ -41,7 +44,8 @@ void main() {
     vec3 view_coord = IN.center + p;
     if (view_coord.z > -u_near) discard;
 
-    if (IN.near.y > 0u) {
+#if CUT
+    {
         int  base = (u_instance_base + int(IN.copy)) * 6;
         vec4 row[3] = vec4[3](texelFetch(u_instances, base), texelFetch(u_instances, base + 1), texelFetch(u_instances, base + 2));
         float r2 = r * r * (1.0 - 2.0 * SES_SLACK);
@@ -53,6 +57,7 @@ void main() {
             if (dot(v, v) < r2) discard;
         }
     }
+#endif
 
     w = max(w, 0.0);
     w /= max(w.x + w.y + w.z, 1.0e-12);

@@ -489,14 +489,42 @@ typedef struct ses_near_query_t {
     dvec_t        p;
     uint32_t      self;
     double        max_d2;
+    double        rp;
+    dvec_t        corner[3];    // Of the patch, as directions from the probe
+    dvec_t        edge[3];      // Normals of the planes through the probe and its edges, inwards, edge k across from corner k
 } ses_near_query_t;
+
+// The largest component along d of a direction within the patch
+static double ses_patch_support(const ses_near_query_t* q, dvec_t d) {
+    const double d2 = dv_dot(d, d);
+    double most = -INFINITY;
+    bool inside = true;
+    for (int k = 0; k < 3; ++k) {
+        const dvec_t a = q->corner[(k + 1) % 3];
+        const dvec_t b = q->corner[(k + 2) % 3];
+        most = MD_MAX(most, dv_dot(d, q->corner[k]));
+        // Of the circle the edge is on, if the point of it is between the ends
+        const double h  = dv_dot(d, q->edge[k]);
+        const double ab = dv_dot(a, b);
+        const double da = dv_dot(d, a);
+        const double db = dv_dot(d, b);
+        if (h < 0.0) inside = false;
+        if (da >= db * ab && db >= da * ab) most = MD_MAX(most, sqrt(MD_MAX(d2 - h * h, 0.0)));
+    }
+    return inside ? sqrt(d2) : most;
+}
 
 static void ses_near_callback(const uint32_t* idx, const float* x, const float* y, const float* z, size_t num, void* user) {
     ses_near_query_t* q = (ses_near_query_t*)user;
     for (size_t k = 0; k < num; ++k) {
         if (idx[k] == q->self) continue;
         const dvec_t d = dv_sub((dvec_t){x[k], y[k], z[k]}, q->p);
-        if (dv_dot(d, d) < q->max_d2) md_array_push(q->t->near_probe, idx[k], md_get_heap_allocator());
+        const double d2 = dv_dot(d, d);
+        if (d2 >= q->max_d2) continue;
+        // What it cuts off is past the plane half way to it. The margin is for the rounding of positions to float, and for that
+        // the patches are drawn a little past their edges.
+        if (q->rp * ses_patch_support(q, d) < 0.5 * d2 - 4.0e-3 * sqrt(d2)) continue;
+        md_array_push(q->t->near_probe, idx[k], md_get_heap_allocator());
     }
 }
 
@@ -524,7 +552,17 @@ static void ses_near_range(void* arg, uint32_t beg, uint32_t end, uint32_t threa
 
         const double cen[3] = { p.x, p.y, p.z };
         const double rad[3] = { 2.0 * rp, 2.0 * rp, 2.0 * rp };
-        ses_near_query_t q = { t, p, i, 4.0 * rp * rp };
+        ses_near_query_t q = { .t = t, .p = p, .self = i, .max_d2 = 4.0 * rp * rp, .rp = rp };
+        for (int k = 0; k < 3; ++k) {
+            const dvec_t d = dv_sub(pass->ball[pr->atom[k]].p, p);
+            q.corner[k] = dv_mul(d, 1.0 / dv_len(d));
+        }
+        for (int k = 0; k < 3; ++k) {
+            const dvec_t e = dv_cross(q.corner[(k + 1) % 3], q.corner[(k + 2) % 3]);
+            const double l = dv_len(e);
+            const double s = dv_dot(e, q.corner[k]) < 0.0 ? -1.0 : 1.0;
+            q.edge[k] = dv_mul(e, l > 0.0 ? s / l : 0.0);
+        }
         md_spatial_acc_for_each_point_in_aabb(pass->acc, cen, rad, ses_near_callback, &q);
 
         const size_t num = md_array_size(t->near_probe) - off;

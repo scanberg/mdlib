@@ -100,6 +100,38 @@ static size_t ses_count_wrong(const md_ses_t* ses, const float* xyz, const float
     return wrong;
 }
 
+// Points spread over the patch of each probe: one which is inside of another probe has to be inside of one of those listed for it
+static size_t ses_count_uncut(const md_ses_t* ses, const float* xyz, int num_points) {
+    const double rp = ses->probe_radius;
+    size_t uncut = 0;
+    uint32_t seed = 1;
+    for (size_t i = 0; i < ses->num_probes; ++i) {
+        const md_ses_probe_t* p = &ses->probe[i];
+        double v[3][3];
+        for (int k = 0; k < 3; ++k) {
+            double l = 0;
+            for (int c = 0; c < 3; ++c) { v[k][c] = (double)xyz[3 * p->atom[k] + c] - p->pos.elem[c]; l += v[k][c] * v[k][c]; }
+            for (int c = 0; c < 3; ++c) v[k][c] /= sqrt(l);
+        }
+        for (size_t j = 0; j < ses->num_probes; ++j) {
+            double d[3], d2 = 0;
+            for (int c = 0; c < 3; ++c) { d[c] = (double)ses->probe[j].pos.elem[c] - p->pos.elem[c]; d2 += d[c] * d[c]; }
+            if (j == i || d2 >= 4 * rp * rp) continue;
+            bool listed = false;
+            for (uint32_t k = ses->near_off[i]; k < ses->near_off[i + 1]; ++k) listed |= ses->near_probe[k] == j;
+            if (listed) continue;
+            for (int s = 0; s < num_points; ++s) {
+                const double w[3] = { ses_rnd(&seed), ses_rnd(&seed), ses_rnd(&seed) };
+                double q[3], l = 0, dq = 0;
+                for (int c = 0; c < 3; ++c) { q[c] = w[0] * v[0][c] + w[1] * v[1][c] + w[2] * v[2][c]; l += q[c] * q[c]; }
+                for (int c = 0; c < 3; ++c) dq += d[c] * q[c] * rp / sqrt(l);
+                if (dq > 0.5 * d2 + 1.0e-6) { uncut += 1; break; }
+            }
+        }
+    }
+    return uncut;
+}
+
 // Points spread over the accessible sphere of each atom: one which no other atom covers means that the atom is exposed
 static size_t ses_count_missed(const md_ses_t* ses, const float* xyz, const float* rad, size_t n, int num_dirs) {
     size_t missed = 0;
@@ -371,11 +403,12 @@ UTEST(ses, protein) {
     EXPECT_LT(ses.num_atoms, n);
     EXPECT_EQ(ses_count_wrong(&ses, xyz, rad, n), 0u);
     EXPECT_EQ(ses_count_missed(&ses, xyz, rad, n, 50), 0u);
-    // Most probes are further from their atoms than others can reach
+    EXPECT_EQ(ses_count_uncut(&ses, xyz, 30), 0u);
+    // Most patches are out of the reach of other probes
     size_t with_near = 0;
     for (size_t i = 0; i < ses.num_probes; ++i) with_near += ses.near_off[i + 1] > ses.near_off[i];
     EXPECT_GT(with_near, 0u);
-    EXPECT_LT(with_near, ses.num_probes / 2);
+    EXPECT_LT(with_near, ses.num_probes / 3);
 
     // The same, byte for byte, however it is spread over threads
     test_executor_t shuffled = test_executor_shuffled(5);

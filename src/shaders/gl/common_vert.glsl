@@ -149,11 +149,11 @@ vec2 sphere_support(vec3 c, float r, vec2 n) {
 
 // Support of the image of the part of the box [lo, hi] (view space) behind the near plane, along the unit direction n
 // of the image plane z = -1, as (s_min, s_max). n.xy over the box is within the center +- the extent, and divided by
-// the depth in [near, -lo.z] it is extremal at either end.
+// the depth in [-hi.z, -lo.z] past near it is extremal at either end.
 vec2 box_support(vec3 lo, vec3 hi, vec2 n) {
     float m  = dot(n, 0.5 * (lo.xy + hi.xy));
     float e  = dot(abs(n), 0.5 * (hi.xy - lo.xy));
-    float d0 = u_near;
+    float d0 = max(-hi.z, u_near);
     float d1 = max(-lo.z, u_near);
     return vec2(min((m - e) / d0, (m - e) / d1), max((m + e) / d0, (m + e) / d1));
 }

@@ -59,8 +59,8 @@ typedef struct md_ses_t {
     md_ses_probe_t* probe;
 
     // The probes which may cut into the patch of a probe, [near_off[i], near_off[i + 1]) of near_probe for probe i, in
-    // ascending order: what is inside any of these probes is not part of the surface. Only a probe closer than its
-    // radius to the plane of its atoms can be cut, so most have none.
+    // ascending order: what is inside any of these probes is not part of the surface, and no other probe reaches the
+    // patch. Only a probe closer than its radius to the plane of its atoms can be cut, so most have none.
     uint32_t* near_off;         // [num_probes + 1]
     uint32_t* near_probe;       // [near_off[num_probes]]
 
