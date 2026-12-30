@@ -410,22 +410,21 @@ static md_unitcell_t prmtop_cell(const prmtop_data_t* d) {
 
 static md_topology_desc_t prmtop_desc(const prmtop_data_t* d) {
     return (md_topology_desc_t){
-        .format        = "Amber topology",
-        .num_atoms     = d->num_atoms,
-        .atom_name     = d->atom_name,
-        .atom_type     = d->atom_type,
-        .charge        = d->charge,
-        .mass          = d->mass,
-        .atomic_number = d->atomic_number,
-        .num_residues  = d->num_residues,
-        .res_name      = d->res_name,
-        .res_offset    = d->res_offset,
-        .res_number    = d->res_number,
-        .res_chain     = d->res_chain,
-        .num_bonds     = d->num_bonds,
-        .bonds         = d->bonds,
-        .cell          = prmtop_cell(d),
-        .title         = d->title,
+        .format         = "Amber topology",
+        .num_atoms      = d->num_atoms,
+        .atomic_number  = d->atomic_number,
+        .atom_name      = md_str_source(d->atom_name, d->num_atoms),
+        .atom_type      = md_str_source(d->atom_type, d->num_atoms),
+        .mass           = d->mass,
+        .charge         = d->charge,
+        .res_name       = md_str_source(d->res_name, d->num_residues),
+        .res_offset     = d->res_offset,
+        .res_number     = d->res_number,
+        .res_chain      = md_str_source(d->res_chain, d->num_residues),
+        .num_bonds      = d->num_bonds,
+        .bonds          = d->bonds,
+        .bonds_complete = true,
+        .title          = d->title,
     };
 }
 
@@ -438,7 +437,8 @@ bool md_amber_prmtop_system_init_from_file(md_system_t* sys, md_system_state_t* 
     bool result = prmtop_read(&d, filename, md_temp_allocator(temp));
     if (result) {
         const md_topology_desc_t topo_desc = prmtop_desc(&d);
-        result = md_topology_system_init(sys, state, &topo_desc);
+        result = md_system_state_init(state, 0) && md_topology_system_init(sys, &topo_desc);
+        if (result) state->unitcell = prmtop_cell(&d);
         if (result && d.chamber) {
             MD_LOG_INFO("Amber topology: '" MD_STR_FMT "' is a CHAMBER topology (a CHARMM force field); its CHARMM terms are not read", MD_STR_ARG(filename));
         }
