@@ -293,6 +293,8 @@ set(MD_GFX_FILES
   src/gfx/md_gl_mol.h
   src/gfx/md_gl_post.c
   src/gfx/md_gl_post.h
+  src/gfx/md_gl_surface.c
+  src/gfx/md_gl_surface.h
   src/gfx/md_gl_util.c
   src/gfx/md_gl_util.h
   src/gfx/md_light.h
@@ -409,6 +411,15 @@ set(GL_POST_SHADER_FILES
   src/shaders/post/visibility_blur.frag
   src/shaders/post/visibility_temporal.frag
   src/shaders/post/visibility_upsample.frag
+)
+
+set(GL_SURFACE_SHADER_FILES
+  src/shaders/surface/surface_shade.glsl
+  src/shaders/surface/surface_mesh.vert
+  src/shaders/surface/surface_mesh.tesc
+  src/shaders/surface/surface_mesh.tese
+  src/shaders/surface/surface_mesh.frag
+  src/shaders/surface/surface_mean.frag
 )
 
 # The GTO critical point search: its kernels share one argument struct.
@@ -535,6 +546,7 @@ create_resources("${GL_PRELUDE_SHADER_FILES}" "gen/gl_prelude.inl")
 create_resources("${GL_SHADER_FILES}"         "gen/gl_shaders.inl")
 create_resources("${GL_GBUFFER_SHADER_FILES}" "gen/gl_gbuffer_shaders.inl")
 create_resources("${GL_POST_SHADER_FILES}"    "gen/gl_post_shaders.inl")
+create_resources("${GL_SURFACE_SHADER_FILES}" "gen/gl_surface_shaders.inl")
 create_resources("${CMAKE_CURRENT_SOURCE_DIR}/src/vial/prelude.vial" "gen/vial_prelude.inl")
 
 # Detect AppleClang vs other Clang
@@ -761,7 +773,7 @@ if (MD_ENABLE_HDF5 AND NOT MD_HAS_PARENT AND (TARGET md_unittest OR TARGET md_be
   endforeach()
 endif()
 
-set(SHADER_FILES ${GL_PRELUDE_SHADER_FILES} ${GL_SHADER_FILES} ${GL_GBUFFER_SHADER_FILES} ${GL_POST_SHADER_FILES} ${TOPO_GTO_SLANG_FILE} ${GTO_SLANG_FILES} ${GTO_LOC_CORE_SLANG_FILES}
+set(SHADER_FILES ${GL_PRELUDE_SHADER_FILES} ${GL_SHADER_FILES} ${GL_GBUFFER_SHADER_FILES} ${GL_POST_SHADER_FILES} ${GL_SURFACE_SHADER_FILES} ${TOPO_GTO_SLANG_FILE} ${GTO_SLANG_FILES} ${GTO_LOC_CORE_SLANG_FILES}
     src/shaders/gto/gto_gemm_core.slang src/shaders/gto/eval_gto_density_core.slang src/shaders/gto/eval_gto_density_grad_core.slang
     src/shaders/gto/eval_gto_localization_core.slang
     src/shaders/gto/gto_common.slang src/shaders/gto/gto_shell_poly.slang src/shaders/gto/gto_gemm_args.slang

@@ -1,6 +1,6 @@
 #pragma once
 
-// What md_gl.c and md_gl_post.c have in common. Not part of either API.
+// What md_gl.c, md_gl_post.c and md_gl_surface.c have in common. Not part of either API.
 
 #include <stdint.h>
 #include <stdbool.h>
@@ -24,6 +24,8 @@ extern "C" {
 typedef struct md_gl_program_desc_t {
     const char* name;                                   // For errors, and debuggers
     md_str_t    vert[MD_GL_PROGRAM_MAX_SRC];
+    md_str_t    tesc[MD_GL_PROGRAM_MAX_SRC];            // The two of tessellation, for one which is drawn in patches. Not on WebGL2
+    md_str_t    tese[MD_GL_PROGRAM_MAX_SRC];
     md_str_t    frag[MD_GL_PROGRAM_MAX_SRC];            // None for one which is only captured
     const char* varyings[MD_GL_PROGRAM_MAX_VARYINGS];   // Captured by transform feedback, interleaved
 } md_gl_program_desc_t;

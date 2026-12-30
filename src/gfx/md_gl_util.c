@@ -46,6 +46,15 @@ void md_gl_section_pop(void) {
     section_pop();
 }
 
+static const char* stage_name(GLenum stage) {
+    switch (stage) {
+    case GL_VERTEX_SHADER:          return "vertex";
+    case GL_TESS_CONTROL_SHADER:    return "tessellation control";
+    case GL_TESS_EVALUATION_SHADER: return "tessellation evaluation";
+    default:                        return "fragment";
+    }
+}
+
 static bool shader_attach(GLuint program, GLenum stage, const md_str_t src[MD_GL_PROGRAM_MAX_SRC], const char* name) {
     const md_str_t prelude = MD_GL_SRC(prelude_gl41_glsl);
     const GLchar* str[1 + MD_GL_PROGRAM_MAX_SRC] = {prelude.ptr};
@@ -67,7 +76,7 @@ static bool shader_attach(GLuint program, GLenum stage, const md_str_t src[MD_GL
     } else {
         char err[2048] = "";
         glGetShaderInfoLog(shader, sizeof(err), NULL, err);
-        MD_LOG_ERROR("Failed to compile the %s shader of '%s':\n%s", stage == GL_VERTEX_SHADER ? "vertex" : "fragment", name, err);
+        MD_LOG_ERROR("Failed to compile the %s shader of '%s':\n%s", stage_name(stage), name, err);
     }
     // One that is attached goes with its program
     glDeleteShader(shader);
@@ -77,6 +86,10 @@ static bool shader_attach(GLuint program, GLenum stage, const md_str_t src[MD_GL
 uint32_t md_gl_program_create(const md_gl_program_desc_t* desc) {
     const GLuint program = glCreateProgram();
     bool ok = shader_attach(program, GL_VERTEX_SHADER, desc->vert, desc->name);
+    if (desc->tesc[0].len > 0) {
+        ok = shader_attach(program, GL_TESS_CONTROL_SHADER,    desc->tesc, desc->name) && ok;
+        ok = shader_attach(program, GL_TESS_EVALUATION_SHADER, desc->tese, desc->name) && ok;
+    }
     if (desc->frag[0].len > 0) {
         ok = shader_attach(program, GL_FRAGMENT_SHADER, desc->frag, desc->name) && ok;
     }
