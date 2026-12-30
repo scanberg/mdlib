@@ -25,7 +25,7 @@ smooth in vec3  vf_view_pos;
 
 // How far outside of its edges a patch is still drawn, relative to the probe. Those which share an edge go on smoothly into one
 // another: they overlap by this rather than leaving a gap of the size of the rounding
-#define SES_SLACK 1.0e-4
+#define SES_SLACK 5.0e-4
 
 void main() {
     vec3  ro = vf_view_pos;
@@ -70,42 +70,48 @@ void main() {
         stretch[0] = vec2(Q > 0.0 ? -w : w, smax);
     }
 
+    float bend = sqrt(max(-a / 6.0, 0.0));      // Its curvature is 0 at this and at minus this
+
     float ra = length(vec2(R, vf_shape.y));     // From the center of the probe to those of the atoms
     float rb = length(vec2(R, vf_shape.z));
     vec2  da = vec2(-R, vf_shape.y) / ra;       // Towards them, as (away from the axis, along it)
     vec2  db = vec2(-R, vf_shape.z) / rb;
 
-    for (int i = 0; i < count; ++i) {
+    // The number of steps is fixed and the outputs are written once, at the end: otherwise the GL of NVIDIA does not test the depth
+    // before the shader, and all that is hidden is shaded
+    bool  found = false;
+    vec3  view_coord, view_normal;
+    float t;
+    for (int i = 0; i < 2; ++i) {
+        if (found || i >= count) continue;
         float lo = stretch[i].x;
         float hi = stretch[i].y;
         if (((lo * lo + a) * lo + b) * lo + c >= 0.0) continue;
         if (((hi * hi + a) * hi + b) * hi + c <= 0.0) continue;
 
-        // Newton, kept within the bracket by halving it
-        float s = 0.5 * (lo + hi);
-        for (int j = 0; j < 12; ++j) {
-            float f = ((s * s + a) * s + b) * s + c;
-            if (f < 0.0) lo = s; else hi = s;
-            float df = (4.0 * s * s + 2.0 * a) * s + b;
-            float n  = s - f / df;
-            if (!(n > lo && n < hi)) n = 0.5 * (lo + hi);
-            bool done = abs(n - s) < 1.0e-5 * rp;
-            s = n;
-            if (done) break;
+        // Newton, from the end or, where the root is before it, from where the curve bends the other way: from there it goes towards
+        // the root without passing it
+        float s = hi;
+        if (-bend > lo && -bend < hi) {
+            bool before0 = ((bend * bend + a) * bend - b) * bend + c > 0.0;     // The root is before -bend
+            bool before1 = hi < bend || ((bend * bend + a) * bend + b) * bend + c > 0.0;
+            if (before0 || before1) s = -bend;
+        }
+        for (int j = 0; j < 8; ++j) {
+            s -= (((s * s + a) * s + b) * s + c) / ((4.0 * s * s + 2.0 * a) * s + b);
         }
 
         // And by the distance to the tube, which has digits left where the quartic is flat
         vec3  p, e;
         float z, rho, dist;
-        for (int j = 0; ; ++j) {
+        for (int j = 0; j < 3; ++j) {
             p    = o + rd * s;
             z    = dot(p, vf_axis);
             e    = p - vf_axis * z;
             rho  = length(e);
             dist = length(vec2(rho - R, z)) - rp;
-            if (j == 2) break;
             float slope = (dot(e, rd) * (1.0 - R / max(rho, 1.0e-6)) + z * dz) / rp;
-            if (slope > 0.05) s -= clamp(dist / slope, -0.01 * rp, 0.01 * rp);
+            if (j < 2 && slope > 0.05) s -= clamp(dist / slope, -0.01 * rp, 0.01 * rp);
         }
         // Of the part past the axis
         if (abs(dist) > 1.0e-3 * rp) continue;
@@ -124,19 +130,19 @@ void main() {
             if (vf_shape.w == 0.0 ? !(past0 && past1) : !(past0 || past1)) continue;
         }
 
-        vec3 view_coord = vf_center + p;
+        view_coord = vf_center + p;
         if (view_coord.z > -u_near) continue;
 
         wa = max(-wa, 0.0);
         wb = max(-wb, 0.0);
-        float t = wb / max(wa + wb, 1.0e-12);
-        int   n = t < 0.5 ? 0 : 1;
-        vec3  view_normal = normalize(e * (R / max(rho, 1.0e-6)) - p);
-
-        write_depth(view_coord);
-        write_fragment(view_coord, mix(vf_view_vel[0], vf_view_vel[1], t), view_normal,
-                       color_between(unpackUnorm4x8(vf_color.x), unpackUnorm4x8(vf_color.y), t), vf_pick[n], vf_flags[n]);
-        return;
+        t = wb / max(wa + wb, 1.0e-12);
+        view_normal = normalize(e * (R / max(rho, 1.0e-6)) - p);
+        found = true;
     }
-    discard;
+    if (!found) discard;
+
+    int n = t < 0.5 ? 0 : 1;
+    write_depth(view_coord);
+    write_fragment(view_coord, mix(vf_view_vel[0], vf_view_vel[1], t), view_normal,
+                   color_between(unpackUnorm4x8(vf_color.x), unpackUnorm4x8(vf_color.y), t), vf_pick[n], vf_flags[n]);
 }

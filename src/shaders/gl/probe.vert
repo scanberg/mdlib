@@ -23,6 +23,10 @@ void main() {
     }
 
     uvec4 atoms = FETCH(u_ses_probes, int(2u * prim + 1u));
+    if ((atoms.w > 0u) != (CUT == 1)) {
+        cull();
+        return;
+    }
     vec3  c     = ses_probe(prim);
     vec3  d[3];                         // Towards the atoms
     uvec3 color;

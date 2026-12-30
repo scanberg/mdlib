@@ -185,7 +185,8 @@ enum {
     PROGRAM_CIRCLE,
     PROGRAM_SLAB,
     PROGRAM_SADDLE,
-    PROGRAM_PROBE,
+    PROGRAM_PROBE,                      // Those which no other cuts into
+    PROGRAM_PROBE_CUT,                  // And the others
     PROGRAM_LINE,
     PROGRAM_TRIANGLE,
     PROGRAM_SPLINE,                     // One per profile
@@ -731,11 +732,11 @@ static bool capture_layout_valid(GLuint program, md_gl_prim_t kind) {
 }
 
 static bool program_create(program_t* program, uint32_t kind, bool ortho, bool marks) {
-    static const char* names[PROGRAM_COUNT] = {"sphere", "stick", "circle", "slab", "saddle", "probe", "line", "triangle", "cartoon", "ribbon", "tube"};
+    static const char* names[PROGRAM_COUNT] = {"sphere", "stick", "circle", "slab", "saddle", "probe", "probe (cut)", "line", "triangle", "cartoon", "ribbon", "tube"};
     const bool spline  = kind >= PROGRAM_SPLINE;
-    const bool raycast = kind <= PROGRAM_PROBE;
+    const bool raycast = kind <= PROGRAM_PROBE_CUT;
     const bool polygon = kind == PROGRAM_CIRCLE || kind == PROGRAM_SLAB;
-    const bool ses     = kind == PROGRAM_SADDLE || kind == PROGRAM_PROBE;
+    const bool ses     = kind == PROGRAM_SADDLE || kind == PROGRAM_PROBE || kind == PROGRAM_PROBE_CUT;
 
     md_str_t vert, frag;
     switch (kind) {
@@ -744,16 +745,17 @@ static bool program_create(program_t* program, uint32_t kind, bool ortho, bool m
     case PROGRAM_CIRCLE:   vert = MD_GL_SRC(circle_vert);   frag = MD_GL_SRC(circle_frag);  break;
     case PROGRAM_SLAB:     vert = MD_GL_SRC(slab_vert);     frag = MD_GL_SRC(slab_frag);    break;
     case PROGRAM_SADDLE:   vert = MD_GL_SRC(saddle_vert);   frag = MD_GL_SRC(saddle_frag);  break;
-    case PROGRAM_PROBE:    vert = MD_GL_SRC(probe_vert);    frag = MD_GL_SRC(probe_frag);   break;
+    case PROGRAM_PROBE:
+    case PROGRAM_PROBE_CUT: vert = MD_GL_SRC(probe_vert);   frag = MD_GL_SRC(probe_frag);   break;
     case PROGRAM_LINE:     vert = MD_GL_SRC(line_vert);     frag = MD_GL_SRC(surface_frag); break;
     case PROGRAM_TRIANGLE: vert = MD_GL_SRC(triangle_vert); frag = MD_GL_SRC(surface_frag); break;
     default:               vert = MD_GL_SRC(spline_vert);   frag = MD_GL_SRC(surface_frag); break;
     }
 
-    char defines[256];
-    const int len = snprintf(defines, sizeof(defines), "#define ORTHO %d\n#define RAYCAST %d\n#define PROFILE %d\n#define MARKS %d\n#define CLIP_CONTROL %d\n"
+    char defines[320];
+    const int len = snprintf(defines, sizeof(defines), "#define ORTHO %d\n#define RAYCAST %d\n#define PROFILE %d\n#define MARKS %d\n#define CLIP_CONTROL %d\n#define CUT %d\n"
                              "#define FLAG_HIGHLIGHTED %du\n#define FLAG_SELECTED %du\n#define FLAG_DIMMED %du\n#define FLAG_GROUP_SHIFT %du\n",
-                             (int)ortho, (int)raycast, spline ? (int)(kind - PROGRAM_SPLINE) : 0, (int)marks, (int)ctx.clip_control,
+                             (int)ortho, (int)raycast, spline ? (int)(kind - PROGRAM_SPLINE) : 0, (int)marks, (int)ctx.clip_control, (int)(kind == PROGRAM_PROBE_CUT),
                              MD_GL_FLAG_HIGHLIGHTED, MD_GL_FLAG_SELECTED, MD_GL_FLAG_DIMMED, MD_GL_FLAG_GROUP_SHIFT);
     const md_str_t head = {defines, (size_t)len};
     md_str_t shared = {0};
@@ -761,7 +763,7 @@ static bool program_create(program_t* program, uint32_t kind, bool ortho, bool m
     if (ses) shared = MD_GL_SRC(ses_glsl);
     if (kind == PROGRAM_SPHERE) shared = md_gl_sphere_bounds_glsl();
 
-    static const md_gl_prim_t prims[PROGRAM_COUNT] = {MD_GL_SPHERES, MD_GL_STICKS, MD_GL_CIRCLES, MD_GL_SLABS, MD_GL_SADDLES, MD_GL_PROBES, MD_GL_LINES, MD_GL_TRIANGLES, MD_GL_SPLINES, MD_GL_SPLINES, MD_GL_SPLINES};
+    static const md_gl_prim_t prims[PROGRAM_COUNT] = {MD_GL_SPHERES, MD_GL_STICKS, MD_GL_CIRCLES, MD_GL_SLABS, MD_GL_SADDLES, MD_GL_PROBES, MD_GL_PROBES, MD_GL_LINES, MD_GL_TRIANGLES, MD_GL_SPLINES, MD_GL_SPLINES, MD_GL_SPLINES};
     const md_gl_prim_t prim = prims[kind];
     const bool captures = ortho && !marks && capture_layout[prim].size > 0;     // md_gl_capture_begin
 
@@ -2225,6 +2227,11 @@ static void draw_batch(const program_t programs[PROGRAM_COUNT], const draw_t* dr
     } else {
         glBindBuffer(GL_ELEMENT_ARRAY_BUFFER, capture.active ? ctx.quad_index_capture : ctx.quad_index);
         draw_instances(program, batch, &draw->groups[0], BLOCK * (capture.active ? 3 : 6), draw->uniforms.block_count);
+        if (kind == PROGRAM_PROBE && !capture.active) {
+            program = &programs[PROGRAM_PROBE_CUT];
+            glUseProgram(program->id);
+            draw_instances(program, batch, &draw->groups[0], BLOCK * 6, draw->uniforms.block_count);
+        }
     }
 }
 
