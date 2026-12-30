@@ -35,11 +35,13 @@
 #include <core/md_allocator.h>
 #include <core/md_format.h>
 #include <core/md_array.h>
+#include <core/md_executor.h>
 #include <core/md_log.h>
 #include <core/md_os.h>
 #include <core/md_sort.h>
 
 #include <float.h>
+#include <limits.h>
 #include <math.h>
 #include <stdio.h>
 #include <stdlib.h>
@@ -1483,6 +1485,15 @@ static int iso_dens_bound_default = ISO_DENS_BOUND_AO;
 
 typedef struct iso_leaf_t { int32_t x, y, z; uint8_t sheets; } iso_leaf_t;
 
+// A kept node whose children are left for the next round: what of the field is active in them, and the slack of the rest
+typedef struct iso_octree_node_t {
+    int     level, x, y, z;
+    int     nact;
+    int*    act;
+    double  slack;            // an orbital's
+    double* fslack;           // a density's, per function
+} iso_octree_node_t;
+
 typedef struct iso_octree_t {
     const iso_field_t* f;
     iso_field_t own;          // an orbital made without its critical intervals: the field with them, which f is then
@@ -1506,6 +1517,8 @@ typedef struct iso_octree_t {
     int      dens_bound;      // ISO_DENS_BOUND_*
     struct iso_comp_sub_t* comp_sub;   // a composite field's fields' scratch, 2 per spin (rho, tau)
     iso_leaf_t* leaves;       // md_array
+    int      stop;            // nodes of this level are not visited, their parents go to 'left'
+    iso_octree_node_t* left;  // md_array
     // stats
     long     visited[ISO_MAX_LEVEL + 1];
     long     kept[ISO_MAX_LEVEL + 1];
@@ -1514,6 +1527,9 @@ typedef struct iso_octree_t {
     long     decided_by[ISO_BOUND_COUNT];
     double   seconds;
 } iso_octree_t;
+
+// The eight children of a kept node, visited now or left for the next round
+static void iso_octree_children(iso_octree_t* o, int level, int ix, int iy, int iz, const int* act, int nact, double slack, const double* fslack);
 
 static void iso_octree_visit(iso_octree_t* o, int level, int ix, int iy, int iz, const int* act, int nact, double slack) {
     const double size = o->h * (double)(1 << (o->L - level));
@@ -1579,9 +1595,7 @@ static void iso_octree_visit(iso_octree_t* o, int level, int ix, int iy, int iz,
         md_array_push(o->leaves, leaf, md_get_heap_allocator());
         return;
     }
-    for (int c = 0; c < 8; ++c) {
-        iso_octree_visit(o, level + 1, 2 * ix + (c & 1), 2 * iy + ((c >> 1) & 1), 2 * iz + ((c >> 2) & 1), next, n, slack);
-    }
+    iso_octree_children(o, level, ix, iy, iz, next, n, slack, NULL);
 }
 
 // The same for a density: GROUP bounds summed per function, each function's interval widened by
@@ -1760,9 +1774,7 @@ static void iso_octree_visit_density_ao(iso_octree_t* o, int level, int ix, int 
             next[n++] = act[k];
         }
     }
-    for (int c = 0; c < 8; ++c) {
-        iso_octree_visit_density_ao(o, level + 1, 2 * ix + (c & 1), 2 * iy + ((c >> 1) & 1), 2 * iz + ((c >> 2) & 1), next, n, ns);
-    }
+    iso_octree_children(o, level, ix, iy, iz, next, n, 0.0, ns);
 }
 
 static void iso_octree_visit_density(iso_octree_t* o, int level, int ix, int iy, int iz, const int* act, int nact, const double* fslack) {
@@ -1801,9 +1813,7 @@ static void iso_octree_visit_density(iso_octree_t* o, int level, int ix, int iy,
             next[n++] = act[i];
         }
     }
-    for (int c = 0; c < 8; ++c) {
-        iso_octree_visit_density(o, level + 1, 2 * ix + (c & 1), 2 * iy + ((c >> 1) & 1), 2 * iz + ((c >> 2) & 1), next, n, ns);
-    }
+    iso_octree_children(o, level, ix, iy, iz, next, n, 0.0, ns);
 }
 
 // The sum of all group tails at distance r (tl: iso_tail_init)
@@ -2217,12 +2227,110 @@ static void iso_octree_visit_composite(iso_octree_t* o, int level, int ix, int i
         md_array_push(o->leaves, leaf, md_get_heap_allocator());
         return;
     }
-    for (int k = 0; k < 8; ++k) {
-        iso_octree_visit_composite(o, level + 1, 2 * ix + (k & 1), 2 * iy + ((k >> 1) & 1), 2 * iz + ((k >> 2) & 1));
+    iso_octree_children(o, level, ix, iy, iz, NULL, 0, 0.0, NULL);
+}
+
+static bool iso_octree_of_ao_shells(const iso_octree_t* o) {
+    return o->f->dens && (o->dens_bound == ISO_DENS_BOUND_AO || o->f->num_shells == 0);
+}
+
+static void iso_octree_visit_any(iso_octree_t* o, int level, int ix, int iy, int iz, const int* act, int nact, double slack, const double* fslack) {
+    if (o->f->comp)                      iso_octree_visit_composite(o, level, ix, iy, iz);
+    else if (iso_octree_of_ao_shells(o)) iso_octree_visit_density_ao(o, level, ix, iy, iz, act, nact, fslack);
+    else if (o->f->dens)                 iso_octree_visit_density(o, level, ix, iy, iz, act, nact, fslack);
+    else                                 iso_octree_visit(o, level, ix, iy, iz, act, nact, slack);
+}
+
+static void iso_octree_children(iso_octree_t* o, int level, int ix, int iy, int iz, const int* act, int nact, double slack, const double* fslack) {
+    if (level + 1 < o->stop) {
+        for (int c = 0; c < 8; ++c) {
+            iso_octree_visit_any(o, level + 1, 2 * ix + (c & 1), 2 * iy + ((c >> 1) & 1), 2 * iz + ((c >> 2) & 1), act, nact, slack, fslack);
+        }
+        return;
+    }
+    // act and fslack are this node's scratch, which the next node of its level writes over
+    iso_octree_node_t n = {.level = level, .x = ix, .y = iy, .z = iz, .nact = nact, .slack = slack};
+    if (act) {
+        n.act = (int*)malloc(sizeof(int) * (nact + 1));
+        memcpy(n.act, act, sizeof(int) * nact);
+    }
+    if (fslack) {
+        const int nf = o->f->dens->num_fn;
+        n.fslack = (double*)malloc(sizeof(double) * (nf + 1));
+        memcpy(n.fslack, fslack, sizeof(double) * nf);
+    }
+    md_array_push(o->left, n, md_get_heap_allocator());
+}
+
+static void iso_octree_left_free(iso_octree_node_t* left) {
+    for (size_t i = 0; i < md_array_size(left); ++i) { free(left[i].act); free(left[i].fslack); }
+    md_array_free(left, md_get_heap_allocator());
+}
+
+// A walker: the tree's settings, with scratch, leaves and stats of its own, one per thread
+static void iso_octree_walker_init(iso_octree_t* w, const iso_octree_t* o) {
+    const iso_field_t* f = o->f;
+    *w = *o;
+    if (f->comp) {
+        w->comp_sub = (iso_comp_sub_t*)malloc(sizeof(iso_comp_sub_t) * 4);
+        for (int sp = 0; sp < f->comp->num_spins; ++sp) {
+            iso_comp_sub_init(&w->comp_sub[2 * sp], f->comp->rho[sp]);
+            iso_comp_sub_init(&w->comp_sub[2 * sp + 1], f->comp->tau[sp]);
+        }
+        return;
+    }
+    const int num_act = f->num_shells + (iso_octree_of_ao_shells(o) ? f->dens->num_ao_shells : 0);
+    for (int l = 0; l <= o->L; ++l) w->active[l] = (int*)malloc(sizeof(int) * (num_act + 1));
+    if (f->dens) {
+        const int nf = f->dens->num_fn;
+        for (int l = 0; l <= o->L; ++l) w->fslack[l] = (double*)malloc(sizeof(double) * (nf + 1));
+        w->fiv   = (iv_t*)malloc(sizeof(iv_t) * (nf + 1));
+        w->fsens = (double*)malloc(sizeof(double) * (nf + 1));
+        w->gint  = (iv_t*)malloc(sizeof(iv_t) * (f->num_shells + 1));
+        w->aomag = (double*)malloc(sizeof(double) * (f->dens->num_ao + 1));
+        w->facc  = (double*)malloc(sizeof(double) * 5 * (nf + 1));
     }
 }
 
-static void iso_octree_build_range(iso_octree_t* o, const iso_field_t* f, double iso_lo, double iso_hi, double h, int scheme, uint32_t mask, double t2_max_size) {
+static void iso_octree_walker_free(iso_octree_t* w) {
+    if (w->comp_sub) for (int k = 0; k < 2 * w->f->comp->num_spins; ++k) iso_comp_sub_free(&w->comp_sub[k]);
+    free(w->comp_sub);
+    for (int l = 0; l <= ISO_MAX_LEVEL; ++l) { free(w->active[l]); free(w->fslack[l]); }
+    free(w->fiv); free(w->fsens); free(w->gint); free(w->aomag); free(w->facc);
+    md_array_free(w->leaves, md_get_heap_allocator());
+    iso_octree_left_free(w->left);
+}
+
+typedef struct iso_octree_part_t {
+    iso_leaf_t*        leaves;   // md_array
+    iso_octree_node_t* left;     // md_array
+} iso_octree_part_t;
+
+typedef struct iso_octree_round_t {
+    const iso_octree_node_t* nodes;
+    iso_octree_t*            walkers;   // per thread_idx
+    iso_octree_part_t*       parts;     // per child: eight for each of the nodes
+} iso_octree_round_t;
+
+static void iso_octree_round(void* arg, uint32_t beg, uint32_t end, uint32_t thread_idx) {
+    iso_octree_round_t* r = (iso_octree_round_t*)arg;
+    iso_octree_t* w = &r->walkers[thread_idx];
+    for (uint32_t i = beg; i < end; ++i) {
+        const iso_octree_node_t* n = &r->nodes[i / 8];
+        const int c = (int)(i % 8);
+        iso_octree_visit_any(w, n->level + 1, 2 * n->x + (c & 1), 2 * n->y + ((c >> 1) & 1), 2 * n->z + ((c >> 2) & 1), n->act, n->nact, n->slack, n->fslack);
+        r->parts[i].leaves = w->leaves;
+        r->parts[i].left   = w->left;
+        w->leaves = NULL;
+        w->left   = NULL;
+    }
+}
+
+// False if ex was cancelled: the leaves are incomplete then. The leaves and their order do not depend on ex: a round's
+// parts are put together in the order of a walk down the tree.
+static bool iso_octree_build_range(iso_octree_t* o, const iso_field_t* f, double iso_lo, double iso_hi, double h, int scheme, uint32_t mask, double t2_max_size,
+                                   const md_executor_t* ex) {
+    md_allocator_i* heap = md_get_heap_allocator();
     const double iso = iso_lo;
     memset(o, 0, sizeof(*o));
     o->L = iso_root(f, iso, h, o->origin);
@@ -2238,54 +2346,67 @@ static void iso_octree_build_range(iso_octree_t* o, const iso_field_t* f, double
     o->scheme = scheme;
     o->t2_max_size = t2_max_size;
     o->mask = scheme == ISO_SCHEME_CASCADE ? 0 : (mask | (1u << scheme));
-    o->drop_eps = 1.0e-4 * iso;
-
-    for (int l = 0; l <= o->L; ++l) o->active[l] = (int*)malloc(sizeof(int) * (f->num_shells + 1));
-    int* all = (int*)malloc(sizeof(int) * (f->num_shells + 1));
-    for (int i = 0; i < f->num_shells; ++i) all[i] = i;
+    o->drop_eps = (f->dens ? 1.0e-6 : 1.0e-4) * iso;
+    o->dens_bound = iso_dens_bound_default;
 
     md_tick_t t0 = md_tick_now();
-    if (f->comp) {
-        iso_comp_sub_t sub[4];
-        for (int sp = 0; sp < f->comp->num_spins; ++sp) {
-            iso_comp_sub_init(&sub[2 * sp], f->comp->rho[sp]);
-            iso_comp_sub_init(&sub[2 * sp + 1], f->comp->tau[sp]);
-        }
-        o->comp_sub = sub;
-        iso_octree_visit_composite(o, 0, 0, 0, 0);
-        o->comp_sub = NULL;
-        for (int k = 0; k < 2 * f->comp->num_spins; ++k) iso_comp_sub_free(&sub[k]);
-    } else if (f->dens) {
-        const iso_density_t* d = f->dens;
-        const int nf = d->num_fn;
-        o->drop_eps = 1.0e-6 * iso;
-        o->dens_bound = iso_dens_bound_default;
-        for (int l = 0; l <= o->L; ++l) o->fslack[l] = (double*)malloc(sizeof(double) * (nf + 1));
-        o->fiv   = (iv_t*)malloc(sizeof(iv_t) * (nf + 1));
-        o->fsens = (double*)malloc(sizeof(double) * (nf + 1));
-        o->gint  = (iv_t*)malloc(sizeof(iv_t) * (f->num_shells + 1));
-        o->aomag = (double*)malloc(sizeof(double) * (d->num_ao + 1));
-        o->facc  = (double*)malloc(sizeof(double) * 5 * (nf + 1));
-        double* zero = (double*)calloc(nf + 1, sizeof(double));
-        if (o->dens_bound == ISO_DENS_BOUND_AO || f->num_shells == 0) {
-            for (int l = 0; l <= o->L; ++l) o->active[l] = (int*)realloc(o->active[l], sizeof(int) * (d->num_ao_shells + f->num_shells + 1));
-            int* shells = (int*)malloc(sizeof(int) * (d->num_ao_shells + 1));
-            for (int i = 0; i < d->num_ao_shells; ++i) shells[i] = i;
-            iso_octree_visit_density_ao(o, 0, 0, 0, 0, shells, d->num_ao_shells, zero);
-            free(shells);
-        } else {
-            iso_octree_visit_density(o, 0, 0, 0, 0, all, f->num_shells, zero);
-        }
-        free(zero);
-    } else {
-        iso_octree_visit(o, 0, 0, 0, 0, all, f->num_shells, 0.0);
+    const uint32_t num_walkers = md_executor_num_threads(ex);
+    iso_octree_t* walkers = (iso_octree_t*)malloc(sizeof(iso_octree_t) * num_walkers);
+    for (uint32_t t = 0; t < num_walkers; ++t) {
+        iso_octree_walker_init(&walkers[t], o);
+        walkers[t].stop = num_walkers > 1 ? 2 : INT_MAX;
     }
-    o->seconds = iso_seconds_since(t0);
+
+    // From the root on this thread: all of it, or the first levels
+    const int num_all = iso_octree_of_ao_shells(o) ? f->dens->num_ao_shells : f->num_shells;
+    int* all = (int*)malloc(sizeof(int) * (num_all + 1));
+    for (int i = 0; i < num_all; ++i) all[i] = i;
+    double* zero = f->dens ? (double*)calloc(f->dens->num_fn + 1, sizeof(double)) : NULL;
+    iso_octree_visit_any(&walkers[0], 0, 0, 0, 0, all, num_all, 0.0, zero);
+    free(zero);
     free(all);
+    o->leaves = walkers[0].leaves;
+    iso_octree_node_t* nodes = walkers[0].left;
+    walkers[0].leaves = NULL;
+    walkers[0].left   = NULL;
+
+    // Then what is left of it over ex, two levels a round until there is enough to share, and to the leaves after that
+    bool ok = true;
+    while (ok && md_array_size(nodes) > 0) {
+        const uint32_t num_parts = 8 * (uint32_t)md_array_size(nodes);
+        const int stop = num_parts < 16 * num_walkers ? nodes[0].level + 3 : INT_MAX;
+        for (uint32_t t = 0; t < num_walkers; ++t) walkers[t].stop = stop;
+        iso_octree_round_t round = {.nodes = nodes, .walkers = walkers, .parts = (iso_octree_part_t*)calloc(num_parts, sizeof(iso_octree_part_t))};
+        ok = md_parallel_for(ex, num_parts, 1, iso_octree_round, &round);
+        iso_octree_node_t* next = NULL;
+        for (uint32_t i = 0; i < num_parts; ++i) {
+            iso_octree_part_t* p = &round.parts[i];
+            if (p->leaves) md_array_push_array(o->leaves, p->leaves, md_array_size(p->leaves), heap);
+            if (p->left)   md_array_push_array(next, p->left, md_array_size(p->left), heap);
+            md_array_free(p->leaves, heap);
+            md_array_free(p->left, heap);
+        }
+        free(round.parts);
+        iso_octree_left_free(nodes);
+        nodes = next;
+    }
+    iso_octree_left_free(nodes);
+
+    for (uint32_t t = 0; t < num_walkers; ++t) {
+        const iso_octree_t* w = &walkers[t];
+        for (int l = 0; l <= ISO_MAX_LEVEL; ++l) { o->visited[l] += w->visited[l]; o->kept[l] += w->kept[l]; }
+        for (int b = 0; b < ISO_BOUND_COUNT; ++b) o->decided_by[b] += w->decided_by[b];
+        o->group_work += w->group_work;
+        o->enclosures += w->enclosures;
+        iso_octree_walker_free(&walkers[t]);
+    }
+    free(walkers);
+    o->seconds = iso_seconds_since(t0);
+    return ok;
 }
 
 static void iso_octree_build_ex(iso_octree_t* o, const iso_field_t* f, double iso, double h, int scheme, uint32_t mask, double t2_max_size) {
-    iso_octree_build_range(o, f, iso, iso, h, scheme, mask, t2_max_size);
+    iso_octree_build_range(o, f, iso, iso, h, scheme, mask, t2_max_size, NULL);
 }
 
 static void iso_octree_build(iso_octree_t* o, const iso_field_t* f, double iso, double h, int scheme, uint32_t mask) {
@@ -2293,8 +2414,6 @@ static void iso_octree_build(iso_octree_t* o, const iso_field_t* f, double iso, 
 }
 
 static void iso_octree_free(iso_octree_t* o) {
-    for (int l = 0; l <= ISO_MAX_LEVEL; ++l) { free(o->active[l]); free(o->fslack[l]); }
-    free(o->fiv); free(o->fsens); free(o->gint); free(o->aomag); free(o->facc);
     md_array_free(o->leaves, md_get_heap_allocator());
     iso_field_free(&o->own);
     memset(o, 0, sizeof(*o));
@@ -2382,8 +2501,7 @@ static double iso_lattice_corner(iso_lattice_t* lat, int x, int y, int z) {
         float v;
         if (iso_brick_store_corner(lat->store, x, y, z, &v)) return v;
         const double p[3] = {lat->origin[0] + x * lat->h, lat->origin[1] + y * lat->h, lat->origin[2] + z * lat->h};
-        lat->evals++;
-        return iso_value(lat->f, p);   // outside every brick: no surface there, but stay correct
+        return iso_value(lat->f, p);   // outside every brick: no surface there, but stay correct. Not counted: threads read here
     }
     const uint64_t key = iso_key3(x, y, z);
     uint32_t idx;
@@ -2425,72 +2543,144 @@ static const int iso_cube_edges[12][2] = {
     {0, 4}, {1, 5}, {2, 6}, {3, 7},   // z
 };
 
-// cells: (x,y,z) triples. sheet_bits: per cell, which sheets the cell may contain (bit 0: +, bit 1: -).
-static void iso_surface_nets(iso_mesh_t* out, iso_lattice_t* lat, const iso_leaf_t* cells, int num_cells, int sheet, double iso) {
+// What ISO_NETS_PART cells give: put together in the order of the cells, the mesh does not depend on what ran where
+#define ISO_NETS_PART 4096
+
+typedef struct iso_nets_part_t {
+    int*      cell;           // md_array, the cells with a vertex
+    double*   pos;            // md_array, 3 per vertex
+    uint32_t* quad;           // md_array, 4 per quad
+    int       open_edges;
+    int       ambiguous;
+} iso_nets_part_t;
+
+typedef struct iso_nets_t {
+    iso_lattice_t*    lat;
+    const iso_leaf_t* cells;
+    int               num_cells;
+    int               sheet;
+    double            iso;
+    iso_map_t         cell_map;   // cell key -> vertex, complete before the quads
+    iso_nets_part_t*  parts;
+} iso_nets_t;
+
+static void iso_nets_vertices(void* arg, uint32_t beg, uint32_t end, uint32_t thread_idx) {
+    (void)thread_idx;
+    iso_nets_t* n = (iso_nets_t*)arg;
+    iso_lattice_t* lat = n->lat;
+    md_allocator_i* heap = md_get_heap_allocator();
+    const uint8_t bit = n->sheet > 0 ? 1 : 2;
+    for (uint32_t pi = beg; pi < end; ++pi) {
+        iso_nets_part_t* out = &n->parts[pi];
+        const int first = (int)pi * ISO_NETS_PART, last = first + ISO_NETS_PART < n->num_cells ? first + ISO_NETS_PART : n->num_cells;
+        for (int ci = first; ci < last; ++ci) {
+            const iso_leaf_t* c = &n->cells[ci];
+            if (!(c->sheets & bit)) continue;
+            double fv[8];
+            int mask = 0;
+            for (int k = 0; k < 8; ++k) {
+                fv[k] = n->sheet * iso_lattice_corner(lat, c->x + (k & 1), c->y + ((k >> 1) & 1), c->z + ((k >> 2) & 1)) - n->iso;
+                if (fv[k] > 0) mask |= 1 << k;
+            }
+            if (mask == 0 || mask == 0xFF) { out->ambiguous++; continue; }
+            double acc[3] = {0}, cnt = 0;
+            for (int e = 0; e < 12; ++e) {
+                const int a = iso_cube_edges[e][0], b = iso_cube_edges[e][1];
+                if (((mask >> a) & 1) == ((mask >> b) & 1)) continue;
+                const double t = fv[a] / (fv[a] - fv[b]);
+                for (int d = 0; d < 3; ++d) {
+                    const double pa = (a >> d) & 1, pb = (b >> d) & 1;
+                    acc[d] += pa + t * (pb - pa);
+                }
+                cnt += 1;
+            }
+            const double p[3] = {lat->origin[0] + (c->x + acc[0] / cnt) * lat->h,
+                                 lat->origin[1] + (c->y + acc[1] / cnt) * lat->h,
+                                 lat->origin[2] + (c->z + acc[2] / cnt) * lat->h};
+            md_array_push(out->cell, ci, heap);
+            md_array_push_array(out->pos, p, 3, heap);
+        }
+    }
+}
+
+// One quad per crossing lattice edge, from the four cells around it
+static void iso_nets_quads(void* arg, uint32_t beg, uint32_t end, uint32_t thread_idx) {
+    (void)thread_idx;
+    iso_nets_t* n = (iso_nets_t*)arg;
+    iso_lattice_t* lat = n->lat;
+    md_allocator_i* heap = md_get_heap_allocator();
+    for (uint32_t pi = beg; pi < end; ++pi) {
+        iso_nets_part_t* out = &n->parts[pi];
+        for (size_t i = 0; i < md_array_size(out->cell); ++i) {
+            const iso_leaf_t* c = &n->cells[out->cell[i]];
+            uint32_t v0;
+            if (!iso_map_get(&n->cell_map, iso_key3(c->x, c->y, c->z), &v0)) continue;
+            const double f0 = n->sheet * iso_lattice_corner(lat, c->x, c->y, c->z) - n->iso;
+            for (int a = 0; a < 3; ++a) {
+                const int o[3] = {a == 0, a == 1, a == 2};
+                const double f1 = n->sheet * iso_lattice_corner(lat, c->x + o[0], c->y + o[1], c->z + o[2]) - n->iso;
+                if ((f0 > 0) == (f1 > 0)) continue;
+                const int u = (a + 1) % 3, w = (a + 2) % 3;
+                int q[4][3];
+                for (int k = 0; k < 4; ++k) { q[k][0] = c->x; q[k][1] = c->y; q[k][2] = c->z; }
+                q[1][u] -= 1;
+                q[2][u] -= 1; q[2][w] -= 1;
+                q[3][w] -= 1;
+                uint32_t vi[4];
+                bool ok = true;
+                for (int k = 0; k < 4 && ok; ++k) ok = iso_map_get(&n->cell_map, iso_key3(q[k][0], q[k][1], q[k][2]), &vi[k]);
+                if (!ok) { out->open_edges++; continue; }
+                if (f0 <= 0) { const uint32_t t = vi[1]; vi[1] = vi[3]; vi[3] = t; }
+                md_array_push_array(out->quad, vi, 4, heap);
+            }
+        }
+    }
+}
+
+// cells: (x,y,z) triples, each once. sheets: per cell, which sheets the cell may contain (bit 0: +, bit 1: -).
+// False if ex was cancelled: the mesh is empty then.
+static bool iso_surface_nets(iso_mesh_t* out, iso_lattice_t* lat, const iso_leaf_t* cells, int num_cells, int sheet, double iso, const md_executor_t* ex) {
     md_allocator_i* heap = md_get_heap_allocator();
     memset(out, 0, sizeof(*out));
     out->sheet = sheet;
     out->iso = iso;
     out->h = lat->h;
-    const uint8_t bit = sheet > 0 ? 1 : 2;
+    if (!lat->store) ex = NULL;     // its corners are evaluated as they are met, and kept in the lattice
 
-    iso_map_t cell_map;
-    iso_map_init(&cell_map, (uint32_t)num_cells);
+    const uint32_t num_parts = (uint32_t)((num_cells + ISO_NETS_PART - 1) / ISO_NETS_PART);
+    iso_nets_t n = {.lat = lat, .cells = cells, .num_cells = num_cells, .sheet = sheet, .iso = iso};
+    n.parts = (iso_nets_part_t*)calloc(num_parts + 1, sizeof(iso_nets_part_t));
 
-    // vertices
-    for (int ci = 0; ci < num_cells; ++ci) {
-        const iso_leaf_t* c = &cells[ci];
-        if (!(c->sheets & bit)) continue;
-        double fv[8];
-        int mask = 0;
-        for (int k = 0; k < 8; ++k) {
-            fv[k] = sheet * iso_lattice_corner(lat, c->x + (k & 1), c->y + ((k >> 1) & 1), c->z + ((k >> 2) & 1)) - iso;
-            if (fv[k] > 0) mask |= 1 << k;
-        }
-        if (mask == 0 || mask == 0xFF) { out->ambiguous++; continue; }
-        double acc[3] = {0}, cnt = 0;
-        for (int e = 0; e < 12; ++e) {
-            const int a = iso_cube_edges[e][0], b = iso_cube_edges[e][1];
-            if (((mask >> a) & 1) == ((mask >> b) & 1)) continue;
-            const double t = fv[a] / (fv[a] - fv[b]);
-            for (int d = 0; d < 3; ++d) {
-                const double pa = (a >> d) & 1, pb = (b >> d) & 1;
-                acc[d] += pa + t * (pb - pa);
+    bool ok = md_parallel_for(ex, num_parts, 1, iso_nets_vertices, &n);
+    size_t nv = 0;
+    for (uint32_t p = 0; p < num_parts; ++p) nv += md_array_size(n.parts[p].cell);
+    iso_map_init(&n.cell_map, (uint32_t)nv);
+    if (ok) {
+        uint32_t v = 0;
+        md_array_ensure(out->pos, 3 * nv, heap);
+        for (uint32_t p = 0; p < num_parts; ++p) {
+            const iso_nets_part_t* part = &n.parts[p];
+            for (size_t i = 0; i < md_array_size(part->cell); ++i) {
+                const iso_leaf_t* c = &cells[part->cell[i]];
+                iso_map_put(&n.cell_map, iso_key3(c->x, c->y, c->z), v++);
             }
-            cnt += 1;
+            if (part->pos) md_array_push_array(out->pos, part->pos, md_array_size(part->pos), heap);
         }
-        const double p[3] = {lat->origin[0] + (c->x + acc[0] / cnt) * lat->h,
-                             lat->origin[1] + (c->y + acc[1] / cnt) * lat->h,
-                             lat->origin[2] + (c->z + acc[2] / cnt) * lat->h};
-        iso_map_put(&cell_map, iso_key3(c->x, c->y, c->z), (uint32_t)iso_mesh_nv(out));
-        md_array_push_array(out->pos, p, 3, heap);
+        ok = md_parallel_for(ex, num_parts, 1, iso_nets_quads, &n);
     }
-
-    // quads: one per crossing lattice edge, from the four cells around it
-    for (int ci = 0; ci < num_cells; ++ci) {
-        const iso_leaf_t* c = &cells[ci];
-        uint32_t v0;
-        if (!iso_map_get(&cell_map, iso_key3(c->x, c->y, c->z), &v0)) continue;
-        const double f0 = sheet * iso_lattice_corner(lat, c->x, c->y, c->z) - iso;
-        for (int a = 0; a < 3; ++a) {
-            const int o[3] = {a == 0, a == 1, a == 2};
-            const double f1 = sheet * iso_lattice_corner(lat, c->x + o[0], c->y + o[1], c->z + o[2]) - iso;
-            if ((f0 > 0) == (f1 > 0)) continue;
-            const int u = (a + 1) % 3, w = (a + 2) % 3;
-            int q[4][3];
-            for (int k = 0; k < 4; ++k) { q[k][0] = c->x; q[k][1] = c->y; q[k][2] = c->z; }
-            q[1][u] -= 1;
-            q[2][u] -= 1; q[2][w] -= 1;
-            q[3][w] -= 1;
-            uint32_t vi[4];
-            bool ok = true;
-            for (int k = 0; k < 4 && ok; ++k) ok = iso_map_get(&cell_map, iso_key3(q[k][0], q[k][1], q[k][2]), &vi[k]);
-            if (!ok) { out->open_edges++; continue; }
-            if (f0 <= 0) { const uint32_t t = vi[1]; vi[1] = vi[3]; vi[3] = t; }
-            md_array_push_array(out->quad, vi, 4, heap);
-        }
+    for (uint32_t p = 0; p < num_parts; ++p) {
+        iso_nets_part_t* part = &n.parts[p];
+        if (ok && part->quad) md_array_push_array(out->quad, part->quad, md_array_size(part->quad), heap);
+        out->open_edges += part->open_edges;
+        out->ambiguous  += part->ambiguous;
+        md_array_free(part->cell, heap);
+        md_array_free(part->pos, heap);
+        md_array_free(part->quad, heap);
     }
-    iso_map_free(&cell_map);
+    if (!ok) md_array_shrink(out->pos, 0);
+    free(n.parts);
+    iso_map_free(&n.cell_map);
+    return ok;
 }
 
 // ---------------------------------------------------------------------------------------------
@@ -2520,14 +2710,34 @@ static double iso_project_point(const iso_field_t* f, double p[3], int sheet, do
     return res;
 }
 
-static void iso_mesh_project(iso_mesh_t* m, const iso_field_t* f, int max_iter) {
+typedef struct iso_project_t {
+    iso_mesh_t*        m;
+    const iso_field_t* f;
+    int                first;
+    int                max_iter;
+} iso_project_t;
+
+static void iso_project_run(void* arg, uint32_t beg, uint32_t end, uint32_t thread_idx) {
+    (void)thread_idx;
+    const iso_project_t* p = (const iso_project_t*)arg;
+    iso_mesh_t* m = p->m;
+    for (int i = p->first + (int)beg; i < p->first + (int)end; ++i) {
+        m->res[i] = iso_project_point(p->f, m->pos + 3 * i, m->sheet, m->iso, 0.5 * m->h, p->max_iter, m->nrm + 3 * i);
+    }
+}
+
+// The vertices from 'first' on. False if ex was cancelled.
+static bool iso_mesh_project_from(iso_mesh_t* m, const iso_field_t* f, int first, int max_iter, const md_executor_t* ex) {
+    iso_project_t p = {.m = m, .f = f, .first = first, .max_iter = max_iter};
+    return md_parallel_for(ex, (uint32_t)(iso_mesh_nv(m) - first), 32, iso_project_run, &p);
+}
+
+static bool iso_mesh_project(iso_mesh_t* m, const iso_field_t* f, int max_iter, const md_executor_t* ex) {
     md_allocator_i* heap = md_get_heap_allocator();
     const int nv = iso_mesh_nv(m);
     md_array_resize(m->nrm, (size_t)(3 * nv), heap);
     md_array_resize(m->res, (size_t)nv, heap);
-    for (int i = 0; i < nv; ++i) {
-        m->res[i] = iso_project_point(f, m->pos + 3 * i, m->sheet, m->iso, 0.5 * m->h, max_iter, m->nrm + 3 * i);
-    }
+    return iso_mesh_project_from(m, f, 0, max_iter, ex);
 }
 
 static inline double iso_dist2(const double* a, const double* b) {
@@ -2590,13 +2800,14 @@ static void iso_mesh_adjacency(const iso_mesh_t* m, int** out_off, int** out_adj
 }
 
 // Tangential Laplacian relaxation: move toward the one-ring centroid within the tangent plane,
-// then reproject. Jacobi style so the result does not depend on vertex order.
-static void iso_mesh_relax(iso_mesh_t* m, const iso_field_t* f, int iterations, double lambda) {
+// then reproject. Jacobi style so the result does not depend on vertex order. False if ex was cancelled.
+static bool iso_mesh_relax(iso_mesh_t* m, const iso_field_t* f, int iterations, double lambda, const md_executor_t* ex) {
     int *off, *adj;
     iso_mesh_adjacency(m, &off, &adj);
     const int nv = iso_mesh_nv(m);
     double* np = (double*)malloc(sizeof(double) * 3 * nv);
-    for (int it = 0; it < iterations; ++it) {
+    bool ok = true;
+    for (int it = 0; it < iterations && ok; ++it) {
         for (int i = 0; i < nv; ++i) {
             const double* p = m->pos + 3 * i;
             const double* n = m->nrm + 3 * i;
@@ -2608,9 +2819,10 @@ static void iso_mesh_relax(iso_mesh_t* m, const iso_field_t* f, int iterations, 
             for (int a = 0; a < 3; ++a) np[3 * i + a] = p[a] + lambda * (d[a] - dn * n[a]);
         }
         memcpy(m->pos, np, sizeof(double) * 3 * nv);
-        iso_mesh_project(m, f, 3);
+        ok = iso_mesh_project(m, f, 3, ex);
     }
     free(np); free(off); free(adj);
+    return ok;
 }
 
 // How far the surface lies outside the middle of an edge, from the normals at its ends (exact for a circle)
@@ -2625,8 +2837,8 @@ static double iso_mesh_edge_sag(const iso_mesh_t* m, uint32_t a, uint32_t b) {
 // without propagation. Not where the normals are more than 120 degrees apart: those are of two sheets that face each
 // other over a gap, not of one that bends, and split, such an edge folds. The triangles must be the quads'
 // (iso_mesh_triangulate); they are laid along the diagonal the surface strays least from first. Returns the
-// vertices added.
-static int iso_mesh_split(iso_mesh_t* m, const iso_field_t* f, double tol, int iterations) {
+// vertices added, or -1 if ex was cancelled.
+static int iso_mesh_split(iso_mesh_t* m, const iso_field_t* f, double tol, int iterations, const md_executor_t* ex) {
     md_allocator_i* heap = md_get_heap_allocator();
     const int nt = iso_mesh_nt(m);
     for (int i = 0; i < nt / 2; ++i) {
@@ -2638,6 +2850,7 @@ static int iso_mesh_split(iso_mesh_t* m, const iso_field_t* f, double tol, int i
 
     iso_map_t mid;      // per split edge: its new vertex
     iso_map_init(&mid, (uint32_t)(nt * 2));
+    const int nv = iso_mesh_nv(m);
     int splits = 0;
     for (int t = 0; t < nt; ++t) {
         for (int e = 0; e < 3; ++e) {
@@ -2654,15 +2867,15 @@ static int iso_mesh_split(iso_mesh_t* m, const iso_field_t* f, double tol, int i
             for (int k = 0; k < 3; ++k) n[k] = na[k] + nb[k];
             const double l = sqrt(n[0] * n[0] + n[1] * n[1] + n[2] * n[2]);     // 1 at least
             for (int k = 0; k < 3; ++k) p[k] = 0.5 * (m->pos[3 * a + k] + m->pos[3 * b + k]) + sag * n[k] / l;     // the circle's middle
-            const double r = iso_project_point(f, p, m->sheet, m->iso, 0.5 * m->h, iterations, n);
             iso_map_put(&mid, key, (uint32_t)iso_mesh_nv(m));
             md_array_push_array(m->pos, p, 3, heap);
             md_array_push_array(m->nrm, n, 3, heap);
-            md_array_push(m->res, r, heap);
+            md_array_push(m->res, 0.0, heap);
             splits++;
         }
     }
     if (!splits) { iso_map_free(&mid); return 0; }
+    if (!iso_mesh_project_from(m, f, nv, iterations, ex)) { iso_map_free(&mid); return -1; }
 
     uint32_t* tri = NULL;
     for (int t = 0; t < nt; ++t) {
@@ -3258,6 +3471,11 @@ struct md_gto_iso_cache_t {
     double                 seconds_octree, seconds_corners;
 };
 
+static void iso_cache_evaluate_run(void* arg, uint32_t beg, uint32_t end, uint32_t thread_idx) {
+    (void)thread_idx;
+    md_gto_iso_cache_evaluate((md_gto_iso_cache_t*)arg, beg, end - beg);
+}
+
 md_gto_iso_cache_t* md_gto_iso_cache_create(const md_gto_iso_field_t* field, const md_gto_iso_cache_desc_t* desc, struct md_allocator_i* alloc) {
     if (!field || !desc || !alloc) {
         MD_LOG_ERROR("md_gto_iso_cache_create: missing argument");
@@ -3278,7 +3496,11 @@ md_gto_iso_cache_t* md_gto_iso_cache_create(const md_gto_iso_field_t* field, con
     iso_field_t own;
     if (!iso_field_with_groups(&own, &field->f)) return NULL;
     iso_octree_t o;
-    iso_octree_build_range(&o, &field->f, iso_min, iso_max, 4.0 * h, ISO_BOUND_SHELL, 0, 0.0);
+    if (!iso_octree_build_range(&o, &field->f, iso_min, iso_max, 4.0 * h, ISO_BOUND_SHELL, 0, 0.0, desc->executor)) {
+        iso_octree_free(&o);
+        iso_field_free(&own);
+        return NULL;    // cancelled
+    }
     if (o.L + 2 > 20) {   // lattice coordinates are packed in 21 bits
         iso_octree_free(&o);
         iso_field_free(&own);
@@ -3315,8 +3537,12 @@ md_gto_iso_cache_t* md_gto_iso_cache_create(const md_gto_iso_field_t* field, con
     iso_octree_free(&o);
     if (!desc->defer_corners) {
         md_tick_t t_corners = md_tick_now();
-        md_gto_iso_cache_evaluate(c, 0, nb);
+        const bool ok = md_parallel_for(desc->executor, nb, 16, iso_cache_evaluate_run, c);
         c->seconds_corners = iso_seconds_since(t_corners);
+        if (!ok) {
+            md_gto_iso_cache_destroy(c);
+            return NULL;    // cancelled
+        }
     }
     return c;
 }
@@ -3402,18 +3628,24 @@ bool md_gto_iso_mesh_extract(md_gto_iso_mesh_t* out, const md_gto_iso_cache_t* c
     iso_lattice_t lat = {.f = c->f, .h = c->h, .store = &c->store};
     memcpy(lat.origin, c->origin, sizeof(lat.origin));
 
+    const md_executor_t* ex = desc->executor;
     iso_mesh_t m[2];
     memset(m, 0, sizeof(m));
-    for (int s = 0; s < 2; ++s) {
+    bool ok = true;
+    for (int s = 0; s < 2 && ok; ++s) {
         if (!(sheets & (1u << s))) continue;
-        iso_surface_nets(&m[s], &lat, cells, nc, s == 0 ? 1 : -1, iso);
-        if (iso_mesh_nv(&m[s]) == 0) continue;
-        iso_mesh_project(&m[s], c->f, (int)desc->project_iterations);   // 0: normals only
+        ok = iso_surface_nets(&m[s], &lat, cells, nc, s == 0 ? 1 : -1, iso, ex);
+        if (!ok || iso_mesh_nv(&m[s]) == 0) continue;
+        ok = iso_mesh_project(&m[s], c->f, (int)desc->project_iterations, ex);   // 0: normals only
         iso_mesh_triangulate(&m[s]);
-        if (desc->relax_iterations) iso_mesh_relax(&m[s], c->f, (int)desc->relax_iterations, 0.5);
-        if (desc->split_tol > 0.0) iso_mesh_split(&m[s], c->f, desc->split_tol, (int)desc->project_iterations);
+        if (ok && desc->relax_iterations) ok = iso_mesh_relax(&m[s], c->f, (int)desc->relax_iterations, 0.5, ex);
+        if (ok && desc->split_tol > 0.0)  ok = iso_mesh_split(&m[s], c->f, desc->split_tol, (int)desc->project_iterations, ex) >= 0;
     }
     free(cells);
+    if (!ok) {      // cancelled
+        for (int s = 0; s < 2; ++s) iso_mesh_free(&m[s]);
+        return false;
+    }
 
     uint32_t nv = 0, ni = 0;
     for (int s = 0; s < 2; ++s) {

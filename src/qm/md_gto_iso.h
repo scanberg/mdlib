@@ -19,11 +19,11 @@
 // TWO TIMESCALES
 //   md_gto_iso_cache_t   per field and spacing, for an interval of iso values: the octree, the
 //                        bricks and their corner values (~0.5 KB per brick). Building it is the
-//                        expensive part; for a density mostly the corner values, which can be
-//                        spread over threads (md_gto_iso_cache_desc_t.defer_corners).
+//                        expensive part for a density: mostly the corner values.
 //   md_gto_iso_mesh_t    per iso value inside the cache's interval: Surface Nets on the cached
 //                        corners plus the vertex refinement. Dragging an iso slider inside the
 //                        interval only pays for this.
+// Both spread their work over an executor, where their description has one.
 //
 // The field and the cache are immutable once created, so meshes can be extracted from several
 // threads at once, and different fields can be processed in parallel.
@@ -168,10 +168,12 @@ typedef struct md_gto_iso_cache_desc_t {
     double iso_min;     // > 0. The cache serves every iso in [iso_min, iso_max], both signs.
     double iso_max;     // >= iso_min; 0 means iso_min (a single value)
     bool   defer_corners;   // return after the octree; the caller fills the corner values with
-                            // md_gto_iso_cache_evaluate, e.g. spread over threads
+                            // md_gto_iso_cache_evaluate, e.g. over several frames
+    const struct md_executor_t* executor;   // for the octree and the corner values (md_executor.h). NULL: on the
+                                            // calling thread. The cache is the same, bit for bit
 } md_gto_iso_cache_desc_t;
 
-// The field must outlive the cache. Returns NULL on failure.
+// The field must outlive the cache. Returns NULL on failure, or if the executor was cancelled.
 md_gto_iso_cache_t* md_gto_iso_cache_create(const md_gto_iso_field_t* field, const md_gto_iso_cache_desc_t* desc, struct md_allocator_i* alloc);
 void md_gto_iso_cache_destroy(md_gto_iso_cache_t* cache);
 
@@ -218,6 +220,7 @@ typedef struct md_gto_iso_mesh_desc_t {
     // (nothing is evaluated for it), and the new vertices are projected: more triangles where the surface bends, and the
     // mesh as closed as without. Once, not again on the halves. A piece the cells missed stays missed.
     double   split_tol;
+    const struct md_executor_t* executor;   // NULL: on the calling thread. The mesh is the same, bit for bit
 } md_gto_iso_mesh_desc_t;
 
 // Triangles are counter-clockwise seen from outside, outside being away from |f| > iso; normals
@@ -234,6 +237,7 @@ typedef struct md_gto_iso_mesh_t {
     struct md_allocator_i* alloc;
 } md_gto_iso_mesh_t;
 
+// False on failure, or if the executor was cancelled: out is empty then.
 bool md_gto_iso_mesh_extract(md_gto_iso_mesh_t* out, const md_gto_iso_cache_t* cache, const md_gto_iso_mesh_desc_t* desc, struct md_allocator_i* alloc);
 void md_gto_iso_mesh_free(md_gto_iso_mesh_t* mesh);
 

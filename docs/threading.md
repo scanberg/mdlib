@@ -14,7 +14,7 @@ Where a procedure's work runs in parallel is decided by its shape, in this order
 
 3. **The procedure takes an `md_executor_t`** (`core/md_executor.h`), when its parallelism is inside the algorithm:
    phases with serial merges between them, where exposing the phases would leak its internals into every caller.
-   `md_topo_compute_extremum_graph_gto` and `md_vial_eval` work this way. A NULL executor runs the loops on the
+   `md_topo_compute_extremum_graph_gto`, `md_vial_eval` and the surfaces of `md_gto_iso` on the CPU work this way. A NULL executor runs the loops on the
    calling thread, and is always correct, so the procedure stays usable (and testable) with no threads at all.
 
 A procedure never creates threads of its own (`md_thread_create`) to get its work done. One that does is a sign the

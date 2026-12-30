@@ -48,6 +48,7 @@
 
 #include "utest.h"
 #include "vlx_test_util.h"
+#include "test_executor.h"
 
 #include <md_gto.h>
 #include <core/md_grid.h>
@@ -732,13 +733,13 @@ UTEST(gto_iso, sparse_surface_nets_equals_dense) {
 
         md_tick_t t0 = md_tick_now();
         iso_mesh_t sp[2], de[2], br[2];
-        for (int s = 0; s < 2; ++s) iso_surface_nets(&sp[s], &ls, o.leaves, nl, s == 0 ? 1 : -1, tc->iso);
+        for (int s = 0; s < 2; ++s) iso_surface_nets(&sp[s], &ls, o.leaves, nl, s == 0 ? 1 : -1, tc->iso, NULL);
         const double ts = iso_seconds_since(t0) + o.seconds;
         t0 = md_tick_now();
-        for (int s = 0; s < 2; ++s) iso_surface_nets(&br[s], &lb, bcells, nb, s == 0 ? 1 : -1, tc->iso);
+        for (int s = 0; s < 2; ++s) iso_surface_nets(&br[s], &lb, bcells, nb, s == 0 ? 1 : -1, tc->iso, NULL);
         const double tb = iso_seconds_since(t0) + ob.seconds;
         t0 = md_tick_now();
-        for (int s = 0; s < 2; ++s) iso_surface_nets(&de[s], &ld, dense, (int)nd, s == 0 ? 1 : -1, tc->iso);
+        for (int s = 0; s < 2; ++s) iso_surface_nets(&de[s], &ld, dense, (int)nd, s == 0 ? 1 : -1, tc->iso, NULL);
         const double td = iso_seconds_since(t0);
 
         printf("  %-13s h=%.3f lattice %d^3: leaf octree %ld evals %.2fs | bricks %ld evals %.2fs | dense %ld evals %.2fs\n",
@@ -891,7 +892,7 @@ UTEST(gto_iso, mesh_pipeline) {
 
         md_tick_t t0 = md_tick_now();
         iso_mesh_t m[2];
-        for (int s = 0; s < 2; ++s) iso_surface_nets(&m[s], &lat, cells, nc, s == 0 ? 1 : -1, tc->iso);
+        for (int s = 0; s < 2; ++s) iso_surface_nets(&m[s], &lat, cells, nc, s == 0 ? 1 : -1, tc->iso, NULL);
         const double t_sn = iso_seconds_since(t0);
         printf("     corner evaluations %ld (dense lattice %ld, %.0fx fewer), surface nets incl. evaluation %.3fs\n", lat.evals, dense_evals, (double)dense_evals / fmax(1, lat.evals), t_sn);
 
@@ -937,27 +938,27 @@ UTEST(gto_iso, mesh_pipeline) {
             ISO_STAGE("raw", 0.0);
 
             t0 = md_tick_now();
-            iso_mesh_project(mm, &f, 8);
+            iso_mesh_project(mm, &f, 8, NULL);
             iso_mesh_triangulate(mm);
             const double t_proj = iso_seconds_since(t0);
             ISO_STAGE("project", t_proj);
             const iso_metrics_t m_proj = met;
 
             t0 = md_tick_now();
-            iso_mesh_relax(mm, &f, 3, 0.5);
+            iso_mesh_relax(mm, &f, 3, 0.5, NULL);
             const double t_relax = iso_seconds_since(t0);
             ISO_STAGE("relax", t_relax);
             EXPECT_EQ(met.boundary_edges, 0);
             EXPECT_EQ(met.euler, m_proj.euler);   // relaxation must not change topology
 
             t0 = md_tick_now();
-            const int splits = iso_mesh_split(mm, &f, 0.05 * h, 8);
+            const int splits = iso_mesh_split(mm, &f, 0.05 * h, 8, NULL);
             const double t_split = iso_seconds_since(t0);
             ISO_STAGE("split", t_split);
             EXPECT_EQ(met.boundary_edges, 0);
             EXPECT_EQ(met.euler, m_proj.euler);
             t0 = md_tick_now();
-            iso_mesh_relax(mm, &f, 2, 0.5);
+            iso_mesh_relax(mm, &f, 2, 0.5, NULL);
             ISO_STAGE("relax2", iso_seconds_since(t0));
             EXPECT_EQ(met.euler, m_proj.euler);
             EXPECT_GT(met.orient_ok, 0.99);
@@ -1119,15 +1120,15 @@ UTEST(gto_iso, visual_dense_vs_mesh) {
                 }
                 // mesh: the GPU path's stages (project, 3 relaxations), then split
                 iso_mesh_t m;
-                iso_surface_nets(&m, &lat, cells, nc, sheet, tc->iso);
+                iso_surface_nets(&m, &lat, cells, nc, sheet, tc->iso, NULL);
                 if (iso_mesh_nv(&m) == 0) { iso_mesh_free(&m); continue; }
                 iso_mesh_triangulate(&m);
-                iso_mesh_project(&m, &f, 8);
+                iso_mesh_project(&m, &f, 8, NULL);
                 iso_mesh_triangulate(&m);
-                iso_mesh_relax(&m, &f, 3, 0.5);
+                iso_mesh_relax(&m, &f, 3, 0.5, NULL);
                 tris += iso_mesh_nt(&m);
                 iso_mesh_sample_errors(&mesh, &m, &f, &rng, 4);
-                iso_mesh_split(&m, &f, 0.05 * h, 8);
+                iso_mesh_split(&m, &f, 0.05 * h, 8, NULL);
                 tris_split += iso_mesh_nt(&m);
                 iso_mesh_sample_errors(&mesh_split, &m, &f, &rng, 4);
                 iso_mesh_free(&m);
@@ -1225,7 +1226,7 @@ static void iso_dense_init(iso_dense_t* d, const md_gto_iso_field_t* field, cons
 static void iso_dense_counts(iso_dense_t* d, double iso, int out_nv[2], int out_nq[2]) {
     for (int s = 0; s < 2; ++s) {
         iso_mesh_t m;
-        iso_surface_nets(&m, &d->lat, d->cells, d->num_cells, s == 0 ? 1 : -1, iso);
+        iso_surface_nets(&m, &d->lat, d->cells, d->num_cells, s == 0 ? 1 : -1, iso, NULL);
         out_nv[s] = iso_mesh_nv(&m);
         out_nq[s] = (int)(md_array_size(m.quad) / 4);
         iso_mesh_free(&m);
@@ -1952,8 +1953,8 @@ UTEST(gto_iso_density, orbital_as_linear_term) {
         md_gto_iso_field_t* lin = iso_density_create(&c.basis, c.xyz, 0, c.coeff, 1, &term, 1, md_get_heap_allocator(), "linear");
         ASSERT_TRUE(lin != NULL);
         iso_octree_t og, oa;
-        iso_octree_build_range(&og, &c.field->f, tc->iso, tc->iso, 4.0 * h, ISO_BOUND_SHELL, 0, 0.0);
-        iso_octree_build_range(&oa, &lin->f, tc->iso, tc->iso, 4.0 * h, ISO_BOUND_SHELL, 0, 0.0);
+        iso_octree_build_range(&og, &c.field->f, tc->iso, tc->iso, 4.0 * h, ISO_BOUND_SHELL, 0, 0.0, NULL);
+        iso_octree_build_range(&oa, &lin->f, tc->iso, tc->iso, 4.0 * h, ISO_BOUND_SHELL, 0, 0.0, NULL);
         long vg = 0, va = 0;
         for (int l = 0; l <= og.L; ++l) vg += og.visited[l];
         for (int l = 0; l <= oa.L; ++l) va += oa.visited[l];
@@ -2648,6 +2649,134 @@ UTEST(gto_iso_lol, cache_is_dense_surface_nets_and_meshes_close) {
     }
 }
 
+// ---------------------------------------------------------------------------------------------
+// The caches and meshes over an executor: the same bits as on one thread, for every kind of field
+// ---------------------------------------------------------------------------------------------
+
+// Runs its loops on the calling thread, and is cancelled half way through one of them
+typedef struct iso_cancel_t {
+    md_executor_t ex;
+    int           loops;    // begun so far
+    int           at;       // the one that is cancelled, < 0: none
+} iso_cancel_t;
+
+static bool iso_cancel_for(void* user, uint32_t count, uint32_t grain, md_range_fn body, void* arg) {
+    iso_cancel_t* c = (iso_cancel_t*)user;
+    const bool cancel = c->loops++ == c->at;
+    const uint32_t n = cancel ? count / 2 : count;
+    for (uint32_t i = 0; i < n; i += grain) body(arg, i, i + grain < n ? i + grain : n, (i / grain) % c->ex.num_threads);
+    return !cancel;
+}
+
+static bool iso_same_mesh(const md_gto_iso_mesh_t* a, const md_gto_iso_mesh_t* b) {
+    return a->vertex_count == b->vertex_count && a->index_count == b->index_count
+        && memcmp(a->sheet_vertex_count, b->sheet_vertex_count, sizeof(a->sheet_vertex_count)) == 0
+        && memcmp(a->sheet_index_count, b->sheet_index_count, sizeof(a->sheet_index_count)) == 0
+        && memcmp(a->position, b->position, sizeof(float) * 3 * a->vertex_count) == 0
+        && memcmp(a->normal, b->normal, sizeof(float) * 3 * a->vertex_count) == 0
+        && memcmp(a->index, b->index, sizeof(uint32_t) * a->index_count) == 0;
+}
+
+UTEST(gto_iso_executor, same_bits_and_cancelled) {
+    md_allocator_i* heap = md_get_heap_allocator();
+    enum { ORBITAL, DENSITY, DIFFERENCE, GROUPS, LOL, ELF, NUM_FIELDS };
+    static const char* names[NUM_FIELDS] = {"orbital", "scf density", "difference", "by groups", "lol", "elf, 2 spins"};
+    static const double iso[NUM_FIELDS] = {0.05, 0.002, 0.002, 0.002, 0.5, 0.8};
+
+    iso_dens_src_t s;
+    ASSERT_TRUE(iso_dens_src_load(&s, "amide.h5"));
+    iso_lol_src_t l;
+    ASSERT_TRUE(iso_lol_src_load_ex(&l, "h2o.h5", 1e-6, true));
+    const size_t homo = vlx_test_lumo_idx(&s.t, MD_STR_LIT("orbital/alpha/occupation")) - 1;
+
+    for (int k = 0; k < NUM_FIELDS; ++k) {
+        md_gto_iso_field_t* own = NULL;
+        const int bound = iso_dens_bound_default;
+        if (k == ORBITAL) {
+            own = md_gto_iso_field_create(&s.basis, s.xyz, 0, s.C + homo * s.num_ao, heap);
+        } else if (k <= GROUPS) {
+            iso_density_build_groups = k == GROUPS;
+            if (k == GROUPS) iso_dens_bound_default = ISO_DENS_BOUND_GROUP;
+            iso_dens_prod_t p;
+            iso_dens_products(&p, &s, k == DIFFERENCE ? ISO_D_DIFF : ISO_D_SCF);
+            own = iso_dens_field(&s, &p);
+            iso_dens_prod_free(&p);
+            iso_density_build_groups = false;
+        }
+        const md_gto_iso_field_t* field = k == LOL ? l.lol : k == ELF ? l.elf : own;
+        ASSERT_TRUE(field != NULL);
+        if (k == GROUPS) EXPECT_GT(field->f.num_shells, 0);
+
+        md_gto_iso_cache_desc_t cd = {.cell_size = 0.4, .iso_min = iso[k], .iso_max = 1.2 * iso[k]};
+        md_gto_iso_mesh_desc_t  dd = {.iso = 1.1 * iso[k], .project_iterations = 8, .relax_iterations = 3, .split_tol = 0.05 * cd.cell_size};
+        md_gto_iso_cache_t* ref = md_gto_iso_cache_create(field, &cd, heap);
+        ASSERT_TRUE(ref != NULL);
+        md_gto_iso_mesh_t rm;
+        ASSERT_TRUE(md_gto_iso_mesh_extract(&rm, ref, &dd, heap));
+        EXPECT_GT(rm.index_count, 0u);
+
+        iso_octree_t ro;
+        ASSERT_TRUE(iso_octree_build_range(&ro, &field->f, cd.iso_min, cd.iso_max, 4.0 * cd.cell_size, ISO_BOUND_SHELL, 0, 0.0, NULL));
+
+        test_executor_t ex[] = {test_executor_threads(8), test_executor_threads(2), test_executor_shuffled(5), test_executor_shuffled(64)};
+        for (size_t e = 0; e < MD_COUNTOF(ex); ++e) {
+            cd.executor = dd.executor = test_executor(&ex[e]);
+            md_gto_iso_cache_t* c = md_gto_iso_cache_create(field, &cd, heap);
+            ASSERT_TRUE(c != NULL);
+            ASSERT_EQ(c->store.num_bricks, ref->store.num_bricks);
+            EXPECT_EQ(memcmp(c->store.coord, ref->store.coord, sizeof(int32_t) * 4 * (size_t)ref->store.num_bricks), 0);
+            EXPECT_EQ(memcmp(c->store.corner, ref->store.corner, sizeof(float) * 125 * (size_t)ref->store.num_bricks), 0);
+            md_gto_iso_mesh_t m;
+            ASSERT_TRUE(md_gto_iso_mesh_extract(&m, c, &dd, heap));
+            EXPECT_TRUE(iso_same_mesh(&m, &rm));
+            md_gto_iso_mesh_free(&m);
+            md_gto_iso_cache_destroy(c);
+
+            // the same walk, not only the same leaves
+            iso_octree_t o;
+            ASSERT_TRUE(iso_octree_build_range(&o, &field->f, cd.iso_min, cd.iso_max, 4.0 * cd.cell_size, ISO_BOUND_SHELL, 0, 0.0, cd.executor));
+            EXPECT_EQ(memcmp(o.visited, ro.visited, sizeof(o.visited)), 0);
+            EXPECT_EQ(memcmp(o.kept, ro.kept, sizeof(o.kept)), 0);
+            EXPECT_EQ(o.group_work, ro.group_work);
+            iso_octree_free(&o);
+        }
+
+        // cancelled in each of the loops in turn: no cache and no mesh, and nothing of them left behind
+        iso_cancel_t cancel = {.ex = {.parallel_for = iso_cancel_for, .num_threads = 3}};
+        cancel.ex.user = &cancel;
+        cd.executor = dd.executor = &cancel.ex;
+        int cache_loops = 0, mesh_loops = 0;
+        for (;; ++cache_loops) {
+            cancel.loops = 0;
+            cancel.at = cache_loops;
+            md_gto_iso_cache_t* c = md_gto_iso_cache_create(field, &cd, heap);
+            if (c) { md_gto_iso_cache_destroy(c); break; }
+            ASSERT_EQ(cancel.loops, cache_loops + 1);
+        }
+        for (;; ++mesh_loops) {
+            cancel.loops = 0;
+            cancel.at = mesh_loops;
+            md_gto_iso_mesh_t m;
+            const bool ok = md_gto_iso_mesh_extract(&m, ref, &dd, heap);
+            if (ok) { EXPECT_TRUE(iso_same_mesh(&m, &rm)); md_gto_iso_mesh_free(&m); break; }
+            EXPECT_EQ(m.vertex_count, 0u);
+            EXPECT_TRUE(m.position == NULL && m.normal == NULL && m.index == NULL);
+            ASSERT_EQ(cancel.loops, mesh_loops + 1);
+        }
+        EXPECT_GE(cache_loops, 2);      // the octree's, and the corners
+        EXPECT_GE(mesh_loops, 7);       // the nets' two, the projection, the three of the relaxation, the split edges
+        printf("  %-12s %5u bricks, %6u vertices: the same over %zu executors, cancelled in %d + %d loops\n", names[k], ref->store.num_bricks, rm.vertex_count, MD_COUNTOF(ex), cache_loops, mesh_loops);
+
+        iso_octree_free(&ro);
+        md_gto_iso_mesh_free(&rm);
+        md_gto_iso_cache_destroy(ref);
+        md_gto_iso_field_destroy(own);
+        iso_dens_bound_default = bound;
+    }
+    iso_lol_src_free(&l);
+    iso_dens_src_free(&s);
+}
+
 #if MD_ENABLE_GPU
 #include <core/md_gpu.h>
 #include "gto_iso_shaders.inl"
@@ -3058,7 +3187,7 @@ UTEST(gto_iso_gpu, matches_cpu) {
         memcpy(lat.origin, o.origin, sizeof(lat.origin));
         iso_map_init(&lat.corner_map, (uint32_t)nc * 2);
         iso_mesh_t cm[2];
-        for (int s = 0; s < 2; ++s) iso_surface_nets(&cm[s], &lat, cells, nc, s == 0 ? 1 : -1, tc->iso);
+        for (int s = 0; s < 2; ++s) iso_surface_nets(&cm[s], &lat, cells, nc, s == 0 ? 1 : -1, tc->iso, NULL);
         const double t_cpu_sn = iso_seconds_since(t0);
         EXPECT_EQ(o.L, gm.L_brick);
         for (int a = 0; a < 3; ++a) EXPECT_NEAR(o.origin[a], gm.origin[a], 1e-12);
@@ -3124,9 +3253,9 @@ UTEST(gto_iso_gpu, matches_cpu) {
 
             iso_metrics_t mc, mg;
             iso_mesh_triangulate(&cm[s]);
-            iso_mesh_project(&cm[s], &f, 8);
+            iso_mesh_project(&cm[s], &f, 8, NULL);
             iso_mesh_triangulate(&cm[s]);
-            iso_mesh_relax(&cm[s], &f, 3, 0.5);
+            iso_mesh_relax(&cm[s], &f, 3, 0.5, NULL);
             iso_mesh_metrics(&mc, &cm[s], &f);
             iso_mesh_metrics(&mg, &gp, &f);
             iso_print_metrics("cpu", &mc);
@@ -5037,7 +5166,7 @@ UTEST(gto_iso_gpu_lib, split_matches_cpu) {
                     EXPECT_TRUE(t0[3] == t0[0] && t0[4] == t0[2]);
                     md_array_push_array(m[0].quad, qv, 4, heap);
                 }
-                const int splits = iso_mesh_split(&m[0], f, tol, 8);
+                const int splits = iso_mesh_split(&m[0], f, tol, 8, NULL);
                 printf("       split on the CPU: %d vertices, %d triangles\n", iso_mesh_nv(&m[0]), iso_mesh_nt(&m[0]));
                 // edges within rounding of the tolerance may fall either way
                 EXPECT_LE(fabs((double)iso_mesh_nv(&m[0]) - e[1].nv), 1.0 + 0.002 * splits);
