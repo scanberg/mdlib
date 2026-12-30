@@ -119,6 +119,8 @@ set(MD_CORE_FILES
   src/core/md_parse_simd.h
   src/core/md_path.c
   src/core/md_path.h
+  src/core/md_point_field.c
+  src/core/md_point_field.h
   src/core/md_platform.h
   src/core/md_reader.c
   src/core/md_reader.h
@@ -127,6 +129,8 @@ set(MD_CORE_FILES
   src/core/md_sort.h
   src/core/md_spatial_acc.c
   src/core/md_spatial_acc.h
+  src/core/md_sphere_union.c
+  src/core/md_sphere_union.h
   src/core/md_str.h
   src/core/md_tracking_allocator.c
   src/core/md_tracking_allocator.h
@@ -363,6 +367,7 @@ set(MD_SCRIPT_FILES
 # In front of every shader of md_gl. The one of WebGL2, prelude_webgl2.glsl, is for a page and not in the library
 set(GL_PRELUDE_SHADER_FILES
   src/shaders/prelude_gl41.glsl
+  src/shaders/gl/sphere_bounds.glsl
 )
 
 set(GL_SHADER_FILES
@@ -428,7 +433,8 @@ set(GL_SURFACE_SHADER_FILES
   src/shaders/surface/surface_mesh.vert
   src/shaders/surface/surface_mesh.tesc
   src/shaders/surface/surface_mesh.tese
-  src/shaders/surface/surface_mesh.frag
+  src/shaders/surface/surface_spheres.vert
+  src/shaders/surface/surface_pass.frag
   src/shaders/surface/surface_mean.frag
 )
 

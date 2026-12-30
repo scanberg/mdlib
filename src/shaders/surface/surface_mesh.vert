@@ -19,7 +19,7 @@ out vec3  vf_view_nrm;
 out float vf_value;
 out vec3  vf_grad;
 #if defined(GL_ES)
-flat out int vf_triangle;   // surface_mesh.frag
+flat out int vf_triangle;   // surface_pass.frag
 #endif
 
 invariant gl_Position;

@@ -22,6 +22,15 @@ md_float4x4_t md_gl_reverse_depth(const md_float4x4_t* proj) {
     return r;
 }
 
+md_str_t md_gl_sphere_bounds_glsl(void) {
+    return MD_GL_SRC(sphere_bounds_glsl);
+}
+
+float md_gl_near_plane(const md_float4x4_t* proj) {
+    const float a = proj->elem[2][2], b = proj->elem[3][2];
+    return proj->elem[2][3] == 0.0f ? (b + 1.0f) / a : b / (a - 1.0f);
+}
+
 static void debug_group_push(const char* label) {
     if (glPushDebugGroup) glPushDebugGroup(GL_DEBUG_SOURCE_APPLICATION, 0, -1, label);
 }

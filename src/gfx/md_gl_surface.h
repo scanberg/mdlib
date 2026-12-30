@@ -5,7 +5,8 @@
 //
 //  LICENSE: see license file
 
-// Surfaces of triangles which light passes through, or not: the isosurfaces of a field, for example. OpenGL 4.1 core.
+// Surfaces which light passes through, or not: those of triangles, as the isosurfaces of a field, and those of a union of spheres, as the
+// van der Waals surface of a molecule. OpenGL 4.1 core.
 //
 //   md_gl_surface_mesh_t mesh = {0};
 //   md_gl_surface_mesh_set(&mesh, position, normal, 3, vertex_count, index, index_count);
@@ -26,17 +27,26 @@
 // there are: the caller sorts nothing.
 //
 // The triangles are drawn as curved patches, divided until they are smooth at the size they are seen (surface_mesh.tesc, .tese):
-// the vertices, their normals and values are all that takes.
+// the vertices, their normals and values are all that takes. A union of spheres is not made into triangles: its spheres are ray cast, and
+// what of each is inside of the others is left out (md_sphere_union.h).
+//
+// Spheres drawn as atoms are (MD_GL_SPHERES of md_gl.h) and a union of them look the same as long as nothing is seen through them. The
+// union is one surface around all of the atoms rather than an object for each: it has one opacity, with nothing of the atoms showing
+// inside of it, and colors which can be of the surface rather than of the atoms.
 
 #include <stdint.h>
 #include <stddef.h>
 #include <stdbool.h>
 
+#include <md_gl.h>
 #include <md_gl_gbuffer.h>
 #include <md_gl_post.h>
 
 #include <core/md_str.h>
 #include <core/md_vec.h>
+
+struct md_sphere_union_t;
+struct md_point_field_t;
 
 #ifdef __cplusplus
 extern "C" {
@@ -61,7 +71,8 @@ typedef struct md_gl_surface_mesh_t {
     uint64_t version;               // Another one for all that it was ever set to
 } md_gl_surface_mesh_t;
 
-// Position and normal 'stride' floats apart per vertex (3 or 4), of which xyz are used
+// Position and normal 'stride' floats apart per vertex (3 or 4), of which xyz are used. False, and the mesh as it was, when something
+// is missing or an index is of no vertex
 bool md_gl_surface_mesh_set(md_gl_surface_mesh_t* mesh, const float* position, const float* normal, size_t stride, uint32_t vertex_count,
                             const uint32_t* index, uint32_t index_count);
 
@@ -78,6 +89,41 @@ void md_gl_surface_field_gradient(float* out_xyz, const float* xyz, const float*
 // How much larger the triangles of a mesh could be for one that is passing to be drawn without curving it, in a view of so many
 // pixels. Less than 1 where they are too large for that already
 double md_gl_surface_mesh_coarser(const md_gl_surface_mesh_t* mesh, const float model[16], const md_gl_camera_t* camera, int height);
+
+// ### SPHERES ###
+
+// The surface of a union of spheres. {0} is none, and it is owned by whoever holds it
+typedef struct md_gl_surface_spheres_t {
+    md_gl_buffer_t sphere;          // F32X4 Center and radius
+    md_gl_buffer_t index;           // U32   Which of those given it is
+    md_gl_buffer_t cap_offset;      // U32
+    md_gl_buffer_t cap;             // F32X4
+    md_gl_buffer_t color;           // RGBA8 Of those given. {0}: white
+    uint32_t count;
+    md_float3_t bounds_min;
+    md_float3_t bounds_max;
+    uint64_t version;               // Another one for all that it was ever set to
+} md_gl_surface_spheres_t;
+
+void md_gl_surface_spheres_set(md_gl_surface_spheres_t* spheres, const struct md_sphere_union_t* u);
+// For MD_GL_SURFACE_SPHERE_COLOR. One for each that the union was given, also for those that are not in it. NULL drops them
+void md_gl_surface_spheres_set_colors(md_gl_surface_spheres_t* spheres, const uint32_t* colors, size_t count);
+void md_gl_surface_spheres_free(md_gl_surface_spheres_t* spheres);
+
+// ### POINTS ###
+
+// Values given at points on a surface, to color it by, of triangles or of spheres. {0} is none, and it is owned by whoever holds it
+typedef struct md_gl_surface_points_t {
+    md_gl_buffer_t point;           // F32X4, two of each
+    md_gl_buffer_t cell_offset;     // U32
+    md_float3_t origin;
+    float    cell_size;
+    int      dim[3];
+    uint64_t version;               // Another one for all that it was ever set to
+} md_gl_surface_points_t;
+
+void md_gl_surface_points_set(md_gl_surface_points_t* points, const struct md_point_field_t* field);
+void md_gl_surface_points_free(md_gl_surface_points_t* points);
 
 // ### ISOLINES ###
 //
@@ -112,13 +158,19 @@ typedef enum md_gl_surface_coloring_t {
     MD_GL_SURFACE_COLOR_VOLUME,     // The color times that of a volume
     MD_GL_SURFACE_FIELD,            // A volume of values through a color map
     MD_GL_SURFACE_VERTEX_FIELD,     // The values of the vertices (md_gl_surface_mesh_set_values) through a color map
+    MD_GL_SURFACE_POINT_FIELD,      // The values of points on it (md_gl_surface_points_t) through a color map. Gray where none is near
+    MD_GL_SURFACE_SPHERE_COLOR,     // The color times that of the sphere (md_gl_surface_spheres_set_colors)
 } md_gl_surface_coloring_t;
 
 typedef struct md_gl_surface_t {
+    // Triangles, a range of those of a mesh, or else a union of spheres
     const md_gl_surface_mesh_t* mesh;
     uint32_t index_offset;
     uint32_t index_count;
-    md_float4x4_t model;            // Mesh to world: a uniform scale, a rotation and a translation
+    const md_gl_surface_spheres_t* spheres;
+    uint32_t pick;                  // The spheres pick as this and which of those given they are, UINT32_MAX for as nothing, when they are
+                                    // drawn opaque. Triangles always pick as nothing
+    md_float4x4_t model;            // From the coordinates of the mesh or the spheres to the world: a uniform scale, a rotation and a translation
     md_float4_t color;              // Alpha: how much it covers
     float optical_density;          // Of what it encloses, which fades to its color with the depth beneath it. 1 is
                                     // MD_GL_SURFACE_EXTINCTION. 0: nothing
@@ -127,9 +179,10 @@ typedef struct md_gl_surface_t {
     uint32_t field_volume;          // 3D, R
     uint32_t field_colormap;        // 2D, N x 1
     md_float4x4_t world_to_volume;  // To [0, 1]^3 of the volume
+    const md_gl_surface_points_t* points;       // In the coordinates of the mesh or the spheres
     float field_range_beg;          // What the color map spans
     float field_range_end;
-    md_gl_isolines_t isolines;      // Of MD_GL_SURFACE_VERTEX_FIELD
+    md_gl_isolines_t isolines;      // Of MD_GL_SURFACE_VERTEX_FIELD and MD_GL_SURFACE_POINT_FIELD
 } md_gl_surface_t;
 
 // How much light is stopped per world unit (Ångström) at an optical density of 1
@@ -154,7 +207,7 @@ typedef struct md_gl_surfaces_history_t {
     uint32_t frame;                 // Frames in the mean
     uint32_t first;                 // The first of them in the sequence of thresholds, which goes on from one view to the next
     uint64_t key;                   // Of what the mean is of
-    uint64_t triangle_count;        // Of all the surfaces, before they are divided
+    uint64_t triangle_count;        // Of all the meshes, before they are divided
 
     uint32_t color;                 // RGBA16F. The radiance, and how much of the view it hides
     uint32_t behind;                // RGBA16F. The same of what is estimated: behind the two nearest layers
@@ -162,7 +215,7 @@ typedef struct md_gl_surfaces_history_t {
     uint32_t optical_depth;         // RGBA16F. Of what the surfaces enclose, in front of four distances
     uint32_t depth;                 // The stochastic depth, to test against
     uint32_t depth_read;            // R32F.    and to read
-    uint32_t medium[2];             // RG32F, R32F. The last fragments in front of a random distance, and the first (surface_mesh.frag,
+    uint32_t medium[2];             // RG32F, R32F. The last fragments in front of a random distance, and the first (surface_pass.frag,
                                     //          PASS_TRANSMITTANCE): blended, which not every GPU does with RGBA32F
     uint32_t peel_depth[2];         // 32F.     Of the two nearest layers
     uint32_t peel_opacity;          // RG16F

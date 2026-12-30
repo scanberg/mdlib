@@ -1,4 +1,4 @@
-// One frame of the surfaces (surface_mesh.frag) added to the running mean of the frames: frame
+// One frame of the surfaces (surface_pass.frag) added to the running mean of the frames: frame
 // n (from 0) enters with weight 1 / (n + 1), so after N frames the result is the plain average of N estimates.
 // With SURFACE_COMPOSITE only the mean as it is, over the caller's targets.
 //

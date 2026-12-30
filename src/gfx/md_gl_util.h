@@ -33,11 +33,17 @@ typedef struct md_gl_program_desc_t {
 // 0 for one which does not compile or link, which is logged
 uint32_t md_gl_program_create(const md_gl_program_desc_t* desc);
 
+// The bounds of the image of a sphere (sphere_bounds.glsl), for the vertex shaders which draw quads over spheres
+md_str_t md_gl_sphere_bounds_glsl(void);
+
 // How far a projection is off center, which is the jitter of the frame, as a fraction of the view
 md_float2_t md_gl_jitter_uv(const md_float4x4_t* proj);
 
 // The projection, with z / w the depth of the G-buffer: 1 at the near plane, 0 at the far plane
 md_float4x4_t md_gl_reverse_depth(const md_float4x4_t* proj);
+
+// How far in front of the eye its near plane is
+float md_gl_near_plane(const md_float4x4_t* proj);
 
 // The state of GL that the passes of a renderer change, for it to be put back after them. Not the textures bound
 typedef struct md_gl_state_t {

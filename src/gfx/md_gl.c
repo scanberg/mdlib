@@ -679,6 +679,9 @@ static bool program_create(program_t* program, uint32_t kind, bool ortho, bool m
                              (int)ortho, (int)raycast, spline ? (int)(kind - PROGRAM_SPLINE) : 0, (int)marks, (int)ctx.clip_control,
                              MD_GL_FLAG_HIGHLIGHTED, MD_GL_FLAG_SELECTED, MD_GL_FLAG_DIMMED, MD_GL_FLAG_GROUP_SHIFT);
     const md_str_t head = {defines, (size_t)len};
+    md_str_t shared = {0};
+    if (polygon) shared = MD_GL_SRC(polygon_glsl);
+    if (kind == PROGRAM_SPHERE) shared = md_gl_sphere_bounds_glsl();
 
     static const md_gl_prim_t prims[PROGRAM_COUNT] = {MD_GL_SPHERES, MD_GL_STICKS, MD_GL_CIRCLES, MD_GL_SLABS, MD_GL_LINES, MD_GL_TRIANGLES, MD_GL_SPLINES, MD_GL_SPLINES, MD_GL_SPLINES};
     const md_gl_prim_t prim = prims[kind];
@@ -686,7 +689,7 @@ static bool program_create(program_t* program, uint32_t kind, bool ortho, bool m
 
     md_gl_program_desc_t desc = {
         .name = names[kind],
-        .vert = {head, MD_GL_SRC(common_glsl), MD_GL_SRC(common_vert_glsl), polygon ? MD_GL_SRC(polygon_glsl) : vert, polygon ? vert : (md_str_t){0}},
+        .vert = {head, MD_GL_SRC(common_glsl), MD_GL_SRC(common_vert_glsl), shared.len ? shared : vert, shared.len ? vert : (md_str_t){0}},
         .frag = {head, MD_GL_SRC(common_glsl), marks ? MD_GL_SRC(marks_glsl) : md_gl_gbuffer_glsl(), MD_GL_SRC(common_frag_glsl), frag},
     };
     if (captures) md_memcpy(desc.varyings, capture_layout[prim].varyings, sizeof(desc.varyings));
@@ -1591,7 +1594,7 @@ static gl_frame_t frame_uniforms(const md_gl_frame_t* frame, float viewport_widt
         .view_to_world      = md_float4x4_inverse(view),
         .prev_world_to_clip = md_float4x4_mul(prev_proj, prev_view),
         .saturation         = MD_CLAMP(frame->saturation, 0.0f, 1.0f),
-        .near_plane         = is_ortho(&proj) ? (proj.elem[3][2] + 1.0f) / proj.elem[2][2] : proj.elem[3][2] / (proj.elem[2][2] - 1.0f),
+        .near_plane         = md_gl_near_plane(&proj),
         .view_scale         = (md_float3_length(md_float3_from_float4(view.col[0])) +
                                md_float3_length(md_float3_from_float4(view.col[1])) +
                                md_float3_length(md_float3_from_float4(view.col[2]))) / 3.0f,

@@ -21,8 +21,13 @@
 // peeling, and where surfaces lie behind nearer ones (the back of a lobe, a lobe behind another), all of it would be:
 // the speckle that takes long to converge.
 //
+// What is drawn is the triangles of a mesh, or a union of spheres (SURFACE_SPHERES): each sphere twice, for where a ray enters it and for
+// where it leaves it. A hit that is inside of another sphere is not there at all (sphere_hit), so what is left are the front and the back
+// of the union itself, and the passes see no difference to a mesh of it.
+//
 // A sample per pixel, in plain textures: the depth the passes compare with the peeled ones is the rasterizer's,
-// which with one sample is the pixel's, so nothing writes gl_FragDepth and the depth tests run before the shading.
+// which with one sample is the pixel's, so nothing writes gl_FragDepth and the depth tests run before the shading. The spheres
+// do write it, but never one that is in front of their quads, so that the test can still run before.
 // Each pass is a program of its own (SURFACE_PASS), without the others' discards and registers. On an M4 Pro the
 // four passes cost a tenth of what they did per sample into a multisampled target of two, in one program writing
 // the depth it compared (under sample shading Apple's OpenGL gives gl_FragCoord.z at the pixel's centre, not at
@@ -64,37 +69,65 @@
 // surface there. Of the surfaces around that (shells of several values), one is looked for a frame, in turn, and counts for their
 // number: the distance is inside if its last fragment before it is a front face.
 //
-// Isolines (md_gl_surface.h): on a surface colored by the values of its vertices (u_coloring 3), the lines where
+// Isolines (md_gl_surface.h): on a surface colored by the values of its vertices or of points on it (u_coloring 3, 4), the lines where
 // the field takes given values are painted into its color before it is shaded, so every pass sees the same
 // opacity. Their width in pixels comes from ray differentials, as in the raycasters (surface_shade.glsl), with the
 // gradient along the surface, which the vertices carry (vf_grad). No screen space derivatives: the passes depend on discard,
 // and on Metal (Apple's OpenGL) a shader that takes derivatives does not stop at a discard, the invocation carries on
 // for the derivatives' sake.
 
+// Where the surface is in this pixel. Of triangles this is given, and of spheres it is found by sphere_hit()
+#if defined(SURFACE_SPHERES)
+flat in vec4  vf_sphere;            // surface_spheres.vert
+flat in vec4  vf_color;
+flat in uint  vf_pick;
+flat in int   vf_layer;
+flat in ivec2 vf_caps;
+vec3  vf_world;
+vec3  vf_view_pos;
+vec3  vf_view_nrm;
+float vf_value = 0.0;
+vec3  vf_grad  = vec3(0.0);
+float hit_depth;
+#define FRONT_FACING ((vf_layer & 1) == 0)
+#define FRAGMENT_Z   hit_depth
+#define LAYER        vf_layer
+#else
 in vec3 vf_world;
 in vec3 vf_view_pos;
 in vec3 vf_view_nrm;
 in float vf_value;
 in vec3  vf_grad;                    // the gradient of the field along the surface, view space, per world unit
-
+#define FRONT_FACING gl_FrontFacing
+#define FRAGMENT_Z   gl_FragCoord.z
 // Tells the triangles of a draw apart. Without gl_PrimitiveID by one of their vertices: those which have the same one are beside
 // each other
 #if defined(GL_ES)
 flat in int vf_triangle;
-#define TRIANGLE_ID vf_triangle
+#define LAYER vf_triangle
 #else
-#define TRIANGLE_ID gl_PrimitiveID
+#define LAYER gl_PrimitiveID
+#endif
 #endif
 
 uniform vec4  u_color;              // the surface's color, alpha = coverage
 uniform int   u_coloring;           // 0: u_color, 1: times the color volume, 2: the field through its color map,
-                                    // 3: the value of the vertices (vf_value) through the color map
+                                    // 3: the value of the vertices (vf_value) through the color map, 4: that of the points
+                                    // about it (u_point) through the color map, 5: u_color times that of the sphere (vf_color)
 uniform mat4  u_world_to_volume;    // world -> the [0,1]^3 texture space of the color / field volume
 uniform sampler3D u_tex_color_volume;
 uniform sampler3D u_tex_field;
 uniform sampler2D u_tex_field_colormap;
 uniform float u_field_beg;
 uniform float u_field_inv_ext;
+uniform mat4  u_model;              // the surface's own coordinates, those of the points too -> world
+
+// Values given at points (md_point_field.h), by the cells of a grid
+uniform BUFFER  u_point;            // two each: where it is and its value, then its area and the exponent of its Gaussian
+uniform UBUFFER u_point_cell;       // the first point of each cell, and one past the last cell
+uniform vec3  u_point_origin;
+uniform float u_point_cell_size;
+uniform ivec3 u_point_dim;
 
 uniform sampler2D u_tex_depth;      // the opaque scene, single sampled
 uniform int   u_use_depth;
@@ -110,7 +143,7 @@ uniform uint  u_surface_id;         // tells the draws apart (gl_PrimitiveID sta
 #define PASS_ACCUMULATE    4
 #define PASS_OPAQUE        5
 #ifndef SURFACE_PASS
-#error "surface_mesh.frag is built for a pass: SURFACE_PASS"
+#error "surface_pass.frag is built for a pass: SURFACE_PASS"
 #endif
 
 uniform sampler2D   u_tex_od;       // PASS_ACCUMULATE: the optical depths of this frame (out_od)
@@ -151,6 +184,19 @@ layout(location = 1) out vec4 out_behind;   // the same of what is estimated: th
 #endif
 #endif
 
+#if defined(SURFACE_SPHERES)
+uniform BUFFER u_cap;               // of all the spheres: toward the other sphere, and the cosine of how far it reaches out
+uniform mat4   u_proj;
+uniform float  u_near;              // the near plane is z = -u_near in view space
+#if SURFACE_PASS != PASS_TRANSMITTANCE && defined(GL_ARB_conservative_depth)
+#if SURFACE_PASS == PASS_OPAQUE
+layout(depth_less) out float gl_FragDepth;      // Reversed in the G-buffer
+#else
+layout(depth_greater) out float gl_FragDepth;
+#endif
+#endif
+#endif
+
 // A fragment at most this far behind a peeled depth is that layer: the same rasterized depth, within rounding
 const float PEEL_EPS = 2.0e-7;
 
@@ -160,15 +206,70 @@ const uint LAYER_FRAMES    = 8u;      // frames a layer keeps its offset of the 
 // Fully opaque surfaces would make the log infinite: a little light gets through all of them
 const float MAX_OPACITY = 0.999;
 
-// The color of the surface, at a point in world space. The volumes have no mips, and level 0 takes no derivatives
-vec4 surface_color(vec3 world) {
+// The value at a point in world space by the points about it, and its gradient (view space, per world unit). False: none is near.
+// As md_point_field_eval
+bool point_value(vec3 world, out float value, out vec3 grad) {
+    mat3  M  = mat3(u_model);
+    float s2 = dot(M[0], M[0]);
+    vec3  x  = (world - u_model[3].xyz) * M / s2;
+    ivec3 c  = clamp(ivec3(floor((x - u_point_origin) / u_point_cell_size)), ivec3(0), u_point_dim - 1);
+    int   x0 = max(c.x - 1, 0);
+    int   x1 = min(c.x + 1, u_point_dim.x - 1);
+    float sum = 0.0, sum_value = 0.0;
+    vec3  sum_grad = vec3(0.0), sum_value_grad = vec3(0.0);     // the gradients of the two
+    for (int z = max(c.z - 1, 0); z <= min(c.z + 1, u_point_dim.z - 1); ++z) {
+        for (int y = max(c.y - 1, 0); y <= min(c.y + 1, u_point_dim.y - 1); ++y) {
+            int row = (z * u_point_dim.y + y) * u_point_dim.x;
+            int end = int(FETCH(u_point_cell, row + x1 + 1).r);
+            for (int i = int(FETCH(u_point_cell, row + x0).r); i < end; ++i) {
+                vec4  p  = FETCH(u_point, 2 * i);
+                vec2  w  = FETCH(u_point, 2 * i + 1).xy;
+                vec3  d  = x - p.xyz;
+                float g  = w.x * exp(-w.y * dot(d, d));
+                vec3  dg = (-2.0 * w.y * g) * d;
+                sum            += g;
+                sum_value      += g * p.w;
+                sum_grad       += dg;
+                sum_value_grad += dg * p.w;
+            }
+        }
+    }
+    value = 0.0;
+    grad  = vec3(0.0);
+    if (!(sum > 0.0)) return false;
+    value = sum_value / sum;
+    grad  = (M * ((sum_value_grad - value * sum_grad) / sum) / s2) * mat3(u_inv_view);
+    return true;
+}
+
+// The value the surface is colored by here and its gradient, unless it is that of a volume. False: it has none
+bool surface_value(out float value, out vec3 grad) {
+    value = vf_value;
+    grad  = vf_grad;
+    return u_coloring != 4 || point_value(vf_world, value, grad);
+}
+
+bool isolines_on() {
+    return (u_coloring == 3 || u_coloring == 4) && (u_isoline_count > 0 || u_isoline_hover != 0);
+}
+
+// The color of the surface at a point in world space, with the value here if it has one. The volumes have no mips, and level 0 takes no
+// derivatives
+vec4 surface_color(vec3 world, float value, bool valued) {
     if (u_coloring == 1) {
         vec3 p = (u_world_to_volume * vec4(world, 1.0)).xyz;
         return u_color * textureLod(u_tex_color_volume, p, 0.0);
     }
     if (u_coloring == 3) {
-        float t = clamp((vf_value - u_field_beg) * u_field_inv_ext, 0.0, 1.0);
+        float t = clamp((value - u_field_beg) * u_field_inv_ext, 0.0, 1.0);
         return u_color * vec4(textureLod(u_tex_field_colormap, vec2(t, 0.5), 0.0).rgb, 1.0);
+    }
+    if (u_coloring == 4) {
+        if (!valued) return vec4(vec3(0.5), u_color.a);
+        // The ends of the range are the middles of the first and the last texel
+        float n = float(textureSize(u_tex_field_colormap, 0).x);
+        float t = (u_field_inv_ext != 0.0) ? clamp((value - u_field_beg) * u_field_inv_ext, 0.0, 1.0) : 0.5;
+        return u_color * vec4(textureLod(u_tex_field_colormap, vec2((t * (n - 1.0) + 0.5) / n, 0.5), 0.0).rgb, 1.0);
     }
     if (u_coloring == 2) {
         vec3 p = (u_world_to_volume * vec4(world, 1.0)).xyz;
@@ -176,7 +277,11 @@ vec4 surface_color(vec3 world) {
         float t = clamp((f - u_field_beg) * u_field_inv_ext, 0.0, 1.0);
         return u_color * vec4(textureLod(u_tex_field_colormap, vec2(t, 0.5), 0.0).rgb, 1.0);
     }
+#if defined(SURFACE_SPHERES)
+    return u_color * vf_color;
+#else
     return u_color;
+#endif
 }
 
 // The view space ray through normalized device coordinates ndc: its origin on the near plane, its direction
@@ -202,18 +307,21 @@ float isoline_change_per_pixel(vec3 P, vec3 N, vec3 G) {
     return length(vec2(dot(G, Hx - H), dot(G, Hy - H)));
 }
 
-// The color of the fragment, and that with the isolines on it
+// The color of the fragment, and that with the isolines on it. And the value it is of, if there is one
 struct Paint {
-    vec3 color;
-    vec4 lines;
+    vec3  color;
+    vec4  lines;
+    float value;
+    bool  valued;
 };
 
 Paint surface_paint(vec3 N) {
-    vec4  c = surface_color(vf_world);
-    Paint p = Paint(c.rgb, c);
-    if (u_coloring == 3 && (u_isoline_count > 0 || u_isoline_hover != 0)) {
-        p.lines = apply_isolines(c, vf_value, isoline_change_per_pixel(vf_view_pos, N, vf_grad));
-    }
+    Paint p;
+    vec3  grad;
+    p.valued = surface_value(p.value, grad);
+    p.lines  = surface_color(vf_world, p.value, p.valued);
+    p.color  = p.lines.rgb;
+    if (p.valued && isolines_on()) p.lines = apply_isolines(p.lines, p.value, isoline_change_per_pixel(vf_view_pos, N, grad));
     return p;
 }
 
@@ -240,8 +348,13 @@ float surface_alpha(vec3 N) {
         vec3 p = (u_world_to_volume * vec4(vf_world, 1.0)).xyz;
         a *= textureLod(u_tex_color_volume, p, 0.0).a;
     }
-    if (u_coloring == 3 && (u_isoline_count > 0 || u_isoline_hover != 0)) {
-        a = mix(a, 1.0, isoline_cover(vf_value, isoline_change_per_pixel(vf_view_pos, N, vf_grad)));
+#if defined(SURFACE_SPHERES)
+    a *= vf_color.a;
+#endif
+    float value;
+    vec3  grad;
+    if (isolines_on() && surface_value(value, grad)) {
+        a = mix(a, 1.0, isoline_cover(value, isoline_change_per_pixel(vf_view_pos, N, grad)));
     }
     return a;
 }
@@ -337,14 +450,14 @@ float medium_seen(ivec2 px, float z, float z_opaque, bool is0, vec4 od, float vi
     bool inner = abs(z - last.x) <= PEEL_EPS;
     bool outer = !inner && turn && abs(z - last.y) <= PEEL_EPS;
     bool first = turn && abs(z + texelFetch(u_tex_medium_first, px, 0).r) <= PEEL_EPS;
-    if (gl_FrontFacing ? !(is0 || inner || outer) : !(u_eye_outside == 0 && (is0 || first))) return 0.0;
+    if (FRONT_FACING ? !(is0 || inner || outer) : !(u_eye_outside == 0 && (is0 || first))) return 0.0;
 
     Media m   = media(px, z_opaque);
     float to0 = medium_integral(m.d0 - ray_distance_at(0.0), 0.0, od.x);    // from the near plane to the first layer
     float to1 = vis1 * medium_integral(m.d1 - m.d0, od.x, od.y);            // from there to the second
     float at  = vis2 * m.range * exp(-max(od.w, 0.0));                      // behind that, at the random distance
     float n   = float(u_medium_count);
-    if (gl_FrontFacing) return (is0 ? to1 : 0.0) + (inner ? at : outer ? n * at : 0.0);
+    if (FRONT_FACING) return (is0 ? to1 : 0.0) + (inner ? at : outer ? n * at : 0.0);
     return is0 ? to0 : n * (to0 + to1 + ((ray_distance(vf_view_pos) >= m.d) ? at : 0.0));
 }
 #endif
@@ -352,14 +465,63 @@ float medium_seen(ivec2 px, float z, float z_opaque, bool is0, vec4 od, float vi
 // Whether the fragment, of this opacity, covers its pixel in this frame: with a probability of its opacity. The threshold is
 // from the blue noise at an offset per layer and frame
 bool covers(ivec2 px, float opacity) {
-    uint  layer = pcg(pcg(uint(TRIANGLE_ID)) ^ (u_surface_id * 0x9E3779B9u));
+    uint  layer = pcg(pcg(uint(LAYER)) ^ (u_surface_id * 0x9E3779B9u));
     uint  shift = pcg(layer ^ ((u_frame / LAYER_FRAMES + 1u) * 0x68E31DA4u));
     vec2  r2    = fract(vec2(0.7548776662, 0.5698402910) * float(u_frame) + 0.5);
     ivec2 q     = (px + ivec2(int(shift & 0xFFFFu), int(shift >> 16u)) + ivec2(r2 * float(BLUE_NOISE_SIZE))) & (BLUE_NOISE_SIZE - 1);
     return texelFetch(u_tex_blue_noise, q, 0).r < opacity;
 }
 
+#if defined(SURFACE_SPHERES)
+// The hit of the ray of this pixel with the sphere that the quad is for: where it enters the sphere, or where it leaves it. False when it
+// misses it, when the near plane cuts it off, and when another sphere has it inside, by the caps those cut from this one
+bool sphere_hit() {
+    // At a seam the ray meets two spheres in about the same place. Rounding may then have each of them inside of the other, which would
+    // leave a hole, so a hit has to be further in than that
+    const float SEAM = 1.0e-4;
+
+    vec2 ndc   = gl_FragCoord.xy * u_inv_res * 2.0 - 1.0;
+    vec2 scale = vec2(u_proj[0][0], u_proj[1][1]);
+    vec3 o     = (u_ortho != 0) ? vec3((ndc - u_proj[3].xy) / scale, 0.0) : vec3(0.0);
+    vec3 d     = (u_ortho != 0) ? vec3(0.0, 0.0, -1.0) : normalize(vec3((ndc + u_proj[2].xy) / scale, -1.0));
+
+    // By the point of the ray that is nearest to the center, relative to that: far away the squares of the distances have no digits
+    // left for the radius
+    vec3  c = vf_sphere.xyz - o;
+    vec3  p = d * dot(c, d) - c;
+    float r = vf_sphere.w;
+    float h = r * r - dot(p, p);
+    if (h < 0.0) return false;
+    vec3  n = (p + d * (FRONT_FACING ? -sqrt(h) : sqrt(h))) / r;
+    vf_view_pos = vf_sphere.xyz + n * r;
+    vf_view_nrm = n;
+    if (vf_view_pos.z > -u_near) return false;
+
+    vec3 m = normalize((mat3(u_inv_view) * n) * mat3(u_model));     // in the coordinates of the caps
+    for (int i = vf_caps.x; i < vf_caps.y; ++i) {
+        vec4 cap = FETCH(u_cap, i);
+        if (dot(m, cap.xyz) > cap.w + SEAM) return false;
+    }
+
+    vf_world = (u_inv_view * vec4(vf_view_pos, 1.0)).xyz;
+#if SURFACE_PASS == PASS_OPAQUE
+    vec4 clip = u_view_to_clip * vec4(vf_view_pos, 1.0);
+    hit_depth = clip.z / clip.w;
+#else
+    vec4 clip = u_proj * vec4(vf_view_pos, 1.0);
+    hit_depth = clip.z / clip.w * 0.5 + 0.5;
+#endif
+    return hit_depth >= 0.0 && hit_depth <= 1.0;
+}
+#endif
+
 void main() {
+#if defined(SURFACE_SPHERES)
+    if (!sphere_hit()) discard;
+#if SURFACE_PASS != PASS_TRANSMITTANCE
+    gl_FragDepth = hit_depth;
+#endif
+#endif
     vec3 V = view_dir(vf_view_pos);
     vec3 N = normalize(vf_view_nrm);
     if (dot(N, V) < 0.0) N = -N;
@@ -367,10 +529,14 @@ void main() {
 #if SURFACE_PASS == PASS_OPAQUE
     vec4 c = surface_paint(N).lines;
     if (c.a < 0.5) discard;     // the color volume has no color to give there (no atom near): cut out
+#if defined(SURFACE_SPHERES)
+    write_gbuffer(vf_view_pos, vec3(0.0), N, vec4(c.rgb, 1.0), vf_pick);
+#else
     write_gbuffer(vf_view_pos, vec3(0.0), N, vec4(c.rgb, 1.0), 0xFFFFFFFFu);
+#endif
 #else
     ivec2 px = ivec2(gl_FragCoord.xy);
-    float z  = gl_FragCoord.z;
+    float z  = FRAGMENT_Z;
     float z_opaque = (u_use_depth != 0) ? 1.0 - texelFetch(u_tex_depth, px, 0).r : 1.0;      // Reversed in the G-buffer, not in the targets here
     bool  occluded = z >= z_opaque;     // behind the opaque scene
 #endif
@@ -396,7 +562,7 @@ void main() {
     Media m    = media(px, z_opaque);
     float from = (u_eye_outside != 0) ? m.d0 : ray_distance_at(0.0);
     float d    = ray_distance(vf_view_pos);
-    float tau  = gl_FrontFacing ? -u_tau : u_tau;
+    float tau  = FRONT_FACING ? -u_tau : u_tau;
     out_od = tau * (min(vec4(d), vec4(m.d0, m.d1, m.d2, m.d)) - from);
 
     // Behind the opaque scene: hides nothing, and the ray through what is enclosed ends at the scene
@@ -436,9 +602,9 @@ void main() {
     out_color  = is2 ? vec4(0.0) : vec4(L, opacity) * seen;
     out_behind = is2 ? vec4(L, opacity) * (seen / max(opacity, 1.0e-4)) : vec4(0.0);
 
-    // A surface the ray starts in has the color there (that of the fragment, where the vertices have it), as if it faced the eye
+    // A surface the ray starts in has the color there (that of the fragment, where it is of its value), as if it faced the eye
     if (medium > 0.0) {
-        vec3 M = gl_FrontFacing ? medium_radiance(paint.color, N, V) : medium_radiance(surface_color(ray_start()).rgb, V, V);
+        vec3 M = FRONT_FACING ? medium_radiance(paint.color, N, V) : medium_radiance(surface_color(ray_start(), paint.value, paint.valued).rgb, V, V);
         out_behind += vec4(M, 1.0) * medium;
     }
 #endif

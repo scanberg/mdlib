@@ -52,6 +52,7 @@ set (SRC_FILES
     test_smiles_write.c
     test_mcs.c
     test_point_cloud.c
+    test_point_field.c
     test_ring.c
     test_lipid.c
     test_gl_cartoon.c
@@ -76,6 +77,7 @@ set (SRC_FILES
     test_vial_values.c
     test_vial_compare.c
     test_spatial_hash.c
+    test_sphere_union.c
     test_writer.c
     test_csv.c
     test_base64.c

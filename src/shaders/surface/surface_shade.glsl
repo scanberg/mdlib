@@ -148,7 +148,7 @@ void shade_surface(vec3 color, float alpha, vec3 N, vec3 V, out vec3 L, out floa
 // u_isoline_width pixels wide.
 //
 // The field's change per pixel comes from ray differentials (Igehy 1999), not from screen space derivatives: the raycasters find
-// a hit inside of a loop, where those are undefined, and the passes of the meshes discard (surface_mesh.frag). The rays through the
+// a hit inside of a loop, where those are undefined, and the passes of the meshes discard (surface_pass.frag). The rays through the
 // next pixel along x and along y meet the tangent plane of the hit, which gives how far the surface point moves per pixel
 // (dP/dx, dP/dy), and the field changes by its gradient along that, df/dx = grad f . dP/dx (grad f need not be projected onto
 // the tangent plane: dP/dx lies in it). The vertices of a mesh carry the gradient; the raycasters take it from the field volume,

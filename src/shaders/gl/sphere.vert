@@ -12,24 +12,6 @@ flat   out uint vf_pick;
 flat   out uint vf_flags;
 smooth out vec2 vf_uv;
 
-// The bounds along one axis of the image plane z = -1 of the part of a sphere behind the near plane, (min, max): a is the
-// center along that axis, z its depth coordinate (Mara and McGuire, "2D Polyhedral Bounds of a Clipped, Perspective-Projected
-// 3D Sphere", 2013). In the plane of the axis and the view direction the sphere is a circle, and a bound is where a line
-// through the eye touches it, or where the near plane cuts it if that point is in front of the near plane.
-vec2 sphere_bounds(float a, float z, float r) {
-    float cut = sqrt(max(r * r - (u_near + z) * (u_near + z), 0.0));
-    vec2  s   = (a + vec2(-cut, cut)) / u_near;
-    float c2  = a * a + z * z;
-    if (c2 > r * r) {
-        float t = sqrt(c2 - r * r);
-        vec2  p = t * a + vec2(r, -r) * z;
-        vec2  q = vec2(r, -r) * a - t * z;
-        if (q.x * t > u_near * c2) s.x = p.x / q.x;
-        if (q.y * t > u_near * c2) s.y = p.y / q.y;
-    }
-    return s;
-}
-
 void main() {
     uint point = quad_primitive();
     vec4 color;
@@ -67,8 +49,8 @@ void main() {
     // in view while a part of it is behind the eye. Taken back to view space from its image and that depth rather than through
     // the inverse projection, which has few digits left for what is far away.
     float z      = min(sphere.z + r, -u_near);
-    vec2  bx     = sphere_bounds(sphere.x, sphere.z, r);
-    vec2  by     = sphere_bounds(sphere.y, sphere.z, r);
+    vec2  bx     = sphere_bounds(sphere.x, sphere.z, r, u_near);
+    vec2  by     = sphere_bounds(sphere.y, sphere.z, r, u_near);
     vec2  scale  = vec2(u_view_to_clip[0][0], u_view_to_clip[1][1]);
     vec2  image  = vec2(uv.x < 0.0 ? bx.x : bx.y, uv.y < 0.0 ? by.x : by.y);
     vec2  ndc    = clamp(image * scale - u_view_to_clip[2].xy, -1.0, 1.0);
