@@ -185,7 +185,8 @@ typedef struct md_gl_post_input_t {
     int view_height;                // Of the whole view in pixels, where the image is only a part of it or goes past its edges. 0: that of
                                     // the image
     // Of this view: the occlusion and the TAA accumulate in it over frames. It is only used for a camera whose previous view and
-    // projection are those of the frame before in it. NULL: each frame is on its own, and the occlusion has a fixed sample pattern
+    // projection are those of the frame before in it. NULL: each frame is on its own, and the occlusion has a fixed sample pattern: the
+    // image of the same input is always the same
     md_gl_post_history_t* history;
     // The part of the G-buffer with something in it: only that is processed, and written to the target. Of no size: all of it. It is not
     // used with what looks further than the surfaces themselves: depth of field, anti-aliasing, and upscaling

@@ -1115,15 +1115,15 @@ static void time_advance(md_gl_post_t* post) {
     if (post->time > 100.0f) post->time -= 100.0f;
 }
 
-// Dithered into the target of the caller, with the marks
-static void present(md_gl_post_t* post, const gl_state_t* s, GLuint image, const md_gl_marks_t* marks, const md_gl_marks_style_t* style, const md_float3_t* matte_background) {
+// Dithered into the target of the caller, with the marks. time: the grain is another one at each
+static void present(md_gl_post_t* post, float time, const gl_state_t* s, GLuint image, const md_gl_marks_t* marks, const md_gl_marks_style_t* style, const md_float3_t* matte_background) {
     const bool marked = marks && marks->mask;
     md_gl_section_push("Present");
     state_bind_target(s);
     const GLuint p = marked ?
         program_use(post, PROGRAM_PRESENT_MARKS, TEXTURES(image, marks->mask, marks->group)) :
         program_use(post, PROGRAM_PRESENT,       TEXTURES(image));
-    set_float(p, "u_time",   post->time);
+    set_float(p, "u_time",   time);
     set_int  (p, "u_matte",  matte_background != NULL);
     if (matte_background) set_vec3(p, "u_background", matte_background, 1);
     set_vec2 (p, "u_origin", (float)s->viewport[0], (float)s->viewport[1]);
@@ -1145,7 +1145,7 @@ void md_gl_post_present(md_gl_post_t* post, uint32_t image, const md_gl_marks_t*
     MD_ASSERT(style || !marks);
     const gl_state_t state = state_begin(post);
     time_advance(post);
-    present(post, &state, image, marks, style, matte_background);
+    present(post, post->time, &state, image, marks, style, matte_background);
     state_end(&state);
 }
 
@@ -1245,7 +1245,7 @@ void md_gl_post_process(md_gl_post_t* post, const md_gl_post_input_t* in, const 
         state_bind_target(&state);
         copy(post, image, state.viewport[0], state.viewport[1]);
     } else {
-        present(post, &state, image, in->marks, in->marks_style, matte ? &settings->background : NULL);
+        present(post, in->history ? post->time : 0.0f, &state, image, in->marks, in->marks_style, matte ? &settings->background : NULL);
     }
     state_end(&state);
 }

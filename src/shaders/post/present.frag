@@ -103,5 +103,7 @@ void main() {
 
     vec2 p = px + u_time * 61.0;
     float d = hash(p) + hash(p + vec2(17.31, 41.17)) - 1.0;   // triangular in [-1, 1]
-    out_frag = vec4(c.rgb + d / 255.0, c.a);
+    // Less of it close to black and white, which it can only be to one side of: these stay as they are
+    vec3 room = clamp(255.0 * min(c.rgb, 1.0 - c.rgb), 0.0, 1.0);
+    out_frag = vec4(c.rgb + d * room / 255.0, c.a);
 }
