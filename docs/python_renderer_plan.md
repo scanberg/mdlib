@@ -93,7 +93,8 @@ files for both (see below), not a translation.
 md_gpu needs no window, surface or GL context. An orbital is a mesh of `MD_GL_TRIANGLES` once it is extracted, and turning it
 costs the kernels nothing. What this gives up: a page without Python shows only the surfaces it was made with.
 
-**3. No WebGPU, for now.** It would only add computing *new* surfaces in a page without Python. See below for what it takes.
+**3. No WebGPU, for now.** It would only add computing *new* surfaces in a page without Python. That has been tried since and works, see
+"Orbitals in the page".
 
 **4. A flat C API, that of the layer between, called with ctypes. No binding generator.**
 One wheel per platform rather than one per platform and Python version, and other languages get the same API.
@@ -270,37 +271,42 @@ viamd still draws its labels with ImGui. It could take the hiding from here.
 |---|---|---|
 | Turn, zoom, pick | In the page | In the page |
 | Another orbital or isovalue | Kernel, then the new mesh: 4 to 50 ms and up to 0.8 MB | Only those stored in it |
-| Any isovalue, new orbitals | As above | Calculated in the page, as a mesh: three ways, see below |
+| Any isovalue, new orbitals | As above | Calculated in the page, as a mesh: tried, see below |
 
 So one player, fed in two ways: from the page itself, or by messages from Python (an anywidget).
 
-**What WebGPU would take.** The shaders are Slang, which has a WGSL target, but it does not work as is:
-- Kernels take their arguments and buffers by device address (`md_gpu.slang`), which WGSL does not have. Slang gives code
-  that is not valid. Every kernel would need bindings instead.
-- Atomics on groupshared variables have to be declared `Atomic<T>`. The orbital, density and isosurface kernels are all
-  refused for this.
-- A WebGPU backend of md_gpu, whose readbacks can only be waited for asynchronously, and the CPU side of `md_gto_iso` as wasm.
+**Orbitals in the page.** For pages that are kept, and for a kernel on another computer, which the page can not ask. It ends in a mesh, not in
+rays through a volume: the ray tracing, translucent layers and coloring by a field all need triangles. The kernels that there are can do it, by
+WebGPU. *Tried* in Chrome 159, outside of the repository, and nothing of it is built in yet:
 
-Some of that has become easier since. In Chrome a shader can read one buffer as several types (`buffer_view`, September 2026), so an address
-can be an offset into one large buffer, which `md_gpu.slang` could hide. It can also be given its arguments directly (immediates). Whether Slang
-writes either, and whether other browsers have them, is to be found out. Atomics and waiting stay as they are. Nothing has to be shared with
-WebGL2: a mesh is read back and uploaded, a few MB.
+- The 17 kernels that an orbital goes through on its way to a mesh were compiled to WGSL by Slang, after mechanical changes to 161 of 3956
+  lines. They are 37 kB with gzip and take 0.6 s to compile, the first time.
+- The meshes are those of Vulkan: for orbitals of 110, 240 and 596 functions, with 3 to 42 thousand triangles, every triangle was the same,
+  and the vertices within 1e-5 bohr.
+- Any isovalue of an orbital takes 10 to 17 ms on a GTX 1060, with the mesh read back for WebGL2, and 0.3 s where the processor does it.
 
-Worth it when pages that compute on their own are wanted. The player and its shaders would not change.
+**What it takes in the kernels.** One source is enough for all: compiled for Vulkan, the changed ones only differ in the order of declarations
+and in that some counters are read atomically.
+- *Addresses.* WGSL has none. One becomes an offset into a large buffer, by a type in `md_gpu.slang` that is a plain pointer elsewhere (`MdPtr<T>`).
+- *Atomics.* What is counted on is in a second buffer, as one can not be bound as both, and those of a group are declared `Atomic<T>`.
+- *Barriers* may only be where all threads of a group provably get to. In 13 places the first thread says for all what decides about one
+  (`workgroupUniformLoad`).
+- *Subgroups* are not needed, and Firefox and Safari do not have them: with each thread as one of its own the mesh is the same, as fast.
+- *Groups of 256* at most is what every device has. Two kernels have 512, which is one number in them.
 
-**Orbitals in the page: three ways.** For pages that are kept, and for a kernel on another computer, which the page can not ask. All
-of them end in a mesh, not in rays through a volume: the ray tracing, translucent layers and coloring by a field all need triangles. All
-coefficients of 552 orbitals are 1.2 MB. None of this is built or measured.
+**What it takes in the page.** For one orbital the part of the host is small: three times it reads a few numbers back, which say how large the next
+buffers are. That was 48 lines of JavaScript, so neither a WebGPU backend of md_gpu nor mdlib as WebAssembly is needed for it. The page gets what
+`md_gto_iso` makes of the basis and an orbital, 6 to 27 kB, instead of a mesh of 0.1 to 0.8 MB. Its player gets a mesh as before.
 
-| | For | Against |
-|---|---|---|
-| WebGL2 calculates the values, JavaScript or WebAssembly the mesh | In every browser that shows a page. No other backend | A shader of its own for the values, and the grid is read back |
-| mdlib as WebAssembly | The code there is | One thread, where the HOMO of 5-helicene takes 0.6 s on all of them natively |
-| WebGPU | The fastest, with the kernels there are | See above, and not in every browser |
+**Where it works.** Only in secure pages: a file, `localhost` and https, also in the sandboxed frame of a notebook. Not in a notebook of another
+computer by http. There, and in a browser without WebGPU, a page shows the meshes that are stored in it, as now.
 
-The first is the one to begin with. An orbital at a point is a sum that needs no other point, which is what a fragment shader does: the values on
-a coarse grid, the triangles from those, and then the value and gradient at each vertex, to move it onto the surface with its exact normal. Its
-measure is the mesh of `md_gto_iso`. A density is a sum over many orbitals, and stays with Python or WebGPU.
+*Not tried:* densities, which go through other and larger kernels with 64 bit addresses in their buffers; Firefox, Safari, phones and GPUs of
+others than NVIDIA. For the Intel HD 530 Chrome has no WebGPU.
+
+The other two ways would work in every browser, and are for when that is asked for: values by a fragment shader of WebGL2 and triangles by
+JavaScript, which is a second way to a mesh to write and to hold against the first, and mdlib as WebAssembly, by one thread, where the HOMO of
+5-helicene takes 0.6 s on all of them natively.
 
 ## What is missing
 
@@ -489,7 +495,7 @@ error. HDF5 linked statically. The basis sets as package data.
 within 0.3 of 255 of the page in the mean. Surfaces colored by the ESP, ELF and LOL. Volumes in the
 page: their shaders compile as GLSL ES 300, but have not been run there.
 
-**Later.** WebGPU, if pages should compute. md_gl on md_gpu's raster side, before Apple removes OpenGL.
+**Later.** Orbitals calculated in the page, by WebGPU. md_gl on md_gpu's raster side, before Apple removes OpenGL.
 
 ## Risks
 
