@@ -274,7 +274,7 @@ float block_left_out(uint b, float3 lo, float3 hi, out bool reach) {
 // scan: SubgroupId, not tid / lanes, since a subgroup may be partly populated on Vulkan)
 // ------------------------------------------------------------------------------------------
 
-groupshared uint g_scan_wave[64];
+groupshared uint g_scan_wave[128];      // the largest groups are of 512, and subgroups of 4 or more
 groupshared uint g_scan_total;
 
 uint iso_wave_index(uint tid, uint lanes) {
