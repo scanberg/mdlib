@@ -28,6 +28,7 @@
 
 struct md_allocator_i;
 struct md_executor_t;
+struct md_sphere_union_t;
 
 #ifdef __cplusplus
 extern "C" {
@@ -58,6 +59,15 @@ typedef struct md_gl_rt_mesh_t {
 
 void md_gl_rt_scene_add_mesh(md_gl_rt_scene_t* scene, const md_gl_rt_mesh_t* mesh, const struct md_executor_t* ex);
 
+// The surface of a union of spheres (md_sphere_union.h)
+typedef struct md_gl_rt_spheres_t {
+    const struct md_sphere_union_t* surface;
+    const uint32_t* color;          // Of each sphere of the surface, as those of a mesh: alpha is the opacity
+    float density;
+} md_gl_rt_spheres_t;
+
+void md_gl_rt_scene_add_spheres(md_gl_rt_scene_t* scene, const md_gl_rt_spheres_t* spheres);
+
 typedef enum md_gl_rt_build_t {
     MD_GL_RT_BUILD_BEST = 0,        // For a scene that is looked at for a while
     MD_GL_RT_BUILD_QUICK,           // In a tenth of the time, for one of a few frames: rays take about a fifth longer through it
@@ -68,7 +78,7 @@ bool md_gl_rt_scene_build(md_gl_rt_scene_t* scene, md_gl_rt_build_t how, const s
 
 typedef struct md_gl_rt_scene_info_t {
     size_t spheres, capsules, triangles;
-    size_t translucent;             // Of the triangles
+    size_t translucent;             // Of the triangles and the spheres
     size_t copies;                  // Of what is in any, which is counted once
     size_t nodes;
     md_float3_t box[2];             // Around all, in all copies
@@ -98,10 +108,13 @@ typedef struct md_gl_rt_tree_t {
     // texels the rows of the transform to there
     int*             children;
     size_t           node_count;
-    // Three times RGBA32F of each solid: as md_gl_solid_t, its colors as whole numbers. The last of a triangle is none: 0, or of a translucent
-    // one its opacity, of 255, and what it encloses << 8 (density)
+    // Three times RGBA32F of each solid: as md_gl_solid_t, its colors as whole numbers. The last of a triangle or a sphere is none: 0, or of a
+    // translucent one its opacity, of 255, and what it encloses << 8 (density). Such a sphere has in the place of its second point its
+    // first cap and past its last one
     md_gl_rt_span_t* solids;
     size_t           solid_spans;
+    // RGBA32F of each, to follow after the solids: what is cut from the spheres (md_sphere_union.h)
+    md_gl_rt_span_t  caps;
     // RGBA32UI of each of the first solids, those among which triangles have normals: of its corners, octahedral of two times 16 bits
     md_gl_rt_span_t  normals;
     float            density[MD_GL_RT_MEDIA_MAX];   // The first is 0
@@ -110,7 +123,7 @@ typedef struct md_gl_rt_tree_t {
     md_gl_rt_scene_info_t info;
 } md_gl_rt_tree_t;
 
-// Of several, only the first can have meshes. False and empty when none has anything. Freed with the same alloc
+// Of several, only the first can have meshes or translucent spheres. False and empty when none has anything. Freed with the same alloc
 bool md_gl_rt_tree_init(md_gl_rt_tree_t* tree, const md_gl_rt_scene_t* const* scenes, size_t count, struct md_allocator_i* alloc);
 void md_gl_rt_tree_free(md_gl_rt_tree_t* tree, struct md_allocator_i* alloc);
 

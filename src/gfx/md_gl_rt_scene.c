@@ -5,6 +5,7 @@
 #include <core/md_common.h>
 #include <core/md_executor.h>
 #include <core/md_log.h>
+#include <core/md_sphere_union.h>
 #include <core/md_vec_math.h>
 
 #include <float.h>
@@ -300,9 +301,9 @@ static int widen(wide_t** wide, const node_t* nodes, int node, md_allocator_i* a
 
 // ### MODELS ###
 
-// What a triangle has beside its solid where it is of a mesh
+// What a triangle has beside its solid where it is of a mesh, or a sphere of a union of them
 typedef struct face_t {
-    uint32_t normal[3];         // Octahedral, two times 16 bits
+    uint32_t normal[3];         // Octahedral, two times 16 bits. Of a sphere: its first cap and past its last one
     uint32_t code;              // 0: opaque, else the opacity, of 255, and the medium << 8
 } face_t;
 
@@ -327,6 +328,7 @@ struct md_gl_rt_scene_t {
     model_t  meshes;            // And all else with them, once it is built: one hierarchy is faster than two
     float    density[MD_GL_RT_MEDIA_MAX];
     size_t   density_count;
+    md_float4_t* caps;          // Of the translucent spheres
     size_t   translucent;
     box_t    layers;            // Around those
 };
@@ -638,10 +640,11 @@ static void fit_solids(void* arg, uint32_t beg, uint32_t end, uint32_t thread) {
         const uint32_t solid = m->order[i];
         const md_gl_solid_t* s = &m->solids[solid];
         const face_t face = solid < face_count ? m->faces[solid] : (face_t){0};
-        const uint32_t code = s->radius != 0.0f ? s->color1 & 0xFFFFFF : face.code;
+        const uint32_t code = s->radius < 0.0f ? s->color1 & 0xFFFFFF : face.code;
+        const bool     cut  = s->radius > 0.0f && code != 0;
         // The colors as numbers: their bits as a float may be none, which need not come through
         const float t[12] = { s->p0[0], s->p0[1], s->p0[2], s->radius,
-                              s->p1[0], s->p1[1], s->p1[2], (float)(s->color0 & 0xFFFFFF),
+                              cut ? (float)face.normal[0] : s->p1[0], cut ? (float)face.normal[1] : s->p1[1], s->p1[2], (float)(s->color0 & 0xFFFFFF),
                               s->p2[0], s->p2[1], s->p2[2], (float)code };
         md_memcpy(&m->solid_texels[(size_t)i * 12], t, sizeof(t));
         if (face_count) m->face_texels[i] = face;
@@ -726,6 +729,7 @@ void md_gl_rt_scene_destroy(md_gl_rt_scene_t* s) {
     for (size_t i = 0; i < md_array_size(s->models); ++i) model_free(&s->models[i], s->alloc);
     model_free(&s->meshes, s->alloc);
     md_array_free(s->models, s->alloc);
+    md_array_free(s->caps, s->alloc);
     md_free(s->alloc, s, sizeof(*s));
 }
 
@@ -733,6 +737,7 @@ void md_gl_rt_scene_clear(md_gl_rt_scene_t* s) {
     MD_ASSERT(s);
     for (size_t i = 0; i < md_array_size(s->models); ++i) model_clear(&s->models[i]);
     model_clear(&s->meshes);
+    md_array_shrink(s->caps, 0);
     s->used = 1;
     s->density[0]    = 0.0f;
     s->density_count = 1;
@@ -770,6 +775,23 @@ static uint32_t encode_octahedral(const float* n) {
     return (uint32_t)MD_CLAMP(bx, 0.0f, 65535.0f) | (uint32_t)MD_CLAMP(by, 0.0f, 65535.0f) << 16;
 }
 
+// The media are few, told apart by their density
+static uint32_t medium_of(md_gl_rt_scene_t* s, float density) {
+    size_t medium = 0;
+    if (density > 0.0f) {
+        while (medium < s->density_count && s->density[medium] != density) ++medium;
+        if (medium == s->density_count) {
+            if (medium < MD_GL_RT_MEDIA_MAX) s->density[s->density_count++] = density; else --medium;
+        }
+    }
+    return (uint32_t)medium;
+}
+
+// 0 is an opaque one: nor would light notice what has neither an opacity nor a medium
+static uint32_t face_code(uint32_t opacity, uint32_t medium) {
+    return opacity == 255 ? 0 : opacity == 0 && medium == 0 ? 1 : (opacity | medium << 8);
+}
+
 typedef struct mesh_add_t {
     const md_gl_rt_mesh_t* mesh;
     md_gl_solid_t* solids;
@@ -795,8 +817,7 @@ static void mesh_triangles(void* arg, uint32_t beg, uint32_t end, uint32_t threa
         md_gl_solid_t solid = { .color0 = color, .color1 = color };
         face_t face = {0};
         float* const corner[3] = { solid.p0, solid.p1, solid.p2 };
-        // A code of 0 is an opaque one: nor would light notice a face with neither an opacity nor a medium
-        face.code = !translucent ? 0 : opacity == 0 && a->medium == 0 ? 1 : (opacity | a->medium << 8);
+        face.code = face_code(opacity, a->medium);
         for (int k = 0; k < 3; ++k) {
             md_memcpy(corner[k], a->mesh->position + 3 * (size_t)v[k], sizeof(float) * 3);
             face.normal[k] = a->normals[v[k]];
@@ -812,14 +833,7 @@ void md_gl_rt_scene_add_mesh(md_gl_rt_scene_t* s, const md_gl_rt_mesh_t* mesh, c
     MD_ASSERT(s);
     MD_ASSERT(mesh);
     if (mesh->triangle_count == 0) return;
-    // The media are few, told apart by their density
-    size_t medium = 0;
-    if (mesh->density > 0.0f) {
-        while (medium < s->density_count && s->density[medium] != mesh->density) ++medium;
-        if (medium == s->density_count) {
-            if (medium < MD_GL_RT_MEDIA_MAX) s->density[s->density_count++] = mesh->density; else --medium;
-        }
-    }
+    const uint32_t medium = medium_of(s, mesh->density);
     md_allocator_i* heap = md_get_heap_allocator();
     const uint32_t threads = md_executor_num_threads(ex);
     model_t* m = &s->meshes;
@@ -829,7 +843,7 @@ void md_gl_rt_scene_add_mesh(md_gl_rt_scene_t* s, const md_gl_rt_mesh_t* mesh, c
     md_array_resize(m->solids, all, s->alloc);
     md_array_resize(m->faces, all, s->alloc);
     mesh_add_t a = {
-        .mesh = mesh, .solids = m->solids + before, .faces = m->faces + before, .medium = (uint32_t)medium, .normals = md_alloc(heap, mesh->vertex_count * sizeof(uint32_t)),
+        .mesh = mesh, .solids = m->solids + before, .faces = m->faces + before, .medium = medium, .normals = md_alloc(heap, mesh->vertex_count * sizeof(uint32_t)),
         .translucent = md_alloc(heap, threads * sizeof(size_t)), .layers = md_alloc(heap, threads * sizeof(box_t)),
     };
     for (uint32_t t = 0; t < threads; ++t) {
@@ -849,6 +863,35 @@ void md_gl_rt_scene_add_mesh(md_gl_rt_scene_t* s, const md_gl_rt_mesh_t* mesh, c
     md_free(heap, a.layers, threads * sizeof(box_t));
     md_free(heap, a.translucent, threads * sizeof(size_t));
     md_free(heap, a.normals, mesh->vertex_count * sizeof(uint32_t));
+}
+
+void md_gl_rt_scene_add_spheres(md_gl_rt_scene_t* s, const md_gl_rt_spheres_t* spheres) {
+    MD_ASSERT(s);
+    MD_ASSERT(spheres && spheres->surface);
+    const md_sphere_union_t* u = spheres->surface;
+    if (u->count == 0) return;
+    MD_ASSERT(spheres->color);
+    const uint32_t medium = medium_of(s, spheres->density), first = (uint32_t)md_array_size(s->caps);
+    model_t* m = &s->meshes;
+    bool cut = false;
+    for (uint32_t i = 0; i < u->count; ++i) {
+        const md_float4_t c = u->sphere[i];
+        const uint32_t color = spheres->color[i], opacity = color >> 24;
+        const md_gl_solid_t solid = { .p0 = {c.x, c.y, c.z}, .radius = c.w, .p1 = {c.x, c.y, c.z}, .color0 = color, .p2 = {c.x, c.y, c.z}, .color1 = color };
+        // What others would cut from an opaque one is inside of them, and never met
+        if (opacity == 255) {
+            md_array_push(s->models[0].solids, solid, s->alloc);
+            continue;
+        }
+        md_array_push(m->solids, solid, s->alloc);
+        md_array_push(m->faces, ((face_t){ .normal = {first + u->cap_offset[i], first + u->cap_offset[i + 1]}, .code = face_code(opacity, medium) }), s->alloc);
+        const md_float4_t p = md_float4_set(c.x, c.y, c.z, 0.0f), r = md_float4_set1(c.w);
+        const box_t box = { md_float4_sub(p, r), md_float4_add(p, r) };
+        box_add(&s->layers, &box);
+        s->translucent += 1;
+        cut = true;
+    }
+    if (cut) md_array_push_array(s->caps, u->cap, u->cap_count, s->alloc);
 }
 
 bool md_gl_rt_scene_build(md_gl_rt_scene_t* s, md_gl_rt_build_t how, const md_executor_t* ex) {
@@ -977,10 +1020,11 @@ bool md_gl_rt_tree_init(md_gl_rt_tree_t* tree, const md_gl_rt_scene_t* const* sc
         if (!s) continue;
         if (md_array_size(s->meshes.order) > 0) {
             if (solids > 0) {
-                MD_LOG_ERROR("Ray tracing: only the first of several scenes can have meshes, those of another are left out");
+                MD_LOG_ERROR("Ray tracing: only the first of several scenes can have meshes or translucent spheres, those of another are left out");
             } else {
                 tree_add(tree, &entries, &s->meshes, &solids, alloc);
                 tree->normals = (md_gl_rt_span_t){ s->meshes.face_texels, md_array_bytes(s->meshes.face_texels) };
+                tree->caps    = (md_gl_rt_span_t){ s->caps, md_array_bytes(s->caps) };
                 tree->info.translucent = s->translucent;
                 tree->density_count    = s->density_count;
                 md_memcpy(tree->density, s->density, sizeof(tree->density));

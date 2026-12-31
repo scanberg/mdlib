@@ -9,7 +9,8 @@
 // buffers. The samples are added to what is there (blending): sums, and how many they are of.
 //
 // What light passes through (TRANSLUCENT, VOLUMES):
-//   - the faces of a translucent surface stop a path with a probability of their opacity. What it encloses stops it too, by its
+//   - the faces of a translucent surface stop a path with a probability of their opacity: triangles, or spheres of which others cut
+//     off what is inside of them (md_sphere_union.h). What it encloses stops it too, by its
 //     optical density: a path that came in from outside at the face where it did, as the surface is drawn (surface_shade.glsl,
 //     medium_radiance), one that began inside where it is, from where it goes on in any direction;
 //   - a volume seen through a transfer function stops it by its opacity, and lets it go on in any direction;
@@ -38,6 +39,15 @@
 #ifndef LOOK
 #define LOOK 0          // 1: of the layers only what there is in each pixel (out_features), no light
 #endif
+#ifndef MEDIA
+#define MEDIA 1         // 0: what translucent surfaces enclose does not stop anything (u_density is 0 of all)
+#endif
+#ifndef BASIC
+#define BASIC 1         // 0: the layers are only ever shaded physically (u_basic is 0)
+#endif
+#ifndef PACKED
+#define PACKED 0        // 1: a tile of the image, in one output (out_sample), which does not have what the filter goes by
+#endif
 
 uniform sampler2D      u_depth;
 uniform sampler2D      u_normal;
@@ -46,10 +56,14 @@ uniform IBUFFER u_children;      // Each a node, or ~(first solid << 3 | count -
                                         // node too: its first child is where to go on, its first three boxes the rows of the transform
 uniform int            u_root;
 uniform BUFFER  u_solids;        // Three texels each: (p0, r), (p1, color), (p2, color): md_gl_solid_t. The last of a
-                                        // triangle is no color: 0, or of a translucent one: opacity * 255 | medium << 8
+                                        // triangle or a sphere is no color: 0, or of a translucent one: opacity * 255 | medium << 8.
+                                        // Such a sphere has in the place of p1 its first cap and past its last one
 #if TRANSLUCENT
 uniform UBUFFER u_normals;       // Of the corners of the translucent triangles
+uniform int   u_caps;                   // The texel of u_solids where the caps begin
+#if MEDIA
 uniform float u_density[32];            // Of the media: what of the light is stopped per unit of length
+#endif
 #endif
 
 uniform mat4  u_clip_to_world;
@@ -84,26 +98,38 @@ uniform int   u_key_everywhere;         // 0: those too only where there are pat
 #if LAYERS
 uniform float u_roughness;
 uniform float u_F0;
+#if BASIC
 uniform float u_basic;                  // As surface_shade.glsl
 uniform float u_basic_ambient;
 uniform float u_basic_specular;
 uniform float u_basic_light;
+#else
+const float u_basic = 0.0, u_basic_ambient = 0.0, u_basic_specular = 0.0, u_basic_light = 0.0;
+#endif
 uniform float u_shadows;                // 0: the key light reaches all of them
 uniform vec3  u_layers_min;             // The box around them
 uniform vec3  u_layers_max;
 
 #if LOOK
 layout(location = 0) out vec4 out_features;
-#else
+#elif !PACKED
 layout(location = 0) out vec4 out_light;        // The radiance as traced (RGB), samples
 layout(location = 1) out vec4 out_reference;    // With nothing in the way, the luminance of the difference squared
 layout(location = 2) out vec4 out_features;     // Summed as they are: the mean of the faces' normals (view space, xy), how far the one
                                                 // is that makes the most of the pixel, and what they hide
 #endif
-#else
+#elif !PACKED
 layout(location = 0) out vec4 out_light;        // The light over pi (RGB), samples
 layout(location = 1) out vec4 out_visibility;   // Of the surroundings, of the key light, the luminance of the light squared,
                                                 // samples of the key light
+#endif
+
+#if PACKED
+// By way of Direct3D a program with more than one output is compiled again when it is first drawn with, and a page waits for that. So the first
+// two of them are in one, as half floats: the light (RGB), then what is visible of the surroundings and of the key light, or for LAYERS the
+// reference (RGB). The last is how many samples these are of
+uniform ivec2 u_origin;                         // Of the tile
+layout(location = 0) out uvec4 out_sample;
 #endif
 
 const float PI       = 3.14159265;
@@ -210,12 +236,49 @@ float intersect_triangle(vec3 a, vec3 b, vec3 c, vec3 o, vec3 d, out float det, 
     return t > 0.0 ? t : NOTHING;
 }
 
-// face: whether it is a triangle. code: of a translucent one, else 0. leaving: 1 where the ray goes out through it, -1 where it comes in
-float intersect_solid(int i, vec3 o, vec3 d, out int code, out float leaving, out bool face) {
+#if TRANSLUCENT
+// Whether a face is not there at p: that of a sphere, where others of its surface are
+bool is_cut(int i, vec3 p) {
+    vec4 a = FETCH(u_solids, i * 3);
+    if (a.w <= 0.0) return false;
+    vec2 caps = FETCH(u_solids, i * 3 + 1).xy;
+    vec3 n = (p - a.xyz) / a.w;
+    for (int k = int(caps.x); k < int(caps.y); ++k) {
+        vec4 cap = FETCH(u_solids, u_caps + k);
+        if (dot(n, cap.xyz) > cap.w) return true;
+    }
+    return false;
+}
+
+// Both of its sides are met: where the ray enters it, and beyond where it leaves it
+float intersect_shell(vec4 s, vec3 o, vec3 d, out float beyond) {
+    vec3  oc = o - s.xyz;
+    float b  = dot(oc, d);
+    vec3  q  = oc - b * d;
+    float h  = s.w * s.w - dot(q, q), w = sqrt(max(h, 0.0));
+    beyond = h > 0.0 && w > b ? w - b : NOTHING;
+    return h > 0.0 && w < -b ? -b - w : NOTHING;
+}
+#endif
+
+// face: whether it is of a surface, and not a solid. code: of a translucent one, else 0. leaving: 1 where the ray goes out through it, -1
+// where it comes in. beyond: where it goes out again, of a translucent sphere
+float intersect_solid(int i, vec3 o, vec3 d, out int code, out float leaving, out bool face, out float beyond) {
     code = 0;
     leaving = 0.0;
+    beyond  = NOTHING;
     vec4 a = FETCH(u_solids, i * 3);
     face = a.w == 0.0;
+#if TRANSLUCENT
+    if (a.w > 0.0) {
+        code = int(FETCH(u_solids, i * 3 + 2).w);
+        if (code != 0) {
+            face    = true;
+            leaving = -1.0;
+            return intersect_shell(a, o, d, beyond);
+        }
+    }
+#endif
     if (a.w > 0.0) return intersect_sphere(a.xyz, a.w, o, d);
     vec3 b = FETCH(u_solids, i * 3 + 1).xyz;
     if (a.w < 0.0) return intersect_capsule(a.xyz, b, -a.w, o, d);
@@ -280,9 +343,15 @@ void crossing_add(float t, int face) {
     }
 }
 
+#if MEDIA
+float density_of(int code) { return u_density[code >> 8]; }
+#else
+float density_of(int code) { return 0.0; }
+#endif
+
 // The medium behind a face
 vec4 medium_of(int solid) {
-    float density = u_density[int(FETCH(u_solids, solid * 3 + 2).w) >> 8];
+    float density = density_of(int(FETCH(u_solids, solid * 3 + 2).w));
     return density > 0.0 ? vec4(unpack_color(FETCH(u_solids, solid * 3 + 1).w), 1.0) * density : vec4(0.0);
 }
 #endif
@@ -365,19 +434,27 @@ bool trace(vec3 o, vec3 d, int what, inout float t, out int solid) {
 #endif
         } else {
             int first = ~node >> 3, last = first + (~node & 7);
-            for (int s = first; s <= last; ++s) {
-                int   code;
-                float leaving;
-                bool  face;
-                float ts = intersect_solid(s, o, d, code, leaving, face);
+            int   code;
+            float leaving, ts, beyond = NOTHING;
+            bool  face;
+            // Each once, but a translucent sphere may be met on either side
+            for (int s = first; s <= last; s += beyond < NOTHING ? 0 : 1) {
+                if (beyond < NOTHING) {
+                    ts      = beyond;
+                    leaving = 1.0;
+                    beyond  = NOTHING;
+                } else {
+                    ts = intersect_solid(s, o, d, code, leaving, face, beyond);
+                }
                 if (ts >= t || (face && ts * rise < (code != 0 ? ground.translucent : ground.opaque))) continue;
 #if TRANSLUCENT
                 if (code != 0) {
+                    if (is_cut(s, o + d * ts)) continue;
                     float opacity = float(code & 255) / 255.0;
                     if (what == LIGHT) {
                         // The way inside of it: to where it is left, less that to where it is entered, in any order
                         through      *= 1.0 - opacity;
-                        depth_within += leaving * u_density[code >> 8] * ts;
+                        depth_within += leaving * density_of(code) * ts;
                         // Not followed to the end where little is left: stopped, or else worth more by as much as it is seldom
                         if (through < FAINT) {
                             if (random() * FAINT >= through) return true;
@@ -394,7 +471,7 @@ bool trace(vec3 o, vec3 d, int what, inout float t, out int solid) {
                         continue;
                     }
                     if (random() >= opacity) {
-                        if (u_density[code >> 8] > 0.0) crossing_add(ts, leaving > 0.0 ? s : ~s);
+                        if (density_of(code) > 0.0) crossing_add(ts, leaving > 0.0 ? s : ~s);
                         continue;
                     }
                 } else if (what == WITHIN || what == FACES) {
@@ -548,8 +625,8 @@ void surface(int i, vec3 p, vec3 d, out vec3 n, out vec3 albedo) {
         if (s > 0.5) color = c.w;
     } else {
         n = normalize(cross(b.xyz - a.xyz, c.xyz - a.xyz));
-        if (dot(n, d) > 0.0) n = -n;
     }
+    if (dot(n, d) > 0.0) n = -n;
 #if COPIES
     if (copy >= 0) n = normalize(m.x.xyz * n.x + m.y.xyz * n.y + m.z.xyz * n.z);
 #endif
@@ -599,7 +676,7 @@ const int INSIDE  = 2;      // Of a medium or a volume
 
 // What stops a path from o along d, after its ray went as far as t (NEAREST), and where. media: those it is in, there and then here
 int meet(int met, vec3 o, vec3 d, inout float t, inout int solid, inout vec4 media, inout vec3 albedo) {
-#if TRANSLUCENT
+#if TRANSLUCENT && MEDIA
     float left = -log(1.0 - random()), at = 0.0;
     int   outer = -1, inner = -1;       // The faces it came in by, the first and the last of those it is still behind
     float outer_t = 0.0, inner_t = 0.0;
@@ -752,12 +829,18 @@ vec3 decode_octahedral(uint e) {
     return normalize(n);
 }
 
-// The normal of the curved surface where the ray meets a face, on its side, and how far off the flat face that is: from there the
+// The normal of the curved surface where the ray meets a face, at t, on its side, and how far off the flat face that is: from there the
 // light is found, as a face would be in the way of it where the surface is not (Hanika, "Hacking the Shadow Terminator", 2021)
-vec3 smooth_normal(int solid, vec3 o, vec3 d, out vec3 lift) {
+vec3 smooth_normal(int solid, vec3 o, vec3 d, float t, out vec3 lift) {
     float det;
     vec2  uv;
-    vec3  a = FETCH(u_solids, solid * 3).xyz, b = FETCH(u_solids, solid * 3 + 1).xyz, c = FETCH(u_solids, solid * 3 + 2).xyz;
+    vec4  first = FETCH(u_solids, solid * 3);
+    if (first.w > 0.0) {
+        vec3 n = normalize(o + d * t - first.xyz);
+        lift = vec3(0.0);
+        return dot(n, d) > 0.0 ? -n : n;
+    }
+    vec3  a = first.xyz, b = FETCH(u_solids, solid * 3 + 1).xyz, c = FETCH(u_solids, solid * 3 + 2).xyz;
     intersect_triangle(a, b, c, o, d, det, uv);
     vec3  w = vec3(1.0 - uv.x - uv.y, uv);
     uvec4 n = FETCH(u_normals, solid);
@@ -789,7 +872,14 @@ const int LIT    = 6;       // To the key light, from what that met
 // volumes and layers.
 void main() {
     ivec2 pixel = ivec2(gl_FragCoord.xy);
-#if LOOK
+#if PACKED
+    pixel += u_origin;
+#endif
+    vec2  place = vec2(pixel) + 0.5;
+#if PACKED
+    out_sample = uvec4(0u);         // Written, as what is there from another tile is not to be taken for one of this
+#define NOTHING_THERE return
+#elif LOOK
     // Not discarded: in a pass without blending others are lost with those pixels, in the OpenGL of macOS
     out_features = vec4(0.0);
 #define NOTHING_THERE return
@@ -806,11 +896,11 @@ void main() {
 
 #if !LAYERS
     float depth = texelFetch(u_depth, pixel, 0).r;
-    if (depth <= 0.0) discard;
+    if (depth <= 0.0) NOTHING_THERE;
     bool  paths = has_path(pixel);
-    if (!paths && u_key_everywhere == 0) discard;
+    if (!paths && u_key_everywhere == 0) NOTHING_THERE;
 
-    P = to_world(gl_FragCoord.xy, depth);
+    P = to_world(place, depth);
     vec3  N = normalize(u_view_to_world * decode_normal(texelFetch(u_normal, pixel, 0).xy)), at = P;
     float near = OFFSET_DEPTH * distance(P, u_eye) + OFFSET_LEAST;
     offset = OFFSET + near + min(u_tolerance.x + u_tolerance.y * distance(P, u_tolerance_eye), u_tolerance.z);
@@ -824,21 +914,21 @@ void main() {
     float square = 0.0;
     vec4  u = vec4(0.0);
     stage = SAMPLE;
-#if TRANSLUCENT
+#if TRANSLUCENT && MEDIA
     if (paths) {
         stage  = START;
         what   = WITHIN;
         o      = P;
-        d      = normalize(to_world(gl_FragCoord.xy, 1.0) - at);
+        d      = normalize(to_world(place, 1.0) - at);
         ground = NO_GROUND;
     }
 #endif
 #else
 #if !LOOK
-    if (!has_path(pixel)) discard;
+    if (!has_path(pixel)) NOTHING_THERE;
 #endif
     // The ray of the camera to the surface in the G-buffer, or as far as there is
-    vec3  eye = to_world(gl_FragCoord.xy, 1.0), end = to_world(gl_FragCoord.xy, texelFetch(u_depth, pixel, 0).r);
+    vec3  eye = to_world(place, 1.0), end = to_world(place, texelFetch(u_depth, pixel, 0).r);
     float reach = distance(eye, end);
     vec3  along = (end - eye) / reach, V = -along;
     vec3  inv = 1.0 / (along + vec3(equal(along, vec3(0.0))) * 1.0e-9);
@@ -849,8 +939,17 @@ void main() {
     vec3  features = vec3(0.0);
     float weights = 0.0, passes = 1.0;
 #if TRANSLUCENT
-    float of_face[CROSSINGS], of_medium[CROSSINGS], after[CROSSINGS], layer_t[CROSSINGS];
+    float of_face[CROSSINGS], layer_t[CROSSINGS];
     int   layer[CROSSINGS], layers = 0;
+#if MEDIA
+    float of_medium[CROSSINGS];
+#define OF_MEDIUM(i) of_medium[i]
+#else
+#define OF_MEDIUM(i) 0.0
+#endif
+#if VOLUMES > 0
+    float after[CROSSINGS];
+#endif
     stage = EYE;
     what  = FACES;
     o     = eye;
@@ -1006,7 +1105,7 @@ void main() {
                 if (!begins) stage = SAMPLE;
 #else
                 begins = true;
-#if TRANSLUCENT
+#if TRANSLUCENT && MEDIA
                 if (chosen < 0) {
                     begins = false;
                     stage  = START;
@@ -1016,7 +1115,7 @@ void main() {
 #endif
 #endif
             }
-#if TRANSLUCENT
+#if TRANSLUCENT && MEDIA
             else if (stage == START) {
                 media_first = within.w > 1.0e-4 ? max(within, 0.0) : vec4(0.0);
                 stage = SAMPLE;
@@ -1033,27 +1132,35 @@ void main() {
                 layers = crossings;     // The paths have others
                 float before = 0.0, density = 0.0;
                 int   outer = -1, inner = -1;
+#if !PACKED
                 vec3  normals[CROSSINGS];
+#endif
                 for (int i = 0; i < layers; ++i) {
                     layer_t[i] = crossing_t[i];
                     layer[i]   = crossing[i];
                     int   face = crossing[i] < 0 ? ~crossing[i] : crossing[i];
                     int   code = int(FETCH(u_solids, face * 3 + 2).w);
                     float stopped = passes * (1.0 - exp(-density * (crossing_t[i] - before)));
+#if MEDIA
                     if (inner >= 0) of_medium[inner] += stopped;
+                    of_medium[i] = 0.0;
+#endif
                     passes -= stopped;
 
-                    vec3  lift;
-                    normals[i] = smooth_normal(face, eye, along, lift);
+                    vec3  lift, normal = smooth_normal(face, eye, along, layer_t[i], lift);
+#if !PACKED
+                    normals[i] = normal;
+#endif
                     float alpha = float(code & 255) / 255.0;
-                    float opacity = alpha == 0.0 ? 0.0 : u_basic > 0.5 ? alpha : 1.0 - (1.0 - alpha) * (1.0 - specular_albedo(dot(normals[i], V)));
+                    float opacity = alpha == 0.0 ? 0.0 : u_basic > 0.5 ? alpha : 1.0 - (1.0 - alpha) * (1.0 - specular_albedo(dot(normal, V)));
                     of_face[i]   = passes * opacity;
-                    of_medium[i] = 0.0;
                     passes -= of_face[i];
+#if VOLUMES > 0
                     after[i] = passes;
+#endif
 
                     before = crossing_t[i];
-                    float change = u_density[code >> 8];
+                    float change = density_of(code);
                     if (crossing[i] < 0) {
                         density += change;
                         if (outer < 0) outer = i;
@@ -1067,13 +1174,18 @@ void main() {
                 }
                 // Up to the surface behind them; not to infinity
                 float stopped = passes * (1.0 - exp(-density * (reach - before)));
+#if MEDIA
                 if (inner >= 0) of_medium[inner] += stopped;
+#endif
                 passes -= stopped;
 
+#if PACKED
+                weights = 1.0 - passes;
+#else
                 mat3  world_to_view = transpose(u_view_to_world);
                 float most = 0.0;
                 for (int i = 0; i < layers; ++i) {
-                    float made = of_face[i] + of_medium[i];
+                    float made = of_face[i] + OF_MEDIUM(i);
                     features.xy += made * (world_to_view * normals[i]).xy;
                     weights     += made;
                     if (made > most) {
@@ -1081,6 +1193,7 @@ void main() {
                         features.z = layer_t[i];
                     }
                 }
+#endif
 #if VOLUMES == 0
                 if (weights <= 0.0) NOTHING_THERE;
 #endif
@@ -1097,8 +1210,10 @@ void main() {
                 bool medium = false;
 #if TRANSLUCENT
                 for (int i = 0; i < layers && layer_t[i] < t; ++i) {
-                    total += of_face[i] + of_medium[i];
+                    total += of_face[i] + OF_MEDIUM(i);
+#if VOLUMES > 0
                     in_volume = min(in_volume, after[i]);
+#endif
                 }
 #endif
                 total += in_volume;
@@ -1107,8 +1222,10 @@ void main() {
                 for (int i = 0; i < layers && layer_t[i] < t; ++i) {
                     if (r < of_face[i])   { chosen = i; break; }
                     r -= of_face[i];
+#if MEDIA
                     if (r < of_medium[i]) { chosen = i; medium = true; break; }
                     r -= of_medium[i];
+#endif
                 }
 #endif
                 stage = SAMPLE;
@@ -1133,7 +1250,7 @@ void main() {
                         int   face = layer[chosen] < 0 ? ~layer[chosen] : layer[chosen];
                         vec3  lift;
                         P = eye + along * layer_t[chosen];
-                        N = smooth_normal(face, eye, along, lift);
+                        N = smooth_normal(face, eye, along, layer_t[chosen], lift);
                         float code = FETCH(u_solids, face * 3 + 1).w, NdotL = max(dot(N, u_light_dir), 0.0);
                         float alpha = medium ? 1.0 : float(int(FETCH(u_solids, face * 3 + 2).w) & 255) / 255.0;
                         float near = OFFSET_DEPTH * distance(P, u_eye) + OFFSET_LEAST;
@@ -1185,7 +1302,13 @@ void main() {
         }
     }
 
-#if !LAYERS
+#if PACKED && !LOOK
+#if LAYERS
+    out_sample = uvec4(packHalf2x16(light.rg), packHalf2x16(vec2(light.b, reference.r)), packHalf2x16(reference.gb), u_samples);
+#else
+    out_sample = uvec4(packHalf2x16(light.rg), packHalf2x16(vec2(light.b, visible.x)), packHalf2x16(vec2(visible.y, 0.0)), paths ? u_samples : 0);
+#endif
+#elif !LAYERS
     out_light      = vec4(light, paths ? float(u_samples) : 0.0);
     out_visibility = vec4(visible, square, float(u_key_samples));
 #else

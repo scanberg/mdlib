@@ -5,6 +5,7 @@
 #include <core/md_allocator.h>
 #include <core/md_array.h>
 #include <core/md_executor.h>
+#include <core/md_sphere_union.h>
 #include <core/md_vec_math.h>
 
 #include <float.h>
@@ -381,7 +382,7 @@ UTEST(gl_rt_scene, meshes) {
         const float* s = solids + 12 * i;
         if (s[3] != 0.0f) {
             EXPECT_EQ(255.0f, s[7]);
-            EXPECT_EQ(255.0f, s[11]);
+            EXPECT_EQ(0.0f, s[11]);             // It is opaque
             continue;
         }
         const uint32_t which = (uint32_t)s[7], opacity = color[which] >> 24, code = (uint32_t)s[11], medium = code >> 8;
@@ -416,4 +417,69 @@ UTEST(gl_rt_scene, meshes) {
     EXPECT_EQ(0u, (unsigned)tree.node_count);
     md_gl_rt_tree_free(&tree, heap);
     md_gl_rt_scene_destroy(scene);
+}
+
+UTEST(gl_rt_scene, spheres) {
+    enum { COUNT = 60 };
+    md_allocator_i* heap = md_get_heap_allocator();
+    md_float4_t given[COUNT];
+    uint32_t color[COUNT];
+    seed = 5;
+    for (int i = 0; i < COUNT; ++i) {
+        const md_float3_t p = point(4.0f);
+        given[i] = md_float4_set(p.x, p.y, p.z, number(0.8f, 1.6f));
+        color[i] = (i % 4 == 0 ? 0xFFu : 0x50u) << 24 | (uint32_t)i;
+    }
+    md_sphere_union_t u;
+    md_sphere_union_init(&u, given, COUNT, heap);
+    ASSERT_GT(u.cap_count, 0u);
+
+    md_gl_rt_scene_t* scene = md_gl_rt_scene_create(heap);
+    const md_gl_rt_spheres_t spheres = { .surface = &u, .color = color, .density = 0.5f };
+    // Twice, as the caps of the second come after those of the first
+    md_gl_rt_scene_add_spheres(scene, &spheres);
+    md_gl_rt_scene_add_spheres(scene, &spheres);
+    ASSERT_TRUE(md_gl_rt_scene_build(scene, MD_GL_RT_BUILD_BEST, NULL));
+    const md_gl_rt_scene_t* const scenes[1] = { scene };
+    md_gl_rt_tree_t tree;
+    ASSERT_TRUE(md_gl_rt_tree_init(&tree, scenes, 1, heap));
+    size_t clear = 0;
+    for (uint32_t i = 0; i < u.count; ++i) clear += (color[i] >> 24) < 255;
+    EXPECT_EQ(2 * (size_t)u.count, tree.info.spheres);
+    EXPECT_EQ(2 * clear, tree.info.translucent);
+    EXPECT_EQ(2u, (unsigned)tree.density_count);
+    ASSERT_EQ(2 * (size_t)u.cap_count * sizeof(md_float4_t), tree.caps.size);
+
+    flat_t f = flat(&tree);
+    const md_float4_t* caps = tree.caps.data;
+    int wrong = 0;
+    size_t seen = 0;
+    for (size_t i = 0; i < tree.info.spheres; ++i) {
+        const float* s = f.solids + 12 * i;
+        const uint32_t which = (uint32_t)s[7];
+        wrong += memcmp(s, &u.sphere[which], sizeof(float) * 4) != 0;
+        if (color[which] >> 24 == 255) {
+            wrong += s[11] != 0.0f;
+            continue;
+        }
+        seen += 1;
+        wrong += s[11] != (float)(0x50 | 1 << 8);
+        const uint32_t first = (uint32_t)s[4], count = (uint32_t)s[5] - first;
+        wrong += count != u.cap_offset[which + 1] - u.cap_offset[which] || memcmp(caps + first, u.cap + u.cap_offset[which], count * sizeof(md_float4_t)) != 0;
+    }
+    EXPECT_EQ(0, wrong);
+    EXPECT_EQ(2 * clear, seen);
+    // Rays meet them as spheres, whatever was put in the place of their other points
+    int solid;
+    for (int k = 0; k < 500; ++k) {
+        const md_float3_t o = md_float3_mul1(direction(), 12.0f), d = md_float3_normalize(md_float3_sub(point(4.0f), o));
+        float t = FLT_MAX;
+        for (uint32_t i = 0; i < u.count; ++i) t = MD_MIN(t, hit_sphere(md_float3_set(u.sphere[i].x, u.sphere[i].y, u.sphere[i].z), u.sphere[i].w, o, d));
+        wrong += trace(&f, o, d, &solid) != t;
+    }
+    EXPECT_EQ(0, wrong);
+    flat_free(&f);
+    md_gl_rt_tree_free(&tree, heap);
+    md_gl_rt_scene_destroy(scene);
+    md_sphere_union_free(&u);
 }

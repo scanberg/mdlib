@@ -9,6 +9,7 @@
 
 #include <core/md_allocator.h>
 #include <core/md_common.h>
+#include <core/md_sphere_union.h>
 #include <core/md_vec_math.h>
 
 #include <math.h>
@@ -224,6 +225,64 @@ UTEST(gl_rt, translucent) {
     }
     EXPECT_LT(sky.mean / (float)sky.count, 0.01f);
     EXPECT_LT(key.mean / (float)key.count, 0.01f);
+    test_free(t);
+}
+
+// How often a ray straight up from p goes through the surface of all of them, and how far it goes inside
+static int through(const md_sphere_union_t* u, md_float3_t p, float* inside) {
+    int count = 0;
+    *inside = 0.0f;
+    for (uint32_t i = 0; i < u->count; ++i) {
+        const md_float4_t s = u->sphere[i];
+        const float h = s.w * s.w - (p.x - s.x) * (p.x - s.x) - (p.y - s.y) * (p.y - s.y);
+        if (h <= 0.0f) continue;
+        for (int side = -1; side <= 1; side += 2) {
+            const md_float3_t n = md_float3_set((p.x - s.x) / s.w, (p.y - s.y) / s.w, (float)side * sqrtf(h) / s.w);
+            if (!md_sphere_union_exposed(u, i, n)) continue;
+            count   += 1;
+            *inside += (float)side * (s.z + s.w * n.z);
+        }
+    }
+    return count;
+}
+
+UTEST(gl_rt, spheres) {
+    test_t* t = test_init();
+    if (!t->there) { test_free(t); UTEST_SKIP("there is no OpenGL"); }
+    // Those that overlap are one, and one is by itself above another. What each ray to the light goes through is known
+    const md_float4_t given[5] = {{-1, 0, 3, 1.5f}, {0.6f, 0.3f, 3.4f, 1.2f}, {0, 1.3f, 2.6f, 1.0f}, {3, -3, 2, 1.0f}, {3.2f, -3, 5, 0.8f}};
+    const uint32_t color[5] = {0x26FFFFFFu, 0x26FFFFFFu, 0x26FFFFFFu, 0x26FFFFFFu, 0x26FFFFFFu};
+    md_sphere_union_t u;
+    md_sphere_union_init(&u, given, 5, alloc());
+    ASSERT_EQ(5u, u.count);
+    t->desc.samples_max = 256;
+    for (int k = 0; k < 2; ++k) {
+        const md_gl_rt_spheres_t spheres = {.surface = &u, .color = color, .density = k ? 0.2f : 0.0f};
+        md_gl_rt_scene_add_spheres(t->scene, &spheres);
+        ASSERT_TRUE(traced(t, md_float4_set(1, 1, 1, 1)));
+        EXPECT_EQ(5u, md_gl_rt_info(t->rt)->scene.translucent);
+        error_t key = {0};
+        size_t most = 0, edge = 0;
+        for (int y = 0; y < SIZE; ++y) for (int x = 0; x < SIZE; ++x) {
+            float inside, beside;
+            const md_float3_t p = at(x, y);
+            const int n = through(&u, p, &inside);
+            most += n == 4;
+            // Not where it is another number a few pixels away, as those are smoothed over
+            const int side[4] = {through(&u, md_float3_set(p.x + 0.3f, p.y, 0), &beside), through(&u, md_float3_set(p.x - 0.3f, p.y, 0), &beside),
+                                 through(&u, md_float3_set(p.x, p.y + 0.3f, 0), &beside), through(&u, md_float3_set(p.x, p.y - 0.3f, 0), &beside)};
+            if (side[0] != n || side[1] != n || side[2] != n || side[3] != n) {
+                edge += 1;
+                continue;
+            }
+            error_add(&key, powf(1.0f - 38.0f / 255.0f, (float)n) * expf(-spheres.density * inside), t->visibility[y * SIZE + x][1]);
+        }
+        EXPECT_GT(most, 200u);
+        EXPECT_LT(edge, 7000u);
+        EXPECT_LT(key.mean / (float)key.count, 0.0005f);
+        EXPECT_LT(key.most, 0.06f);        // Beside a corner of theirs
+    }
+    md_sphere_union_free(&u);
     test_free(t);
 }
 

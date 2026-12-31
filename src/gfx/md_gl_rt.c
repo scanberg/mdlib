@@ -79,17 +79,18 @@ typedef enum {
 struct md_gl_rt_t {
     bool   failed;
     GLuint vao;
-    GLuint trace[2][2][MD_GL_RT_VOLUMES_MAX + 1][TRACE_COUNT];      // With copies, translucent faces, so many volumes: made when first used
+    GLuint trace[2][3][MD_GL_RT_VOLUMES_MAX + 1][TRACE_COUNT];      // With copies, of its kind (kind_of), so many volumes: made when first used
     GLuint filter[FILTER_COUNT];
     GLuint fbo;             // Of a target of others
     bool   rehearsing;      // Draws beside the targets (rehearse)
-    bool   rehearsed[2][2][MD_GL_RT_VOLUMES_MAX + 1];               // For scenes of the kinds of 'trace'
+    bool   rehearsed[2][3][MD_GL_RT_VOLUMES_MAX + 1];               // For scenes of the kinds of 'trace'
     int    units_used;      // Of the textures
 
     // The scene
     buffer_t nodes, children, solids, normals;
     bool     valid;
     int      root;
+    size_t   caps;          // The texel of the solids where they begin
     md_gl_rt_info_t      info;
     md_gl_rt_tolerance_t tolerance;
     float    density[MD_GL_RT_MEDIA_MAX];
@@ -166,8 +167,15 @@ void md_gl_rt_set_scene(md_gl_rt_t* rt, const md_gl_rt_tree_t* tree, const md_gl
     }
     const md_gl_rt_span_t children = {tree->children, tree->node_count * 4 * sizeof(int)};
     rt->info.scene = tree->info;
+    // The caps go into the same texture: there may be no more of them than are used
+    md_gl_rt_span_t* solids = NULL;
+    md_array_push_array(solids, tree->solids, tree->solid_spans, md_get_heap_allocator());
+    rt->caps = 0;
+    for (size_t i = 0; i < tree->solid_spans; ++i) rt->caps += solids[i].size / (4 * sizeof(float));
+    if (tree->caps.size) md_array_push(solids, tree->caps, md_get_heap_allocator());
     rt->info.bytes = upload(&rt->nodes, GL_RGBA32F, tree->nodes, tree->node_spans, often) + upload(&rt->children, GL_RGBA32I, &children, 1, often) +
-                     upload(&rt->solids, GL_RGBA32F, tree->solids, tree->solid_spans, often);
+                     upload(&rt->solids, GL_RGBA32F, solids, md_array_size(solids), often);
+    md_array_free(solids, md_get_heap_allocator());
     if (tree->info.translucent) rt->info.bytes += upload(&rt->normals, GL_RGBA32UI, &tree->normals, 1, often);
     rt->root          = tree->root;
     rt->density_count = tree->density_count;
@@ -302,14 +310,19 @@ static void layers_box(md_float3_t box[2], const md_gl_rt_t* rt) {
     "    gl_Position = vec4(vec2(gl_VertexID & 1, gl_VertexID >> 1) * 4.0 - 1.0, 0.0, 1.0);\n" \
     "}\n")
 
+// 0: nothing in the scene is translucent, 1: some is, 2: and it encloses what stops light as well
+static int kind_of(const md_gl_rt_t* rt) {
+    return rt->info.scene.translucent == 0 ? 0 : rt->density_count > 1 ? 2 : 1;
+}
+
 // That for the scene there is, 0 if it failed
 static GLuint trace_program(md_gl_rt_t* rt, trace_t what) {
-    const int copies = rt->info.scene.copies > 0, translucent = rt->info.scene.translucent > 0, volumes = what == TRACE_LOOK ? 0 : (int)rt->info.volumes;
-    GLuint* program = &rt->trace[copies][translucent][volumes][what];
+    const int copies = rt->info.scene.copies > 0, kind = kind_of(rt), volumes = what == TRACE_LOOK ? 0 : (int)rt->info.volumes;
+    GLuint* program = &rt->trace[copies][kind][volumes][what];
     if (!*program && !rt->failed) {
-        char defines[128];
-        const int len = snprintf(defines, sizeof(defines), "#define COPIES %i\n#define TRANSLUCENT %i\n#define VOLUMES %i\n#define LAYERS %i\n#define LOOK %i\n",
-                                 copies, translucent, volumes, what != TRACE_SURFACES, what == TRACE_LOOK);
+        char defines[160];
+        const int len = snprintf(defines, sizeof(defines), "#define COPIES %i\n#define TRANSLUCENT %i\n#define MEDIA %i\n#define VOLUMES %i\n#define LAYERS %i\n#define LOOK %i\n",
+                                 copies, kind > 0, kind > 1, volumes, what != TRACE_SURFACES, what == TRACE_LOOK);
         *program = md_gl_program_create(&(md_gl_program_desc_t){.name = "ray tracing", .vert = {QUAD_VERT}, .frag = {{defines, (size_t)len}, MD_GL_SRC(rt_trace_frag)}});
         rt->failed = !*program;
     }
@@ -572,7 +585,8 @@ static void add_samples(md_gl_rt_t* rt, const frame_t* f, trace_t what) {
     set_int  (&p, "u_key_everywhere", desc->moving && !desc->beside ? 1 : 0);
     if (rt->info.scene.translucent) {
         set_texture(&p, "u_normals", GL_TEXTURE_BUFFER, rt->normals.tex);
-        glUniform1fv(loc(&p, "u_density"), (GLsizei)rt->density_count, rt->density);
+        set_int(&p, "u_caps", (int)rt->caps);
+        if (kind_of(rt) > 1) glUniform1fv(loc(&p, "u_density"), (GLsizei)rt->density_count, rt->density);
     }
     for (size_t i = 0; i < rt->info.volumes && what != TRACE_LOOK; ++i) {
         const md_gl_rt_volume_t* v = &rt->volumes[i];
@@ -1041,7 +1055,7 @@ static md_gl_rt_light_t trace(md_gl_rt_t* rt, const frame_t* f) {
         rt->lit   = true;
     }
 
-    bool* rehearsed = &rt->rehearsed[rt->info.scene.copies > 0][rt->info.scene.translucent > 0][rt->info.volumes];
+    bool* rehearsed = &rt->rehearsed[rt->info.scene.copies > 0][kind_of(rt)][rt->info.volumes];
     if (!*rehearsed && !desc->moving && rt->shown == g) {
         rehearse(rt, f);
         *rehearsed = true;
