@@ -34,6 +34,7 @@
 struct md_system_t;
 struct md_unitcell_t;
 struct md_chem_delta_t;
+struct md_executor_t;
 
 #ifdef __cplusplus
 extern "C" {
@@ -116,6 +117,16 @@ static inline md_gl_secondary_structure_t md_gl_secondary_structure_convert(md_s
     return out;
 }
 
+// What a cartoon is given (md_gl_spline_set_cartoon) for the secondary structure of its segments, in
+//   1 frame        As it is there
+//   2 frames       Between the two at t (0 to 1)
+//   4 frames       Between the two in the middle at t, eased in and out. A change which only one frame has is left out
+// A coil of a single segment within a helix or a sheet is part of it: such are the noise of the assignment, and make a cartoon
+// flicker. Continuous in t, and over a frame from the ones before it to the ones after it.
+// out and each of the frames: [backbone->segment.count]. ex: the threads for it (NULL: this one)
+void md_gl_secondary_structure_weights(md_gl_secondary_structure_t* out, const md_secondary_structure_t* const* frames, size_t frame_count, float t,
+                                       const md_protein_backbone_data_t* backbone, const struct md_executor_t* ex);
+
 // ### REPRESENTATION ###
 
 typedef enum md_gl_rep_type_t {
@@ -166,7 +177,7 @@ typedef struct md_gl_rep_t {
 
     // LICORICE, BALL_AND_STICK, BONDS
     md_gl_coloring_t coloring;
-    float max_bond_length;          // A longer one is across the periodic boundary, and is not drawn. 0: any
+    float max_bond_length;          // A longer one is across the periodic boundary, and is not drawn (md_gl_max_bond_length). 0: any
     bool  bond_orders;              // Shown (md_gl_mol_set_bonds), or every bond single
     bool  elastic_bonds;            // The springs of a force field, which are left out otherwise. Metallic bonds always are
     bool  solid_coordinate_bonds;   // Not dashed
@@ -183,6 +194,16 @@ typedef struct md_gl_rep_t {
 
     md_gl_mol_pick_t pick;
 } md_gl_rep_t;
+
+// The length to take a bond by as one across the periodic boundary, from an atom to the far side of the cell (md_gl_rep_t
+// max_bond_length), covalent or not.
+//   In a cell      Half its smallest width, of the axes that are periodic, and at least 3 Å
+//   Without one    The boundary is not known, but the positions may be wrapped all the same (a trajectory without its cell): 1.5
+//                  times the longest bond of the system at xyz, and at least 5 Å for the bonds which are not of the system. Keep it
+//                  for as long as the topology stays, as a bond wrapped later is about as long as the cell. One that is wrapped at xyz
+//                  cannot be told from a long one
+// sys, xyz: [the number of its atoms], and cell may each be NULL
+float md_gl_max_bond_length(const struct md_system_t* sys, const md_float3_t* xyz, const struct md_unitcell_t* cell);
 
 // How many batches a representation of the molecule has, and those: written to out, at most cap of them, returns the number
 // written. What they point to belongs to what is given here: they are for a draw right after.

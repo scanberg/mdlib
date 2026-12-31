@@ -7,6 +7,7 @@
 #include <core/md_arena_allocator.h>
 #include <core/md_array.h>
 #include <core/md_bitset.h>
+#include <core/md_executor.h>
 #include <core/md_unitcell.h>
 #include <core/md_vec_math.h>
 
@@ -16,6 +17,9 @@
 #include <md_chem.h>
 #include <md_ring.h>
 #include <md_backbone.h>
+
+#include <float.h>
+#include <math.h>
 
 // The high tier (md_gl_mol.h): what there is to draw of a system, and how a representation of it is made of primitives. There
 // is no GL in here.
@@ -920,6 +924,89 @@ static size_t emit_rep(md_gl_batch_t* out, size_t cap, md_gl_mol_t* mol, const m
         emit_sticks(&e, rep->bonds, rep->bonds->index.count, pick_base(rep->pick.extra_bond, rep->bonds->index.count), rep->max_bond_length, sticks);
     }
     return e.count;
+}
+
+float md_gl_max_bond_length(const md_system_t* sys, const md_float3_t* xyz, const md_unitcell_t* cell) {
+    if (md_unitcell_flags(cell) & MD_UNITCELL_PBC_ALL) {
+        // A bond across the boundary is a vector of the lattice less the bond, and none of those is shorter than the smallest of
+        // the diagonal
+        md_float3_t ext = {0};
+        md_unitcell_diag_extract_float(ext.elem, cell);
+        float width = FLT_MAX;
+        for (int i = 0; i < 3; ++i) {
+            if (cell->flags & (MD_UNITCELL_PBC_X << i)) width = MD_MIN(width, ext.elem[i]);
+        }
+        return MD_MAX(3.0f, 0.5f * width);
+    }
+
+    float max_d2 = 0.0f;
+    if (sys && xyz) {
+        md_atom_pair_t pair;
+        for (md_bond_walk_t w = md_bond_walk(&sys->bond, 0, sys->bond.count); md_bond_walk_next(&w, &pair, NULL);) {
+            if ((size_t)pair.idx[0] >= sys->atom.count || (size_t)pair.idx[1] >= sys->atom.count) continue;
+            const float d2 = md_float3_distance_squared(xyz[pair.idx[0]], xyz[pair.idx[1]]);
+            if (d2 > max_d2) max_d2 = d2;
+        }
+    }
+    return MD_MAX(5.0f, 1.5f * sqrtf(max_d2));
+}
+
+// ### SECONDARY STRUCTURE ###
+
+typedef struct ss_weights_t {
+    md_gl_secondary_structure_t*            out;
+    const md_secondary_structure_t* const*  frames;
+    size_t                                  frame_count;
+    float                                   t;
+    const md_protein_backbone_data_t*       backbone;
+} ss_weights_t;
+
+static inline bool ss_equal(md_gl_secondary_structure_t a, md_gl_secondary_structure_t b) {
+    return a.helix == b.helix && a.sheet == b.sheet;
+}
+
+// Of a segment in a frame. inside: it has one on either side of it in its chain
+static inline md_gl_secondary_structure_t ss_of_segment(const md_secondary_structure_t* ss, size_t i, bool inside) {
+    const md_gl_secondary_structure_t coil = {0, 0};
+    const md_gl_secondary_structure_t self = md_gl_secondary_structure_convert(ss[i]);
+    if (!inside || !ss_equal(self, coil)) return self;
+    const md_gl_secondary_structure_t prev = md_gl_secondary_structure_convert(ss[i - 1]);
+    return ss_equal(prev, md_gl_secondary_structure_convert(ss[i + 1])) ? prev : self;
+}
+
+static void ss_weights_body(void* arg, uint32_t beg, uint32_t end, uint32_t thread_idx) {
+    (void)thread_idx;
+    const ss_weights_t* s = (const ss_weights_t*)arg;
+    const uint32_t* offset = s->backbone->range.offset;
+    const size_t range_count = s->backbone->range.count;
+    size_t range = 0;
+    for (size_t i = beg; i < end; ++i) {
+        while (range < range_count && offset[range + 1] <= i) ++range;
+        const bool inside = range < range_count && offset[range] < i && i + 1 < offset[range + 1];
+        md_gl_secondary_structure_t w[4];
+        for (size_t f = 0; f < s->frame_count; ++f) w[f] = ss_of_segment(s->frames[f], i, inside);
+
+        md_gl_secondary_structure_t a = w[0], b = w[0];
+        if (s->frame_count == 2) {
+            b = w[1];
+        } else if (s->frame_count == 4) {
+            // Each by the frames on either side of it as they are, so that it is the same from both
+            a = ss_equal(w[0], w[2]) ? w[0] : w[1];
+            b = ss_equal(w[1], w[3]) ? w[1] : w[2];
+        }
+        s->out[i].helix = a.helix + (b.helix - a.helix) * s->t;
+        s->out[i].sheet = a.sheet + (b.sheet - a.sheet) * s->t;
+    }
+}
+
+void md_gl_secondary_structure_weights(md_gl_secondary_structure_t* out, const md_secondary_structure_t* const* frames, size_t frame_count, float t,
+                                       const md_protein_backbone_data_t* backbone, const md_executor_t* ex) {
+    MD_ASSERT(out && frames && backbone);
+    MD_ASSERT(frame_count == 1 || frame_count == 2 || frame_count == 4);
+    t = MD_CLAMP(t, 0.0f, 1.0f);
+    if (frame_count == 4) t = t * t * t * (t * (t * 6.0f - 15.0f) + 10.0f);
+    ss_weights_t s = { .out = out, .frames = frames, .frame_count = frame_count, .t = t, .backbone = backbone };
+    md_parallel_for(ex, (uint32_t)backbone->segment.count, 1024, ss_weights_body, &s);
 }
 
 size_t md_gl_mol_batch_count(md_gl_mol_t* mol, const md_gl_rep_t* rep) {

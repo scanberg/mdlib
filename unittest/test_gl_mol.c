@@ -8,7 +8,11 @@
 #include <md_topology_build.h>
 #include <core/md_allocator.h>
 #include <core/md_arena_allocator.h>
+#include <core/md_unitcell.h>
 
+#include "test_executor.h"
+
+#include <math.h>
 #include <string.h>
 
 // What the elements of a representation pick as, of the ranges it is given. Making the batches takes no GL, only the molecule does:
@@ -153,5 +157,159 @@ UTEST(gl_mol, molecule_in_memory) {
     md_gl_memory_end();
     md_gl_mol_free(&mol);
     EXPECT_EQ(0u, mol.atoms.xyz.id);
+    md_arena_allocator_destroy(arena);
+}
+
+UTEST(gl_mol, max_bond_length) {
+    // In a cell: of the axes it is periodic along
+    md_unitcell_t cell = md_unitcell_from_extent(30, 20, 40);
+    EXPECT_EQ(10.0f, md_gl_max_bond_length(NULL, NULL, &cell));
+    cell = md_unitcell_from_extent(30, 20, 0);      // A slab
+    EXPECT_EQ(10.0f, md_gl_max_bond_length(NULL, NULL, &cell));
+    cell = md_unitcell_from_extent(0, 0, 14);       // A wire
+    EXPECT_EQ(7.0f, md_gl_max_bond_length(NULL, NULL, &cell));
+    cell = md_unitcell_from_basis_parameters(30, 24, 16, 15, 5, 3);
+    EXPECT_EQ(8.0f, md_gl_max_bond_length(NULL, NULL, &cell));
+    cell = md_unitcell_from_extent(4, 4, 4);        // Of a crystal
+    EXPECT_EQ(3.0f, md_gl_max_bond_length(NULL, NULL, &cell));
+
+    // Without one: by the bonds
+    const md_unitcell_t none = md_unitcell_none();
+    EXPECT_EQ(5.0f, md_gl_max_bond_length(NULL, NULL, NULL));
+    EXPECT_EQ(5.0f, md_gl_max_bond_length(NULL, NULL, &none));
+
+    const int64_t        z[3]    = { 6, 6, 6 };
+    const md_atom_pair_t pair[2] = { {{0, 1}}, {{1, 2}} };
+    md_float3_t xyz[3] = { {0, 0, 0}, {1.5f, 0, 0}, {1.5f, 1.5f, 0} };
+    md_allocator_i* arena = md_arena_allocator_create(md_get_heap_allocator(), MD_MEGABYTES(1));
+    md_system_t sys = { .alloc = arena };
+    const md_topology_desc_t desc = { .num_atoms = 3, .atomic_number = z, .num_bonds = 2, .bonds = pair, .bonds_complete = true };
+    const md_system_state_t state = { .num_atoms = 3, .xyz = xyz, .frame = -1 };
+    ASSERT_TRUE(md_topology_system_init(&sys, &desc));
+    ASSERT_TRUE(md_system_infer(&sys, &state, NULL));
+    ASSERT_EQ(2u, sys.bond.count);
+    EXPECT_EQ(5.0f, md_gl_max_bond_length(&sys, NULL, NULL));
+    EXPECT_EQ(5.0f, md_gl_max_bond_length(&sys, xyz, &none));
+    xyz[2].y = 8.0f;    // As the springs of an elastic network
+    EXPECT_EQ(12.0f, md_gl_max_bond_length(&sys, xyz, NULL));
+    // In a cell the bonds do not matter
+    cell = md_unitcell_from_extent(30, 20, 40);
+    EXPECT_EQ(10.0f, md_gl_max_bond_length(&sys, xyz, &cell));
+    // A position which is no number is of no length
+    xyz[0].x = NAN;
+    EXPECT_EQ(12.0f, md_gl_max_bond_length(&sys, xyz, NULL));
+    md_arena_allocator_destroy(arena);
+}
+
+// The secondary structure of segments as letters: Helix, h 3-10 helix, Sheet, b bridge, anything else coil
+static void ss_from_letters(md_secondary_structure_t* out, const char* str) {
+    for (; *str; ++str) {
+        *out++ = *str == 'H' ? MD_SECONDARY_STRUCTURE_HELIX_ALPHA : *str == 'h' ? MD_SECONDARY_STRUCTURE_HELIX_310 :
+                 *str == 'S' ? MD_SECONDARY_STRUCTURE_BETA_SHEET  : *str == 'b' ? MD_SECONDARY_STRUCTURE_BETA_BRIDGE : MD_SECONDARY_STRUCTURE_COIL;
+    }
+}
+
+UTEST(gl_mol, secondary_structure_of_a_frame) {
+    uint32_t offset[] = { 0, 8, 16 };
+    const md_protein_backbone_data_t backbone = { .range = { .count = 2, .offset = offset }, .segment = { .count = 18 } };
+    //                          first chain, second, and two of none
+    const char* str      = "HHCHCSbC" "CSCSCCSC" "HC";
+    const char* expected = "HHHHCSSC" "CSSSCCSC" "HC";
+    md_secondary_structure_t ss[18];
+    ss_from_letters(ss, str);
+    const md_secondary_structure_t* const frames[1] = { ss };
+    md_gl_secondary_structure_t w[18];
+    md_gl_secondary_structure_weights(w, frames, 1, 0.7f, &backbone, NULL);
+    for (size_t i = 0; i < 18; ++i) {
+        EXPECT_EQ(expected[i] == 'H' ? 1.0f : 0.0f, w[i].helix);
+        EXPECT_EQ(expected[i] == 'S' ? 1.0f : 0.0f, w[i].sheet);
+    }
+    // The end of a chain is not beside the start of the next
+    ss_from_letters(ss, "CCCCCCHC" "HCCCCCCC" "HC");
+    md_gl_secondary_structure_weights(w, frames, 1, 0.0f, &backbone, NULL);
+    EXPECT_EQ(0.0f, w[7].helix);
+}
+
+UTEST(gl_mol, secondary_structure_between_frames) {
+    uint32_t offset[] = { 0, 4 };
+    md_protein_backbone_data_t backbone = { .range = { .count = 1, .offset = offset }, .segment = { .count = 4 } };
+    md_secondary_structure_t ss[4][5];
+    const md_secondary_structure_t* const frames[4] = { ss[0], ss[1], ss[2], ss[3] };
+    md_gl_secondary_structure_t w[5];
+
+    // The second segment is a coil within a helix in the second of two frames: of it in both, and changes along with the helix
+    ss_from_letters(ss[0], "HCCC");
+    ss_from_letters(ss[1], "HCHS");
+    md_gl_secondary_structure_weights(w, frames, 2, 0.25f, &backbone, NULL);
+    EXPECT_EQ(1.0f,  w[0].helix);
+    EXPECT_EQ(0.25f, w[1].helix);
+    EXPECT_EQ(0.25f, w[2].helix);
+    EXPECT_EQ(0.25f, w[3].sheet);
+    EXPECT_EQ(0.0f,  w[3].helix);
+
+    // Of four: eased between the two in the middle, without what only one of them has
+    ss_from_letters(ss[0], "HCCSS");
+    ss_from_letters(ss[1], "CCCSH");
+    ss_from_letters(ss[2], "HSCHH");
+    ss_from_letters(ss[3], "HCCHH");
+    offset[1] = 5;
+    backbone.segment.count = 5;
+    md_gl_secondary_structure_weights(w, frames, 4, 0.5f, &backbone, NULL);
+    EXPECT_EQ(1.0f, w[0].helix);
+    EXPECT_EQ(0.0f, w[1].sheet);
+    EXPECT_EQ(0.0f, w[2].helix);
+    EXPECT_EQ(0.5f, w[3].helix);
+    EXPECT_EQ(0.5f, w[3].sheet);
+    EXPECT_EQ(1.0f, w[4].helix);
+    md_gl_secondary_structure_weights(w, frames, 4, 0.1f, &backbone, NULL);
+    EXPECT_NEAR(0.00856f, w[3].helix, 1.0e-6f);
+}
+
+// Over a made up trajectory, a chain of every noise there is: no weight jumps, within an interval or over a frame, and none leaves
+// 0 to 1
+UTEST(gl_mol, secondary_structure_is_continuous) {
+    enum { NUM_FRAMES = 40, NUM_SEGMENTS = 3000, STEPS = 32 };
+    md_allocator_i* arena = md_arena_allocator_create(md_get_heap_allocator(), MD_MEGABYTES(1));
+    md_secondary_structure_t* ss = md_alloc(arena, NUM_FRAMES * NUM_SEGMENTS * sizeof(md_secondary_structure_t));
+    uint32_t seed = 1;
+    for (size_t i = 0; i < NUM_FRAMES * NUM_SEGMENTS; ++i) {
+        seed = seed * 1664525u + 1013904223u;
+        const uint32_t r = seed >> 28;
+        ss[i] = r < 6 ? MD_SECONDARY_STRUCTURE_COIL : r < 11 ? MD_SECONDARY_STRUCTURE_HELIX_ALPHA : MD_SECONDARY_STRUCTURE_BETA_SHEET;
+    }
+    uint32_t offset[] = { 0, 1000, 1001, 2500, NUM_SEGMENTS };
+    const md_protein_backbone_data_t backbone = { .range = { .count = 4, .offset = offset }, .segment = { .count = NUM_SEGMENTS } };
+    md_gl_secondary_structure_t* w      = md_alloc(arena, NUM_SEGMENTS * sizeof(*w));
+    md_gl_secondary_structure_t* prev   = md_alloc(arena, NUM_SEGMENTS * sizeof(*w));
+    md_gl_secondary_structure_t* shared = md_alloc(arena, NUM_SEGMENTS * sizeof(*w));
+    test_executor_t te = test_executor_shuffled(3);
+
+    for (size_t count = 2; count <= 4; count += 2) {
+        float most = 0.0f;
+        size_t outside = 0;
+        for (int step = 0; step < (NUM_FRAMES - 1) * STEPS; ++step) {
+            const int   k = step / STEPS;
+            const float t = (float)(step % STEPS) / (float)STEPS;
+            const md_secondary_structure_t* frames[4] = {
+                ss + NUM_SEGMENTS * MD_MAX(k - 1, 0), ss + NUM_SEGMENTS * k, ss + NUM_SEGMENTS * (k + 1), ss + NUM_SEGMENTS * MD_MIN(k + 2, NUM_FRAMES - 1),
+            };
+            const md_secondary_structure_t* const* used = count == 2 ? frames + 1 : frames;
+            md_gl_secondary_structure_weights(w, used, count, t, &backbone, NULL);
+            if (step % 101 == 0) {
+                md_gl_secondary_structure_weights(shared, used, count, t, &backbone, test_executor(&te));
+                EXPECT_EQ(0, memcmp(w, shared, NUM_SEGMENTS * sizeof(*w)));
+            }
+            for (size_t i = 0; i < NUM_SEGMENTS; ++i) {
+                outside += w[i].helix < 0.0f || w[i].sheet < 0.0f || w[i].helix + w[i].sheet > 1.00001f;
+                if (step == 0) continue;
+                most = MD_MAX(most, fabsf(w[i].helix - prev[i].helix));
+                most = MD_MAX(most, fabsf(w[i].sheet - prev[i].sheet));
+            }
+            md_memcpy(prev, w, NUM_SEGMENTS * sizeof(*w));
+        }
+        EXPECT_EQ(0u, outside);
+        EXPECT_LT(most, 2.0f / STEPS);      // The steepest of the easing is 15/8
+        EXPECT_GT(most, 0.9f / STEPS);
+    }
     md_arena_allocator_destroy(arena);
 }

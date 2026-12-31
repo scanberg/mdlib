@@ -14,6 +14,7 @@
 #include <core/md_array.h>
 #include <core/md_hash.h>
 #include <core/md_common.h>
+#include <core/md_executor.h>
 #include <core/md_allocator.h>
 #include <core/md_arena_allocator.h>
 #include <core/md_os.h>
@@ -753,6 +754,99 @@ bool md_system_state_copy(md_system_state_t* dst, const md_system_state_t* src) 
     // the system with nothing keeping the two in step, which is the whole class of problem the
     // reference field's own rule exists to prevent.
     return true;
+}
+
+// The weighted sum of the cells of the frames
+static md_unitcell_t unitcell_interpolate(const md_system_state_t* const in[4], const float w[4]) {
+    const md_unitcell_t* most = NULL;
+    float most_w = 0.0f;
+    for (int i = 0; i < 4; ++i) {
+        if (w[i] != 0.0f && (!most || w[i] > most_w)) {
+            most   = &in[i]->unitcell;
+            most_w = w[i];
+        }
+    }
+    if (!most) return md_unitcell_none();
+
+    // As differences from one of them: what does not change between the frames comes out as it is
+    double x = 0, y = 0, z = 0, xy = 0, xz = 0, yz = 0;
+    for (int i = 0; i < 4; ++i) {
+        if (w[i] == 0.0f) continue;
+        const md_unitcell_t* c = &in[i]->unitcell;
+        if ((c->flags ^ most->flags) & MD_UNITCELL_PBC_ALL) return *most;
+        const double wi = w[i];
+        x  += wi * (c->x  - most->x);
+        y  += wi * (c->y  - most->y);
+        z  += wi * (c->z  - most->z);
+        xy += wi * (c->xy - most->xy);
+        xz += wi * (c->xz - most->xz);
+        yz += wi * (c->yz - most->yz);
+    }
+    return md_unitcell_from_basis_parameters(most->x + x, most->y + y, most->z + z, most->xy + xy, most->xz + xz, most->yz + yz);
+}
+
+// A multiple of the eight atoms that are done at once, so no two pieces write to the same
+#define STATE_BLOCK_ATOMS 1024
+
+typedef struct state_interpolate_t {
+    md_float3_t*         out;
+    size_t               count;
+    const md_float3_t*   in[4];
+    const md_unitcell_t* cell;
+    const float*         w;
+    int                  only;      // The one frame that has a weight, -1 if there are several
+    bool                 linear;
+} state_interpolate_t;
+
+static void state_interpolate_body(void* arg, uint32_t beg, uint32_t end, uint32_t thread_idx) {
+    (void)thread_idx;
+    const state_interpolate_t* s = (const state_interpolate_t*)arg;
+    const size_t first = (size_t)beg * STATE_BLOCK_ATOMS;
+    const size_t count = MD_MIN((size_t)end * STATE_BLOCK_ATOMS, s->count) - first;
+    md_float3_t* out = s->out + first;
+    if (s->only >= 0) {
+        md_memcpy(out, s->in[s->only] + first, count * sizeof(md_float3_t));
+        return;
+    }
+    if (s->linear) {
+        const md_float3_t* const in[2] = { s->in[1] + first, s->in[2] + first };
+        md_geom_interpolate_linear(out, in, count, s->cell, s->w[2]);
+        return;
+    }
+    const md_float3_t* const in[4] = { s->in[0] + first, s->in[1] + first, s->in[2] + first, s->in[3] + first };
+    md_geom_interpolate_cubic_weighted(out, in, count, s->cell, s->w);
+}
+
+bool md_system_state_interpolate(md_system_state_t* out, const md_system_state_t* const in[4], const float w[4], const md_executor_t* ex) {
+    MD_ASSERT(out);
+    MD_ASSERT(in);
+    MD_ASSERT(w);
+
+    state_interpolate_t s = { .out = out->xyz, .count = out->num_atoms, .cell = &out->unitcell, .w = w, .only = -1 };
+    int used = 0;
+    for (int i = 0; i < 4; ++i) {
+        const bool has_atoms = in[i] && in[i]->num_atoms == out->num_atoms && (out->num_atoms == 0 || (in[i]->xyz && out->xyz));
+        if (has_atoms) s.in[i] = in[i]->xyz;
+        if (w[i] == 0.0f) continue;
+        if (!has_atoms) return false;
+        s.only = i;
+        used  += 1;
+    }
+    if (used == 0) return false;
+    if (used > 1) {
+        s.only   = -1;
+        s.linear = w[0] == 0.0f && w[3] == 0.0f;
+        // The images are taken from one frame to the next, so one that is not given needs coordinates as well: those of the
+        // frame beside it
+        if (!s.in[1]) s.in[1] = s.in[2] ? s.in[2] : (s.in[0] ? s.in[0] : s.in[3]);
+        if (!s.in[2]) s.in[2] = s.in[1];
+        if (!s.in[0]) s.in[0] = s.in[1];
+        if (!s.in[3]) s.in[3] = s.in[2];
+    }
+
+    out->unitcell = unitcell_interpolate(in, w);
+    const uint32_t blocks = (uint32_t)MD_DIV_UP(out->num_atoms, STATE_BLOCK_ATOMS);
+    return md_parallel_for(ex, blocks, 1, state_interpolate_body, &s);
 }
 
 void md_lipid_data_free(md_lipid_data_t* lipid, md_allocator_i* alloc) {

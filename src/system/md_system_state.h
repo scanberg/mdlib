@@ -6,20 +6,22 @@
 #include <md_attributes.h>
 #include <core/md_vec.h>
 
+struct md_executor_t;
+
 // The state of a system: the coordinates and the box of one frame (md_system_state_t).
 
 // A snapshot of the geometric state of a system: where the atoms are and what box they are in.
 //
 // The FIELDS hold exactly what shares one interpolation contract - same type in and out, periodic
-// boundary aware, handled as a unit by md_geom_interpolate_*. Nothing which interpolates differently
+// boundary aware, handled as a unit by md_system_state_interpolate. Nothing which interpolates differently
 // becomes a field here, because a field in this struct is a promise that it does.
 //
 // 'attributes' is how a frame carries everything else. A TRR frame has velocities and forces beside
 // its coordinates; they belong to that frame and to no other, and load_frame hands back one object
 // precisely so a caller cannot pair one frame's velocities with another frame's positions. They are
-// NOT part of the interpolation contract and nothing pretends otherwise: md_geom_interpolate_* takes
-// raw coordinate arrays and never sees this table, so an interpolated state carries whatever its
-// producer chose to put there and no quantity is silently blended.
+// NOT part of the interpolation contract and nothing pretends otherwise: md_system_state_interpolate
+// leaves this table alone, so an interpolated state carries whatever its producer chose to put there
+// and no quantity is silently blended.
 //
 // The table's allocator is the state's own, set by md_system_state_init, so a view state
 // (alloc NULL) has no table - the same ownership rule the coordinates follow.
@@ -154,6 +156,16 @@ void md_system_state_free(md_system_state_t* state);
 
 // Copy src into dst, reallocating dst as needed. dst->alloc must be set.
 bool md_system_state_copy(md_system_state_t* dst, const md_system_state_t* src);
+
+// The coordinates and the cell between the frames in[1] and in[2] into out, which has the coordinates of as many atoms:
+// the sum of up to four frames in a row by their weights, which sum to one (md_geom_cubic_spline_weights,
+// md_geom_cubic_bspline_weights; {0, 1 - t, t, 0} is the line between the two, and {0, 1, 0, 0} a copy of in[1]). One whose
+// weight is 0 may be NULL. An atom goes the short way across the periodic boundary, from each frame to the next. Where the
+// frames are not periodic along the same axes the cell is that of the one which weighs most.
+//
+// frame and attributes of out are left to the caller, which knows the time the weights are of.
+// Uses ex for the atoms (NULL: this thread). False, with out as it was, if a frame has not the atoms of out.
+bool md_system_state_interpolate(md_system_state_t* out, const md_system_state_t* const in[4], const float w[4], const struct md_executor_t* ex);
 
 #ifdef __cplusplus
 }
