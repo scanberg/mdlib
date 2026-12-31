@@ -118,6 +118,6 @@ void main() {
 
     uint corner = uint(gl_VertexID) & 3u;
     vec2 at = ((corner & 1u) != 0u ? sg.y : sg.x) * g + ((corner & 2u) != 0u ? st.y : st.x) * gp;
-    vf_view_pos = unproject(at, min(box_hi.z, -u_near));
+    vf_view_pos = unproject(at, quad_depth(box_hi.z));
     emit_corner(vf_view_pos);
 }

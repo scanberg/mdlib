@@ -129,7 +129,7 @@ calls this instead.
 Kernels from Python, without GL: an orbital of 5-helicene (596 AOs) in 4 to 7 ms and its density (73 functions) in 46 to 49 ms,
 readback included. One CPU thread takes 3.7 s and 11.4 s. The first time ever on a machine, the density kernels compile for 5 s.
 
-Not tried: Firefox, Safari, phones, Colab, VS Code, GitHub, Linux, macOS, a machine without a display, copies (assemblies),
+Not tried: Firefox, Safari, phones, Colab, VS Code, GitHub, pages on Linux, macOS, copies (assemblies),
 an orthographic view. Why space fill is further from the desktop than the rest (2% of its pixels differ visibly) is not known.
 
 ## One set of shaders for GL 4.1 and WebGL2
@@ -339,7 +339,7 @@ It stays in viamd: the handles that planes are moved with, plots (`density_map.c
 | The player | New, JavaScript (160 lines in the spike). Of `md_gl.c` it needs the frame uniforms, the draws, and in time the levels of detail |
 | Orbitals from arrays | `md_qm_publish_basis` and `_atoms` take a basis and atoms. VeloxChem orders its functions differently: `md_vlx.c` has the table for it, for files only |
 | Where the basis sets are | `md_vlx.c` looks beside the executable, which is then `python.exe` |
-| An offscreen GL context, for images | WGL is in pymdlib (`pymd_gl.c`); EGL and CGL to do |
+| An offscreen GL context, for images | WGL and EGL are in pymdlib (`pymd_gl.c`); CGL to do |
 | A fixed CPU baseline | `FindAVX.cmake` probes the build machine: a wheel could crash on an older CPU |
 | Generated shaders | Written to `gen/` in the source tree: two builds from one checkout collide |
 | Tests that draw | `test_gl_*.c` make batches without a context. The comparisons made for the shaders, surfaces and volumes are not in the repository |
@@ -485,7 +485,7 @@ error. HDF5 linked statically. The basis sets as package data.
 **5. Live.** The player as an anywidget, if that is installed: steps that the page does not hold are asked of Python, and picks go back.
 *Done when* any orbital of the list can be picked, and an isovalue slider follows the mouse with the kernels running in Python.
 
-**6. Images, and more to see.** The offscreen contexts (WGL, EGL, CGL) and `png()`, which is *done* on Windows, with rays where the view is to have them, and
+**6. Images, and more to see.** The offscreen contexts (WGL, EGL, CGL) and `png()`, which is *done* on Windows and Linux, with rays where the view is to have them, and
 within 0.3 of 255 of the page in the mean. Surfaces colored by the ESP, ELF and LOL. Volumes in the
 page: their shaders compile as GLSL ES 300, but have not been run there.
 
@@ -500,7 +500,8 @@ page: their shaders compile as GLSL ES 300, but have not been run there.
 - **Readers without a GPU** get 4 frames a second. Fewer samples while turning, all of them at rest.
 - **Size of the notebook.** Each view carries its shaders (40 to 90 kB) and its surfaces (up to 0.8 MB each): five orbitals kept as steps
   are 4 MB. Coarser cells first.
-- **Servers without a display.** Now a matter of compute and `png()` only. Vulkan without a GPU (lavapipe) is untested.
+- **Servers without a display.** Now a matter of compute and `png()` only. Images are drawn there by Mesa, on the processor if there is
+  no GPU. The kernels run there too, by Vulkan on the processor (lavapipe): an orbital and densities came out as exact as on a GPU.
 - **Two copies of the draw code**, C and JavaScript. The shaders are shared, and the comparison in CI holds the rest together.
 - **Kernel compile times** of seconds, the first time on each machine. Say so while it happens; consider a pipeline cache.
 - **Licenses.** mdlib is MIT, but `ext/hy36` and the basis sets carry no license file here. Settle that before stage 4.

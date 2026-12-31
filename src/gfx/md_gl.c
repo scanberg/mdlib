@@ -1403,7 +1403,9 @@ static bool has_extension(const char* name) {
 bool md_gl_initialize(void) {
     if (ctx.vao) return true;
 
-    if (gl3wInit() != GL3W_OK || !gl3wIsSupported(4, 1)) {
+    // It fails too where libOpenGL is not installed and EGL alone gives the functions, which whoever made the context has loaded then (gl3wInit2)
+    gl3wInit();
+    if (!gl3wIsSupported(4, 1)) {
         MD_LOG_ERROR("MD GL needs OpenGL 4.1");
         return false;
     }

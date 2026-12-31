@@ -350,7 +350,7 @@ void main() {
         return;
     }
     // The quad is in front of the part of the capsule which is behind the near plane: the part in front is clipped
-    float z_quad = min(z_front, -u_near);
+    float z_quad = quad_depth(z_front);
 
     float margin = MARGIN;
 

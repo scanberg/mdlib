@@ -78,7 +78,7 @@
 
 // Where the surface is in this pixel. Of triangles this is given, and of spheres it is found by sphere_hit()
 #if defined(SURFACE_SPHERES)
-flat in vec4  vf_sphere;            // surface_spheres.vert
+INVARIANT_IN flat in vec4 vf_sphere;    // surface_spheres.vert
 flat in vec4  vf_color;
 flat in uint  vf_pick;
 flat in int   vf_layer;

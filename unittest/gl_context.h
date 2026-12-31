@@ -60,6 +60,53 @@ static bool gl_context_init(gl_context_t* gl) {
     return false;
 }
 
+#elif defined(__linux__)
+
+// EGL without a surface, which needs no display. Without its headers, which are seldom there
+#include <dlfcn.h>
+
+typedef struct gl_context_t {
+    void*    lib;
+    void*    display;
+    void*    context;
+    unsigned (*make_current)(void*, void*, void*, void*);
+    unsigned (*destroy)(void*, void*);
+} gl_context_t;
+
+static void gl_context_free(gl_context_t* gl) {
+    if (gl->context) {
+        gl->make_current(gl->display, NULL, NULL, NULL);
+        gl->destroy(gl->display, gl->context);
+    }
+    if (gl->lib) dlclose(gl->lib);
+    *gl = (gl_context_t){0};
+}
+
+static bool gl_context_init(gl_context_t* gl) {
+    void*    (*address)(const char*);
+    void*    (*display)(unsigned, void*, const int*);
+    unsigned (*initialize)(void*, int*, int*);
+    unsigned (*bind)(unsigned);
+    void*    (*create)(void*, void*, void*, const int*);
+    *gl = (gl_context_t){.lib = dlopen("libEGL.so.1", RTLD_LAZY | RTLD_LOCAL)};
+    if (!gl->lib) return false;
+    *(void**)&address          = dlsym(gl->lib, "eglGetProcAddress");
+    *(void**)&initialize       = dlsym(gl->lib, "eglInitialize");
+    *(void**)&bind             = dlsym(gl->lib, "eglBindAPI");
+    *(void**)&create           = dlsym(gl->lib, "eglCreateContext");
+    *(void**)&gl->make_current = dlsym(gl->lib, "eglMakeCurrent");
+    *(void**)&gl->destroy      = dlsym(gl->lib, "eglDestroyContext");
+    *(void**)&display          = address ? address("eglGetPlatformDisplayEXT") : NULL;
+    gl->display = display ? display(0x31DD, NULL, NULL) : NULL;             // EGL_PLATFORM_SURFACELESS_MESA
+    if (gl->display && initialize(gl->display, NULL, NULL) && bind(0x30A2)) {
+        const int attributes[] = {0x3098, 4, 0x30FB, 1, 0x30FD, 1, 0x3038}; // Major and minor version, the core profile
+        gl->context = create(gl->display, NULL, NULL, attributes);
+        if (gl->context && gl->make_current(gl->display, NULL, NULL, gl->context) && md_gl_initialize()) return true;
+    }
+    gl_context_free(gl);
+    return false;
+}
+
 #else
 
 typedef struct gl_context_t { int none; } gl_context_t;

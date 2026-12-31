@@ -145,6 +145,6 @@ void main() {
 
     uint corner = uint(gl_VertexID) & 3u;
     vec2 at = vec2((corner & 1u) != 0u ? hi.x : lo.x, (corner & 2u) != 0u ? hi.y : lo.y);
-    vf_view_pos = unproject(at, min(box_hi.z, -u_near));
+    vf_view_pos = unproject(at, quad_depth(box_hi.z));
     emit_corner(vf_view_pos);
 }

@@ -105,6 +105,13 @@ void cull() {
 // centers are just inside of it.
 #define MARGIN (u_pixel * (1.0 / 32.0))
 
+// The depth of a quad that rays start from, of what has its nearest point at z: a little in front of that, as it would be touched there, and
+// rounding would have the hit behind the start of the ray. Something flat to the view, a bond, would have holes along its axis. And not in
+// front of the near plane
+float quad_depth(float z) {
+    return min(z + 1.0e-5 * abs(z), -u_near);
+}
+
 // A corner of such a quad. The quad is in front of what is raycast within it, so the depth the fragment shader writes only
 // decreases (layout (depth_less)); it is kept behind the near plane, its depth does not change its image.
 void emit_corner(vec3 view_pos) {

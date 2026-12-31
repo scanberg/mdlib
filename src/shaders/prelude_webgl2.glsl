@@ -16,6 +16,8 @@ precision highp sampler3D;
 #define IBUFFER     isampler2D
 #define FETCH(b, i) texelFetch(b, buffer_at(i), 0)
 
+#define INVARIANT_IN
+
 ivec2 buffer_at(int i) {
     return ivec2(i & 2047, i >> 11);
 }
