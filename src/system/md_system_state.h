@@ -2,6 +2,7 @@
 
 #include <stdint.h>
 #include <stdbool.h>
+#include <core/md_bitset.h>
 #include <core/md_unitcell.h>
 #include <md_attributes.h>
 #include <core/md_vec.h>
@@ -156,6 +157,10 @@ void md_system_state_free(md_system_state_t* state);
 
 // Copy src into dst, reallocating dst as needed. dst->alloc must be set.
 bool md_system_state_copy(md_system_state_t* dst, const md_system_state_t* src);
+
+// The same of some of the atoms, in their order: the state of what md_system_copy_atoms makes of them, of any frame. The cell
+// and the frame are those of src. False when the set has an atom which src has no coordinates of.
+bool md_system_state_copy_atoms(md_system_state_t* dst, const md_system_state_t* src, md_bitset_t atoms);
 
 // The coordinates and the cell between the frames in[1] and in[2] into out, which has the coordinates of as many atoms:
 // the sum of up to four frames in a row by their weights, which sum to one (md_geom_cubic_spline_weights,

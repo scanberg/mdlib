@@ -13,7 +13,8 @@
 //
 // A new array of the system goes in one of the lists, or it is neither copied (md_system_copy) nor published from a
 // system inferred in the background (md_system_infer_publish). The unit test system_invariants.infer_write_set
-// fails when inference writes an array of CORE.
+// fails when inference writes an array of CORE. One of CORE is also taken in part (md_system_copy_atoms), which knows
+// what each array is of: system_invariants.copy_atoms compares them all.
 
 #define MD_SYSTEM_CORE_ARRAYS(X) \
     X(atom.type_idx) X(atom.qm) X(atom.bonds_complete) \

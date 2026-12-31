@@ -503,6 +503,198 @@ UTEST(system_invariants, derived_arena) {
     check_derived_arena(utest_result, load_molden, MD_STR_LIT(MD_UNITTEST_DATA_DIR "/molden/h2o_ccpvdz.molden"));
 }
 
+// ### SOME OF THE ATOMS ###
+// md_system_copy_atoms: all of the atoms are the whole system, and some of them have what they have in the whole.
+
+static int compare_bond(const void* a, const void* b) {
+    return memcmp(a, b, 3 * sizeof(uint32_t));
+}
+
+// The bonds between two of the atoms, by their numbers in the set, and what they are, in an order that is their own
+static size_t bonds_of_atoms(uint32_t (*out)[3], const md_system_t* sys, md_bitset_t atoms, md_allocator_i* alloc) {
+    uint32_t* number = md_alloc(alloc, (sys->atom.count + 1) * sizeof(uint32_t));
+    uint32_t n = 0;
+    for (size_t i = 0; i < sys->atom.count; ++i) number[i] = md_bitset_test(atoms, (uint32_t)i) ? n++ : UINT32_MAX;
+    size_t count = 0;
+    for (size_t i = 0; i < sys->bond.count + sys->bond.interaction_count; ++i) {
+        const md_atom_pair_t p = md_bond_pair(&sys->bond, (md_bond_idx_t)i);
+        const uint32_t a = number[p.idx[0]], b = number[p.idx[1]];
+        if (a == UINT32_MAX || b == UINT32_MAX) continue;
+        out[count][0] = MD_MIN(a, b);
+        out[count][1] = MD_MAX(a, b);
+        out[count][2] = (uint32_t)md_bond_origin(md_bond_flags(&sys->bond, (md_bond_idx_t)i));
+        count += 1;
+    }
+    qsort(out, count, sizeof(*out), compare_bond);
+    return count;
+}
+
+static void check_part(int* utest_result, const char* what, const md_system_t* sys, const md_system_state_t* state, md_bitset_t atoms) {
+    md_allocator_i* arena = md_vm_arena_create(MD_GIGABYTES(4));
+    md_system_t part = { .alloc = arena };
+    md_system_state_t at = { .alloc = arena };
+    ASSERT_TRUE(md_system_copy_atoms(&part, sys, atoms));
+    ASSERT_TRUE(md_system_state_copy_atoms(&at, state, atoms));
+    const size_t count = md_bitset_count(atoms);
+    EXPECT_EQ(count, part.atom.count);
+    EXPECT_EQ(count, at.num_atoms);
+    EXPECT_NE(sys->topology_version, part.topology_version);
+    expect_valid_system(utest_result, __FILE__, __LINE__, &part);
+    ASSERT_TRUE(md_system_infer(&part, &at, NULL));
+    expect_valid_system(utest_result, __FILE__, __LINE__, &part);
+
+    // Each atom: what it is, where, in which residue of which chain
+    size_t n = 0, wrong = 0;
+    for (md_bitset_iter_t it = md_bitset_iter(atoms); md_bitset_iter_next(&it); ++n) {
+        const size_t i = it.idx;
+        wrong += part.atom.type_idx[n] != sys->atom.type_idx[i] || memcmp(&at.xyz[n], &state->xyz[i], sizeof(md_float3_t)) != 0;
+        wrong += sys->atom.qm != NULL && part.atom.qm[n] != sys->atom.qm[i];
+        if (sys->residue.count) {
+            const md_residue_idx_t r = md_system_residue_find_by_atom_idx(sys, i), q = md_system_residue_find_by_atom_idx(&part, n);
+            wrong += !md_str_eq(md_system_residue_name(sys, r), md_system_residue_name(&part, q)) || md_system_residue_seq_id(sys, r) != md_system_residue_seq_id(&part, q);
+            wrong += md_system_residue_kind(sys, r) != md_system_residue_kind(&part, q) && md_system_residue_atom_count(sys, r) == md_system_residue_atom_count(&part, q);
+        }
+        if (sys->instance.count) {
+            const md_instance_idx_t r = md_system_instance_find_by_atom_idx(sys, i), q = md_system_instance_find_by_atom_idx(&part, n);
+            wrong += !md_str_eq(md_system_instance_auth_id(sys, r), md_system_instance_auth_id(&part, q)) || !md_str_eq(md_system_instance_id(sys, r), md_system_instance_id(&part, q));
+            wrong += md_system_instance_part_type_idx(sys, r) != md_system_instance_part_type_idx(&part, q) || md_system_instance_molecule_type_idx(sys, r) != md_system_instance_molecule_type_idx(&part, q);
+        }
+    }
+    EXPECT_EQ((size_t)0, wrong);
+    if (wrong) printf("%s: %zu of %zu atoms are not what they are in the whole\n", what, wrong, count);
+
+    // The bonds of the whole between two of them, and no others
+    const size_t most = sys->bond.count + sys->bond.interaction_count + part.bond.count + part.bond.interaction_count + 1;
+    uint32_t (*a)[3] = md_alloc(arena, most * sizeof(*a)), (*b)[3] = md_alloc(arena, most * sizeof(*b));
+    const size_t na = bonds_of_atoms(a, sys, atoms, arena), nb = bonds_of_atoms(b, &part, md_bitset_range(0, (uint32_t)count), arena);
+    EXPECT_EQ(na, nb);
+    if (na == nb) EXPECT_EQ(0, memcmp(a, b, na * sizeof(*a)));
+    else printf("%s: %zu bonds, and %zu in the whole\n", what, nb, na);
+
+    // The groups, by their names and roles
+    size_t g = 0;
+    for (size_t i = 0; i < sys->group.count; ++i) {
+        const md_bitset_t of = md_bitset_and(sys->group.atoms[i], atoms, arena);
+        if (md_bitset_empty(of)) continue;
+        if (g == part.group.count) { EXPECT_TRUE(false); break; }
+        EXPECT_TRUE(md_str_eq(sys->group.name[i], part.group.name[g]));
+        EXPECT_EQ(sys->group.roles[i], part.group.roles[g]);
+        EXPECT_EQ(md_bitset_count(of), md_bitset_count(part.group.atoms[g]));
+        size_t k = 0;
+        wrong = 0;
+        for (md_bitset_iter_t it = md_bitset_iter(atoms); md_bitset_iter_next(&it); ++k) wrong += md_bitset_test(of, it.idx) != md_bitset_test(part.group.atoms[g], (uint32_t)k);
+        EXPECT_EQ((size_t)0, wrong);
+        g += 1;
+    }
+    EXPECT_EQ(g, part.group.count);
+    for (int r = 0; r < MD_GROUP_ROLE_COUNT; ++r) {
+        size_t k = 0;
+        const uint32_t* order = md_system_group_role_order(&part.group, (md_group_role_t)r, &k);
+        for (size_t i = 0; i < k; ++i) EXPECT_TRUE(order[i] < part.group.count && (part.group.roles[order[i]] >> r & 1));
+        size_t with = 0;
+        for (size_t i = 0; i < part.group.count; ++i) with += part.group.roles[i] >> r & 1;
+        EXPECT_EQ(with, k);
+    }
+
+    // The columns of the atoms
+    size_t columns = 0;
+    for (md_attribute_iter_t it = md_attributes_iter(&sys->attributes, MD_STR_LIT("atom")); md_attributes_next(&it);) {
+        const md_attribute_t* c = md_attributes_find(&part.attributes, it.attr->path);
+        ASSERT_TRUE(c != NULL);
+        EXPECT_EQ((uint32_t)count, c->format.shape[0]);
+        const size_t size = md_attribute_byte_size(&c->format) / count;
+        size_t k = 0;
+        wrong = 0;
+        for (md_bitset_iter_t i = md_bitset_iter(atoms); md_bitset_iter_next(&i); ++k) wrong += memcmp((const char*)c->data + k * size, (const char*)it.attr->data + i.idx * size, size) != 0;
+        EXPECT_EQ((size_t)0, wrong);
+        columns += 1;
+    }
+    EXPECT_EQ(columns, md_attributes_count(&part.attributes));
+
+    // Every instance of an assembly is there, and of each of its groups as many as are left
+    for (size_t i = 0; i < part.assembly.count; ++i) EXPECT_LT(part.assembly.group_offset[i], part.assembly.group_offset[i + 1]);
+    for (size_t i = 0; i < part.assembly.group_count; ++i) {
+        EXPECT_LT(part.assembly.group_inst_offset[i], part.assembly.group_inst_offset[i + 1]);
+        for (uint32_t k = part.assembly.group_inst_offset[i]; k < part.assembly.group_inst_offset[i + 1]; ++k) EXPECT_TRUE(part.assembly.inst[k] >= 0 && (size_t)part.assembly.inst[k] < part.instance.count);
+    }
+    md_vm_arena_destroy(arena);
+}
+
+static void check_copy_atoms(int* utest_result, sys_load_fn load, md_str_t path) {
+    const char* what = (const char*)path.ptr;
+    md_allocator_i* arena = md_vm_arena_create(MD_GIGABYTES(4));
+    md_system_t sys = { .alloc = arena };
+    md_system_state_t state = { .alloc = arena };
+    ASSERT_TRUE(load(&sys, &state, path));
+    const uint32_t N = (uint32_t)sys.atom.count;
+
+    // All of them: every array of the core as md_system_copy has it. One which is new and taken in no way is found here
+    md_system_t whole = { .alloc = arena }, copy = { .alloc = arena };
+    ASSERT_TRUE(md_system_copy_atoms(&whole, &sys, md_bitset_range(0, N + 100)));
+    ASSERT_TRUE(md_system_copy(&copy, &sys));
+    // Some loaders leave room behind the types of the atoms, which no one reads
+#define PADDED(f) ((const void*)copy.f == (const void*)copy.atom.type_idx && md_array_size(whole.f) == N && md_array_size(copy.f) == MD_ALIGN_TO(N, 16))
+#define SAME(f) if ((md_array_size(whole.f) != md_array_size(copy.f) && !PADDED(f)) || (md_array_size(whole.f) && memcmp(whole.f, copy.f, md_array_size(whole.f) * sizeof(*copy.f)) != 0)) { \
+        printf("%s: " #f " is not what it was, %zu and %zu\n", what, md_array_size(whole.f), md_array_size(copy.f)); EXPECT_TRUE(false); }
+#define SAME_STRINGS(f) EXPECT_EQ(md_array_size(copy.f), md_array_size(whole.f)); \
+        for (size_t i = 0; i < md_array_size(copy.f); ++i) EXPECT_TRUE(md_str_eq(copy.f[i], whole.f[i]));
+    MD_SYSTEM_CORE_ARRAYS(SAME)
+    MD_SYSTEM_CORE_STRINGS(SAME_STRINGS)
+#undef SAME
+#undef SAME_STRINGS
+#undef PADDED
+    EXPECT_EQ(copy.group.count, whole.group.count);
+    EXPECT_EQ(copy.assembly.count, whole.assembly.count);
+    EXPECT_EQ(copy.assembly.group_count, whole.assembly.group_count);
+    EXPECT_EQ(copy.assembly.oper_count, whole.assembly.oper_count);
+    EXPECT_TRUE(md_str_eq(copy.description, whole.description));
+
+    // None, and too many of a state
+    md_system_t none = { .alloc = arena };
+    md_system_state_t at = { .alloc = arena };
+    EXPECT_TRUE(md_system_copy_atoms(&none, &sys, md_bitset_empty_set()));
+    EXPECT_EQ((size_t)0, none.atom.count);
+    EXPECT_EQ((size_t)0, none.residue.count);
+    EXPECT_EQ((size_t)0, none.instance.count);
+    EXPECT_FALSE(md_system_state_copy_atoms(&at, &state, md_bitset_range(0, N + 1)));
+
+    ASSERT_TRUE(md_system_infer(&sys, &state, NULL));
+    // A bond added by hand and one removed are edits of the part as well
+    if (N > 2 && md_system_bond_insert(&sys, 0, (md_atom_idx_t)N - 1, MD_BOND_FLAG_NONE)) ASSERT_TRUE(md_system_infer(&sys, &state, NULL));
+    if (sys.bond.count > 1) {
+        const md_atom_pair_t p = md_bond_pair(&sys.bond, 0);
+        if (md_system_bond_remove(&sys, p.idx[0], p.idx[1], md_bond_flags(&sys.bond, 0))) ASSERT_TRUE(md_system_infer(&sys, &state, NULL));
+    }
+
+    check_part(utest_result, what, &sys, &state, md_bitset_range(0, N));
+    check_part(utest_result, what, &sys, &state, md_bitset_range(N / 3, N / 3 + N / 2 + 1));       // Through the middle of residues
+    md_bitmask_t some = md_bitmask_create(0, N, arena), solute = md_bitmask_create(0, N, arena);
+    for (uint32_t i = 0; i < N; ++i) if (i % 7 < 4 && i % 1000 > 100) md_bitmask_set_bit(&some, i);
+    for (size_t r = 0; r < sys.residue.count; ++r) {
+        if (md_system_residue_kind(&sys, r) == MD_RESIDUE_KIND_WATER) continue;
+        const md_urange_t range = md_system_residue_atom_range(&sys, r);
+        md_bitmask_set_range(&solute, range.beg, range.end);
+    }
+    if (N > 200) check_part(utest_result, what, &sys, &state, md_bitmask_view(&some));
+    if (sys.residue.count) check_part(utest_result, what, &sys, &state, md_bitmask_view(&solute));
+
+    md_vm_arena_destroy(arena);
+}
+
+UTEST(system_invariants, copy_atoms) {
+    check_copy_atoms(utest_result, load_pdb, MD_STR_LIT(MD_UNITTEST_DATA_DIR "/1k4r.pdb"));
+    check_copy_atoms(utest_result, load_pdb, MD_STR_LIT(MD_UNITTEST_DATA_DIR "/1a64.pdb"));
+    check_copy_atoms(utest_result, load_mmcif, MD_STR_LIT(MD_UNITTEST_DATA_DIR "/2or2.cif"));
+    check_copy_atoms(utest_result, load_mmcif, MD_STR_LIT(MD_UNITTEST_DATA_DIR "/8g7u.cif"));
+    check_copy_atoms(utest_result, load_gro, MD_STR_LIT(MD_UNITTEST_DATA_DIR "/nucl-dna.gro"));
+    check_copy_atoms(utest_result, load_gro, MD_STR_LIT(MD_UNITTEST_DATA_DIR "/martini/martini3_membrane.gro"));
+    check_copy_atoms(utest_result, load_lammps, MD_STR_LIT(MD_UNITTEST_DATA_DIR "/Water_Ethane_Cubic_Init.data"));
+    check_copy_atoms(utest_result, load_tpr, MD_STR_LIT(MD_UNITTEST_DATA_DIR "/tpr/peptide_tip3p.tpr"));
+    check_copy_atoms(utest_result, load_tpr, MD_STR_LIT(MD_UNITTEST_DATA_DIR "/martini/martini3_membrane.tpr"));
+    check_copy_atoms(utest_result, load_xyz, MD_STR_LIT(MD_UNITTEST_DATA_DIR "/extended.xyz"));
+    check_copy_atoms(utest_result, load_molden, MD_STR_LIT(MD_UNITTEST_DATA_DIR "/molden/h2o_ccpvdz.molden"));
+}
+
 // ### THE DERIVED FROM THE CORE ALONE ###
 //
 // Everything inference writes (MD_SYSTEM_DERIVED_*) follows from the core: what the data gives (md_system_fields.h) and

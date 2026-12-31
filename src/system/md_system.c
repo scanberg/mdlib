@@ -756,6 +756,22 @@ bool md_system_state_copy(md_system_state_t* dst, const md_system_state_t* src) 
     return true;
 }
 
+bool md_system_state_copy_atoms(md_system_state_t* dst, const md_system_state_t* src, md_bitset_t atoms) {
+    MD_ASSERT(dst);
+    MD_ASSERT(src);
+    MD_ASSERT(dst != src);
+    if (md_bitset_last_end(atoms) > (src->xyz ? src->num_atoms : 0)) {
+        MD_LOG_ERROR("The state has coordinates of %zu atoms, and atom %u was asked for", src->num_atoms, md_bitset_last_end(atoms) - 1);
+        return false;
+    }
+    if (!md_system_state_init(dst, md_bitset_count(atoms))) return false;
+    size_t n = 0;
+    for (md_bitset_iter_t it = md_bitset_iter(atoms); md_bitset_iter_next(&it);) dst->xyz[n++] = src->xyz[it.idx];
+    dst->unitcell = src->unitcell;
+    dst->frame    = src->frame;
+    return true;
+}
+
 // The weighted sum of the cells of the frames
 static md_unitcell_t unitcell_interpolate(const md_system_state_t* const in[4], const float w[4]) {
     const md_unitcell_t* most = NULL;
@@ -930,6 +946,220 @@ bool md_system_copy(md_system_t* dst, const md_system_t* src) {
         dst->reference.alloc = dalloc;
         md_system_state_copy(&dst->reference, &src->reference);
     }
+    return true;
+}
+
+// ### SOME OF THE ATOMS ###
+//
+// before[i] is how many of the atoms before atom i are taken, [atoms + 1]: so the atoms [beg, end) are [before[beg], before[end])
+// in the part, and atom i is taken when before[i + 1] is more. The same of the residues and the instances which have some of them.
+
+static void bond_copy_atoms(md_bond_list_t* dst, md_atom_pair_t p, md_bond_flags_t flags, const uint32_t* before, size_t atom_count, md_allocator_i* alloc) {
+    if (p.idx[0] < 0 || p.idx[1] < 0 || (size_t)p.idx[0] >= atom_count || (size_t)p.idx[1] >= atom_count) return;
+    if (before[p.idx[0] + 1] == before[p.idx[0]] || before[p.idx[1] + 1] == before[p.idx[1]]) return;
+    md_bond_list_push(dst, (md_atom_idx_t)before[p.idx[0]], (md_atom_idx_t)before[p.idx[1]], flags, alloc);
+}
+
+static void bonds_copy_atoms(md_bond_list_t* dst, const md_bond_list_t* src, const uint32_t* before, size_t atom_count, md_allocator_i* alloc) {
+    for (size_t i = 0; i < md_bond_list_count(src); ++i) bond_copy_atoms(dst, src->pairs[i], src->flags[i], before, atom_count, alloc);
+}
+
+// The instances left of each group, and what has none of them left out: the group, and an assembly without groups. The operators
+// are all kept, by their indices
+static void assemblies_copy_instances(md_assembly_data_t* dst, const md_assembly_data_t* src, const uint32_t* before, size_t inst_count, md_allocator_i* alloc) {
+    if (src->count == 0) return;
+    md_array_push(dst->group_offset, 0, alloc);
+    md_array_push(dst->group_inst_offset, 0, alloc);
+    md_array_push(dst->group_oper_offset, 0, alloc);
+    for (size_t a = 0; a < src->count; ++a) {
+        for (uint32_t g = src->group_offset[a]; g < src->group_offset[a + 1]; ++g) {
+            const size_t first = md_array_size(dst->inst);
+            for (uint32_t i = src->group_inst_offset[g]; i < src->group_inst_offset[g + 1]; ++i) {
+                const md_instance_idx_t k = src->inst[i];
+                if (k < 0 || (size_t)k >= inst_count || before[k + 1] == before[k]) continue;
+                md_array_push(dst->inst, (md_instance_idx_t)before[k], alloc);
+            }
+            if (md_array_size(dst->inst) == first) continue;
+            const uint32_t oper_beg = src->group_oper_offset[g], oper_end = src->group_oper_offset[g + 1];
+            if (oper_end > oper_beg) md_array_push_array(dst->oper, src->oper + oper_beg, oper_end - oper_beg, alloc);
+            md_array_push(dst->group_inst_offset, (uint32_t)md_array_size(dst->inst), alloc);
+            md_array_push(dst->group_oper_offset, (uint32_t)md_array_size(dst->oper), alloc);
+            dst->group_count += 1;
+        }
+        if (dst->group_count == dst->group_offset[dst->count]) continue;
+        md_array_push(dst->id, src->id[a], alloc);
+        md_array_push(dst->group_offset, (uint32_t)dst->group_count, alloc);
+        dst->count += 1;
+    }
+    if (dst->count == 0) {
+        md_array_free(dst->group_offset, alloc);
+        md_array_free(dst->group_inst_offset, alloc);
+        md_array_free(dst->group_oper_offset, alloc);
+        *dst = (md_assembly_data_t){0};
+        return;
+    }
+    dst->oper_count = src->oper_count;
+    COPY_ARRAY(dst->oper_id, src->oper_id, alloc);
+    COPY_ARRAY(dst->oper_transform, src->oper_transform, alloc);
+}
+
+static void groups_copy_atoms(md_system_t* dst, const md_group_data_t* src, const uint32_t* before, size_t atom_count, md_temp_scope_t temp) {
+    if (src->count == 0) return;
+    md_group_data_t* g = &dst->group;
+    md_allocator_i*  a = dst->alloc;
+    uint32_t* number = md_temp_alloc_array(temp, uint32_t, src->count);     // Of each group in the part, or UINT32_MAX
+    uint32_t* index  = md_temp_alloc_array(temp, uint32_t, dst->atom.count);
+    for (size_t i = 0; i < src->count; ++i) {
+        size_t n = 0;
+        for (md_bitset_iter_t it = md_bitset_iter_range(src->atoms[i], 0, (uint32_t)atom_count); md_bitset_iter_next(&it);) {
+            if (before[it.idx + 1] > before[it.idx]) index[n++] = before[it.idx];
+        }
+        number[i] = UINT32_MAX;
+        if (n == 0) continue;
+        number[i] = (uint32_t)g->count++;
+        md_array_push(g->name, md_str_empty(src->name[i]) ? (md_str_t){0} : md_alloc_str(a, src->name[i]), a);
+        md_array_push(g->atoms, md_bitset_from_indices(index, n, a), a);
+        md_array_push(g->roles, src->roles[i], a);
+        md_array_push(g->origin, src->origin[i], a);
+    }
+    for (int r = 0; r < MD_GROUP_ROLE_COUNT; ++r) {
+        g->role_order.offset[r] = (uint32_t)md_array_size(g->role_order.group);
+        for (uint32_t i = src->role_order.offset[r]; i < src->role_order.offset[r + 1]; ++i) {
+            const uint32_t k = number[src->role_order.group[i]];
+            if (k != UINT32_MAX) md_array_push(g->role_order.group, k, a);
+        }
+    }
+    g->role_order.offset[MD_GROUP_ROLE_COUNT] = (uint32_t)md_array_size(g->role_order.group);
+    g->version = next_version();
+}
+
+static void columns_copy_atoms(md_attributes_t* dst, const md_attributes_t* src, md_bitset_t atoms, size_t atom_count, md_temp_scope_t temp) {
+    const size_t count = md_bitset_count(atoms);
+    for (md_attribute_iter_t it = md_attributes_iter(src, MD_STR_LIT("atom")); md_attributes_next(&it);) {
+        const md_attribute_t* attr = it.attr;
+        if (!attr->data || attr->format.type == MD_ATTRIBUTE_TYPE_STR || attr->format.rank == 0 || attr->format.shape[0] != atom_count || (attr->flags & MD_ATTRIBUTE_FLAG_TEMPORAL)) continue;
+        const size_t size = md_attribute_byte_size(&attr->format) / atom_count;     // Of what one atom has
+        uint8_t* data = md_temp_alloc_array(temp, uint8_t, size * count);
+        size_t n = 0;
+        for (md_bitset_iter_t i = md_bitset_iter(atoms); md_bitset_iter_next(&i);) md_memcpy(data + size * n++, (const uint8_t*)attr->data + size * i.idx, size);
+        md_attribute_desc_t desc = {
+            .path        = attr->path,
+            .format      = attr->format,
+            .flags       = attr->flags,
+            .unit        = attr->unit,
+            .label       = attr->label,
+            .description = attr->description,
+            .data        = data,
+            .byte_size   = size * count,
+        };
+        desc.format.shape[0] = (uint32_t)count;
+        md_attributes_create(dst, &desc);
+    }
+}
+
+bool md_system_copy_atoms(md_system_t* dst, const md_system_t* src, md_bitset_t atoms) {
+    MD_ASSERT(dst);
+    MD_ASSERT(src);
+    MD_ASSERT(dst != src);
+    if (!dst->alloc) {
+        MD_LOG_ERROR("System allocator not set");
+        return false;
+    }
+    md_allocator_i* alloc = dst->alloc;
+    md_system_reset(dst);
+
+    md_temp_scope_t temp = md_temp_begin_avoid(alloc);
+    atoms = group_atoms_clip(src, atoms, temp);
+    const size_t atom_count = src->atom.count, res_count = src->residue.count, inst_count = src->instance.count;
+    uint32_t* atom_before = md_temp_alloc_array(temp, uint32_t, atom_count + 1);
+    uint32_t* res_before  = md_temp_alloc_array(temp, uint32_t, res_count + 1);
+    uint32_t* inst_before = md_temp_alloc_array(temp, uint32_t, inst_count + 1);
+
+    // What src has of its element i
+#define PUSH_OF(f, i) do { if (src->f) md_array_push(dst->f, src->f[i], alloc); } while (0)
+
+    // ATOMS
+    uint32_t n = 0;
+    for (size_t i = 0; i < atom_count; ++i) {
+        atom_before[i] = n;
+        if (!md_bitset_test(atoms, (uint32_t)i)) continue;
+        n += 1;
+        PUSH_OF(atom.type_idx, i);
+        PUSH_OF(atom.qm, i);
+        PUSH_OF(atom.bonds_complete, i);
+    }
+    atom_before[atom_count] = n;
+    dst->atom.count = n;
+
+    // RESIDUES
+    n = 0;
+    for (size_t i = 0; i < res_count; ++i) {
+        res_before[i] = n;
+        const uint32_t beg = atom_before[src->residue.atom_offset[i]], end = atom_before[src->residue.atom_offset[i + 1]];
+        if (beg == end) continue;
+        n += 1;
+        PUSH_OF(residue.name, i);
+        PUSH_OF(residue.seq_id, i);
+        PUSH_OF(residue.typed_kind, i);
+        md_array_push(dst->residue.atom_offset, beg, alloc);
+    }
+    res_before[res_count] = n;
+    dst->residue.count = n;
+    if (n) md_array_push(dst->residue.atom_offset, (uint32_t)dst->atom.count, alloc);
+
+    // INSTANCES
+    n = 0;
+    for (size_t i = 0; i < inst_count; ++i) {
+        inst_before[i] = n;
+        const uint32_t beg = res_before[src->instance.res_offset[i]], end = res_before[src->instance.res_offset[i + 1]];
+        if (beg == end) continue;
+        n += 1;
+        PUSH_OF(instance.id, i);
+        PUSH_OF(instance.auth_id, i);
+        PUSH_OF(instance.part_type_idx, i);
+        PUSH_OF(instance.mol_type_idx, i);
+        md_array_push(dst->instance.res_offset, beg, alloc);
+    }
+    inst_before[inst_count] = n;
+    dst->instance.count = n;
+    if (n) md_array_push(dst->instance.res_offset, (uint32_t)dst->residue.count, alloc);
+#undef PUSH_OF
+
+    // The types, whole
+    dst->atom.type.count = src->atom.type.count;
+    dst->instance.part_type.count = src->instance.part_type.count;
+    dst->instance.mol_type.count  = src->instance.mol_type.count;
+    COPY_ARRAY(dst->atom.type.name,    src->atom.type.name,    alloc);
+    COPY_ARRAY(dst->atom.type.ff_type, src->atom.type.ff_type, alloc);
+    COPY_ARRAY(dst->atom.type.z,       src->atom.type.z,       alloc);
+    COPY_ARRAY(dst->atom.type.mass,    src->atom.type.mass,    alloc);
+    COPY_ARRAY(dst->atom.type.radius,  src->atom.type.radius,  alloc);
+    COPY_ARRAY(dst->atom.type.color,   src->atom.type.color,   alloc);
+    COPY_ARRAY(dst->atom.type.flags,   src->atom.type.flags,   alloc);
+    COPY_ARRAY(dst->instance.part_type.id,    src->instance.part_type.id,    alloc);
+    COPY_ARRAY(dst->instance.part_type.flags, src->instance.part_type.flags, alloc);
+    COPY_ARRAY(dst->instance.mol_type.flags,  src->instance.mol_type.flags,  alloc);
+    copy_strings(&dst->instance.part_type.description, src->instance.part_type.description, alloc);
+    copy_strings(&dst->instance.mol_type.name,         src->instance.mol_type.name,         alloc);
+
+    // BONDS. What was inferred is written, before all else, to the flags of the atoms
+    bonds_copy_atoms(&dst->given_bond, &src->given_bond, atom_before, atom_count, alloc);
+    bonds_copy_atoms(&dst->bond_edit,  &src->bond_edit,  atom_before, atom_count, alloc);
+    if (src->atom.flags) {
+        for (size_t i = 0; i < src->bond.count + src->bond.interaction_count; ++i) {
+            const md_bond_flags_t flags = md_bond_flags(&src->bond, (md_bond_idx_t)i);
+            if (md_bond_origin(flags) != MD_BOND_ORIGIN_INFERRED) continue;     // It is among those given or the edits
+            bond_copy_atoms(&dst->given_bond, md_bond_pair(&src->bond, (md_bond_idx_t)i), flags, atom_before, atom_count, alloc);
+        }
+        md_system_set_bonds_complete(dst);
+    }
+
+    assemblies_copy_instances(&dst->assembly, &src->assembly, inst_before, inst_count, alloc);
+    groups_copy_atoms(dst, &src->group, atom_before, atom_count, temp);
+    if (dst->atom.count) columns_copy_atoms(&dst->attributes, &src->attributes, atoms, atom_count, temp);
+    dst->description = md_str_empty(src->description) ? (md_str_t){0} : md_alloc_str(alloc, src->description);
+
+    md_temp_end(temp);
     return true;
 }
 

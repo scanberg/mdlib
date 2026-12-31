@@ -702,6 +702,20 @@ void md_system_derived_clear(md_system_t* sys);
 // field (nonbonded): what is computed on a copy (inference, in the background) reads neither. What dst had is freed.
 bool md_system_copy(md_system_t* dst, const md_system_t* src);
 
+// Some of the atoms of src as a system of their own, in dst's allocator, which dst keeps: atom i of it is the i-th of the
+// set, and md_system_state_copy_atoms gives it its coordinates. A protein without its water is a few of many atoms, and a
+// trajectory may have been written of some atoms only.
+//
+// It has what the data gives of them (the CORE, md_system_fields.h): the residues, the instances, the groups and the
+// assemblies which have any of the atoms, with those of them, all of the types, the bonds between two of them, and the
+// columns of the atoms among the attributes (at or below "atom", one for each atom, resident numbers). Not the force
+// field. Its topology is another one, and has a version of its own.
+//
+// Nothing of it is inferred: md_system_infer comes next. Of a system which was inferred the part has its bonds, though,
+// as bonds given and complete (md_atom_data_t::bonds_complete), so that they are those of the whole and not what would be
+// found without the neighbours left out. Atoms past those of src are left out, and what dst had is freed.
+bool md_system_copy_atoms(md_system_t* dst, const md_system_t* src, md_bitset_t atoms);
+
 #ifdef __cplusplus
 }
 #endif
