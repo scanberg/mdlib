@@ -1,9 +1,15 @@
 #include <md_io.h>
 
+#include <core/md_allocator.h>
+#include <core/md_arena_allocator.h>
 #include <core/md_common.h>
+#include <core/md_log.h>
 #include <core/md_path.h>
 
+#include <md_attributes.h>
+#include <md_run.h>
 #include <md_system.h>
+#include <md_system_state.h>
 #include <md_pdb.h>
 #include <md_gro.h>
 #include <md_xyz.h>
@@ -219,4 +225,69 @@ md_io_format_t md_io_format_from_file(md_str_t path) {
     // A Molden file is commonly called .molden.input or .mold, and .input is not an extension worth claiming
     if (md_molden_file_is_molden(path)) return MD_IO_FORMAT_MOLDEN;
     return MD_IO_FORMAT_UNKNOWN;
+}
+
+// ### COORDINATES FROM ANOTHER FILE ###
+
+// Through a run of a system of its own, which needs no more than the number of its atoms
+static bool first_frame(md_system_state_t* state, const md_io_format_info_t* f, md_str_t path, size_t num_atoms, uint32_t flags, md_allocator_i* arena) {
+    const md_str_t run = MD_STR_LIT("run/coordinates");
+    const md_str_t paths[] = { MD_STR_LIT("atom/position"), MD_STR_LIT("unitcell") };
+    md_system_t sys = { .alloc = arena };
+    sys.atom.count = num_atoms;
+    if (!f->publish_run(&sys, path, run, (flags & MD_LOAD_FLAG_DISABLE_CACHE_WRITE) ? MD_RUN_FLAG_DISABLE_CACHE_WRITE : MD_RUN_FLAG_NONE)) return false;
+    if (!md_system_state_init(state, num_atoms)) return false;
+
+    const bool has_cell = md_attributes_find_in(&sys.attributes, run, paths[1]) != NULL;
+    md_system_extract_t* ex = md_system_extract_begin(&sys, run, paths, has_cell ? 2 : 1, arena);
+    const bool ok = ex && md_system_extract_frame(ex, 0, state);
+    md_system_extract_end(ex);
+    state->frame = -1.0;        // The run ends here
+    return ok;
+}
+
+bool md_io_state_init_from_file(md_system_state_t* state, md_str_t path, size_t num_atoms, const md_load_desc_t* desc) {
+    MD_ASSERT(state);
+    if (!state->alloc) {
+        MD_LOG_ERROR("State allocator not set");
+        return false;
+    }
+    const md_io_format_info_t* f = md_io_format_info(md_io_format_from_file(path));
+    const bool structure = f->system_init && !(f->flags & MD_IO_FLAG_NEEDS_COORDINATES);
+    if (!f->state_init && !structure && !f->publish_run) {
+        MD_LOG_ERROR("'" MD_STR_FMT "' holds no coordinates that are known here", MD_STR_ARG(path));
+        return false;
+    }
+    md_load_desc_t d = desc ? *desc : (md_load_desc_t){0};
+    d.format = (md_str_t){0};
+
+    // Into another state first: this one stays as it is when something is wrong
+    md_allocator_i* arena = md_arena_allocator_create(md_get_heap_allocator(), MD_MEGABYTES(1));
+    md_system_state_t read = { .alloc = state->alloc, .frame = -1.0 };
+    bool ok;
+    if (f->state_init) {
+        ok = f->state_init(&read, path, num_atoms);
+    } else if (structure) {
+        md_system_t sys = { .alloc = arena };
+        ok = f->system_init(&sys, &read, path, &d);
+        md_system_free(&sys);
+    } else {
+        ok = first_frame(&read, f, path, num_atoms, d.flags, arena);
+    }
+    if (ok && !md_system_state_has_coords(&read)) {
+        MD_LOG_ERROR("'" MD_STR_FMT "' holds no coordinates", MD_STR_ARG(path));
+        ok = false;
+    } else if (ok && read.num_atoms != num_atoms) {
+        MD_LOG_ERROR("'" MD_STR_FMT "' holds %zu atoms, the system %zu", MD_STR_ARG(path), read.num_atoms, num_atoms);
+        ok = false;
+    }
+    if (ok) {
+        if (!md_system_state_has_unitcell(&read)) read.unitcell = state->unitcell;
+        md_system_state_free(state);
+        *state = read;
+    } else {
+        md_system_state_free(&read);
+    }
+    md_arena_allocator_destroy(arena);
+    return ok;
 }

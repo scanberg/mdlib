@@ -31,6 +31,7 @@ extern "C" {
 enum {
     MD_LOAD_FLAG_NONE       = 0,
     MD_LOAD_FLAG_ALL_MODELS = 1,    // A file of several models (pdb): the atoms of all of them, rather than of the first
+    MD_LOAD_FLAG_DISABLE_CACHE_WRITE = 2,   // Leave no '<file>.cache' index beside a trajectory (md_run.h)
 };
 
 typedef struct md_load_desc_t {
@@ -121,6 +122,19 @@ md_io_format_t md_io_format_from_ext(md_str_t ext);
 // names its files without one, .top is GROMACS or Amber, .nc a trajectory or a restart, .coor binary or PDB, .h5
 // VeloxChem or TREXIO, and a Molden file is often .molden.input. UNKNOWN for none.
 md_io_format_t md_io_format_from_file(md_str_t path);
+
+// ### COORDINATES FROM ANOTHER FILE ###
+
+// The coordinates of num_atoms atoms from any file that holds them: a restart, NAMD binary coordinates, a structure file, of which only
+// the coordinates are taken, or the first frame of a trajectory. For a topology without its own (MD_IO_FLAG_NEEDS_COORDINATES), after
+// its system_init, or in place of those of a structure file:
+//
+//     ok = f->system_init(&sys, &state, "x.psf", desc) && md_io_state_init_from_file(&state, "x.dcd", sys.atom.count, desc);
+//
+// state->alloc is set. The state keeps the cell it has where the file brings none, and comes from no run (md_system_state_t::frame).
+// False, with the reason in the log and the state as it was: the file has no coordinates, or those of another number of atoms.
+// desc->format is not used, as it says what the other file is
+bool md_io_state_init_from_file(struct md_system_state_t* state, md_str_t path, size_t num_atoms, const md_load_desc_t* desc);
 
 #ifdef __cplusplus
 }
