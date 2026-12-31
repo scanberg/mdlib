@@ -375,13 +375,17 @@ them each had their own code for, and which would do as one function of mdlib.
 | The basis sets of VeloxChem: the file, the norms, the order of the functions | `md_vlx_basis.h`, without HDF5 | It draws no orbitals |
 | A topology with the coordinates of another file | `md_io_state_init_from_file` (`md_io.h`) | A psf or a prmtop is opened without a look at `MD_IO_FLAG_NEEDS_COORDINATES`, and then has none |
 
+**Surfaces of orbitals and densities: moved.** `md_gto_iso_surfaces_extract` (`md_gto_iso.h`) gives several isovalues of several fields as one mesh on the
+host, on the CPU or with a stream on the GPU, with the settings of a mesh that is looked at. pymdlib calls it, and has the edges split now as VIAMD
+had: 1 to 4% more vertices for an orbital of 5-helicene, a third more for one of an inner shell. VIAMD calls it on its threads, for one surface at a
+time from the caches it keeps, and uses the two functions it is made of around its own jobs on the GPU. The GPU evens the triangles out before it puts
+them on the surface and the CPU after, so the two are not the same vertex by vertex, and were not before.
+
 **Threads stay with the programs.** mdlib takes an `md_executor_t` and has nothing behind it, as before. VIAMD gives it its task system, pymdlib one pool for
 the process, for everything that takes one. OpenSpace gives none to `md_system_infer`, so it finds bonds on one thread.
 
 **Larger, and worth it after those:**
 
-- **Surfaces of orbitals and densities in one call**, on the GPU or without one, for several isovalues, with the settings of a good mesh. VIAMD
-  (`iso_meshes.cpp`) and pymdlib (`pymd_orbital.c`) have the same around `md_gto_iso`, but only VIAMD splits the edges (`split_tol`). VIAMD keeps its jobs.
 - **Whole molecules in the cell.** `applyPeriodicBoundary` (OpenSpace) puts each where its center is in the cell, VIAMD unwraps it from its first atom.
   Which of them it should be has to be said first.
 - **Ray tracing.** `raytrace.cpp` and its shaders (3 700 lines) use nothing of VIAMD's state but `ViewParam`, and the solids come from
@@ -447,7 +451,9 @@ as browsers only allow a few at a time. A wheel from here on: without HDF5 and c
 and Colab and in a saved page without a network; and the page matches `md_gl` in CI at 40 dB or more.
 
 **2. Steps.** Geometries, vibrations and trajectories, a slider and a play button in the page, a curve of values under it.
-*Done when* an optimization, an IRC, a vibration and an MD trajectory play in a saved page, and the view stays as it was turned.
+*Done when* an optimization, an IRC, a vibration and an MD trajectory play in a saved page, and the view stays as it was turned. *Done* on
+2026-12-31, trajectories last: all frames of a file, thinned evenly where the page would be large. Of a protein in water the page has the water too, in
+every frame. A molecule made of some atoms of a file would need a function in mdlib that takes a part of a system, which there is none of yet.
 
 **3. Orbitals and densities.** The compute device made on first use, headless, with the CPU as fallback and a warning. From arrays or a
 file: orbitals with spin, NTOs, densities, attachment and detachment. Translucent surfaces, several of them as steps, a settable
