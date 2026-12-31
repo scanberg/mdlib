@@ -241,6 +241,68 @@ typedef struct md_gto_iso_mesh_t {
 bool md_gto_iso_mesh_extract(md_gto_iso_mesh_t* out, const md_gto_iso_cache_t* cache, const md_gto_iso_mesh_desc_t* desc, struct md_allocator_i* alloc);
 void md_gto_iso_mesh_free(md_gto_iso_mesh_t* mesh);
 
+// ---------------------------------------------------------------------------
+// SURFACES: some isovalues of some fields, to look at
+// ---------------------------------------------------------------------------
+// All of the above in one call, on the CPU or the GPU: the meshes of one field or more at an isovalue each, with the
+// settings below, one after another in one mesh on the host.
+//
+//   md_gto_iso_surface_t both[2] = {{.field = density, .iso = 0.002}, {.field = density, .iso = 0.02}};
+//   md_gto_iso_surfaces_t s = {0};
+//   if (md_gto_iso_surfaces_extract(&s, both, 2, &(md_gto_iso_surfaces_desc_t){.cell_size = 0.2}, alloc)) ...
+
+// The settings of a mesh that is looked at: its vertices on the surface, its triangles even, and more of them where it bends
+#define MD_GTO_ISO_DISPLAY_PROJECT     8        // project_iterations
+#define MD_GTO_ISO_DISPLAY_RELAX       3        // relax_iterations
+#define MD_GTO_ISO_DISPLAY_SPLIT_CELLS 0.05     // split_tol, in cells
+
+typedef struct md_gto_iso_surface_t {
+    const md_gto_iso_field_t* field;
+    double   iso;                       // > 0
+    uint32_t sheets;                    // MD_GTO_ISO_SHEET_*, 0 = both
+    const md_gto_iso_cache_t* cache;    // The CPU's: one of the field that covers iso, kept from before. NULL: made here, one
+                                        // for all isovalues of the field, and gone after
+} md_gto_iso_surface_t;
+
+typedef struct md_gto_iso_surfaces_desc_t {
+    double cell_size;                       // lattice spacing in bohr
+    const struct md_executor_t* executor;   // on the CPU. NULL: on the calling thread
+#if MD_ENABLE_GPU
+    // Given: on the GPU instead, waiting for it. For at most MD_GTO_ISO_GPU_MAX_FIELDS surfaces, of what
+    // md_gto_iso_gpu_set_create takes, which wants the basis and the atoms (bohr) that the fields were created from
+    md_gpu_stream_t       stream;
+    const md_gto_basis_t* basis;
+    const float*          atom_xyz;
+    size_t                atom_xyz_stride;
+#endif
+} md_gto_iso_surfaces_desc_t;
+
+typedef struct md_gto_iso_range_t {
+    uint32_t vertex_offset, vertex_count;
+    uint32_t index_offset,  index_count;
+} md_gto_iso_range_t;
+
+// Triangles and normals as in md_gto_iso_mesh_t. The indices are into all of the vertices.
+typedef struct md_gto_iso_surfaces_t {
+    uint32_t  vertex_count;
+    uint32_t  index_count;
+    uint32_t  count;                    // surfaces
+    float*    position;                 // 3 per vertex, bohr
+    float*    normal;                   // 3 per vertex
+    uint32_t* index;                    // 3 per triangle
+    md_gto_iso_range_t (*range)[2];     // per surface: [0] the positive sheet, [1] the negative. Empty where there is none
+    struct md_allocator_i* alloc;       // of the first call that filled it
+} md_gto_iso_surfaces_t;
+
+// Adds the surfaces to out, which begins as {0}: a caller who wants to say how far it is, or to go on later, gives some at
+// a time. False, with why in the log, on failure or if the executor was cancelled: out is what it was then. It does not
+// go from the GPU to the CPU by itself, as that can take a hundred times longer: without a stream it is asked again.
+// Both have their vertices on the same surfaces, at other places along them: the GPU evens them out before it puts them
+// there, the CPU after, and so other edges are split.
+bool md_gto_iso_surfaces_extract(md_gto_iso_surfaces_t* out, const md_gto_iso_surface_t* surfaces, uint32_t count, const md_gto_iso_surfaces_desc_t* desc,
+                                 struct md_allocator_i* alloc);
+void md_gto_iso_surfaces_free(md_gto_iso_surfaces_t* surfaces);
+
 #if MD_ENABLE_GPU
 // ---------------------------------------------------------------------------
 // GPU: the same meshes, built on md_gpu
@@ -410,6 +472,12 @@ bool md_gto_iso_gpu_mesh_read(md_gpu_stream_t stream, const md_gto_iso_gpu_mesh_
 // All of it as it is on the device, with one wait: position and normal float4 per vertex (vertex_count),
 // index uint32 per triangle corner (index_count) into the whole vertex buffer. Any may be NULL.
 bool md_gto_iso_gpu_mesh_read_all(md_gpu_stream_t stream, const md_gto_iso_gpu_mesh_t* mesh, float* position, float* normal, uint32_t* index);
+
+// What md_gto_iso_surfaces_extract is made of on the GPU, for a caller who keeps the set, or extracts by a job: the
+// description of these surfaces (of a set of their fields, in this order), as md_gto_iso_surfaces_extract has it and with
+// read_back, and the mesh that comes of it added to out. False, with out as it was, for one that is not on the host.
+void md_gto_iso_gpu_desc_init(md_gto_iso_gpu_desc_t* out, const md_gto_iso_surface_t* surfaces, uint32_t count, double cell_size);
+bool md_gto_iso_surfaces_add_gpu_mesh(md_gto_iso_surfaces_t* out, const md_gto_iso_gpu_mesh_t* mesh, struct md_allocator_i* alloc);
 
 // ---------------------------------------------------------------------------
 // GPU: the fields of a set at arbitrary points

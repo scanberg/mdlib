@@ -2827,6 +2827,132 @@ UTEST(gto_iso_executor, same_bits_and_cancelled) {
     iso_dens_src_free(&s);
 }
 
+// ---------------------------------------------------------------------------------------------
+// Several surfaces in one mesh (md_gto_iso_surfaces_extract)
+// ---------------------------------------------------------------------------------------------
+
+// Surface k of s is this mesh, bit for bit
+static bool iso_surface_is(const md_gto_iso_surfaces_t* s, uint32_t k, const md_gto_iso_mesh_t* m) {
+    if (k >= s->count) return false;
+    for (int sh = 0; sh < 2; ++sh) {
+        const md_gto_iso_range_t* r = &s->range[k][sh];
+        const uint32_t vo = m->sheet_vertex_offset[sh], io = m->sheet_index_offset[sh];
+        if (r->vertex_count != m->sheet_vertex_count[sh] || r->index_count != m->sheet_index_count[sh]) return false;
+        if (r->vertex_offset + r->vertex_count > s->vertex_count || r->index_offset + r->index_count > s->index_count) return false;
+        if (r->vertex_count && memcmp(s->position + 3 * (size_t)r->vertex_offset, m->position + 3 * (size_t)vo, sizeof(float) * 3 * r->vertex_count) != 0) return false;
+        if (r->vertex_count && memcmp(s->normal   + 3 * (size_t)r->vertex_offset, m->normal   + 3 * (size_t)vo, sizeof(float) * 3 * r->vertex_count) != 0) return false;
+        for (uint32_t i = 0; i < r->index_count; ++i) if (s->index[r->index_offset + i] - r->vertex_offset != m->index[io + i] - vo) return false;
+    }
+    return true;
+}
+
+static bool iso_same_surfaces(const md_gto_iso_surfaces_t* a, const md_gto_iso_surfaces_t* b) {
+    return a->vertex_count == b->vertex_count && a->index_count == b->index_count && a->count == b->count
+        && memcmp(a->position, b->position, sizeof(float) * 3 * a->vertex_count) == 0
+        && memcmp(a->normal, b->normal, sizeof(float) * 3 * a->vertex_count) == 0
+        && memcmp(a->index, b->index, sizeof(uint32_t) * a->index_count) == 0
+        && memcmp(a->range, b->range, sizeof(*a->range) * a->count) == 0;
+}
+
+UTEST(gto_iso_surfaces, are_the_meshes_of_each) {
+    md_allocator_i* heap = md_get_heap_allocator();
+    iso_dens_src_t s;
+    ASSERT_TRUE(iso_dens_src_load(&s, "amide.h5"));
+    const size_t homo = vlx_test_lumo_idx(&s.t, MD_STR_LIT("orbital/alpha/occupation")) - 1;
+    iso_dens_prod_t p;
+    iso_dens_products(&p, &s, ISO_D_SCF);
+    md_gto_iso_field_t* orbital = md_gto_iso_field_create(&s.basis, s.xyz, 0, s.C + homo * s.num_ao, heap);
+    md_gto_iso_field_t* density = iso_dens_field(&s, &p);
+    iso_dens_prod_free(&p);
+    ASSERT_TRUE(orbital != NULL && density != NULL);
+
+    // Of two fields in turn, on one side or both, and one where the field never gets to
+    const double h = 0.3;
+    md_gto_iso_surface_t of[] = {
+        {.field = orbital, .iso = 0.05},
+        {.field = density, .iso = 0.002, .sheets = MD_GTO_ISO_SHEET_POSITIVE},
+        {.field = orbital, .iso = 0.02,  .sheets = MD_GTO_ISO_SHEET_NEGATIVE},
+        {.field = orbital, .iso = 50.0},
+        {.field = density, .iso = 0.02,  .sheets = MD_GTO_ISO_SHEET_POSITIVE},
+    };
+    enum { N = MD_COUNTOF(of) };
+    md_gto_iso_cache_t* cache[2] = {
+        md_gto_iso_cache_create(orbital, &(md_gto_iso_cache_desc_t){.cell_size = h, .iso_min = 0.02,  .iso_max = 50.0}, heap),
+        md_gto_iso_cache_create(density, &(md_gto_iso_cache_desc_t){.cell_size = h, .iso_min = 0.002, .iso_max = 0.02}, heap),
+    };
+    ASSERT_TRUE(cache[0] != NULL && cache[1] != NULL);
+    md_gto_iso_mesh_t ref[N];
+    for (int k = 0; k < N; ++k) {
+        ASSERT_TRUE(md_gto_iso_mesh_extract(&ref[k], cache[of[k].field == density], &(md_gto_iso_mesh_desc_t){
+            .iso = of[k].iso, .sheets = of[k].sheets, .project_iterations = 8, .relax_iterations = 3, .split_tol = 0.05 * h}, heap));
+        if (k != 3) EXPECT_GT(ref[k].index_count, 0u);
+    }
+    EXPECT_EQ(ref[3].vertex_count, 0u);
+
+    md_gto_iso_surfaces_desc_t desc = {.cell_size = h};
+    md_gto_iso_surfaces_t all = {0};
+    ASSERT_TRUE(md_gto_iso_surfaces_extract(&all, of, N, &desc, heap));
+    ASSERT_EQ(all.count, (uint32_t)N);
+    uint32_t nv = 0, ni = 0;
+    for (int k = 0; k < N; ++k) {
+        EXPECT_TRUE(iso_surface_is(&all, (uint32_t)k, &ref[k]));
+        nv += ref[k].vertex_count;
+        ni += ref[k].index_count;
+    }
+    EXPECT_EQ(all.vertex_count, nv);
+    EXPECT_EQ(all.index_count, ni);
+    printf("  %d surfaces of 2 fields: %u vertices, %u triangles\n", N, nv, ni / 3);
+
+    // On threads, and one after another from caches that are kept
+    test_executor_t ex = test_executor_threads(8);
+    desc.executor = test_executor(&ex);
+    md_gto_iso_surfaces_t more = {0};
+    ASSERT_TRUE(md_gto_iso_surfaces_extract(&more, of, N, &desc, heap));
+    EXPECT_TRUE(iso_same_surfaces(&more, &all));
+    md_gto_iso_surfaces_free(&more);
+    EXPECT_TRUE(more.position == NULL && more.range == NULL && more.count == 0);
+    for (int k = 0; k < N; ++k) {
+        of[k].cache = cache[of[k].field == density];
+        ASSERT_TRUE(md_gto_iso_surfaces_extract(&more, &of[k], 1, &desc, heap));
+        ASSERT_EQ(more.count, (uint32_t)k + 1);
+    }
+    EXPECT_TRUE(iso_same_surfaces(&more, &all));
+
+    // What fails, or is cancelled in any of its loops, leaves what was there
+    const md_gto_iso_surfaces_t was = more;
+    EXPECT_TRUE(md_gto_iso_surfaces_extract(&more, NULL, 0, &desc, heap));
+    md_gto_iso_surface_t bad = of[0];
+    bad.iso = 0.0;
+    EXPECT_FALSE(md_gto_iso_surfaces_extract(&more, &bad, 1, &desc, heap));
+    bad.iso = 0.001;        // not in the cache it is given with
+    EXPECT_FALSE(md_gto_iso_surfaces_extract(&more, &bad, 1, &desc, heap));
+    bad = (md_gto_iso_surface_t){.iso = 0.05};
+    EXPECT_FALSE(md_gto_iso_surfaces_extract(&more, &bad, 1, &desc, heap));
+    for (int k = 0; k < N; ++k) of[k].cache = NULL;
+    iso_cancel_t cancel = {.ex = {.parallel_for = iso_cancel_for, .num_threads = 3}};
+    cancel.ex.user = &cancel;
+    desc.executor = &cancel.ex;
+    int loops = 0;
+    for (;; ++loops) {
+        cancel.loops = 0;
+        cancel.at = loops;
+        if (md_gto_iso_surfaces_extract(&more, of, 2, &desc, heap)) break;
+        ASSERT_EQ(memcmp(&more, &was, sizeof(more)), 0);
+    }
+    printf("  cancelled in each of %d loops\n", loops);
+    EXPECT_GT(loops, 10);       // two caches and two meshes
+    EXPECT_EQ(more.count, (uint32_t)N + 2);
+    EXPECT_EQ(memcmp(more.position, all.position, sizeof(float) * 3 * all.vertex_count), 0);
+
+    md_gto_iso_surfaces_free(&more);
+    md_gto_iso_surfaces_free(&all);
+    for (int k = 0; k < N; ++k) md_gto_iso_mesh_free(&ref[k]);
+    for (int k = 0; k < 2; ++k) md_gto_iso_cache_destroy(cache[k]);
+    md_gto_iso_field_destroy(orbital);
+    md_gto_iso_field_destroy(density);
+    iso_dens_src_free(&s);
+}
+
 #if MD_ENABLE_GPU
 #include <core/md_gpu.h>
 #include "gto_iso_shaders.inl"
@@ -5238,6 +5364,98 @@ UTEST(gto_iso_gpu_lib, split_matches_cpu) {
         md_gto_iso_field_set_maxima_at_atoms(l.rho, false);
     }
     iso_lol_src_free(&l);
+    md_gto_iso_gpu_shutdown();
+    iso_gpu_free(&g);
+}
+
+// md_gto_iso_surfaces_extract with a stream: the set's meshes on the host, on the same surfaces as those of the CPU
+UTEST(gto_iso_gpu_lib, surfaces_in_one_call) {
+    iso_gpu_t g;
+    if (!iso_gpu_init(&g)) { iso_gpu_free(&g); UTEST_SKIP(iso_gpu_no_device()); }
+    md_gto_iso_gpu_initialize(g.dev);
+    md_allocator_i* heap = md_get_heap_allocator();
+    iso_dens_src_t s;
+    ASSERT_TRUE(iso_dens_src_load(&s, "amide.h5"));
+    iso_dens_prod_t p;
+    md_gto_iso_field_t* density = iso_gl_field(&s, ISO_D_SCF, &p);
+    iso_dens_prod_free(&p);
+    md_gto_iso_field_t* orbital = iso_gl_field(&s, -1, &p);
+    ASSERT_TRUE(orbital != NULL && density != NULL);
+    const double h = 0.25;
+    md_gto_iso_surface_t of[MD_GTO_ISO_GPU_MAX_FIELDS + 1] = {
+        {.field = orbital, .iso = 0.05},
+        {.field = density, .iso = 0.02, .sheets = MD_GTO_ISO_SHEET_POSITIVE},
+        {.field = orbital, .iso = 0.02, .sheets = MD_GTO_ISO_SHEET_NEGATIVE},
+    };
+    enum { N = 3 };
+
+    // By a set, as VIAMD does it: the copy of the mesh is the mesh
+    const md_gto_iso_field_t* fl[N] = {orbital, density, orbital};
+    md_gto_iso_gpu_set_t* set = md_gto_iso_gpu_set_create(g.s, &s.basis, s.xyz, 0, fl, N, heap);
+    ASSERT_TRUE(set != NULL);
+    md_gto_iso_gpu_desc_t gd;
+    md_gto_iso_gpu_desc_init(&gd, of, N, h);
+    md_gto_iso_gpu_mesh_t gm;
+    ASSERT_TRUE(md_gto_iso_gpu_extract(g.s, set, &gd, &gm));
+    md_gto_iso_surfaces_t by_set = {0};
+    for (int twice = 0; twice < 2; ++twice) ASSERT_TRUE(md_gto_iso_surfaces_add_gpu_mesh(&by_set, &gm, heap));
+    ASSERT_EQ(by_set.count, 2u * N);
+    EXPECT_EQ(by_set.vertex_count, 2 * gm.vertex_count);
+    for (uint32_t k = 0; k < 2 * N; ++k) {
+        md_gto_iso_mesh_t m;
+        ASSERT_TRUE(md_gto_iso_gpu_mesh_read(g.s, &gm, k % N, &m, heap));
+        EXPECT_TRUE(iso_surface_is(&by_set, k, &m));
+        md_gto_iso_mesh_free(&m);
+    }
+    md_gto_iso_gpu_mesh_free(g.s, &gm);
+    // One that was not read back is refused
+    gd.read_back = false;
+    ASSERT_TRUE(md_gto_iso_gpu_extract(g.s, set, &gd, &gm));
+    if (!gm.host_position) EXPECT_FALSE(md_gto_iso_surfaces_add_gpu_mesh(&by_set, &gm, heap));
+    md_gto_iso_gpu_mesh_free(g.s, &gm);
+    md_gto_iso_gpu_set_destroy(g.s, set);
+
+    // In one call, and without a stream
+    md_gto_iso_surfaces_desc_t desc = {.cell_size = h, .stream = g.s, .basis = &s.basis, .atom_xyz = s.xyz};
+    md_gto_iso_surfaces_t gpu = {0}, cpu = {0};
+    ASSERT_TRUE(md_gto_iso_surfaces_extract(&gpu, of, N, &desc, heap));
+    test_executor_t ex = test_executor_threads(8);
+    ASSERT_TRUE(md_gto_iso_surfaces_extract(&cpu, of, N, &(md_gto_iso_surfaces_desc_t){.cell_size = h, .executor = test_executor(&ex)}, heap));
+    ASSERT_EQ(gpu.count, (uint32_t)N);
+    for (uint32_t k = 0; k < N; ++k) {
+        for (int sh = 0; sh < 2; ++sh) {
+            const md_gto_iso_range_t a = gpu.range[k][sh], b = cpu.range[k][sh];
+            const bool wanted = !of[k].sheets || (of[k].sheets & (1u << sh));
+            double off = 0.0;       // from the surface, in bohr
+            for (uint32_t v = 0; v < a.vertex_count; ++v) {
+                double f, gr[3];
+                md_gto_iso_field_evaluate(of[k].field, gpu.position + 3 * (size_t)(a.vertex_offset + v), 1, 0, &f, gr);
+                off = fmax(off, fabs((sh ? -f : f) - of[k].iso) / fmax(sqrt(gr[0] * gr[0] + gr[1] * gr[1] + gr[2] * gr[2]), 1e-300));
+            }
+            bool inside = true;
+            for (uint32_t i = 0; i < a.index_count; ++i) inside &= gpu.index[a.index_offset + i] - a.vertex_offset < a.vertex_count;
+            EXPECT_TRUE(inside);
+            EXPECT_EQ(by_set.range[k][sh].vertex_count, a.vertex_count);
+            printf("  surface %u %c: vertices GPU %u CPU %u, off by up to %.1e bohr\n", k, sh ? '-' : '+', a.vertex_count, b.vertex_count, off);
+            if (!wanted) { EXPECT_EQ(a.vertex_count, 0u); EXPECT_EQ(b.vertex_count, 0u); continue; }
+            EXPECT_GT(a.vertex_count, 0u);
+            // The cells give both as many. They are evened out in different ways, so that other edges are split
+            EXPECT_LE(fabs((double)a.vertex_count - b.vertex_count), 0.05 * b.vertex_count);
+            EXPECT_LT(off, 0.02 * h);
+        }
+    }
+    // More than it takes: none, and the rest as it was
+    for (int k = N; k < MD_GTO_ISO_GPU_MAX_FIELDS + 1; ++k) of[k] = of[0];
+    const md_gto_iso_surfaces_t was = gpu;
+    EXPECT_FALSE(md_gto_iso_surfaces_extract(&gpu, of, MD_COUNTOF(of), &desc, heap));
+    EXPECT_EQ(memcmp(&was, &gpu, sizeof(was)), 0);
+
+    md_gto_iso_surfaces_free(&by_set);
+    md_gto_iso_surfaces_free(&gpu);
+    md_gto_iso_surfaces_free(&cpu);
+    md_gto_iso_field_destroy(orbital);
+    md_gto_iso_field_destroy(density);
+    iso_dens_src_free(&s);
     md_gto_iso_gpu_shutdown();
     iso_gpu_free(&g);
 }

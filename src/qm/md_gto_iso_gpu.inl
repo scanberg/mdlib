@@ -3383,6 +3383,73 @@ bool md_gto_iso_gpu_mesh_read_all(md_gpu_stream_t stream, const md_gto_iso_gpu_m
 }
 
 // ---------------------------------------------------------------------------------------------
+// Surfaces to look at (md_gto_iso_surfaces_extract)
+// ---------------------------------------------------------------------------------------------
+
+void md_gto_iso_gpu_desc_init(md_gto_iso_gpu_desc_t* out, const md_gto_iso_surface_t* surfaces, uint32_t count, double cell_size) {
+    MD_ASSERT(out && count <= MD_GTO_ISO_GPU_MAX_FIELDS);
+    *out = (md_gto_iso_gpu_desc_t){
+        .cell_size = cell_size,
+        .project_iterations = MD_GTO_ISO_DISPLAY_PROJECT,
+        .relax_iterations   = MD_GTO_ISO_DISPLAY_RELAX,
+        .split_tol          = MD_GTO_ISO_DISPLAY_SPLIT_CELLS * cell_size,
+        .read_back          = true,
+    };
+    for (uint32_t k = 0; k < count && k < MD_GTO_ISO_GPU_MAX_FIELDS; ++k) {
+        out->iso[k]    = surfaces[k].iso;
+        out->sheets[k] = surfaces[k].sheets;
+    }
+}
+
+bool md_gto_iso_surfaces_add_gpu_mesh(md_gto_iso_surfaces_t* out, const md_gto_iso_gpu_mesh_t* m, struct md_allocator_i* alloc) {
+    if (!out || !m || !alloc || (m->vertex_count && (!m->host_position || !m->host_normal)) || (m->index_count && !m->host_index)) {
+        MD_LOG_ERROR("md_gto_iso_surfaces_add_gpu_mesh: missing argument, or a mesh that was not read back");
+        return false;
+    }
+    if (!iso_surfaces_reserve(out, m->vertex_count, m->index_count, m->num_fields, alloc)) return false;
+    const uint32_t v0 = out->vertex_count, i0 = out->index_count;
+    float* p = out->position + 3 * (size_t)v0;
+    float* n = out->normal   + 3 * (size_t)v0;
+    for (size_t i = 0; i < m->vertex_count; ++i) {
+        for (int a = 0; a < 3; ++a) {
+            p[3 * i + a] = m->host_position[4 * i + a];
+            n[3 * i + a] = m->host_normal[4 * i + a];
+        }
+    }
+    for (uint32_t i = 0; i < m->index_count; ++i) out->index[i0 + i] = v0 + m->host_index[i];
+    for (uint32_t k = 0; k < m->num_fields; ++k) {
+        for (int s = 0; s < 2; ++s) {
+            out->range[out->count][s] = (md_gto_iso_range_t){v0 + m->vertex_offset[k][s], m->vertex_count_of[k][s], i0 + m->index_offset[k][s], m->index_count_of[k][s]};
+        }
+        out->count += 1;
+    }
+    out->vertex_count += m->vertex_count;
+    out->index_count  += m->index_count;
+    return true;
+}
+
+static bool iso_surfaces_extract_gpu(md_gto_iso_surfaces_t* out, const md_gto_iso_surface_t* surfaces, uint32_t count, const md_gto_iso_surfaces_desc_t* desc, struct md_allocator_i* alloc) {
+    if (count > MD_GTO_ISO_GPU_MAX_FIELDS) {
+        MD_LOG_ERROR("md_gto_iso_surfaces_extract: %u surfaces, and the GPU takes %d at once", count, MD_GTO_ISO_GPU_MAX_FIELDS);
+        return false;
+    }
+    const md_gto_iso_field_t* fields[MD_GTO_ISO_GPU_MAX_FIELDS];
+    for (uint32_t k = 0; k < count; ++k) fields[k] = surfaces[k].field;
+    md_gto_iso_gpu_set_t* set = md_gto_iso_gpu_set_create(desc->stream, desc->basis, desc->atom_xyz, desc->atom_xyz_stride, fields, count, alloc);
+    if (!set) return false;
+    md_gto_iso_gpu_desc_t gd;
+    md_gto_iso_gpu_desc_init(&gd, surfaces, count, desc->cell_size);
+    md_gto_iso_gpu_mesh_t mesh;
+    bool ok = md_gto_iso_gpu_extract(desc->stream, set, &gd, &mesh);
+    if (ok) {
+        ok = md_gto_iso_surfaces_add_gpu_mesh(out, &mesh, alloc);
+        md_gto_iso_gpu_mesh_free(desc->stream, &mesh);
+    }
+    md_gto_iso_gpu_set_destroy(desc->stream, set);
+    return ok;
+}
+
+// ---------------------------------------------------------------------------------------------
 // The fields at arbitrary points: the vertex evaluators on the caller's points
 // ---------------------------------------------------------------------------------------------
 

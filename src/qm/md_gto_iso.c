@@ -3684,6 +3684,113 @@ void md_gto_iso_mesh_free(md_gto_iso_mesh_t* mesh) {
     memset(mesh, 0, sizeof(*mesh));
 }
 
+// Room for this many more at the end of out, whose counts are not changed yet
+static bool iso_surfaces_reserve(md_gto_iso_surfaces_t* out, uint64_t vertices, uint64_t indices, uint32_t count, struct md_allocator_i* alloc) {
+    const uint64_t nv = out->vertex_count + vertices, ni = out->index_count + indices;
+    if (nv > UINT32_MAX || ni > UINT32_MAX) {
+        MD_LOG_ERROR("md_gto_iso_surfaces: more vertices or triangles than one mesh can have");
+        return false;
+    }
+    if (!out->alloc) out->alloc = alloc;
+    alloc = out->alloc;
+    out->position = (float*)md_realloc(alloc, out->position, sizeof(float) * 3 * (size_t)out->vertex_count, sizeof(float) * 3 * (size_t)nv);
+    out->normal   = (float*)md_realloc(alloc, out->normal,   sizeof(float) * 3 * (size_t)out->vertex_count, sizeof(float) * 3 * (size_t)nv);
+    out->index    = (uint32_t*)md_realloc(alloc, out->index, sizeof(uint32_t) * (size_t)out->index_count, sizeof(uint32_t) * (size_t)ni);
+    out->range    = (md_gto_iso_range_t (*)[2])md_realloc(alloc, out->range, sizeof(*out->range) * (size_t)out->count, sizeof(*out->range) * ((size_t)out->count + count));
+    return true;
+}
+
+// The surfaces' meshes on the CPU: one for each, or false and none
+static bool iso_surfaces_meshes(md_gto_iso_mesh_t* mesh, const md_gto_iso_surface_t* surfaces, uint32_t count, const md_gto_iso_surfaces_desc_t* desc, struct md_allocator_i* alloc) {
+    bool ok = true;
+    for (uint32_t i = 0; i < count && ok; ++i) {
+        if (mesh[i].alloc) continue;    // with an earlier one of its field
+        md_gto_iso_cache_t* own = NULL;
+        if (!surfaces[i].cache) {
+            md_gto_iso_cache_desc_t cd = {.cell_size = desc->cell_size, .iso_min = surfaces[i].iso, .iso_max = surfaces[i].iso, .executor = desc->executor};
+            for (uint32_t j = i + 1; j < count; ++j) {
+                if (surfaces[j].cache || surfaces[j].field != surfaces[i].field) continue;
+                cd.iso_min = MD_MIN(cd.iso_min, surfaces[j].iso);
+                cd.iso_max = MD_MAX(cd.iso_max, surfaces[j].iso);
+            }
+            own = md_gto_iso_cache_create(surfaces[i].field, &cd, alloc);
+            ok = own != NULL;
+        }
+        for (uint32_t j = i; j < count && ok; ++j) {
+            if (j > i && (!own || surfaces[j].cache || surfaces[j].field != surfaces[i].field)) continue;
+            const md_gto_iso_cache_t* cache = own ? own : surfaces[i].cache;
+            ok = md_gto_iso_mesh_extract(&mesh[j], cache, &(md_gto_iso_mesh_desc_t){
+                .iso = surfaces[j].iso, .sheets = surfaces[j].sheets, .executor = desc->executor,
+                .project_iterations = MD_GTO_ISO_DISPLAY_PROJECT, .relax_iterations = MD_GTO_ISO_DISPLAY_RELAX, .split_tol = MD_GTO_ISO_DISPLAY_SPLIT_CELLS * cache->h,
+            }, alloc);
+        }
+        md_gto_iso_cache_destroy(own);
+    }
+    if (!ok) for (uint32_t i = 0; i < count; ++i) md_gto_iso_mesh_free(&mesh[i]);
+    return ok;
+}
+
+#if MD_ENABLE_GPU
+static bool iso_surfaces_extract_gpu(md_gto_iso_surfaces_t* out, const md_gto_iso_surface_t* surfaces, uint32_t count, const md_gto_iso_surfaces_desc_t* desc, struct md_allocator_i* alloc);
+#endif
+
+bool md_gto_iso_surfaces_extract(md_gto_iso_surfaces_t* out, const md_gto_iso_surface_t* surfaces, uint32_t count, const md_gto_iso_surfaces_desc_t* desc, struct md_allocator_i* alloc) {
+    if (!out || !desc || !alloc || (count && !surfaces)) {
+        MD_LOG_ERROR("md_gto_iso_surfaces_extract: missing argument");
+        return false;
+    }
+    for (uint32_t i = 0; i < count; ++i) {
+        if (surfaces[i].field && surfaces[i].iso > 0.0) continue;
+        MD_LOG_ERROR("md_gto_iso_surfaces_extract: surface %u has no field, or an isovalue that is not positive", i);
+        return false;
+    }
+    if (count == 0) return true;
+#if MD_ENABLE_GPU
+    if (desc->stream) return iso_surfaces_extract_gpu(out, surfaces, count, desc, alloc);
+#endif
+
+    md_gto_iso_mesh_t* mesh = (md_gto_iso_mesh_t*)md_alloc(alloc, sizeof(md_gto_iso_mesh_t) * count);
+    memset(mesh, 0, sizeof(md_gto_iso_mesh_t) * count);
+    bool ok = iso_surfaces_meshes(mesh, surfaces, count, desc, alloc);
+    if (ok) {
+        uint64_t nv = 0, ni = 0;
+        for (uint32_t i = 0; i < count; ++i) {
+            nv += mesh[i].vertex_count;
+            ni += mesh[i].index_count;
+        }
+        ok = iso_surfaces_reserve(out, nv, ni, count, alloc);
+    }
+    for (uint32_t i = 0; i < count; ++i) {
+        const md_gto_iso_mesh_t* m = &mesh[i];
+        if (ok) {
+            const uint32_t v0 = out->vertex_count, i0 = out->index_count;
+            memcpy(out->position + 3 * (size_t)v0, m->position, sizeof(float) * 3 * m->vertex_count);
+            memcpy(out->normal   + 3 * (size_t)v0, m->normal,   sizeof(float) * 3 * m->vertex_count);
+            for (uint32_t k = 0; k < m->index_count; ++k) out->index[i0 + k] = v0 + m->index[k];
+            for (int s = 0; s < 2; ++s) {
+                out->range[out->count][s] = (md_gto_iso_range_t){v0 + m->sheet_vertex_offset[s], m->sheet_vertex_count[s], i0 + m->sheet_index_offset[s], m->sheet_index_count[s]};
+            }
+            out->vertex_count += m->vertex_count;
+            out->index_count  += m->index_count;
+            out->count        += 1;
+        }
+        md_gto_iso_mesh_free(&mesh[i]);
+    }
+    md_free(alloc, mesh, sizeof(md_gto_iso_mesh_t) * count);
+    return ok;
+}
+
+void md_gto_iso_surfaces_free(md_gto_iso_surfaces_t* s) {
+    if (!s) return;
+    if (s->alloc) {
+        if (s->position) md_free(s->alloc, s->position, sizeof(float) * 3 * (size_t)s->vertex_count);
+        if (s->normal)   md_free(s->alloc, s->normal,   sizeof(float) * 3 * (size_t)s->vertex_count);
+        if (s->index)    md_free(s->alloc, s->index,    sizeof(uint32_t) * (size_t)s->index_count);
+        if (s->range)    md_free(s->alloc, s->range,    sizeof(*s->range) * (size_t)s->count);
+    }
+    memset(s, 0, sizeof(*s));
+}
+
 #if MD_ENABLE_GPU
 #include "md_gto_iso_gpu.inl"
 #endif
