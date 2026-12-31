@@ -182,14 +182,15 @@ a GPU, never run in a browser:
   without it, and leave `LAYERS` out until it is made smaller.
 - **Targets.** The sums are blended into `RGBA32F`: `EXT_color_buffer_float` and `EXT_float_blend`. The normals of the coarse
   grid are `RG16`, as above.
-- **The hierarchy** is built on the CPU with threads (`raytrace.cpp`). A page gets it made, or builds it in a worker if the atoms move.
+- **The hierarchy** is built on the CPU with threads (`md_gl_rt_scene`). A page gets it made, or builds it in a worker if the atoms move.
 - **A pass that takes too long** makes the browser drop the context, or the system reset the driver. Tiles and few samples a frame, which
   viamd has already, are then not an option but a must.
 
 After the translucent surfaces, and optional: a page looks right without it.
 
-*Done* in pymdlib, with a tracer of its own (`src/page/trace.frag` there): one loop for all rays of a sample instead of a function that is copied
-to where it is called from, which `fxc` takes 1.5 s for with translucent surfaces, against more than 50 s for `LAYERS`. viamd could do the same.
+*Done*, with one tracer for VIAMD, the page and `png()`: `md_gl_rt` and `rt_trace.frag`. It has one loop for all rays of a sample instead of a function that
+is copied to where it is called from, which `fxc` takes 4 s for with all layers of translucent surfaces, against more than 50 s before. What a
+program never uses is left out by defines at the top of the shader.
 What came up on the way, and is of use to whoever draws with these shaders in a browser:
 
 - **`GL_TEXTURE_BASE_LEVEL` is not to be trusted there.** With the levels of the linear depth made as `md_gl_post.c` does it, the source being the
@@ -269,8 +270,7 @@ viamd still draws its labels with ImGui. It could take the hiding from here.
 |---|---|---|
 | Turn, zoom, pick | In the page | In the page |
 | Another orbital or isovalue | Kernel, then the new mesh: 4 to 50 ms and up to 0.8 MB | Only those stored in it |
-| Any isovalue | As above | A volume in the page, raycast by WebGL2: possible, not tried |
-| New orbitals | As above | WebGPU |
+| Any isovalue, new orbitals | As above | Calculated in the page, as a mesh: three ways, see below |
 
 So one player, fed in two ways: from the page itself, or by messages from Python (an anywidget).
 
@@ -281,7 +281,26 @@ So one player, fed in two ways: from the page itself, or by messages from Python
   refused for this.
 - A WebGPU backend of md_gpu, whose readbacks can only be waited for asynchronously, and the CPU side of `md_gto_iso` as wasm.
 
+Some of that has become easier since. In Chrome a shader can read one buffer as several types (`buffer_view`, September 2026), so an address
+can be an offset into one large buffer, which `md_gpu.slang` could hide. It can also be given its arguments directly (immediates). Whether Slang
+writes either, and whether other browsers have them, is to be found out. Atomics and waiting stay as they are. Nothing has to be shared with
+WebGL2: a mesh is read back and uploaded, a few MB.
+
 Worth it when pages that compute on their own are wanted. The player and its shaders would not change.
+
+**Orbitals in the page: three ways.** For pages that are kept, and for a kernel on another computer, which the page can not ask. All
+of them end in a mesh, not in rays through a volume: the ray tracing, translucent layers and coloring by a field all need triangles. All
+coefficients of 552 orbitals are 1.2 MB. None of this is built or measured.
+
+| | For | Against |
+|---|---|---|
+| WebGL2 calculates the values, JavaScript or WebAssembly the mesh | In every browser that shows a page. No other backend | A shader of its own for the values, and the grid is read back |
+| mdlib as WebAssembly | The code there is | One thread, where the HOMO of 5-helicene takes 0.6 s on all of them natively |
+| WebGPU | The fastest, with the kernels there are | See above, and not in every browser |
+
+The first is the one to begin with. An orbital at a point is a sum that needs no other point, which is what a fragment shader does: the values on
+a coarse grid, the triangles from those, and then the value and gradient at each vertex, to move it onto the surface with its exact normal. Its
+measure is the mesh of `md_gto_iso`. A density is a sum over many orbitals, and stays with Python or WebGPU.
 
 ## What is missing
 
@@ -307,8 +326,7 @@ Worth it when pages that compute on their own are wanted. The player and its sha
 
 | What | Where | |
 |---|---|---|
-| Ray tracing | `gfx/raytrace.cpp` (1 800 lines) and its shaders | Its own code, without the application's state. For `png()`, stage 6. In a page: see above |
-| Depth of field as the mean over a lens | `gfx/lens_mean.cpp` (130 lines) | Likewise |
+| Depth of field as the mean over a lens | `gfx/lens_mean.cpp` (130 lines) | Its own code, without the application's state |
 
 It stays in viamd: the handles that planes are moved with, plots (`density_map.cpp` among them), legends, all controls.
 
@@ -321,7 +339,7 @@ It stays in viamd: the handles that planes are moved with, plots (`density_map.c
 | The player | New, JavaScript (160 lines in the spike). Of `md_gl.c` it needs the frame uniforms, the draws, and in time the levels of detail |
 | Orbitals from arrays | `md_qm_publish_basis` and `_atoms` take a basis and atoms. VeloxChem orders its functions differently: `md_vlx.c` has the table for it, for files only |
 | Where the basis sets are | `md_vlx.c` looks beside the executable, which is then `python.exe` |
-| An offscreen GL context, for images | WGL took 25 lines; EGL and CGL to do |
+| An offscreen GL context, for images | WGL is in pymdlib (`pymd_gl.c`); EGL and CGL to do |
 | A fixed CPU baseline | `FindAVX.cmake` probes the build machine: a wheel could crash on an older CPU |
 | Generated shaders | Written to `gen/` in the source tree: two builds from one checkout collide |
 | Tests that draw | `test_gl_*.c` make batches without a context. The comparisons made for the shaders, surfaces and volumes are not in the repository |
@@ -388,9 +406,8 @@ the process, for everything that takes one. OpenSpace gives none to `md_system_i
 
 - **Whole molecules in the cell.** `applyPeriodicBoundary` (OpenSpace) puts each where its center is in the cell, VIAMD unwraps it from its first atom.
   Which of them it should be has to be said first.
-- **Ray tracing.** `raytrace.cpp` and its shaders (3 700 lines) use nothing of VIAMD's state but `ViewParam`, and the solids come from
-  `md_gl_capture_begin`. With the one loop of pymdlib's `trace.frag` in place of `LAYERS` there would be one tracer for the application, the page and
-  `png()`, and OpenSpace could have it. It is the most work, and has to be compared picture by picture.
+- **Ray tracing.** *Done*: `md_gl_rt_scene` (what rays meet, on the CPU) and `md_gl_rt` (the light). VIAMD keeps when to trace and how much, its settings, and
+  what it does while a view moves. OpenSpace could have it.
 
 **Better where they are:**
 
@@ -468,7 +485,8 @@ error. HDF5 linked statically. The basis sets as package data.
 **5. Live.** The player as an anywidget, if that is installed: steps that the page does not hold are asked of Python, and picks go back.
 *Done when* any orbital of the list can be picked, and an isovalue slider follows the mouse with the kernels running in Python.
 
-**6. Images, and more to see.** The offscreen contexts (WGL, EGL, CGL) and `png()`. Surfaces colored by the ESP, ELF and LOL. Volumes in the
+**6. Images, and more to see.** The offscreen contexts (WGL, EGL, CGL) and `png()`, which is *done* on Windows, with rays where the view is to have them, and
+within 0.3 of 255 of the page in the mean. Surfaces colored by the ESP, ELF and LOL. Volumes in the
 page: their shaders compile as GLSL ES 300, but have not been run there.
 
 **Later.** WebGPU, if pages should compute. md_gl on md_gpu's raster side, before Apple removes OpenGL.
@@ -492,4 +510,3 @@ page: their shaders compile as GLSL ES 300, but have not been run there.
 - The names of the package and of the layer between.
 - Whether VeloxChem would call it in `show()`, and keep py3Dmol for where it is not installed. That is for its developers to say, and
   best asked before stage 1.
-- Whether ray tracing should be part of `png()`.
