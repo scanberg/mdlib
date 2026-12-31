@@ -931,17 +931,6 @@ static void frame_bounds(frame_t* f, uint64_t* out_triangle_count) {
     f->rect[3] = iy1 - iy0;
 }
 
-// The radical inverse of i in base b: Halton's sequence, in [0, 1)
-static float halton(uint32_t i, uint32_t b) {
-    float f = 1.0f, r = 0.0f;
-    while (i > 0) {
-        f /= (float)b;
-        r += f * (float)(i % b);
-        i /= b;
-    }
-    return r;
-}
-
 // What the draws of the frame share, for the program of each pass
 static void frame_uniforms(const mesh_program_t* p, const frame_t* f) {
     const md_gl_surfaces_desc_t* desc = f->desc;
@@ -1254,8 +1243,8 @@ bool md_gl_surfaces_draw(md_gl_surfaces_t* ctx, md_gl_surfaces_history_t* h, con
         f.mesh_proj = f.proj;
         if (memcmp(&f.proj, &f.proj_no_jitter, sizeof(md_float4x4_t)) == 0) {
             md_float4x4_t J = md_float4x4_ident();
-            J.elem[3][0] = 2.0f * (halton(h->frame + 1, 2) - 0.5f) / (float)width;
-            J.elem[3][1] = 2.0f * (halton(h->frame + 1, 3) - 0.5f) / (float)height;
+            J.elem[3][0] = 2.0f * (md_halton((int)h->frame + 1, 2) - 0.5f) / (float)width;
+            J.elem[3][1] = 2.0f * (md_halton((int)h->frame + 1, 3) - 0.5f) / (float)height;
             f.mesh_proj = md_float4x4_mul(J, f.proj);
         }
         f.index = h->first + h->frame;
