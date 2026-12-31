@@ -452,8 +452,8 @@ and Colab and in a saved page without a network; and the page matches `md_gl` in
 
 **2. Steps.** Geometries, vibrations and trajectories, a slider and a play button in the page, a curve of values under it.
 *Done when* an optimization, an IRC, a vibration and an MD trajectory play in a saved page, and the view stays as it was turned. *Done* on
-2026-12-31, trajectories last: all frames of a file, thinned evenly where the page would be large. Of a protein in water the page has the water too, in
-every frame. A molecule made of some atoms of a file would need a function in mdlib that takes a part of a system, which there is none of yet.
+2026-12-31, trajectories last: all frames of a file, thinned evenly where the page would be large. A molecule can be some
+of the atoms of its file (`md_system_copy_atoms`), so that a page of a protein in water has only the protein: 601 frames in 13 MB, and not 55 in 46.
 
 **3. Orbitals and densities.** The compute device made on first use, headless, with the CPU as fallback and a warning. From arrays or a
 file: orbitals with spin, NTOs, densities, attachment and detachment. Translucent surfaces, several of them as steps, a settable
