@@ -63,6 +63,7 @@ set (SRC_FILES
     test_monomer.c
     test_geom.c
     test_system_state.c
+    test_vlx_basis.c
     test_sort.c
     test_hierarchy.c
     test_backbone.c

@@ -280,6 +280,8 @@ set(MD_IO_FILES
   src/io/md_tpr.h
   src/io/md_trr.c
   src/io/md_trr.h
+  src/io/md_vlx_basis.c
+  src/io/md_vlx_basis.h
   src/io/md_xdr.h
   src/io/md_xtc.c
   src/io/md_xtc.h

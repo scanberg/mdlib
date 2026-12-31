@@ -1,4 +1,5 @@
 ﻿#include <md_vlx.h>
+#include <md_vlx_basis.h>
 
 #include <core/md_file.h>
 #include <core/md_path.h>
@@ -128,40 +129,6 @@ https://github.com/VeloxChem/VeloxChem which is released under the LGPL-3.0 lice
 
 */
 
-// Single contracted basis function
-typedef struct basis_set_func_t {
-	uint8_t  type; // Azimuthal Quantum Number
-	uint8_t  param_count;
-	uint16_t param_offset;
-} basis_set_func_t;
-
-typedef struct basis_set_basis_t {
-	uint8_t  max_type;
-	uint8_t  basis_func_count;
-	uint16_t basis_func_offset;
-} basis_set_basis_t;
-
-typedef struct basis_set_t {
-	md_str_t identifier;
-	struct {
-		size_t count;
-		double* exponents;
-		double* normalization_coefficients;
-	} param;
-
-	struct {
-		size_t count;
-		basis_set_func_t* data;
-	} basis_func;
-
-	// The atom basis entries are implicitly stored in the order of atomic numbers
-	// 0 is a NULL entry, 1 = Hydrogen, 2 = Helium etc.
-	struct {
-		size_t count;
-		basis_set_basis_t* data;
-	} atom_basis;
-} basis_set_t;
-
 // New format
 
 typedef struct vlx_1d_data_t {
@@ -250,7 +217,8 @@ typedef struct vlx_mm_t {
 
 
 typedef struct vlx_t {
-	basis_set_t basis_set;
+	// Of the QM atoms, in the basis set the file names (vlx_resolve_basis_set). Without shells when it names none
+	md_gto_basis_t basis;
 
 	md_str_t  basis_set_ident;
 	md_str_t  dft_func_label;
@@ -284,7 +252,7 @@ typedef struct vlx_t {
 	int* local_to_global_atom_idx; // Maps local atom indices to global system indices for subsystems. NULL if not a subsystem.
 	// ao_remap[shell_ao_idx] = vlx_ao_idx
 	// Maps from shell order (angl→atom→func→isph) to VeloxChem matrix row order (angl→isph→atom→func).
-	// Built by vlx_resolve_basis_set() straight after the core block; used to read every AO matrix the
+	// Built by vlx_resolve_basis_set() (md_vlx_basis_ao_rows) straight after the core block; used to read every AO matrix the
 	// file carries - C, D and the density properties - in shell order.
 	int* ao_remap;
 	const struct md_executor_t* executor;	// what the loader's heavy loops run on (md_executor.h); NULL: the calling thread
@@ -383,7 +351,6 @@ static md_double3_t vlx_scf_ground_state_dipole_moment(const vlx_t* vlx);
 static size_t vlx_scf_number_of_molecular_orbitals(const vlx_t* vlx);
 static const double* vlx_scf_mo_occupancy(const vlx_t* vlx, vlx_spin_t spin);
 static const double* vlx_scf_mo_energy(const vlx_t* vlx, vlx_spin_t spin);
-static bool vlx_gto_basis_extract(md_gto_basis_t* out, const vlx_t* vlx, struct md_allocator_i* alloc);
 static size_t vlx_rsp_number_of_excited_states(const vlx_t* vlx);
 static const md_double3_t* vlx_rsp_electric_transition_dipole_moments(const vlx_t* vlx);
 static const md_double3_t* vlx_rsp_magnetic_transition_dipole_moments(const vlx_t* vlx);
@@ -400,401 +367,6 @@ static bool vlx_system_begin(vlx_t* vlx, md_system_state_t* state);
 // densities and transition densities computed from it; the NTOs; and the dipole groups, whose origin
 // is a property of the molecule rather than of any one block.
 static void vlx_publish_whole_file_attributes(struct md_system_t* sys, const vlx_t* vlx);
-
-static int char_to_angular_momentum_type(int c) {
-	switch (c) {
-	case 'S': return 0;
-	case 'P': return 1;
-	case 'D': return 2;
-	case 'F': return 3;
-	case 'G': return 4;
-	// Parsed so that a basis file which has them for some elements can be read at all (VeloxChem's CC-PVQZ has h
-	// functions for the transition metals); a molecule that would use one is refused in vlx_resolve_basis_set.
-	case 'H': return 5;
-	case 'I': return 6;
-	default: return -1;
-	}
-}
-
-static inline basis_set_basis_t* basis_set_get_atom_basis(const basis_set_t* basis_set, int atomic_number) {
-	if (atomic_number < (int)basis_set->atom_basis.count) {
-		return basis_set->atom_basis.data + atomic_number;
-	}
-	return NULL;
-}
-
-static inline int compute_max_angular_momentum(const basis_set_t* basis_set, const md_atomic_number_t* atomic_numbers, size_t count) {
-	MD_ASSERT(basis_set);
-	MD_ASSERT(atomic_numbers);
-	int max_angl = 0;
-	for (size_t i = 0; i < count; ++i) {
-		const basis_set_basis_t* atom_basis = basis_set_get_atom_basis(basis_set, atomic_numbers[i]);
-		max_angl = MD_MAX(max_angl, (int)atom_basis->max_type);
-	}
-	return max_angl;
-}
-
-typedef struct basis_func_t {
-    int type;
-    int count;
-    double* exponents;
-    double* normalization_coefficients;
-} basis_func_t;
-
-static inline basis_func_t get_basis_func(const basis_set_t* basis_set, int basis_func_idx) {
-	basis_set_func_t func = basis_set->basis_func.data[basis_func_idx];
-	return (basis_func_t) {
-		.type = func.type,
-		.count = func.param_count,
-		.exponents = basis_set->param.exponents + func.param_offset,
-		.normalization_coefficients = basis_set->param.normalization_coefficients + func.param_offset,
-	};
-}
-
-static size_t basis_set_extract_atomic_basis_func_angl(basis_func_t* out_funcs, size_t cap_funcs, const basis_set_t* basis_set, int atomic_number, int angl) {
-    size_t count = 0;
-
-    basis_set_basis_t* atom_basis = basis_set_get_atom_basis(basis_set, atomic_number);
-    if (atom_basis) {
-        int beg = atom_basis->basis_func_offset;
-        int end = atom_basis->basis_func_offset + atom_basis->basis_func_count;
-        for (int i = beg; i < end; ++i) {
-            if (count == cap_funcs) break;
-            if (basis_set->basis_func.data[i].type == angl) {
-                out_funcs[count++] = get_basis_func(basis_set, i);
-            }
-        }
-    }
-
-    return count;
-}
-
-static size_t basis_set_count_atomic_basis_func(const basis_set_t* basis_set, int atomic_number, int angl) {
-    size_t count = 0;
-    basis_set_basis_t* atom_basis = basis_set_get_atom_basis(basis_set, atomic_number);
-    if (atom_basis) {
-        int beg = atom_basis->basis_func_offset;
-        int end = atom_basis->basis_func_offset + atom_basis->basis_func_count;
-        for (int i = beg; i < end; ++i) {
-            if (basis_set->basis_func.data[i].type == angl) {
-                count++;
-            }
-        }
-    }
-    return count;
-}
-
-// The number of atomic orbitals the basis set spans over the molecule, in VeloxChem's spherical basis
-// or in the Cartesian one md_gto_basis_t uses.
-// A pure function of the basis set and the nuclear charges - nothing any computed block holds - which
-// is what lets the AO dimension be known before, and without, an SCF block.
-//
-// Returns 0 when an atom's element is not in the basis set. A basis that does not cover the molecule
-// has no AO count: a partial sum would be a wrong number that every dimension check downstream then
-// agrees with, where 0 stops the load at the point the cause is still visible.
-static size_t vlx_basis_num_ao(const vlx_t* vlx, bool cartesian) {
-	MD_ASSERT(vlx);
-	if (!vlx->basis_set.atom_basis.count || !vlx->atomic_numbers) {
-		return 0;
-	}
-
-
-	size_t count = 0;
-	for (size_t i = 0; i < vlx->number_of_atoms; ++i) {
-		const int z = (int)vlx->atomic_numbers[i];
-		const basis_set_basis_t* atom_basis = basis_set_get_atom_basis(&vlx->basis_set, z);
-		if (!atom_basis || atom_basis->basis_func_count == 0) {
-			MD_LOG_ERROR("Basis set '" MD_STR_FMT "' has no functions for atom %zu (Z = %i)", MD_STR_ARG(vlx->basis_set_ident), i, z);
-			return 0;
-		}
-		for (size_t j = 0; j < atom_basis->basis_func_count; ++j) {
-			const basis_set_func_t* func = &vlx->basis_set.basis_func.data[atom_basis->basis_func_offset + j];
-			count += cartesian ? md_gto_num_cart_ao(func->type) : md_gto_num_sph_ao(func->type);
-		}
-	}
-	return count;
-}
-
-static size_t vlx_basis_num_sph_ao(const vlx_t* vlx) {
-	return vlx_basis_num_ao(vlx, false);
-}
-
-// The Cartesian count: the AO dimension of the orbitals as they are held and published (vlx_read_orbitals).
-static size_t vlx_basis_num_cart_ao(const vlx_t* vlx) {
-	return vlx_basis_num_ao(vlx, true);
-}
-
-// Build a permutation table that maps from shell order (angl→atom→func→isph)
-// to VeloxChem matrix row order (angl→isph→atom→func).
-// ao_remap[shell_ao_idx] = vlx_ao_idx.
-// Returns the total number of AOs (length of the table), or 0 on failure.
-static bool build_ao_remap(int* out_remap, size_t capacity, const vlx_t* vlx) {
-	MD_ASSERT(out_remap);
-	MD_ASSERT(vlx);
-
-	int natoms   = (int)vlx->number_of_atoms;
-	int max_angl = compute_max_angular_momentum(&vlx->basis_set, vlx->atomic_numbers, vlx->number_of_atoms);
-
-	// First, count total AOs
-	size_t num_aos = 0;
-	for (int angl = 0; angl <= max_angl; angl++) {
-		int nsph = (int)md_gto_num_sph_ao((uint32_t)angl);
-		for (int atomidx = 0; atomidx < natoms; atomidx++) {
-			int idelem = vlx->atomic_numbers[atomidx];
-			size_t num_funcs = basis_set_count_atomic_basis_func(&vlx->basis_set, idelem, angl);
-			num_aos += (size_t)nsph * num_funcs;
-		}
-	}
-
-	if (num_aos != capacity) {
-		MD_LOG_ERROR("Capacity of remap table did not match the number of AOs found in the basis set");
-		return false;
-	}
-
-	md_memset(out_remap, 0, sizeof(int) * num_aos);
-
-	// VeloxChem matrix AO index: angl → isph → atom → func
-	// Shell AO index:            angl → atom → func → isph
-	//
-	// We walk shell order (outer loop) and record where each entry maps in VLX order.
-	// vlx_ao_start[angl][isph][atom] is needed. We pre-compute the vlx base offset per
-	// (angl, isph, atom) by walking the vlx ordering once.
-
-	// Compute vlx_base[angl][isph][atomidx] = starting VLX AO index for that group.
-	// Flat: vlx_base[angl * (max_angl+1) * natoms + isph * natoms + atomidx]
-	// But isph is up to 2*max_angl+1. Use a temp VLA-style allocation.
-	int max_nsph = 2 * max_angl + 1;
-	md_temp_scope_t temp = md_temp_begin();
-	int* vlx_base = (int*)md_temp_alloc(temp, sizeof(int) * (max_angl + 1) * max_nsph * natoms);
-	int* vlx_num  = (int*)md_temp_alloc(temp, sizeof(int) * (max_angl + 1) * natoms);
-	md_memset(vlx_base, 0, sizeof(int) * (max_angl + 1) * max_nsph * natoms);
-	md_memset(vlx_num,  0, sizeof(int) * (max_angl + 1) * natoms);
-
-	// Count funcs per (angl, atom) so we know stride for vlx_base
-	for (int angl = 0; angl <= max_angl; angl++) {
-		for (int atomidx = 0; atomidx < natoms; atomidx++) {
-			int idelem = vlx->atomic_numbers[atomidx];
-			basis_func_t bf[128];
-			size_t nf = basis_set_extract_atomic_basis_func_angl(bf, MD_COUNTOF(bf), &vlx->basis_set, idelem, angl);
-			vlx_num[angl * natoms + atomidx] = (int)nf;
-		}
-	}
-
-	// Walk VLX order to fill vlx_base
-	int vlx_idx = 0;
-	for (int angl = 0; angl <= max_angl; angl++) {
-		int nsph = (int)md_gto_num_sph_ao((uint32_t)angl);
-		for (int isph = 0; isph < nsph; isph++) {
-			for (int atomidx = 0; atomidx < natoms; atomidx++) {
-				vlx_base[angl * max_nsph * natoms + isph * natoms + atomidx] = vlx_idx;
-				vlx_idx += vlx_num[angl * natoms + atomidx];
-			}
-		}
-	}
-
-	// Now walk shell order and fill remap
-	int shell_idx = 0;
-	for (int angl = 0; angl <= max_angl; angl++) {
-		int nsph = (int)md_gto_num_sph_ao((uint32_t)angl);
-		for (int atomidx = 0; atomidx < natoms; atomidx++) {
-			int nfuncs = vlx_num[angl * natoms + atomidx];
-			for (int funcidx = 0; funcidx < nfuncs; funcidx++) {
-				for (int isph = 0; isph < nsph; isph++, shell_idx++) {
-					int base = vlx_base[angl * max_nsph * natoms + isph * natoms + atomidx];
-					out_remap[shell_idx] = base + funcidx;
-				}
-			}
-		}
-	}
-
-	md_temp_end(temp);
-	return true;
-}
-
-static inline double compute_overlap(basis_func_t func, int i, int j) {
-	const double fab  = 1.0 / (func.exponents[i] + func.exponents[j]);
-	const double fab2 = fab * fab;
-	const double ovl = func.normalization_coefficients[i] * func.normalization_coefficients[j] * pow(MD_PI * fab, 1.5);
-
-	switch (func.type) {
-	case 0: return ovl;
-	case 1: return 0.5 * fab * ovl;
-	case 2: return 3.0 * fab2 * ovl;
-	case 3: return 7.5 * fab2 * fab * ovl;
-	case 4: return 420.0 * fab2 * fab2 * ovl;
-	case 5: return 1890.0 * fab2 * fab2 * fab * ovl;
-	case 6: return 41580.0 * fab2 * fab2 * fab2 * ovl;
-	default:
-		MD_ASSERT(false);
-		return 0;
-	}
-}
-
-static void rescale_basis_func(basis_func_t func) {
-	const double fpi = 2.0 / MD_PI;
-
-	for (int i = 0; i < func.count; i++) {
-		func.normalization_coefficients[i] *= pow(func.exponents[i] * fpi, 0.75);
-	}
-
-	if (func.type < 0 || 6 < func.type) {
-		MD_LOG_DEBUG("Invalid basis function type supplied in rescaling");
-		return;
-	}
-
-	static const double f_table[] = {
-		0,
-		2.0,
-		1.15470053837925152902, // 2.0 / sqrt(3.0)
-		1.03279555898864450271, // 4.0 / sqrt(15.0)
-		0.19518001458970663587, // 2.0 / sqrt(105.0)
-		0.13012000972647109058, // 4.0 / sqrt(945.0)
-		0.03923265908909997910, // 4.0 / sqrt(10395.0)
-	};
-
-	double f = f_table[func.type];
-	double e = (double)func.type * 0.5;
-
-	for (int i = 0; i < func.count; i++) {
-		func.normalization_coefficients[i] *= pow(f * func.exponents[i], e);
-	}
-}
-
-static void normalize_basis_set(basis_set_t* basis_set) {
-	for (size_t func_idx = 0; func_idx < basis_set->basis_func.count; ++func_idx) {
-		basis_func_t func = get_basis_func(basis_set, (int)func_idx);
-		// uncontracted basis, set expansion coeficient to 1.0
-		if (func.count == 1) func.normalization_coefficients[0] = 1.0;
-
-		// normalize primitive GBFs
-		rescale_basis_func(func);
-
-		// compute overlap
-		double ovl = 0.0;
-		for (int i = 0; i < func.count; i++) {
-			ovl += compute_overlap(func, i, i);
-			for (int j = i + 1; j < func.count; j++) {
-				ovl += 2.0 * compute_overlap(func, i, j);
-			}
-		}
-
-		// renormalize primitive BFs
-		ovl = 1.0 / sqrt(ovl);
-		for (int i = 0; i < func.count; i++) {
-			func.normalization_coefficients[i] *= ovl;
-		}
-	}
-}
-
-static bool parse_basis_set(basis_set_t* basis_set, md_reader_i* reader, md_allocator_i* alloc) {
-	md_memset(basis_set, 0, sizeof(basis_set_t));
-
-	md_str_t line;
-	md_str_t tok[4];
-	size_t line_count = 0;
-
-	// Insert null_basis element for index 0
-	const basis_set_basis_t null_basis = {0};
-
-	basis_set_basis_t* curr_atom_basis = NULL;
-	while (md_reader_extract_line(reader, &line)) {
-		line_count += 1;
-		md_str_t line_original = line;
-		size_t num_tok = md_parse_next_tokens(tok, MD_COUNTOF(tok), &line);
-		if (!num_tok) continue;
-
-		if ((num_tok == 2 || num_tok == 3) && md_str_eq(tok[0], MD_STR_LIT("@BASIS_SET"))) {
-			// In the case of renamed identifiers using the alias table, there is an additional token which provides the original identifier (prepended with an !)
-			md_str_t ident = {0};
-			if (num_tok == 2)
-				ident = tok[1];
-			else {
-				ident = md_str_substr(tok[2], 1, SIZE_MAX);
-			}
-			MD_LOG_DEBUG("Parsing Basis Set with identifier: '" MD_STR_FMT "'", MD_STR_ARG(ident));
-			basis_set->identifier = md_alloc_str(alloc, ident);
-		}
-		else if (num_tok == 2 && md_str_eq(tok[0], MD_STR_LIT("@ATOMBASIS"))) {
-			int atomic_number = md_atomic_number_from_symbol(tok[1], true);
-			if (atomic_number == 0) {
-				MD_LOG_ERROR("Unrecognized element '" MD_STR_FMT "' in basis set", MD_STR_ARG(tok[1]));
-				return false;
-			}
-			basis_set_basis_t atom_basis = {
-				.max_type = 0,
-				.basis_func_count = 0,
-				.basis_func_offset = (uint16_t)basis_set->basis_func.count,
-			};
-
-			// Grow the array and fill in slots with null_basis
-			while ((int)md_array_size(basis_set->atom_basis.data) < atomic_number) {
-				md_array_push(basis_set->atom_basis.data, null_basis, alloc);
-			}
-
-			md_array_push(basis_set->atom_basis.data, atom_basis, alloc);
-			curr_atom_basis = md_array_last(basis_set->atom_basis.data);
-
-			basis_set->atom_basis.count = md_array_size(basis_set->atom_basis.data);
-		}
-		else if (num_tok == 1 && md_str_eq(tok[0], MD_STR_LIT("@END"))) {
-			curr_atom_basis = NULL;
-		}
-		else if (num_tok == 3) {
-			int type = char_to_angular_momentum_type(tok[0].ptr[0]);
-			if (type == -1) {
-				MD_LOG_ERROR("Unrecognized angular momentum type '" MD_STR_FMT "' in basis set", MD_STR_ARG(tok[0]));
-				MD_LOG_ERROR("This occured on line %zu: '" MD_STR_FMT "'", line_count, MD_STR_ARG(line_original));
-
-				return false;
-			}
-			int count = (int)md_parse_int(tok[1]);
-			if (count == 0 || count > 255) {
-				MD_LOG_ERROR("Invalid number of coefficients in atom basis in basis set");
-				return false;
-			}
-
-			if (curr_atom_basis == NULL) {
-				MD_LOG_ERROR("No atom basis has been defined for supplied coefficients");
-				return false;
-			}
-
-			// We have a new basis function for the current atom basis
-			basis_set_func_t basis_func = {
-				.type = (uint8_t)type,
-				.param_count = (uint8_t)count,
-				.param_offset = (uint16_t)basis_set->param.count,
-			};
-			md_array_push(basis_set->basis_func.data, basis_func, alloc);
-			basis_set->basis_func.count += 1;
-
-			for (int i = 0; i < count; ++i) {
-				if (!md_reader_extract_line(reader, &line)) {
-					MD_LOG_ERROR("Failed to parse coefficients in atom basis function");
-					return false;
-				}
-				num_tok = md_parse_next_tokens(tok, MD_COUNTOF(tok), &line);
-				if (num_tok != 2) {
-					MD_LOG_ERROR("Unexpected number of parameters in atom basis function coefficients");
-					return false;
-				}
-				char buf[64];
-				md_str_copy_to_char_buf(buf, sizeof(buf), tok[0]);
-
-				double exponent = md_parse_float(tok[0]);
-				double coeff    = md_parse_float(tok[1]);
-				
-				md_array_push(basis_set->param.exponents, exponent, alloc);
-				md_array_push(basis_set->param.normalization_coefficients, coeff, alloc);
-				basis_set->param.count += 1;
-			}
-
-			curr_atom_basis->basis_func_count += 1;
-			curr_atom_basis->max_type = MD_MAX(curr_atom_basis->max_type, (uint8_t)type);
-		}
-	}
-
-	return true;
-}
 
 // Every HDF5 call this reader makes is made inside one of these scopes: the shared mdlib HDF5 lock
 // (md_hdf5.h), which serialises it against the other HDF5 readers and the providers they leave behind,
@@ -1843,12 +1415,8 @@ static bool vlx_read_orbitals(vlx_2d_data_t* out, md_attribute_id_t* out_id, vlx
 		return true;
 	}
 
-	md_temp_scope_t temp = md_temp_begin();
-	md_gto_basis_t basis = {0};
-	const bool fits = vlx_gto_basis_extract(&basis, vlx, md_temp_allocator(temp)) && md_gto_basis_num_sph_ao(&basis) == num_ao;
-	const size_t n_cart = fits ? md_gto_basis_num_ao(&basis) : 0;
-	md_temp_end(temp);
-	if (!fits) {
+	const size_t n_cart = md_gto_basis_num_ao(&vlx->basis);
+	if (vlx->num_sph_ao != num_ao) {
 		MD_LOG_ERROR("%s: the basis set does not span the %zu atomic orbitals the orbitals are over", dataset, num_ao);
 		return false;
 	}
@@ -1929,7 +1497,7 @@ static bool validate_orbital_canonical_layout(const vlx_orbital_t* orb, size_t n
 // The orbitals in canonical [MO x AO] layout over the Cartesian AOs of the basis set
 static bool validate_scf_canonical_layout(const vlx_t* vlx) {
 	MD_ASSERT(vlx);
-	const size_t num_ao = vlx_basis_num_cart_ao(vlx);
+	const size_t num_ao = md_gto_basis_num_ao(&vlx->basis);
 	if (num_ao == 0) {
 		return true;
 	}
@@ -4451,7 +4019,6 @@ static bool vlx_resolve_basis_set(vlx_t* vlx, md_str_t filename) {
 	md_allocator_i* temp_alloc = md_temp_allocator(temp);
 	bool result = false;
 
-	const size_t cap = MD_KILOBYTES(16);
 	md_str_writer_t sb = md_str_writer_create(temp_alloc);
 
 	md_str_t ident = resolve_basis_set_ident(vlx->basis_set_ident);
@@ -4468,8 +4035,7 @@ static bool vlx_resolve_basis_set(vlx_t* vlx, md_str_t filename) {
 	// The basis folder beside the executable first, then the folder of the file itself.
 	md_str_writer_fmt(&sb, MD_STR_FMT "%s/" MD_STR_FMT, MD_STR_ARG(exe_dir), MD_VLX_BASIS_FOLDER, MD_STR_ARG(ident));
 	md_str_t basis_filepath = md_str_writer_to_str(&sb);
-	md_file_t basis_file = {0};
-	if (!md_file_open(&basis_file, basis_filepath, MD_FILE_READ)) {
+	if (!md_path_is_valid(basis_filepath)) {
 		md_str_t folder = md_path_folder(filename);
 		if (md_str_empty(folder)) {
 			MD_LOG_ERROR("An error occured when extracting the path to supplied file");
@@ -4479,44 +4045,21 @@ static bool vlx_resolve_basis_set(vlx_t* vlx, md_str_t filename) {
 		md_str_writer_push_str(&sb, folder);
 		md_str_writer_push_str(&sb, ident);
 		basis_filepath = md_str_writer_to_str(&sb);
-		if (!md_file_open(&basis_file, basis_filepath, MD_FILE_READ)) {
+		if (!md_path_is_valid(basis_filepath)) {
 			MD_LOG_ERROR("Could not find basis file corresponding to identifier: '" MD_STR_FMT "'", MD_STR_ARG(ident));
 			goto done;
 		}
 	}
 
 	MD_LOG_DEBUG("Attempting to parse VLX basis set from file: '" MD_STR_FMT "'", MD_STR_ARG(basis_filepath));
-	md_file_reader_t basis_reader;
-	md_file_reader_init(&basis_reader, basis_file, cap, md_temp_allocator(temp));
-	const bool parse_result = parse_basis_set(&vlx->basis_set, &basis_reader.r, vlx->arena);
-	md_file_reader_close(&basis_reader);
-	md_file_close(&basis_file);
-	if (!parse_result) {
-		MD_LOG_ERROR("An error occured when parsing the basis set for veloxchem data");
-		goto done;
-	}
-	normalize_basis_set(&vlx->basis_set);
-
-	for (size_t i = 0; i < vlx->number_of_atoms; ++i) {
-		const basis_set_basis_t* atom_basis = basis_set_get_atom_basis(&vlx->basis_set, vlx->atomic_numbers[i]);
-		if (atom_basis && atom_basis->max_type > MD_GTO_MAX_ANGULAR_MOMENTUM) {
-			MD_LOG_ERROR("Basis set '" MD_STR_FMT "' has %c functions for atom %zu (Z = %i), past the %c functions mdlib evaluates",
-				MD_STR_ARG(vlx->basis_set_ident), "SPDFGHI"[atom_basis->max_type], i, (int)vlx->atomic_numbers[i], "SPDFGHI"[MD_GTO_MAX_ANGULAR_MOMENTUM]);
-			goto done;
-		}
-	}
-
-	vlx->num_sph_ao = vlx_basis_num_sph_ao(vlx);
-	if (vlx->num_sph_ao == 0) {
-		MD_LOG_ERROR("Basis set '" MD_STR_FMT "' does not cover this molecule", MD_STR_ARG(vlx->basis_set_ident));
+	if (!md_vlx_basis_init_from_file(&vlx->basis, basis_filepath, vlx->atomic_numbers, vlx->number_of_atoms, vlx->arena)) {
+		MD_LOG_ERROR("Basis set '" MD_STR_FMT "' could not be read for this molecule", MD_STR_ARG(vlx->basis_set_ident));
 		goto done;
 	}
 
+	vlx->num_sph_ao = md_gto_basis_num_sph_ao(&vlx->basis);
 	md_array_resize(vlx->ao_remap, vlx->num_sph_ao, vlx->arena);
-	if (!build_ao_remap(vlx->ao_remap, vlx->num_sph_ao, vlx)) {
-		MD_LOG_ERROR("Failed to build AO remap table");
-		goto done;
-	}
+	md_vlx_basis_ao_rows(vlx->ao_remap, &vlx->basis);
 
 	result = true;
 done:
@@ -5734,7 +5277,7 @@ void vlx_publish_whole_file_attributes(md_system_t* sys, const vlx_t* vlx) {
 	//
 	// These land on FORMAT NEUTRAL paths, unlike the vlx/ tree above, because they are not this
 	// program's output: md_gto_basis_t is mdlib's own normalised Cartesian representation, and
-	// vlx_gto_basis_extract is the conversion into it. Another QM reader fills the same paths
+	// md_vlx_basis_init_from_file is the conversion into it. Another QM reader fills the same paths
 	// with the same meaning, which is the test a path has to pass to lose its prefix.
 	//
 	// The shell list is published as four columns rather than as md_gto_shell_t records. A record
@@ -5743,11 +5286,8 @@ void vlx_publish_whole_file_attributes(md_system_t* sys, const vlx_t* vlx) {
 	// interleave in md_gto_basis_extract_attributes, paid when a consumer builds a basis rather
 	// than per evaluation.
 	{
-		md_temp_scope_t temp = md_temp_begin_avoid(sys->alloc);
-		md_gto_basis_t basis = {0};
-
-		if (vlx_gto_basis_extract(&basis, vlx, md_temp_allocator(temp))) {
-			md_qm_publish_basis(sys, &basis);
+		if (vlx->basis.num_shells > 0) {
+			md_qm_publish_basis(sys, &vlx->basis);
 
 			// The AO overlap S, {A,A} and symmetric. It belongs to the BASIS and not to a spin
 			// channel: both channels and every density in this table are expressed against this
@@ -5771,7 +5311,7 @@ void vlx_publish_whole_file_attributes(md_system_t* sys, const vlx_t* vlx) {
 			// (vlx_read_orbitals): the conversion wrote them straight into the table, so there is no
 			// second copy to publish here. The coefficients were checked against the same basis set
 			// then, so disagreeing here is a bug in this file rather than in the data.
-			const size_t num_ao       = md_gto_basis_num_ao(&basis);
+			const size_t num_ao       = md_gto_basis_num_ao(&vlx->basis);
 			const size_t coeff_num_ao = number_of_atomic_orbitals(&vlx->scf.alpha);
 			// The ground state densities are not published: a consumer makes one from these orbitals and
 			// their occupations (md_qm_density_factors, as tiles md_gto_dmat).
@@ -5779,8 +5319,6 @@ void vlx_publish_whole_file_attributes(md_system_t* sys, const vlx_t* vlx) {
 				MD_LOG_ERROR("MO coefficients span %zu AOs but the basis has %zu", coeff_num_ao, num_ao);
 			}
 		}
-
-		md_temp_end(temp);
 	}
 
 	// The number of EXCITED STATES, which only a linear response resolves.
@@ -6344,47 +5882,6 @@ const double* vlx_scf_mo_energy(const vlx_t* vlx, vlx_spin_t type) {
 		}
 	}
 	return NULL;
-}
-
-bool vlx_gto_basis_extract(md_gto_basis_t* out, const vlx_t* vlx, md_allocator_i* alloc) {
-	if (!vlx || !out) return false;
-	MD_ASSERT(alloc);
-
-	md_memset(out, 0, sizeof(*out));
-
-	int natoms   = (int)vlx->number_of_atoms;
-	int max_angl = compute_max_angular_momentum(&vlx->basis_set, vlx->atomic_numbers, vlx->number_of_atoms);
-
-	// Emit one shell per contracted function, ordered angl -> atom -> func.
-	// MO coefficient vectors stored in vlx are already permuted to this order
-	// by build_ao_remap() applied at parse time.
-	for (int angl = 0; angl <= max_angl; angl++) {
-		for (int atomidx = 0; atomidx < natoms; atomidx++) {
-			int idelem = vlx->atomic_numbers[atomidx];
-			basis_func_t basis_funcs[128];
-			size_t num_basis_funcs = basis_set_extract_atomic_basis_func_angl(
-				basis_funcs, MD_COUNTOF(basis_funcs), &vlx->basis_set, idelem, angl);
-
-			for (size_t funcidx = 0; funcidx < num_basis_funcs; funcidx++) {
-				const basis_func_t* bf = &basis_funcs[funcidx];
-				md_gto_shell_t shell = {
-					.atom_idx         = (uint32_t)atomidx,
-					.primitive_offset = out->num_primitives,
-					.num_primitives   = (uint32_t)bf->count,
-					.l                = (uint32_t)angl,
-				};
-				md_array_push(out->shells, shell, alloc);
-				out->num_shells++;
-
-				for (int ip = 0; ip < bf->count; ip++) {
-					md_array_push(out->alpha, (float)bf->exponents[ip], alloc);
-					md_array_push(out->coeff, (float)bf->normalization_coefficients[ip], alloc);
-					out->num_primitives++;
-				}
-			}
-		}
-	}
-	return out->num_shells > 0;
 }
 
 
