@@ -363,18 +363,20 @@ with the same title share it. What does not fit is refused with a message, and t
 ## What the three have in common
 
 Read on 2026-12-31 in VIAMD, OpenSpace's molecule module (`feature/update-mdlib`) and pymdlib, once pymdlib had what it needs: what two or three of
-them each have their own code for, and which would do as one function of mdlib. A proposal; nothing of it is moved.
+them each had their own code for, and which would do as one function of mdlib.
 
-**Small, and copies of each other.** Functions without a state of their own, each with a test:
+**Small, and copies of each other: moved.** Functions without a state of their own, each with a test. VIAMD and pymdlib use them, OpenSpace is as it was:
 
-| What | Where it is now | Why |
+| What | In mdlib | What OpenSpace has in its place |
 |---|---|---|
-| The longest bond that is drawn | `bond_length_limit` (VIAMD `main.cpp`), `glRep` (OpenSpace `representation.cpp`), `pymd_scene_set_points` | Three copies which are no longer the same. In a cell that is periodic along two axes only, the first two take the size 0 of the third for its width, and leave out all bonds above 3 Å, such as those of coarse grained beads |
-| The weights of the secondary structure: single coils filled in, changes of one frame left out, the blend between frames | VIAMD `viamd.cpp`, OpenSpace `animatedmolecule.cpp`. pymdlib does none of it | The same rules written twice, and a cartoon looks otherwise in the third |
-| A state between frames: positions, cell and the above | `interpolate_system_state` (VIAMD), `AnimatedMolecule::setFrame` (OpenSpace) | The same, but for the B-spline and the linear one, which only VIAMD has. pymdlib will need it for the frames of a file |
-| The basis sets of VeloxChem: the file, the norms, the order of the functions | `md_vlx.c`, where it is static, and `pymd_orbital.c` | About 130 lines twice, and an error in it is a wrong orbital |
-| Threads for `md_executor_t` | `pymd_threads.c`, the pool of `benchmark/bench.c`. OpenSpace gives none, so it infers bonds on one thread | mdlib has the interface and nothing behind it. VIAMD keeps its own |
-| A file with the positions from another one | `load`, `load_coordinates` (VIAMD `loader.cpp`). pymdlib refuses such a topology, OpenSpace does not look whether it is one | All of it is by `md_io_format_info_t` already |
+| The longest bond that is drawn | `md_gl_max_bond_length` (`md_gl_mol.h`) | `glRep` (`representation.cpp`). In a cell that is periodic along two axes only it takes the size 0 of the third for its width, and leaves out all bonds above 3 Å, such as those of coarse grained beads. VIAMD did too |
+| The weights of the secondary structure of one, two or four frames: single coils filled in, changes of one frame left out, the blend | `md_gl_secondary_structure_weights` (`md_gl_mol.h`) | `animatedmolecule.cpp`, with the jumps that VIAMD had: a coil is filled after the blend, and a change of one frame is told from neighbors that were changed already |
+| A state between frames: positions and cell | `md_system_state_interpolate` (`md_system_state.h`) | `AnimatedMolecule::setFrame`, linear |
+| The basis sets of VeloxChem: the file, the norms, the order of the functions | `md_vlx_basis.h`, without HDF5 | It draws no orbitals |
+| A topology with the coordinates of another file | `md_io_state_init_from_file` (`md_io.h`) | A psf or a prmtop is opened without a look at `MD_IO_FLAG_NEEDS_COORDINATES`, and then has none |
+
+**Threads stay with the programs.** mdlib takes an `md_executor_t` and has nothing behind it, as before. VIAMD gives it its task system, pymdlib one pool for
+the process, for everything that takes one. OpenSpace gives none to `md_system_infer`, so it finds bonds on one thread.
 
 **Larger, and worth it after those:**
 
