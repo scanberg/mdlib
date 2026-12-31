@@ -311,6 +311,10 @@ set(MD_GFX_FILES
   src/gfx/md_gl_mol.h
   src/gfx/md_gl_post.c
   src/gfx/md_gl_post.h
+  src/gfx/md_gl_rt.c
+  src/gfx/md_gl_rt.h
+  src/gfx/md_gl_rt_scene.c
+  src/gfx/md_gl_rt_scene.h
   src/gfx/md_gl_surface.c
   src/gfx/md_gl_surface.h
   src/gfx/md_gl_util.c
@@ -461,6 +465,11 @@ set(GL_VOLUME_SHADER_FILES
   src/shaders/volume/volume_point_colors.comp
 )
 
+set(GL_RT_SHADER_FILES
+  src/shaders/rt/rt_trace.frag
+  src/shaders/rt/rt_filter.frag
+)
+
 set(GL_LABEL_SHADER_FILES
   src/shaders/label/label.vert
   src/shaders/label/label.frag
@@ -592,6 +601,7 @@ create_resources("${GL_GBUFFER_SHADER_FILES}" "gen/gl_gbuffer_shaders.inl")
 create_resources("${GL_POST_SHADER_FILES}"    "gen/gl_post_shaders.inl")
 create_resources("${GL_SURFACE_SHADER_FILES}" "gen/gl_surface_shaders.inl")
 create_resources("${GL_VOLUME_SHADER_FILES}"  "gen/gl_volume_shaders.inl")
+create_resources("${GL_RT_SHADER_FILES}"      "gen/gl_rt_shaders.inl")
 create_resources("${GL_LABEL_SHADER_FILES}"   "gen/gl_label_shaders.inl")
 create_resources("src/gfx/md_label_font.r8"   "gen/label_font.inl")
 create_resources("${CMAKE_CURRENT_SOURCE_DIR}/src/vial/prelude.vial" "gen/vial_prelude.inl")

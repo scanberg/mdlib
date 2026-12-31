@@ -7,11 +7,13 @@ precision highp float;
 precision highp int;
 precision highp sampler2D;
 precision highp usampler2D;
+precision highp isampler2D;
 precision highp sampler3D;
 
 // A buffer is a texture of 2048 elements a row
 #define BUFFER      sampler2D
 #define UBUFFER     usampler2D
+#define IBUFFER     isampler2D
 #define FETCH(b, i) texelFetch(b, buffer_at(i), 0)
 
 ivec2 buffer_at(int i) {

@@ -9,7 +9,7 @@
 //   - No number becomes another type by itself: 1.0, not 1, for a float, float(i) for an int, 1u for a uint.
 //   - No array of a struct is written by a variable index, which Direct3D does not take, and WebGL is Direct3D on Windows.
 //   - No #version and no #extension: they are here.
-//   - A buffer is a BUFFER or a UBUFFER (of integers) and read with FETCH, as WebGL2 has no buffer textures.
+//   - A buffer is a BUFFER, a UBUFFER or an IBUFFER (of integers) and read with FETCH, as WebGL2 has no buffer textures.
 
 #extension GL_ARB_conservative_depth : enable
 #extension GL_ARB_shading_language_packing : enable
@@ -17,4 +17,5 @@
 
 #define BUFFER      samplerBuffer
 #define UBUFFER     usamplerBuffer
+#define IBUFFER     isamplerBuffer
 #define FETCH(b, i) texelFetch(b, i)
