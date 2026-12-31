@@ -246,6 +246,9 @@ const int NEAREST = 0;      // The first that stops it
 const int LIGHT   = 1;      // Whether any does, and else what is left of the light (through)
 const int FACES   = 2;      // The translucent faces up to t (crossing)
 const int WITHIN  = 3;      // The media it begins in (within)
+const int ONLY_VOLUMES = 4; // As the first, of the volumes alone
+const int ALL     = 5;      // Nothing: it is known that all of the light comes through,
+const int NONE    = 6;      // or none
 
 #if TRANSLUCENT
 const float FAINT = 0.3;
@@ -509,30 +512,16 @@ bool track(sampler3D volume, sampler2D transfer, sampler3D bounds, int v, vec3 o
 
 #define TRACK(v, light, left) track(u_volume[v], u_transfer[v], u_bounds[v], v, o, d, light, left, t, color)
 
-// All of them, one after the other: each stops the ray by itself, the nearest of where they do counts
-bool volumes_stop(vec3 o, vec3 d, inout float t, inout vec3 color) {
-    float left = 1.0;
-    bool  stopped = TRACK(0, false, left);
+// All of them, one after the other: each stops the ray by itself, the nearest of where they do counts. The light: until there is none
+bool volumes(vec3 o, vec3 d, bool light, inout float left, inout float t, inout vec3 color) {
+    bool stopped = TRACK(0, light, left);
 #if VOLUMES > 1
-    if (TRACK(1, false, left)) stopped = true;
+    if (left > 0.0 && TRACK(1, light, left)) stopped = true;
 #endif
 #if VOLUMES > 2
-    if (TRACK(2, false, left)) stopped = true;
+    if (left > 0.0 && TRACK(2, light, left)) stopped = true;
 #endif
     return stopped;
-}
-
-float volumes_through(vec3 o, vec3 d) {
-    float left = 1.0, t = NOTHING;
-    vec3  color;
-    TRACK(0, true, left);
-#if VOLUMES > 1
-    if (left > 0.0) TRACK(1, true, left);
-#endif
-#if VOLUMES > 2
-    if (left > 0.0) TRACK(2, true, left);
-#endif
-    return left;
 }
 #endif
 
@@ -602,52 +591,14 @@ vec3 sphere_direction(vec2 u) {
     return vec3(r * cos(a), r * sin(a), z);
 }
 
-// ### PATHS ###
-
-// What of the light from the direction d comes to o
-float light_through(vec3 o, vec3 d) {
-    float t = NOTHING;
-    int   solid;
-    if (trace(o, d, LIGHT, t, solid)) return 0.0;
-    float left = 1.0;
-#if TRANSLUCENT
-    left *= through;
-#endif
-#if VOLUMES > 0
-    if (left > 0.0) left *= volumes_through(o, d);
-#endif
-    return left;
-}
-
-// The media at p
-vec4 media_at(vec3 p, vec3 toward_eye) {
-#if TRANSLUCENT
-    float t = NOTHING;
-    int   solid;
-    Ground of = ground;
-    ground = NO_GROUND;
-    trace(p, toward_eye, WITHIN, t, solid);
-    ground = of;
-    return within.w > 1.0e-4 ? max(within, 0.0) : vec4(0.0);
-#else
-    return vec4(0.0);
-#endif
-}
+// ### THE RAYS ###
 
 const int OPEN    = 0;
 const int SURFACE = 1;
 const int INSIDE  = 2;      // Of a medium or a volume
 
-// What stops a path from o along d, and where. media: those it is in, there and then here
-int meet(vec3 o, vec3 d, inout vec4 media, out vec3 p, out vec3 n, out vec3 albedo) {
-    float t = NOTHING;
-    int   solid;
-    int   met = trace(o, d, NEAREST, t, solid) ? SURFACE : OPEN;
-    n = vec3(0.0);
-    albedo = vec3(0.0);
-#if VOLUMES > 0
-    if (volumes_stop(o, d, t, albedo)) met = INSIDE;
-#endif
+// What stops a path from o along d, after its ray went as far as t (NEAREST), and where. media: those it is in, there and then here
+int meet(int met, vec3 o, vec3 d, inout float t, inout int solid, inout vec4 media, inout vec3 albedo) {
 #if TRANSLUCENT
     float left = -log(1.0 - random()), at = 0.0;
     int   outer = -1, inner = -1;       // The faces it came in by, the first and the last of those it is still behind
@@ -696,51 +647,7 @@ int meet(vec3 o, vec3 d, inout vec4 media, out vec3 p, out vec3 n, out vec3 albe
         }
     }
 #endif
-    p = o + d * t;
-    if (met == SURFACE) surface(solid, p, d, n, albedo);
     return met;
-}
-
-// The light that comes to o from the direction d. open: how much of it is of the surroundings, with nothing met on the way
-vec3 path(vec3 o, vec3 d, vec4 media, float offset, out float open) {
-    vec3 through_all = vec3(1.0), sum = vec3(0.0);
-    open = 0.0;
-    if (u_bounces == 0) {
-        open = light_through(o, d);
-        return environment(d) * open;
-    }
-    for (int b = 0; ; ++b) {
-        vec3 p, n, albedo;
-        int  met = meet(o, d, media, p, n, albedo);
-        if (met == OPEN) {
-            sum += through_all * environment(d);
-            if (b == 0) open = 1.0;
-            break;
-        }
-        if (b >= min(u_bounces, 64)) break;
-
-        through_all *= albedo;
-        vec3 l = light_direction(vec2(random(), random()));
-        if (met == SURFACE) {
-            o = p + n * (OFFSET_DEPTH * distance(p, u_eye) + OFFSET_LEAST);
-            ground = Ground(n, offset, offset);
-#if LAYERS
-            on_face = false;
-#endif
-            float N_dot_L = dot(n, l);
-            if (N_dot_L > 0.0) sum += through_all * u_light_irradiance * (N_dot_L / PI * light_through(o, l));
-            d = cosine_direction(n, vec2(random(), random()));
-        } else {
-            o = p;
-            ground = NO_GROUND;
-#if LAYERS
-            on_face = false;
-#endif
-            sum += through_all * u_light_irradiance * (light_through(o, l) / (4.0 * PI));
-            d = sphere_direction(vec2(random(), random()));
-        }
-    }
-    return sum;
 }
 
 // The first directions follow a sequence even over all of their numbers (R4, Roberts 2018), from another start in each pixel: their
@@ -780,53 +687,7 @@ bool has_path(ivec2 pixel) {
     return !other_part(pixel) || (u_needed > 0.0 && texelFetch(u_carried_light, pixel, 0).w < u_needed);
 }
 
-#if !LAYERS
-
-void main() {
-    ivec2 pixel = ivec2(gl_FragCoord.xy);
-    float depth = texelFetch(u_depth, pixel, 0).r;
-    if (depth <= 0.0) discard;
-    bool  paths = has_path(pixel);
-    if (!paths && u_key_everywhere == 0) discard;
-
-    vec3  P = to_world(gl_FragCoord.xy, depth);
-    vec3  N = normalize(u_view_to_world * decode_normal(texelFetch(u_normal, pixel, 0).xy));
-    float near = OFFSET_DEPTH * distance(P, u_eye) + OFFSET_LEAST;
-    float offset = OFFSET + near + min(u_tolerance.x + u_tolerance.y * distance(P, u_tolerance_eye), u_tolerance.z);
-    vec3  o = P + N * near;
-    Ground here = Ground(N, offset, 0.0);       // Nothing translucent is in the G-buffer
-    rng = hash(uvec2(pixel));
-#if TRANSLUCENT
-    vec4  media = paths ? media_at(o, normalize(to_world(gl_FragCoord.xy, 1.0) - P)) : vec4(0.0);
-#else
-    vec4  media = vec4(0.0);
-#endif
-
-    vec3  light = vec3(0.0);
-    vec2  visible = vec2(0.0);
-    float square = 0.0;
-    for (int s = 0; s < u_key_samples; ++s) {
-        uint k = uint(u_first_sample + s);
-        vec4 u = first_numbers(pixel, k);
-        rng = hash(uvec2(pixel) + uvec2(k * 7919u, k * 104729u));
-
-        vec3  l = light_direction(u.zw);
-        ground = here;
-        float key = dot(l, N) > 0.0 ? light_through(o, l) : 0.0, open;
-        visible.y += key;
-        if (!paths || s >= u_samples) continue;
-
-        vec3 sum = path(o, cosine_direction(N, u.xy), media, offset, open);
-        visible.x += open;
-        light += sum;
-        float lum = luminance(sum);
-        square += lum * lum;
-    }
-    out_light      = vec4(light, paths ? float(u_samples) : 0.0);
-    out_visibility = vec4(visible, square, float(u_key_samples));
-}
-
-#else
+#if LAYERS
 
 // ### THE LAYERS ###
 
@@ -912,7 +773,20 @@ vec3 smooth_normal(int solid, vec3 o, vec3 d, out vec3 lift) {
     return away > 0.0 ? normalize(N - away * d) : N;
 }
 #endif
+#endif
 
+// What the ray is for that is followed
+const int SAMPLE = 0;       // None: another sample is to begin
+const int EYE    = 1;       // The layers that the camera sees
+const int FRONT  = 2;       // How far the camera sees into the volumes
+const int START  = 3;       // The media that the paths begin in
+const int KEY    = 4;       // To the key light, from where the sample begins
+const int PATH   = 5;       // From there or from what the last one met, in some direction
+const int LIT    = 6;       // To the key light, from what that met
+
+// There is one loop for all samples and one place in it where a ray is followed, whatever it is for. A function that follows a ray and is
+// called wherever one is wanted reads better, but compilers copy it to each of these places, and take most of a minute for what has media,
+// volumes and layers.
 void main() {
     ivec2 pixel = ivec2(gl_FragCoord.xy);
 #if LOOK
@@ -921,195 +795,405 @@ void main() {
 #define NOTHING_THERE return
 #else
 #define NOTHING_THERE discard
-    if (!has_path(pixel)) discard;
 #endif
 
+    int   stage, what, s = 0;           // The ray, what it is to find, and the sample
+    vec3  o, d;
+    vec3  P, w;                         // Where the paths of a sample begin, and the first direction
+    vec4  media_first = vec4(0.0);      // Those they begin in
+    Ground here;
+    float offset;
+
+#if !LAYERS
+    float depth = texelFetch(u_depth, pixel, 0).r;
+    if (depth <= 0.0) discard;
+    bool  paths = has_path(pixel);
+    if (!paths && u_key_everywhere == 0) discard;
+
+    P = to_world(gl_FragCoord.xy, depth);
+    vec3  N = normalize(u_view_to_world * decode_normal(texelFetch(u_normal, pixel, 0).xy)), at = P;
+    float near = OFFSET_DEPTH * distance(P, u_eye) + OFFSET_LEAST;
+    offset = OFFSET + near + min(u_tolerance.x + u_tolerance.y * distance(P, u_tolerance_eye), u_tolerance.z);
+    P += N * near;
+    here = Ground(N, offset, 0.0);      // Nothing translucent is in the G-buffer
+    rng = hash(uvec2(pixel));
+
+    int   count = u_key_samples;
+    vec3  light = vec3(0.0);
+    vec2  visible = vec2(0.0);
+    float square = 0.0;
+    vec4  u = vec4(0.0);
+    stage = SAMPLE;
+#if TRANSLUCENT
+    if (paths) {
+        stage  = START;
+        what   = WITHIN;
+        o      = P;
+        d      = normalize(to_world(gl_FragCoord.xy, 1.0) - at);
+        ground = NO_GROUND;
+    }
+#endif
+#else
+#if !LOOK
+    if (!has_path(pixel)) discard;
+#endif
     // The ray of the camera to the surface in the G-buffer, or as far as there is
-    vec3  o = to_world(gl_FragCoord.xy, 1.0), end = to_world(gl_FragCoord.xy, texelFetch(u_depth, pixel, 0).r);
-    float reach = distance(o, end);
-    vec3  d = (end - o) / reach, V = -d;
-    vec3  inv = 1.0 / (d + vec3(equal(d, vec3(0.0))) * 1.0e-9);
-    vec3  a = (u_layers_min - o) * inv, b = (u_layers_max - o) * inv, lo = min(a, b), hi = max(a, b);
+    vec3  eye = to_world(gl_FragCoord.xy, 1.0), end = to_world(gl_FragCoord.xy, texelFetch(u_depth, pixel, 0).r);
+    float reach = distance(eye, end);
+    vec3  along = (end - eye) / reach, V = -along;
+    vec3  inv = 1.0 / (along + vec3(equal(along, vec3(0.0))) * 1.0e-9);
+    vec3  a = (u_layers_min - eye) * inv, b = (u_layers_max - eye) * inv, lo = min(a, b), hi = max(a, b);
     if (max(max(lo.x, lo.y), max(lo.z, 0.0)) > min(min(hi.x, hi.y), min(hi.z, reach + OFFSET))) NOTHING_THERE;
 
     // What of the pixel each face makes, and what it encloses from there on; and what passes all up to behind it
     vec3  features = vec3(0.0);
     float weights = 0.0, passes = 1.0;
 #if TRANSLUCENT
-    float of_face[CROSSINGS], of_medium[CROSSINGS], after[CROSSINGS];
-    {
-        // Where a face meets that surface it may be drawn before it, and traced behind it: taken if there is no other
-        float t = reach + OFFSET, at = 0.0, density = 0.0;
-        int   solid, outer = -1, inner = -1;
-        trace(o, d, FACES, t, solid);
-        while (crossings > 1 && crossing_t[crossings - 1] > reach) --crossings;
-        if (crossings == 1) reach = max(reach, crossing_t[0]);
-        for (int i = 0; i < crossings; ++i) {
-            int   face = crossing[i] < 0 ? ~crossing[i] : crossing[i];
-            int   code = int(FETCH(u_solids, face * 3 + 2).w);
-            float stopped = passes * (1.0 - exp(-density * (crossing_t[i] - at)));
-            if (inner >= 0) of_medium[inner] += stopped;
-            passes -= stopped;
+    float of_face[CROSSINGS], of_medium[CROSSINGS], after[CROSSINGS], layer_t[CROSSINGS];
+    int   layer[CROSSINGS], layers = 0;
+    stage = EYE;
+    what  = FACES;
+    o     = eye;
+    d     = along;
+#else
+    stage = SAMPLE;
+#endif
 
-            vec3  lift, N = smooth_normal(face, o, d, lift);
-            float alpha = float(code & 255) / 255.0;
-            float opacity = alpha == 0.0 ? 0.0 : u_basic > 0.5 ? alpha : 1.0 - (1.0 - alpha) * (1.0 - specular_albedo(dot(N, V)));
-            of_face[i]   = passes * opacity;
-            of_medium[i] = 0.0;
-            passes -= of_face[i];
-            after[i] = passes;
+    int   count = u_samples;
+    vec3  light = vec3(0.0), reference = vec3(0.0);
+    float square = 0.0;
+    // Of a sample: its radiance with nothing in the way, what of that is by the key light, and how much of what comes from around is added
+    vec3  plain, direct, share, N = vec3(0.0), color, stored;
+    float total, highlight;
+    int   chosen;
+    vec4  u = vec4(0.0);
+    vec2  choices;
+    here  = NO_GROUND;
+    offset = OFFSET;
+#endif
 
-            at = crossing_t[i];
-            float change = u_density[code >> 8];
-            if (crossing[i] < 0) {
-                density += change;
-                if (outer < 0) outer = i;
-                inner = i;
+    // Of the path
+    int   bounce = 0;
+    vec3  sum = vec3(0.0), passed = vec3(1.0), n = vec3(0.0);
+    float key = 0.0, open = 0.0;
+    vec4  media = vec4(0.0);
+
+    // As many as there can be, so that it ends whatever happens
+    for (int i = 0; i < 1 << 16; ++i) {
+        if (stage == SAMPLE) {
+#if LOOK
+            break;
+#else
+            if (s >= count) break;
+            uint k = uint(u_first_sample + s);
+#if !LAYERS
+            u   = first_numbers(pixel, k);
+            rng = hash(uvec2(pixel) + uvec2(k * 7919u, k * 104729u));
+            stage  = KEY;
+            o      = P;
+            d      = light_direction(u.zw);
+            what   = dot(d, N) > 0.0 ? LIGHT : NONE;
+            ground = here;
+#else
+            u   = first_numbers(pixel + 4099, k, choices);
+            rng = hash(uvec2(pixel) + uvec2(k * 6151u, k * 98317u));
+            stage = FRONT;
+            what  = ONLY_VOLUMES;
+            o     = eye;
+            d     = along;
+#endif
+            s     += 1;
+            bounce = 0;
+            sum    = vec3(0.0);
+            passed = vec3(1.0);
+            open   = 0.0;
+#endif
+        }
+
+        // How far it goes, or what is left of the light
+        float t = NOTHING, left = what == NONE ? 0.0 : 1.0;
+        int   solid = -1, met = OPEN;
+        vec3  albedo = vec3(0.0);
+#if LAYERS
+        if (stage == EYE)   t = reach + OFFSET;
+        if (stage == FRONT) t = reach;
+#endif
+        if (what <= WITHIN && trace(o, d, what, t, solid)) {
+            met  = SURFACE;
+            left = 0.0;
+        }
+#if TRANSLUCENT
+        if (what == LIGHT) left *= through;
+#endif
+#if VOLUMES > 0
+        if (what == LIGHT ? left > 0.0 : what == NEAREST || what == ONLY_VOLUMES) {
+            float of_volumes = 1.0;
+            if (volumes(o, d, what == LIGHT, of_volumes, t, albedo)) met = INSIDE;
+            if (what == LIGHT) left *= of_volumes;
+        }
+#endif
+
+        // What that means, and the next one
+        if (stage == PATH) {
+            bool ends = false;
+            if (u_bounces == 0) {
+                open = left;
+                sum  = environment(d) * left;
+                ends = true;
             } else {
-                density = max(density - change, 0.0);
-                if (inner == outer) outer = -1;
-                inner = outer;
+                met = meet(met, o, d, t, solid, media, albedo);
+                vec3 p = o + d * t;
+                if (met == SURFACE) surface(solid, p, d, n, albedo);
+                if (met == OPEN) {
+                    sum += passed * environment(d);
+                    if (bounce == 0) open = 1.0;
+                }
+                ends = met == OPEN || bounce >= min(u_bounces, 64);
+                if (!ends) {
+                    passed *= albedo;
+                    stage = LIT;
+                    d     = light_direction(vec2(random(), random()));
+                    what  = LIGHT;
+                    if (met == SURFACE) {
+                        o      = p + n * (OFFSET_DEPTH * distance(p, u_eye) + OFFSET_LEAST);
+                        ground = Ground(n, offset, offset);
+                        if (dot(n, d) <= 0.0) what = NONE;
+                    } else {
+                        o      = p;
+                        ground = NO_GROUND;
+                        n      = vec3(0.0);
+                    }
+#if LAYERS
+                    on_face = false;
+#endif
+                }
             }
-            if (density < 1.0e-4) density = 0.0;
-        }
-        // Up to the surface behind them; not to infinity
-        float stopped = passes * (1.0 - exp(-density * (reach - at)));
-        if (inner >= 0) of_medium[inner] += stopped;
-        passes -= stopped;
+            if (ends) {
+                stage = SAMPLE;
+#if !LAYERS
+                visible.x += open;
+                light     += sum;
+                float lum = luminance(sum);
+                square    += lum * lum;
+#elif !LOOK
+                vec3 change = direct * (key - 1.0) + (sum - environment(w)) * share;
+                if (u_basic > 0.5) change = (chosen < 0 ? color * mix(u_basic_ambient, 1.0, key) : shade_basic(stored, N, V, highlight, key)) * open - plain;
+                plain     *= total;
+                change    *= total;
+                light     += plain + change;
+                reference += plain;
+                float lum = luminance(change);
+                square    += lum * lum;
+#endif
+            }
+        } else if (stage == LIT) {
+            bool inside = n == vec3(0.0);
+            sum   += passed * u_light_irradiance * (inside ? left / (4.0 * PI) : max(dot(n, d), 0.0) / PI * left);
+            stage  = PATH;
+            what   = NEAREST;
+            vec2 r = vec2(random(), random());
+            d      = inside ? sphere_direction(r) : cosine_direction(n, r);
+            bounce += 1;
+        } else {
+            // From where the sample begins
+            bool begins = false;
+            if (stage == KEY) {
+                key = left;
+#if !LAYERS
+                visible.y += key;
+                begins = paths && s <= u_samples;
+                w      = cosine_direction(N, u.xy);
+                if (!begins) stage = SAMPLE;
+#else
+                begins = true;
+#if TRANSLUCENT
+                if (chosen < 0) {
+                    begins = false;
+                    stage  = START;
+                    what   = WITHIN;
+                    d      = V;
+                }
+#endif
+#endif
+            }
+#if TRANSLUCENT
+            else if (stage == START) {
+                media_first = within.w > 1.0e-4 ? max(within, 0.0) : vec4(0.0);
+                stage = SAMPLE;
+#if LAYERS
+                begins = true;
+#endif
+            }
+#endif
+#if LAYERS && TRANSLUCENT
+            else if (stage == EYE) {
+                // Where a face meets that surface it may be drawn before it, and traced behind it: taken if there is no other
+                while (crossings > 1 && crossing_t[crossings - 1] > reach) --crossings;
+                if (crossings == 1) reach = max(reach, crossing_t[0]);
+                layers = crossings;     // The paths have others
+                float before = 0.0, density = 0.0;
+                int   outer = -1, inner = -1;
+                vec3  normals[CROSSINGS];
+                for (int i = 0; i < layers; ++i) {
+                    layer_t[i] = crossing_t[i];
+                    layer[i]   = crossing[i];
+                    int   face = crossing[i] < 0 ? ~crossing[i] : crossing[i];
+                    int   code = int(FETCH(u_solids, face * 3 + 2).w);
+                    float stopped = passes * (1.0 - exp(-density * (crossing_t[i] - before)));
+                    if (inner >= 0) of_medium[inner] += stopped;
+                    passes -= stopped;
 
-        mat3 world_to_view = transpose(u_view_to_world);
-        float most = 0.0;
-        for (int i = 0; i < crossings; ++i) {
-            vec3  lift, N = world_to_view * smooth_normal(crossing[i] < 0 ? ~crossing[i] : crossing[i], o, d, lift);
-            float w = of_face[i] + of_medium[i];
-            features.xy += w * N.xy;
-            weights     += w;
-            if (w > most) {
-                most = w;
-                features.z = crossing_t[i];
+                    vec3  lift;
+                    normals[i] = smooth_normal(face, eye, along, lift);
+                    float alpha = float(code & 255) / 255.0;
+                    float opacity = alpha == 0.0 ? 0.0 : u_basic > 0.5 ? alpha : 1.0 - (1.0 - alpha) * (1.0 - specular_albedo(dot(normals[i], V)));
+                    of_face[i]   = passes * opacity;
+                    of_medium[i] = 0.0;
+                    passes -= of_face[i];
+                    after[i] = passes;
+
+                    before = crossing_t[i];
+                    float change = u_density[code >> 8];
+                    if (crossing[i] < 0) {
+                        density += change;
+                        if (outer < 0) outer = i;
+                        inner = i;
+                    } else {
+                        density = max(density - change, 0.0);
+                        if (inner == outer) outer = -1;
+                        inner = outer;
+                    }
+                    if (density < 1.0e-4) density = 0.0;
+                }
+                // Up to the surface behind them; not to infinity
+                float stopped = passes * (1.0 - exp(-density * (reach - before)));
+                if (inner >= 0) of_medium[inner] += stopped;
+                passes -= stopped;
+
+                mat3  world_to_view = transpose(u_view_to_world);
+                float most = 0.0;
+                for (int i = 0; i < layers; ++i) {
+                    float made = of_face[i] + of_medium[i];
+                    features.xy += made * (world_to_view * normals[i]).xy;
+                    weights     += made;
+                    if (made > most) {
+                        most = made;
+                        features.z = layer_t[i];
+                    }
+                }
+#if VOLUMES == 0
+                if (weights <= 0.0) NOTHING_THERE;
+#endif
+                stage = SAMPLE;
+            }
+#endif
+#if LAYERS && !LOOK
+            else if (stage == FRONT) {
+                // One of them, by what it makes of the pixel: a face, what one encloses, or else the volume
+                float in_volume = met == INSIDE ? 1.0 : 0.0;
+                color  = albedo;
+                total  = 0.0;
+                chosen = -1;
+                bool medium = false;
+#if TRANSLUCENT
+                for (int i = 0; i < layers && layer_t[i] < t; ++i) {
+                    total += of_face[i] + of_medium[i];
+                    in_volume = min(in_volume, after[i]);
+                }
+#endif
+                total += in_volume;
+                float r = choices.x * total;
+#if TRANSLUCENT
+                for (int i = 0; i < layers && layer_t[i] < t; ++i) {
+                    if (r < of_face[i])   { chosen = i; break; }
+                    r -= of_face[i];
+                    if (r < of_medium[i]) { chosen = i; medium = true; break; }
+                    r -= of_medium[i];
+                }
+#endif
+                stage = SAMPLE;
+                if (total > 0.0 && (chosen >= 0 || in_volume > 0.0)) {
+                    stage = KEY;
+                    d     = light_direction(u.zw);
+                    what  = u_shadows > 0.5 ? LIGHT : ALL;
+                    media_first = vec4(0.0);
+                    if (chosen < 0) {
+                        P       = eye + along * t;
+                        here    = NO_GROUND;
+                        offset  = OFFSET;
+                        on_face = false;
+                        w       = sphere_direction(u.xy);
+                        // As bright as its color where nothing is in the way: the light of a point all around is what it is compared with
+                        plain   = color;
+                        share   = color / max(u_light_irradiance / (4.0 * PI) + 0.5 * (u_sky + u_ground), 1.0e-3);
+                        direct  = u_light_irradiance / (4.0 * PI) * share;
+                    }
+#if TRANSLUCENT
+                    else {
+                        int   face = layer[chosen] < 0 ? ~layer[chosen] : layer[chosen];
+                        vec3  lift;
+                        P = eye + along * layer_t[chosen];
+                        N = smooth_normal(face, eye, along, lift);
+                        float code = FETCH(u_solids, face * 3 + 1).w, NdotL = max(dot(N, u_light_dir), 0.0);
+                        float alpha = medium ? 1.0 : float(int(FETCH(u_solids, face * 3 + 2).w) & 255) / 255.0;
+                        float near = OFFSET_DEPTH * distance(P, u_eye) + OFFSET_LEAST;
+                        offset  = OFFSET + near;
+                        P      += lift + N * near;
+                        here    = Ground(N, 0.0, offset);   // It is not opaque
+                        on_face = true;
+                        if (NdotL <= 0.0) what = ALL;
+                        // The media in front of it: those entered on the way there and not left
+                        for (int i = 0; i < chosen; ++i) media_first = max(media_first + (layer[i] < 0 ? medium_of(~layer[i]) : -medium_of(layer[i])), 0.0);
+                        w = cosine_direction(N, u.xy);
+                        if (u_basic > 0.5) {
+                            uint c = uint(code);
+                            stored    = vec3(c & 255u, (c >> 8u) & 255u, c >> 16u) / 255.0;
+                            highlight = medium ? 0.0 : u_basic_specular;
+                            plain     = shade_basic(stored, N, V, highlight, 1.0);
+                        } else {
+                            vec3  diffuse = alpha * unpack_color(code);
+                            float specular = 0.0, rest = 1.0, mirror = 0.0;
+                            if (!medium) {
+                                key_light(N, V, u_light_dir, specular, rest);
+                                mirror = specular_albedo(clamp(dot(N, V), 0.0, 1.0));
+                            }
+                            float opacity = medium ? 1.0 : 1.0 - (1.0 - alpha) * (1.0 - mirror);
+                            direct  = (diffuse * (rest / PI) + specular) * u_light_irradiance * NdotL / opacity;
+                            diffuse *= 1.0 - mirror;
+                            plain   = direct + (diffuse * environment_irradiance(N) + mirror * environment_radiance(reflect(along, N), u_roughness)) / opacity;
+                            // Of what comes from around, by one of the two ways it is reflected
+                            float p_mirror = mirror / (mirror + max(luminance(diffuse), 1.0e-4));
+                            bool  mirrored = choices.y < p_mirror;
+                            if (mirrored) w = mirror_direction(N, V, u.xy);
+                            share = (mirrored ? vec3(mirror / p_mirror) : diffuse / (1.0 - p_mirror)) / opacity;
+                        }
+                    }
+#endif
+                    o      = P;
+                    ground = here;
+                }
+            }
+#endif
+            if (begins) {
+                stage  = PATH;
+                what   = u_bounces == 0 ? LIGHT : NEAREST;
+                o      = P;
+                d      = w;
+                media  = media_first;
+                ground = here;
             }
         }
     }
-    int layers = crossings;     // The paths have others
-    float layer_t[CROSSINGS];
-    int   layer[CROSSINGS];
-    for (int i = 0; i < layers; ++i) {
-        layer_t[i] = crossing_t[i];
-        layer[i]   = crossing[i];
-    }
-#endif
-#if VOLUMES == 0
-    if (weights <= 0.0) NOTHING_THERE;
-#endif
+
+#if !LAYERS
+    out_light      = vec4(light, paths ? float(u_samples) : 0.0);
+    out_visibility = vec4(visible, square, float(u_key_samples));
+#else
     out_features = vec4(weights > 0.0 ? vec3(features.xy / weights, features.z) : vec3(0.0), 1.0 - passes);
 #if !LOOK
     out_features *= float(u_samples);
-
-    // The light of a point all around, where nothing is in the way
-    vec3 around = u_light_irradiance / (4.0 * PI) + 0.5 * (u_sky + u_ground);
-
-    vec3  light = vec3(0.0), reference = vec3(0.0);
-    float square = 0.0;
-    for (int s = 0; s < u_samples; ++s) {
-        uint k = uint(u_first_sample + s);
-        vec2 choices;
-        vec4 u = first_numbers(pixel + 4099, k, choices);
-        rng = hash(uvec2(pixel) + uvec2(k * 6151u, k * 98317u));
-
-        float t_volume = reach, in_volume = 0.0, total = 0.0;
-        vec3  color = vec3(0.0);
-#if VOLUMES > 0
-        if (volumes_stop(o, d, t_volume, color)) in_volume = 1.0;
-#endif
-#if TRANSLUCENT
-        for (int i = 0; i < layers && layer_t[i] < t_volume; ++i) {
-            total += of_face[i] + of_medium[i];
-            in_volume = min(in_volume, after[i]);
-        }
-#endif
-        total += in_volume;
-        if (total <= 0.0) continue;
-
-        // One of them, by what it makes of the pixel: a face, what one encloses, or else the volume
-        float r = choices.x * total;
-        int   chosen = -1;
-        bool  medium = false;
-#if TRANSLUCENT
-        for (int i = 0; i < layers && layer_t[i] < t_volume; ++i) {
-            if (r < of_face[i])   { chosen = i; break; }
-            r -= of_face[i];
-            if (r < of_medium[i]) { chosen = i; medium = true; break; }
-            r -= of_medium[i];
-        }
-        if (chosen < 0 && in_volume <= 0.0) continue;
-#endif
-        vec3  l = light_direction(u.zw);
-        vec3  plain, change;        // Its radiance with nothing in the way, and what is to be added for what is
-        float open;
-        if (chosen < 0) {
-            ground = NO_GROUND;
-            on_face = false;
-            // As bright as its color where nothing is in the way
-            vec3  P = o + d * t_volume;
-            float key = u_shadows > 0.5 ? light_through(P, l) : 1.0;
-            vec3  w = sphere_direction(u.xy);
-            vec3  from = path(P, w, media_at(P, V), OFFSET, open);
-            plain  = color;
-            change = u_basic > 0.5 ? color * (mix(u_basic_ambient, 1.0, key) * open - 1.0)
-                                   : color * (u_light_irradiance / (4.0 * PI) * (key - 1.0) + from - environment(w)) / max(around, 1.0e-3);
-        }
-#if TRANSLUCENT
-        else {
-            int   face = layer[chosen] < 0 ? ~layer[chosen] : layer[chosen];
-            vec3  P = o + d * layer_t[chosen], lift, N = smooth_normal(face, o, d, lift);
-            float code = FETCH(u_solids, face * 3 + 1).w, NdotL = max(dot(N, u_light_dir), 0.0), NdotV = clamp(dot(N, V), 0.0, 1.0);
-            float alpha = medium ? 1.0 : float(int(FETCH(u_solids, face * 3 + 2).w) & 255) / 255.0;
-            float near = OFFSET_DEPTH * distance(P, u_eye) + OFFSET_LEAST, offset = OFFSET + near;
-            P += lift + N * near;
-            ground = Ground(N, 0.0, offset);    // It is not opaque
-            on_face = true;
-            // The media in front of it: those entered on the way there and not left
-            vec4  media = vec4(0.0);
-            for (int i = 0; i < chosen; ++i) media = max(media + (layer[i] < 0 ? medium_of(~layer[i]) : -medium_of(layer[i])), 0.0);
-            float key = NdotL > 0.0 && u_shadows > 0.5 ? light_through(P, l) : 1.0;
-            if (u_basic > 0.5) {
-                uint c = uint(code);
-                vec3 stored = vec3(c & 255u, (c >> 8u) & 255u, c >> 16u) / 255.0;
-                path(P, cosine_direction(N, u.xy), media, offset, open);
-                plain  = shade_basic(stored, N, V, medium ? 0.0 : u_basic_specular, 1.0);
-                change = shade_basic(stored, N, V, medium ? 0.0 : u_basic_specular, key) * open - plain;
-            } else {
-                vec3  albedo = unpack_color(code), diffuse = alpha * albedo;
-                float specular = 0.0, rest = 1.0, mirror = 0.0;
-                if (!medium) {
-                    key_light(N, V, u_light_dir, specular, rest);
-                    mirror = specular_albedo(NdotV);
-                }
-                float opacity = medium ? 1.0 : 1.0 - (1.0 - alpha) * (1.0 - mirror);
-                vec3  direct  = (diffuse * (rest / PI) + specular) * u_light_irradiance * NdotL;
-                diffuse *= 1.0 - mirror;
-                plain  = direct + diffuse * environment_irradiance(N) + mirror * environment_radiance(reflect(d, N), u_roughness);
-                change = direct * (key - 1.0);
-                // Of what comes from around, by one of the two ways it is reflected
-                float p_mirror = mirror / (mirror + max(luminance(diffuse), 1.0e-4));
-                bool  mirrored = choices.y < p_mirror;
-                vec3  w = mirrored ? mirror_direction(N, V, u.xy) : cosine_direction(N, u.xy);
-                change += (path(P, w, media, offset, open) - environment(w)) * (mirrored ? vec3(mirror / p_mirror) : diffuse / (1.0 - p_mirror));
-                plain  /= opacity;
-                change /= opacity;
-            }
-        }
-#endif
-        plain  *= total;
-        change *= total;
-        light     += plain + change;
-        reference += plain;
-        float lum = luminance(change);
-        square += lum * lum;
-    }
     out_light     = vec4(light, float(u_samples));
     out_reference = vec4(reference, square);
 #endif
-}
-
 #endif
+}
