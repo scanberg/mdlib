@@ -360,6 +360,43 @@ with the same title share it. What does not fit is refused with a message, and t
 
 *Checked* on the CPU by its tests: what is stored against what was given. Not yet against an image: that comes with the page.
 
+## What the three have in common
+
+Read on 2026-12-31 in VIAMD, OpenSpace's molecule module (`feature/update-mdlib`) and pymdlib, once pymdlib had what it needs: what two or three of
+them each have their own code for, and which would do as one function of mdlib. A proposal; nothing of it is moved.
+
+**Small, and copies of each other.** Functions without a state of their own, each with a test:
+
+| What | Where it is now | Why |
+|---|---|---|
+| The longest bond that is drawn | `bond_length_limit` (VIAMD `main.cpp`), `glRep` (OpenSpace `representation.cpp`), `pymd_scene_set_points` | Three copies which are no longer the same. In a cell that is periodic along two axes only, the first two take the size 0 of the third for its width, and leave out all bonds above 3 Å, such as those of coarse grained beads |
+| The weights of the secondary structure: single coils filled in, changes of one frame left out, the blend between frames | VIAMD `viamd.cpp`, OpenSpace `animatedmolecule.cpp`. pymdlib does none of it | The same rules written twice, and a cartoon looks otherwise in the third |
+| A state between frames: positions, cell and the above | `interpolate_system_state` (VIAMD), `AnimatedMolecule::setFrame` (OpenSpace) | The same, but for the B-spline and the linear one, which only VIAMD has. pymdlib will need it for the frames of a file |
+| The basis sets of VeloxChem: the file, the norms, the order of the functions | `md_vlx.c`, where it is static, and `pymd_orbital.c` | About 130 lines twice, and an error in it is a wrong orbital |
+| Threads for `md_executor_t` | `pymd_threads.c`, the pool of `benchmark/bench.c`. OpenSpace gives none, so it infers bonds on one thread | mdlib has the interface and nothing behind it. VIAMD keeps its own |
+| A file with the positions from another one | `load`, `load_coordinates` (VIAMD `loader.cpp`). pymdlib refuses such a topology, OpenSpace does not look whether it is one | All of it is by `md_io_format_info_t` already |
+
+**Larger, and worth it after those:**
+
+- **Surfaces of orbitals and densities in one call**, on the GPU or without one, for several isovalues, with the settings of a good mesh. VIAMD
+  (`iso_meshes.cpp`) and pymdlib (`pymd_orbital.c`) have the same around `md_gto_iso`, but only VIAMD splits the edges (`split_tol`). VIAMD keeps its jobs.
+- **Whole molecules in the cell.** `applyPeriodicBoundary` (OpenSpace) puts each where its center is in the cell, VIAMD unwraps it from its first atom.
+  Which of them it should be has to be said first.
+- **Ray tracing.** `raytrace.cpp` and its shaders (3 700 lines) use nothing of VIAMD's state but `ViewParam`, and the solids come from
+  `md_gl_capture_begin`. With the one loop of pymdlib's `trace.frag` in place of `LAYERS` there would be one tracer for the application, the page and
+  `png()`, and OpenSpace could have it. It is the most work, and has to be compared picture by picture.
+
+**Better where they are:**
+
+- Keeping frames and reading them ahead: VIAMD waits for its pool, OpenSpace reads in the background with its own. That is how a program is
+  scheduled, and what they read with (`md_system_extract_t`) is shared.
+- The look, scenes and steps, the camera under the mouse, the wording of labels, what a page asks Python for.
+- The mesh of a grid (`pymd_grid.c`): only pymdlib draws one, VIAMD draws grids from their texture.
+
+**What is written twice and cannot be moved so:** `player.js` (1 960 lines) does in JavaScript what `md_gl.c`, `md_gl_post.c` and
+`md_gl_surface.c` do in C about the same shaders. Two faults of it were of that kind: the jitter and the levels of the depths. Only mdlib itself in
+the page, as WebAssembly, would end that. It needs Emscripten and makes every page larger, so it is a question for later.
+
 ## Shape
 
 ```
