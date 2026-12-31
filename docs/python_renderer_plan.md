@@ -23,7 +23,7 @@ it, but into a layer of its own between mdlib and Python: a C library in its own
 
 The rule of thumb for what this work adds to mdlib: it benefits more than one of its consumers, which are VIAMD, OpenSpace and this renderer.
 It is not about fixes, which go in regardless. Two additions have only this renderer as a consumer so far:
-- The labels (`md_label`, `md_gl_label`), as VIAMD and OpenSpace draw text by their own means. They depend on little of mdlib and can move.
+- The labels (`md_label`, `md_gl_label`), as VIAMD and OpenSpace draw text by their own means. They stay in mdlib.
 - The buffers in memory (`md_gl_memory_begin`). They are inside of `md_gl`, so nothing outside of mdlib can do it.
 
 The layer between is what Python calls: opaque handles, arrays of numbers and strings, so that no struct of mdlib has to be written down
@@ -187,6 +187,17 @@ a GPU, never run in a browser:
   viamd has already, are then not an option but a must.
 
 After the translucent surfaces, and optional: a page looks right without it.
+
+*Done* in pymdlib, with a tracer of its own (`src/page/trace.frag` there): one loop for all rays of a sample instead of a function that is copied
+to where it is called from, which `fxc` takes 1.5 s for with translucent surfaces, against more than 50 s for `LAYERS`. viamd could do the same.
+What came up on the way, and is of use to whoever draws with these shaders in a browser:
+
+- **`GL_TEXTURE_BASE_LEVEL` is not to be trusted there.** With the levels of the linear depth made as `md_gl_post.c` does it, the source being the
+  base level, Chrome reads others by way of Direct3D, and the occlusion and the shadows are wrong where they look further than some pixels. With
+  the level in `u_src_lod` and `GL_TEXTURE_MAX_LEVEL` alone it is right.
+- **A program with several outputs is compiled twice**, the second time when it is first drawn with, for which the browser stands still.
+- **The jitter matters as much as the filter**: the frames of a view that stands still have to see the pixels at other places in them.
+  `visibility_temporal.frag` takes care of the occlusion then, as in viamd.
 
 ## Translucent surfaces
 
@@ -434,7 +445,6 @@ page: their shaders compile as GLSL ES 300, but have not been run there.
 ## Open
 
 - The names of the package and of the layer between.
-- Whether the drawing of labels with its baked font (`md_gl_label.h`) stays in mdlib: neither VIAMD nor OpenSpace uses it today.
 - Whether VeloxChem would call it in `show()`, and keep py3Dmol for where it is not installed. That is for its developers to say, and
   best asked before stage 1.
 - Whether ray tracing should be part of `png()`.
