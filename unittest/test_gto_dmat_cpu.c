@@ -7,6 +7,8 @@
 //   gto_dmat_cpu.signed_weights        a set of orbitals and its negation: D - D is 0 to rounding; -w is -D exactly
 //   gto_dmat_cpu.executor_bitwise      the build and the evaluation on threads and shuffled: bitwise the calling
 //                                      thread's
+//   gto_dmat_cpu.rows_of_a_matrix      the tiles of a matrix over the spherical AOs, not symmetric and in another order,
+//                                      all at once and in blocks of rows, against the whole one over the Cartesian AOs
 //   gto_dmat_cpu.evaluate_matches_matrix  mol: rho, its gradient and tau at points from the tiles against the whole
 //                                      matrix with every AO (qm_test_ao_at), and ELF / LOL against md_qm_elf_evaluate
 //                                      (at a negligible cutoff within its rounding; at 1e-7 within what the cutoff
@@ -186,6 +188,70 @@ static size_t dc_points(float* pts, size_t want, const dc_src_t* s) {
         ++n;
     }
     return n;
+}
+
+UTEST(gto_dmat_cpu, rows_of_a_matrix) {
+    static const char* files[] = { "amide.h5", "mol.h5" };
+    for (int fi = 0; fi < 2; ++fi) {
+        dc_src_t s;
+        ASSERT_TRUE(dc_load(&s, files[fi]));
+        const size_t n = md_gto_basis_num_sph_ao(&s.basis), nc = s.num_ao;
+        double* M    = (double*)malloc(sizeof(double) * n * n);     // in the order of the basis
+        double* P    = (double*)malloc(sizeof(double) * n * n);     // and in that of perm
+        double* C    = (double*)malloc(sizeof(double) * nc * nc);
+        int*    perm = (int*)malloc(sizeof(int) * n);
+        uint32_t seed = 12345u;
+        for (size_t i = 0; i < n * n; ++i) {
+            seed = seed * 1664525u + 1013904223u;
+            M[i] = (double)(seed >> 8) / 16777216.0 - 0.5;
+        }
+        for (size_t i = 0; i < n; ++i) perm[i] = (int)((i * 101 + 3) % n);
+        ASSERT_TRUE(n % 101 != 0);
+        for (size_t i = 0; i < n; ++i) for (size_t j = 0; j < n; ++j) P[(size_t)perm[i] * n + (size_t)perm[j]] = M[i * n + j];
+        ASSERT_EQ(md_gto_sph_to_cart_matrix(C, M, &s.basis), nc);
+
+        test_executor_t ex[2] = { test_executor_threads(4), test_executor_shuffled(3) };
+        md_gto_dmat_t a, b;
+        // Half of the tiles or so, and all of them
+        for (int sparse = 0; sparse < 2; ++sparse) {
+            ASSERT_TRUE(dc_init(&a, &s, sparse ? 1.0e-2 : 1.0e-300, sparse ? 0.0 : 1.0e6));
+            ASSERT_TRUE(md_gto_dmat_init_like(&b, &a, md_get_heap_allocator()));
+            ASSERT_TRUE(md_gto_dmat_clear(&a));
+            ASSERT_TRUE(md_gto_dmat_add_sph_rows(&a, &s.basis, M, 0, n, NULL, NULL));
+            double worst = 0.0;
+            for (uint32_t i = 0; i < nc; ++i) for (uint32_t j = 0; j < nc; ++j) {
+                if (md_gto_dmat_find(&a, MD_MIN(a.tao[i], a.tao[j]) / 16, MD_MAX(a.tao[i], a.tao[j]) / 16) < 0) continue;
+                worst = MD_MAX(worst, fabs(md_gto_dmat_at(&a, i, j) - 0.5 * (C[i * nc + j] + C[j * nc + i])));
+            }
+            EXPECT_LT(worst, 1.0e-13);
+            for (int x = 0; x < 2; ++x) {
+                ASSERT_TRUE(md_gto_dmat_clear(&b));
+                ASSERT_TRUE(md_gto_dmat_add_sph_rows(&b, &s.basis, M, 0, n, NULL, test_executor(&ex[x])));
+                EXPECT_EQ(memcmp(a.tiles, b.tiles, sizeof(double) * 256 * a.num_tiles), 0);
+            }
+            // In blocks of rows, the last ones first
+            for (size_t block = 1; block < n; block = block * 6 + 1) {
+                ASSERT_TRUE(md_gto_dmat_clear(&b));
+                for (size_t end = n; end > 0;) {
+                    const size_t num = MD_MIN(block, end);
+                    end -= num;
+                    ASSERT_TRUE(md_gto_dmat_add_sph_rows(&b, &s.basis, P + end * n, end, num, perm, test_executor(&ex[0])));
+                }
+                worst = 0.0;
+                for (size_t i = 0; i < 256 * a.num_tiles; ++i) worst = MD_MAX(worst, fabs(a.tiles[i] - b.tiles[i]));
+                EXPECT_LT(worst, 1.0e-13);
+            }
+            // Past the end, and a row that there is not
+            EXPECT_FALSE(md_gto_dmat_add_sph_rows(&b, &s.basis, M, 1, n, NULL, NULL));
+            perm[n / 2] += (int)n;
+            EXPECT_FALSE(md_gto_dmat_add_sph_rows(&b, &s.basis, M, 0, n, perm, NULL));
+            perm[n / 2] -= (int)n;
+            md_gto_dmat_free(&a);
+            md_gto_dmat_free(&b);
+        }
+        free(M); free(P); free(C); free(perm);
+        dc_free(&s);
+    }
 }
 
 UTEST(gto_dmat_cpu, executor_bitwise) {

@@ -3562,10 +3562,9 @@ bool md_gto_iso_gpu_density_create(md_gto_iso_gpu_density_t* out, const md_gto_b
     const double h = iso_lattice_float(cell_size);
     if (out) *out = (md_gto_iso_gpu_density_t){0};
     const iso_density_t* d = density ? density->f.dens : NULL;
-    bool products = d && !d->dmat && d->num_ao_shells <= ISOG_DFORM_MAX_SHELLS;
-    for (int t = 0; products && t < d->num_terms; ++t) products = d->terms[t].b >= 0;
-    if (!out || !basis || !atom_xyz || !products || !alloc || !(least_iso > 0.0) || !(h > 0.0)) {
-        MD_LOG_ERROR("md_gto_iso_gpu_density_create: invalid arguments, or a field that is not a density of products");
+    const bool tiles = d && d->dmat && d->num_ao_shells <= ISOG_DFORM_MAX_SHELLS;
+    if (!out || !basis || !atom_xyz || !tiles || !alloc || !(least_iso > 0.0) || !(h > 0.0)) {
+        MD_LOG_ERROR("md_gto_iso_gpu_density_create: invalid arguments, or a field that is not a density given as its tiles");
         return false;
     }
     md_gto_iso_gpu_density_t o = { .alloc = alloc };
@@ -3576,46 +3575,33 @@ bool md_gto_iso_gpu_density_create(md_gto_iso_gpu_density_t* out, const md_gto_b
     for (uint32_t s = 0; s < set->num_shells; ++s) num_crit = MD_MAX(num_crit, (size_t)set->prof_shells[s].info2.y + set->prof_shells[s].info2.z);
 
     const uint32_t n = set->num_shells, na = set->num_ao;
-    md_temp_scope_t temp = md_temp_begin();
-    double *rows, *weight;
-    size_t count;
+    const void*  from[] = { set->shells.cpu, set->shell_box.cpu, set->prims.cpu, set->crit.cpu, set->ao_nrm.cpu, set->ao_ijk.cpu };
+    const size_t size[MD_COUNTOF(from)] = { sizeof(isog_shell_t) * n, sizeof(md_gpu_float4) * 2 * MD_DIV_UP(n, ISOG_SHELL_BLOCK), sizeof(md_gpu_float2) * num_prims,
+                                            sizeof(md_gpu_float4) * num_crit, sizeof(float) * na, sizeof(uint32_t) * na };
+    size_t at[MD_COUNTOF(from)];
+    const double cutoff = pow(10.0, -(double)set->eps_exp);
     char* mem = NULL;
-    float *c = NULL, *w = NULL;
-    if (isog_density_square_rows(temp, d, na, &rows, &weight, &count)) {
-        c = md_temp_alloc_array(temp, float, count * na + 1);
-        w = md_temp_alloc_array(temp, float, count + 1);
-    }
-    if (c && w) {
-        for (size_t i = 0; i < count * na; ++i) c[i] = (float)rows[i];
-        for (size_t i = 0; i < count; ++i)      w[i] = (float)weight[i];
-        const void*  from[] = { set->shells.cpu, set->shell_box.cpu, set->prims.cpu, set->crit.cpu, set->ao_nrm.cpu, set->ao_ijk.cpu, c, w };
-        const size_t size[MD_COUNTOF(from)] = { sizeof(isog_shell_t) * n, sizeof(md_gpu_float4) * 2 * MD_DIV_UP(n, ISOG_SHELL_BLOCK), sizeof(md_gpu_float2) * num_prims,
-                                                sizeof(md_gpu_float4) * num_crit, sizeof(float) * na, sizeof(uint32_t) * na, sizeof(float) * count * na, sizeof(float) * count };
-        size_t at[MD_COUNTOF(from)];
-        mem = isog_copies(&o.mem_size, at, from, size, MD_COUNTOF(from), alloc);
-        if (mem) {
-            o.mem           = mem;
-            o.cutoff        = (float)pow(10.0, -(double)set->eps_exp);
-            o.num_shells    = n;
-            o.num_ao        = na;
-            o.num_boxes     = MD_DIV_UP(n, ISOG_SHELL_BLOCK);
-            o.num_prims     = (uint32_t)num_prims;
-            o.num_crit      = (uint32_t)num_crit;
-            o.num_functions = (uint32_t)count;
-            o.shells        = mem + at[0];
-            o.shell_box     = mem + at[1];
-            o.prims         = mem + at[2];
-            o.crit          = mem + at[3];
-            o.ao_nrm        = (const float*)(mem + at[4]);
-            o.ao_ijk        = (const uint32_t*)(mem + at[5]);
-            o.functions     = (const float*)(mem + at[6]);
-            o.weight        = (const float*)(mem + at[7]);
-            *out = o;
-        }
+    if (d->dmat->cutoff > cutoff * (1.0 + 1.0e-9)) {
+        MD_LOG_ERROR("md_gto_iso_gpu_density_create: the tiles were made for a cutoff of %g, and the kernels evaluate to %g", d->dmat->cutoff, cutoff);
     } else {
-        MD_LOG_ERROR("md_gto_iso_gpu_density_create: out of memory");
+        mem = isog_copies(&o.mem_size, at, from, size, MD_COUNTOF(from), alloc);
     }
-    md_temp_end(temp);
+    if (mem) {
+        o.mem        = mem;
+        o.cutoff     = (float)cutoff;
+        o.num_shells = n;
+        o.num_ao     = na;
+        o.num_boxes  = MD_DIV_UP(n, ISOG_SHELL_BLOCK);
+        o.num_prims  = (uint32_t)num_prims;
+        o.num_crit   = (uint32_t)num_crit;
+        o.shells     = mem + at[0];
+        o.shell_box  = mem + at[1];
+        o.prims      = mem + at[2];
+        o.crit       = mem + at[3];
+        o.ao_nrm     = (const float*)(mem + at[4]);
+        o.ao_ijk     = (const uint32_t*)(mem + at[5]);
+        *out = o;
+    }
     md_gto_iso_gpu_set_destroy(NULL, set);
     return mem != NULL;
 }

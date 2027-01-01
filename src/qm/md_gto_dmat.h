@@ -87,6 +87,15 @@ bool md_gto_dmat_clear(md_gto_dmat_t* dm);
 bool md_gto_dmat_add(md_gto_dmat_t* dm, const double* coeff, size_t mo_stride, size_t ao_stride, const double* weight, size_t num_mo,
                      const struct md_executor_t* executor);
 
+// And from a matrix where there are no orbitals: D += the symmetric part of M, n x n over the basis' spherical AOs (n of
+// md_gto_basis_num_sph_ao), which is how programs and files have one. It comes a block of rows at a time, in any order, so
+// that it need not be in memory as a whole: row i of M, first_row <= i < first_row + num_rows, at rows[(i - first_row) n].
+// ao_perm: the row (and column) of M of each spherical AO in the order of the basis, as md_gto_sph_to_cart_orbitals has it;
+// NULL where that is the order of M. basis: what dm was made for. Only the kept tiles are computed, never the matrix over
+// the Cartesian AOs. Bit for bit the same for any executor. False (logged) as md_gto_dmat_build.
+bool md_gto_dmat_add_sph_rows(md_gto_dmat_t* dm, const md_gto_basis_t* basis, const double* rows, size_t first_row, size_t num_rows,
+                              const int* ao_perm, const struct md_executor_t* executor);
+
 // D(i, j) in the basis' AO order: 0 for a pair that is not kept (or before a build).
 double md_gto_dmat_at(const md_gto_dmat_t* dm, uint32_t i, uint32_t j);
 

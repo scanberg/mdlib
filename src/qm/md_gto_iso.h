@@ -84,12 +84,12 @@ md_gto_iso_field_t* md_gto_iso_field_create_products(const md_gto_basis_t* basis
 // What it is for:
 //   md_gto_iso_field_evaluate   from the tiles (md_gto_dmat_evaluate), with the AOs above their cutoff: an error of
 //                               about that cutoff, where a field of products is exact to 1e-12
+//   md_gto_iso_cache_create     the CPU's meshes from the tiles, as they are evaluated, where there is no GPU
 //   md_gto_iso_gpu_set_create   in the D form only, from the field's tiles on the device, which it needs
 //                               (md_gto_iso_field_set_gpu_dmat: of the same density, md_gto_gpu_dmat_upload of these
 //                               tiles or of others, in a pattern of their own); a set's other densities given as tiles
 //                               must have theirs in the same pattern on the device (md_gto_gpu_dmat_same_pattern)
-// Not for the CPU's cache and meshes (md_gto_iso_cache_create declines it: those are the reference, of products). LOL
-// and ELF of it: md_gto_iso_field_create_lol and _elf with tau NULL.
+// LOL and ELF of it: md_gto_iso_field_create_lol and _elf with tau NULL; those have no cache on the CPU.
 md_gto_iso_field_t* md_gto_iso_field_create_dmat(const md_gto_basis_t* basis, const float* atom_xyz, size_t atom_xyz_stride,
                                                  const struct md_gto_dmat_t* tiles, bool psd, struct md_allocator_i* alloc);
 
@@ -181,7 +181,8 @@ void md_gto_iso_cache_destroy(md_gto_iso_cache_t* cache);
 // md_gto_iso_cache_info). Building the cache does all of them unless desc.defer_corners was set;
 // then every brick must be evaluated before a mesh is extracted. Disjoint ranges may be evaluated
 // from several threads at once. This is the expensive part of a density cache: one AO evaluation
-// and a num_ao x num_functions product per corner, 125 corners per brick.
+// and a num_ao x num_functions product per corner, 125 corners per brick (of one given as its tiles, a product with the
+// tiles of the AOs that reach the brick).
 void md_gto_iso_cache_evaluate(md_gto_iso_cache_t* cache, uint32_t first_brick, uint32_t num_bricks);
 
 // Whether a mesh at this iso value can be extracted from the cache.
@@ -510,33 +511,30 @@ bool md_gto_iso_gpu_orbital_create(md_gto_iso_gpu_orbital_t* out, const md_gto_b
                                    const md_gto_iso_field_t* orbital, double least_iso, double cell_size, struct md_allocator_i* alloc);
 void md_gto_iso_gpu_orbital_free(md_gto_iso_gpu_orbital_t* orbital);
 
-// The kernels read a density as its matrix D, without the AOs' normalizations, in tiles of 16 x 16 (gto_dmat_common.slang). That
-// is larger than what it is made of, so the page makes it: D = sum_f weight[f] c_f c_f^T, c_f the num_ao coefficients at f num_ao
-// of functions. And of D per AO drs, and dprop (iso_dmat_rows, isog_set_dprop)
+// The kernels read a density as its tiles, in float, without the AOs' normalizations, and as tao and a map of the tile pairs
+// (gto_dmat_common.slang): those of the md_gto_dmat_t that the field was made of, which are not here. And what the page makes
+// of them, per AO drs, and dprop (iso_dmat_rows, isog_set_dprop). All that is here is of the basis, the atoms and the least
+// isovalue: the same for all densities of them, but for the origin and the level
 typedef struct md_gto_iso_gpu_density_t {
     float    origin[3];         // As of an orbital
     float    cell_size;
     uint32_t brick_level;
     float    cutoff;            // The shells' radii are where each AO is below it
     uint32_t num_shells, num_ao;
-    uint32_t num_boxes, num_prims, num_crit, num_functions;
-    // Of the basis and the atoms: the same for all densities of them
+    uint32_t num_boxes, num_prims, num_crit;
     const void*     shells;     // IsoShell
     const void*     shell_box;  // float4, as of an orbital
     const void*     prims;      // float2
     const void*     crit;       // float4
     const float*    ao_nrm;
     const uint32_t* ao_ijk;
-    // Of the density. It is nowhere negative if no weight is
-    const float*    functions;
-    const float*    weight;
     void*  mem;
     size_t mem_size;
     struct md_allocator_i* alloc;
 } md_gto_iso_gpu_density_t;
 
-// density: made by md_gto_iso_field_create_products of the same basis and atoms, without linear terms. False, logged: another
-// field, or a surface of more than 4096 cells
+// density: made by md_gto_iso_field_create_dmat of the same basis and atoms. False, logged: another field, tiles that
+// were made for a larger cutoff than the kernels evaluate to, or a surface of more than 4096 cells
 bool md_gto_iso_gpu_density_create(md_gto_iso_gpu_density_t* out, const md_gto_basis_t* basis, const float* atom_xyz, size_t atom_xyz_stride,
                                    const md_gto_iso_field_t* density, double least_iso, double cell_size, struct md_allocator_i* alloc);
 void md_gto_iso_gpu_density_free(md_gto_iso_gpu_density_t* density);

@@ -951,6 +951,9 @@ typedef struct iso_ao_pick_t {
     md_array(float) left_out;       // of each other one: its centre, and what its AOs add up to at most (iso_ao_radial_t.most_k)
 } iso_ao_pick_t;
 
+#define ISO_TILE 16                 // AOs of a tile of a density matrix (md_gto_dmat_t)
+#define ISO_TILES_POINTS 64         // what it is evaluated at at once, at most (iso_tiles_t)
+
 typedef struct iso_density_t {
     int             num_fn, num_terms, num_ao, num_ao_shells;
     iso_term_t*     terms;
@@ -1027,7 +1030,13 @@ static void iso_density_functions(const iso_density_t* d, const double p[3], int
     }
 }
 
+static void iso_tiles_eval(const iso_density_t* d, const double* p, int n, int order, double* val, double* grad);
+
 static void iso_density_eval(const iso_density_t* d, const double p[3], int order, double* val, double grad[3]) {
+    if (d->dmat) {
+        iso_tiles_eval(d, p, 1, grad ? order : 0, val, grad);
+        return;
+    }
     const int nf = d->num_fn;
     double stack[4 * ISO_DENSITY_STACK_FN];
     double* buf = nf <= ISO_DENSITY_STACK_FN ? stack : (double*)malloc(sizeof(double) * 4 * nf);
@@ -1513,7 +1522,9 @@ typedef struct iso_octree_t {
     double*  fsens;           // d rho / d function, bounded over the node
     iv_t*    gint;            // group intervals of the node's active groups
     double*  aomag;           // AO form: max |phi_i| over the node, per AO
-    double*  facc;            // AO form: accumulators, 5 per function
+    double*  facc;            // AO form: accumulators, 5 per function. Of tiles: 5 per tiled AO, 0 between nodes
+    int*     thas;            // of tiles: which have an AO at the node, 0 between nodes, and a list of them
+    int*     tile;
     int      dens_bound;      // ISO_DENS_BOUND_*
     struct iso_comp_sub_t* comp_sub;   // a composite field's fields' scratch, 2 per spin (rho, tau)
     iso_leaf_t* leaves;       // md_array
@@ -1643,6 +1654,29 @@ static iv_t iso_density_bound(const iso_field_t* f, const int* act, int nact, co
     return iv_widen(rho, 1.0e-12 * (rmag + iv_width(rho)));
 }
 
+// Each of a shell's AOs over a box: its range, from its contracted radial function and the monomials, and its value at the
+// centre
+static inline void iso_ao_shell_range(iv_t* range, double* at_cen, const iso_density_t* d, const iso_ao_shell_t* a, const iso_box_t* b) {
+    const iso_shell_t* g = &d->radial.shells[a->radial];
+    iso_shell_box_t sb;
+    iso_shell_box(&sb, g, a->c, b);
+    const iv_t R = iso_g_range_sb(&d->radial, g, &sb, 0, 0);
+    double dc[3];
+    for (int k = 0; k < 3; ++k) dc[k] = 0.5 * (b->lo[k] + b->hi[k]) - a->c[k];
+    const double rc = dc[0] * dc[0] + dc[1] * dc[1] + dc[2] * dc[2];
+    double Rc = 0.0;
+    for (int q = 0; q < a->nprim; ++q) Rc += a->coef[q] * exp(-a->alpha[q] * rc);
+    double px[MD_GTO_MAX_ANGULAR_MOMENTUM + 1], py[MD_GTO_MAX_ANGULAR_MOMENTUM + 1], pz[MD_GTO_MAX_ANGULAR_MOMENTUM + 1];
+    iso_powers(px, dc[0], a->l);
+    iso_powers(py, dc[1], a->l);
+    iso_powers(pz, dc[2], a->l);
+    for (int n = 0; n < a->ncart; ++n) {
+        const int i = a->ijk[n][0], j = a->ijk[n][1], k = a->ijk[n][2];
+        range[n]  = iv_scale(iv_mul(iso_mono(&sb, i, j, k), R), a->nrm[n]);
+        at_cen[n] = a->nrm[n] * px[i] * py[j] * pz[k] * Rc;
+    }
+}
+
 // The AO form of the same bound (TOPO_ANALYTIC's idea of letting the coefficients multiply exact
 // centre data): every active basis shell gives its AOs' range over the box, Phi_i, from its
 // contracted radial function and the monomials, and its values at the box centre, phi_i(c). The
@@ -1664,25 +1698,14 @@ static iv_t iso_density_bound_ao(const iso_field_t* f, const int* act, int nact,
     double* r2 = acc + 3 * nf;
     double* mg = acc + 4 * nf;
     memset(acc, 0, sizeof(double) * 5 * nf);
-    const double cen[3] = {0.5 * (b->lo[0] + b->hi[0]), 0.5 * (b->lo[1] + b->hi[1]), 0.5 * (b->lo[2] + b->hi[2])};
     for (int k = 0; k < nact; ++k) {
         const iso_ao_shell_t* a = &d->ao_shells[act[k]];
-        const iso_shell_t* g = &d->radial.shells[d->ao_shells[act[k]].radial];
-        iso_shell_box_t sb;
-        iso_shell_box(&sb, g, a->c, b);
-        const iv_t R = iso_g_range_sb(&d->radial, g, &sb, 0, 0);
-        const double dc[3] = {cen[0] - a->c[0], cen[1] - a->c[1], cen[2] - a->c[2]};
-        const double rc = dc[0] * dc[0] + dc[1] * dc[1] + dc[2] * dc[2];
-        double Rc = 0.0;
-        for (int q = 0; q < a->nprim; ++q) Rc += a->coef[q] * exp(-a->alpha[q] * rc);
-        double px[MD_GTO_MAX_ANGULAR_MOMENTUM + 1], py[MD_GTO_MAX_ANGULAR_MOMENTUM + 1], pz[MD_GTO_MAX_ANGULAR_MOMENTUM + 1];
-        iso_powers(px, dc[0], a->l);
-        iso_powers(py, dc[1], a->l);
-        iso_powers(pz, dc[2], a->l);
+        iv_t range[ISO_MAX_CART];
+        double at_cen[ISO_MAX_CART];
+        iso_ao_shell_range(range, at_cen, d, a, b);
         for (int n = 0; n < a->ncart; ++n) {
-            const int i = a->ijk[n][0], j = a->ijk[n][1], kk = a->ijk[n][2];
-            const iv_t P = iv_scale(iv_mul(iso_mono(&sb, i, j, kk), R), a->nrm[n]);
-            const double pc = a->nrm[n] * px[i] * py[j] * pz[kk] * Rc;
+            const iv_t P = range[n];
+            const double pc = at_cen[n];
             const double mid = 0.5 * (P.lo + P.hi), rad = 0.5 * (P.hi - P.lo);
             const double dev = fmax(fmax(P.hi - pc, pc - P.lo), 0.0);
             const double mag = iv_mag(P);
@@ -1775,6 +1798,127 @@ static void iso_octree_visit_density_ao(iso_octree_t* o, int level, int ix, int 
         }
     }
     iso_octree_children(o, level, ix, iy, iz, next, n, 0.0, ns);
+}
+
+// And of a density given as its tiles, by D itself: with p an AO's value at the centre of the box, e how far from it the AO
+// gets in the box and m its magnitude there,
+//     |phi^T D phi - p^T D p|  <=  2 sum_i |(D p)_i| e_i + e^T |D| e,    and    |phi^T D phi| <= m^T |D| m.
+// Of the density as it is evaluated (iso_tiles_t): an AO is 0 beyond its shell's radius at the tiles' cutoff, and so are all
+// pairs that are not kept. What is dropped for the subtree is slack of the density itself.
+static void iso_octree_visit_density_tiles(iso_octree_t* o, int level, int ix, int iy, int iz, const int* act, int nact, double slack) {
+    const iso_density_t* d = o->f->dens;
+    const md_gto_dmat_t* dm = d->dmat;
+    const size_t num = ISO_TILE * (size_t)dm->nt;
+    double* p = o->facc;
+    double* e = p + num;
+    double* m = e + num;
+    double* g = m + num;    // D p
+    double* k = g + num;    // |D| m
+    int* has  = o->thas;    // whether a tile has any AO here
+    int* tile = o->tile;    // those that have
+    int num_tile = 0;
+    const double size = o->h * (double)(1 << (o->L - level));
+    iso_box_t b;
+    b.lo[0] = o->origin[0] + ix * size; b.hi[0] = b.lo[0] + size;
+    b.lo[1] = o->origin[1] + iy * size; b.hi[1] = b.lo[1] + size;
+    b.lo[2] = o->origin[2] + iz * size; b.hi[2] = b.lo[2] + size;
+    o->visited[level]++;
+    o->group_work += nact;
+
+    int* next = o->active[level];
+    int n = 0;
+    for (int i = 0; i < nact; ++i) {
+        const iso_ao_shell_t* a = &d->ao_shells[act[i]];
+        const double r2 = (double)dm->shell_r[act[i]] * (double)dm->shell_r[act[i]];
+        double near2 = 0.0, far2 = 0.0;
+        for (int x = 0; x < 3; ++x) {
+            const double u = b.lo[x] - a->c[x], v = a->c[x] - b.hi[x], far = fmax(fabs(u), fabs(v)), near = fmax(fmax(u, v), 0.0);
+            near2 += near * near;
+            far2  += far * far;
+        }
+        if (near2 > r2 * (1.0 + 1.0e-12)) continue;
+        next[n++] = act[i];
+        iv_t range[ISO_MAX_CART];
+        double at_cen[ISO_MAX_CART];
+        iso_ao_shell_range(range, at_cen, d, a, &b);
+        const uint32_t t0 = dm->shell_tao[act[i]];
+        for (int c = 0; c < a->ncart; ++c) {
+            iv_t P = range[c];
+            if (far2 > r2 * (1.0 - 1.0e-12)) P = iv(fmin(P.lo, 0.0), fmax(P.hi, 0.0));
+            p[t0 + c] = at_cen[c];
+            e[t0 + c] = fmax(fmax(P.hi - at_cen[c], at_cen[c] - P.lo), 0.0);
+            m[t0 + c] = fmax(iv_mag(P), fabs(at_cen[c]));
+        }
+        for (uint32_t t = t0 / ISO_TILE; t <= (t0 + (uint32_t)a->ncart - 1) / ISO_TILE; ++t) {
+            if (!has[t]) { has[t] = 1; tile[num_tile++] = (int)t; }
+        }
+    }
+
+    double ee = 0.0;        // e^T |D| e
+    for (int x = 0; x < num_tile; ++x) {
+        const size_t I = (size_t)tile[x];
+        const double *pi = p + ISO_TILE * I, *ei = e + ISO_TILE * I, *mi = m + ISO_TILE * I;
+        for (uint64_t at = dm->row_ptr[I]; at < dm->row_ptr[I + 1]; ++at) {
+            const size_t J = dm->cols[at];
+            if (!has[J]) continue;
+            const double *pj = p + ISO_TILE * J, *ej = e + ISO_TILE * J, *mj = m + ISO_TILE * J;
+            double *gj = g + ISO_TILE * J, *kj = k + ISO_TILE * J;
+            const double* D = dm->tiles + 256 * at;
+            double sum = 0.0;
+            for (int r = 0; r < ISO_TILE; ++r, D += ISO_TILE) {
+                if (mi[r] == 0.0) continue;
+                double s[3][4] = {{0}};
+                for (int c = 0; c < ISO_TILE; c += 4) {
+                    for (int q = 0; q < 4; ++q) {
+                        const double v = D[c + q], w = fabs(v);
+                        s[0][q] += v * pj[c + q];
+                        s[1][q] += w * ej[c + q];
+                        s[2][q] += w * mj[c + q];
+                    }
+                }
+                g[ISO_TILE * I + r] += s[0][0] + s[0][1] + s[0][2] + s[0][3];
+                sum                 += ei[r] * (s[1][0] + s[1][1] + s[1][2] + s[1][3]);
+                k[ISO_TILE * I + r] += s[2][0] + s[2][1] + s[2][2] + s[2][3];
+                if (J == I) continue;
+                for (int c = 0; c < ISO_TILE; ++c) { gj[c] += pi[r] * D[c]; kj[c] += mi[r] * fabs(D[c]); }
+            }
+            ee += J == I ? sum : 2.0 * sum;
+        }
+    }
+    double at_cen = 0.0, linear = 0.0, most = 0.0;
+    for (int x = 0; x < num_tile; ++x) {
+        for (size_t i = ISO_TILE * (size_t)tile[x]; i < ISO_TILE * ((size_t)tile[x] + 1); ++i) {
+            at_cen += p[i] * g[i];
+            linear += fabs(g[i]) * e[i];
+            most   += m[i] * k[i];
+        }
+    }
+    const double more = slack + 1.0e-12 * most;     // the sums carry a relative error far below that
+    const double off  = 2.0 * linear + ee + more;
+    const iv_t rho = iv_isect(iv(at_cen - off, at_cen + off), iv(d->psd ? 0.0 : -most - more, most + more));
+
+    const uint8_t sheets = (uint8_t)(((rho.lo <= o->iso_hi && rho.hi >= o->iso_lo) ? 1 : 0) | ((rho.lo <= -o->iso_lo && rho.hi >= -o->iso_hi) ? 2 : 0));
+    if (sheets) {
+        o->kept[level]++;
+        if (level == o->L) {
+            iso_leaf_t leaf = {ix, iy, iz, sheets};
+            md_array_push(o->leaves, leaf, md_get_heap_allocator());
+        } else {
+            const int all = n;
+            n = 0;
+            for (int i = 0; i < all; ++i) {
+                const uint32_t t0 = dm->shell_tao[next[i]];
+                double effect = 0.0;
+                for (int c = 0; c < d->ao_shells[next[i]].ncart; ++c) effect += 2.0 * m[t0 + c] * k[t0 + c];
+                if (effect < o->drop_eps) slack += effect; else next[n++] = next[i];
+            }
+        }
+    }
+    for (int x = 0; x < num_tile; ++x) {
+        has[tile[x]] = 0;
+        for (int q = 0; q < 5; ++q) memset(p + q * num + ISO_TILE * (size_t)tile[x], 0, sizeof(double) * ISO_TILE);
+    }
+    if (sheets && level < o->L) iso_octree_children(o, level, ix, iy, iz, next, n, slack, NULL);
 }
 
 static void iso_octree_visit_density(iso_octree_t* o, int level, int ix, int iy, int iz, const int* act, int nact, const double* fslack) {
@@ -2236,6 +2380,7 @@ static bool iso_octree_of_ao_shells(const iso_octree_t* o) {
 
 static void iso_octree_visit_any(iso_octree_t* o, int level, int ix, int iy, int iz, const int* act, int nact, double slack, const double* fslack) {
     if (o->f->comp)                      iso_octree_visit_composite(o, level, ix, iy, iz);
+    else if (o->f->dens && o->f->dens->dmat) iso_octree_visit_density_tiles(o, level, ix, iy, iz, act, nact, slack);
     else if (iso_octree_of_ao_shells(o)) iso_octree_visit_density_ao(o, level, ix, iy, iz, act, nact, fslack);
     else if (o->f->dens)                 iso_octree_visit_density(o, level, ix, iy, iz, act, nact, fslack);
     else                                 iso_octree_visit(o, level, ix, iy, iz, act, nact, slack);
@@ -2288,7 +2433,12 @@ static void iso_octree_walker_init(iso_octree_t* w, const iso_octree_t* o) {
         w->fsens = (double*)malloc(sizeof(double) * (nf + 1));
         w->gint  = (iv_t*)malloc(sizeof(iv_t) * (f->num_shells + 1));
         w->aomag = (double*)malloc(sizeof(double) * (f->dens->num_ao + 1));
-        w->facc  = (double*)malloc(sizeof(double) * 5 * (nf + 1));
+        const md_gto_dmat_t* dm = f->dens->dmat;
+        w->facc  = dm ? (double*)calloc(5 * ISO_TILE * (size_t)dm->nt, sizeof(double)) : (double*)malloc(sizeof(double) * 5 * (nf + 1));
+        if (dm) {
+            w->thas = (int*)calloc(dm->nt, sizeof(int));
+            w->tile = (int*)malloc(sizeof(int) * dm->nt);
+        }
     }
 }
 
@@ -2296,7 +2446,7 @@ static void iso_octree_walker_free(iso_octree_t* w) {
     if (w->comp_sub) for (int k = 0; k < 2 * w->f->comp->num_spins; ++k) iso_comp_sub_free(&w->comp_sub[k]);
     free(w->comp_sub);
     for (int l = 0; l <= ISO_MAX_LEVEL; ++l) { free(w->active[l]); free(w->fslack[l]); }
-    free(w->fiv); free(w->fsens); free(w->gint); free(w->aomag); free(w->facc);
+    free(w->fiv); free(w->fsens); free(w->gint); free(w->aomag); free(w->facc); free(w->thas); free(w->tile);
     md_array_free(w->leaves, md_get_heap_allocator());
     iso_octree_left_free(w->left);
 }
@@ -2687,6 +2837,24 @@ static bool iso_surface_nets(iso_mesh_t* out, iso_lattice_t* lat, const iso_leaf
 // Mesh refinement against the analytic field
 // ---------------------------------------------------------------------------------------------
 
+// A Newton step of p towards sheet*psi = iso, psi there being v and its gradient g. Clamped to max_step. Writes |f|/|grad f|
+// and the outward unit normal. False, with p as it was: there is none to take, or it is the last look (last).
+static bool iso_project_step(double p[3], double nrm[3], double* res, double v, const double grad[3], int sheet, double iso, double max_step, bool last) {
+    const double fv = sheet * v - iso;
+    const double g[3] = {grad[0] * sheet, grad[1] * sheet, grad[2] * sheet};
+    const double g2 = g[0] * g[0] + g[1] * g[1] + g[2] * g[2];
+    if (g2 <= 1e-300) { *res = INFINITY; return false; }
+    const double gl = sqrt(g2);
+    for (int a = 0; a < 3; ++a) nrm[a] = -g[a] / gl;   // f > 0 inside, so outward is -grad f
+    *res = fabs(fv) / gl;
+    if (last || *res < 1.0e-9) return false;
+    double step = fv / g2;
+    const double len = fabs(step) * gl;
+    if (len > max_step) step *= max_step / len;
+    for (int a = 0; a < 3; ++a) p[a] -= step * g[a];
+    return true;
+}
+
 // Newton projection of p onto sheet*psi = iso. Step clamped to max_step. Returns |f|/|grad f|,
 // writes the outward unit normal.
 static double iso_project_point(const iso_field_t* f, double p[3], int sheet, double iso, double max_step, int max_iter, double nrm[3]) {
@@ -2694,18 +2862,7 @@ static double iso_project_point(const iso_field_t* f, double p[3], int sheet, do
     for (int it = 0; it <= max_iter; ++it) {
         double v, g[3];
         iso_eval(f, NULL, 0, p, 1, &v, g, NULL);
-        const double fv = sheet * v - iso;
-        for (int a = 0; a < 3; ++a) g[a] *= sheet;
-        const double g2 = g[0] * g[0] + g[1] * g[1] + g[2] * g[2];
-        if (g2 <= 1e-300) { res = INFINITY; break; }
-        const double gl = sqrt(g2);
-        for (int a = 0; a < 3; ++a) nrm[a] = -g[a] / gl;   // f > 0 inside, so outward is -grad f
-        res = fabs(fv) / gl;
-        if (it == max_iter || res < 1.0e-9) break;
-        double step = fv / g2;
-        const double len = fabs(step) * gl;
-        if (len > max_step) step *= max_step / len;
-        for (int a = 0; a < 3; ++a) p[a] -= step * g[a];
+        if (!iso_project_step(p, nrm, &res, v, g, sheet, iso, max_step, it == max_iter)) break;
     }
     return res;
 }
@@ -2721,6 +2878,25 @@ static void iso_project_run(void* arg, uint32_t beg, uint32_t end, uint32_t thre
     (void)thread_idx;
     const iso_project_t* p = (const iso_project_t*)arg;
     iso_mesh_t* m = p->m;
+    if (p->f->dens && p->f->dens->dmat) {
+        // Neighbours at once, which the same AOs reach
+        for (uint32_t b = beg; b < end; b += ISO_TILES_POINTS) {
+            int of[ISO_TILES_POINTS], n = 0;
+            for (uint32_t i = b; i < end && n < ISO_TILES_POINTS; ++i) { of[n++] = p->first + (int)i; m->res[p->first + (int)i] = 0.0; }
+            for (int it = 0; it <= p->max_iter && n > 0; ++it) {
+                double q[3 * ISO_TILES_POINTS], v[ISO_TILES_POINTS], g[3 * ISO_TILES_POINTS];
+                for (int i = 0; i < n; ++i) memcpy(q + 3 * i, m->pos + 3 * of[i], sizeof(double) * 3);
+                iso_tiles_eval(p->f->dens, q, n, 1, v, g);
+                int left = 0;
+                for (int i = 0; i < n; ++i) {
+                    const int k = of[i];
+                    if (iso_project_step(m->pos + 3 * k, m->nrm + 3 * k, &m->res[k], v[i], g + 3 * i, m->sheet, m->iso, 0.5 * m->h, it == p->max_iter)) of[left++] = k;
+                }
+                n = left;
+            }
+        }
+        return;
+    }
     for (int i = p->first + (int)beg; i < p->first + (int)end; ++i) {
         m->res[i] = iso_project_point(p->f, m->pos + 3 * i, m->sheet, m->iso, 0.5 * m->h, p->max_iter, m->nrm + 3 * i);
     }
@@ -2979,6 +3155,206 @@ static void iso_orbital_brick(const iso_field_t* f, const double o[3], double h,
     (void)L1;
 }
 
+// A shell's AOs at some of the brick's points, pts [np]: out [ncart][stride]. 0 where a point is as far as r2_end, squared
+static void iso_ao_shell_brick(double* out, int stride, const iso_ao_shell_t* s, const double o[3], double h, const int* pts, int np, double r2_end) {
+    double P[3][5][MD_GTO_MAX_ANGULAR_MOMENTUM + 1];
+    double E[ISO_MAX_PRIM][3][5];
+    double R[125];
+    double X2[3][5];
+    for (int ax = 0; ax < 3; ++ax) {
+        for (int k = 0; k < 5; ++k) {
+            const double x = o[ax] + k * h - s->c[ax];
+            X2[ax][k] = x * x;
+            P[ax][k][0] = 1.0;
+            for (int e = 1; e <= s->l; ++e) P[ax][k][e] = P[ax][k][e - 1] * x;
+            for (int q = 0; q < s->nprim; ++q) E[q][ax][k] = exp(-s->alpha[q] * x * x);
+        }
+    }
+    for (int t = 0; t < np; ++t) {
+        const int p = pts[t], x = p % 5, y = (p / 5) % 5, z = p / 25;
+        double r = 0.0;
+        for (int q = 0; q < s->nprim; ++q) r += s->coef[q] * E[q][0][x] * E[q][1][y] * E[q][2][z];
+        R[t] = X2[0][x] + X2[1][y] + X2[2][z] < r2_end ? r : 0.0;
+    }
+    for (int n = 0; n < s->ncart; ++n) {
+        const int i = s->ijk[n][0], j = s->ijk[n][1], k = s->ijk[n][2];
+        double* ph = out + (size_t)n * stride;
+        for (int t = 0; t < np; ++t) {
+            const int p = pts[t], x = p % 5, y = (p / 5) % 5, z = p / 25;
+            ph[t] = s->nrm[n] * P[0][x][i] * P[1][y][j] * P[2][z][k] * R[t];
+        }
+    }
+}
+
+// A density given as its tiles at points near each other, at most ISO_TILES_POINTS of them: the AOs of the shells that reach
+// them in the order of the tiles, and then the tiles that two of them are in. A shell ends at its radius at the tiles' cutoff,
+// as in md_gto_dmat_evaluate. What comes out for a point does not depend on which others are with it.
+typedef struct iso_tiles_t {
+    int     np;             // the points, rounded up to what the sums are made of at once: the rest are 0
+    int     num;            // the tiles that are reached, ascending
+    int*    tile;           // [num]
+    int*    slot;           // [nt] where a tile is in them, or -1
+    int*    shell;          // [num_shell] the shells
+    int     num_shell;
+    double* phi;            // [num][16][np] the AOs' values, and [3][num][16][np] their gradients
+    double* grad;
+    double* dphi;           // [num][16][np] D phi, where there are gradients
+} iso_tiles_t;
+
+static void iso_tiles_free(iso_tiles_t* t) {
+    free(t->tile);
+    free(t->phi);
+}
+
+static bool iso_tiles_init(iso_tiles_t* t, const iso_density_t* d, const double lo[3], const double hi[3], int n, bool grad) {
+    const md_gto_dmat_t* dm = d->dmat;
+    *t = (iso_tiles_t){ .np = MD_ALIGN_TO(n, 8) };
+    t->tile = (int*)malloc(sizeof(int) * (2 * (size_t)dm->nt + d->num_ao_shells));
+    if (!t->tile) return false;
+    t->slot  = t->tile + dm->nt;
+    t->shell = t->slot + dm->nt;
+    memset(t->slot, -1, sizeof(int) * dm->nt);
+    for (int si = 0; si < d->num_ao_shells; ++si) {
+        const iso_ao_shell_t* s = &d->ao_shells[si];
+        double r2 = 0.0;
+        for (int a = 0; a < 3; ++a) {
+            const double x = fmax(fmax(lo[a] - s->c[a], s->c[a] - hi[a]), 0.0);
+            r2 += x * x;
+        }
+        if (!(r2 < (double)dm->shell_r[si] * (double)dm->shell_r[si])) continue;
+        t->shell[t->num_shell++] = si;
+        const uint32_t t0 = dm->shell_tao[si];
+        for (uint32_t I = t0 / ISO_TILE; I <= (t0 + (uint32_t)s->ncart - 1) / ISO_TILE; ++I) t->slot[I] = 0;
+    }
+    for (uint32_t I = 0; I < dm->nt; ++I) if (t->slot[I] == 0) { t->slot[I] = t->num; t->tile[t->num++] = (int)I; }
+    const size_t block = (size_t)t->num * ISO_TILE * t->np;
+    t->phi  = (double*)calloc(block * (grad ? 5 : 1) + 1, sizeof(double));
+    t->grad = grad ? t->phi + block : NULL;
+    t->dphi = grad ? t->phi + 4 * block : NULL;
+    return t->phi != NULL;
+}
+
+// The values of the AO that is there in the order of the tiles
+static inline double* iso_tiles_at(const iso_tiles_t* t, double* of, uint32_t tao) {
+    return of + ((size_t)t->slot[tao / ISO_TILE] * ISO_TILE + tao % ISO_TILE) * t->np;
+}
+
+// y += sum_c D[c stride] x[c], x and y at the points
+static inline void iso_tiles_mul(double* MD_RESTRICT y, const double* D, int stride, const double* MD_RESTRICT x, int np) {
+    for (int c = 0; c < ISO_TILE; c += 4) {
+        const double d0 = D[c * stride], d1 = D[(c + 1) * stride], d2 = D[(c + 2) * stride], d3 = D[(c + 3) * stride];
+        const double *x0 = x + c * np, *x1 = x0 + np, *x2 = x1 + np, *x3 = x2 + np;
+        for (int i = 0; i < np; ++i) y[i] += d0 * x0[i] + d1 * x1[i] + d2 * x2[i] + d3 * x3[i];
+    }
+}
+
+static void iso_tiles_sum(const iso_tiles_t* t, const iso_density_t* d, double* val, double* grad) {
+    const md_gto_dmat_t* dm = d->dmat;
+    const int np = t->np;
+    const size_t tile = (size_t)ISO_TILE * np, block = t->num * tile;
+    for (int i = 0; i < np; ++i) val[i] = 0.0;
+    for (int x = 0; x < t->num; ++x) {
+        const uint32_t I = (uint32_t)t->tile[x];
+        const double* fi = t->phi + x * tile;
+        for (uint64_t e = dm->row_ptr[I]; e < dm->row_ptr[I + 1]; ++e) {
+            const uint32_t J = dm->cols[e];
+            if (t->slot[J] < 0) continue;
+            const double* D  = dm->tiles + 256 * e;
+            const double* fj = t->phi + t->slot[J] * tile;
+            if (t->dphi) {
+                double *vi = t->dphi + x * tile, *vj = t->dphi + t->slot[J] * tile;
+                for (int a = 0; a < ISO_TILE; ++a) iso_tiles_mul(vi + a * np, D + a * ISO_TILE, 1, fj, np);
+                if (J != I) for (int c = 0; c < ISO_TILE; ++c) iso_tiles_mul(vj + c * np, D + c, ISO_TILE, fi, np);
+                continue;
+            }
+            const double twice = J == I ? 1.0 : 2.0;
+            for (int a = 0; a < ISO_TILE; ++a) {
+                double v[ISO_TILES_POINTS] = {0};
+                iso_tiles_mul(v, D + a * ISO_TILE, 1, fj, np);
+                const double* f = fi + a * np;
+                for (int i = 0; i < np; ++i) val[i] += twice * f[i] * v[i];
+            }
+        }
+    }
+    if (!t->dphi) return;
+    for (int i = 0; i < 3 * np; ++i) grad[i] = 0.0;
+    for (size_t a = 0; a < block; a += np) {
+        const double *v = t->dphi + a, *f = t->phi + a;
+        for (int i = 0; i < np; ++i) val[i] += f[i] * v[i];
+        for (int k = 0; k < 3; ++k) {
+            const double* g = t->grad + k * block + a;
+            for (int i = 0; i < np; ++i) grad[k * np + i] += 2.0 * g[i] * v[i];
+        }
+    }
+}
+
+// p and grad: 3 for each of the n points. NaN without memory
+static void iso_tiles_eval(const iso_density_t* d, const double* p, int n, int order, double* val, double* grad) {
+    MD_ASSERT(0 < n && n <= ISO_TILES_POINTS);
+    double lo[3], hi[3];
+    for (int k = 0; k < 3; ++k) {
+        lo[k] = hi[k] = p[k];
+        for (int i = 1; i < n; ++i) { lo[k] = fmin(lo[k], p[3 * i + k]); hi[k] = fmax(hi[k], p[3 * i + k]); }
+    }
+    iso_tiles_t t;
+    const bool ok = iso_tiles_init(&t, d, lo, hi, n, order > 0);
+    for (int s = 0; ok && s < t.num_shell; ++s) {
+        const iso_ao_shell_t* a = &d->ao_shells[t.shell[s]];
+        const uint32_t t0 = d->dmat->shell_tao[t.shell[s]];
+        const double r2_end = (double)d->dmat->shell_r[t.shell[s]] * (double)d->dmat->shell_r[t.shell[s]];
+        for (int i = 0; i < n; ++i) {
+            const double x[3] = {p[3 * i] - a->c[0], p[3 * i + 1] - a->c[1], p[3 * i + 2] - a->c[2]};
+            const double r2 = x[0] * x[0] + x[1] * x[1] + x[2] * x[2];
+            if (!(r2 < r2_end)) continue;
+            double R = 0.0, R1 = 0.0;
+            for (int q = 0; q < a->nprim; ++q) {
+                const double v = a->coef[q] * exp(-a->alpha[q] * r2);
+                R  += v;
+                R1 -= 2.0 * a->alpha[q] * v;
+            }
+            double pw[3][MD_GTO_MAX_ANGULAR_MOMENTUM + 1];
+            for (int k = 0; k < 3; ++k) iso_powers(pw[k], x[k], a->l);
+            for (int c = 0; c < a->ncart; ++c) {
+                const int8_t* e = a->ijk[c];
+                const double M = pw[0][e[0]] * pw[1][e[1]] * pw[2][e[2]];
+                iso_tiles_at(&t, t.phi, t0 + c)[i] = a->nrm[c] * M * R;
+                for (int k = 0; order > 0 && k < 3; ++k) {
+                    const int u = (k + 1) % 3, w = (k + 2) % 3;
+                    const double dM = e[k] ? e[k] * pw[k][e[k] - 1] * pw[u][e[u]] * pw[w][e[w]] : 0.0;
+                    iso_tiles_at(&t, t.grad + k * (size_t)t.num * ISO_TILE * t.np, t0 + c)[i] = a->nrm[c] * (dM * R + M * x[k] * R1);
+                }
+            }
+        }
+    }
+    double v[ISO_TILES_POINTS], g[3 * ISO_TILES_POINTS];
+    if (ok) iso_tiles_sum(&t, d, v, g);
+    for (int i = 0; i < n; ++i) {
+        val[i] = ok ? v[i] : NAN;
+        for (int k = 0; order > 0 && k < 3; ++k) grad[3 * i + k] = ok ? g[k * t.np + i] : NAN;
+    }
+    iso_tiles_free(&t);
+}
+
+static void iso_tiles_brick(const iso_density_t* d, const double o[3], double h, const int* pts, int np, double* out) {
+    const double hi[3] = {o[0] + 4.0 * h, o[1] + 4.0 * h, o[2] + 4.0 * h};
+    for (int first = 0; first < np; first += ISO_TILES_POINTS) {
+        const int n = MD_MIN(np - first, ISO_TILES_POINTS);
+        iso_tiles_t t;
+        const bool ok = iso_tiles_init(&t, d, o, hi, n, false);
+        for (int s = 0; ok && s < t.num_shell; ++s) {
+            const int si = t.shell[s];
+            const iso_ao_shell_t* a = &d->ao_shells[si];
+            double ph[ISO_MAX_CART * ISO_TILES_POINTS];
+            iso_ao_shell_brick(ph, ISO_TILES_POINTS, a, o, h, pts + first, n, (double)d->dmat->shell_r[si] * (double)d->dmat->shell_r[si]);
+            for (int c = 0; c < a->ncart; ++c) memcpy(iso_tiles_at(&t, t.phi, d->dmat->shell_tao[si] + c), ph + c * ISO_TILES_POINTS, sizeof(double) * n);
+        }
+        double v[ISO_TILES_POINTS];
+        if (ok) iso_tiles_sum(&t, d, v, NULL);
+        for (int i = 0; i < n; ++i) out[pts[first + i]] = ok ? v[i] : NAN;
+        iso_tiles_free(&t);
+    }
+}
+
 // AO values at the brick's points (only shells that reach it, only the points it is asked for),
 // the functions as one small matrix product with C, then the terms.
 static void iso_density_brick(const iso_density_t* d, const double o[3], double h, const bool* need, double* out) {
@@ -2986,39 +3362,19 @@ static void iso_density_brick(const iso_density_t* d, const double o[3], double 
     int pts[125], np = 0;
     for (int p = 0; p < 125; ++p) { out[p] = 0.0; if (need[p]) pts[np++] = p; }
     if (!np) return;
+    if (d->dmat) {
+        iso_tiles_brick(d, o, h, pts, np, out);
+        return;
+    }
     double* phi = (double*)malloc(sizeof(double) * np * (d->num_ao + 1));   // [ao][np]
     int*    col = (int*)malloc(sizeof(int) * (d->num_ao + 1));
     double* a   = (double*)calloc((size_t)np * nf + 1, sizeof(double));      // [np][nf]
     int nc = 0;
-    double P[3][5][MD_GTO_MAX_ANGULAR_MOMENTUM + 1];
-    double E[ISO_MAX_PRIM][3][5];
-    double R[125];
     for (int si = 0; si < d->num_ao_shells; ++si) {
         const iso_ao_shell_t* s = &d->ao_shells[si];
         if (iso_box_dist2(s->c, o, 4.0 * h) > s->r2_cut) continue;
-        for (int ax = 0; ax < 3; ++ax) {
-            for (int k = 0; k < 5; ++k) {
-                const double x = o[ax] + k * h - s->c[ax];
-                P[ax][k][0] = 1.0;
-                for (int e = 1; e <= s->l; ++e) P[ax][k][e] = P[ax][k][e - 1] * x;
-                for (int q = 0; q < s->nprim; ++q) E[q][ax][k] = exp(-s->alpha[q] * x * x);
-            }
-        }
-        for (int t = 0; t < np; ++t) {
-            const int p = pts[t], x = p % 5, y = (p / 5) % 5, z = p / 25;
-            double r = 0.0;
-            for (int q = 0; q < s->nprim; ++q) r += s->coef[q] * E[q][0][x] * E[q][1][y] * E[q][2][z];
-            R[t] = r;
-        }
-        for (int n = 0; n < s->ncart; ++n) {
-            const int i = s->ijk[n][0], j = s->ijk[n][1], k = s->ijk[n][2];
-            double* ph = phi + (size_t)nc * np;
-            for (int t = 0; t < np; ++t) {
-                const int p = pts[t], x = p % 5, y = (p / 5) % 5, z = p / 25;
-                ph[t] = s->nrm[n] * P[0][x][i] * P[1][y][j] * P[2][z][k] * R[t];
-            }
-            col[nc++] = s->ao + n;
-        }
+        iso_ao_shell_brick(phi + (size_t)nc * np, np, s, o, h, pts, np, INFINITY);
+        for (int n = 0; n < s->ncart; ++n) col[nc++] = s->ao + n;
     }
     for (int c = 0; c < nc; ++c) {
         const double* cr = d->C + (size_t)col[c] * nf;
@@ -3489,8 +3845,8 @@ md_gto_iso_cache_t* md_gto_iso_cache_create(const md_gto_iso_field_t* field, con
         MD_LOG_ERROR("md_gto_iso_cache_create: cell_size and iso_min must be positive");
         return NULL;
     }
-    if ((field->f.dens && field->f.dens->dmat) || (field->f.comp && !field->f.comp->tau[0])) {
-        MD_LOG_ERROR("md_gto_iso_cache_create: a density given as its tiles, or LOL or ELF of them, is extracted on the GPU only (md_gto_iso_gpu_set_create)");
+    if (field->f.comp && !field->f.comp->tau[0]) {
+        MD_LOG_ERROR("md_gto_iso_cache_create: LOL or ELF of densities given as their tiles is extracted on the GPU only (md_gto_iso_gpu_set_create)");
         return NULL;
     }
 

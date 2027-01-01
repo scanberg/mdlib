@@ -273,6 +273,16 @@ static void dmat_build_rows(void* arg, uint32_t beg, uint32_t end, uint32_t thre
     }
 }
 
+// The diagonal tiles exactly symmetric, as D is: their upper triangles mirrored (the next add's lower triangle is
+// overwritten again, so the upper one alone decides)
+static void dmat_mirror(md_gto_dmat_t* dm) {
+    for (uint32_t I = 0; I < dm->nt; ++I) {
+        if (dm->row_ptr[I] == dm->row_ptr[I + 1] || dm->cols[dm->row_ptr[I]] != I) continue;
+        double* tile = dm->tiles + 256 * dm->row_ptr[I];
+        for (uint32_t a = 0; a < DMAT_T; ++a) for (uint32_t c = a + 1; c < DMAT_T; ++c) tile[c * DMAT_T + a] = tile[a * DMAT_T + c];
+    }
+}
+
 bool md_gto_dmat_clear(md_gto_dmat_t* dm) {
     if (!dm || !dm->perm) {
         MD_LOG_ERROR("md_gto_dmat_clear: invalid arguments");
@@ -331,14 +341,151 @@ bool md_gto_dmat_add(md_gto_dmat_t* dm, const double* coeff, size_t mo_stride, s
     dmat_free_array(heap, w, sizeof(double) * DMAT_CHUNK);
     dmat_free_array(heap, kept, sizeof(uint32_t) * DMAT_CHUNK);
     if (!ok) return false;
-    // A diagonal tile exactly symmetric, as D is: its upper triangle mirrored (the next add's lower triangle is
-    // overwritten again, so the upper one alone decides)
-    for (uint32_t I = 0; I < dm->nt; ++I) {
-        if (dm->row_ptr[I] == dm->row_ptr[I + 1] || dm->cols[dm->row_ptr[I]] != I) continue;
-        double* tile = dm->tiles + 256 * dm->row_ptr[I];
-        for (uint32_t a = 0; a < DMAT_T; ++a) for (uint32_t c = a + 1; c < DMAT_T; ++c) tile[c * DMAT_T + a] = tile[a * DMAT_T + c];
-    }
+    dmat_mirror(dm);
     return true;
+}
+
+// What a tiled AO is of the spherical ones: its terms, each the row of M and the factor
+typedef struct dmat_term_t {
+    uint32_t row;
+    double   w;
+} dmat_term_t;
+
+typedef struct dmat_sph_t {
+    md_gto_dmat_t*     dm;
+    const double*      rows;
+    size_t             n, first, end;
+    const uint32_t*    off;         // [16 nt + 1] the terms of each tiled AO
+    const dmat_term_t* term;
+    const uint8_t*     has;         // [nt] whether a tile has any of the block's rows
+    // per thread_idx: the tile's rows over the spherical AOs [n][16], and for which row tile they are there [n]
+    double*            u;
+    uint32_t*          stamp;
+} dmat_sph_t;
+
+static inline bool dmat_sph_in(const dmat_sph_t* b, uint32_t row) { return row >= b->first && row < b->end; }
+
+static void dmat_sph_rows(void* arg, uint32_t beg, uint32_t end, uint32_t thread_idx) {
+    const dmat_sph_t* b = (const dmat_sph_t*)arg;
+    const md_gto_dmat_t* dm = b->dm;
+    double*   u     = b->u + (size_t)thread_idx * b->n * DMAT_T;
+    uint32_t* stamp = b->stamp + (size_t)thread_idx * b->n;
+    for (uint32_t I = beg; I < end; ++I) {
+        for (uint64_t e = dm->row_ptr[I]; e < dm->row_ptr[I + 1]; ++e) {
+            const uint32_t J = dm->cols[e];
+            if (!b->has[I] && !b->has[J]) continue;
+            double* tile = dm->tiles + 256 * e;
+            for (uint32_t c = 0; c < DMAT_T; ++c) {
+                for (uint32_t k = b->off[DMAT_T * J + c]; k < b->off[DMAT_T * J + c + 1]; ++k) {
+                    const uint32_t q = b->term[k].row;
+                    const bool in = dmat_sph_in(b, q);
+                    if (!in && !b->has[I]) continue;
+                    double* uq = u + (size_t)q * DMAT_T;
+                    if (stamp[q] != I + 1) {
+                        stamp[q] = I + 1;
+                        for (uint32_t a = 0; a < DMAT_T; ++a) {
+                            double v = 0.0;
+                            for (uint32_t i = b->off[DMAT_T * I + a]; i < b->off[DMAT_T * I + a + 1]; ++i) {
+                                const uint32_t p = b->term[i].row;
+                                if (dmat_sph_in(b, p)) v += b->term[i].w * b->rows[(p - b->first) * b->n + q];
+                                if (in)                v += b->term[i].w * b->rows[(q - b->first) * b->n + p];
+                            }
+                            uq[a] = 0.5 * v;
+                        }
+                    }
+                    const double w = b->term[k].w;
+                    for (uint32_t a = 0; a < DMAT_T; ++a) tile[a * DMAT_T + c] += w * uq[a];
+                }
+            }
+        }
+    }
+}
+
+bool md_gto_dmat_add_sph_rows(md_gto_dmat_t* dm, const md_gto_basis_t* basis, const double* rows, size_t first_row, size_t num_rows,
+                              const int* ao_perm, const md_executor_t* executor) {
+    const size_t n = basis ? md_gto_basis_num_sph_ao(basis) : 0;
+    if (!dm || !dm->perm || !dm->tiles || !basis || !rows || basis->num_shells != dm->num_shells || md_gto_basis_num_ao(basis) != dm->num_ao ||
+        num_rows > n || first_row > n - num_rows) {
+        MD_LOG_ERROR("md_gto_dmat_add_sph_rows: invalid arguments (or no md_gto_dmat_clear first)");
+        return false;
+    }
+    // The shells' transforms, a unit vector at a time
+    double sph[MD_GTO_MAX_ANGULAR_MOMENTUM + 1][2 * MD_GTO_MAX_ANGULAR_MOMENTUM + 1][15];
+    uint32_t most = 1;
+    for (uint32_t l = 0; l <= MD_GTO_MAX_ANGULAR_MOMENTUM; ++l) {
+        md_gto_shell_t shell = { .l = l };
+        const md_gto_basis_t one = { .num_shells = 1, .shells = &shell };
+        for (uint32_t s = 0; s < md_gto_num_sph_ao(l); ++s) {
+            double unit[2 * MD_GTO_MAX_ANGULAR_MOMENTUM + 1] = { 0 };
+            unit[s] = 1.0;
+            md_gto_sph_to_cart_vector(sph[l][s], unit, &one);
+        }
+    }
+    for (uint32_t s = 0; s < basis->num_shells; ++s) {
+        if (basis->shells[s].l > MD_GTO_MAX_ANGULAR_MOMENTUM) {
+            MD_LOG_ERROR("md_gto_dmat_add_sph_rows: a shell of angular momentum %u", (uint32_t)basis->shells[s].l);
+            return false;
+        }
+        most = MD_MAX(most, md_gto_num_sph_ao(basis->shells[s].l));
+    }
+
+    md_allocator_i* heap = md_get_heap_allocator();
+    const uint32_t nth = md_executor_num_threads(executor);
+    const size_t ntao = (size_t)DMAT_T * dm->nt, num_term = (size_t)dm->num_ao * most;
+    uint32_t*    off   = dmat_alloc(heap, sizeof(uint32_t) * (ntao + 1));
+    dmat_term_t* term  = dmat_alloc(heap, sizeof(dmat_term_t) * num_term);
+    uint32_t*    shell = dmat_alloc(heap, sizeof(uint32_t) * 2 * dm->num_ao);      // of each AO: its first spherical one and, in it, which of a shell of which l
+    uint8_t*     has   = dmat_alloc(heap, dm->nt);
+    double*      u     = dmat_alloc(heap, sizeof(double) * n * DMAT_T * nth);
+    uint32_t*    stamp = dmat_alloc(heap, sizeof(uint32_t) * n * nth);
+    bool ok = off && term && shell && has && u && stamp;
+    if (ok) {
+        uint32_t ao = 0, so = 0;
+        for (uint32_t s = 0; s < basis->num_shells; ++s) {
+            const uint32_t l = basis->shells[s].l;
+            for (uint32_t c = 0; c < md_gto_num_cart_ao(l); ++c, ++ao) {
+                shell[2 * ao]     = so;
+                shell[2 * ao + 1] = l << 8 | c;
+            }
+            so += md_gto_num_sph_ao(l);
+        }
+        md_memset(has, 0, dm->nt);
+        md_memset(stamp, 0, sizeof(uint32_t) * n * nth);
+        uint32_t num = 0;
+        for (size_t t = 0; t < ntao && ok; ++t) {
+            off[t] = num;
+            const int32_t i = dm->perm[t];
+            if (i < 0) continue;
+            const uint32_t l = shell[2 * i + 1] >> 8, c = shell[2 * i + 1] & 255u;
+            for (uint32_t s = 0; s < md_gto_num_sph_ao(l) && ok; ++s) {
+                if (sph[l][s][c] == 0.0) continue;
+                const int64_t row = ao_perm ? ao_perm[shell[2 * i] + s] : (int64_t)shell[2 * i] + s;
+                ok = row >= 0 && row < (int64_t)n;
+                if (!ok) {
+                    MD_LOG_ERROR("md_gto_dmat_add_sph_rows: row %lld of a matrix of %zu", (long long)row, n);
+                    break;
+                }
+                term[num++] = (dmat_term_t){ (uint32_t)row, sph[l][s][c] };
+                if ((size_t)row >= first_row && (size_t)row < first_row + num_rows) has[t / DMAT_T] = 1;
+            }
+        }
+        off[ntao] = num;
+        dmat_sph_t b = { dm, rows, n, first_row, first_row + num_rows, off, term, has, u, stamp };
+        if (ok && !md_parallel_for(executor, dm->nt, 1, dmat_sph_rows, &b)) {
+            MD_LOG_DEBUG("md_gto_dmat_add_sph_rows: cancelled");
+            ok = false;
+        }
+        if (ok) dmat_mirror(dm);
+    } else {
+        MD_LOG_ERROR("md_gto_dmat_add_sph_rows: out of memory");
+    }
+    dmat_free_array(heap, off,   sizeof(uint32_t) * (ntao + 1));
+    dmat_free_array(heap, term,  sizeof(dmat_term_t) * num_term);
+    dmat_free_array(heap, shell, sizeof(uint32_t) * 2 * dm->num_ao);
+    dmat_free_array(heap, has,   dm->nt);
+    dmat_free_array(heap, u,     sizeof(double) * n * DMAT_T * nth);
+    dmat_free_array(heap, stamp, sizeof(uint32_t) * n * nth);
+    return ok;
 }
 
 int64_t md_gto_dmat_find(const md_gto_dmat_t* dm, uint32_t I, uint32_t J) {
