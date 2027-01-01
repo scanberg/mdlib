@@ -50,10 +50,8 @@ Corner corner_of(int v) {
     return c;
 }
 
-// Where the vertex that is 'at' of u_pieces from a to b is, as a part of the way
-float snap(int at, Corner a, Corner b, vec4 pa, vec4 pb) {
-    int n = min(int(patch_pieces(patch_bend(a, b), min(pa.w, pb.w), u_proj, u_inv_res.y, u_most)), u_pieces);
-    return float((2 * at * n + u_pieces) / (2 * u_pieces)) / float(n);
+int pieces(Corner a, Corner b, vec4 pa, vec4 pb) {
+    return min(int(patch_pieces(patch_bend(a, b), min(pa.w, pb.w), u_proj, u_inv_res.y, u_most)), u_pieces);
 }
 
 void main() {
@@ -84,7 +82,11 @@ void main() {
 
     vec3 b = vec3(k) / float(u_pieces);
     if (k.z == 0) {
-        float t = snap(k.y, c0, c1, p0, p1);
+        // To the nearest of the places that the edge has. In the middle between two it is the one away from the other edge with more pieces. Else
+        // that one would have a whole triangle along it, which is as straight as the edge was. This is for each triangle to say: the
+        // places are the same from both sides
+        int   n = pieces(c0, c1, p0, p1), back = pieces(c2, c0, p2, p0) >= pieces(c1, c2, p1, p2) ? 0 : 1;
+        float t = float((2 * k.y * n + u_pieces - back) / (2 * u_pieces)) / float(n);
         b = vec3(1.0 - t, t, 0.0);
     }
     vec4 p      = patch_position(b, c0, c1, c2);
