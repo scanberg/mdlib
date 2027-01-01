@@ -23,6 +23,7 @@
 #include <md_gto_dmat.h>
 #include <md_qm.h>
 #include <core/md_allocator.h>
+#include <core/md_pack.h>
 
 #include <float.h>
 #include <math.h>
