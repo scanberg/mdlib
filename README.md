@@ -68,12 +68,12 @@ Or install it, with `cmake --install`, and use `find_package(mdlib CONFIG REQUIR
 
 | | Structure | Trajectory | Other |
 |---|---|---|---|
-| General | pdb, mmCIF, xyz, xmol, arc | pdb, xyz, xmol, arc, ASE traj, H5MD\* | csv, xvg, cube |
+| General | pdb, mmCIF, xyz, xmol, arc, ASE traj, H5MD\* | pdb, xyz, xmol, arc, ASE traj, H5MD\* | csv, xvg |
 | GROMACS | gro, tpr | xtc, trr | itp, top, ndx, edr |
-| Amber | prmtop, rst7, ncrst | NetCDF | mdout, mden |
+| Amber | prmtop, rst7, inpcrd, ncrst | NetCDF | mdout, mden |
 | CHARMM, NAMD | psf, coor | dcd | |
 | LAMMPS | data | lammpstrj | |
-| Electronic structure | VeloxChem\*, Molden, TREXIO\* | VeloxChem\* | cube |
+| Electronic structure | VeloxChem\*, Molden, TREXIO\* | | cube |
 
 \* These need HDF5, see below.
 
@@ -100,7 +100,8 @@ The submodule `test_data` is only for the tests.
 
 ## Dependencies
 
-Without the GPU and HDF5 there is nothing to install: what it needs is in `ext`. Each has its license with it, and all of them are permissive.
+Without the GPU and HDF5 there is nothing to install: what it needs is in `ext`. All of it is under permissive licenses, which
+are beside it or in its sources.
 
 **In the repository**
 
@@ -117,8 +118,9 @@ Without the GPU and HDF5 there is nothing to install: what it needs is in `ext`.
 | [VeloxChem](https://veloxchem.org) | Basis sets, and how their functions are normalized | BSD-3-Clause |
 
 Some procedures are derived from [FastLZ](https://github.com/ariya/FastLZ) (MIT), [fast_float](https://github.com/fastfloat/fast_float) (MIT),
-[meshoptimizer](https://github.com/zeux/meshoptimizer) (MIT) and [libdivide](https://libdivide.com) (zlib), and color maps are those of
-[ImPlot](https://github.com/epezent/implot) (MIT). It says so where they are. The tests use [utest.h](https://github.com/sheredom/utest.h) (public domain).
+[meshoptimizer](https://github.com/zeux/meshoptimizer) (MIT), [Mol*](https://github.com/molstar/molstar) (MIT),
+[Ghoul](https://github.com/OpenSpace/Ghoul) (MIT), [libdivide](https://libdivide.com) (zlib) and NVIDIA's `gl_ssao` sample (BSD-like), and color maps
+are those of [ImPlot](https://github.com/epezent/implot) (MIT). It says so where they are. The tests use [utest.h](https://github.com/sheredom/utest.h) (public domain).
 
 **Fetched by CMake, for the GPU**
 
