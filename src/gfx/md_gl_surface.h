@@ -34,6 +34,8 @@
 // Spheres drawn as atoms are (MD_GL_SPHERES of md_gl.h) and a union of them look the same as long as nothing is seen through them. The
 // union is one surface around all of the atoms rather than an object for each: it has one opacity, with nothing of the atoms showing
 // inside of it, and colors which can be of the surface rather than of the atoms.
+//
+// A solvent excluded surface (md_ses.h) is drawn in the same way, of its spheres, its hollows and the saddles between those.
 
 #include <stdint.h>
 #include <stddef.h>
@@ -47,6 +49,7 @@
 #include <core/md_vec.h>
 
 struct md_sphere_union_t;
+struct md_ses_patches_t;
 struct md_point_field_t;
 
 #ifdef __cplusplus
@@ -93,20 +96,26 @@ double md_gl_surface_mesh_coarser(const md_gl_surface_mesh_t* mesh, const float 
 
 // ### SPHERES ###
 
-// The surface of a union of spheres. {0} is none, and it is owned by whoever holds it
+// The surface of a union of spheres, or a solvent excluded one. {0} is none, and it is owned by whoever holds it
 typedef struct md_gl_surface_spheres_t {
     md_gl_buffer_t sphere;          // F32X4 Center and radius
-    md_gl_buffer_t index;           // U32   Which of those given it is
+    md_gl_buffer_t index;           // U32   Which of those given it is (md_sphere_union_t index)
     md_gl_buffer_t cap_offset;      // U32
     md_gl_buffer_t cap;             // F32X4
     md_gl_buffer_t color;           // RGBA8 Of those given. {0}: white
+    md_gl_buffer_t saddle;          // U32X4 The two spheres and the two hollows of each (md_ses_saddle_t). {0}: none
     uint32_t count;
+    uint32_t saddle_count;
+    float    probe_radius;          // Of the saddles
     md_float3_t bounds_min;
     md_float3_t bounds_max;
     uint64_t version;               // Another one for all that it was ever set to
 } md_gl_surface_spheres_t;
 
 void md_gl_surface_spheres_set(md_gl_surface_spheres_t* spheres, const struct md_sphere_union_t* u);
+// Instead a solvent excluded surface. What is given a color is the atoms, and the saddles and hollows have those of the ones they are between,
+// which go over into each other. They pick as the nearest
+void md_gl_surface_spheres_set_ses(md_gl_surface_spheres_t* spheres, const struct md_ses_patches_t* ses);
 // For MD_GL_SURFACE_SPHERE_COLOR. One for each that the union was given, also for those that are not in it. NULL drops them
 void md_gl_surface_spheres_set_colors(md_gl_surface_spheres_t* spheres, const uint32_t* colors, size_t count);
 void md_gl_surface_spheres_free(md_gl_surface_spheres_t* spheres);

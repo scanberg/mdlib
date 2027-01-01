@@ -14,6 +14,10 @@
 //
 //   md_sphere_union_t surface;
 //   md_sphere_union_init(&surface, spheres, count, alloc);
+//
+// Two of the three parts of a solvent excluded surface have the same form (md_ses_patches_init). In that there are hollows too: what a probe
+// leaves is a part of a sphere that is seen from within. Its radius is negative, n points toward its center, and its first three caps are what
+// lies beyond the planes of its edges.
 
 #include <stdint.h>
 #include <stddef.h>
@@ -27,8 +31,10 @@ typedef struct md_sphere_union_t {
     struct md_allocator_i* alloc;
     uint32_t     count;             // Fewer than given: those of no radius are not here, nor those inside of another one
     uint32_t     cap_count;
+    uint32_t     index_count;
     md_float4_t* sphere;            // Center and radius
-    uint32_t*    index;             // Which of those given it is
+    uint32_t*    index;             // Which of those given it is. Of a hollow: where in here the three spheres are that it lies between. Those
+                                    // come after the others, and so there can be more than count
     uint32_t*    cap_offset;        // Sphere i has the caps cap_offset[i] to cap_offset[i + 1], the largest first
     md_float4_t* cap;
     md_float3_t  bounds_min;

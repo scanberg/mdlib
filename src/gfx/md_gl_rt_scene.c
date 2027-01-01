@@ -307,6 +307,8 @@ typedef struct face_t {
     uint32_t code;              // 0: opaque, else the opacity, of 255, and the medium << 8
 } face_t;
 
+#define FACE_HOLLOW (1u << 16)      // Of the code. Must match rt_trace.frag
+
 // Solids that are grouped by themselves: the meshes, those in the same copies, which are there once, where they are given, and all else
 typedef struct model_t {
     md_float4x4_t* copies;      // The transforms from there, none: they are where they are given
@@ -328,8 +330,8 @@ struct md_gl_rt_scene_t {
     model_t  meshes;            // And all else with them, once it is built: one hierarchy is faster than two
     float    density[MD_GL_RT_MEDIA_MAX];
     size_t   density_count;
-    md_float4_t* caps;          // Of the translucent spheres
-    size_t   translucent;
+    md_float4_t* caps;          // Of the translucent spheres and the hollows
+    size_t   translucent, hollows;
     box_t    layers;            // Around those
 };
 
@@ -353,8 +355,12 @@ static void model_clear(model_t* m) {
     md_array_shrink(m->children, 0);
 }
 
-static box_t solid_box(const md_gl_solid_t* s) {
-    // A sphere has its center for all three, a capsule its second point for the last
+static box_t solid_box(const model_t* m, size_t i) {
+    // A sphere has its center for all three, a capsule its second point for the last. A hollow has a box in the place of the other two
+    const md_gl_solid_t* s = &m->solids[i];
+    if (i < md_array_size(m->faces) && (m->faces[i].code & FACE_HOLLOW)) {
+        return (box_t){ md_float4_set(s->p1[0], s->p1[1], s->p1[2], 0.0f), md_float4_set(s->p2[0], s->p2[1], s->p2[2], 0.0f) };
+    }
     const md_float4_t p0 = md_float4_set(s->p0[0], s->p0[1], s->p0[2], 0.0f), p1 = md_float4_set(s->p1[0], s->p1[1], s->p1[2], 0.0f), p2 = md_float4_set(s->p2[0], s->p2[1], s->p2[2], 0.0f);
     const md_float4_t reach = md_float4_set1(fabsf(s->radius) + 1.0e-4f);
     return (box_t){ md_float4_sub(md_float4_min(p0, md_float4_min(p1, p2)), reach), md_float4_add(md_float4_max(p0, md_float4_max(p1, p2)), reach) };
@@ -374,7 +380,7 @@ static void items_make(void* arg, uint32_t beg, uint32_t end, uint32_t thread) {
     const items_t* t = arg;
     group_t some = t->all[thread];
     for (uint32_t i = beg; i < end; ++i) {
-        const box_t box = solid_box(&t->m->solids[i]);
+        const box_t box = solid_box(t->m, i);
         t->items[i] = item_of(&box, i);
         group_add_item(&some, &t->items[i]);
     }
@@ -679,7 +685,7 @@ static void fit_leaves(void* arg, uint32_t beg, uint32_t end, uint32_t thread) {
         if (child < 0) {
             const uint32_t first = (uint32_t)~child >> 3, last = first + ((uint32_t)~child & 7);
             for (uint32_t k = first; k <= last; ++k) {
-                const box_t b = solid_box(&m->solids[m->order[k]]);
+                const box_t b = solid_box(m, m->order[k]);
                 box_add(&box, &b);
             }
         }
@@ -742,6 +748,7 @@ void md_gl_rt_scene_clear(md_gl_rt_scene_t* s) {
     s->density[0]    = 0.0f;
     s->density_count = 1;
     s->translucent   = 0;
+    s->hollows       = 0;
     s->layers        = box_none();
 }
 
@@ -865,6 +872,39 @@ void md_gl_rt_scene_add_mesh(md_gl_rt_scene_t* s, const md_gl_rt_mesh_t* mesh, c
     md_free(heap, a.normals, mesh->vertex_count * sizeof(uint32_t));
 }
 
+// Around the part of hollow i that is there: in front of the three planes through its center, which is a triangle of the sphere. Its corners,
+// and the middle of it between those
+static box_t hollow_box(const md_sphere_union_t* u, uint32_t i) {
+    const md_float4_t h = u->sphere[i];
+    const uint32_t* three = u->index + u->index[i];
+    const float r = fabsf(h.w);
+    md_float3_t d[3], middle = {0};
+    float least = 1.0f;
+    for (int k = 0; k < 3; ++k) {
+        const md_float4_t a = u->sphere[three[k]];
+        d[k]   = md_float3_normalize(md_float3_set(a.x - h.x, a.y - h.y, a.z - h.z));
+        middle = md_float3_add(middle, d[k]);
+    }
+    // Within the cap about the sum of the directions to the three. None, if that is not one: all of it
+    const float l = md_float3_length(middle);
+    if (l > 1.0e-3f) {
+        middle = md_float3_mul1(middle, 1.0f / l);
+        for (int k = 0; k < 3; ++k) least = MD_MIN(least, md_float3_dot(middle, d[k]));
+    } else {
+        least = -1.0f;
+    }
+    box_t box;
+    for (int k = 0; k < 3; ++k) {
+        // The farthest along an axis: the axis itself where it is in the cap
+        const float m = middle.elem[k], side = sqrtf(MD_MAX(1.0f - m * m, 0.0f)) * sqrtf(MD_MAX(1.0f - least * least, 0.0f));
+        const float hi = m >= least ? 1.0f : m * least + side, lo = -m >= least ? -1.0f : m * least - side;
+        box.min.elem[k] = h.elem[k] + r * lo - 1.0e-3f;
+        box.max.elem[k] = h.elem[k] + r * hi + 1.0e-3f;
+    }
+    box.min.w = box.max.w = 0.0f;
+    return box;
+}
+
 void md_gl_rt_scene_add_spheres(md_gl_rt_scene_t* s, const md_gl_rt_spheres_t* spheres) {
     MD_ASSERT(s);
     MD_ASSERT(spheres && spheres->surface);
@@ -877,19 +917,29 @@ void md_gl_rt_scene_add_spheres(md_gl_rt_scene_t* s, const md_gl_rt_spheres_t* s
     for (uint32_t i = 0; i < u->count; ++i) {
         const md_float4_t c = u->sphere[i];
         const uint32_t color = spheres->color[i], opacity = color >> 24;
-        const md_gl_solid_t solid = { .p0 = {c.x, c.y, c.z}, .radius = c.w, .p1 = {c.x, c.y, c.z}, .color0 = color, .p2 = {c.x, c.y, c.z}, .color1 = color };
+        const bool hollow = c.w < 0.0f;
+        md_gl_solid_t solid = { .p0 = {c.x, c.y, c.z}, .radius = fabsf(c.w), .p1 = {c.x, c.y, c.z}, .color0 = color, .p2 = {c.x, c.y, c.z}, .color1 = color };
         // What others would cut from an opaque one is inside of them, and never met
-        if (opacity == 255) {
+        if (opacity == 255 && !hollow) {
             md_array_push(s->models[0].solids, solid, s->alloc);
             continue;
         }
-        md_array_push(m->solids, solid, s->alloc);
-        md_array_push(m->faces, ((face_t){ .normal = {first + u->cap_offset[i], first + u->cap_offset[i + 1]}, .code = face_code(opacity, medium) }), s->alloc);
         const md_float4_t p = md_float4_set(c.x, c.y, c.z, 0.0f), r = md_float4_set1(c.w);
-        const box_t box = { md_float4_sub(p, r), md_float4_add(p, r) };
+        box_t    box  = { md_float4_sub(p, r), md_float4_add(p, r) };
+        uint32_t code = face_code(opacity, medium);
+        if (hollow) {
+            box  = hollow_box(u, i);
+            code = FACE_HOLLOW | (opacity == 255 ? 255 : code);
+            md_memcpy(solid.p1, box.min.elem, sizeof(solid.p1));
+            md_memcpy(solid.p2, box.max.elem, sizeof(solid.p2));
+            s->hollows += 1;
+        }
+        md_array_push(m->solids, solid, s->alloc);
+        md_array_push(m->faces, ((face_t){ .normal = {first + u->cap_offset[i], first + u->cap_offset[i + 1]}, .code = code }), s->alloc);
+        cut = true;
+        if (opacity == 255) continue;
         box_add(&s->layers, &box);
         s->translucent += 1;
-        cut = true;
     }
     if (cut) md_array_push_array(s->caps, u->cap, u->cap_count, s->alloc);
 }
@@ -1026,6 +1076,7 @@ bool md_gl_rt_tree_init(md_gl_rt_tree_t* tree, const md_gl_rt_scene_t* const* sc
                 tree->normals = (md_gl_rt_span_t){ s->meshes.face_texels, md_array_bytes(s->meshes.face_texels) };
                 tree->caps    = (md_gl_rt_span_t){ s->caps, md_array_bytes(s->caps) };
                 tree->info.translucent = s->translucent;
+                tree->info.hollows     = s->hollows;
                 tree->density_count    = s->density_count;
                 md_memcpy(tree->density, s->density, sizeof(tree->density));
                 layers = s->layers;

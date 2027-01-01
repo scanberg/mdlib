@@ -9,6 +9,7 @@
 #include <core/md_vec_math.h>
 #include <core/md_point_field.h>
 #include <core/md_sphere_union.h>
+#include <md_ses.h>
 
 #include <md_gl_api.h>
 
@@ -56,6 +57,7 @@ typedef enum {                      // What the programs of a pass differ by
     GEOMETRY_CURVED,                // The triangles of a mesh, divided
     GEOMETRY_FLAT,                  // and as they are
     GEOMETRY_SPHERES,
+    GEOMETRY_SADDLES,               // Between those. Its programs are made when there are any for the first time
     GEOMETRY_COUNT,
 } geometry_t;
 
@@ -67,7 +69,7 @@ enum {
     U_LIGHT_DIR, U_DIR_RADIANCE, U_SKY_RADIANCE, U_GROUND_RADIANCE, U_ROUGHNESS, U_F0,
     U_BASIC, U_BASIC_AMBIENT, U_BASIC_SPECULAR, U_BASIC_LIGHT, U_LINEAR_COLORS,
     U_ISOLINE_COUNT, U_ISOLINE_VALUES, U_ISOLINE_HOVER, U_ISOLINE_HOVER_VALUE, U_ISOLINE_WIDTH,
-    U_POINT_ORIGIN, U_POINT_CELL_SIZE, U_POINT_DIM, U_SIDES, U_PICK,
+    U_POINT_ORIGIN, U_POINT_CELL_SIZE, U_POINT_DIM, U_SIDES, U_PICK, U_PROBE_RADIUS,
     MESH_UNIFORM_COUNT,
 };
 
@@ -86,15 +88,16 @@ static const char* const mesh_uniforms[MESH_UNIFORM_COUNT] = {
     [U_ISOLINE_COUNT] = "u_isoline_count", [U_ISOLINE_VALUES] = "u_isoline_values", [U_ISOLINE_HOVER] = "u_isoline_hover",
     [U_ISOLINE_HOVER_VALUE] = "u_isoline_hover_value", [U_ISOLINE_WIDTH] = "u_isoline_width",
     [U_POINT_ORIGIN] = "u_point_origin", [U_POINT_CELL_SIZE] = "u_point_cell_size", [U_POINT_DIM] = "u_point_dim", [U_SIDES] = "u_sides", [U_PICK] = "u_pick",
+    [U_PROBE_RADIUS] = "u_probe_radius",
 };
 
 // Their textures, each at the unit which is its place here
 enum {
     UNIT_SCENE_DEPTH, UNIT_OPTICAL_DEPTH, UNIT_COLOR_VOLUME, UNIT_FIELD, UNIT_FIELD_COLORMAP, UNIT_BLUE_NOISE,
     UNIT_PEEL_DEPTH0, UNIT_PEEL_DEPTH1, UNIT_PEEL_OPACITY, UNIT_STOCHASTIC_DEPTH, UNIT_MEDIUM_LAST, UNIT_MEDIUM_FIRST,
-    // Buffers. The first four are those of the vertex shader alone: the fragment shader has 16 at most
+    // Buffers. The first five are those of the vertex shader alone: the fragment shader has 16 at most
     UNIT_BUFFERS,
-    UNIT_SPHERE = UNIT_BUFFERS, UNIT_SPHERE_INDEX, UNIT_SPHERE_COLOR, UNIT_CAP_OFFSET, UNIT_CAP, UNIT_POINT, UNIT_POINT_CELL,
+    UNIT_SPHERE = UNIT_BUFFERS, UNIT_SPHERE_INDEX, UNIT_SPHERE_COLOR, UNIT_CAP_OFFSET, UNIT_SADDLE, UNIT_CAP, UNIT_POINT, UNIT_POINT_CELL,
     MESH_UNIT_COUNT,
 };
 
@@ -104,6 +107,7 @@ static const char* const mesh_samplers[MESH_UNIT_COUNT] = {
     [UNIT_PEEL_DEPTH0] = "u_tex_peel_depth0", [UNIT_PEEL_DEPTH1] = "u_tex_peel_depth1", [UNIT_PEEL_OPACITY] = "u_tex_peel_opacity",
     [UNIT_STOCHASTIC_DEPTH] = "u_tex_stochastic_depth", [UNIT_MEDIUM_LAST] = "u_tex_medium_last", [UNIT_MEDIUM_FIRST] = "u_tex_medium_first",
     [UNIT_SPHERE] = "u_sphere", [UNIT_SPHERE_INDEX] = "u_sphere_index", [UNIT_SPHERE_COLOR] = "u_sphere_color", [UNIT_CAP_OFFSET] = "u_cap_offset",
+    [UNIT_SADDLE] = "u_saddle",
     [UNIT_CAP] = "u_cap", [UNIT_POINT] = "u_point", [UNIT_POINT_CELL] = "u_point_cell",
 };
 
@@ -149,6 +153,7 @@ struct md_gl_surfaces_t {
     GLuint vao;                             // Empty, for the triangle over the view
     GLuint fbo;                             // Onto the caller's target
     bool   rehearsed[PASS_COUNT][2];        // Its meshes drawn both flat and not. [With media, which have other targets]
+    bool   saddles_failed;                  // Their programs do not build, which was logged
 };
 
 // ### PROGRAMS ###
@@ -168,19 +173,24 @@ static bool mesh_program_create(mesh_program_t* p, pass_t pass, geometry_t geome
         "#define SURFACE_PASS 0\n", "#define SURFACE_PASS 1\n", "#define SURFACE_PASS 2\n", "#define SURFACE_PASS 3\n", "#define SURFACE_PASS 4\n",
         "#define SURFACE_PASS 5\n",
     };
-    const md_str_t variant = geometry == GEOMETRY_FLAT ? MD_STR_LIT("#define SURFACE_FLAT\n") : geometry == GEOMETRY_SPHERES ? MD_STR_LIT("#define SURFACE_SPHERES\n") : MD_STR_LIT("\n");
+    static const char* const variants[GEOMETRY_COUNT] = {
+        [GEOMETRY_CURVED] = "\n", [GEOMETRY_FLAT] = "#define SURFACE_FLAT\n", [GEOMETRY_SPHERES] = "#define SURFACE_SPHERES\n", [GEOMETRY_SADDLES] = "#define SURFACE_SADDLES\n",
+    };
+    const md_str_t variant = md_str_from_cstr(variants[geometry]), nothing = MD_STR_LIT("\n");
     md_gl_program_desc_t desc = {
         .name = names[pass],
         .vert = {variant, MD_GL_SRC(surface_mesh_vert)},
-        .frag = {variant, md_str_from_cstr(defines[pass]), pass == PASS_OPAQUE ? md_gl_gbuffer_glsl() : MD_STR_LIT("\n"), MD_GL_SRC(surface_shade_glsl), MD_GL_SRC(surface_pass_frag)},
+        .frag = {variant, md_str_from_cstr(defines[pass]), pass == PASS_OPAQUE ? md_gl_gbuffer_glsl() : nothing, MD_GL_SRC(surface_shade_glsl),
+                 geometry == GEOMETRY_SADDLES ? md_gl_ses_patch_glsl() : nothing, MD_GL_SRC(surface_pass_frag)},
     };
     if (geometry == GEOMETRY_CURVED) {
         desc.tesc[0] = desc.tese[0] = MD_GL_SRC(surface_patch_glsl);
         desc.tesc[1] = MD_GL_SRC(surface_mesh_tesc);
         desc.tese[1] = MD_GL_SRC(surface_mesh_tese);
-    } else if (geometry == GEOMETRY_SPHERES) {
+    } else if (geometry == GEOMETRY_SPHERES || geometry == GEOMETRY_SADDLES) {
         desc.vert[1] = md_gl_sphere_bounds_glsl();
-        desc.vert[2] = MD_GL_SRC(surface_spheres_vert);
+        desc.vert[2] = md_gl_ses_patch_glsl();
+        desc.vert[3] = MD_GL_SRC(surface_spheres_vert);
     }
     p->id = md_gl_program_create(&desc);
     if (p->id) program_setup(p->id, p->loc, mesh_uniforms, MESH_UNIFORM_COUNT, mesh_samplers, MESH_UNIT_COUNT);
@@ -318,7 +328,7 @@ md_gl_surfaces_t* md_gl_surfaces_create(void) {
 
     bool ok = true;
     for (int p = 0; p < PASS_COUNT; ++p) {
-        for (int g = 0; g < GEOMETRY_COUNT; ++g) ok = mesh_program_create(&ctx->mesh[p][g], (pass_t)p, (geometry_t)g) && ok;
+        for (int g = 0; g < GEOMETRY_SADDLES; ++g) ok = mesh_program_create(&ctx->mesh[p][g], (pass_t)p, (geometry_t)g) && ok;
     }
     ok = mean_program_create(&ctx->accumulate, "surfaces mean", "\n") && ok;
     ok = mean_program_create(&ctx->composite, "surfaces composite", "#define SURFACE_COMPOSITE\n") && ok;
@@ -543,16 +553,29 @@ void md_gl_surface_field_gradient(float* out_xyz, const float* xyz, const float*
 
 // ### SPHERES AND POINTS ###
 
-void md_gl_surface_spheres_set(md_gl_surface_spheres_t* s, const md_sphere_union_t* u) {
-    MD_ASSERT(s && u);
+static void spheres_set(md_gl_surface_spheres_t* s, const md_sphere_union_t* u, const md_ses_saddle_t* saddle, size_t saddle_count, float probe_radius) {
+    MD_STATIC_ASSERT(sizeof(md_ses_saddle_t) == 16, "A saddle is four numbers of a buffer");
     md_gl_buffer_set(&s->sphere,     MD_GL_F32X4, u->count, u->sphere);
-    md_gl_buffer_set(&s->index,      MD_GL_U32,   u->count, u->index);
+    md_gl_buffer_set(&s->index,      MD_GL_U32,   u->index_count, u->index);
     md_gl_buffer_set(&s->cap_offset, MD_GL_U32,   u->count ? u->count + 1 : 0, u->cap_offset);
     md_gl_buffer_set(&s->cap,        MD_GL_F32X4, u->cap_count, u->cap);
-    s->count      = u->count;
-    s->bounds_min = u->bounds_min;
-    s->bounds_max = u->bounds_max;
-    s->version   += 1;
+    md_gl_buffer_set(&s->saddle,     MD_GL_U32X4, saddle_count, saddle);
+    s->count        = u->count;
+    s->saddle_count = (uint32_t)saddle_count;
+    s->probe_radius = probe_radius;
+    s->bounds_min   = u->bounds_min;
+    s->bounds_max   = u->bounds_max;
+    s->version     += 1;
+}
+
+void md_gl_surface_spheres_set(md_gl_surface_spheres_t* s, const md_sphere_union_t* u) {
+    MD_ASSERT(s && u);
+    spheres_set(s, u, NULL, 0, 0.0f);
+}
+
+void md_gl_surface_spheres_set_ses(md_gl_surface_spheres_t* s, const md_ses_patches_t* ses) {
+    MD_ASSERT(s && ses);
+    spheres_set(s, &ses->spheres, ses->saddle, ses->num_saddles, ses->probe_radius);
 }
 
 void md_gl_surface_spheres_set_colors(md_gl_surface_spheres_t* s, const uint32_t* colors, size_t count) {
@@ -568,6 +591,7 @@ void md_gl_surface_spheres_free(md_gl_surface_spheres_t* s) {
     md_gl_buffer_free(&s->cap_offset);
     md_gl_buffer_free(&s->cap);
     md_gl_buffer_free(&s->color);
+    md_gl_buffer_free(&s->saddle);
     *s = (md_gl_surface_spheres_t){.version = s->version + 1};
 }
 
@@ -776,7 +800,7 @@ static void surfaces_draw(const md_gl_surfaces_t* ctx, const mesh_program_t* p, 
         if (!drawable(s)) continue;
         // The media are counted over all of them
         const GLint medium_id = s->optical_density > 0.0f ? medium++ : -1;
-        if (!s->mesh != (geometry == GEOMETRY_SPHERES)) continue;
+        if (!s->mesh != (geometry >= GEOMETRY_SPHERES) || (geometry == GEOMETRY_SADDLES && s->spheres->saddle_count == 0)) continue;
         // As surface_pass.frag has them, uniform for what there is nothing to color by
         GLint coloring = 0;
         if (s->coloring == MD_GL_SURFACE_COLOR_VOLUME && s->color_volume) {
@@ -820,16 +844,19 @@ static void surfaces_draw(const md_gl_surfaces_t* ctx, const mesh_program_t* p, 
         glUniform1f(p->loc[U_ISOLINE_HOVER_VALUE], s->isolines.hover_value);
         glUniform1f(p->loc[U_ISOLINE_WIDTH], MD_MAX(s->isolines.width, 0.0f));
 
-        if (geometry == GEOMETRY_SPHERES) {
+        if (geometry >= GEOMETRY_SPHERES) {
+            const bool saddles = geometry == GEOMETRY_SADDLES;
             bind_buffer(UNIT_SPHERE,       s->spheres->sphere);
             bind_buffer(UNIT_SPHERE_INDEX, s->spheres->index);
             bind_buffer(UNIT_SPHERE_COLOR, s->spheres->color);
             bind_buffer(UNIT_CAP_OFFSET,   s->spheres->cap_offset);
             bind_buffer(UNIT_CAP,          s->spheres->cap);
+            bind_buffer(UNIT_SADDLE,       s->spheres->saddle);
             glUniform1i(p->loc[U_SIDES], sides);
             glUniform1ui(p->loc[U_PICK], s->pick);
+            glUniform1f(p->loc[U_PROBE_RADIUS], s->spheres->probe_radius);
             glBindVertexArray(ctx->vao);
-            glDrawArraysInstanced(GL_TRIANGLE_STRIP, 0, 4, (GLsizei)s->spheres->count * sides);
+            glDrawArraysInstanced(GL_TRIANGLE_STRIP, 0, 4, saddles ? (GLsizei)s->spheres->saddle_count * sides * sides : (GLsizei)s->spheres->count * sides);
         } else {
             glBindVertexArray(s->mesh->vao);
             glDrawElements(geometry == GEOMETRY_FLAT ? GL_TRIANGLES : GL_PATCHES, (GLsizei)s->index_count, GL_UNSIGNED_INT, (const void*)(sizeof(uint32_t) * s->index_offset));
@@ -838,15 +865,24 @@ static void surfaces_draw(const md_gl_surfaces_t* ctx, const mesh_program_t* p, 
     for (int unit = UNIT_BUFFERS; unit < MESH_UNIT_COUNT; ++unit) md_gl_bind_texture(unit, GL_TEXTURE_BUFFER, 0);
 }
 
-enum { KIND_MESH = 1, KIND_SPHERES = 2 };
+enum { KIND_MESH = 1, KIND_SPHERES = 2, KIND_SADDLES = 4 };
 
 // Which of them there are
 static int surfaces_kinds(const md_gl_surface_t* surfaces, size_t count) {
     int kinds = 0;
     for (size_t i = 0; i < count; ++i) {
-        if (drawable(&surfaces[i])) kinds |= surfaces[i].mesh ? KIND_MESH : KIND_SPHERES;
+        if (!drawable(&surfaces[i])) continue;
+        kinds |= surfaces[i].mesh ? KIND_MESH : KIND_SPHERES;
+        if (!surfaces[i].mesh && surfaces[i].spheres->saddle_count > 0) kinds |= KIND_SADDLES;
     }
     return kinds;
+}
+
+// The program of the saddles for a pass, NULL if there is none
+static const mesh_program_t* saddles_program(md_gl_surfaces_t* ctx, pass_t pass) {
+    mesh_program_t* p = &ctx->mesh[pass][GEOMETRY_SADDLES];
+    if (!p->id && !ctx->saddles_failed) ctx->saddles_failed = !mesh_program_create(p, pass, GEOMETRY_SADDLES);
+    return p->id ? p : NULL;
 }
 
 // Whether the surfaces can be drawn without curving them. The tessellation takes most of the time of a pass, even where it divides
@@ -992,6 +1028,11 @@ static void pass_draw(md_gl_surfaces_t* ctx, const frame_t* f, pass_t pass) {
     if (f->kinds & KIND_SPHERES) {
         frame_uniforms(&ctx->mesh[pass][GEOMETRY_SPHERES], f);
         surfaces_draw(ctx, &ctx->mesh[pass][GEOMETRY_SPHERES], desc->surfaces, desc->surface_count, GEOMETRY_SPHERES, 2);
+    }
+    const mesh_program_t* saddles = f->kinds & KIND_SADDLES ? saddles_program(ctx, pass) : NULL;
+    if (saddles) {
+        frame_uniforms(saddles, f);
+        surfaces_draw(ctx, saddles, desc->surfaces, desc->surface_count, GEOMETRY_SADDLES, 2);
     }
 }
 
@@ -1294,10 +1335,11 @@ void md_gl_surfaces_draw_opaque(md_gl_surfaces_t* ctx, const md_gl_surface_t* su
     const int kinds = surfaces_kinds(surfaces, count);
     const geometry_t mesh = surfaces_flat(surfaces, count, &V, &P, gbuffer->height, false) ? GEOMETRY_FLAT : GEOMETRY_CURVED;
     const md_float4x4_t inv_view = md_float4x4_inverse(V);
-    for (int kind = KIND_MESH; kind <= KIND_SPHERES; kind <<= 1) {
+    for (int kind = KIND_MESH; kind <= KIND_SADDLES; kind <<= 1) {
         if (!(kinds & kind)) continue;
-        const geometry_t geometry = kind == KIND_MESH ? mesh : GEOMETRY_SPHERES;
-        const mesh_program_t* p = &ctx->mesh[PASS_OPAQUE][geometry];
+        const geometry_t geometry = kind == KIND_MESH ? mesh : kind == KIND_SPHERES ? GEOMETRY_SPHERES : GEOMETRY_SADDLES;
+        const mesh_program_t* p = kind == KIND_SADDLES ? saddles_program(ctx, PASS_OPAQUE) : &ctx->mesh[PASS_OPAQUE][geometry];
+        if (!p) continue;
         glUseProgram(p->id);
         md_gl_gbuffer_set_uniforms(p->id, camera);
         glUniformMatrix4fv(p->loc[U_VIEW], 1, GL_FALSE, &V.elem[0][0]);

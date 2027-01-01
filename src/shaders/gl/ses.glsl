@@ -1,4 +1,5 @@
-// SOLVENT EXCLUDED SURFACE. What its saddles and probes are drawn from (md_gl_ses_t), in front of the vertex shaders of both.
+// SOLVENT EXCLUDED SURFACE. What its saddles and probes are drawn from (md_gl_ses_t), in front of the vertex shaders of both, and behind
+// ses_patch.glsl.
 // The third part of it, the convex patches, are the spheres of the atoms: whole ones, as what is not of the surface is
 // behind the rest of it.
 //
@@ -24,12 +25,7 @@ bool faces_away(vec3 m, float c_a, vec3 c, float r) {
     c = vec3(0.0, 0.0, -1.0);
     r = 0.0;
 #endif
-    if (c_a <= 0.0) return false;
-    float along = dot(m, c);
-    float l     = length(c);
-    if (along >= l * c_a) return false;     // The ray through the center is in the cone
-    float most = along * c_a + sqrt(max((l - along) * (l + along), 0.0) * (1.0 - c_a * c_a));
-    return most + r < -1.0e-3 * max(l, 1.0);
+    return c_a > 0.0 && cone_most(m, c_a, c) + r < -1.0e-3 * max(length(c), 1.0);
 }
 
 // A corner of a quad in front of the box about c with the half axes e, bounding its image, as the point of it in view space.

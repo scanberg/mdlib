@@ -59,7 +59,8 @@ typedef struct md_gl_rt_mesh_t {
 
 void md_gl_rt_scene_add_mesh(md_gl_rt_scene_t* scene, const md_gl_rt_mesh_t* mesh, const struct md_executor_t* ex);
 
-// The surface of a union of spheres (md_sphere_union.h)
+// The surface of a union of spheres (md_sphere_union.h), or those of a solvent excluded one (md_ses_patches_t spheres), the saddles of which
+// are added as a mesh (md_ses_saddles_mesh)
 typedef struct md_gl_rt_spheres_t {
     const struct md_sphere_union_t* surface;
     const uint32_t* color;          // Of each sphere of the surface, as those of a mesh: alpha is the opacity
@@ -79,6 +80,7 @@ bool md_gl_rt_scene_build(md_gl_rt_scene_t* scene, md_gl_rt_build_t how, const s
 typedef struct md_gl_rt_scene_info_t {
     size_t spheres, capsules, triangles;
     size_t translucent;             // Of the triangles and the spheres
+    size_t hollows;                 // Of the spheres: which are met from within
     size_t copies;                  // Of what is in any, which is counted once
     size_t nodes;
     md_float3_t box[2];             // Around all, in all copies
@@ -109,8 +111,8 @@ typedef struct md_gl_rt_tree_t {
     int*             children;
     size_t           node_count;
     // Three times RGBA32F of each solid: as md_gl_solid_t, its colors as whole numbers. The last of a triangle or a sphere is none: 0, or of a
-    // translucent one its opacity, of 255, and what it encloses << 8 (density). Such a sphere has in the place of its second point its
-    // first cap and past its last one
+    // translucent one its opacity, of 255, and what it encloses << 8 (density). Of a hollow 1 << 16 too, and the opacity also where it is
+    // 255. Such a sphere has in the place of its second point its first cap and past its last one
     md_gl_rt_span_t* solids;
     size_t           solid_spans;
     // RGBA32F of each, to follow after the solids: what is cut from the spheres (md_sphere_union.h)

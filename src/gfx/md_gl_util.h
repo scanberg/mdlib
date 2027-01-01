@@ -35,6 +35,8 @@ uint32_t md_gl_program_create(const md_gl_program_desc_t* desc);
 
 // The bounds of the image of a sphere (sphere_bounds.glsl), for the vertex shaders which draw quads over spheres
 md_str_t md_gl_sphere_bounds_glsl(void);
+// The patches of a solvent excluded surface (ses_patch.glsl), for the shaders which ray cast them
+md_str_t md_gl_ses_patch_glsl(void);
 
 // How far a projection is off center, which is the jitter of the frame, as a fraction of the view
 md_float2_t md_gl_jitter_uv(const md_float4x4_t* proj);

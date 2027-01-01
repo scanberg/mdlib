@@ -1,5 +1,6 @@
 #include "utest.h"
 #include "gl_context.h"
+#include "ses_line.h"
 
 #include <md_gl_api.h>
 
@@ -283,6 +284,60 @@ UTEST(gl_rt, spheres) {
         EXPECT_LT(key.most, 0.06f);        // Beside a corner of theirs
     }
     md_sphere_union_free(&u);
+    test_free(t);
+}
+
+UTEST(gl_rt, solvent_excluded) {
+    test_t* t = test_init();
+    if (!t->there) { test_free(t); UTEST_SKIP("there is no OpenGL"); }
+    // Three that leave a hollow above and one below, and a fourth apart from them, with a saddle to one of the three
+    const float xyz[4][3] = {{-1.5f, -1, 4}, {1.5f, -1, 4.2f}, {0, 1.6f, 3.8f}, {3.6f, -3.1f, 3}}, radius[4] = {1.5f, 1.4f, 1.6f, 1.1f};
+    md_ses_patches_t ses;
+    ASSERT_TRUE(md_ses_patches_init(&ses, &(md_ses_desc_t){.xyz = xyz[0], .radius = radius, .count = 4, .probe_radius = 1.4}, alloc()));
+    ASSERT_GT(ses.spheres.count, 5u);
+    ASSERT_GT(ses.num_saddles, 3u);
+    md_ses_mesh_t mesh;
+    md_ses_saddles_mesh(&mesh, &ses, 2.0e-3, alloc());
+    uint32_t* color = malloc((ses.spheres.count + mesh.num_triangles) * sizeof(uint32_t));
+    t->desc.samples_max = 256;
+    for (int k = 0; k < 3; ++k) {
+        const bool opaque = k == 2;
+        for (size_t i = 0; i < ses.spheres.count + mesh.num_triangles; ++i) color[i] = opaque ? 0xFFFFFFFFu : 0x26FFFFFFu;
+        const float density = k == 1 ? 0.2f : 0.0f;
+        md_gl_rt_scene_add_spheres(t->scene, &(md_gl_rt_spheres_t){.surface = &ses.spheres, .color = color, .density = density});
+        md_gl_rt_scene_add_mesh(t->scene, &(md_gl_rt_mesh_t){.position = mesh.position, .normal = mesh.normal, .index = mesh.index, .color = color + ses.spheres.count,
+                                .vertex_count = mesh.num_vertices, .triangle_count = mesh.num_triangles, .density = density}, NULL);
+        ASSERT_TRUE(traced(t, md_float4_set(1, 1, 1, 1)));
+        EXPECT_GT(md_gl_rt_info(t->rt)->scene.hollows, 1u);
+        EXPECT_EQ(opaque, md_gl_rt_info(t->rt)->scene.translucent == 0);
+        apart_t key = {0};
+        size_t shade = 0;
+        for (int y = 3; y < SIZE; y += 2) for (int x = 3; x < SIZE; x += 2) {
+            const md_float3_t p = at(x, y);
+            double left[5];
+            int layers[5];
+            for (int j = 0; j < 5; ++j) {
+                // Not where it is another number a few pixels away, as those are smoothed over
+                const double o[3] = {p.x + (j == 1 ? 0.3 : j == 2 ? -0.3 : 0.0), p.y + (j == 3 ? 0.3 : j == 4 ? -0.3 : 0.0), 0.0}, up[3] = {0, 0, 1};
+                ses_hit_t hit[64];
+                layers[j] = ses_line(hit, 64, &ses, &mesh, o, up);
+                double inside = 0.0;
+                for (int i = 0; i < layers[j]; ++i) inside -= hit[i].way * hit[i].t;
+                left[j] = opaque ? (layers[j] == 0) : pow(1.0 - 38.0 / 255.0, layers[j]) * exp(-density * inside);
+            }
+            if (layers[1] != layers[0] || layers[2] != layers[0] || layers[3] != layers[0] || layers[4] != layers[0]) continue;
+            shade += layers[0] > 0;
+            error_add(&key, (float)left[0], t->visibility[y * SIZE + x][1]);
+        }
+        EXPECT_GT(key.count, 2500u);
+        EXPECT_GT(shade, 500u);
+        EXPECT_LT(key.mean / (float)key.count, 0.002f);
+        EXPECT_LT(key.most, 0.08f);
+        if (getenv("SURFACE_NUMBERS")) printf("compared %zu, in the shade %zu, off by %.5f in the mean and %.4f at most\n", key.count, shade, key.mean / (float)key.count, key.most);
+    }
+    free(color);
+    md_ses_mesh_free(&mesh);
+    md_ses_patches_free(&ses);
     test_free(t);
 }
 

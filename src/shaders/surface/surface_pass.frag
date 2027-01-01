@@ -22,8 +22,9 @@
 // the speckle that takes long to converge.
 //
 // What is drawn is the triangles of a mesh, or a union of spheres (SURFACE_SPHERES): each sphere twice, for where a ray enters it and for
-// where it leaves it. A hit that is inside of another sphere is not there at all (sphere_hit), so what is left are the front and the back
-// of the union itself, and the passes see no difference to a mesh of it.
+// where it leaves it. A hit that is inside of another sphere is not there at all (patch_hit), so what is left are the front and the back
+// of the union itself, and the passes see no difference to a mesh of it. A solvent excluded surface is drawn as its spheres, some of which
+// are hollow, and the saddles between them (SURFACE_SADDLES), which a ray can enter and leave twice.
 //
 // A sample per pixel, in plain textures: the depth the passes compare with the peeled ones is the rasterizer's,
 // which with one sample is the pixel's, so nothing writes gl_FragDepth and the depth tests run before the shading. The spheres
@@ -76,22 +77,35 @@
 // and on Metal (Apple's OpenGL) a shader that takes derivatives does not stop at a discard, the invocation carries on
 // for the derivatives' sake.
 
-// Where the surface is in this pixel. Of triangles this is given, and of spheres it is found by sphere_hit()
-#if defined(SURFACE_SPHERES)
-INVARIANT_IN flat in vec4 vf_sphere;    // surface_spheres.vert
-flat in vec4  vf_color;
-flat in uint  vf_pick;
-flat in int   vf_layer;
+// Where the surface is in this pixel. Of triangles this is given, and of spheres and saddles it is found by patch_hit()
+#if defined(SURFACE_SPHERES) || defined(SURFACE_SADDLES)
+#define SURFACE_RAY_CAST                // surface_spheres.vert
+#if defined(SURFACE_SADDLES)
+INVARIANT_IN flat in vec4 vf_center;
+INVARIANT_IN flat in vec3 vf_axis;
+INVARIANT_IN flat in vec3 vf_end0;
+INVARIANT_IN flat in vec3 vf_end1;
+INVARIANT_IN flat in vec4 vf_shape;
+#define FRONT_FACING ((vf_layer & 2) == 0)
+#define LAYER        (-1 - vf_layer)    // Another one than all of the spheres
+#else
+INVARIANT_IN flat in vec4 vf_sphere;
 flat in ivec2 vf_caps;
+#define FRONT_FACING ((vf_layer & 1) == 0)
+#define LAYER        vf_layer
+#endif
+flat in uvec3 vf_colors;
+flat in uvec3 vf_picks;
+flat in int   vf_layer;
+vec4  vf_color;
+uint  vf_pick;
 vec3  vf_world;
 vec3  vf_view_pos;
 vec3  vf_view_nrm;
 float vf_value = 0.0;
 vec3  vf_grad  = vec3(0.0);
 float hit_depth;
-#define FRONT_FACING ((vf_layer & 1) == 0)
 #define FRAGMENT_Z   hit_depth
-#define LAYER        vf_layer
 #else
 in vec3 vf_world;
 in vec3 vf_view_pos;
@@ -184,8 +198,12 @@ layout(location = 1) out vec4 out_behind;   // the same of what is estimated: th
 #endif
 #endif
 
-#if defined(SURFACE_SPHERES)
+#if defined(SURFACE_RAY_CAST)
+#if defined(SURFACE_SADDLES)
+uniform int    u_sides;             // surface_spheres.vert
+#else
 uniform BUFFER u_cap;               // of all the spheres: toward the other sphere, and the cosine of how far it reaches out
+#endif
 uniform mat4   u_proj;
 uniform float  u_near;              // the near plane is z = -u_near in view space
 #if SURFACE_PASS != PASS_TRANSMITTANCE && defined(GL_ARB_conservative_depth)
@@ -277,7 +295,7 @@ vec4 surface_color(vec3 world, float value, bool valued) {
         float t = clamp((f - u_field_beg) * u_field_inv_ext, 0.0, 1.0);
         return u_color * vec4(textureLod(u_tex_field_colormap, vec2(t, 0.5), 0.0).rgb, 1.0);
     }
-#if defined(SURFACE_SPHERES)
+#if defined(SURFACE_RAY_CAST)
     return u_color * vf_color;
 #else
     return u_color;
@@ -348,7 +366,7 @@ float surface_alpha(vec3 N) {
         vec3 p = (u_world_to_volume * vec4(vf_world, 1.0)).xyz;
         a *= textureLod(u_tex_color_volume, p, 0.0).a;
     }
-#if defined(SURFACE_SPHERES)
+#if defined(SURFACE_RAY_CAST)
     a *= vf_color.a;
 #endif
     float value;
@@ -472,19 +490,28 @@ bool covers(ivec2 px, float opacity) {
     return texelFetch(u_tex_blue_noise, q, 0).r < opacity;
 }
 
-#if defined(SURFACE_SPHERES)
-// The hit of the ray of this pixel with the sphere that the quad is for: where it enters the sphere, or where it leaves it. False when it
-// misses it, when the near plane cuts it off, and when another sphere has it inside, by the caps those cut from this one
-bool sphere_hit() {
-    // At a seam the ray meets two spheres in about the same place. Rounding may then have each of them inside of the other, which would
-    // leave a hole, so a hit has to be further in than that
-    const float SEAM = 1.0e-4;
+#if defined(SURFACE_RAY_CAST)
+// At a seam the ray meets two patches in about the same place. Rounding may then have each of them cut off there, which would leave a hole,
+// so a hit has to be further out than that
+const float SEAM = 1.0e-4;
 
-    vec2 ndc   = gl_FragCoord.xy * u_inv_res * 2.0 - 1.0;
-    vec2 scale = vec2(u_proj[0][0], u_proj[1][1]);
-    vec3 o     = (u_ortho != 0) ? vec3((ndc - u_proj[3].xy) / scale, 0.0) : vec3(0.0);
-    vec3 d     = (u_ortho != 0) ? vec3(0.0, 0.0, -1.0) : normalize(vec3((ndc + u_proj[2].xy) / scale, -1.0));
-
+#if defined(SURFACE_SADDLES)
+// The hit of the ray from o along d with the saddle that the quad is for: where it enters the surface, or where it leaves it. That is where
+// the ray back leaves the tube
+bool patch_hit(vec3 o, vec3 d) {
+    vec3  p;
+    float t;
+    Saddle s = Saddle(vf_center.xyz, vf_axis, vf_end0, vf_end1, vf_shape);
+    if (!saddle_hit(s, vf_center.w, o - vf_center.xyz, FRONT_FACING ? d : -d, SEAM, (u_sides == 1) ? -1 : (vf_layer & 1), -u_near, p, vf_view_nrm, t)) return false;
+    vf_view_pos = vf_center.xyz + p;
+    vf_color    = mix(unpackUnorm4x8(vf_colors.x), unpackUnorm4x8(vf_colors.y), t);
+    vf_pick     = (t < 0.5) ? vf_picks.x : vf_picks.y;
+    return true;
+}
+#else
+// The same with the sphere that the quad is for. False when the ray misses it, when the near plane cuts it off, and when it is not of the surface
+// there, by the caps those cut from it. In a hollow all of it is the other way about
+bool patch_hit(vec3 o, vec3 d) {
     // By the point of the ray that is nearest to the center, relative to that: far away the squares of the distances have no digits
     // left for the radius
     vec3  c = vf_sphere.xyz - o;
@@ -492,7 +519,7 @@ bool sphere_hit() {
     float r = vf_sphere.w;
     float h = r * r - dot(p, p);
     if (h < 0.0) return false;
-    vec3  n = (p + d * (FRONT_FACING ? -sqrt(h) : sqrt(h))) / r;
+    vec3  n = (p + d * (FRONT_FACING == (r > 0.0) ? -sqrt(h) : sqrt(h))) / r;
     vf_view_pos = vf_sphere.xyz + n * r;
     vf_view_nrm = n;
     if (vf_view_pos.z > -u_near) return false;
@@ -502,6 +529,27 @@ bool sphere_hit() {
         vec4 cap = FETCH(u_cap, i);
         if (dot(m, cap.xyz) > cap.w + SEAM) return false;
     }
+
+    vf_color = unpackUnorm4x8(vf_colors.x);
+    vf_pick  = vf_picks.x;
+    if (r < 0.0) {
+        // How much there is of the directions to its three, which the first caps are across from
+        vec3 w = max(-vec3(dot(m, FETCH(u_cap, vf_caps.x).xyz), dot(m, FETCH(u_cap, vf_caps.x + 1).xyz), dot(m, FETCH(u_cap, vf_caps.x + 2).xyz)), 0.0);
+        w /= max(w.x + w.y + w.z, 1.0e-12);
+        vf_color = w.x * vf_color + w.y * unpackUnorm4x8(vf_colors.y) + w.z * unpackUnorm4x8(vf_colors.z);
+        vf_pick  = (w.x >= w.y && w.x >= w.z) ? vf_picks.x : (w.y >= w.z) ? vf_picks.y : vf_picks.z;
+    }
+    return true;
+}
+#endif
+
+// What the quad is for, by the ray of this pixel. False when there is none
+bool ray_cast() {
+    vec2 ndc   = gl_FragCoord.xy * u_inv_res * 2.0 - 1.0;
+    vec2 scale = vec2(u_proj[0][0], u_proj[1][1]);
+    vec3 o     = (u_ortho != 0) ? vec3((ndc - u_proj[3].xy) / scale, 0.0) : vec3(0.0);
+    vec3 d     = (u_ortho != 0) ? vec3(0.0, 0.0, -1.0) : normalize(vec3((ndc + u_proj[2].xy) / scale, -1.0));
+    if (!patch_hit(o, d)) return false;
 
     vf_world = (u_inv_view * vec4(vf_view_pos, 1.0)).xyz;
 #if SURFACE_PASS == PASS_OPAQUE
@@ -516,8 +564,8 @@ bool sphere_hit() {
 #endif
 
 void main() {
-#if defined(SURFACE_SPHERES)
-    if (!sphere_hit()) discard;
+#if defined(SURFACE_RAY_CAST)
+    if (!ray_cast()) discard;
 #if SURFACE_PASS != PASS_TRANSMITTANCE
     gl_FragDepth = hit_depth;
 #endif
@@ -529,7 +577,7 @@ void main() {
 #if SURFACE_PASS == PASS_OPAQUE
     vec4 c = surface_paint(N).lines;
     if (c.a < 0.5) discard;     // the color volume has no color to give there (no atom near): cut out
-#if defined(SURFACE_SPHERES)
+#if defined(SURFACE_RAY_CAST)
     write_gbuffer(vf_view_pos, vec3(0.0), N, vec4(c.rgb, 1.0), vf_pick);
 #else
     write_gbuffer(vf_view_pos, vec3(0.0), N, vec4(c.rgb, 1.0), 0xFFFFFFFFu);

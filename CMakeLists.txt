@@ -388,6 +388,7 @@ set(MD_SCRIPT_FILES
 set(GL_PRELUDE_SHADER_FILES
   src/shaders/prelude_gl41.glsl
   src/shaders/gl/sphere_bounds.glsl
+  src/shaders/gl/ses_patch.glsl
 )
 
 set(GL_SHADER_FILES

@@ -7,7 +7,9 @@
 #include <core/md_log.h>
 #include <core/md_simd.h>
 #include <core/md_spatial_acc.h>
+#include <core/md_vec_math.h>
 
+#include <float.h>
 #include <math.h>
 #include <stdlib.h>
 
@@ -767,4 +769,211 @@ void md_ses_free(md_ses_t* ses) {
         md_array_free(ses->near_probe, ses->alloc);
     }
     md_memset(ses, 0, sizeof(*ses));
+}
+
+// ### AS PARTS OF SPHERES AND SADDLES ###
+
+static inline const float* desc_xyz(const md_ses_desc_t* desc, uint32_t i) {
+    return (const float*)((const char*)desc->xyz + i * (desc->stride ? desc->stride : 3 * sizeof(float)));
+}
+
+static inline dvec_t dv_from(const float* p) { return (dvec_t){p[0], p[1], p[2]}; }
+static inline md_float4_t f4_from(dvec_t v, double w) { return md_float4_set((float)v.x, (float)v.y, (float)v.z, (float)w); }
+
+// The caps of a hollow: what lies beyond the three planes through its center and two of the atoms, which are as long as the sine of the angle
+// between those two, and what is inside of the probes near it
+static void hollow_caps(md_array(md_float4_t)* caps, const md_ses_t* ses, size_t i, const md_ses_desc_t* desc, md_allocator_i* alloc) {
+    const md_ses_probe_t* p = &ses->probe[i];
+    const dvec_t c = dv_from(p->pos.elem);
+    const double r = ses->probe_radius;
+    dvec_t d[3];
+    for (int k = 0; k < 3; ++k) {
+        d[k] = dv_sub(dv_from(desc_xyz(desc, p->atom[k])), c);
+        d[k] = dv_mul(d[k], 1.0 / dv_len(d[k]));
+    }
+    // The atoms are clockwise along the directions to them. Out of the surface is the other way, to the center
+    for (int k = 0; k < 3; ++k) md_array_push(*caps, f4_from(dv_cross(d[(k + 2) % 3], d[(k + 1) % 3]), 0.0), alloc);
+    for (uint32_t n = ses->near_off[i]; n < ses->near_off[i + 1]; ++n) {
+        const dvec_t v = dv_sub(dv_from(ses->probe[ses->near_probe[n]].pos.elem), c);
+        const double l = dv_len(v);
+        if (l > 0.0 && l < 2.0 * r) md_array_push(*caps, f4_from(dv_mul(v, -1.0 / l), l / (2.0 * r)), alloc);
+    }
+}
+
+bool md_ses_patches_init(md_ses_patches_t* out, const md_ses_desc_t* desc, md_allocator_i* alloc) {
+    MD_ASSERT(out && desc && alloc);
+    *out = (md_ses_patches_t){.alloc = alloc, .probe_radius = (float)desc->probe_radius, .spheres = {.alloc = alloc}};
+    md_allocator_i* heap = md_get_heap_allocator();
+    md_ses_t ses;
+    if (!md_ses_extract(&ses, desc, heap)) return false;
+    if (ses.num_atoms == 0) {
+        md_ses_free(&ses);
+        return true;
+    }
+
+    // The point of an atom in some direction is of the surface if a probe can touch it there: if its center is then outside of all other
+    // spheres about atoms on which centers of it are. So what is cut is as it is for the union of those, which are larger by the probe
+    uint32_t points = 0;
+    for (size_t k = 0; k < desc->count; ++k) points = MD_MAX(points, desc->idx ? (uint32_t)desc->idx[k] + 1 : (uint32_t)k + 1);
+    md_float4_t* large = md_alloc(heap, points * sizeof(md_float4_t));
+    uint32_t*    place = md_alloc(heap, points * sizeof(uint32_t));     // Of an atom: in the union, then among the spheres
+    md_memset(large, 0, points * sizeof(md_float4_t));
+    md_memset(place, 0xFF, points * sizeof(uint32_t));
+    for (size_t k = 0; k < desc->count; ++k) {
+        const uint32_t i = desc->idx ? (uint32_t)desc->idx[k] : (uint32_t)k;
+        if (desc->radius[i] > 0.0f) large[i] = f4_from(dv_from(desc_xyz(desc, i)), desc->radius[i] + desc->probe_radius);
+    }
+    md_sphere_union_t u;
+    md_sphere_union_init(&u, large, points, heap);
+    for (uint32_t i = 0; i < u.count; ++i) place[u.index[i]] = i;
+
+    md_sphere_union_t* s = &out->spheres;
+    const size_t count = ses.num_atoms + ses.num_probes;
+    md_array_resize(s->sphere, count, alloc);
+    md_array_resize(s->index, count + 3 * ses.num_probes, alloc);
+    md_array_resize(s->cap_offset, count + 1, alloc);
+    s->bounds_min = (md_float3_t){ FLT_MAX,  FLT_MAX,  FLT_MAX};
+    s->bounds_max = (md_float3_t){-FLT_MAX, -FLT_MAX, -FLT_MAX};
+    for (size_t i = 0; i < ses.num_atoms; ++i) {
+        const uint32_t atom = ses.atom[i], at = place[atom];
+        const float* p = desc_xyz(desc, atom), r = desc->radius[atom];
+        s->sphere[i]     = md_float4_set(p[0], p[1], p[2], r);
+        s->index[i]      = atom;
+        s->cap_offset[i] = (uint32_t)md_array_size(s->cap);
+        if (at != MD_SES_NONE) {
+            md_array_push_array(s->cap, u.cap + u.cap_offset[at], u.cap_offset[at + 1] - u.cap_offset[at], alloc);
+        } else {
+            // By less than the radii are varied it is not in the union at all: then nothing of it is seen
+            md_array_push(s->cap, md_float4_set(0.0f, 0.0f, 0.0f, -1.0f), alloc);
+        }
+        place[atom] = (uint32_t)i;
+        for (int k = 0; k < 3; ++k) {
+            s->bounds_min.elem[k] = MD_MIN(s->bounds_min.elem[k], p[k] - r);
+            s->bounds_max.elem[k] = MD_MAX(s->bounds_max.elem[k], p[k] + r);
+        }
+    }
+    for (size_t i = 0; i < ses.num_probes; ++i) {
+        const md_ses_probe_t* p = &ses.probe[i];
+        const size_t at = ses.num_atoms + i, three = count + 3 * i;
+        s->sphere[at]     = md_float4_set(p->pos.x, p->pos.y, p->pos.z, -ses.probe_radius);
+        s->index[at]      = (uint32_t)three;
+        s->cap_offset[at] = (uint32_t)md_array_size(s->cap);
+        for (int k = 0; k < 3; ++k) s->index[three + k] = place[p->atom[k]];
+        hollow_caps(&s->cap, &ses, i, desc, alloc);
+    }
+    s->cap_offset[count] = (uint32_t)md_array_size(s->cap);
+    s->count       = (uint32_t)count;
+    s->index_count = (uint32_t)md_array_size(s->index);
+    s->cap_count   = (uint32_t)md_array_size(s->cap);
+
+    md_array_resize(out->saddle, ses.num_arcs, alloc);
+    out->num_saddles = ses.num_arcs;
+    for (size_t i = 0; i < ses.num_arcs; ++i) {
+        const md_ses_arc_t* a = &ses.arc[i];
+        for (int k = 0; k < 2; ++k) {
+            out->saddle[i].sphere[k] = place[a->atom[k]];
+            out->saddle[i].probe[k]  = a->probe[k] == MD_SES_NONE ? MD_SES_NONE : (uint32_t)ses.num_atoms + a->probe[k];
+        }
+    }
+
+    md_sphere_union_free(&u);
+    md_free(heap, place, points * sizeof(uint32_t));
+    md_free(heap, large, points * sizeof(md_float4_t));
+    md_ses_free(&ses);
+    return true;
+}
+
+void md_ses_patches_free(md_ses_patches_t* p) {
+    MD_ASSERT(p);
+    if (p->alloc) {
+        md_sphere_union_free(&p->spheres);
+        md_array_free(p->saddle, p->alloc);
+    }
+    *p = (md_ses_patches_t){0};
+}
+
+// How many steps of a turn are to be taken on a circle for no more than an error between it and the chords
+static int steps_of(double angle, double radius, double error) {
+    const double most = 2.0 * acos(MD_CLAMP(1.0 - error / MD_MAX(radius, error), 0.0, 1.0));
+    return MD_CLAMP((int)ceil(angle / most), 1, 64);
+}
+
+static inline dvec_t dv_turned(dvec_t e, dvec_t f, double angle) { return dv_madd(dv_mul(e, cos(angle)), f, sin(angle)); }
+
+void md_ses_saddles_mesh(md_ses_mesh_t* out, const md_ses_patches_t* patches, double max_error, md_allocator_i* alloc) {
+    MD_ASSERT(out && patches && alloc);
+    MD_ASSERT(max_error > 0.0);
+    *out = (md_ses_mesh_t){.alloc = alloc};
+    const double rp = patches->probe_radius;
+    for (size_t i = 0; i < patches->num_saddles; ++i) {
+        const md_ses_saddle_t* s = &patches->saddle[i];
+        const md_float4_t sa = patches->spheres.sphere[s->sphere[0]], sb = patches->spheres.sphere[s->sphere[1]];
+        const dvec_t a = dv_from(sa.elem), b = dv_from(sb.elem);
+        const double ra = sa.w + rp, rb = sb.w + rp;
+        dvec_t u = dv_sub(b, a);
+        const double l = dv_len(u), h = 0.5 * (l + (ra - rb) * (ra + rb) / l), R2 = (ra - h) * (ra + h);
+        if (!(l > 0.0) || !(R2 > 0.0)) continue;
+        u = dv_mul(u, 1.0 / l);
+        const double R = sqrt(R2);
+        const dvec_t c = dv_madd(a, u, h);
+
+        // From where the arc begins counter clockwise about the axis, to where it ends
+        dvec_t e = dv_cross(u, fabs(u.x) < 0.7 ? (dvec_t){1, 0, 0} : (dvec_t){0, 1, 0});
+        double turn = 2.0 * SES_PI;
+        if (s->probe[0] != MD_SES_NONE) {
+            e = dv_sub(dv_from(patches->spheres.sphere[s->probe[0]].elem), c);
+            e = dv_madd(e, u, -dv_dot(e, u));
+            dvec_t to = dv_sub(dv_from(patches->spheres.sphere[s->probe[1]].elem), c);
+            to = dv_madd(to, u, -dv_dot(to, u));
+            turn = atan2(dv_dot(dv_cross(e, to), u), dv_dot(e, to));
+            if (turn < 0.0) turn = turn > -1.0e-4 ? 0.0 : turn + 2.0 * SES_PI;
+        }
+        e = dv_mul(e, 1.0 / dv_len(e));
+        const dvec_t f = dv_cross(u, e);
+
+        // Around the tube: from the first atom to the second as seen from its center, as the angle from toward the axis, but not past the axis
+        double from = -atan2(h, R), to = atan2(l - h, R);
+        const double axis = R < rp ? acos(R / rp) : 0.0;
+        for (int part = 0; part < (R < rp ? 2 : 1); ++part) {
+            const double beg = R < rp && part ? MD_MAX(from, axis) : from, end = R < rp && !part ? MD_MIN(to, -axis) : to;
+            if (beg >= end) continue;
+            const double widest = MD_MAX(R - rp * cos(MD_MAX(fabs(beg), fabs(end))), 0.0);
+            // Of the error both directions have a half
+            const int nt = steps_of(turn, widest, 0.5 * max_error), np = steps_of(end - beg, rp, 0.5 * max_error);
+            const uint32_t first = (uint32_t)(md_array_size(out->position) / 3);
+            for (int t = 0; t <= nt; ++t) {
+                const dvec_t away = dv_turned(e, f, turn * t / nt), center = dv_madd(c, away, R);
+                for (int p = 0; p <= np; ++p) {
+                    const double angle = beg + (end - beg) * p / np;
+                    const dvec_t n = dv_madd(dv_mul(away, cos(angle)), u, -sin(angle)), x = dv_madd(center, n, -rp);
+                    const float xyz[3] = {(float)x.x, (float)x.y, (float)x.z}, nrm[3] = {(float)n.x, (float)n.y, (float)n.z};
+                    md_array_push_array(out->position, xyz, 3, alloc);
+                    md_array_push_array(out->normal, nrm, 3, alloc);
+                }
+            }
+            for (int t = 0; t < nt; ++t) for (int p = 0; p < np; ++p) {
+                const uint32_t v = first + (uint32_t)(t * (np + 1) + p), w = v + (uint32_t)np + 1;
+                const uint32_t six[6] = {v, w, w + 1, v, w + 1, v + 1};
+                const uint32_t of[2] = {(uint32_t)i, (uint32_t)i};
+                const float middle = (float)((beg + (end - beg) * (p + 0.5) / np - from) / (to - from)), along[2] = {middle, middle};
+                md_array_push_array(out->index, six, 6, alloc);
+                md_array_push_array(out->saddle, of, 2, alloc);
+                md_array_push_array(out->along, along, 2, alloc);
+            }
+        }
+    }
+    out->num_vertices  = md_array_size(out->position) / 3;
+    out->num_triangles = md_array_size(out->index) / 3;
+}
+
+void md_ses_mesh_free(md_ses_mesh_t* m) {
+    MD_ASSERT(m);
+    if (m->alloc) {
+        md_array_free(m->position, m->alloc);
+        md_array_free(m->normal, m->alloc);
+        md_array_free(m->index, m->alloc);
+        md_array_free(m->saddle, m->alloc);
+        md_array_free(m->along, m->alloc);
+    }
+    *m = (md_ses_mesh_t){0};
 }

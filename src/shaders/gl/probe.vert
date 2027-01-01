@@ -51,20 +51,9 @@ void main() {
         vf_edge[k] = s * cross(d[(k + 1) % 3], d[(k + 2) % 3]);
     }
 
-    vec3  m  = vec3(0.0);
-    float ch = -1.0;
-    for (int k = 0; k < 4; ++k) {
-        vec3  n = k < 3 ? d[k] + d[(k + 1) % 3] : s * cross(d[1] - d[0], d[2] - d[0]);
-        float l = length(n);
-        if (l < 1.0e-4) continue;
-        n /= l;
-        float x = min(dot(n, d[0]), min(dot(n, d[1]), dot(n, d[2])));
-        if (x > ch) {
-            ch = x;
-            m  = n;
-        }
-    }
-    ch = clamp(ch, 0.0, 1.0);
+    vec3  m;
+    float ch;
+    hollow_cone(d, s, m, ch);
 
     float r  = u_radius;
     if (faces_away(m, ch, c, r)) {

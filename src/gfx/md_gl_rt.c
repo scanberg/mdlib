@@ -176,7 +176,7 @@ void md_gl_rt_set_scene(md_gl_rt_t* rt, const md_gl_rt_tree_t* tree, const md_gl
     rt->info.bytes = upload(&rt->nodes, GL_RGBA32F, tree->nodes, tree->node_spans, often) + upload(&rt->children, GL_RGBA32I, &children, 1, often) +
                      upload(&rt->solids, GL_RGBA32F, solids, md_array_size(solids), often);
     md_array_free(solids, md_get_heap_allocator());
-    if (tree->info.translucent) rt->info.bytes += upload(&rt->normals, GL_RGBA32UI, &tree->normals, 1, often);
+    if (tree->info.translucent || tree->info.hollows) rt->info.bytes += upload(&rt->normals, GL_RGBA32UI, &tree->normals, 1, often);
     rt->root          = tree->root;
     rt->density_count = tree->density_count;
     md_memcpy(rt->density, tree->density, sizeof(rt->density));
@@ -310,9 +310,9 @@ static void layers_box(md_float3_t box[2], const md_gl_rt_t* rt) {
     "    gl_Position = vec4(vec2(gl_VertexID & 1, gl_VertexID >> 1) * 4.0 - 1.0, 0.0, 1.0);\n" \
     "}\n")
 
-// 0: nothing in the scene is translucent, 1: some is, 2: and it encloses what stops light as well
+// 0: nothing in the scene is translucent nor a part of a sphere alone, 1: some is, 2: and it encloses what stops light as well
 static int kind_of(const md_gl_rt_t* rt) {
-    return rt->info.scene.translucent == 0 ? 0 : rt->density_count > 1 ? 2 : 1;
+    return rt->info.scene.translucent == 0 && rt->info.scene.hollows == 0 ? 0 : rt->density_count > 1 ? 2 : 1;
 }
 
 // That for the scene there is, 0 if it failed
@@ -583,7 +583,7 @@ static void add_samples(md_gl_rt_t* rt, const frame_t* f, trace_t what) {
     set_float(&p, "u_needed", !desc->moving ? 0.0f : layers && rt->parts < PARTS_HURRIED ? LAYERS_NEEDED : NEEDED);
     set_int  (&p, "u_key_samples", key_samples(rt, f));
     set_int  (&p, "u_key_everywhere", desc->moving && !desc->beside ? 1 : 0);
-    if (rt->info.scene.translucent) {
+    if (kind_of(rt) > 0) {
         set_texture(&p, "u_normals", GL_TEXTURE_BUFFER, rt->normals.tex);
         set_int(&p, "u_caps", (int)rt->caps);
         if (kind_of(rt) > 1) glUniform1fv(loc(&p, "u_density"), (GLsizei)rt->density_count, rt->density);

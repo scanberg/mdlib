@@ -56,7 +56,8 @@ uniform IBUFFER u_children;      // Each a node, or ~(first solid << 3 | count -
                                         // node too: its first child is where to go on, its first three boxes the rows of the transform
 uniform int            u_root;
 uniform BUFFER  u_solids;        // Three texels each: (p0, r), (p1, color), (p2, color): md_gl_solid_t. The last of a
-                                        // triangle or a sphere is no color: 0, or of a translucent one: opacity * 255 | medium << 8.
+                                        // triangle or a sphere is no color: 0, or of a translucent one: opacity * 255 | medium << 8,
+                                        // and of a hollow sphere HOLLOW too, which is opaque where that opacity is 255.
                                         // Such a sphere has in the place of p1 its first cap and past its last one
 #if TRANSLUCENT
 uniform UBUFFER u_normals;       // Of the corners of the translucent triangles
@@ -237,12 +238,14 @@ float intersect_triangle(vec3 a, vec3 b, vec3 c, vec3 o, vec3 d, out float det, 
 }
 
 #if TRANSLUCENT
+const int HOLLOW = 65536;   // It is a part of a sphere that is the surface from within, as a probe leaves it (md_ses.h)
+
 // Whether a face is not there at p: that of a sphere, where others of its surface are
-bool is_cut(int i, vec3 p) {
+bool is_cut(int i, vec3 p, int code) {
     vec4 a = FETCH(u_solids, i * 3);
     if (a.w <= 0.0) return false;
     vec2 caps = FETCH(u_solids, i * 3 + 1).xy;
-    vec3 n = (p - a.xyz) / a.w;
+    vec3 n = (p - a.xyz) / (code >= HOLLOW ? -a.w : a.w);       // Out of the surface
     for (int k = int(caps.x); k < int(caps.y); ++k) {
         vec4 cap = FETCH(u_solids, u_caps + k);
         if (dot(n, cap.xyz) > cap.w) return true;
@@ -274,7 +277,7 @@ float intersect_solid(int i, vec3 o, vec3 d, out int code, out float leaving, ou
         code = int(FETCH(u_solids, i * 3 + 2).w);
         if (code != 0) {
             face    = true;
-            leaving = -1.0;
+            leaving = code >= HOLLOW ? 1.0 : -1.0;
             return intersect_shell(a, o, d, beyond);
         }
     }
@@ -344,7 +347,7 @@ void crossing_add(float t, int face) {
 }
 
 #if MEDIA
-float density_of(int code) { return u_density[code >> 8]; }
+float density_of(int code) { return u_density[(code >> 8) & 255]; }
 #else
 float density_of(int code) { return 0.0; }
 #endif
@@ -441,16 +444,17 @@ bool trace(vec3 o, vec3 d, int what, inout float t, out int solid) {
             for (int s = first; s <= last; s += beyond < NOTHING ? 0 : 1) {
                 if (beyond < NOTHING) {
                     ts      = beyond;
-                    leaving = 1.0;
+                    leaving = -leaving;
                     beyond  = NOTHING;
                 } else {
                     ts = intersect_solid(s, o, d, code, leaving, face, beyond);
                 }
-                if (ts >= t || (face && ts * rise < (code != 0 ? ground.translucent : ground.opaque))) continue;
+                if (ts >= t || (face && ts * rise < (code != 0 && (code & 255) != 255 ? ground.translucent : ground.opaque))) continue;
 #if TRANSLUCENT
                 if (code != 0) {
-                    if (is_cut(s, o + d * ts)) continue;
+                    if (is_cut(s, o + d * ts, code)) continue;
                     float opacity = float(code & 255) / 255.0;
+                    if (what == FACES && opacity == 1.0) continue;
                     if (what == LIGHT) {
                         // The way inside of it: to where it is left, less that to where it is entered, in any order
                         through      *= 1.0 - opacity;

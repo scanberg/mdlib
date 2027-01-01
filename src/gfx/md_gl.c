@@ -758,10 +758,14 @@ static bool program_create(program_t* program, uint32_t kind, bool ortho, bool m
                              (int)ortho, (int)raycast, spline ? (int)(kind - PROGRAM_SPLINE) : 0, (int)marks, (int)ctx.clip_control, (int)(kind == PROGRAM_PROBE_CUT),
                              MD_GL_FLAG_HIGHLIGHTED, MD_GL_FLAG_SELECTED, MD_GL_FLAG_DIMMED, MD_GL_FLAG_GROUP_SHIFT);
     const md_str_t head = {defines, (size_t)len};
-    md_str_t shared = {0};
+    // What goes in front of the vertex shader, and of both
+    md_str_t shared = MD_STR_LIT("\n"), both = MD_STR_LIT("\n");
     if (polygon) shared = MD_GL_SRC(polygon_glsl);
-    if (ses) shared = MD_GL_SRC(ses_glsl);
     if (kind == PROGRAM_SPHERE) shared = md_gl_sphere_bounds_glsl();
+    if (ses) {
+        shared = MD_GL_SRC(ses_glsl);
+        both   = md_gl_ses_patch_glsl();
+    }
 
     static const md_gl_prim_t prims[PROGRAM_COUNT] = {MD_GL_SPHERES, MD_GL_STICKS, MD_GL_CIRCLES, MD_GL_SLABS, MD_GL_SADDLES, MD_GL_PROBES, MD_GL_PROBES, MD_GL_LINES, MD_GL_TRIANGLES, MD_GL_SPLINES, MD_GL_SPLINES, MD_GL_SPLINES};
     const md_gl_prim_t prim = prims[kind];
@@ -769,8 +773,8 @@ static bool program_create(program_t* program, uint32_t kind, bool ortho, bool m
 
     md_gl_program_desc_t desc = {
         .name = names[kind],
-        .vert = {head, MD_GL_SRC(common_glsl), MD_GL_SRC(common_vert_glsl), shared.len ? shared : vert, shared.len ? vert : (md_str_t){0}},
-        .frag = {head, MD_GL_SRC(common_glsl), marks ? MD_GL_SRC(marks_glsl) : md_gl_gbuffer_glsl(), MD_GL_SRC(common_frag_glsl), frag},
+        .vert = {head, MD_GL_SRC(common_glsl), MD_GL_SRC(common_vert_glsl), both, shared, vert},
+        .frag = {head, MD_GL_SRC(common_glsl), marks ? MD_GL_SRC(marks_glsl) : md_gl_gbuffer_glsl(), MD_GL_SRC(common_frag_glsl), both, frag},
     };
     if (captures) md_memcpy(desc.varyings, capture_layout[prim].varyings, sizeof(desc.varyings));
     const GLuint id = md_gl_program_create(&desc);

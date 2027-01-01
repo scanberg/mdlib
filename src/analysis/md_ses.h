@@ -4,6 +4,7 @@
 #include <stddef.h>
 #include <stdbool.h>
 
+#include <core/md_sphere_union.h>
 #include <core/md_vec.h>
 
 struct md_allocator_i;
@@ -99,6 +100,44 @@ extern "C" {
 bool md_ses_extract(md_ses_t* out, const md_ses_desc_t* desc, struct md_allocator_i* alloc);
 
 void md_ses_free(md_ses_t* ses);
+
+// ### AS PARTS OF SPHERES AND SADDLES ###
+//
+// The same surface with what each patch is cut by, for what has to know where it ends: to see through it, or to trace rays. The patches of
+// the atoms and of the probes are parts of spheres (md_sphere_union.h), the saddles are what lies between those.
+
+// What an arc leaves: between two of the spheres, and from one probe to another
+typedef struct md_ses_saddle_t {
+    uint32_t sphere[2];         // Of its atoms, into spheres
+    uint32_t probe[2];          // Likewise, hollows. Both are MD_SES_NONE for a whole circle
+} md_ses_saddle_t;
+
+typedef struct md_ses_patches_t {
+    float             probe_radius;
+    md_sphere_union_t spheres;  // Those of the atoms and then, as hollows, those of the probes. Indexed as the atoms are
+    size_t            num_saddles;
+    md_ses_saddle_t*  saddle;
+    struct md_allocator_i* alloc;
+} md_ses_patches_t;
+
+// desc: what the surface is extracted from. False if its executor was cancelled, and out is empty then
+bool md_ses_patches_init(md_ses_patches_t* out, const md_ses_desc_t* desc, struct md_allocator_i* alloc);
+void md_ses_patches_free(md_ses_patches_t* patches);
+
+// The saddles as triangles, for what has no use for the patches themselves: none of them is farther than max_error from what it is for.
+// Each is a grid of its own, counter-clockwise seen from outside
+typedef struct md_ses_mesh_t {
+    size_t    num_vertices, num_triangles;
+    float*    position;         // xyz
+    float*    normal;           // xyz, out of the surface
+    uint32_t* index;            // Three of each triangle
+    uint32_t* saddle;           // Of each triangle: which it is of
+    float*    along;            // Of each triangle: how far its middle is from the first atom (0) to the second (1)
+    struct md_allocator_i* alloc;
+} md_ses_mesh_t;
+
+void md_ses_saddles_mesh(md_ses_mesh_t* out, const md_ses_patches_t* patches, double max_error, struct md_allocator_i* alloc);
+void md_ses_mesh_free(md_ses_mesh_t* mesh);
 
 #ifdef __cplusplus
 }

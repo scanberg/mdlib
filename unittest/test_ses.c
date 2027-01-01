@@ -1,5 +1,6 @@
 #include "utest.h"
 #include "test_executor.h"
+#include "ses_line.h"
 
 #include <md_ses.h>
 #include <md_system.h>
@@ -8,6 +9,7 @@
 #include <md_pdb.h>
 #include <core/md_allocator.h>
 #include <core/md_arena_allocator.h>
+#include <core/md_array.h>
 #include <core/md_common.h>
 #include <core/md_str.h>
 
@@ -438,4 +440,101 @@ UTEST(ses, protein) {
     free(xyz);
     free(rad);
     md_vm_arena_destroy(arena);
+}
+
+// ### AS PARTS OF SPHERES AND SADDLES ###
+
+UTEST(ses, patches_enclose_what_is_inside) {
+    enum { N = 40, LINES = 1500 };
+    uint32_t seed = 7;
+    size_t wrong = 0, met = 0, deep = 0, holes = 0;
+    for (int round = 0; round < 4; ++round) {
+        float xyz[3 * N], rad[N];
+        // From next to each other to apart, where the probe passes between two of them and the saddles reach the axis
+        const double side = 5.0 + 2.0 * round;
+        for (int i = 0; i < N; ++i) {
+            for (int k = 0; k < 3; ++k) xyz[3 * i + k] = (float)(side * ses_rnd(&seed));
+            rad[i] = (float)(1.1 + 0.9 * ses_rnd(&seed));
+        }
+        const md_ses_desc_t desc = {.xyz = xyz, .radius = rad, .count = N, .probe_radius = RP};
+        md_ses_patches_t p;
+        md_ses_mesh_t mesh;
+        ASSERT_TRUE(md_ses_patches_init(&p, &desc, md_get_heap_allocator()));
+        md_ses_saddles_mesh(&mesh, &p, 1.0e-3, md_get_heap_allocator());
+        ASSERT_GT(p.num_saddles, 0u);
+        ASSERT_GT(mesh.num_triangles, p.num_saddles);
+        EXPECT_EQ(p.spheres.index_count, (uint32_t)md_array_size(p.spheres.index));
+        for (uint32_t i = 0; i < p.spheres.count; ++i) holes += p.spheres.sphere[i].w < 0.0f && p.spheres.cap_offset[i + 1] - p.spheres.cap_offset[i] > 3;
+
+        // The corners of the triangles are on the surface: a probe there touches, and meets no atom. And their normals are out of it
+        for (size_t v = 0; v < mesh.num_vertices; ++v) {
+            const float *x = mesh.position + 3 * v, *n = mesh.normal + 3 * v;
+            double least = 1.0e9;
+            for (int i = 0; i < N; ++i) {
+                const double c[3] = {x[0] + RP * n[0] - xyz[3 * i], x[1] + RP * n[1] - xyz[3 * i + 1], x[2] + RP * n[2] - xyz[3 * i + 2]};
+                least = MD_MIN(least, sqrt(c[0] * c[0] + c[1] * c[1] + c[2] * c[2]) - rad[i] - RP);
+            }
+            wrong += fabs(least) > 5.0e-4;
+        }
+
+        for (int k = 0; k < LINES; ++k) {
+            double o[3], d[3], l = 0.0;
+            do {
+                l = 0.0;
+                for (int c = 0; c < 3; ++c) { d[c] = 2.0 * ses_rnd(&seed) - 1.0; l += d[c] * d[c]; }
+            } while (l > 1.0 || l < 0.01);
+            for (int c = 0; c < 3; ++c) { d[c] /= sqrt(l); o[c] = side * ses_rnd(&seed) - 50.0 * d[c]; }
+            ses_hit_t hit[256];
+            const int count = ses_line(hit, 256, &p, &mesh, o, d);
+            bool ok = count % 2 == 0;
+            for (int i = 0; i < count; ++i) ok &= hit[i].way == (i % 2 ? -1 : 1);
+            // In the middle of what is in the atoms it is inside
+            for (int i = 0; i < N && ok; ++i) {
+                const double c[3] = {xyz[3 * i] - o[0], xyz[3 * i + 1] - o[1], xyz[3 * i + 2] - o[2]};
+                const double t = c[0] * d[0] + c[1] * d[1] + c[2] * d[2], r2 = c[0] * c[0] + c[1] * c[1] + c[2] * c[2] - t * t;
+                if (r2 > 0.9 * rad[i] * rad[i]) continue;
+                int inside = 0;
+                for (int j = 0; j < count; ++j) inside += hit[j].t < t ? hit[j].way : 0;
+                ok &= inside == 1;
+            }
+            wrong += !ok;
+            met   += count > 0;
+            deep  += count > 2;
+        }
+        md_ses_mesh_free(&mesh);
+        md_ses_patches_free(&p);
+    }
+    // Next to an edge a line may slip past a chord of the saddles: by a thousandth of an Ångström
+    EXPECT_LE(wrong, 8u);
+    EXPECT_GT(met, 4000u);
+    EXPECT_GT(deep, 500u);
+    EXPECT_GT(holes, 5u);       // Some of the hollows are cut by others
+}
+
+UTEST(ses, patches_of_a_subset) {
+    // The third is not in it, and the one after that has no radius. Two atoms leave a whole circle
+    const float xyz[12] = {0, 0, 0, 3, 0, 0, 1.5f, 2, 0, 1.5f, -2, 0}, rad[4] = {1.7f, 1.5f, 1.6f, 0.0f};
+    const int32_t idx[3] = {0, 1, 3};
+    const md_ses_desc_t desc = {.xyz = xyz, .radius = rad, .idx = idx, .count = 3, .probe_radius = RP};
+    md_ses_patches_t p;
+    ASSERT_TRUE(md_ses_patches_init(&p, &desc, md_get_heap_allocator()));
+    ASSERT_EQ(2u, p.spheres.count);
+    EXPECT_EQ(0u, p.spheres.index[0]);
+    EXPECT_EQ(1u, p.spheres.index[1]);
+    ASSERT_EQ(1u, p.num_saddles);
+    EXPECT_EQ(MD_SES_NONE, p.saddle[0].probe[0]);
+    EXPECT_EQ(MD_SES_NONE, p.saddle[0].probe[1]);
+    EXPECT_NEAR(-1.7f, p.spheres.bounds_min.x, 1.0e-6f);
+    EXPECT_NEAR(4.5f, p.spheres.bounds_max.x, 1.0e-6f);
+    md_ses_mesh_t mesh;
+    md_ses_saddles_mesh(&mesh, &p, 0.01, md_get_heap_allocator());
+    for (size_t i = 0; i < mesh.num_triangles; ++i) ASSERT_TRUE(mesh.saddle[i] == 0 && mesh.along[i] > 0.0f && mesh.along[i] < 1.0f);
+    md_ses_mesh_free(&mesh);
+    md_ses_patches_free(&p);
+
+    // Nothing at all
+    const md_ses_desc_t none = {.xyz = xyz, .radius = rad, .count = 0, .probe_radius = RP};
+    ASSERT_TRUE(md_ses_patches_init(&p, &none, md_get_heap_allocator()));
+    EXPECT_EQ(0u, p.spheres.count + p.num_saddles);
+    md_ses_patches_free(&p);
 }

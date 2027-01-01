@@ -158,8 +158,9 @@ void md_sphere_union_init(md_sphere_union_t* out, const md_float4_t* spheres, si
         }
     }
     out->cap_offset[kept] = to;
-    out->count     = kept;
-    out->cap_count = to;
+    out->count       = kept;
+    out->index_count = kept;
+    out->cap_count   = to;
 
     md_free(heap, place,  bytes);
     md_free(heap, offset, bytes);

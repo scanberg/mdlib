@@ -26,6 +26,10 @@ md_str_t md_gl_sphere_bounds_glsl(void) {
     return MD_GL_SRC(sphere_bounds_glsl);
 }
 
+md_str_t md_gl_ses_patch_glsl(void) {
+    return MD_GL_SRC(ses_patch_glsl);
+}
+
 float md_gl_near_plane(const md_float4x4_t* proj) {
     const float a = proj->elem[2][2], b = proj->elem[3][2];
     return proj->elem[2][3] == 0.0f ? (b + 1.0f) / a : b / (a - 1.0f);
