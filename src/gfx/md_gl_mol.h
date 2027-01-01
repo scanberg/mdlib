@@ -136,6 +136,7 @@ typedef enum md_gl_rep_type_t {
     MD_GL_REP_RIBBONS,
     MD_GL_REP_CARTOON,
     MD_GL_REP_BONDS,                // Only the bonds given with it
+    MD_GL_REP_SES,                  // The solvent excluded surface given with it
 } md_gl_rep_type_t;
 
 // BOND DASHES. A bond which is not covalent is dashed, in the style of its kind, so that the kinds are told apart and the
@@ -175,8 +176,9 @@ typedef struct md_gl_rep_t {
                                     // their rings
     bool  split_heads;              // The head of a lipid as two spheres, on either side of its phosphate
 
-    // LICORICE, BALL_AND_STICK, BONDS
+    // LICORICE, BALL_AND_STICK, BONDS, SES
     md_gl_coloring_t coloring;
+    // LICORICE, BALL_AND_STICK, BONDS
     float max_bond_length;          // A longer one is across the periodic boundary, and is not drawn (md_gl_max_bond_length). 0: any
     bool  bond_orders;              // Shown (md_gl_mol_set_bonds), or every bond single
     bool  elastic_bonds;            // The springs of a force field, which are left out otherwise. Metallic bonds always are
@@ -187,6 +189,9 @@ typedef struct md_gl_rep_t {
     // Bonds which are not of the molecule, drawn along with it
     const md_gl_bonds_t* bonds;
     md_gl_dashes_t       dashes;
+
+    // SES: of the atoms as they are, with their radii in the molecule (md_ses.h, md_gl_ses_set). Colored as coloring has it
+    const md_gl_ses_t* ses;
 
     // Where
     md_gl_copies_t        copies;

@@ -110,6 +110,7 @@ set (SRC_FILES
     test_topo_gto.c
     test_topology.c
     test_executor.c
+    test_ses.c
 )
 
 if (MD_ENABLE_HDF5)
