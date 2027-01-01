@@ -203,6 +203,18 @@ What came up on the way, and is of use to whoever draws with these shaders in a 
 - **The jitter matters as much as the filter**: the frames of a view that stands still have to see the pixels at other places in them.
   `visibility_temporal.frag` takes care of the occlusion then, as in viamd.
 
+**What could make the noise less**, measured on the HOMO of 5-helicene in the page, against 1024 samples. With the
+filter it is off by 2.8, 1.65, 0.84 and 0.54 % of the radiance after 1, 4, 16 and 64 samples, without it by 11.8, 6.5, 2.35 and 0.96. Others were tried in
+NumPy, where the one there is comes to 2.8, 1.6, 0.77 and 0.49, as it is without the limit that the shader has beside a nearer surface:
+
+- *The places in the pixels.* At the outlines most of what is off after 4 samples is not noise: without rays 4 frames are 8.4 of 255 off there, and with
+  them 10.4. There is one frame for each sample. More frames than samples, which are cheap, would be seen the most, and no filter can do it.
+- *Samples that are even among neighbours.* The sequence of a pixel starts at random. From a lattice over the pixels (R2) it is 14 % less after 1 and after 4
+  samples, 24 % inside of the surfaces, and the same from 16 on. By the order of Morton it is less than that. It costs nothing (`first_start`).
+- *A second pass* of a small radius: 18 and 10 % less after 1 and 4 samples, and more from 16 on, so only while there are few. With the lattice 31 and 23 %.
+- *The place on the surface* as a feature beside the normal: 6 and 3 % more after 1 and 4 samples, 2 and 4 % less after 16 and 64. Hardly worth it.
+- *A network* (Open Image Denoise) has weights of 0.6 to 7.7 MB, and needs compute shaders or each of its layers as passes.
+
 ## Translucent surfaces
 
 *Done* on the same branch: `md_gl_surface.h` draws them, with the shaders in `src/shaders/surface/`. It is the method viamd had
