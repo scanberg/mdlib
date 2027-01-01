@@ -443,6 +443,7 @@ set(GL_POST_SHADER_FILES
 
 set(GL_SURFACE_SHADER_FILES
   src/shaders/surface/surface_shade.glsl
+  src/shaders/surface/surface_patch.glsl
   src/shaders/surface/surface_mesh.vert
   src/shaders/surface/surface_mesh.tesc
   src/shaders/surface/surface_mesh.tese

@@ -26,9 +26,10 @@
 // as it is until something changes. All of them are in the one composite, whatever the order of the draws and however many
 // there are: the caller sorts nothing.
 //
-// The triangles are drawn as curved patches, divided until they are smooth at the size they are seen (surface_mesh.tesc, .tese):
-// the vertices, their normals and values are all that takes. A union of spheres is not made into triangles: its spheres are ray cast, and
-// what of each is inside of the others is left out (md_sphere_union.h).
+// The triangles are drawn as curved patches, divided until they are smooth at the size they are seen (surface_patch.glsl), by
+// tessellation, or where there is none as instances of a grid (surface_patch.vert): the vertices, their normals and values are all
+// that takes. A union of spheres is not made into triangles: its spheres are ray cast, and what of each is inside of the others is
+// left out (md_sphere_union.h).
 //
 // Spheres drawn as atoms are (MD_GL_SPHERES of md_gl.h) and a union of them look the same as long as nothing is seen through them. The
 // union is one surface around all of the atoms rather than an object for each: it has one opacity, with nothing of the atoms showing

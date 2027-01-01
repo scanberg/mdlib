@@ -18,6 +18,9 @@ precision highp sampler3D;
 
 #define INVARIANT_IN
 
+// What has to come out the same in two places is worked out the same way there, from the same numbers in the same order
+#define precise
+
 ivec2 buffer_at(int i) {
     return ivec2(i & 2047, i >> 11);
 }

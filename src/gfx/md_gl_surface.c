@@ -36,7 +36,7 @@
 #define BLUE_NOISE_SIZE  64         // Must match surface_pass.frag
 
 // How far a triangle drawn without curving it may be off the curve, in pixels
-#define FLAT_TOLERANCE         0.25f    // Must match TOLERANCE in surface_mesh.tesc
+#define FLAT_TOLERANCE         0.25f    // Must match PATCH_TOLERANCE in surface_patch.glsl
 #define FLAT_TOLERANCE_MOVING  1.0f
 #define FLAT_TOLERANCE_PASSING 2.0f
 
@@ -175,8 +175,9 @@ static bool mesh_program_create(mesh_program_t* p, pass_t pass, geometry_t geome
         .frag = {variant, md_str_from_cstr(defines[pass]), pass == PASS_OPAQUE ? md_gl_gbuffer_glsl() : MD_STR_LIT("\n"), MD_GL_SRC(surface_shade_glsl), MD_GL_SRC(surface_pass_frag)},
     };
     if (geometry == GEOMETRY_CURVED) {
-        desc.tesc[0] = MD_GL_SRC(surface_mesh_tesc);
-        desc.tese[0] = MD_GL_SRC(surface_mesh_tese);
+        desc.tesc[0] = desc.tese[0] = MD_GL_SRC(surface_patch_glsl);
+        desc.tesc[1] = MD_GL_SRC(surface_mesh_tesc);
+        desc.tese[1] = MD_GL_SRC(surface_mesh_tese);
     } else if (geometry == GEOMETRY_SPHERES) {
         desc.vert[1] = md_gl_sphere_bounds_glsl();
         desc.vert[2] = MD_GL_SRC(surface_spheres_vert);
@@ -409,10 +410,10 @@ bool md_gl_surface_mesh_set(md_gl_surface_mesh_t* mesh, const float* position, c
         }
     }
 
-    // The patches reach beyond their corners, by at most half of the most an end of an edge is off the plane of the other (the
-    // control points of surface_mesh.tese)
+    // The patches reach beyond their corners, by at most half of the most an end of an edge is off the plane of the other (patch_control of
+    // surface_patch.glsl)
     float  reach = 0.0f;
-    size_t bend_count = 0;          // As surface_mesh.tesc has them
+    size_t bend_count = 0;          // As patch_bend of surface_patch.glsl
     for (uint32_t t = 0; t + 2 < index_count; t += 3) {
         for (int k = 0; k < 3; ++k) {
             const float* a = vertices + 6 * (size_t)index[t + k];

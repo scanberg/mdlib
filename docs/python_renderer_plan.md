@@ -215,8 +215,9 @@ a field with isolines, opaque and raycast surfaces: 15 images, which differ from
 and noise of the translucent ones).
 
 Where they go is where `md_gl_post` takes them already (`md_gl_post_input_t.radiance`). The variant without tessellation keeps to
-ES 3.00, with the number of the triangle from the vertex shader for `gl_PrimitiveID`: its shaders pass `glslangValidator`, but have
-not been drawn in a browser since the move. In the spike the method ran in WebGL2 with shaders of its own. The absorption inside of a
+ES 3.00, with the number of the triangle from the vertex shader for `gl_PrimitiveID`, and the pages of pymdlib draw with it. Their
+triangles are curved as the native ones are, without a tessellation stage: a vertex shader (`surface_patch.vert`) makes the same patches
+(`surface_patch.glsl`) from instances of a grid, and an edge has the same pieces from both of its triangles. In the spike the method ran in WebGL2 with shaders of its own. The absorption inside of a
 surface also needs `OES_draw_buffers_indexed` and `EXT_float_blend`; without them that part is left out. It adds about 120 kB to a
 page.
 
@@ -306,6 +307,22 @@ buffers are. It is a file of JavaScript in pymdlib (`isosurface.js`), so neither
 page gets what `md_gto_iso` makes of the basis and an orbital (`md_gto_iso_gpu_orbital_create`), 2 to 7 kB for each of all orbitals, instead of a mesh of
 0.1 to 0.8 MB. Its player gets a mesh as before. Of a density it gets the functions that it is the weighted squares of
 (`md_gto_iso_gpu_density_create`), 5 to 170 kB for 5-helicene, and makes the matrix of them itself, which is 700.
+
+**Densities of proteins, by tiles.** *Planned.* The eigenvectors take the cube of the number of functions: 0.7 s for 2000, 13 s for 5000 and 100 s for
+10 000, on eight threads. Above 2048 functions a page has only the surface of a density, and another isovalue asks Python for all of it again. mdlib can
+do without them: `md_gto_dmat_t` keeps the 16 x 16 tiles of the matrix whose functions meet, and `md_gto_iso_field_create_dmat` finds surfaces from
+those, in the same form (D) that the kernels of the page have. Measured for a matrix made up to be like that of a protein of 714 heavy atoms and 10 000
+functions (DEF2-SVP), on a GTX 1060:
+- 14 % of the tiles are kept, 31 MB as floats, and they are made from the matrix in 0.9 s.
+- A surface of them takes 0.8 s with cells of 0.2 bohr (1.6 million triangles, 38 MB) and 0.35 s with cells of 0.4 (0.4 million, 10 MB). Triangles are
+  curved where they are drawn, so that larger cells may do for a protein. That is to be looked at.
+- *Bits by block.* Tiles differ by orders of magnitude in how large their elements are. If each gets the bits that it needs for one error that is the same
+  for all, the tiles are 3.8 MB for steps of 2e-4, half of them gone, and the density is off by 0.2 % at most where surfaces are. It is 2.1 MB for 2e-3
+  and 1.7 %, and 6.1 MB for 2e-5 and 0.02 %. For a page that is a tenth of the mesh, and any isovalue.
+
+So first the tiles in Python instead of eigenvectors, kept on the GPU while it runs, and then the tiles in the page, in blocks of varying bits that the
+browser unpacks for the kernels it has. The numbers are to be measured again with the matrix of a real calculation, and with diffuse functions, which meet
+more of each other.
 
 **Where it works.** Only in secure pages: a file, `localhost` and https, also in the sandboxed frame of a notebook. Not in a notebook of another
 computer by http. There, and in a browser without WebGPU, a page shows the meshes that are stored in it, as now.

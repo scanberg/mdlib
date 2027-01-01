@@ -1,5 +1,5 @@
 // The triangles of surfaces (md_gl_surface.c): positions in the mesh's own units, placed by u_model. The triangles between
-// them are curved (surface_mesh.tesc, surface_mesh.tese), or with SURFACE_FLAT drawn as they are: the same where none would be
+// them are curved (surface_patch.glsl), or with SURFACE_FLAT drawn as they are: the same where none would be
 // divided, and several times as fast, as the tessellation costs by the triangle whether it divides it or not.
 
 layout(location = 0) in vec3 a_pos;
