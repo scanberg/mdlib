@@ -540,7 +540,7 @@ static md_amber_netcdf_kind_t amber_open(amber_layout_t* layout, md_file_t* out_
     if (r == CDF_PARSE_HDF5) {
         if (!quiet) {
             MD_LOG_ERROR("Amber NetCDF: '" MD_STR_FMT "' is NetCDF-4 (HDF5), which this build reads only with HDF5 (MD_ENABLE_HDF5). "
-                "Convert it with cpptraj or MDAnalysis to the classic format", MD_STR_ARG(path));
+                "Convert it with cpptraj to the classic format", MD_STR_ARG(path));
         }
         return MD_AMBER_NETCDF_HDF5;
     }

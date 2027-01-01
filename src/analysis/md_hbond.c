@@ -32,10 +32,6 @@ md_hbond_params_t md_hbond_params_preset(md_hbond_preset_t preset) {
         p.max_ha  = 2.5f;
         p.min_dha = 120.0f;
         break;
-    case MD_HBOND_PRESET_MDANALYSIS:
-        p.max_da  = 3.0f;
-        p.min_dha = 150.0f;
-        break;
     case MD_HBOND_PRESET_GROMACS:
         p.max_da  = 3.5f;
         p.max_hda = 30.0f;
@@ -64,7 +60,6 @@ const char* md_hbond_preset_name(md_hbond_preset_t preset) {
     switch (preset) {
     case MD_HBOND_PRESET_REALISTIC:  return "Realistic";
     case MD_HBOND_PRESET_MDTRAJ:     return "MDTraj (Baker-Hubbard)";
-    case MD_HBOND_PRESET_MDANALYSIS: return "MDAnalysis";
     case MD_HBOND_PRESET_GROMACS:    return "GROMACS";
     case MD_HBOND_PRESET_VMD:        return "VMD";
     default:                         return "";

@@ -54,7 +54,7 @@ typedef enum md_hbond_role_t {
 
 typedef enum md_hbond_role_flags_t {
     MD_HBOND_ROLES_DEFAULT      = 0,        // N and O, acceptors perceived from the chemistry
-    MD_HBOND_ROLES_ALL_N_O      = 1u << 0,  // Every N and O is an acceptor, no perception (gmx hbond, MDTraj, MDAnalysis)
+    MD_HBOND_ROLES_ALL_N_O      = 1u << 0,  // Every N and O is an acceptor, no perception (gmx hbond, MDTraj)
     MD_HBOND_ROLES_SULFUR       = 1u << 1,  // S-H as donor, divalent S as acceptor
     MD_HBOND_ROLES_FLUORINE     = 1u << 2,  // Covalently bound F as acceptor
     MD_HBOND_ROLES_HALIDE_IONS  = 1u << 3,  // F-, Cl-, Br-, I- as acceptors without a capacity limit
@@ -100,7 +100,6 @@ typedef enum md_hbond_preset_t {
     MD_HBOND_PRESET_REALISTIC = 0,  // Perceived roles, Baker-Hubbard geometry, acceptor angle, one bond per hydrogen,
                                     // lone pair capacity: H...A <= 2.5 Å, D-H...A >= 120°, X-A...H >= 90°
     MD_HBOND_PRESET_MDTRAJ,         // Baker-Hubbard as in MDTraj: H...A <= 2.5 Å, D-H...A >= 120°
-    MD_HBOND_PRESET_MDANALYSIS,     // MDAnalysis HydrogenBondAnalysis defaults: D...A <= 3.0 Å, D-H...A >= 150°
     MD_HBOND_PRESET_GROMACS,        // gmx hbond defaults: D...A <= 3.5 Å, H-D...A <= 30°
     MD_HBOND_PRESET_VMD,            // VMD defaults: D...A <= 3.0 Å, D-H...A within 20° of linear
     MD_HBOND_PRESET_COUNT,

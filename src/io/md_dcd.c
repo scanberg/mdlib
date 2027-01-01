@@ -34,7 +34,7 @@ typedef struct dcd_file_header_t {
     int32_t  nfixed;         // Number of fixed atoms (0 = all atoms move)
     int32_t  natoms;         // Total number of atoms
     int32_t  charmm;         // CHARMm flags (DCD_IS_CHARMM, DCD_HAS_EXTRA_BLOCK, DCD_HAS_4DIMS)
-    int32_t  version;        // The CHARMM version the header states: 24 for NAMD, LAMMPS, VMD and MDAnalysis, which
+    int32_t  version;        // The CHARMM version the header states: 24 for NAMD, LAMMPS and VMD, which
                              // pretend to be CHARMM 24; CHARMM itself writes its own (35, 36, ...)
     int32_t  marker;         // The size of the Fortran record markers: 4, or 8 (gfortran -frecord-marker=8, g77 on
                              // some 64 bit systems)
@@ -351,15 +351,14 @@ static bool dcd_parse_file_header(md_file_t file, dcd_file_header_t* out, md_all
 
 // The DCD periodic-cell extra block stores 6 doubles, written three ways:
 //
-//   NAMD > 2.5 (and VMD, MDAnalysis): [A, cos(gamma), B, cos(beta), cos(alpha), C]
+//   NAMD > 2.5 (and VMD):             [A, cos(gamma), B, cos(beta), cos(alpha), C]
 //   NAMD <= 2.5:                      [A, gamma, B, beta, alpha, C], angles in degrees
 //   CHARMM:                           the symmetric box (shape) matrix, lower triangle [h11, h21, h22, h31, h32, h33],
 //                                     whose rows are the cell vectors, in the frame of the coordinates
 //
 // The header's CHARMM version tells CHARMM's own files (35, 36, ...) from the others, which all state 24; within
 // those, the first two are told by whether the angle slots hold cosines, either taken only when it makes a cell
-// (angles that span a volume), and the matrix otherwise - what MDAnalysis does, with the difference that a reading
-// which makes no cell is not taken.
+// (angles that span a volume), and the matrix otherwise. A reading which makes no cell is not taken.
 
 // Angles in degrees that a cell can have: each strictly between 0 and 180, and the three spanning a volume
 static bool dcd_cell_angles_valid(double alpha, double beta, double gamma) {
@@ -378,7 +377,7 @@ static double dcd_vec_angle(const double u[3], const double v[3]) {
 // out_R (may be NULL): the rotation of the frame's positions into the orientation of the cell, p' = R p, and the
 // result true when there is one. Only the box matrix has an orientation of its own: CHARMM's coordinates are in the
 // frame of its symmetric box, whose vectors are not lower triangular, and they turn with it into an md_unitcell_t's.
-// Taken without the turn (as MDAnalysis does), a triclinic CHARMM box held its atoms up to 0.74 of a box length from
+// Taken without the turn, a triclinic CHARMM box held its atoms up to 0.74 of a box length from
 // where they are in it.
 // The box matrix of CHARMM: its rows (= columns, it is symmetric) are the cell vectors. None when they make none.
 static bool dcd_cell_from_box_matrix(md_unitcell_t* out, const double uc[6], double out_R[3][3], bool* out_rotated) {
@@ -403,7 +402,7 @@ static bool dcd_cell_from_box_matrix(md_unitcell_t* out, const double uc[6], dou
 
 // version is the CHARMM version of the header. A file CHARMM wrote states its own (35, 36, ...) and holds the box
 // matrix, which is then read as one first: the readings by values alone cannot tell a matrix of a box sheared by less
-// than an Angstrom from cosines. NAMD, LAMMPS, VMD and MDAnalysis write 24 (pretending to be CHARMM 24), and their
+// than an Angstrom from cosines. NAMD, LAMMPS and VMD write 24 (pretending to be CHARMM 24), and their
 // files are read by the values.
 static md_unitcell_t dcd_unitcell_from_params(const double uc[6], int32_t version, double out_R[3][3], bool* out_rotated) {
     if (out_R) {

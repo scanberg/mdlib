@@ -225,7 +225,7 @@ UTEST(hbond, water_dimer) {
             EXPECT_NEAR(2.9f, set.dist_da[0], 1e-3f);
             EXPECT_NEAR(1.943f, set.dist_ha[0], 1e-3f);
             EXPECT_NEAR(180.0f, set.angle_dha[0], 0.1f);
-            // Linear and short: strong. Under the 3.0 Å D...A gates (MDAnalysis, VMD) 2.9 Å is near the gate.
+            // Linear and short: strong. Under the 3.0 Å D...A gate (VMD) 2.9 Å is near the gate.
             EXPECT_GT(set.strength[0], params.max_da == 3.0f ? 0.4f : 0.9f);
             EXPECT_LE(set.strength[0], 1.0f);
         }

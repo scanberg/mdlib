@@ -362,7 +362,7 @@ UTEST(dcd, record_markers_of_8_bytes) {
 
 // CHARMM's box matrix is the cell in the frame of the coordinates, and its vectors are not in the orientation of an
 // md_unitcell_t (a along x, b in the xy plane): the positions turn with it, so that each atom is where it was in the
-// cell. They were taken unturned (as MDAnalysis takes them), and an atom of a triclinic CHARMM box was up to 0.74 of a
+// cell. They were taken unturned, and an atom of a triclinic CHARMM box was up to 0.74 of a
 // box length from its place. A file of CHARMM itself (version 36) is read as a box matrix even when its shear is so
 // small that its values pass for cosines, which made a cell of 60 degrees of this box.
 UTEST(dcd, charmm_box_matrix_turns_the_positions) {

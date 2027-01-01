@@ -81,29 +81,16 @@ static inline size_t xyz_align_peel(const void* p, size_t count) {
     return xyz_align_peel_to(p, count, 32);
 }
 
-// Blatantly stolen from MDAnalysis project
-// MDAnalysis --- https://www.mdanalysis.org
-// Copyright (c) 2006-2017 The MDAnalysis Development Team and contributors
-// https://github.com/MDAnalysis/mdanalysis/blob/develop/package/MDAnalysis/lib/include/calc_distances.h
+// ### THE MINIMUM IMAGE IN A TRICLINIC CELL ###
+//
+// The rows of box are the vectors of the cell, a = (ax, 0, 0), b = (bx, by, 0) and c = (cx, cy, cz), and zero where it is not periodic.
+//
+// Rounding along c, then b, then a brings a separation of any length into the brick with the sides ax, by and cz about the origin: what
+// is rounded later does not change what was before. In there it may still have a shorter image, as the cells above and beside are
+// sheared: one that differs by b and c, either way. What a adds to those needs no search. It changes x alone, and rounding says which
+// multiple leaves the least of it. So there are nine images to compare.
 
 static inline void min_image_triclinic(float dx[3], const float box[3][3]) {
-    /*
-    * Minimum image convention for triclinic systems, modelled after domain.cpp
-    * in LAMMPS.
-    * Assumes that there is a maximum separation of 1 box length (enforced in
-    * dist functions by moving all particles to inside the box before
-    * calculating separations).
-    * Assumes box having zero values for box[1], box[2] and box[5]:
-    *   /  a_x   0    0   \                 /  0    1    2  \
-    *   |  b_x  b_y   0   |       indices:  |  3    4    5  |
-    *   \  c_x  c_y  c_z  /                 \  6    7    8  /
-    */
-
-    // The search below only looks one lattice vector in each direction, so first bring dx into the
-    // zone it covers. Without this a separation of more than one box - any point of an unwrapped
-    // trajectory which has diffused out of the cell - silently gets a wrong image.
-    // Reduce along c, then b, then a: the box is lower triangular, so each step leaves the
-    // components already reduced untouched.
     float shortest = FLT_MAX;
     for (int i = 2; i >= 0; --i) {
         if (box[i][i] != 0.0f) {
@@ -117,43 +104,36 @@ static inline void min_image_triclinic(float dx[3], const float box[3][3]) {
         }
     }
 
-    // No lattice vector is shorter than the shortest of the diagonal, as the box is lower triangular. Within half of that dx is the
-    // minimum image already, which is what most separations within a molecule are
-    if (4.0f * (dx[0] * dx[0] + dx[1] * dx[1] + dx[2] * dx[2]) < shortest * shortest) return;
+    // No vector of the cell is shorter than the shortest of the diagonal. Within half of that dx is the minimum image already, which is
+    // what most separations within a molecule are
+    float best_d2 = dx[0] * dx[0] + dx[1] * dx[1] + dx[2] * dx[2];
+    if (4.0f * best_d2 < shortest * shortest) return;
 
-    double dx_min[3] = {0.0, 0.0, 0.0};
-    double dsq_min = FLT_MAX;
-    double dsq;
-    double rx;
-    double ry[2];
-    double rz[3];
-    int ix, iy, iz;
-    for (ix = -1; ix < 2; ++ix) {
-        rx = dx[0] + box[0][0] * ix;
-        for (iy = -1; iy < 2; ++iy) {
-            ry[0] = rx + box[1][0] * iy;
-            ry[1] = dx[1] + box[1][1] * iy;
-            for (iz = -1; iz < 2; ++iz) {
-                rz[0] = ry[0] + box[2][0] * iz;
-                rz[1] = ry[1] + box[2][1] * iz;
-                rz[2] = dx[2] + box[2][2] * iz;
-                dsq = rz[0] * rz[0] + rz[1] * rz[1] + rz[2] * rz[2];
-                if (dsq < dsq_min) {
-                    dsq_min = dsq;
-                    dx_min[0] = rz[0];
-                    dx_min[1] = rz[1];
-                    dx_min[2] = rz[2];
-                }
+    const float ax     = box[0][0];
+    const float inv_ax = ax != 0.0f ? 1.0f / ax : 0.0f;
+    float best[3] = {dx[0], dx[1], dx[2]};
+    for (int k = -1; k <= 1; ++k) {
+        const float z = dx[2] + k * box[2][2];
+        for (int j = -1; j <= 1; ++j) {
+            if (j == 0 && k == 0) continue;     // It is what the search starts from
+            const float y = dx[1] + k * box[2][1] + j * box[1][1];
+            float       x = dx[0] + k * box[2][0] + j * box[1][0];
+            x -= ax * roundf(x * inv_ax);
+            const float d2 = x * x + y * y + z * z;
+            if (d2 < best_d2) {
+                best_d2 = d2;
+                best[0] = x;
+                best[1] = y;
+                best[2] = z;
             }
         }
     }
-    dx[0] = (float)dx_min[0];
-    dx[1] = (float)dx_min[1];
-    dx[2] = (float)dx_min[2];
+    dx[0] = best[0];
+    dx[1] = best[1];
+    dx[2] = best[2];
 }
 
 static inline void simd_min_image_triclinic(md_256 dx[3], const float box[3][3]) {
-    // Into the zone the one lattice vector search covers first - see min_image_triclinic
     for (int i = 2; i >= 0; --i) {
         if (box[i][i] != 0.0f) {
             const md_256 n = md_mm256_round_ps(md_mm256_mul_ps(dx[i], md_mm256_set1_ps(1.0f / box[i][i])));
@@ -163,37 +143,29 @@ static inline void simd_min_image_triclinic(md_256 dx[3], const float box[3][3])
         }
     }
 
-    md_256 dx_min[3] = {md_mm256_set1_ps(0), md_mm256_set1_ps(0), md_mm256_set1_ps(0)};
-    md_256 dsq_min   = md_mm256_set1_ps(FLT_MAX);
-    md_256 dsq;
-    md_256 rx;
-    md_256 ry[2];
-    md_256 rz[3];
-    int ix, iy, iz;
-    for (ix = -1; ix < 2; ++ix) {
-        md_256 fix = md_mm256_set1_ps((float)ix);
-        rx = md_mm256_add_ps(dx[0], md_mm256_mul_ps(md_mm256_set1_ps(box[0][0]), fix));
-        for (iy = -1; iy < 2; ++iy) {
-            md_256 fiy = md_mm256_set1_ps((float)iy);
-            ry[0] = md_mm256_add_ps(rx,    md_mm256_mul_ps(md_mm256_set1_ps(box[1][0]), fiy));
-            ry[1] = md_mm256_add_ps(dx[1], md_mm256_mul_ps(md_mm256_set1_ps(box[1][1]), fiy));
-            for (iz = -1; iz < 2; ++iz) {
-                md_256 fiz = md_mm256_set1_ps((float)iz);
-                rz[0] = md_mm256_add_ps(ry[0], md_mm256_mul_ps(md_mm256_set1_ps(box[2][0]), fiz));
-                rz[1] = md_mm256_add_ps(ry[1], md_mm256_mul_ps(md_mm256_set1_ps(box[2][1]), fiz));
-                rz[2] = md_mm256_add_ps(dx[2], md_mm256_mul_ps(md_mm256_set1_ps(box[2][2]), fiz));
-                dsq = md_mm256_add_ps(md_mm256_add_ps(md_mm256_mul_ps(rz[0], rz[0]), md_mm256_mul_ps(rz[1], rz[1])), md_mm256_mul_ps(rz[2], rz[2]));
-                md_256 mask = md_mm256_cmplt_ps(dsq, dsq_min);
-                dsq_min = md_mm256_select_ps(dsq_min, dsq, mask);
-                dx_min[0] = md_mm256_select_ps(dx_min[0], rz[0], mask);
-                dx_min[1] = md_mm256_select_ps(dx_min[1], rz[1], mask);
-                dx_min[2] = md_mm256_select_ps(dx_min[2], rz[2], mask);
-            }
+    const md_256 ax     = md_mm256_set1_ps(box[0][0]);
+    const md_256 inv_ax = md_mm256_set1_ps(box[0][0] != 0.0f ? 1.0f / box[0][0] : 0.0f);
+    md_256 best[3] = {dx[0], dx[1], dx[2]};
+    md_256 best_d2 = md_mm256_add_ps(md_mm256_add_ps(md_mm256_mul_ps(dx[0], dx[0]), md_mm256_mul_ps(dx[1], dx[1])), md_mm256_mul_ps(dx[2], dx[2]));
+    for (int k = -1; k <= 1; ++k) {
+        const md_256 z  = md_mm256_add_ps(dx[2], md_mm256_set1_ps(k * box[2][2]));
+        const md_256 zz = md_mm256_mul_ps(z, z);
+        for (int j = -1; j <= 1; ++j) {
+            if (j == 0 && k == 0) continue;     // It is what the search starts from
+            const md_256 y = md_mm256_add_ps(dx[1], md_mm256_set1_ps(k * box[2][1] + j * box[1][1]));
+            md_256       x = md_mm256_add_ps(dx[0], md_mm256_set1_ps(k * box[2][0] + j * box[1][0]));
+            x = md_mm256_sub_ps(x, md_mm256_mul_ps(ax, md_mm256_round_ps(md_mm256_mul_ps(x, inv_ax))));
+            const md_256 d2   = md_mm256_add_ps(md_mm256_add_ps(md_mm256_mul_ps(x, x), md_mm256_mul_ps(y, y)), zz);
+            const md_256 less = md_mm256_cmplt_ps(d2, best_d2);
+            best_d2 = md_mm256_select_ps(best_d2, d2, less);
+            best[0] = md_mm256_select_ps(best[0], x, less);
+            best[1] = md_mm256_select_ps(best[1], y, less);
+            best[2] = md_mm256_select_ps(best[2], z, less);
         }
     }
-    dx[0] = dx_min[0];
-    dx[1] = dx_min[1];
-    dx[2] = dx_min[2];
+    dx[0] = best[0];
+    dx[1] = best[1];
+    dx[2] = best[2];
 }
 
 static inline void deperiodize_triclinic(float x[3], const float rx[3], const float box[3][3]) {

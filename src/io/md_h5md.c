@@ -647,8 +647,8 @@ static bool h5md_read_cells(float* out, float* out_rot, bool* out_rotated, hid_t
     }
 
     // A box written with every position frame (the same steps, which may well be the same dataset) goes row by row:
-    // which is also what makes sense of a file whose steps do not increase (all 0, as MDAnalysis writes when the
-    // trajectory it writes has none), where matching by step would give every frame the first row.
+    // which is also what makes sense of a file whose steps do not increase (all 0, as of a
+    // trajectory that has none), where matching by step would give every frame the first row.
     const bool row_per_frame = p->edges.temporal && p->position.temporal && rows == F &&
         md_memcmp(p->edges.step, p->position.step, F * sizeof(int64_t)) == 0;
 

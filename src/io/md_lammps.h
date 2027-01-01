@@ -14,8 +14,7 @@ typedef struct md_system_state_t md_system_state_t;
 
 //All lammps units should have a 1:1 mapping to the md_molecule according to https://docs.lammps.org/2001/units.html
 
-// We follow the convention of MDAnalysis and encode the atom fields within a string
-// https://github.com/MDAnalysis/mdanalysis/blob/develop/package/MDAnalysis/topology/LAMMPSParser.py
+// The fields of an atom line are given as a string of their names, in the order of the file
 // The only fields extracted are "id, resid, type, q, x, y, z"
 // Where "id, type, x, y, z" are required fields
 

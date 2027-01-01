@@ -14,8 +14,8 @@ extern "C" {
 
 // AMBER NETCDF
 //
-// Trajectories (Conventions "AMBER") and restarts ("AMBERRESTART") as Amber, cpptraj, MDAnalysis,
-// MDTraj and OpenMM write them: the classic NetCDF encodings, CDF-1 (32 bit offsets) and CDF-2 (64 bit
+// Trajectories (Conventions "AMBER") and restarts ("AMBERRESTART") as Amber, cpptraj, MDTraj
+// and OpenMM write them: the classic NetCDF encodings, CDF-1 (32 bit offsets) and CDF-2 (64 bit
 // offsets) which the convention requires, and CDF-5 for good measure. Read here directly: the classic
 // format is a header followed by plain big endian arrays, so a frame is one read at a known offset, from
 // any thread, without NetCDF-C.
