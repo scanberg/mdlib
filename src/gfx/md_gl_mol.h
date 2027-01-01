@@ -69,10 +69,13 @@ typedef struct md_gl_mol_t {
     md_gl_bonds_t  trace_gaps;      // The gaps of the chains: between the ends of the backbone
     md_gl_bonds_t  link_gaps;       // and between the atoms a bond would join
     uint32_t       residue_count;   // (md_gl_mol_pick_t gap)
+    float          cell_reach;      // A longer bond is across the periodic boundary, and is not drawn (md_gl_max_bond_length): in
+    float          bond_reach;      // the cell it is in, or when it is in none (0), by its system in its reference
     struct md_gl_mol_cartoon_t* cartoon;    // Of its lipids and nucleic acids. NULL: it has none
 } md_gl_mol_t;
 
-// Of a system: the atoms where it has them (its reference), their radii, its bonds, its chains, its lipids and nucleic acids
+// Of a system: the atoms where it has them (its reference), their radii, its bonds, its chains with the secondary structure of its
+// reference, its lipids and nucleic acids
 void md_gl_mol_init(md_gl_mol_t* mol, const struct md_system_t* sys, struct md_allocator_i* alloc);
 void md_gl_mol_free(md_gl_mol_t* mol);
 
@@ -95,9 +98,14 @@ void md_gl_mol_set_xyz(md_gl_mol_t* mol, const md_float3_t* xyz, const struct md
 //   Of an unknown order a bond is single.
 void md_gl_mol_set_bonds(md_gl_mol_t* mol, const struct md_system_t* sys, const struct md_bond_delta_t* delta, const struct md_chem_delta_t* chem);
 
-// The chains of the system changed: its backbone, and the residues which break them. The backbone is coil until told
-// otherwise: md_gl_spline_set_cartoon(&mol->backbone, ...)
+// The chains of the system changed: its backbone, and the residues which break them. All of it is coil until told
+// otherwise (md_gl_mol_set_secondary_structure)
 void md_gl_mol_set_chains(md_gl_mol_t* mol, const struct md_system_t* sys);
+
+// The secondary structure of its protein backbone, of the frames around the one it is in: as in md_gl_secondary_structure_weights,
+// which it does at once
+void md_gl_mol_set_secondary_structure(md_gl_mol_t* mol, const struct md_system_t* sys, const md_secondary_structure_t* const* frames,
+                                       size_t frame_count, float t, const struct md_executor_t* ex);
 
 static inline md_gl_secondary_structure_t md_gl_secondary_structure_convert(md_secondary_structure_t ss) {
     md_gl_secondary_structure_t out = {0, 0};
@@ -179,7 +187,6 @@ typedef struct md_gl_rep_t {
     // LICORICE, BALL_AND_STICK, BONDS, SES
     md_gl_coloring_t coloring;
     // LICORICE, BALL_AND_STICK, BONDS
-    float max_bond_length;          // A longer one is across the periodic boundary, and is not drawn (md_gl_max_bond_length). 0: any
     bool  bond_orders;              // Shown (md_gl_mol_set_bonds), or every bond single
     bool  elastic_bonds;            // The springs of a force field, which are left out otherwise. Metallic bonds always are
     bool  solid_coordinate_bonds;   // Not dashed
@@ -200,8 +207,8 @@ typedef struct md_gl_rep_t {
     md_gl_mol_pick_t pick;
 } md_gl_rep_t;
 
-// The length to take a bond by as one across the periodic boundary, from an atom to the far side of the cell (md_gl_rep_t
-// max_bond_length), covalent or not.
+// The length to take a bond by as one across the periodic boundary, from an atom to the far side of the cell, covalent or not. A
+// molecule has its own (md_gl_mol_t): this is for what draws them by other means.
 //   In a cell      Half its smallest width, of the axes that are periodic, and at least 3 Å
 //   Without one    The boundary is not known, but the positions may be wrapped all the same (a trajectory without its cell): 1.5
 //                  times the longest bond of the system at xyz, and at least 5 Å for the bonds which are not of the system. Keep it

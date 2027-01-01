@@ -324,6 +324,10 @@ void md_gl_mol_set_bonds(md_gl_mol_t* mol, const struct md_system_t* sys, const 
     MD_ASSERT(sys);
     bonds_clear(mol);
 
+    const md_system_state_t* state = &sys->reference;
+    const bool placed = md_system_state_has_coords(state) && state->num_atoms >= sys->atom.count;
+    mol->bond_reach = md_gl_max_bond_length(sys, placed ? state->xyz : NULL, &state->unitcell);
+
     const uint32_t atom_count     = (uint32_t)sys->atom.count;
     const uint32_t sys_bond_count = (uint32_t)sys->bond.count;
     const uint32_t formed_count   = delta ? (uint32_t)delta->num_formed : 0;
@@ -672,6 +676,8 @@ void md_gl_mol_init(md_gl_mol_t* mol, const struct md_system_t* sys, struct md_a
 
     md_gl_mol_set_bonds(mol, sys, NULL, NULL);
     md_gl_mol_set_chains(mol, sys);
+    const md_secondary_structure_t* ss = md_system_state_secondary_structure(&sys->reference, sys);
+    if (ss) md_gl_mol_set_secondary_structure(mol, sys, &ss, 1, 0.0f, NULL);
     set_cartoon(mol, sys);
 
     mol->atoms.count = (uint32_t)count;
@@ -695,6 +701,7 @@ void md_gl_mol_set_xyz(md_gl_mol_t* mol, const md_float3_t* xyz, const md_unitce
     MD_ASSERT(mol);
     md_gl_points_set_xyz(&mol->atoms, xyz, mol->atoms.count, cell, moved);
     md_gl_spline_touch(&mol->backbone, xyz);
+    mol->cell_reach = (md_unitcell_flags(cell) & MD_UNITCELL_PBC_ALL) ? md_gl_max_bond_length(NULL, NULL, cell) : 0.0f;
 
     md_gl_mol_cartoon_t* c = mol->cartoon;
     if (c) {
@@ -845,7 +852,7 @@ static size_t emit_rep(md_gl_batch_t* out, size_t cap, md_gl_mol_t* mol, const m
             .subset      = rep->subset,
             .pick_points = pick_base(rep->pick.atom, mol->atoms.count),
             .pick_prims  = UINT32_MAX,
-            .max_length  = rep->max_bond_length,
+            .max_length  = mol->cell_reach > 0.0f ? mol->cell_reach : mol->bond_reach,
         },
     };
     e.base.points.color = rep->color;
@@ -871,7 +878,7 @@ static size_t emit_rep(md_gl_batch_t* out, size_t cap, md_gl_mol_t* mol, const m
             .coloring         = rep->coloring,
         };
         bond_styles(sticks.styles, rep);
-        emit_sticks(&e, &mol->bonds, count, pick_base(rep->pick.bond, mol->bonds.index.count - mol->partner_count), rep->max_bond_length, sticks);
+        emit_sticks(&e, &mol->bonds, count, pick_base(rep->pick.bond, mol->bonds.index.count - mol->partner_count), e.base.max_length, sticks);
         if (rep->bond_orders && mol->circles.count) {
             md_gl_batch_t batch = e.base;
             batch.kind       = MD_GL_CIRCLES;
@@ -936,7 +943,7 @@ static size_t emit_rep(md_gl_batch_t* out, size_t cap, md_gl_mol_t* mol, const m
             .coloring         = rep->coloring,
         };
         extra_styles(sticks.styles, rep->dashes);
-        emit_sticks(&e, rep->bonds, rep->bonds->index.count, pick_base(rep->pick.extra_bond, rep->bonds->index.count), rep->max_bond_length, sticks);
+        emit_sticks(&e, rep->bonds, rep->bonds->index.count, pick_base(rep->pick.extra_bond, rep->bonds->index.count), e.base.max_length, sticks);
     }
     return e.count;
 }
@@ -1022,6 +1029,19 @@ void md_gl_secondary_structure_weights(md_gl_secondary_structure_t* out, const m
     if (frame_count == 4) t = t * t * t * (t * (t * 6.0f - 15.0f) + 10.0f);
     ss_weights_t s = { .out = out, .frames = frames, .frame_count = frame_count, .t = t, .backbone = backbone };
     md_parallel_for(ex, (uint32_t)backbone->segment.count, 1024, ss_weights_body, &s);
+}
+
+void md_gl_mol_set_secondary_structure(md_gl_mol_t* mol, const md_system_t* sys, const md_secondary_structure_t* const* frames,
+                                       size_t frame_count, float t, const md_executor_t* ex) {
+    MD_ASSERT(mol);
+    MD_ASSERT(sys);
+    const size_t count = sys->protein_backbone.segment.count;
+    if (count == 0 || mol->backbone.count != count) return;
+    md_temp_scope_t temp = md_temp_begin_avoid(mol->alloc);
+    md_gl_secondary_structure_t* weights = md_temp_alloc_array(temp, md_gl_secondary_structure_t, count);
+    md_gl_secondary_structure_weights(weights, frames, frame_count, t, &sys->protein_backbone, ex);
+    md_gl_spline_set_cartoon(&mol->backbone, weights);
+    md_temp_end(temp);
 }
 
 size_t md_gl_mol_batch_count(md_gl_mol_t* mol, const md_gl_rep_t* rep) {

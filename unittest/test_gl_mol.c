@@ -10,7 +10,11 @@
 #include <core/md_arena_allocator.h>
 #include <core/md_unitcell.h>
 
+#include "gl_context.h"
+#include "system_util.h"
 #include "test_executor.h"
+
+#include <md_gl_api.h>
 
 #include <math.h>
 #include <string.h>
@@ -347,4 +351,137 @@ UTEST(gl_mol, a_surface_is_spheres_saddles_and_probes) {
     // None was given
     rep.ses = NULL;
     EXPECT_EQ(0u, md_gl_mol_batch_count(&mol, &rep));
+}
+
+// A bond across the boundary is not drawn: by the cell the molecule is in, and in none by its system
+UTEST(gl_mol, bonds_across_the_boundary) {
+    const int64_t        z[3]    = { 6, 6, 6 };
+    const md_atom_pair_t pair[2] = { {{0, 1}}, {{1, 2}} };
+    md_float3_t xyz[3] = { {0, 0, 0}, {1.5f, 0, 0}, {1.5f, 8.0f, 0} };      // The second as a spring of an elastic network
+    md_allocator_i* arena = md_arena_allocator_create(md_get_heap_allocator(), MD_MEGABYTES(1));
+    md_system_t sys = { .alloc = arena };
+    const md_topology_desc_t desc = { .num_atoms = 3, .atomic_number = z, .num_bonds = 2, .bonds = pair, .bonds_complete = true };
+    const md_system_state_t state = { .num_atoms = 3, .xyz = xyz, .frame = -1 };
+    ASSERT_TRUE(md_topology_system_init(&sys, &desc));
+    ASSERT_TRUE(md_system_infer(&sys, &state, NULL));
+
+    md_gl_mol_t mol = {0};
+    md_gl_memory_begin();
+    md_gl_mol_init(&mol, &sys, arena);
+    const md_gl_rep_t rep = { .type = MD_GL_REP_LICORICE, .stick = 1.0f };
+    const md_unitcell_t cell = md_unitcell_from_extent(30, 20, 40);
+    const struct { const md_unitcell_t* cell; float length; } cases[] = { {NULL, 12.0f}, {&cell, 10.0f}, {NULL, 12.0f} };
+    for (size_t i = 0; i < MD_COUNTOF(cases); ++i) {
+        md_gl_mol_set_xyz(&mol, xyz, cases[i].cell, true);
+        if (i == 1) md_gl_mol_set_bonds(&mol, &sys, NULL, NULL);    // Changes nothing of the cell
+        md_gl_batch_t batches[8];
+        const size_t count = md_gl_mol_batches(batches, MD_COUNTOF(batches), &mol, &rep);
+        const md_gl_batch_t* sticks = find_batch(batches, count, MD_GL_STICKS);
+        ASSERT_TRUE(sticks);
+        EXPECT_EQ(cases[i].length, sticks->max_length);
+    }
+    md_gl_mol_free(&mol);
+    md_gl_memory_end();
+    md_arena_allocator_destroy(arena);
+}
+
+UTEST(gl_mol, secondary_structure_of_a_molecule) {
+    reference_systems_t ref;
+    reference_systems_load(&ref);
+    md_system_t* sys = &ref.mol_ala;
+    const size_t count = sys->protein_backbone.segment.count;
+    ASSERT_LT(8u, count);
+    md_secondary_structure_t* ss[2] = { md_alloc(ref.alloc, count * sizeof(**ss)), md_alloc(ref.alloc, count * sizeof(**ss)) };
+    for (size_t i = 0; i < count; ++i) {
+        ss[0][i] = i < count / 2 ? MD_SECONDARY_STRUCTURE_HELIX_ALPHA : MD_SECONDARY_STRUCTURE_COIL;
+        ss[1][i] = i < count / 4 ? MD_SECONDARY_STRUCTURE_HELIX_ALPHA : MD_SECONDARY_STRUCTURE_BETA_SHEET;
+    }
+    const md_secondary_structure_t* const frames[2] = { ss[0], ss[1] };
+
+    md_gl_mol_t mol[2] = {0};
+    md_gl_memory_begin();
+    for (int i = 0; i < 2; ++i) md_gl_mol_init(&mol[i], sys, ref.alloc);
+    md_gl_mol_set_secondary_structure(&mol[0], sys, frames, 2, 0.25f, NULL);
+    md_gl_secondary_structure_t* w = md_alloc(ref.alloc, count * sizeof(*w));
+    md_gl_secondary_structure_weights(w, frames, 2, 0.25f, &sys->protein_backbone, NULL);
+    md_gl_spline_set_cartoon(&mol[1].backbone, w);
+    md_gl_buffer_data_t a, b;
+    ASSERT_TRUE(md_gl_buffer_data(&a, mol[0].backbone.profile));
+    ASSERT_TRUE(md_gl_buffer_data(&b, mol[1].backbone.profile));
+    ASSERT_EQ(count, a.count);
+    ASSERT_EQ(count, b.count);
+    EXPECT_EQ(0, memcmp(a.data, b.data, count * sizeof(uint32_t)));
+    EXPECT_NE(((const uint32_t*)a.data)[0], ((const uint32_t*)a.data)[count - 1]);
+    for (int i = 0; i < 2; ++i) md_gl_mol_free(&mol[i]);
+
+    // That of its reference from the start
+    md_secondary_structure_t* of_ref = md_system_state_secondary_structure_write(&sys->reference, sys);
+    ASSERT_TRUE(of_ref);
+    memcpy(of_ref, ss[1], count * sizeof(*of_ref));
+    for (int i = 0; i < 2; ++i) md_gl_mol_init(&mol[i], sys, ref.alloc);
+    md_gl_mol_set_secondary_structure(&mol[1], sys, &frames[1], 1, 0.0f, NULL);
+    ASSERT_TRUE(md_gl_buffer_data(&a, mol[0].backbone.profile));
+    ASSERT_TRUE(md_gl_buffer_data(&b, mol[1].backbone.profile));
+    EXPECT_EQ(0, memcmp(a.data, b.data, count * sizeof(uint32_t)));
+    for (int i = 0; i < 2; ++i) md_gl_mol_free(&mol[i]);
+
+    // None to show it
+    md_gl_mol_init(&mol[0], &ref.mol_pftaa, ref.alloc);
+    md_gl_mol_set_secondary_structure(&mol[0], &ref.mol_pftaa, frames, 2, 0.25f, NULL);
+    EXPECT_EQ(0u, mol[0].backbone.count);
+    md_gl_mol_free(&mol[0]);
+    md_gl_memory_end();
+    reference_systems_free(&ref);
+}
+
+// The way a point went, whichever of the boundaries of the cell it crossed
+UTEST(gl_mol, velocities_across_the_boundary) {
+    gl_context_t gl;
+    if (!gl_context_init(&gl)) UTEST_SKIP("No OpenGL context");
+    // Velocities are found by a draw, which needs a framebuffer, also if nothing is written there. A context may come without one
+    GLuint fbo, tex;
+    glGenTextures(1, &tex);
+    glBindTexture(GL_TEXTURE_2D, tex);
+    glTexImage2D(GL_TEXTURE_2D, 0, GL_RGBA8, 1, 1, 0, GL_RGBA, GL_UNSIGNED_BYTE, NULL);
+    glGenFramebuffers(1, &fbo);
+    glBindFramebuffer(GL_FRAMEBUFFER, fbo);
+    glFramebufferTexture2D(GL_FRAMEBUFFER, GL_COLOR_ATTACHMENT0, GL_TEXTURE_2D, tex, 0);
+    const md_unitcell_t cells[] = {
+        md_unitcell_from_extent(30, 20, 40),
+        md_unitcell_from_basis_parameters(30, 30, 20, 12, -9, 14),
+        md_unitcell_from_extent(30, 20, 0),
+        md_unitcell_none(),
+    };
+    for (size_t c = 0; c < MD_COUNTOF(cells); ++c) {
+        enum { N = 27 };
+        float A[3][3] = {0};
+        md_unitcell_A_extract_float(A, &cells[c]);
+        md_float3_t from[N], to[N], way[N], got[N];
+        for (int i = 0; i < N; ++i) {
+            const int n[3] = { i % 3 - 1, i / 3 % 3 - 1, i / 9 - 1 };
+            way[i]  = (md_float3_t){ 0.5f - 0.1f * (i % 7), 0.03f * i, -0.2f + 0.07f * (i % 5) };
+            from[i] = (md_float3_t){ 1.0f * i, 0.5f * i, 20.0f - 0.3f * i };
+            for (int d = 0; d < 3; ++d) to[i].elem[d] = from[i].elem[d] + way[i].elem[d] + n[0] * A[0][d] + n[1] * A[1][d] + n[2] * A[2][d];
+        }
+        md_gl_points_t points = {0};
+        md_gl_points_set_xyz(&points, from, N, &cells[c], true);
+        EXPECT_EQ(0u, points.velocity.id);      // They were nowhere before
+        md_gl_points_set_xyz(&points, to, N, &cells[c], true);
+        ASSERT_NE(0u, points.velocity.id);
+        glBindBuffer(GL_COPY_READ_BUFFER, points.velocity.id);
+        glGetBufferSubData(GL_COPY_READ_BUFFER, 0, sizeof(got), got);
+        glBindBuffer(GL_COPY_READ_BUFFER, 0);
+        for (int i = 0; i < N; ++i) {
+            for (int d = 0; d < 3; ++d) EXPECT_NEAR(way[i].elem[d], got[i].elem[d], 1.0e-4f);
+        }
+        md_gl_points_set_xyz(&points, to, N, &cells[c], false);
+        EXPECT_EQ(0u, points.velocity.id);
+        md_gl_points_free(&points);
+        EXPECT_EQ(0u, glGetError());
+    }
+    glBindFramebuffer(GL_FRAMEBUFFER, 0);
+    glDeleteFramebuffers(1, &fbo);
+    glDeleteTextures(1, &tex);
+    md_gl_shutdown();
+    gl_context_free(&gl);
 }

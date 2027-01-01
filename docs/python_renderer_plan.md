@@ -464,6 +464,9 @@ them each had their own code for, and which would do as one function of mdlib.
 | The basis sets of VeloxChem: the file, the norms, the order of the functions | `md_vlx_basis.h`, without HDF5 | It draws no orbitals |
 | A topology with the coordinates of another file | `md_io_state_init_from_file` (`md_io.h`) | A psf or a prmtop is opened without a look at `MD_IO_FLAG_NEEDS_COORDINATES`, and then has none |
 
+*Since then* `md_gl_mol` works out the longest bond itself, and takes the secondary structure of the frames (`md_gl_mol_set_secondary_structure`), so
+neither VIAMD nor OpenSpace has code for the first two.
+
 **Surfaces of orbitals and densities: moved.** `md_gto_iso_surfaces_extract` (`md_gto_iso.h`) gives several isovalues of several fields as one mesh on the
 host, on the CPU or with a stream on the GPU, with the settings of a mesh that is looked at. pymdlib calls it, and has the edges split now as VIAMD
 had: 1 to 4% more vertices for an orbital of 5-helicene, a third more for one of an inner shell. VIAMD calls it on its threads, for one surface at a
