@@ -5,7 +5,7 @@ add_executable(md_unittest unittest.c)
 target_compile_definitions(md_unittest PRIVATE MD_UNITTEST_DATA_DIR=\"${CMAKE_CURRENT_SOURCE_DIR}/../test_data\" MD_UNITTEST_SOURCE_DIR=\"${CMAKE_CURRENT_SOURCE_DIR}\" UTEST_USE_OLD_QPC ${MD_DEFINES})
 target_compile_options(md_unittest PRIVATE ${MD_FLAGS_EXT} ${MD_FLAGS_AVX} $<$<CONFIG:Debug>:${MD_FLAGS_DEB}> $<$<CONFIG:Release>:${MD_FLAGS_REL}>)
 target_link_options(md_unittest PRIVATE ${MD_LINK_FLAGS} $<$<CONFIG:Debug>:${MD_LINK_FLAGS_DEB}> $<$<CONFIG:Release>:${MD_LINK_FLAGS_REL}>)
-target_link_libraries(md_unittest PRIVATE mdlib ${MD_LIBS})
+target_link_libraries(md_unittest PRIVATE mdlib md_xdrfile ${MD_LIBS})
 
 set (SRC_FILES
     test_allocator.c
@@ -156,7 +156,6 @@ target_sources(md_unittest PRIVATE ${SRC_FILES})
 
 target_include_directories(md_unittest
   PRIVATE
-  ../ext/xtc/
   ${mdlib_BINARY_DIR}/gen   # generated shader headers of mdlib (test_gto_iso.c includes md_gto_iso.c); not
                             # CMAKE_BINARY_DIR, which is the parent's when mdlib is built as a subproject
 )

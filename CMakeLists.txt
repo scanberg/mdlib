@@ -53,6 +53,7 @@ set(MD_PROPERTIES)
 set(MD_DEFINES)
 
 file(GLOB_RECURSE EXT_FILES ext/*)
+list(FILTER EXT_FILES EXCLUDE REGEX "/ext/xtc/")    # For the tests alone (md_xdrfile)
 file(GLOB_RECURSE PROJ_FILES cmake/*)
 
 # The sources are in a folder of src/ per layer, each depending only on the layers below it:
@@ -779,6 +780,17 @@ set(MD_FLAGS ${MD_FLAGS} ${MD_FLAGS_AVX})
 # the parent is the one that places resources beside the executables.
 get_directory_property(MD_HAS_PARENT PARENT_DIRECTORY)
 
+# xdrfile of GROMACS, which the reader of xtc is tested and measured against. It is no part of the library
+if (MD_UNITTEST OR MD_BENCHMARK)
+  add_library(md_xdrfile STATIC EXCLUDE_FROM_ALL ext/xtc/xdrfile.c ext/xtc/xdrfile_trr.c ext/xtc/xdrfile_xtc.c)
+  target_include_directories(md_xdrfile PUBLIC ext/xtc)
+  target_compile_definitions(md_xdrfile PRIVATE ${MD_DEFINES})
+  target_compile_options(md_xdrfile PRIVATE ${MD_FLAGS_EXT})
+  if (MD_PROPERTIES)
+    set_target_properties(md_xdrfile PROPERTIES ${MD_PROPERTIES})
+  endif()
+endif()
+
 if (MD_UNITTEST)
   enable_testing()
   add_subdirectory(unittest)
@@ -871,7 +883,6 @@ target_include_directories(mdlib
   PRIVATE
   ${GEN_DIR}
   gen/
-  ext/xtc/
   ext/pffft/
   ext/hy36/
 )

@@ -27,9 +27,8 @@
 
 #define DIM 3
 
-// This file cherry picks bits and pieces from the provided xdrfile_trr.c implementation.
-// See xdrfile_trr.c for the copyright specific to that file.
-// The implementation is modified from its original to use mdlibs allocator and error logging for clarity.
+// Bits and pieces of this are from xdrfile_trr.c of GROMACS, modified to use the allocators and the log of mdlib. That file and its
+// license (BSD-2-Clause) are in ext/xtc.
 
 // Taken from xdrfile_trr.c
 typedef struct trr_header_t {

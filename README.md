@@ -107,20 +107,20 @@ are beside it or in its sources.
 
 | | For | License |
 |---|---|---|
-| [xdrfile](https://github.com/wesbarnett/libxdrfile) | xtc and trr files | BSD-2-Clause |
 | [hybrid-36](http://cci.lbl.gov/hybrid_36/) | Numbers of atoms past 99999 in pdb files | Unrestricted |
 | [PFFFT](https://github.com/marton78/pffft) | Fourier transforms | BSD-like |
 | [SIMDe](https://github.com/simd-everywhere/simde) | The vector instructions, on any processor | MIT |
-| [svd3](https://github.com/ericjang/svd3) | Singular values of 3 x 3 matrices | MIT |
 | [xxHash](https://github.com/Cyan4973/xxHash) | Hashing | BSD-2-Clause |
-| [gl3w](https://github.com/skaslev/gl3w) | The functions of OpenGL | Public domain |
 | [DejaVu](https://dejavu-fonts.github.io) | The small font of labels | Bitstream Vera |
 | [VeloxChem](https://veloxchem.org) | Basis sets, and how their functions are normalized | BSD-3-Clause |
 
 Some procedures are derived from [FastLZ](https://github.com/ariya/FastLZ) (MIT), [fast_float](https://github.com/fastfloat/fast_float) (MIT),
 [meshoptimizer](https://github.com/zeux/meshoptimizer) (MIT), [Mol*](https://github.com/molstar/molstar) (MIT),
-[Ghoul](https://github.com/OpenSpace/Ghoul) (MIT), [libdivide](https://libdivide.com) (zlib) and NVIDIA's `gl_ssao` sample (BSD-like), and color maps
-are those of [ImPlot](https://github.com/epezent/implot) (MIT). It says so where they are. The tests use [utest.h](https://github.com/sheredom/utest.h) (public domain).
+[libdivide](https://libdivide.com) (zlib), xdrfile of GROMACS (BSD-2-Clause) and NVIDIA's `gl_ssao` sample (BSD-like), and color maps are those of
+[ImPlot](https://github.com/epezent/implot) (MIT). It says so where they are.
+
+The tests use [utest.h](https://github.com/sheredom/utest.h) (public domain), and compare the reader of xtc files with
+[xdrfile](https://github.com/wesbarnett/libxdrfile) (BSD-2-Clause), which is in `ext/xtc` and not in the library.
 
 **Fetched by CMake, for the GPU**
 
