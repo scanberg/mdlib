@@ -347,9 +347,9 @@ static md_unit_t nc4_time_unit(const char* units, bool* known) {
     return md_unit_none();
 }
 
-bool md_amber_nc4_system_publish_run(md_system_t* sys, md_str_t filename, md_str_t run, uint32_t flags) {
+bool md_amber_nc4_system_publish_run(md_system_t* sys, md_str_t filename, md_str_t run, const struct md_load_desc_t* desc) {
     MD_ASSERT(sys);
-    (void)flags;
+    (void)desc;
     char path[NC4_PATH_MAX];
     const size_t path_len = md_path_write_canonical(path, sizeof(path), filename);
     if (!path_len) {
@@ -490,7 +490,7 @@ bool md_amber_nc4_system_publish_run(md_system_t* sys, md_str_t filename, md_str
     int64_t* sizes   = md_alloc(arena, F * sizeof(int64_t));
     md_hdf5_direct_frame_spans(offsets, sizes, direct[0], F);
 
-    const md_run_desc_t desc = {
+    const md_run_desc_t run_desc = {
         .num_frames    = F,
         .num_atoms     = N,
         .time          = times,
@@ -501,7 +501,7 @@ bool md_amber_nc4_system_publish_run(md_system_t* sys, md_str_t filename, md_str
         .source_size   = sizes,
         .position_virt = &virt[0],
     };
-    if (!md_run_publish(sys, run, &desc)) {
+    if (!md_run_publish(sys, run, &run_desc)) {
         for (int k = 0; k < 3; ++k) if (virt[k].user_data) md_free(sys->attributes.alloc, virt[k].user_data, virt[k].user_data_size);
         goto done;
     }

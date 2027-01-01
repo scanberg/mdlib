@@ -6,6 +6,7 @@
 #include <core/md_geom.h>
 
 #include <inttypes.h>
+#include <float.h>
 #include <stdio.h>
 
 #include <core/md_log.h>
@@ -19,6 +20,7 @@
 #include <core/md_arena_allocator.h>
 #include <core/md_os.h>
 #include <core/md_file.h>
+#include <core/md_vec_math.h>
 
 #ifdef __cplusplus
 extern "C" {
@@ -583,6 +585,85 @@ void md_system_unwrap(md_system_state_t* state, const md_system_t* sys) {
         const md_molecule_t mol = md_system_molecule(sys, i);
         md_geom_unwrap((float*)(state->xyz + mol.base), sizeof(md_float3_t), mol.atom, mol.parent, mol.count, &state->unitcell);
     }
+}
+
+typedef struct system_pbc_t {
+    md_system_state_t* state;
+    const md_system_t* sys;
+    double axes[3][3];
+    double ext[3];      // 0 where not periodic
+} system_pbc_t;
+
+// Its extent and its center in one pass: almost all molecules are of a few atoms, where a call for each costs more than the atoms
+static md_float3_t molecule_bounds(md_float4_t* out_lo, md_float4_t* out_hi, const md_float3_t* xyz, const md_molecule_t* mol) {
+    md_float4_t lo  = md_float4_set1( FLT_MAX);
+    md_float4_t hi  = md_float4_set1(-FLT_MAX);
+    md_float4_t sum = {0};
+    const md_float4_t ref = md_float4_from_float3(xyz[mol->atom[0]], 0.0f);
+    for (size_t i = 0; i < mol->count; ++i) {
+        const md_float4_t p = md_float4_from_float3(xyz[mol->atom[i]], 0.0f);
+        lo  = md_float4_min(lo, p);
+        hi  = md_float4_max(hi, p);
+        sum = md_float4_add(sum, md_float4_sub(p, ref));
+    }
+    *out_lo = lo;
+    *out_hi = hi;
+    return md_float3_from_float4(md_float4_add(ref, md_float4_mul1(sum, 1.0f / (float)mol->count)));
+}
+
+static void system_pbc_body(void* arg, uint32_t beg, uint32_t end, uint32_t thread_idx) {
+    (void)thread_idx;
+    const system_pbc_t* s = (const system_pbc_t*)arg;
+    for (uint32_t i = beg; i < end; ++i) {
+        const md_molecule_t mol = md_system_molecule(s->sys, i);
+        md_float3_t* xyz = s->state->xyz + mol.base;
+
+        // A bond across the boundary is as long as the cell, less the bond. Only a molecule which is large enough for
+        // one is unwrapped: almost none of them are, and this is a lot faster to tell
+        md_float4_t lo, hi;
+        md_float3_t center = molecule_bounds(&lo, &hi, xyz, &mol);
+        bool split = false;
+        for (int d = 0; d < 3; ++d) {
+            split |= s->ext[d] > 0.0 && hi.elem[d] - lo.elem[d] >= 0.5 * s->ext[d];
+        }
+        if (split) {
+            md_geom_unwrap(xyz->elem, 0, mol.atom, mol.parent, mol.count, &s->state->unitcell);
+            center = molecule_bounds(&lo, &hi, xyz, &mol);
+        }
+
+        // Where the center is along each axis, as a fraction of it, and back by the whole ones. An axis may have components
+        // along the ones before it, so the last is first
+        double rest[3]  = { center.x, center.y, center.z };
+        double shift[3] = {0};
+        for (int d = 2; d >= 0; --d) {
+            if (s->ext[d] == 0.0) continue;
+            const double f = rest[d] / s->ext[d];
+            for (int k = 0; k <= d; ++k) {
+                rest[k]  -= f * s->axes[d][k];
+                shift[k] -= floor(f) * s->axes[d][k];
+            }
+        }
+        if (shift[0] == 0.0 && shift[1] == 0.0 && shift[2] == 0.0) continue;
+        for (size_t j = 0; j < mol.count; ++j) {
+            md_float3_t* p = &xyz[mol.atom[j]];
+            p->x += (float)shift[0];
+            p->y += (float)shift[1];
+            p->z += (float)shift[2];
+        }
+    }
+}
+
+void md_system_pbc(md_system_state_t* state, const md_system_t* sys, const md_executor_t* ex) {
+    MD_ASSERT(state);
+    MD_ASSERT(sys);
+    const md_unitcell_t* cell = &state->unitcell;
+    if (!(cell->flags & MD_UNITCELL_PBC_ALL)) return;
+    system_pbc_t s = { .state = state, .sys = sys };
+    md_unitcell_A_extract_double(s.axes, cell);
+    for (int d = 0; d < 3; ++d) {
+        if (cell->flags & (MD_UNITCELL_PBC_X << d)) s.ext[d] = s.axes[d][d];
+    }
+    md_parallel_for(ex, (uint32_t)sys->molecule.count, 1024, system_pbc_body, &s);
 }
 
 md_allocator_i* md_system_derived_alloc(md_system_t* sys) {
@@ -1567,6 +1648,21 @@ bool md_run_cache_create(md_file_t* out_file, md_str_t source_path, const md_fil
 
 md_str_t md_run_path(char* buf, size_t cap, md_str_t run, md_str_t leaf) {
     return extract_run_path(buf, cap, run, leaf);
+}
+
+bool md_run_info(md_run_info_t* out, const md_system_t* sys, md_str_t run) {
+    MD_ASSERT(out);
+    MD_ASSERT(sys);
+    md_memset(out, 0, sizeof(*out));
+    const md_attribute_t* time = md_attributes_find_in(&sys->attributes, run, MD_STR_LIT("time"));
+    const double* values = (const double*)md_attribute_view(time, MD_ATTRIBUTE_TYPE_F64, 1, 1);
+    if (!values) return false;
+    const md_attribute_t* xyz = md_attributes_find_in(&sys->attributes, run, MD_STR_LIT("atom/position"));
+    out->num_frames = time->format.shape[0];
+    out->num_atoms  = xyz && xyz->format.rank == 2 ? xyz->format.shape[1] : 0;
+    out->time       = values;
+    out->time_unit  = time->unit;
+    return true;
 }
 
 bool md_run_publish(md_system_t* sys, md_str_t run, const md_run_desc_t* d) {

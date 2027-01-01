@@ -6,6 +6,8 @@
 
 #include <md_amber_netcdf.h>
 
+struct md_load_desc_t;
+
 #ifdef __cplusplus
 extern "C" {
 #endif
@@ -16,7 +18,7 @@ md_amber_netcdf_kind_t md_amber_nc4_file_kind(md_str_t filename, size_t* out_num
 
 bool md_amber_nc4_state_init_from_file(struct md_system_state_t* state, md_str_t filename, size_t num_atoms);
 
-bool md_amber_nc4_system_publish_run(struct md_system_t* sys, md_str_t filename, md_str_t run, uint32_t flags);
+bool md_amber_nc4_system_publish_run(struct md_system_t* sys, md_str_t filename, md_str_t run, const struct md_load_desc_t* desc);
 
 #ifdef __cplusplus
 }

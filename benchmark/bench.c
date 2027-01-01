@@ -327,7 +327,7 @@ bool bench_begin(bench_t* b) {
     if (s->num_errors) return false;
 
     if (!b->verbose) {
-        md_log_unregister(default_logger);
+        md_log_unregister(md_default_logger);
         md_log_register(&quiet_logger);
     }
 #if MD_ENABLE_GPU

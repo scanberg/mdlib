@@ -66,7 +66,7 @@ void md_gl_glyph_write(md_float3_t* out_xyz, float* out_radius, const md_gl_glyp
     }
 }
 
-void md_gl_glyphs_set(md_gl_glyphs_t* glyphs, const md_gl_glyph_desc_t* desc, const float pbc_ext[3]) {
+void md_gl_glyphs_set(md_gl_glyphs_t* glyphs, const md_gl_glyph_desc_t* desc, const struct md_unitcell_t* cell, bool moved) {
     MD_ASSERT(glyphs && glyphs->alloc && desc);
     if (desc->count == 0) {
         md_gl_glyphs_free(glyphs);
@@ -90,7 +90,7 @@ void md_gl_glyphs_set(md_gl_glyphs_t* glyphs, const md_gl_glyph_desc_t* desc, co
     md_float3_t* xyz    = md_temp_alloc_array(temp, md_float3_t, count);
     float*       radius = md_temp_alloc_array(temp, float, count);
     md_gl_glyph_write(xyz, radius, desc);
-    md_gl_points_set_xyz(&glyphs->points, xyz, count, pbc_ext);
+    md_gl_points_set_xyz(&glyphs->points, xyz, count, cell, moved);
     md_gl_points_set_radius(&glyphs->points, radius, count);
     md_temp_end(temp);
 }

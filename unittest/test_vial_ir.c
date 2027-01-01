@@ -211,7 +211,7 @@ static const md_system_t* vial_ir__run_p(int64_t* num_frames) {
         const md_str_t path = MD_STR_LIT(MD_UNITTEST_DATA_DIR "/1ALA-560ns.pdb");
         if (md_pdb_system_init_from_file(&sys, &state, path, NULL)) {
             md_system_infer(&sys, &state, NULL);
-            if (md_pdb_system_publish_run(&sys, path, MD_STR_LIT("run"), MD_RUN_FLAG_DISABLE_CACHE_WRITE)) {
+            if (md_pdb_system_publish_run(&sys, path, MD_STR_LIT("run"), &(md_load_desc_t){ .flags = MD_LOAD_FLAG_DISABLE_CACHE_WRITE })) {
                 const md_attribute_t* t = md_attributes_find(&sys.attributes, MD_STR_LIT("run/time"));
                 frames = t ? (int64_t)t->format.shape[0] : 0;
             }
@@ -2770,7 +2770,7 @@ UTEST(vial_ir, attr_reads_the_run_per_frame) {
     md_system_t sys = {.alloc = alloc};
     md_system_state_t st = {.alloc = alloc};
     ASSERT_TRUE(md_gro_system_init_from_file(&sys, &st, MD_STR_LIT(MD_UNITTEST_DATA_DIR "/tryptophan-md.gro"), NULL));
-    ASSERT_TRUE(md_trr_system_publish_run(&sys, MD_STR_LIT(MD_UNITTEST_DATA_DIR "/tryptophan-md.trr"), MD_STR_LIT("run/t"), MD_RUN_FLAG_DISABLE_CACHE_WRITE));
+    ASSERT_TRUE(md_trr_system_publish_run(&sys, MD_STR_LIT(MD_UNITTEST_DATA_DIR "/tryptophan-md.trr"), MD_STR_LIT("run/t"), &(md_load_desc_t){ .flags = MD_LOAD_FLAG_DISABLE_CACHE_WRITE }));
     md_attributes_t* t = &sys.attributes;
     const md_attribute_t* frames = md_attributes_find(t, MD_STR_LIT("run/t/time"));
     ASSERT_TRUE(frames != NULL);
@@ -2884,7 +2884,7 @@ UTEST(vial_ir, at_time) {
     md_system_t sys = {.alloc = alloc};
     md_system_state_t st = {.alloc = alloc};
     ASSERT_TRUE(md_gro_system_init_from_file(&sys, &st, MD_STR_LIT(MD_UNITTEST_DATA_DIR "/tryptophan-md.gro"), NULL));
-    ASSERT_TRUE(md_trr_system_publish_run(&sys, MD_STR_LIT(MD_UNITTEST_DATA_DIR "/tryptophan-md.trr"), MD_STR_LIT("run/t"), MD_RUN_FLAG_DISABLE_CACHE_WRITE));
+    ASSERT_TRUE(md_trr_system_publish_run(&sys, MD_STR_LIT(MD_UNITTEST_DATA_DIR "/tryptophan-md.trr"), MD_STR_LIT("run/t"), &(md_load_desc_t){ .flags = MD_LOAD_FLAG_DISABLE_CACHE_WRITE }));
     const md_attribute_t* frames = md_attributes_find(&sys.attributes, MD_STR_LIT("run/t/time"));
     ASSERT_TRUE(frames != NULL);
     const uint32_t F = frames->format.shape[0];
@@ -3073,7 +3073,7 @@ UTEST(vial_ir, bonds_formed_and_broken) {
     md_system_state_t st = {.alloc = alloc};
     ASSERT_TRUE(md_pdb_system_init_from_file(&sys, &st, md_str_from_cstr(path), NULL));
     ASSERT_TRUE(md_system_infer(&sys, &st, NULL));
-    ASSERT_TRUE(md_pdb_system_publish_run(&sys, md_str_from_cstr(path), MD_STR_LIT("run"), MD_RUN_FLAG_DISABLE_CACHE_WRITE));
+    ASSERT_TRUE(md_pdb_system_publish_run(&sys, md_str_from_cstr(path), MD_STR_LIT("run"), &(md_load_desc_t){ .flags = MD_LOAD_FLAG_DISABLE_CACHE_WRITE }));
     const char* src =
         "f = len(formed())\nb = len(broken())\n"
         "f2 = len(formed(particle[3:6]))\nb2 = len(broken(particle[3:6]))\n"
@@ -3170,7 +3170,7 @@ UTEST(vial_ir, planarity) {
     md_system_t sys = {.alloc = alloc};
     md_system_state_t st = {.alloc = alloc};
     ASSERT_TRUE(md_pdb_system_init_from_file(&sys, &st, md_str_from_cstr(path), NULL));
-    ASSERT_TRUE(md_pdb_system_publish_run(&sys, md_str_from_cstr(path), MD_STR_LIT("run"), MD_RUN_FLAG_DISABLE_CACHE_WRITE));
+    ASSERT_TRUE(md_pdb_system_publish_run(&sys, md_str_from_cstr(path), MD_STR_LIT("run"), &(md_load_desc_t){ .flags = MD_LOAD_FLAG_DISABLE_CACHE_WRITE }));
     md_vial_program_t* prog = md_vial_compile(MD_STR_LIT("pl = planarity(particle)\n"), &(md_vial_compile_desc_t){.sys = &sys, .run = MD_STR_LIT("run")}, alloc);
     ASSERT_TRUE(prog != NULL);
     md_vial_eval_t* e = md_vial_eval_create(prog, &(md_vial_eval_desc_t){.sys = &sys, .run = MD_STR_LIT("run")}, alloc);

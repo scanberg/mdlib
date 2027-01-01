@@ -104,9 +104,9 @@ extern "C" {
 bool md_h5md_system_init_from_file(struct md_system_t* sys, struct md_system_state_t* state, md_str_t filename, const struct md_load_desc_t* desc);
 
 // Publish the trajectory as the run 'run'. The particle group read must hold as many particles as
-// the system has atoms. flags are md_run_flag_t; none applies, as HDF5 keeps its own index and
+// the system has atoms. None of the flags of desc applies, as HDF5 keeps its own index and
 // there is no '<file>.cache' to write.
-bool md_h5md_system_publish_run(struct md_system_t* sys, md_str_t filename, md_str_t run, uint32_t flags);
+bool md_h5md_system_publish_run(struct md_system_t* sys, md_str_t filename, md_str_t run, const struct md_load_desc_t* desc);
 
 #ifdef __cplusplus
 }

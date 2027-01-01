@@ -4,6 +4,7 @@
 
 #include "run_check.h"
 
+#include <md_io.h>
 #include <md_xyz.h>
 #include <md_system.h>
 #include <md_run.h>
@@ -545,7 +546,7 @@ static void xyz_run_check(int* utest_result, md_str_t path, const run_ref_t* ref
         *utest_result = UTEST_TEST_FAILURE;
         goto done;
     }
-    if (!md_xyz_system_publish_run(&sys, path, XYZ_RUN, MD_RUN_FLAG_DISABLE_CACHE_WRITE)) {
+    if (!md_xyz_system_publish_run(&sys, path, XYZ_RUN, &(md_load_desc_t){ .flags = MD_LOAD_FLAG_DISABLE_CACHE_WRITE })) {
         EXPECT_EQ(0u, expected_frames);
         goto done;
     }
@@ -604,7 +605,7 @@ UTEST(xyz, run_extended_cell_per_frame) {
     md_system_t sys = { .alloc = arena };
     md_system_state_t sys_state = { .alloc = arena };
     ASSERT_TRUE(md_xyz_system_init_from_file(&sys, &sys_state, path, NULL));
-    ASSERT_TRUE(md_xyz_system_publish_run(&sys, path, XYZ_RUN, MD_RUN_FLAG_DISABLE_CACHE_WRITE));
+    ASSERT_TRUE(md_xyz_system_publish_run(&sys, path, XYZ_RUN, &(md_load_desc_t){ .flags = MD_LOAD_FLAG_DISABLE_CACHE_WRITE }));
     const md_attribute_t* cell = md_attributes_find(&sys.attributes, MD_STR_LIT("run/xyz/unitcell"));
     ASSERT_TRUE(cell && cell->data);
     const float* box = (const float*)cell->data;
@@ -776,7 +777,7 @@ UTEST(xyz, run_extra_columns) {
         md_system_t sys = { .alloc = arena };
         md_system_state_t st = { .alloc = arena };
         ASSERT_TRUE(md_xyz_system_init_from_file(&sys, &st, paths[p], NULL));
-        ASSERT_TRUE(md_xyz_system_publish_run(&sys, paths[p], XYZ_RUN, MD_RUN_FLAG_DISABLE_CACHE_WRITE));
+        ASSERT_TRUE(md_xyz_system_publish_run(&sys, paths[p], XYZ_RUN, &(md_load_desc_t){ .flags = MD_LOAD_FLAG_DISABLE_CACHE_WRITE }));
         md_system_state_t got = {.alloc = arena};
         md_system_state_init(&got, sys.atom.count);
         for (int f = 0; f < 3; ++f) {

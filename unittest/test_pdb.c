@@ -62,7 +62,7 @@ UTEST(pdb, models) {
     md_system_state_t st = { .alloc = alloc };
     ASSERT_TRUE(md_pdb_system_init_from_file(&sys, &st, path, NULL));
     EXPECT_EQ((size_t)153, sys.atom.count);
-    ASSERT_TRUE(md_pdb_system_publish_run(&sys, path, MD_STR_LIT("run/models"), MD_RUN_FLAG_DISABLE_CACHE_WRITE));
+    ASSERT_TRUE(md_pdb_system_publish_run(&sys, path, MD_STR_LIT("run/models"), &(md_load_desc_t){ .flags = MD_LOAD_FLAG_DISABLE_CACHE_WRITE }));
     const md_attribute_t* pos = md_attributes_find(&sys.attributes, MD_STR_LIT("run/models/atom/position"));
     ASSERT_TRUE(pos != NULL);
     md_run_source_t src;
@@ -490,7 +490,7 @@ UTEST(pdb, run_matches_reference) {
     md_system_t sys = {.alloc = arena};
     md_system_state_t sys_state = {.alloc = arena};
     ASSERT_TRUE(md_pdb_system_init_from_file(&sys, &sys_state, path, NULL));
-    ASSERT_TRUE(md_pdb_system_publish_run(&sys, path, PDB_RUN, MD_RUN_FLAG_DISABLE_CACHE_WRITE));
+    ASSERT_TRUE(md_pdb_system_publish_run(&sys, path, PDB_RUN, &(md_load_desc_t){ .flags = MD_LOAD_FLAG_DISABLE_CACHE_WRITE }));
     run_check_refs(utest_result, &sys, PDB_RUN, 38, 153, pdb_refs, MD_COUNTOF(pdb_refs));
 
     const md_attribute_t* time = md_attributes_find(&sys.attributes, MD_STR_LIT("run/1ala/time"));
@@ -528,7 +528,7 @@ UTEST(pdb, run_of_a_moved_system) {
     *before = (md_system_t){.alloc = arena};
     md_system_state_t state = {.alloc = arena};
     ASSERT_TRUE(md_pdb_system_init_from_file(before, &state, path, NULL));
-    ASSERT_TRUE(md_pdb_system_publish_run(before, path, PDB_RUN, MD_RUN_FLAG_DISABLE_CACHE_WRITE));
+    ASSERT_TRUE(md_pdb_system_publish_run(before, path, PDB_RUN, &(md_load_desc_t){ .flags = MD_LOAD_FLAG_DISABLE_CACHE_WRITE }));
 
     md_system_state_t expected = {.alloc = arena};
     md_system_state_init(&expected, before->atom.count);
@@ -578,7 +578,7 @@ UTEST(pdb, run_alternate_locations) {
     md_system_state_t st = {.alloc = arena};
     ASSERT_TRUE(md_pdb_system_init_from_file(&sys, &st, md_str_from_cstr(path), NULL));
     ASSERT_EQ((size_t)3, sys.atom.count);
-    ASSERT_TRUE(md_pdb_system_publish_run(&sys, md_str_from_cstr(path), MD_STR_LIT("run/alt"), MD_RUN_FLAG_DISABLE_CACHE_WRITE));
+    ASSERT_TRUE(md_pdb_system_publish_run(&sys, md_str_from_cstr(path), MD_STR_LIT("run/alt"), &(md_load_desc_t){ .flags = MD_LOAD_FLAG_DISABLE_CACHE_WRITE }));
 
     md_system_state_t got = {.alloc = arena};
     md_system_state_init(&got, sys.atom.count);
@@ -598,7 +598,7 @@ UTEST(pdb, run_alternate_locations) {
 UTEST(pdb, run_needs_several_models) {
     md_allocator_i* arena = md_vm_arena_create(MD_GIGABYTES(1));
     md_system_t sys = {.alloc = arena};
-    EXPECT_FALSE(md_pdb_system_publish_run(&sys, MD_STR_LIT(MD_UNITTEST_DATA_DIR "/1k4r.pdb"), PDB_RUN, MD_RUN_FLAG_DISABLE_CACHE_WRITE));
+    EXPECT_FALSE(md_pdb_system_publish_run(&sys, MD_STR_LIT(MD_UNITTEST_DATA_DIR "/1k4r.pdb"), PDB_RUN, &(md_load_desc_t){ .flags = MD_LOAD_FLAG_DISABLE_CACHE_WRITE }));
     EXPECT_TRUE(md_attributes_find(&sys.attributes, MD_STR_LIT("run/1ala/time")) == NULL);
     md_vm_arena_destroy(arena);
 }

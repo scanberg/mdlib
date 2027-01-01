@@ -160,7 +160,7 @@ UTEST(amber_netcdf4, trajectories_in_every_storage) {
         EXPECT_EQ((size_t)NC4_ATOMS, md_amber_netcdf_file_atom_count(path));
 
         md_system_t sys = { .alloc = arena };
-        ASSERT_TRUE(md_amber_netcdf_system_publish_run(&sys, path, MD_STR_LIT("run/a"), 0));
+        ASSERT_TRUE(md_amber_netcdf_system_publish_run(&sys, path, MD_STR_LIT("run/a"), NULL));
         const md_attribute_t* time = md_attributes_find(&sys.attributes, MD_STR_LIT("run/a/time"));
         ASSERT_TRUE(time != NULL);
         ASSERT_EQ((size_t)NC4_FRAMES, time->format.shape[0]);
@@ -234,7 +234,7 @@ UTEST(amber_netcdf4, restart_and_what_is_not_amber) {
     H5Fclose(file);
     EXPECT_EQ(MD_AMBER_NETCDF_NONE, md_amber_netcdf_file_kind(path));
     md_system_t sys = { .alloc = arena };
-    EXPECT_FALSE(md_amber_netcdf_system_publish_run(&sys, path, MD_STR_LIT("run/a"), 0));
+    EXPECT_FALSE(md_amber_netcdf_system_publish_run(&sys, path, MD_STR_LIT("run/a"), NULL));
     remove(path.ptr);
     md_arena_allocator_destroy(arena);
 }

@@ -1822,7 +1822,7 @@ static bool write_cache(const lammps_cache_t* cache, md_str_t path, const md_fil
 // Where each frame is, its step and its box, and how atom lines are laid out: from the cache beside
 // the file when that is current, from a scan of the file otherwise (writing the cache unless told
 // not to). From alloc; the scan's scratch keeps clear of avoid, which is what alloc was made from.
-static bool lammps_index_load(lammps_cache_t* cache, md_str_t filename, md_run_flags_t flags, md_allocator_i* alloc, md_allocator_i* avoid) {
+static bool lammps_index_load(lammps_cache_t* cache, md_str_t filename, uint32_t flags, md_allocator_i* alloc, md_allocator_i* avoid) {
 	md_memset(cache, 0, sizeof(*cache));
 
 	if (try_read_cache(cache, filename, alloc)) {
@@ -1841,7 +1841,7 @@ static bool lammps_index_load(lammps_cache_t* cache, md_str_t filename, md_run_f
 		return false;
 	}
 
-	if (!(flags & MD_RUN_FLAG_DISABLE_CACHE_WRITE)) {
+	if (!(flags & MD_LOAD_FLAG_DISABLE_CACHE_WRITE)) {
 		// A cache that cannot be written only costs the next load a scan
 		write_cache(cache, filename, &scanned);
 	}
@@ -1912,7 +1912,7 @@ static size_t lammps_position_provider(void* dst, size_t cap, const md_attribute
 	return written;
 }
 
-bool md_lammps_system_publish_run(md_system_t* sys, md_str_t filename, md_str_t run, uint32_t flags) {
+bool md_lammps_system_publish_run(md_system_t* sys, md_str_t filename, md_str_t run, const struct md_load_desc_t* desc) {
 	MD_ASSERT(sys);
 	char path_buf[4096];
 	const size_t path_len = md_path_write_canonical(path_buf, sizeof(path_buf), filename);
@@ -1922,7 +1922,7 @@ bool md_lammps_system_publish_run(md_system_t* sys, md_str_t filename, md_str_t 
 	bool result = false;
 
 	lammps_cache_t index;
-	if (path_len == 0 || !lammps_index_load(&index, path, flags, arena, md_get_heap_allocator())) {
+	if (path_len == 0 || !lammps_index_load(&index, path, desc ? desc->flags : 0, arena, md_get_heap_allocator())) {
 		goto done;
 	}
 
@@ -1935,7 +1935,7 @@ bool md_lammps_system_publish_run(md_system_t* sys, md_str_t filename, md_str_t 
 	}
 
 	const md_attribute_virtual_t virt = { .provider = lammps_position_provider };
-	const md_run_desc_t desc = {
+	const md_run_desc_t run_desc = {
 		.num_frames    = F,
 		.num_atoms     = index.header.num_atoms,
 		.time          = times,
@@ -1947,7 +1947,7 @@ bool md_lammps_system_publish_run(md_system_t* sys, md_str_t filename, md_str_t 
 		.source_size   = sizes,
 		.position_virt = &virt,
 	};
-	if (!md_run_publish(sys, run, &desc)) {
+	if (!md_run_publish(sys, run, &run_desc)) {
 		goto done;
 	}
 

@@ -5,6 +5,7 @@
 
 #include <core/md_str.h>
 
+struct md_load_desc_t;
 struct md_system_t;
 struct md_system_state_t;
 
@@ -59,7 +60,7 @@ bool md_amber_netcdf_state_init_from_file(struct md_system_state_t* state, md_st
 //
 // A file still being written, or cut short, publishes the frames that are complete. Providers read
 // through the io they are handed and keep no state of their own; their user_data is sys, borrowed.
-bool md_amber_netcdf_system_publish_run(struct md_system_t* sys, md_str_t filename, md_str_t run, uint32_t flags);
+bool md_amber_netcdf_system_publish_run(struct md_system_t* sys, md_str_t filename, md_str_t run, const struct md_load_desc_t* desc);
 
 #ifdef __cplusplus
 }

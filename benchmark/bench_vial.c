@@ -57,7 +57,7 @@ static bool load(md_system_t* sys, md_system_state_t* state, md_str_t top, md_st
     if (!bench_load_system(sys, state, top, NULL)) return false;
     md_system_infer(sys, state, NULL);
     const md_io_format_info_t* f = md_io_format_info(md_io_format_from_file(traj));
-    return f->publish_run && f->publish_run(sys, traj, MD_STR_LIT("run"), MD_RUN_FLAG_DISABLE_CACHE_WRITE);
+    return f->publish_run && f->publish_run(sys, traj, MD_STR_LIT("run"), &(md_load_desc_t){ .flags = MD_LOAD_FLAG_DISABLE_CACHE_WRITE });
 }
 
 static bool run_v1(const char* src, const md_system_t* sys, uint32_t num_frames, md_allocator_i* alloc, double* compile_ms, double* eval_ms) {

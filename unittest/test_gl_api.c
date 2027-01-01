@@ -33,5 +33,6 @@ UTEST(gl_api, load) {
     EXPECT_EQ(0, memcmp(&before, &md_gl_api, sizeof(before)));
     EXPECT_EQ(0u, glGetError());
 
+    md_gl_shutdown();
     gl_context_free(&gl);
 }

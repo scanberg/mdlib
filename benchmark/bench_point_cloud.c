@@ -151,7 +151,7 @@ static bool cloud_vial(bench_t* b, md_point_cloud_t* pc, const char* top, const 
     bool ok = false;
     md_tick_t t0 = md_tick_now();
     if (!bench_load_system(&sys, &st, md_str_from_cstr(top), NULL) || !md_system_infer(&sys, &st, ex) ||
-        !format->publish_run || !format->publish_run(&sys, traj_path, run, 0)) {
+        !format->publish_run || !format->publish_run(&sys, traj_path, run, NULL)) {
         bench_error(b, "%s with %s: could not be loaded", top, traj);
     } else {
         const double load_s = bench_ms_since(t0) * 1e-3;

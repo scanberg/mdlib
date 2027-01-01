@@ -231,9 +231,9 @@ UTEST(io, coordinates_that_do_not_fit) {
 
 // The first frame of trajectories as programs write them: what a run of the file gives
 UTEST(io, coordinates_of_a_trajectory) {
-    static const struct { const char* top; const char* traj; } files[] = {
-        { MD_UNITTEST_DATA_DIR "/catalyst.gro",      MD_UNITTEST_DATA_DIR "/catalyst.xtc" },
-        { MD_UNITTEST_DATA_DIR "/tryptophan-md.gro", MD_UNITTEST_DATA_DIR "/tryptophan-md.trr" },
+    static const struct { const char* top; const char* traj; size_t frames; } files[] = {
+        { MD_UNITTEST_DATA_DIR "/catalyst.gro",      MD_UNITTEST_DATA_DIR "/catalyst.xtc",      501 },
+        { MD_UNITTEST_DATA_DIR "/tryptophan-md.gro", MD_UNITTEST_DATA_DIR "/tryptophan-md.trr", 101 },
     };
     const md_str_t run = MD_STR_LIT("run/test");
     const md_str_t paths[] = { MD_STR_LIT("atom/position"), MD_STR_LIT("unitcell") };
@@ -246,7 +246,14 @@ UTEST(io, coordinates_of_a_trajectory) {
         ASSERT_TRUE(md_io_format_info(MD_IO_FORMAT_GRO)->system_init(&sys, &state, top, NULL));
         ASSERT_TRUE(md_io_state_init_from_file(&state, traj, sys.atom.count, &desc));
 
-        ASSERT_TRUE(md_io_format_info(md_io_format_from_file(traj))->publish_run(&sys, traj, run, MD_RUN_FLAG_DISABLE_CACHE_WRITE));
+        md_run_info_t info;
+        EXPECT_FALSE(md_run_info(&info, &sys, run));
+        ASSERT_TRUE(md_io_format_info(md_io_format_from_file(traj))->publish_run(&sys, traj, run, &desc));
+        ASSERT_TRUE(md_run_info(&info, &sys, run));
+        EXPECT_EQ(files[i].frames, info.num_frames);
+        EXPECT_EQ(sys.atom.count, info.num_atoms);
+        EXPECT_LT(info.time[0], info.time[info.num_frames - 1]);
+        EXPECT_TRUE(md_unit_equal(md_unit_picosecond(), info.time_unit));
         ASSERT_TRUE(md_system_state_init(&want, sys.atom.count));
         md_system_extract_t* ex = md_system_extract_begin(&sys, run, paths, 2, arena);
         ASSERT_TRUE(ex != NULL);

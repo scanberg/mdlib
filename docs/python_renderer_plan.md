@@ -426,7 +426,7 @@ It stays in viamd: the handles that planes are moved with, plots (`density_map.c
 | Where the basis sets are | `md_vlx.c` looks beside the executable, which is then `python.exe` |
 | An offscreen GL context, for images | WGL and EGL are in pymdlib (`pymd_gl.c`); CGL to do |
 | A fixed CPU baseline | `FindAVX.cmake` probes the build machine: a wheel could crash on an older CPU |
-| Generated shaders | Written to `gen/` in the source tree: two builds from one checkout collide |
+| Generated shaders | *Done*: in the build folder, where two builds from one checkout do not collide |
 | Tests that draw | `test_gl_*.c` make batches without a context. The comparisons made for the shaders, surfaces and volumes are not in the repository |
 | The solvent excluded surface | py3Dmol has it, VeloxChem does not ask for it. *Done*: `md_ses.h` finds its parts, `md_gl` draws them in batches, and `md_gl_surface` as a surface that light passes, by its spheres, probes and saddles. The ray tracer has the same spheres, and the saddles as triangles. In the page and its images it is a style of a surface. Of what is drawn by batches the ray tracer is without the saddles and the probes still |
 
@@ -478,6 +478,9 @@ them each had their own code for, and which would do as one function of mdlib.
 | The basis sets of VeloxChem: the file, the norms, the order of the functions | `md_vlx_basis.h`, without HDF5 | It draws no orbitals |
 | A topology with the coordinates of another file | `md_io_state_init_from_file` (`md_io.h`) | A psf or a prmtop is opened without a look at `MD_IO_FLAG_NEEDS_COORDINATES`, and then has none |
 
+*Since then* `md_gl_mol` works out the longest bond itself, and takes the secondary structure of the frames (`md_gl_mol_set_secondary_structure`), so
+neither VIAMD nor OpenSpace has code for the first two.
+
 **Surfaces of orbitals and densities: moved.** `md_gto_iso_surfaces_extract` (`md_gto_iso.h`) gives several isovalues of several fields as one mesh on the
 host, on the CPU or with a stream on the GPU, with the settings of a mesh that is looked at. pymdlib calls it, and has the edges split now as VIAMD
 had: 1 to 4% more vertices for an orbital of 5-helicene, a third more for one of an inner shell. VIAMD calls it on its threads, for one surface at a
@@ -489,8 +492,8 @@ the process, for everything that takes one. OpenSpace gives none to `md_system_i
 
 **Larger, and worth it after those:**
 
-- **Whole molecules in the cell.** `applyPeriodicBoundary` (OpenSpace) puts each where its center is in the cell, VIAMD unwraps it from its first atom.
-  Which of them it should be has to be said first.
+- **Whole molecules in the cell.** *Done*: `md_system_pbc`, which puts each where its center is in the cell, as OpenSpace did. VIAMD still unwraps
+  them from their first atom.
 - **Ray tracing.** *Done*: `md_gl_rt_scene` (what rays meet, on the CPU) and `md_gl_rt` (the light). VIAMD keeps when to trace and how much, its settings, and
   what it does while a view moves. OpenSpace could have it.
 

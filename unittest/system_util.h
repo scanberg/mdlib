@@ -5,6 +5,7 @@
 
 #include "utest.h"
 
+#include <md_io.h>
 #include <md_system.h>
 #include <md_infer.h>
 #include <md_pdb.h>
@@ -204,7 +205,7 @@ static inline void reference_systems_load(reference_systems_t* ref) {
     ref->mol_ala.alloc = alloc;
     md_system_state_t mol_ala_state = { .alloc = alloc };
     md_pdb_system_init_from_file(&ref->mol_ala, &mol_ala_state, MD_STR_LIT(MD_UNITTEST_DATA_DIR "/1ALA-560ns.pdb"), NULL);
-    md_pdb_system_publish_run(&ref->mol_ala, MD_STR_LIT(MD_UNITTEST_DATA_DIR "/1ALA-560ns.pdb"), MD_STR_LIT("run/ala"), MD_RUN_FLAG_DISABLE_CACHE_WRITE);
+    md_pdb_system_publish_run(&ref->mol_ala, MD_STR_LIT(MD_UNITTEST_DATA_DIR "/1ALA-560ns.pdb"), MD_STR_LIT("run/ala"), &(md_load_desc_t){ .flags = MD_LOAD_FLAG_DISABLE_CACHE_WRITE });
     md_system_infer(&ref->mol_ala, &mol_ala_state, NULL);
 
     ref->mol_pftaa.alloc = alloc;

@@ -812,12 +812,12 @@ static md_unit_t amber_time_unit(md_str_t units, bool* known) {
     return md_unit_none();
 }
 
-bool md_amber_netcdf_system_publish_run(md_system_t* sys, md_str_t filename, md_str_t run, uint32_t flags) {
+bool md_amber_netcdf_system_publish_run(md_system_t* sys, md_str_t filename, md_str_t run, const struct md_load_desc_t* desc) {
     MD_ASSERT(sys);
 #if MD_HDF5
-    if (amber_is_hdf5(filename)) return md_amber_nc4_system_publish_run(sys, filename, run, flags);
+    if (amber_is_hdf5(filename)) return md_amber_nc4_system_publish_run(sys, filename, run, desc);
 #endif
-    (void)flags;    // Nothing to index: the header says where every frame is
+    (void)desc;    // Nothing to index: the header says where every frame is
     char path_buf[4096];
     const size_t path_len = md_path_write_canonical(path_buf, sizeof(path_buf), filename);
     const md_str_t path = {path_buf, path_len};
@@ -899,7 +899,7 @@ bool md_amber_netcdf_system_publish_run(md_system_t* sys, md_str_t filename, md_
     }
 
     const md_attribute_virtual_t virt = { .provider = amber_section_provider };
-    const md_run_desc_t desc = {
+    const md_run_desc_t run_desc = {
         .num_frames    = F,
         .num_atoms     = N,
         .time          = times,
@@ -910,7 +910,7 @@ bool md_amber_netcdf_system_publish_run(md_system_t* sys, md_str_t filename, md_
         .source_size   = sizes,
         .position_virt = &virt,
     };
-    if (!md_run_publish(sys, run, &desc)) goto done;
+    if (!md_run_publish(sys, run, &run_desc)) goto done;
 
     md_attributes_t* attributes = &sys->attributes;
     char buf[512];

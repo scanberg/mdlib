@@ -40,6 +40,9 @@ extern "C" {
 // geometry chooses between equivalent forms (the double bond of a carboxylate, the charge of a guanidinium, the Kekule
 // structure of a ring), every copy has the form of its reference. md_chem_perceive does the same while the structures
 // are of the system (md_system_molecule_structures_valid).
+//
+// False, and nothing inferred, only for a system without atoms or an allocator: what a structure does not have (a protein,
+// a ring) is no failure.
 bool md_system_infer(struct md_system_t* sys, const struct md_system_state_t* state, const struct md_executor_t* executor);
 
 // The colors of the particle types which have none: that of the element (CPK), or one of the index of the type. Of

@@ -1,3 +1,4 @@
+#include <md_io.h>
 #include <md_xtc.h>
 #include <md_xdr.h>
 
@@ -901,7 +902,7 @@ static bool xtc_index_load(xtc_cache_t* cache, md_str_t path, uint32_t flags, md
     cache->frame_steps   = steps;
     cache->frame_boxes   = boxes;
 
-    if (!(flags & MD_RUN_FLAG_DISABLE_CACHE_WRITE)) {
+    if (!(flags & MD_LOAD_FLAG_DISABLE_CACHE_WRITE)) {
         // If we fail to write the cache, that's ok, we can inform about it, but do not halt
         if (write_cache(cache, path, &scanned)) {
             MD_LOG_INFO("XTC: Successfully created cache file for '" MD_STR_FMT "'", MD_STR_ARG(path));
@@ -973,7 +974,7 @@ static size_t xtc_position_provider(void* dst, size_t cap, const md_attributes_t
     return written;
 }
 
-bool md_xtc_system_publish_run(md_system_t* sys, md_str_t filename, md_str_t run, uint32_t flags) {
+bool md_xtc_system_publish_run(md_system_t* sys, md_str_t filename, md_str_t run, const struct md_load_desc_t* desc) {
     MD_ASSERT(sys);
     if (md_str_empty(run)) {
         MD_LOG_ERROR("XTC: no run to publish into");
@@ -987,7 +988,7 @@ bool md_xtc_system_publish_run(md_system_t* sys, md_str_t filename, md_str_t run
     bool result = false;
 
     xtc_cache_t index;
-    if (!xtc_index_load(&index, path, flags, arena)) {
+    if (!xtc_index_load(&index, path, desc ? desc->flags : 0, arena)) {
         goto done;
     }
 
@@ -1004,7 +1005,7 @@ bool md_xtc_system_publish_run(md_system_t* sys, md_str_t filename, md_str_t run
     }
 
     const md_attribute_virtual_t virt = { .provider = xtc_position_provider };
-    const md_run_desc_t desc = {
+    const md_run_desc_t run_desc = {
         .num_frames    = F,
         .num_atoms     = N,
         .time          = index.frame_times,
@@ -1016,7 +1017,7 @@ bool md_xtc_system_publish_run(md_system_t* sys, md_str_t filename, md_str_t run
         .source_size   = sizes,
         .position_virt = &virt,
     };
-    result = md_run_publish(sys, run, &desc);
+    result = md_run_publish(sys, run, &run_desc);
 
 done:
     md_arena_allocator_destroy(arena);

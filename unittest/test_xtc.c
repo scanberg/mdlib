@@ -5,6 +5,7 @@
 #include <float.h>
 #include <math.h>
 
+#include <md_io.h>
 #include <md_xtc.h>
 #include <md_gro.h>
 #include <md_script.h>
@@ -276,7 +277,7 @@ UTEST(xtc, run_every_frame) {
     md_allocator_i* arena = md_vm_arena_create(MD_GIGABYTES(1));
     md_system_t sys = {.alloc = arena};
     const md_str_t path = MD_STR_INIT(MD_UNITTEST_DATA_DIR "/catalyst.xtc");
-    ASSERT_TRUE(md_xtc_system_publish_run(&sys, path, MD_STR_LIT("run/c"), MD_RUN_FLAG_DISABLE_CACHE_WRITE));
+    ASSERT_TRUE(md_xtc_system_publish_run(&sys, path, MD_STR_LIT("run/c"), &(md_load_desc_t){ .flags = MD_LOAD_FLAG_DISABLE_CACHE_WRITE }));
     EXPECT_EQ(501u, run_num_frames(&sys, MD_STR_LIT("run/c")));
     EXPECT_EQ(1336u, run_num_atoms(&sys, MD_STR_LIT("run/c")));
 
@@ -548,7 +549,7 @@ static bool xtc_load_catalyst(md_system_t* sys, md_allocator_i* arena) {
     sys->alloc = arena;
     md_system_state_t sys_state = {.alloc = arena};
     return md_gro_system_init_from_file(sys, &sys_state, MD_STR_LIT(MD_UNITTEST_DATA_DIR "/catalyst.gro"), NULL) &&
-        md_xtc_system_publish_run(sys, xtc, XTC_RUN, MD_RUN_FLAG_DISABLE_CACHE_WRITE);
+        md_xtc_system_publish_run(sys, xtc, XTC_RUN, &(md_load_desc_t){ .flags = MD_LOAD_FLAG_DISABLE_CACHE_WRITE });
 }
 
 // The run holds the file's frames as attributes, and a state extracted from it holds what the
@@ -717,7 +718,7 @@ UTEST(xtc, run_refuses_a_different_system) {
     md_system_t sys = {.alloc = arena};
     md_system_state_t sys_state = {.alloc = arena};
     ASSERT_TRUE(md_gro_system_init_from_file(&sys, &sys_state, MD_STR_LIT(MD_UNITTEST_DATA_DIR "/water.gro"), NULL));
-    EXPECT_FALSE(md_xtc_system_publish_run(&sys, MD_STR_LIT(MD_UNITTEST_DATA_DIR "/catalyst.xtc"), XTC_RUN, MD_RUN_FLAG_DISABLE_CACHE_WRITE));
+    EXPECT_FALSE(md_xtc_system_publish_run(&sys, MD_STR_LIT(MD_UNITTEST_DATA_DIR "/catalyst.xtc"), XTC_RUN, &(md_load_desc_t){ .flags = MD_LOAD_FLAG_DISABLE_CACHE_WRITE }));
     md_system_free(&sys);
     md_vm_arena_destroy(arena);
 }
@@ -765,7 +766,7 @@ UTEST(xtc, run_context_keeps_the_file_open) {
     md_system_t sys = {.alloc = arena};
     md_system_state_t sys_state = {.alloc = arena};
     ASSERT_TRUE(md_gro_system_init_from_file(&sys, &sys_state, MD_STR_LIT(MD_UNITTEST_DATA_DIR "/catalyst.gro"), NULL));
-    ASSERT_TRUE(md_xtc_system_publish_run(&sys, tmp, XTC_RUN, MD_RUN_FLAG_DISABLE_CACHE_WRITE));
+    ASSERT_TRUE(md_xtc_system_publish_run(&sys, tmp, XTC_RUN, &(md_load_desc_t){ .flags = MD_LOAD_FLAG_DISABLE_CACHE_WRITE }));
 
     md_system_state_t st = {.alloc = arena};
     md_system_state_init(&st, sys.atom.count);
@@ -852,7 +853,7 @@ UTEST(xtc, planar_frames) {
     md_system_t sys = {.alloc = arena};
     const md_str_t path = MD_STR_LIT("md_unittest_planar.xtc");
     ASSERT_TRUE(xtc_write_bytes(path, xtc_planar, sizeof(xtc_planar)));
-    ASSERT_TRUE(md_xtc_system_publish_run(&sys, path, MD_STR_LIT("run/p"), MD_RUN_FLAG_DISABLE_CACHE_WRITE));
+    ASSERT_TRUE(md_xtc_system_publish_run(&sys, path, MD_STR_LIT("run/p"), &(md_load_desc_t){ .flags = MD_LOAD_FLAG_DISABLE_CACHE_WRITE }));
     ASSERT_EQ(2u, run_num_frames(&sys, MD_STR_LIT("run/p")));
     md_system_state_t st = {.alloc = arena};
     md_system_state_init(&st, 12);
@@ -873,7 +874,7 @@ UTEST(xtc, ranges_beyond_24_bits) {
     md_system_t sys = {.alloc = arena};
     const md_str_t path = MD_STR_LIT("md_unittest_wide_range.xtc");
     ASSERT_TRUE(xtc_write_bytes(path, xtc_wide_range, sizeof(xtc_wide_range)));
-    ASSERT_TRUE(md_xtc_system_publish_run(&sys, path, MD_STR_LIT("run/w"), MD_RUN_FLAG_DISABLE_CACHE_WRITE));
+    ASSERT_TRUE(md_xtc_system_publish_run(&sys, path, MD_STR_LIT("run/w"), &(md_load_desc_t){ .flags = MD_LOAD_FLAG_DISABLE_CACHE_WRITE }));
     md_system_state_t st = {.alloc = arena};
     md_system_state_init(&st, 12);
     ASSERT_TRUE(run_extract_one(&st, &sys, MD_STR_LIT("run/w"), 0));
@@ -920,7 +921,7 @@ UTEST(xtc, magic_2023) {
         ASSERT_TRUE(xtc_write_bytes(path, bytes, size));
         EXPECT_EQ(12u, md_xtc_file_atom_count(path));
         md_system_t sys = {.alloc = arena};
-        ASSERT_TRUE(md_xtc_system_publish_run(&sys, path, MD_STR_LIT("run/n"), MD_RUN_FLAG_DISABLE_CACHE_WRITE));
+        ASSERT_TRUE(md_xtc_system_publish_run(&sys, path, MD_STR_LIT("run/n"), &(md_load_desc_t){ .flags = MD_LOAD_FLAG_DISABLE_CACHE_WRITE }));
         ASSERT_EQ((size_t)files[k].frames, run_num_frames(&sys, MD_STR_LIT("run/n")));
         md_system_state_t st = {.alloc = arena};
         md_system_state_init(&st, 12);

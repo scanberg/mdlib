@@ -230,12 +230,12 @@ md_io_format_t md_io_format_from_file(md_str_t path) {
 // ### COORDINATES FROM ANOTHER FILE ###
 
 // Through a run of a system of its own, which needs no more than the number of its atoms
-static bool first_frame(md_system_state_t* state, const md_io_format_info_t* f, md_str_t path, size_t num_atoms, uint32_t flags, md_allocator_i* arena) {
+static bool first_frame(md_system_state_t* state, const md_io_format_info_t* f, md_str_t path, size_t num_atoms, const md_load_desc_t* desc, md_allocator_i* arena) {
     const md_str_t run = MD_STR_LIT("run/coordinates");
     const md_str_t paths[] = { MD_STR_LIT("atom/position"), MD_STR_LIT("unitcell") };
     md_system_t sys = { .alloc = arena };
     sys.atom.count = num_atoms;
-    if (!f->publish_run(&sys, path, run, (flags & MD_LOAD_FLAG_DISABLE_CACHE_WRITE) ? MD_RUN_FLAG_DISABLE_CACHE_WRITE : MD_RUN_FLAG_NONE)) return false;
+    if (!f->publish_run(&sys, path, run, desc)) return false;
     if (!md_system_state_init(state, num_atoms)) return false;
 
     const bool has_cell = md_attributes_find_in(&sys.attributes, run, paths[1]) != NULL;
@@ -272,7 +272,7 @@ bool md_io_state_init_from_file(md_system_state_t* state, md_str_t path, size_t 
         ok = f->system_init(&sys, &read, path, &d);
         md_system_free(&sys);
     } else {
-        ok = first_frame(&read, f, path, num_atoms, d.flags, arena);
+        ok = first_frame(&read, f, path, num_atoms, &d, arena);
     }
     if (ok && !md_system_state_has_coords(&read)) {
         MD_LOG_ERROR("'" MD_STR_FMT "' holds no coordinates", MD_STR_ARG(path));

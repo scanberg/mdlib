@@ -310,7 +310,7 @@ static const run_ref_t lammps_refs_triclinic[] = {
 UTEST(lammps, run_cubic) {
     md_allocator_i* arena = md_vm_arena_create(MD_GIGABYTES(1));
     md_system_t sys = {.alloc = arena};
-    ASSERT_TRUE(md_lammps_system_publish_run(&sys, MD_STR_LIT(MD_UNITTEST_DATA_DIR "/cubic_standardASCII.lammpstrj"), LAMMPS_RUN, MD_RUN_FLAG_DISABLE_CACHE_WRITE));
+    ASSERT_TRUE(md_lammps_system_publish_run(&sys, MD_STR_LIT(MD_UNITTEST_DATA_DIR "/cubic_standardASCII.lammpstrj"), LAMMPS_RUN, &(md_load_desc_t){ .flags = MD_LOAD_FLAG_DISABLE_CACHE_WRITE }));
     run_check_refs(utest_result, &sys, LAMMPS_RUN, 10, 7800, lammps_refs_cubic, MD_COUNTOF(lammps_refs_cubic));
 
     // Scaled coordinates in the file: the first atom sits at these fractions of the cell
@@ -331,7 +331,7 @@ UTEST(lammps, run_cubic) {
 UTEST(lammps, frame_steps_and_time_fallback) {
     md_allocator_i* arena = md_vm_arena_create(MD_GIGABYTES(1));
     md_system_t sys = {.alloc = arena};
-    ASSERT_TRUE(md_lammps_system_publish_run(&sys, MD_STR_LIT(MD_UNITTEST_DATA_DIR "/cubic_standardASCII.lammpstrj"), LAMMPS_RUN, MD_RUN_FLAG_DISABLE_CACHE_WRITE));
+    ASSERT_TRUE(md_lammps_system_publish_run(&sys, MD_STR_LIT(MD_UNITTEST_DATA_DIR "/cubic_standardASCII.lammpstrj"), LAMMPS_RUN, &(md_load_desc_t){ .flags = MD_LOAD_FLAG_DISABLE_CACHE_WRITE }));
     const md_attribute_t* time = md_attributes_find(&sys.attributes, MD_STR_LIT("run/dump/time"));
     const md_attribute_t* step = md_attributes_find(&sys.attributes, MD_STR_LIT("run/dump/step"));
     ASSERT_TRUE(time && step);
@@ -354,7 +354,7 @@ UTEST(lammps, frame_steps_and_time_fallback) {
 UTEST(lammps, run_triclinic) {
     md_allocator_i* arena = md_vm_arena_create(MD_GIGABYTES(1));
     md_system_t sys = {.alloc = arena};
-    ASSERT_TRUE(md_lammps_system_publish_run(&sys, MD_STR_LIT(MD_UNITTEST_DATA_DIR "/triclinic_standardASCII.lammpstrj"), LAMMPS_RUN, MD_RUN_FLAG_DISABLE_CACHE_WRITE));
+    ASSERT_TRUE(md_lammps_system_publish_run(&sys, MD_STR_LIT(MD_UNITTEST_DATA_DIR "/triclinic_standardASCII.lammpstrj"), LAMMPS_RUN, &(md_load_desc_t){ .flags = MD_LOAD_FLAG_DISABLE_CACHE_WRITE }));
     run_check_refs(utest_result, &sys, LAMMPS_RUN, 10, 7722, lammps_refs_triclinic, MD_COUNTOF(lammps_refs_triclinic));
 
     // One atom: the whole frame is parsed, the atom lines being in no order, and one kept.
@@ -592,7 +592,7 @@ UTEST(lammps, dump_triclinic_bounds) {
     md_system_t sys = {.alloc = arena};
     md_system_state_t st = {.alloc = arena};
     ASSERT_TRUE(lammps_load_str(&sys, &st, lammps_two_atoms));
-    ASSERT_TRUE(md_lammps_system_publish_run(&sys, path, LAMMPS_RUN, MD_RUN_FLAG_DISABLE_CACHE_WRITE));
+    ASSERT_TRUE(md_lammps_system_publish_run(&sys, path, LAMMPS_RUN, &(md_load_desc_t){ .flags = MD_LOAD_FLAG_DISABLE_CACHE_WRITE }));
     md_system_state_t got = {.alloc = arena};
     md_system_state_init(&got, 2);
     ASSERT_TRUE(run_extract_one(&got, &sys, LAMMPS_RUN, 0));
@@ -618,7 +618,7 @@ UTEST(lammps, dump_time_boundaries_images) {
     md_system_t sys = {.alloc = arena};
     md_system_state_t st = {.alloc = arena};
     ASSERT_TRUE(lammps_load_str(&sys, &st, lammps_two_atoms));
-    ASSERT_TRUE(md_lammps_system_publish_run(&sys, path, LAMMPS_RUN, MD_RUN_FLAG_DISABLE_CACHE_WRITE));
+    ASSERT_TRUE(md_lammps_system_publish_run(&sys, path, LAMMPS_RUN, &(md_load_desc_t){ .flags = MD_LOAD_FLAG_DISABLE_CACHE_WRITE }));
     EXPECT_EQ(2u, run_num_frames(&sys, LAMMPS_RUN));
     md_system_state_t got = {.alloc = arena};
     md_system_state_init(&got, 2);
@@ -640,7 +640,7 @@ UTEST(lammps, dump_unwrapped_with_images) {
     md_system_t sys = {.alloc = arena};
     md_system_state_t st = {.alloc = arena};
     ASSERT_TRUE(lammps_load_str(&sys, &st, lammps_two_atoms));
-    ASSERT_TRUE(md_lammps_system_publish_run(&sys, path, LAMMPS_RUN, MD_RUN_FLAG_DISABLE_CACHE_WRITE));
+    ASSERT_TRUE(md_lammps_system_publish_run(&sys, path, LAMMPS_RUN, &(md_load_desc_t){ .flags = MD_LOAD_FLAG_DISABLE_CACHE_WRITE }));
     md_system_state_t got = {.alloc = arena};
     md_system_state_init(&got, 2);
     ASSERT_TRUE(run_extract_one(&got, &sys, LAMMPS_RUN, 0));

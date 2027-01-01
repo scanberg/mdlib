@@ -141,7 +141,7 @@ static void upload(md_gl_list_t* list) {
         color[i]  = list->vertices[i].color;
         pick[i]   = list->vertices[i].pick;
     }
-    md_gl_points_set_xyz(&list->points, xyz, count, NULL);
+    md_gl_points_set_xyz(&list->points, xyz, count, NULL, false);
     md_gl_points_set_radius(&list->points, list->radii, count);
     md_gl_buffer_set(&list->points.color, MD_GL_RGBA8, count, color);
     md_gl_buffer_set(&list->points.pick,  MD_GL_U32,   count, pick);

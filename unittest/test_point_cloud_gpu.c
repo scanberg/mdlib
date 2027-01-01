@@ -251,7 +251,7 @@ UTEST(point_cloud_gpu, vial_sdf_field_as_viamd_lays_it) {
         UTEST_SKIP("no catalyst.gro");
     }
     ASSERT_TRUE(md_system_infer(&sys, &st, NULL));
-    ASSERT_TRUE(md_xtc_system_publish_run(&sys, MD_STR_LIT(MD_UNITTEST_DATA_DIR "/catalyst.xtc"), MD_STR_LIT("run/md"), 0));
+    ASSERT_TRUE(md_xtc_system_publish_run(&sys, MD_STR_LIT(MD_UNITTEST_DATA_DIR "/catalyst.xtc"), MD_STR_LIT("run/md"), NULL));
     md_vial_program_t* prog = md_vial_compile(MD_STR_LIT("s = sdf(residue(name='R2M'), particle(resname='CNT'), 10.0)"),
                                               &(md_vial_compile_desc_t){.sys = &sys, .run = MD_STR_LIT("run/md")}, md_get_heap_allocator());
     ASSERT_TRUE(prog != NULL);

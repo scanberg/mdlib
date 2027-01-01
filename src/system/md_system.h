@@ -566,6 +566,11 @@ static inline md_molecule_t md_system_molecule(const md_system_t* sys, size_t mo
 // Makes every molecule whole across the cell of state, in place, along the tree of each (md_geom_unwrap)
 void md_system_unwrap(md_system_state_t* state, const md_system_t* sys);
 
+// Moves every molecule, whole, to where its center is in the cell of state, in place: what md_geom_pbc is to atoms. A
+// molecule reaches out of the cell rather than being split by it, and goes to the other side at once, when its center
+// does. Requires the molecules (md_molecule_infer). ex: the threads for it (NULL: this one)
+void md_system_pbc(md_system_state_t* state, const md_system_t* sys, const struct md_executor_t* ex);
+
 // The slot of the atom in the arrays of the molecules (md_molecule_data_t). Requires the molecules
 // (md_molecule_infer).
 static inline int32_t md_system_molecule_atom_slot(const md_system_t* sys, size_t atom_idx) {

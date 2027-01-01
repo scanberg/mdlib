@@ -82,7 +82,7 @@ static void atoms_set(test_t* t, float side, uint32_t seed) {
     md_ses_t ses;
     md_ses_extract(&ses, &desc, alloc());
     t->points.count = ATOMS;
-    md_gl_points_set_xyz(&t->points, t->xyz, ATOMS, NULL);
+    md_gl_points_set_xyz(&t->points, t->xyz, ATOMS, NULL, false);
     md_gl_points_set_radius(&t->points, t->radius, ATOMS);
     md_gl_buffer_set(&t->points.color, MD_GL_RGBA8, ATOMS, t->color);
     md_gl_ses_set(&t->atoms, &ses, ATOMS, alloc());

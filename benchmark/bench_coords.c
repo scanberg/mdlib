@@ -6,6 +6,7 @@
 #include "bench.h"
 
 #include <md_gro.h>
+#include <md_io.h>
 #include <md_pdb.h>
 #include <md_trr.h>
 #include <md_system.h>
@@ -184,7 +185,7 @@ static void run_trajectory(bench_t* b, md_allocator_i* arena) {
     md_system_state_t st = { .alloc = arena };
     const md_str_t run = MD_STR_LIT("run/t");
     if (!md_gro_system_init_from_file(&sys, &st, bench_data(b, "tryptophan-md.gro"), NULL) || !md_system_infer(&sys, &st, NULL) ||
-        !md_trr_system_publish_run(&sys, bench_data(b, "tryptophan-md.trr"), run, MD_RUN_FLAG_DISABLE_CACHE_WRITE)) {
+        !md_trr_system_publish_run(&sys, bench_data(b, "tryptophan-md.trr"), run, &(md_load_desc_t){ .flags = MD_LOAD_FLAG_DISABLE_CACHE_WRITE })) {
         bench_error(b, "tryptophan-md.gro and .trr could not be loaded");
         return;
     }
