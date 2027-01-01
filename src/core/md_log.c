@@ -98,7 +98,7 @@ static struct md_logger_i _default_logger = {
 
 static int num_loggers = 1;
 static md_logger_i* loggers[MAX_LOGGERS] = {&_default_logger};
-md_logger_i* default_logger = &_default_logger;
+md_logger_i* md_default_logger = &_default_logger;
 
 void md_log_register(const md_logger_i* logger) {
     if (num_loggers < MAX_LOGGERS) {

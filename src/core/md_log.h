@@ -32,7 +32,7 @@ int  md_logf(md_log_type_t log_type, const char* fmt, ...);
 
 // This is added from the beginning,
 // If you do not want to have this, you have to remove it explicitly
-extern struct md_logger_i* default_logger;
+extern struct md_logger_i* md_default_logger;
 
 #ifdef __cplusplus
 }
