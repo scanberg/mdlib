@@ -883,7 +883,6 @@ target_include_directories(mdlib
   PRIVATE
   ${GEN_DIR}
   gen/
-  ext/pffft/
   ext/hy36/
 )
 

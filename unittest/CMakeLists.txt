@@ -36,6 +36,7 @@ set (SRC_FILES
     test_psf.c
     test_intrinsics.c
     test_simd.c
+    test_fft.c
     test_simd_ops.c
     test_vec_math.c
     test_os.c

@@ -377,6 +377,23 @@ UTEST(simd, xyz_packed_256) {
     for (int i = 0; i < 25; ++i) EXPECT_EQ(back[i], xyz[i]);
 }
 
+UTEST(simd, transpose) {
+    float in[64], out[64];
+    for (int i = 0; i < 64; ++i) in[i] = (float)i;
+
+    md_128 v4[4];
+    for (int i = 0; i < 4; ++i) v4[i] = md_mm_loadu_ps(in + 4 * i);
+    md_mm_transpose_ps(v4);
+    for (int i = 0; i < 4; ++i) md_mm_storeu_ps(out + 4 * i, v4[i]);
+    for (int i = 0; i < 16; ++i) EXPECT_EQ(in[(i % 4) * 4 + i / 4], out[i]);
+
+    md_256 v8[8];
+    for (int i = 0; i < 8; ++i) v8[i] = md_mm256_loadu_ps(in + 8 * i);
+    md_mm256_transpose_ps(v8);
+    for (int i = 0; i < 8; ++i) md_mm256_storeu_ps(out + 8 * i, v8[i]);
+    for (int i = 0; i < 64; ++i) EXPECT_EQ(in[(i % 8) * 8 + i / 8], out[i]);
+}
+
 UTEST(simd, i32gather_xyz) {
     float xyz[30];
     for (int i = 0; i < 30; ++i) xyz[i] = (float)i;

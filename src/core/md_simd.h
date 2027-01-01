@@ -470,6 +470,11 @@ MD_SIMD_INLINE md_256d md_mm256_max_pd(md_256d a, md_256d b) { return MD_NEON_25
 #define md_mm256_shuffle_ps simde_mm256_shuffle_ps
 #define md_mm256_shuffle_pd simde_mm256_shuffle_pd
 
+#define md_mm_unpacklo_ps simde_mm_unpacklo_ps
+#define md_mm_unpackhi_ps simde_mm_unpackhi_ps
+#define md_mm256_unpacklo_ps simde_mm256_unpacklo_ps
+#define md_mm256_unpackhi_ps simde_mm256_unpackhi_ps
+
 #define md_mm_movehl_ps simde_mm_movehl_ps
 #define md_mm_movemask_ps simde_mm_movemask_ps
 #define md_mm_movemask_pd simde_mm_movemask_pd
@@ -893,6 +898,37 @@ MD_SIMD_INLINE void md_mm_unpack_xyzw_ps(md_128* out_x, md_128* out_y, md_128* o
     *out_y = simde_mm_shuffle_ps(t0, t2, SIMDE_MM_SHUFFLE(3, 2, 3, 2));  // yyyy yyyy
     *out_z = simde_mm_shuffle_ps(t1, t3, SIMDE_MM_SHUFFLE(1, 0, 1, 0));  // zzzz zzzz
     *out_w = simde_mm_shuffle_ps(t1, t3, SIMDE_MM_SHUFFLE(3, 2, 3, 2));  // wwww wwww
+}
+
+// Lane j of vector i goes to lane i of vector j
+MD_SIMD_INLINE void md_mm_transpose_ps(md_128 v[4]) {
+    const md_128 t0 = simde_mm_unpacklo_ps(v[0], v[1]);     // 00 10 01 11
+    const md_128 t1 = simde_mm_unpackhi_ps(v[0], v[1]);     // 02 12 03 13
+    const md_128 t2 = simde_mm_unpacklo_ps(v[2], v[3]);     // 20 30 21 31
+    const md_128 t3 = simde_mm_unpackhi_ps(v[2], v[3]);     // 22 32 23 33
+    v[0] = simde_mm_shuffle_ps(t0, t2, SIMDE_MM_SHUFFLE(1, 0, 1, 0));
+    v[1] = simde_mm_shuffle_ps(t0, t2, SIMDE_MM_SHUFFLE(3, 2, 3, 2));
+    v[2] = simde_mm_shuffle_ps(t1, t3, SIMDE_MM_SHUFFLE(1, 0, 1, 0));
+    v[3] = simde_mm_shuffle_ps(t1, t3, SIMDE_MM_SHUFFLE(3, 2, 3, 2));
+}
+
+MD_SIMD_INLINE void md_mm256_transpose_ps(md_256 v[8]) {
+    // Within the halves first, as above, then the halves among each other
+    md_256 s[8];
+    for (int i = 0; i < 8; i += 4) {
+        const md_256 t0 = simde_mm256_unpacklo_ps(v[i + 0], v[i + 1]);
+        const md_256 t1 = simde_mm256_unpackhi_ps(v[i + 0], v[i + 1]);
+        const md_256 t2 = simde_mm256_unpacklo_ps(v[i + 2], v[i + 3]);
+        const md_256 t3 = simde_mm256_unpackhi_ps(v[i + 2], v[i + 3]);
+        s[i + 0] = simde_mm256_shuffle_ps(t0, t2, SIMDE_MM_SHUFFLE(1, 0, 1, 0));
+        s[i + 1] = simde_mm256_shuffle_ps(t0, t2, SIMDE_MM_SHUFFLE(3, 2, 3, 2));
+        s[i + 2] = simde_mm256_shuffle_ps(t1, t3, SIMDE_MM_SHUFFLE(1, 0, 1, 0));
+        s[i + 3] = simde_mm256_shuffle_ps(t1, t3, SIMDE_MM_SHUFFLE(3, 2, 3, 2));
+    }
+    for (int i = 0; i < 4; ++i) {
+        v[i]     = simde_mm256_permute2f128_ps(s[i], s[i + 4], 0x20);
+        v[i + 4] = simde_mm256_permute2f128_ps(s[i], s[i + 4], 0x31);
+    }
 }
 
 MD_SIMD_INLINE void md_mm256_unpack_xyz_ps(md_256* out_x, md_256* out_y, md_256* out_z, const float* in_xyz, size_t stride_in_bytes) {
@@ -1470,6 +1506,10 @@ typedef md_256 md_xv;
 #define md_xv_reduce_max_ps         md_mm256_reduce_max_ps
 #define md_xv_exp_ps                md_mm256_exp_ps
 #define md_xv_minimage_ps           md_mm256_minimage_ps
+#define md_xv_shuffle_ps            md_mm256_shuffle_ps
+#define md_xv_unpacklo_ps           md_mm256_unpacklo_ps
+#define md_xv_unpackhi_ps           md_mm256_unpackhi_ps
+#define md_xv_transpose_ps          md_mm256_transpose_ps
 typedef md_256i md_xvi;
 #define md_xv_loadu_si              md_mm256_loadu_si256
 #define md_xv_i32gather_ps(base, idx)       md_mm256_i32gather_ps(base, idx, 4)
@@ -1522,6 +1562,10 @@ typedef md_128 md_xv;
 #define md_xv_reduce_max_ps         md_mm_reduce_max_ps
 #define md_xv_exp_ps                md_mm_exp_ps
 #define md_xv_minimage_ps           md_mm_minimage_ps
+#define md_xv_shuffle_ps            md_mm_shuffle_ps
+#define md_xv_unpacklo_ps           md_mm_unpacklo_ps
+#define md_xv_unpackhi_ps           md_mm_unpackhi_ps
+#define md_xv_transpose_ps          md_mm_transpose_ps
 typedef md_128i md_xvi;
 #define md_xv_loadu_si              md_mm_loadu_si128
 #define md_xv_i32gather_ps(base, idx)       md_mm_i32gather_ps(base, idx, 4)

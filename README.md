@@ -21,7 +21,7 @@ densities are evaluated on the GPU where there is one, and trajectories are stre
 | **Systems** | Atoms, residues, chains and assemblies, and what is inferred of them: bonds and their orders, rings, aromaticity, molecules, backbones, secondary structure, lipids, and the beads of Martini: `md_system.h`, `md_infer.h` |
 | **Analysis** | Contacts, hydrogen bonds, interactions, ring puckers, common substructures, superposition and RMSD, all with periodic cells, triclinic ones included: `src/analysis`, `core/md_geom.h` |
 | **Electronic structure** | Gaussian type orbitals and densities, on the CPU and the GPU: values, gradients, electrostatic potentials, ELF, isosurfaces as meshes, and the critical points of a density: `src/qm` |
-| **Drawing** | Ball and stick, licorice, space filling, ribbons, cartoons, surfaces, volumes, glyphs and labels, with ambient occlusion, shadows, transparency and optional ray tracing, in OpenGL 4.1: `src/gfx` |
+| **Drawing** | Ball and stick, licorice, space filling, ribbons, cartoons, surfaces, volumes, glyphs and labels, with ambient occlusion, shadows, transparency and optional ray tracing, in OpenGL 4.1, whose functions it loads itself (`md_gl_api.h`): `src/gfx` |
 | **Scripting** | A language for selections, properties, distributions and volumes over a trajectory: see [VIAL in ten minutes](docs/vial_guide.md) |
 | **GPU** | A thin layer over Vulkan and Metal for compute and drawing: `core/md_gpu.h` |
 
@@ -108,7 +108,6 @@ are beside it or in its sources.
 | | For | License |
 |---|---|---|
 | [hybrid-36](http://cci.lbl.gov/hybrid_36/) | Numbers of atoms past 99999 in pdb files | Unrestricted |
-| [PFFFT](https://github.com/marton78/pffft) | Fourier transforms | BSD-like |
 | [SIMDe](https://github.com/simd-everywhere/simde) | The vector instructions, on any processor | MIT |
 | [xxHash](https://github.com/Cyan4973/xxHash) | Hashing | BSD-2-Clause |
 | [DejaVu](https://dejavu-fonts.github.io) | The small font of labels | Bitstream Vera |
@@ -140,7 +139,7 @@ The sources are in a folder of `src` for each layer, which depends only on those
 
 | | |
 |---|---|
-| `core` | Memory, strings, files, parsing, math, coordinates and cells, the GPU |
+| `core` | Memory, strings, files, parsing, math, Fourier transforms, coordinates and cells, the GPU |
 | `system` | A system, and all that is inferred of it |
 | `analysis` | Contacts, hydrogen bonds, ring puckers, substructures |
 | `qm` | Orbitals, densities and the topology of fields |
