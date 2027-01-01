@@ -311,18 +311,18 @@ page gets what `md_gto_iso` makes of the basis and an orbital (`md_gto_iso_gpu_o
 **Densities of proteins, by tiles.** *Planned.* The eigenvectors take the cube of the number of functions: 0.7 s for 2000, 13 s for 5000 and 100 s for
 10 000, on eight threads. Above 2048 functions a page has only the surface of a density, and another isovalue asks Python for all of it again. mdlib can
 do without them: `md_gto_dmat_t` keeps the 16 x 16 tiles of the matrix whose functions meet, and `md_gto_iso_field_create_dmat` finds surfaces from
-those, in the same form (D) that the kernels of the page have. Measured for a matrix made up to be like that of a protein of 714 heavy atoms and 10 000
-functions (DEF2-SVP), on a GTX 1060:
-- 14 % of the tiles are kept, 31 MB as floats, and they are made from the matrix in 0.9 s.
-- A surface of them takes 0.8 s with cells of 0.2 bohr (1.6 million triangles, 38 MB) and 0.35 s with cells of 0.4 (0.4 million, 10 MB). Triangles are
-  curved where they are drawn, so that larger cells may do for a protein. That is to be looked at.
+those, in the same form (D) that the kernels of the page have. Measured for the SCF density of a protein of 1152 atoms and 9072 functions
+(`protein.h5`, DEF2-SV(P)) on a GTX 1060:
+- 19 % of the tiles are kept, 35 MB as floats, and they are made from the matrix in 1.1 s.
+- A surface of them takes 1 s with cells of 0.2 bohr (1.3 to 2 million triangles, 32 to 49 MB) and 0.3 to 0.5 s with cells of 0.4 (a quarter of that).
+  Triangles are curved where they are drawn, so that larger cells may do for a protein. That is to be looked at.
 - *Bits by block.* Tiles differ by orders of magnitude in how large their elements are. If each gets the bits that it needs for one error that is the same
-  for all, the tiles are 3.8 MB for steps of 2e-4, half of them gone, and the density is off by 0.2 % at most where surfaces are. It is 2.1 MB for 2e-3
-  and 1.7 %, and 6.1 MB for 2e-5 and 0.02 %. For a page that is a tenth of the mesh, and any isovalue.
+  for all, the tiles are 7.7 MB for steps of 2e-4, and the density is off by 0.2 % at most where surfaces from 0.05 to 0.0025 are. They are 4.3 MB for
+  2e-3 and 2 %, and 11 MB for 2e-5 and 0.02 %. For a page that is less than a fifth of the mesh, and any isovalue. Fewer bits would do
+  for tiles whose functions hardly overlap: the step could go by how much a tile can add to the density, and not be the same for all.
 
 So first the tiles in Python instead of eigenvectors, kept on the GPU while it runs, and then the tiles in the page, in blocks of varying bits that the
-browser unpacks for the kernels it has. The numbers are to be measured again with the matrix of a real calculation, and with diffuse functions, which meet
-more of each other.
+browser unpacks for the kernels it has. Diffuse functions, which meet more of each other, are to be measured too.
 
 **Where it works.** Only in secure pages: a file, `localhost` and https, also in the sandboxed frame of a notebook. Not in a notebook of another
 computer by http. There, and in a browser without WebGPU, a page shows the meshes that are stored in it, as now.
