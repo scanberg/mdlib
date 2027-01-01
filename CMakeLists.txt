@@ -852,18 +852,18 @@ source_group(TREE ${CMAKE_CURRENT_SOURCE_DIR}/src PREFIX src FILES ${SRC_FILES})
 
 add_library(mdlib ${SRC_FILES} ${EXT_FILES} ${GEN_FILES} ${SHADER_FILES} ${PROJ_FILES})
 
+foreach(_dir "" system analysis qm io gfx script)
+  target_include_directories(mdlib PUBLIC
+    $<BUILD_INTERFACE:${CMAKE_CURRENT_SOURCE_DIR}/src/${_dir}>
+    $<INSTALL_INTERFACE:${CMAKE_INSTALL_INCLUDEDIR}/mdlib/${_dir}>
+  )
+endforeach()
+
 target_include_directories(mdlib
   PUBLIC
-  src/
-  src/system/
-  src/analysis/
-  src/qm/
-  src/io/
-  src/gfx/
-  src/script/
-  ext/gl3w/
-  ext/simde/
-  ext/xxhash/
+  $<BUILD_INTERFACE:${CMAKE_CURRENT_SOURCE_DIR}/ext/gl3w>
+  $<BUILD_INTERFACE:${CMAKE_CURRENT_SOURCE_DIR}/ext/simde>
+  $<BUILD_INTERFACE:${CMAKE_CURRENT_SOURCE_DIR}/ext/xxhash>
 
   PRIVATE
   ${GEN_DIR}
@@ -1040,6 +1040,30 @@ endif()
 
 target_compile_features(mdlib PRIVATE c_std_11)
 target_link_libraries(mdlib PUBLIC ${MD_LIBS})
+
+# Installs mdlib as a package: find_package(mdlib CONFIG REQUIRED), then link to mdlib::mdlib.
+#
+# Only when mdlib is built on its own: embedded in a parent project, it would end up in what the parent installs.
+# And not with the Vulkan backend, as the headers and the loader it fetches are no part of the package.
+if (NOT MD_HAS_PARENT AND NOT TARGET vulkan_backend)
+  set(MD_INSTALL_CMAKEDIR ${CMAKE_INSTALL_LIBDIR}/cmake/mdlib)
+
+  install(TARGETS mdlib EXPORT mdlibTargets)
+  install(EXPORT mdlibTargets NAMESPACE mdlib:: DESTINATION ${MD_INSTALL_CMAKEDIR})
+
+  configure_file(cmake/mdlibConfig.cmake.in mdlibConfig.cmake @ONLY)
+  install(FILES ${CMAKE_CURRENT_BINARY_DIR}/mdlibConfig.cmake DESTINATION ${MD_INSTALL_CMAKEDIR})
+
+  # The headers in the folders they have in src/, and those of simde and xxhash, which some of them include
+  install(DIRECTORY src/ DESTINATION ${CMAKE_INSTALL_INCLUDEDIR}/mdlib
+    FILES_MATCHING PATTERN "*.h" PATTERN "md_lru_cache.inl"
+    PATTERN "*_internal.h" EXCLUDE
+    PATTERN "shaders" EXCLUDE
+    PATTERN "vial" EXCLUDE
+  )
+  install(DIRECTORY ext/simde/simde DESTINATION ${CMAKE_INSTALL_INCLUDEDIR}/mdlib FILES_MATCHING PATTERN "*.h")
+  install(FILES ext/xxhash/xxhash.h DESTINATION ${CMAKE_INSTALL_INCLUDEDIR}/mdlib)
+endif()
 
 get_directory_property(has_parent PARENT_DIRECTORY)
 if (has_parent)
