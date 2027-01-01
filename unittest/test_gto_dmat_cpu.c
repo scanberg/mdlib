@@ -9,6 +9,7 @@
 //                                      thread's
 //   gto_dmat_cpu.rows_of_a_matrix      the tiles of a matrix over the spherical AOs, not symmetric and in another order,
 //                                      all at once and in blocks of rows, against the whole one over the Cartesian AOs
+//   gto_dmat_cpu.words_and_back        tiles as words, and back for the same atoms, and for no others
 //   gto_dmat_cpu.evaluate_matches_matrix  mol: rho, its gradient and tau at points from the tiles against the whole
 //                                      matrix with every AO (qm_test_ao_at), and ELF / LOL against md_qm_elf_evaluate
 //                                      (at a negligible cutoff within its rounding; at 1e-7 within what the cutoff
@@ -252,6 +253,90 @@ UTEST(gto_dmat_cpu, rows_of_a_matrix) {
         free(M); free(P); free(C); free(perm);
         dc_free(&s);
     }
+}
+
+UTEST(gto_dmat_cpu, words_and_back) {
+    md_allocator_i* alloc = md_get_heap_allocator();
+    dc_src_t s, other;
+    ASSERT_TRUE(dc_load(&s, "mol.h5"));
+    ASSERT_TRUE(dc_load(&other, "amide.h5"));
+    const double step = ldexp(1.0, -20);
+    md_gto_dmat_t a, b;
+    // Not all tiles, and with a margin at which one more is just kept, or not
+    double lo = 0.25, hi = 1.25;
+    ASSERT_TRUE(dc_init(&a, &s, 1.0e-2, lo));
+    const uint64_t fewest = a.num_tiles;
+    md_gto_dmat_free(&a);
+    for (int i = 0; i < 16; ++i) {
+        ASSERT_TRUE(dc_init(&a, &s, 1.0e-2, 0.5 * (lo + hi)));
+        if (a.num_tiles > fewest) hi = 0.5 * (lo + hi); else lo = 0.5 * (lo + hi);
+        md_gto_dmat_free(&a);
+    }
+    ASSERT_TRUE(dc_init(&a, &s, 1.0e-2, lo));
+    EXPECT_EQ(md_gto_dmat_pack_size(&a, step), 0u);                 // none yet
+    ASSERT_TRUE(md_gto_dmat_build(&a, s.rows, s.num_ao, 1, s.w, s.num_mo, NULL));
+    ASSERT_LT(a.num_tiles, (uint64_t)a.nt * (a.nt + 1) / 2);
+    const size_t size = md_gto_dmat_pack_size(&a, step);
+    ASSERT_GT(size, 0u);
+    EXPECT_LT(size * 4, 256 * a.num_tiles * 3);                     // less than three bytes an entry
+    uint32_t* w = (uint32_t*)malloc(sizeof(uint32_t) * (size + 1));
+    w[size] = 0xCAFEF00Du;
+    md_gto_dmat_pack(w, &a, step);
+    EXPECT_EQ(w[size], 0xCAFEF00Du);
+
+    ASSERT_TRUE(md_gto_dmat_unpack(&b, &s.basis, s.xyz, 0, w, size, alloc));
+    EXPECT_TRUE(md_gto_dmat_same_pattern(&a, &b));
+    EXPECT_EQ(a.cutoff, b.cutoff);
+    EXPECT_EQ(a.margin, b.margin);
+    double worst = 0.0;
+    for (size_t i = 0; i < 256 * a.num_tiles; ++i) worst = fmax(worst, fabs(a.tiles[i] - b.tiles[i]));
+    EXPECT_LE(worst, 0.5 * step);
+    EXPECT_GT(worst, 0.4 * step);
+    md_gto_dmat_free(&b);
+
+    // where they are to within how they were written somewhere, and some pairs of them no longer meet, or do now
+    float* xyz = (float*)malloc(sizeof(float) * 3 * s.num_atoms);
+    uint64_t changed = 0;
+    for (int k = 0; k < 40; ++k) {
+        for (size_t i = 0; i < 3 * s.num_atoms; ++i) xyz[i] = s.xyz[i] + 5.0e-4f * sinf((float)(7 * i + 31 * k));
+        ASSERT_TRUE(md_gto_dmat_unpack(&b, &s.basis, xyz, 0, w, size, alloc));
+        for (uint32_t i = 0; i < b.nt; ++i) for (uint64_t e = b.row_ptr[i]; e < b.row_ptr[i + 1]; ++e) {
+            const int64_t was = md_gto_dmat_find(&a, i, b.cols[e]);
+            double off = 0.0;
+            for (int q = 0; q < 256; ++q) off = fmax(off, fabs(b.tiles[256 * e + q] - (was < 0 ? 0.0 : a.tiles[256 * was + q])));
+            ASSERT_LE(off, 0.5 * step);
+            changed += was < 0;
+        }
+        changed += !md_gto_dmat_same_pattern(&a, &b);
+        md_gto_dmat_free(&b);
+    }
+    EXPECT_GT(changed, 0u);
+
+    // nothing else is taken for them
+    memcpy(xyz, s.xyz, sizeof(float) * 3 * s.num_atoms);
+    xyz[5] += 2.0e-3f;
+    EXPECT_FALSE(md_gto_dmat_unpack(&b, &s.basis, xyz, 0, w, size, alloc));
+    EXPECT_TRUE(b.tiles == NULL && b.perm == NULL);
+    EXPECT_FALSE(md_gto_dmat_unpack(&b, &other.basis, other.xyz, 0, w, size, alloc));
+    EXPECT_FALSE(md_gto_dmat_unpack(&b, &s.basis, s.xyz, 0, w, size - 1, alloc));
+    EXPECT_FALSE(md_gto_dmat_unpack(&b, &s.basis, s.xyz, 0, w, 5, alloc));
+    EXPECT_FALSE(md_gto_dmat_unpack(&b, &s.basis, s.xyz, 0, NULL, 0, alloc));
+    const size_t cols = size - md_pack_size(a.tiles, 256 * a.num_tiles, 256, step) - a.num_tiles;
+    for (size_t at = 0; at < cols + 1; at += at < 12 ? 1 : cols - 12) {          // any of the head but the cutoff, the margin and the step's last digits, and a column
+        if (at >= 6 && at < 11) continue;
+        const uint32_t was = w[at];
+        w[at] = 0xFFFFFFF0u;
+        EXPECT_FALSE(md_gto_dmat_unpack(&b, &s.basis, s.xyz, 0, w, size, alloc));
+        w[at] = was;
+    }
+    EXPECT_TRUE(md_gto_dmat_unpack(&b, &s.basis, s.xyz, 0, w, size, alloc));
+    md_gto_dmat_free(&b);
+    printf("  %zu tiles, %.1f kB and %.1f as floats\n", (size_t)a.num_tiles, size * 4e-3, 256 * a.num_tiles * 4e-3);
+    md_gto_dmat_free(&a);
+    free(xyz);
+    free(w);
+    dc_free(&s);
+    dc_free(&other);
 }
 
 UTEST(gto_dmat_cpu, executor_bitwise) {

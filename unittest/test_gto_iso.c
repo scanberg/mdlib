@@ -1418,80 +1418,99 @@ UTEST(gto_iso_api, display_meshes_are_closed_and_on_the_surface) {
 }
 
 #if MD_ENABLE_GPU
-// One orbital as the kernels of a page read it, evaluated here as they do: the field, wherever a surface may be
+typedef struct { float c[4]; uint32_t info[4], info2[4]; } iso_page_shell_t;       // IsoShell
+
+// The AOs at a point as the kernels of a page have them, without those of shells that do not reach it
+static void iso_page_aos(double* phi, const md_gto_iso_gpu_basis_t* b, const float p[3]) {
+    const iso_page_shell_t* sh = b->shells;
+    const float (*prims)[2] = b->prims;
+    memset(phi, 0, sizeof(double) * b->num_ao);
+    for (uint32_t k = 0; k < b->num_shells; ++k) {
+        const double d[3] = { (double)p[0] - sh[k].c[0], (double)p[1] - sh[k].c[1], (double)p[2] - sh[k].c[2] };
+        const double r2 = d[0] * d[0] + d[1] * d[1] + d[2] * d[2];
+        if (r2 > sh[k].c[3]) continue;
+        double R = 0.0;
+        for (uint32_t q = 0; q < sh[k].info[2]; ++q) R += prims[sh[k].info[3] + q][1] * exp(-prims[sh[k].info[3] + q][0] * r2);
+        for (uint32_t n = 0, ao = sh[k].info2[0]; n < sh[k].info[1]; ++n, ++ao) {
+            const uint32_t e = b->ao_ijk[ao];
+            phi[ao] = R * b->ao_nrm[ao] * pow(d[0], e & 15u) * pow(d[1], e >> 4 & 15u) * pow(d[2], e >> 8 & 15u);
+        }
+    }
+}
+
+// What a page is given of a basis (md_gto_iso_gpu_basis_create) is enough for an orbital of it: each shell where its atom is, and its ball in the box
+// of its 64. And the surfaces are in the lattice that it is given for them
 UTEST(gto_iso_api, orbital_for_kernels_elsewhere) {
-    typedef struct { float c[4]; uint32_t info[4], info2[4]; } shell_t;             // IsoShell
-    typedef struct { float k[4]; uint32_t info, rest; float pr[2]; } orb_t;         // IsoOrbShell
-    enum { N = 4000 };
+    enum { N = 2000 };
     static const int pick[3] = {1, 2, 5};
     const double least = 0.005, h = 0.2;
+    md_allocator_i* alloc = md_get_heap_allocator();
     float*  p   = malloc(sizeof(float) * 3 * N);
     double* ref = malloc(sizeof(double) * N);
     for (int ci = 0; ci < 3; ++ci) {
         iso_api_case_t c;
         ASSERT_TRUE(iso_api_load(&c, &iso_cases[pick[ci]]));
-        md_gto_iso_gpu_orbital_t o;
-        ASSERT_TRUE(md_gto_iso_gpu_orbital_create(&o, &c.basis, c.xyz, 0, c.field, least, h, md_get_heap_allocator()));
-        const shell_t* sh  = o.shells;
-        const orb_t*   orb = o.orb;
-        const float (*box)[4] = o.shell_box, (*prims)[2] = o.prims, (*rest)[4] = o.orb_c;
-        EXPECT_GT(o.num_shells, 0u);
-        EXPECT_LE(o.num_shells, c.basis.num_shells);
-        EXPECT_EQ(o.cell_size, (float)h);
-        EXPECT_EQ(o.num_boxes, (o.num_shells + 63) / 64);
-        EXPECT_GE(o.fn_tail, 0.0f);
-
-        // each shell known by its AO in the basis, and where its atom is; its ball in the box of its 64
-        for (uint32_t s = 0; s < o.num_shells; ++s) {
-            uint32_t ao = 0, k = 0;
-            for (; k < c.basis.num_shells && ao != o.shell_ao[s]; ++k) ao += (uint32_t)((c.basis.shells[k].l + 1) * (c.basis.shells[k].l + 2) / 2);
+        const uint32_t num_ao = (uint32_t)md_gto_basis_num_ao(&c.basis);
+        md_gto_iso_gpu_basis_t b;
+        ASSERT_TRUE(md_gto_iso_gpu_basis_create(&b, &c.basis, c.xyz, 0, alloc));
+        const iso_page_shell_t* sh = b.shells;
+        const float (*box)[4] = b.shell_box;
+        EXPECT_EQ(b.num_shells, c.basis.num_shells);
+        EXPECT_EQ(b.num_ao, num_ao);
+        EXPECT_EQ(b.num_boxes, (b.num_shells + 63) / 64);
+        EXPECT_EQ(b.cutoff, 1.0e-6f);
+        uint32_t* first = malloc(sizeof(uint32_t) * num_ao);           // of each AO: the shell that begins with it
+        memset(first, 0xFF, sizeof(uint32_t) * num_ao);
+        for (uint32_t k = 0, ao = 0; k < c.basis.num_shells; ao += md_gto_num_cart_ao(c.basis.shells[k].l), ++k) first[ao] = k;
+        for (uint32_t i = 0; i < b.num_shells; ++i) {
+            ASSERT_LE(sh[i].info2[0] + sh[i].info[1], num_ao);
+            const uint32_t k = first[sh[i].info2[0]];
             ASSERT_LT(k, c.basis.num_shells);
-            EXPECT_EQ(c.basis.shells[k].l, sh[s].info[0]);
-            const float r = sqrtf(MD_MAX(sh[s].c[3], 0.0f));
+            first[sh[i].info2[0]] = UINT32_MAX;                         // each once
+            EXPECT_EQ(c.basis.shells[k].l, sh[i].info[0]);
+            EXPECT_EQ(md_gto_num_cart_ao(sh[i].info[0]), sh[i].info[1]);
+            ASSERT_LE(sh[i].info[3] + sh[i].info[2], b.num_prims);
+            ASSERT_LE(sh[i].info2[1] + sh[i].info2[2], b.num_crit);
+            const float r = sqrtf(sh[i].c[3]);
             for (int a = 0; a < 3; ++a) {
-                EXPECT_EQ(c.xyz[3 * c.basis.shells[k].atom_idx + a], sh[s].c[a]);
-                if (sh[s].c[3] < 0.0f) continue;
-                EXPECT_LE(box[s / 64 * 2][a], sh[s].c[a] - r + 1.0e-4f);
-                EXPECT_GE(box[s / 64 * 2 + 1][a], sh[s].c[a] + r - 1.0e-4f);
+                EXPECT_EQ(c.xyz[3 * c.basis.shells[k].atom_idx + a], sh[i].c[a]);
+                EXPECT_LE(box[i / 64 * 2][a], sh[i].c[a] - r + 1.0e-4f);
+                EXPECT_GE(box[i / 64 * 2 + 1][a], sh[i].c[a] + r - 1.0e-4f);
             }
         }
+        free(first);
 
+        md_gto_iso_gpu_lattice_t o, more;
+        ASSERT_TRUE(md_gto_iso_gpu_lattice_of(&o, c.field, least, h));
+        ASSERT_TRUE(md_gto_iso_gpu_lattice_of(&more, c.field, 10.0 * least, h));
+        EXPECT_EQ(o.cell_size, (float)h);
+        EXPECT_LE(more.brick_level, o.brick_level);
         const double edge = 4.0 * h * (double)(1u << o.brick_level);
+        double* phi = malloc(sizeof(double) * num_ao);
         srand(1);
         for (int i = 0; i < 3 * N; ++i) p[i] = o.origin[i % 3] + (float)(edge * rand() / RAND_MAX);
         md_gto_iso_field_evaluate(c.field, p, N, 0, ref, NULL);
-        double worst = 0.0, most = 0.0;
+        double worst = 0.0, most = 0.0, face = 0.0;
         for (int i = 0; i < N; ++i) {
+            iso_page_aos(phi, &b, p + 3 * i);
             double f = 0.0;
-            for (uint32_t s = 0; s < o.num_shells; ++s) {
-                const double d[3] = { (double)p[3 * i] - sh[s].c[0], (double)p[3 * i + 1] - sh[s].c[1], (double)p[3 * i + 2] - sh[s].c[2] };
-                const double r2 = d[0] * d[0] + d[1] * d[1] + d[2] * d[2];
-                if (r2 > sh[s].c[3]) continue;
-                const int l = (int)(orb[s].info & 15u), nprim = (int)(orb[s].info >> 4 & 255u);
-                double P = l == 0 ? orb[s].k[0] : 0.0, R = 0.0;
-                if (l == 1) for (int a = 0; a < 3; ++a) P += orb[s].k[1 + a] * d[a];
-                int n = 0;
-                if (l > 1) for (int x = l; x >= 0; --x) for (int y = l - x; y >= 0; --y, ++n) {
-                    P += (n < 4 ? orb[s].k[n] : rest[orb[s].rest + n / 4 - 1][n % 4]) * pow(d[0], x) * pow(d[1], y) * pow(d[2], l - x - y);
-                }
-                for (int q = 0; q < nprim; ++q) {
-                    const float* pr = q ? prims[(orb[s].info >> 12) + q] : orb[s].pr;
-                    ASSERT_TRUE(q == 0 || (orb[s].info >> 12) + q < o.num_prims);
-                    R += pr[1] * exp(-pr[0] * r2);
-                }
-                f += P * R;
-            }
+            for (uint32_t u = 0; u < num_ao; ++u) f += c.coeff[u] * phi[u];
             worst = MD_MAX(worst, fabs(f - ref[i]));
             most  = MD_MAX(most, fabs(ref[i]));
         }
-        printf("  %-13s %u of %u shells, %u + %u coefficients and primitives in fours and twos, level %u: %.1e off at most, of up to %.3f\n", iso_cases[pick[ci]].name,
-            o.num_shells, c.basis.num_shells, o.num_orb_c, o.num_prims, o.brick_level, worst, most);
+        for (int i = 0; i < 3 * N; ++i) p[i] = o.origin[i % 3] + (float)(i % 3 == (i / 3) % 3 ? (i / 9 & 1) * edge : edge * rand() / RAND_MAX);
+        md_gto_iso_field_evaluate(c.field, p, N, 0, ref, NULL);
+        for (int i = 0; i < N; ++i) face = MD_MAX(face, fabs(ref[i]));
+        printf("  %-13s %u shells, level %u: %.1e off at most, of up to %.3f; %.1e at the faces of the box\n", iso_cases[pick[ci]].name, b.num_shells, o.brick_level, worst, most, face);
         EXPECT_GT(most, least);
         EXPECT_LT(worst, 1.0e-5);
-        md_gto_iso_gpu_orbital_free(&o);
-        EXPECT_TRUE(o.shells == NULL && o.num_shells == 0);
-        EXPECT_FALSE(md_gto_iso_gpu_orbital_create(&o, &c.basis, c.xyz, 0, c.field, 0.0, h, md_get_heap_allocator()));
-        EXPECT_FALSE(md_gto_iso_gpu_orbital_create(&o, &c.basis, c.xyz, 0, c.field, least, 1.0e-4, md_get_heap_allocator()));     // too many cells
+        EXPECT_LT(face, least);
+        free(phi);
+        md_gto_iso_gpu_basis_free(&b);
+        EXPECT_TRUE(b.shells == NULL && b.num_shells == 0);
+        EXPECT_FALSE(md_gto_iso_gpu_basis_create(&b, &c.basis, NULL, 0, alloc));
+        EXPECT_FALSE(md_gto_iso_gpu_lattice_of(&o, c.field, 0.0, h));
+        EXPECT_FALSE(md_gto_iso_gpu_lattice_of(&o, c.field, least, 1.0e-4));      // too many cells
         iso_api_free(&c);
     }
     free(p);
@@ -1677,19 +1696,19 @@ static bool iso_dens_tiles(md_gto_dmat_t* out, const iso_dens_src_t* s, const is
     return ok;
 }
 
-// What a page is given to find a density's surfaces with (md_gto_iso_gpu_density_create) is the density: evaluated from that and its tiles alone,
-// without what the kernels leave out beyond a shell's radius. And the surfaces are in its root box
+// And for a density, with its tiles in float
 UTEST(gto_iso_api, density_for_kernels_elsewhere) {
-    typedef struct { float c[4]; uint32_t info[4], info2[4]; } shell_t;             // IsoShell
     enum { N = 1500 };
     const double least = 0.0004, h = 0.2;
     md_allocator_i* alloc = md_get_heap_allocator();
     iso_dens_src_t s;
     ASSERT_TRUE(iso_dens_src_load(&s, "amide.h5"));
+    md_gto_iso_gpu_basis_t b;
+    ASSERT_TRUE(md_gto_iso_gpu_basis_create(&b, &s.basis, s.xyz, 0, alloc));
+    ASSERT_EQ(b.num_ao, (uint32_t)s.num_ao);
     float*  p   = malloc(sizeof(float) * 3 * N);
     double* ref = malloc(sizeof(double) * N);
     double* phi = malloc(sizeof(double) * s.num_ao);
-    md_gto_iso_gpu_density_t first = {0};
     for (int kind = 0; kind < ISO_D_COUNT; ++kind) {
         iso_dens_prod_t pr;
         iso_dens_products(&pr, &s, kind);
@@ -1698,54 +1717,17 @@ UTEST(gto_iso_api, density_for_kernels_elsewhere) {
         md_gto_iso_field_t* field = md_gto_iso_field_create_dmat(&s.basis, s.xyz, 0, &dm, false, alloc);
         md_gto_iso_field_t* products = iso_dens_field(&s, &pr);
         ASSERT_TRUE(field != NULL && products != NULL);
-        md_gto_iso_gpu_density_t o;
-        ASSERT_TRUE(md_gto_iso_gpu_density_create(&o, &s.basis, s.xyz, 0, field, least, h, alloc));
-        const shell_t* sh = o.shells;
-        const float (*box)[4] = o.shell_box, (*prims)[2] = o.prims;
-        EXPECT_EQ(o.num_shells, s.basis.num_shells);
-        EXPECT_EQ(o.num_ao, (uint32_t)s.num_ao);
-        EXPECT_EQ(o.num_boxes, (o.num_shells + 63) / 64);
-        EXPECT_EQ(o.cutoff, 1.0e-6f);
-        for (uint32_t i = 0; i < o.num_shells; ++i) {
-            ASSERT_LE(sh[i].info2[0] + sh[i].info[1], o.num_ao);
-            ASSERT_LE(sh[i].info[3] + sh[i].info[2], o.num_prims);
-            ASSERT_LE(sh[i].info2[1] + sh[i].info2[2], o.num_crit);
-            const float r = sqrtf(sh[i].c[3]);
-            for (int a = 0; a < 3; ++a) {
-                EXPECT_LE(box[i / 64 * 2][a], sh[i].c[a] - r + 1.0e-4f);
-                EXPECT_GE(box[i / 64 * 2 + 1][a], sh[i].c[a] + r - 1.0e-4f);
-            }
-        }
-        // the same for all but what is of the density
-        if (kind == 0) {
-            ASSERT_TRUE(md_gto_iso_gpu_density_create(&first, &s.basis, s.xyz, 0, field, 10.0 * least, h, alloc));
-            EXPECT_LE(first.brick_level, o.brick_level);
-        }
-        EXPECT_EQ(0, memcmp(first.shells, o.shells, sizeof(shell_t) * o.num_shells));
-        EXPECT_EQ(0, memcmp(first.shell_box, o.shell_box, 32 * (size_t)o.num_boxes));
-        EXPECT_EQ(0, memcmp(first.crit, o.crit, 16 * (size_t)o.num_crit));
-        EXPECT_EQ(0, memcmp(first.ao_ijk, o.ao_ijk, sizeof(uint32_t) * o.num_ao));
-
+        md_gto_iso_gpu_lattice_t o;
+        ASSERT_TRUE(md_gto_iso_gpu_lattice_of(&o, field, least, h));
         const double edge = 4.0 * h * (double)(1u << o.brick_level);
         srand(1);
         for (int i = 0; i < 3 * N; ++i) p[i] = o.origin[i % 3] + (float)(edge * rand() / RAND_MAX);
         md_gto_iso_field_evaluate(products, p, N, 0, ref, NULL);
         double worst = 0.0, most = 0.0, face = 0.0;
         for (int i = 0; i < N; ++i) {
-            memset(phi, 0, sizeof(double) * s.num_ao);
-            for (uint32_t k = 0; k < o.num_shells; ++k) {
-                const double d[3] = { (double)p[3 * i] - sh[k].c[0], (double)p[3 * i + 1] - sh[k].c[1], (double)p[3 * i + 2] - sh[k].c[2] };
-                const double r2 = d[0] * d[0] + d[1] * d[1] + d[2] * d[2];
-                if (r2 > sh[k].c[3]) continue;
-                double R = 0.0;
-                for (uint32_t q = 0; q < sh[k].info[2]; ++q) R += prims[sh[k].info[3] + q][1] * exp(-prims[sh[k].info[3] + q][0] * r2);
-                for (uint32_t n = 0, ao = sh[k].info2[0]; n < sh[k].info[1]; ++n, ++ao) {
-                    const uint32_t e = o.ao_ijk[ao];
-                    phi[ao] = R * o.ao_nrm[ao] * pow(d[0], e & 15u) * pow(d[1], e >> 4 & 15u) * pow(d[2], e >> 8 & 15u);
-                }
-            }
+            iso_page_aos(phi, &b, p + 3 * i);
             double f = 0.0;
-            for (uint32_t u = 0; u < o.num_ao; ++u) for (uint32_t v = 0; v < o.num_ao && phi[u] != 0.0; ++v) if (phi[v] != 0.0) f += phi[u] * phi[v] * (float)md_gto_dmat_at(&dm, u, v);
+            for (uint32_t u = 0; u < b.num_ao; ++u) for (uint32_t v = 0; v < b.num_ao && phi[u] != 0.0; ++v) if (phi[v] != 0.0) f += phi[u] * phi[v] * (float)md_gto_dmat_at(&dm, u, v);
             worst = MD_MAX(worst, fabs(f - ref[i]));
             most  = MD_MAX(most, fabs(ref[i]));
         }
@@ -1756,29 +1738,12 @@ UTEST(gto_iso_api, density_for_kernels_elsewhere) {
         EXPECT_GT(most, least);
         EXPECT_LT(worst, 1.0e-5);
         EXPECT_LT(face, least);
-        md_gto_iso_gpu_density_free(&o);
-        EXPECT_TRUE(o.shells == NULL && o.num_shells == 0);
-        EXPECT_FALSE(md_gto_iso_gpu_density_create(&o, &s.basis, s.xyz, 0, field, 0.0, h, alloc));
-        EXPECT_FALSE(md_gto_iso_gpu_density_create(&o, &s.basis, s.xyz, 0, field, least, 1.0e-4, alloc));      // too many cells
-        md_gto_iso_gpu_orbital_t orbital;
-        EXPECT_FALSE(md_gto_iso_gpu_orbital_create(&orbital, &s.basis, s.xyz, 0, field, least, h, alloc));      // each only its own
-        EXPECT_FALSE(md_gto_iso_gpu_density_create(&o, &s.basis, s.xyz, 0, products, least, h, alloc));
         md_gto_iso_field_destroy(field);
         md_gto_iso_field_destroy(products);
         md_gto_dmat_free(&dm);
-        if (kind == 0) {        // tiles that leave out what the kernels read
-            ASSERT_TRUE(iso_dens_tiles(&dm, &s, &pr, 1.0e-5));
-            field = md_gto_iso_field_create_dmat(&s.basis, s.xyz, 0, &dm, false, alloc);
-            EXPECT_FALSE(md_gto_iso_gpu_density_create(&o, &s.basis, s.xyz, 0, field, least, h, alloc));
-            md_gto_iso_field_destroy(field);
-            md_gto_dmat_free(&dm);
-        }
         iso_dens_prod_free(&pr);
     }
-    md_gto_iso_field_t* orbital = md_gto_iso_field_create(&s.basis, s.xyz, 0, s.C, alloc);
-    EXPECT_FALSE(md_gto_iso_gpu_density_create(&first, &s.basis, s.xyz, 0, orbital, least, h, alloc));
-    md_gto_iso_field_destroy(orbital);
-    md_gto_iso_gpu_density_free(&first);
+    md_gto_iso_gpu_basis_free(&b);
     free(p); free(ref); free(phi);
     iso_dens_src_free(&s);
 }

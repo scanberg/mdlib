@@ -304,31 +304,39 @@ stores. What differs is behind words of `md_gpu.slang`, which has them in its se
 
 **What it takes in the page.** For one orbital the part of the host is small: three times it reads a few numbers back, which say how large the next
 buffers are. It is a file of JavaScript in pymdlib (`isosurface.js`), so neither a WebGPU backend of md_gpu nor mdlib as WebAssembly is needed for it. The
-page gets what `md_gto_iso` makes of the basis and an orbital (`md_gto_iso_gpu_orbital_create`), 2 to 7 kB for each of all orbitals, instead of a mesh of
-0.1 to 0.8 MB. Its player gets a mesh as before. Of a density it gets the tiles of its matrix (`md_gto_dmat_t`), and of the basis what
-`md_gto_iso_gpu_density_create` makes, which is the same for all densities of a molecule.
+page gets what `md_gto_iso` makes of the basis once (`md_gto_iso_gpu_basis_create`), of an orbital its coefficients, 0.2 to 1 kB for molecules of 105 to 552
+functions, instead of a mesh of 0.1 to 0.8 MB, and of a density the tiles of its matrix (`md_gto_dmat_t`). Its player gets a mesh as before.
 
-**Densities of proteins, by tiles.** *Done, as floats.* The eigenvectors that a density was made into take the cube of the number of functions: 0.7 s
+**Densities of proteins, by tiles.** *Done.* The eigenvectors that a density was made into take the cube of the number of functions: 0.7 s
 for 2000, 13 s for 5000 and 100 s for 10 000, on eight threads. mdlib does without them: `md_gto_dmat_t` keeps the 16 x 16 tiles of the matrix whose
 functions meet, `md_gto_dmat_add_sph_rows` makes them from the matrix a block of rows at a time, and `md_gto_iso_field_create_dmat` finds surfaces from
 those, on the GPU, in the page, and on the CPU where there is no other way. For the SCF density of a protein of 1152 atoms and 9072 functions
 (`protein.h5`, DEF2-SV(P)) on a GTX 1060:
-- 19 % of the tiles are kept, 35 MB as floats, and the page with them and the mesh is made in 2.9 s, where it took 107 without them.
+- 19 % of the tiles are kept, 35 MB as floats and 15 MB by blocks, and the page with them and the mesh is made in 2.8 s, where it took 107 without them.
 - The browser finds the surface at 0.01, 2.04 million triangles, in 3.8 s the first time, in which it compiles the kernels, and then any other in 1.3 to
   1.9 s. At its vertices the density is right by its definition, to within 0.002 bohr.
 - What the matrix has is summed without functions below 1e-6. That moved no surface of 5-helicene by more than 1e-4 bohr, a two thousandth of a cell.
 - Densities of few functions got larger, and slower without a GPU. What an excitation moves is two functions, some kilobytes of a page, and its tiles are
-  those of any density of the molecule: 29 kB for 105 functions, 123 for 229 and 749 for 552, where its mesh is 501, 699 and 829. On the CPU that one
+  those of any density of the molecule: 15 kB for 105 functions, 57 for 229 and 385 for 552, where its mesh is 501, 699 and 829. On the CPU that one
   takes 2.9 s and took 0.8 before. With a GPU both take 0.1 s.
 
-*Next: bits by block.* Tiles differ by orders of magnitude in how large their elements are. If each gets the bits that it needs for one error that is the
-same for all, those of the protein are 7.7 MB for steps of 2e-4, and the density is off by 0.2 % at most where surfaces from 0.05 to 0.0025 are. They are
-4.3 MB for 2e-3 and 2 %, and 11 MB for 2e-5 and 0.02 %. What an excitation moves in 5-helicene is then 228 kB for 2e-4,
-and not 749. Fewer bits would do for tiles whose functions hardly overlap: the step could go by how much a tile can add to the density, and not be the
-same for all.
+**Bits by block.** *Done* (`md_pack.h`). Tiles differ by orders of magnitude in how large their elements are. All are whole numbers of one step, and each has the
+bits that its largest needs. How large that step may be is said by how far a surface moves, and not by how far the density is off: with steps
+of an eighth of the least isovalue that a page can show, which would have been about 8 MB for the protein, surfaces there were up to 0.025 bohr from where
+they belong. So it is a 256th of it, with which they are as good as from floats:
 
-The coefficients of orbitals can be stored in the same way, but in blocks along one orbital, as each is used by itself. Of the protein, an orbital has 36 kB
-as floats, and for six from the lowest to above the gap on average:
+| | SCF density | as floats | HOMO | as floats |
+|---|---|---|---|---|
+| amide, 105 functions | 17 kB | 29 | 0.2 kB | 0.4 |
+| mol, 229 | 69 kB | 123 | 0.4 kB | 0.9 |
+| 5-helicene, 552 | 450 kB | 749 | 1.1 kB | 2.2 |
+| protein, 9072 | 15 MB | 35 | 3.0 kB | 36 |
+
+Fewer bits for tiles whose functions hardly overlap, with a step that goes by how much a tile can add to the density, brought nothing at the same error.
+A step four times as small is 12 % more.
+
+The coefficients of orbitals are in blocks along one orbital, as each is used by itself, and of 16. Of the protein, for six orbitals from the lowest to above
+the gap on average, where one is 36 kB as floats:
 
 | Step | Largest error where the orbital is near 0.05 | Blocks of 8 | 16 | 32 | 64 |
 |---|---|---|---|---|---|
@@ -339,9 +347,12 @@ as floats, and for six from the lowest to above the gap on average:
 That is in VeloxChem's order of the functions, which has those of a kind together. Atom by atom, or with the atoms along a curve through space, as tiles
 have them, blocks of 16 take 6 to 13 % more: large and small coefficients are then neighbours. So orbitals stay as they come.
 
-*Then: tiles from the file.* When a file is read the first time its matrix could go into tiles at once, a block of rows at a time and never in memory as a
-whole, and the tiles be stored beside the file, or in it where it can be written to. Every later reading is then of 35 MB, or a quarter of that, and not
-of 660 for each spin.
+**Tiles from the file.** *Done* (`md_gto_dmat_pack`, `md_gto_dmat_unpack`). When pymdlib reads a matrix of a file the first time it goes into tiles at once, a
+block of rows at a time and never in memory as a whole, and they are stored in the file where it can be written to, and beside it where not. For the
+protein that is 20 MB, in steps of 2^-24, in place of 660 for each spin. The first reading takes 2.5 s with the file in the system's memory, and each later one 0.07. What is
+stored says for which basis and atoms it is, and is checked when it is read, as what is in a file may be anything.
+
+Not done: VIAMD makes its tiles from the orbitals, in a second for the protein, and could read these where a file has them.
 
 Also open: the tiles kept on the GPU between two questions of a page to Python, larger cells for proteins (0.4 bohr is a quarter of the triangles, which are
 curved where they are drawn), and diffuse functions, which meet more of each other.

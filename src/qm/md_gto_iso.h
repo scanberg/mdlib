@@ -481,49 +481,23 @@ void md_gto_iso_gpu_desc_init(md_gto_iso_gpu_desc_t* out, const md_gto_iso_surfa
 bool md_gto_iso_surfaces_add_gpu_mesh(md_gto_iso_surfaces_t* out, const md_gto_iso_gpu_mesh_t* mesh, struct md_allocator_i* alloc);
 
 // ---------------------------------------------------------------------------
-// GPU: one orbital or density for kernels that run without md_gpu
+// GPU: orbitals and densities for kernels that run without md_gpu
 // ---------------------------------------------------------------------------
 // The kernels of a set of one orbital, and those of a set of one density by its matrix (the D form), can also be compiled for
-// WebGPU (MD_GPU_WGSL in shaders/md_gpu.slang), and be run by a page that has them and this: what they read of the orbital or the
-// density, by the names it has in IsoArgs (gto_iso_gpu.slang), as a set of it has it on the device. It is made without a device.
-// The page launches them as md_gto_iso_gpu.inl does for such a set.
-typedef struct md_gto_iso_gpu_orbital_t {
-    float    origin[3];         // Of the lattice, in bohr: the first corner of the root node of the octree,
-    float    cell_size;
-    uint32_t brick_level;       // whose bricks are at this level. It holds the surfaces of all isovalues from the least one up
-    float    fn_tail;           // Its one number
-    uint32_t num_shells;        // Those that reach the evaluation cutoff anywhere
-    uint32_t num_boxes, num_prims, num_orb_c;
-    const void* shells;         // IsoShell: 48 bytes
-    const void* shell_box;      // float4: 2 for each box, of 64 shells after each other
-    const void* prims;          // float2
-    const void* orb;            // IsoOrbShell: 32 bytes for each shell
-    const void* orb_c;          // float4
-    const uint32_t* shell_ao;   // For each shell the first of its AOs in the basis, by which one is known in another orbital
-    void*  mem;
-    size_t mem_size;
-    struct md_allocator_i* alloc;
-} md_gto_iso_gpu_orbital_t;
-
-// orbital: made by md_gto_iso_field_create of the same basis and atoms. least_iso: no surface of a lower isovalue is asked for.
-// False, logged: a field that is not an orbital, or a surface of more than 4096 cells
-bool md_gto_iso_gpu_orbital_create(md_gto_iso_gpu_orbital_t* out, const md_gto_basis_t* basis, const float* atom_xyz, size_t atom_xyz_stride,
-                                   const md_gto_iso_field_t* orbital, double least_iso, double cell_size, struct md_allocator_i* alloc);
-void md_gto_iso_gpu_orbital_free(md_gto_iso_gpu_orbital_t* orbital);
-
-// The kernels read a density as its tiles, in float, without the AOs' normalizations, and as tao and a map of the tile pairs
-// (gto_dmat_common.slang): those of the md_gto_dmat_t that the field was made of, which are not here. And what the page makes
-// of them, per AO drs, and dprop (iso_dmat_rows, isog_set_dprop). All that is here is of the basis, the atoms and the least
-// isovalue: the same for all densities of them, but for the origin and the level
-typedef struct md_gto_iso_gpu_density_t {
-    float    origin[3];         // As of an orbital
-    float    cell_size;
-    uint32_t brick_level;
+// WebGPU (MD_GPU_WGSL in shaders/md_gpu.slang), and be run by a page that has them and this: what they read of a basis on
+// atoms, by the names it has in IsoArgs (gto_iso_gpu.slang), as the set of a density has it on the device. It is made without
+// a device, and is the same for all orbitals and densities. The page launches the kernels as md_gto_iso_gpu.inl does, and
+// makes the rest of what one is given as:
+//   an orbital   its coefficients. Of them are its own radii and boxes of the shells (isog_shell_radii, isog_set_boxes), and
+//                the shells for it (IsoOrbShell, and IsoShell.info2.w: isog_set_build)
+//   a density    the tiles of its md_gto_dmat_t, made for no larger cutoff, in float, and tao and a map of the tile pairs
+//                (gto_dmat_common.slang). Of them are drs and dprop (iso_dmat_rows, isog_set_dprop)
+typedef struct md_gto_iso_gpu_basis_t {
     float    cutoff;            // The shells' radii are where each AO is below it
     uint32_t num_shells, num_ao;
     uint32_t num_boxes, num_prims, num_crit;
-    const void*     shells;     // IsoShell
-    const void*     shell_box;  // float4, as of an orbital
+    const void*     shells;     // IsoShell: 48 bytes. In an order of their own, along a curve through space: info2.x is the first AO of each
+    const void*     shell_box;  // float4: 2 for each box, of 64 shells after each other
     const void*     prims;      // float2
     const void*     crit;       // float4
     const float*    ao_nrm;
@@ -531,13 +505,20 @@ typedef struct md_gto_iso_gpu_density_t {
     void*  mem;
     size_t mem_size;
     struct md_allocator_i* alloc;
-} md_gto_iso_gpu_density_t;
+} md_gto_iso_gpu_basis_t;
 
-// density: made by md_gto_iso_field_create_dmat of the same basis and atoms. False, logged: another field, tiles that
-// were made for a larger cutoff than the kernels evaluate to, or a surface of more than 4096 cells
-bool md_gto_iso_gpu_density_create(md_gto_iso_gpu_density_t* out, const md_gto_basis_t* basis, const float* atom_xyz, size_t atom_xyz_stride,
-                                   const md_gto_iso_field_t* density, double least_iso, double cell_size, struct md_allocator_i* alloc);
-void md_gto_iso_gpu_density_free(md_gto_iso_gpu_density_t* density);
+bool md_gto_iso_gpu_basis_create(md_gto_iso_gpu_basis_t* out, const md_gto_basis_t* basis, const float* atom_xyz, size_t atom_xyz_stride, struct md_allocator_i* alloc);
+void md_gto_iso_gpu_basis_free(md_gto_iso_gpu_basis_t* basis);
+
+// The lattice that an orbital or density has its surfaces on, of all isovalues from least_iso up
+typedef struct md_gto_iso_gpu_lattice_t {
+    float    origin[3];         // In bohr: the first corner of the root node of the octree,
+    float    cell_size;
+    uint32_t brick_level;       // whose bricks are at this level
+} md_gto_iso_gpu_lattice_t;
+
+// False, logged: a surface of more than 4096 cells
+bool md_gto_iso_gpu_lattice_of(md_gto_iso_gpu_lattice_t* out, const md_gto_iso_field_t* field, double least_iso, double cell_size);
 
 // ---------------------------------------------------------------------------
 // GPU: the fields of a set at arbitrary points

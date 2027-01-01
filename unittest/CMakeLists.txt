@@ -67,6 +67,7 @@ set (SRC_FILES
     test_system_state.c
     test_vlx_basis.c
     test_sort.c
+    test_pack.c
     test_hierarchy.c
     test_backbone.c
     test_martini.c

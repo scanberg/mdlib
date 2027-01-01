@@ -400,7 +400,6 @@ struct md_gto_iso_gpu_set_t {
     uint32_t      basis_shells, basis_ao;
     float*        xyz;
     double*       sh_cmax;          // per shell: the largest |C| of its AOs over the functions (coefficient screening)
-    uint32_t*     sh_src;           // per shell, of a set without a stream: its first AO in the basis
     int           screen;           // the radii are coefficient-screened (sets of orbitals)
     int           eps_own;          // md_gto_iso_gpu_set_cutoff: the set's own cutoff exponent, 0: the switch's
     int           dm_eps_exp;       // the cutoff the D form's tiles were made for (0: no tiles)
@@ -412,7 +411,7 @@ struct md_gto_iso_gpu_set_t {
 
 static inline float isog_f32_up(double x);
 
-// A set's arrays are on the device, or in the memory of the host for a set without a stream (md_gto_iso_gpu_orbital_create),
+// A set's arrays are on the device, or in the memory of the host for a set without a stream (md_gto_iso_gpu_basis_create),
 // where .cpu is their address
 static md_gpu_mem_t isog_set_malloc(md_gpu_stream_t s, size_t bytes) {
     if (s) return md_gpu_malloc(s, MD_GPU_MEM_DEVICE, bytes);
@@ -971,7 +970,6 @@ static const char* isog_set_build(md_gto_iso_gpu_set_t* set, md_gpu_stream_t str
     isog_shell_t*  sh = set->prof_shells = (isog_shell_t*)calloc(nsh + 1, sizeof(isog_shell_t));
     md_gpu_float2* pr = set->host_prims  = (md_gpu_float2*)malloc(sizeof(md_gpu_float2) * (num_prims + 1));
     set->sh_radial = (int*)malloc(sizeof(int) * (nsh + 1));
-    set->sh_src    = stream ? NULL : (uint32_t*)malloc(sizeof(uint32_t) * (nsh + 1));
     set->radial    = (isog_radial_t*)calloc(num_radial + 1, sizeof(isog_radial_t));
     set->num_radial = num_radial;
     set->colsum  = (double*)calloc(stride + 1, sizeof(double));
@@ -983,7 +981,7 @@ static const char* isog_set_build(md_gto_iso_gpu_set_t* set, md_gpu_stream_t str
     md_gpu_float4* cr    = md_temp_alloc_array(temp, md_gpu_float4, num_crit + 1);
     float*         nrm   = md_temp_alloc_zero_array(temp, float, (size_t)nao + 1);
     uint32_t*      ijk   = md_temp_alloc_zero_array(temp, uint32_t, (size_t)nao + 1);
-    if (!sh || !pr || !set->sh_radial || (!set->sh_src && !stream) || !set->radial || !set->colsum || !C || !terms || !W || !cr || !nrm || !ijk) return "out of memory";
+    if (!sh || !pr || !set->sh_radial || !set->radial || !set->colsum || !C || !terms || !W || !cr || !nrm || !ijk) return "out of memory";
 
     // functions: every field's, each field starting at an even index (pairs never straddle a tile); a field
     // given more than once shares its functions
@@ -1118,7 +1116,6 @@ static const char* isog_set_build(md_gto_iso_gpu_set_t* set, md_gpu_stream_t str
         const iso_ao_shell_t* a = &B->ao_shells[order[s]];
         const int u = a->radial;
         set->sh_radial[s] = u;
-        if (set->sh_src) set->sh_src[s] = (uint32_t)a->src;
         sh[s].c     = (md_gpu_float4){(float)a->c[0], (float)a->c[1], (float)a->c[2], 0.0f};
         sh[s].info  = (md_gpu_uint4){(uint32_t)a->l, (uint32_t)a->ncart, (uint32_t)a->nprim, set->radial[u].prim};
         sh[s].info2 = (md_gpu_uint4){(uint32_t)a->ao, crit_off[u], (uint32_t)B->radial.shells[u].crit_num[0][0], 0};
@@ -1163,7 +1160,7 @@ static const char* isog_set_build(md_gto_iso_gpu_set_t* set, md_gpu_stream_t str
     bool dform = dform_ok;
     for (uint32_t k = 0; k < num_fields && dform; ++k) if (first_of[k] == (int)k) num_dmat++;
     // in tiles of the AO pairs that meet, built on the device (isog_dmat_tiles); where they cannot be made, no D form. On the
-    // host (md_gto_iso_gpu_density_create) the set is without them
+    // host (md_gto_iso_gpu_basis_create) the set is without them
     if (!stream) dform = false;
     if (dform && !isog_dmat_tiles(set, stream, basis, atom_xyz, atom_xyz_stride, fields, num_fields, first_of, fdm, num_dmat)) dform = false;
     if (!dform) num_dmat = 0;
@@ -1366,7 +1363,7 @@ static double* isog_shell_weights(md_temp_scope_t temp, const md_gto_basis_t* ba
 }
 
 // md_gto_iso_gpu_set_create but for the kernels. eps_own: the cutoff it is for, md_gto_iso_gpu_set_t.eps_own. No stream: of
-// one orbital, or of one density and then only what it has of the basis, on the host
+// one density, and only what it has of the basis, on the host
 static md_gto_iso_gpu_set_t* isog_set_create(md_gpu_stream_t stream, const md_gto_basis_t* basis, const float* atom_xyz, size_t atom_xyz_stride,
                                              const md_gto_iso_field_t* const* fields, uint32_t num_fields, struct md_allocator_i* alloc, int eps_own) {
     if (!fields || !alloc || num_fields == 0 || num_fields > MD_GTO_ISO_GPU_MAX_FIELDS) {
@@ -1491,7 +1488,7 @@ static md_gto_iso_gpu_set_t* isog_set_create(md_gpu_stream_t stream, const md_gt
     set->orbitals_only = orbitals_only;
     // one field of one orbital: its column of C alone, a shell's coefficients together. The kernels of any other set read
     // tiles of 64 columns (as does iso_octree, which stands in for iso_octree_small on a device that cannot make it).
-    const bool one_column = orbitals_only && nf == 1 && num_fields == 1 && (!stream || isog_kernel(ISOG_K_OCTREE_SMALL));
+    const bool one_column = orbitals_only && nf == 1 && num_fields == 1 && isog_kernel(ISOG_K_OCTREE_SMALL);
     set->fn_stride = one_column ? 1u : nf > 0 ? ((nf + 63u) / 64u) * 64u : 64u;
     set->factorless = factorless;
 
@@ -1538,7 +1535,7 @@ void md_gto_iso_gpu_set_destroy(md_gpu_stream_t stream, md_gto_iso_gpu_set_t* se
         md_gpu_free(stream, set->drs.gpu); md_gpu_free(stream, set->dprop.gpu); md_gpu_free(stream, set->dm_rows.gpu);
     }
     free(set->prof_shells);
-    free(set->sh_radial); free(set->sh_src); free(set->radial); free(set->colsum); free(set->host_prims); free(set->sh_cmax);
+    free(set->sh_radial); free(set->radial); free(set->colsum); free(set->host_prims); free(set->sh_cmax);
     free(set->xyz);
     md_free(set->alloc, set, sizeof(*set));
 }
@@ -3480,135 +3477,72 @@ static bool iso_surfaces_extract_gpu(md_gto_iso_surfaces_t* out, const md_gto_is
 }
 
 // ---------------------------------------------------------------------------------------------
-// One orbital or density, for kernels that run without md_gpu
+// What kernels read that run without md_gpu
 // ---------------------------------------------------------------------------------------------
 
-// Where its surfaces are, of the isovalues from the least one up, and the set of it, which is on the host. NULL, logged
-static md_gto_iso_gpu_set_t* isog_set_on_host(float origin[3], float* cell_size, uint32_t* brick_level, const md_gto_basis_t* basis, const float* atom_xyz, size_t atom_xyz_stride,
-                                              const md_gto_iso_field_t* field, double least_iso, double h, struct md_allocator_i* alloc) {
-    double lo[3], hi[3], root[3];
-    iso_surface_box(&field->f, least_iso, lo, hi);
-    const int L = iso_root_box(lo, hi, 4.0 * h, root);
-    if (L > ISOG_MAX_BRICK_LEVEL) {
-        MD_LOG_ERROR("md_gto_iso_gpu: the surface spans more than %u cells of %g bohr", 4u << ISOG_MAX_BRICK_LEVEL, h);
-        return NULL;
-    }
-    for (int k = 0; k < 3; ++k) origin[k] = (float)root[k];
-    *cell_size = (float)h;
-    *brick_level = (uint32_t)L;
-    return isog_set_create(NULL, basis, atom_xyz, atom_xyz_stride, &field, 1, alloc, 0);
-}
-
-// Copies after each other, in memory of theirs. NULL, logged
-static char* isog_copies(size_t* out_size, size_t* at, const void* const* from, const size_t* size, size_t count, struct md_allocator_i* alloc) {
-    size_t total = 0;
-    for (size_t i = 0; i < count; ++i) {
-        at[i] = total;
-        total += MD_ALIGN_TO(size[i], 16);
-    }
-    *out_size = MD_MAX(total, 1);
-    char* mem = (char*)md_alloc(alloc, *out_size);
-    if (!mem) MD_LOG_ERROR("md_gto_iso_gpu: out of memory");
-    for (size_t i = 0; i < count && mem; ++i) if (size[i]) md_memcpy(mem + at[i], from[i], size[i]);
-    return mem;
-}
-
-bool md_gto_iso_gpu_orbital_create(md_gto_iso_gpu_orbital_t* out, const md_gto_basis_t* basis, const float* atom_xyz, size_t atom_xyz_stride,
-                                   const md_gto_iso_field_t* orbital, double least_iso, double cell_size, struct md_allocator_i* alloc) {
-    const double h = iso_lattice_float(cell_size);
-    if (out) *out = (md_gto_iso_gpu_orbital_t){0};
-    if (!out || !basis || !atom_xyz || !orbital || !alloc || !(least_iso > 0.0) || !(h > 0.0) || !orbital->f.of) {
-        MD_LOG_ERROR("md_gto_iso_gpu_orbital_create: invalid arguments, or a field that is not an orbital");
+bool md_gto_iso_gpu_basis_create(md_gto_iso_gpu_basis_t* out, const md_gto_basis_t* basis, const float* atom_xyz, size_t atom_xyz_stride, struct md_allocator_i* alloc) {
+    if (out) *out = (md_gto_iso_gpu_basis_t){0};
+    if (!out || !basis || !atom_xyz || !alloc || !basis->num_shells || basis->num_shells > ISOG_DFORM_MAX_SHELLS) {
+        MD_LOG_ERROR("md_gto_iso_gpu_basis_create: invalid arguments, or more than %u shells", ISOG_DFORM_MAX_SHELLS);
         return false;
     }
-    md_gto_iso_gpu_orbital_t o = { .alloc = alloc };
-    md_gto_iso_gpu_set_t* set = isog_set_on_host(o.origin, &o.cell_size, &o.brick_level, basis, atom_xyz, atom_xyz_stride, orbital, least_iso, h, alloc);
+    // the set of a density of nothing
+    iso_density_t none = { .num_ao = (int)md_gto_basis_num_ao(basis) };
+    md_gto_iso_field_t field = {0};
+    field.f.dens = &none;
+    const md_gto_iso_field_t* of = &field;
+    md_gto_iso_gpu_set_t* set = isog_set_create(NULL, basis, atom_xyz, atom_xyz_stride, &of, 1, alloc, 0);
     if (!set) return false;
-    size_t num_prims = 0;
-    for (uint32_t u = 0; u < set->num_radial; ++u) num_prims = MD_MAX(num_prims, (size_t)set->radial[u].prim + set->radial[u].nprim);
-
-    const uint32_t n = set->num_shells;
-    const void* from[] = { set->shells.cpu, set->shell_box.cpu, set->prims.cpu, set->orb.cpu, (const isog_orb_t*)set->orb.cpu + n, set->sh_src };
-    const size_t size[MD_COUNTOF(from)] = { sizeof(isog_shell_t) * n, sizeof(md_gpu_float4) * 2 * MD_DIV_UP(n, ISOG_SHELL_BLOCK), sizeof(md_gpu_float2) * num_prims,
-                                            sizeof(isog_orb_t) * n, sizeof(md_gpu_float4) * set->num_orb_c, sizeof(uint32_t) * n };
-    size_t at[MD_COUNTOF(from)];
-    char* mem = isog_copies(&o.mem_size, at, from, size, MD_COUNTOF(from), alloc);
-    if (mem) {
-        o.mem        = mem;
-        o.fn_tail    = *(const float*)set->fn_tail.cpu;
-        o.num_shells = n;
-        o.num_boxes  = MD_DIV_UP(n, ISOG_SHELL_BLOCK);
-        o.num_prims  = (uint32_t)num_prims;
-        o.num_orb_c  = set->num_orb_c;
-        o.shells     = mem + at[0];
-        o.shell_box  = mem + at[1];
-        o.prims      = mem + at[2];
-        o.orb        = mem + at[3];
-        o.orb_c      = mem + at[4];
-        o.shell_ao   = (const uint32_t*)(mem + at[5]);
-        *out = o;
-    }
-    md_gto_iso_gpu_set_destroy(NULL, set);
-    return mem != NULL;
-}
-
-void md_gto_iso_gpu_orbital_free(md_gto_iso_gpu_orbital_t* orbital) {
-    if (orbital && orbital->mem) md_free(orbital->alloc, orbital->mem, orbital->mem_size);
-    if (orbital) *orbital = (md_gto_iso_gpu_orbital_t){0};
-}
-
-bool md_gto_iso_gpu_density_create(md_gto_iso_gpu_density_t* out, const md_gto_basis_t* basis, const float* atom_xyz, size_t atom_xyz_stride,
-                                   const md_gto_iso_field_t* density, double least_iso, double cell_size, struct md_allocator_i* alloc) {
-    const double h = iso_lattice_float(cell_size);
-    if (out) *out = (md_gto_iso_gpu_density_t){0};
-    const iso_density_t* d = density ? density->f.dens : NULL;
-    const bool tiles = d && d->dmat && d->num_ao_shells <= ISOG_DFORM_MAX_SHELLS;
-    if (!out || !basis || !atom_xyz || !tiles || !alloc || !(least_iso > 0.0) || !(h > 0.0)) {
-        MD_LOG_ERROR("md_gto_iso_gpu_density_create: invalid arguments, or a field that is not a density given as its tiles");
-        return false;
-    }
-    md_gto_iso_gpu_density_t o = { .alloc = alloc };
-    md_gto_iso_gpu_set_t* set = isog_set_on_host(o.origin, &o.cell_size, &o.brick_level, basis, atom_xyz, atom_xyz_stride, density, least_iso, h, alloc);
-    if (!set) return false;
-    size_t num_prims = 0, num_crit = 0;
-    for (uint32_t u = 0; u < set->num_radial; ++u) num_prims = MD_MAX(num_prims, (size_t)set->radial[u].prim + set->radial[u].nprim);
-    for (uint32_t s = 0; s < set->num_shells; ++s) num_crit = MD_MAX(num_crit, (size_t)set->prof_shells[s].info2.y + set->prof_shells[s].info2.z);
 
     const uint32_t n = set->num_shells, na = set->num_ao;
+    size_t num_prims = 0, num_crit = 0;
+    for (uint32_t u = 0; u < set->num_radial; ++u) num_prims = MD_MAX(num_prims, (size_t)set->radial[u].prim + set->radial[u].nprim);
+    for (uint32_t s = 0; s < n; ++s) num_crit = MD_MAX(num_crit, (size_t)set->prof_shells[s].info2.y + set->prof_shells[s].info2.z);
     const void*  from[] = { set->shells.cpu, set->shell_box.cpu, set->prims.cpu, set->crit.cpu, set->ao_nrm.cpu, set->ao_ijk.cpu };
     const size_t size[MD_COUNTOF(from)] = { sizeof(isog_shell_t) * n, sizeof(md_gpu_float4) * 2 * MD_DIV_UP(n, ISOG_SHELL_BLOCK), sizeof(md_gpu_float2) * num_prims,
                                             sizeof(md_gpu_float4) * num_crit, sizeof(float) * na, sizeof(uint32_t) * na };
-    size_t at[MD_COUNTOF(from)];
-    const double cutoff = pow(10.0, -(double)set->eps_exp);
-    char* mem = NULL;
-    if (d->dmat->cutoff > cutoff * (1.0 + 1.0e-9)) {
-        MD_LOG_ERROR("md_gto_iso_gpu_density_create: the tiles were made for a cutoff of %g, and the kernels evaluate to %g", d->dmat->cutoff, cutoff);
-    } else {
-        mem = isog_copies(&o.mem_size, at, from, size, MD_COUNTOF(from), alloc);
+    size_t at[MD_COUNTOF(from)], total = 0;
+    for (size_t i = 0; i < MD_COUNTOF(from); ++i) {
+        at[i] = total;
+        total += MD_ALIGN_TO(size[i], 16);
     }
+    char* mem = (char*)md_alloc(alloc, total);
     if (mem) {
-        o.mem        = mem;
-        o.cutoff     = (float)cutoff;
-        o.num_shells = n;
-        o.num_ao     = na;
-        o.num_boxes  = MD_DIV_UP(n, ISOG_SHELL_BLOCK);
-        o.num_prims  = (uint32_t)num_prims;
-        o.num_crit   = (uint32_t)num_crit;
-        o.shells     = mem + at[0];
-        o.shell_box  = mem + at[1];
-        o.prims      = mem + at[2];
-        o.crit       = mem + at[3];
-        o.ao_nrm     = (const float*)(mem + at[4]);
-        o.ao_ijk     = (const uint32_t*)(mem + at[5]);
-        *out = o;
+        for (size_t i = 0; i < MD_COUNTOF(from); ++i) if (size[i]) md_memcpy(mem + at[i], from[i], size[i]);
+        *out = (md_gto_iso_gpu_basis_t){
+            .cutoff = (float)pow(10.0, -(double)set->eps_exp), .num_shells = n, .num_ao = na, .num_boxes = MD_DIV_UP(n, ISOG_SHELL_BLOCK),
+            .num_prims = (uint32_t)num_prims, .num_crit = (uint32_t)num_crit,
+            .shells = mem + at[0], .shell_box = mem + at[1], .prims = mem + at[2], .crit = mem + at[3],
+            .ao_nrm = (const float*)(mem + at[4]), .ao_ijk = (const uint32_t*)(mem + at[5]),
+            .mem = mem, .mem_size = total, .alloc = alloc,
+        };
+    } else {
+        MD_LOG_ERROR("md_gto_iso_gpu_basis_create: out of memory");
     }
     md_gto_iso_gpu_set_destroy(NULL, set);
     return mem != NULL;
 }
 
-void md_gto_iso_gpu_density_free(md_gto_iso_gpu_density_t* density) {
-    if (density && density->mem) md_free(density->alloc, density->mem, density->mem_size);
-    if (density) *density = (md_gto_iso_gpu_density_t){0};
+void md_gto_iso_gpu_basis_free(md_gto_iso_gpu_basis_t* basis) {
+    if (basis && basis->mem) md_free(basis->alloc, basis->mem, basis->mem_size);
+    if (basis) *basis = (md_gto_iso_gpu_basis_t){0};
+}
+
+bool md_gto_iso_gpu_lattice_of(md_gto_iso_gpu_lattice_t* out, const md_gto_iso_field_t* field, double least_iso, double cell_size) {
+    const double h = iso_lattice_float(cell_size);
+    if (out) *out = (md_gto_iso_gpu_lattice_t){0};
+    if (!out || !field || !(least_iso > 0.0) || !(h > 0.0)) {
+        MD_LOG_ERROR("md_gto_iso_gpu_lattice_of: invalid arguments");
+        return false;
+    }
+    double origin[3];
+    const int L = iso_root(&field->f, least_iso, 4.0 * h, origin);
+    if (L > ISOG_MAX_BRICK_LEVEL) {
+        MD_LOG_ERROR("md_gto_iso_gpu: the surface spans more than %u cells of %g bohr", 4u << ISOG_MAX_BRICK_LEVEL, h);
+        return false;
+    }
+    *out = (md_gto_iso_gpu_lattice_t){ .origin = { (float)origin[0], (float)origin[1], (float)origin[2] }, .cell_size = (float)h, .brick_level = (uint32_t)L };
+    return true;
 }
 
 // ---------------------------------------------------------------------------------------------

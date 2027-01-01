@@ -96,6 +96,21 @@ bool md_gto_dmat_add(md_gto_dmat_t* dm, const double* coeff, size_t mo_stride, s
 bool md_gto_dmat_add_sph_rows(md_gto_dmat_t* dm, const md_gto_basis_t* basis, const double* rows, size_t first_row, size_t num_rows,
                               const int* ao_perm, const struct md_executor_t* executor);
 
+// As words, to be kept in a file: the matrix a density is of takes seconds to read and to be made into tiles, and these do not.
+// The entries are whole numbers of a step, a tile having as many bits as its largest needs (md_pack.h): at 2^-20 about half
+// of what they are in float. What they are of is in the words too, so that they are not taken for the tiles of something else.
+// The size in words, 0 when there are no tiles yet, or one has an entry that is not finite or of 2^30 steps or more.
+size_t md_gto_dmat_pack_size(const md_gto_dmat_t* dm, double step);
+
+// out: [md_gto_dmat_pack_size], which has to have been more than 0
+void md_gto_dmat_pack(uint32_t* out, const md_gto_dmat_t* dm, double step);
+
+// And back: dm is made for the basis and the atoms as by md_gto_dmat_init, with the cutoff and the margin it had. False (logged),
+// dm then empty: the words are of something else or not whole, the basis is another one, or an atom is 0.001 bohr or more from
+// where it was. Words from a file need not be trusted.
+bool md_gto_dmat_unpack(md_gto_dmat_t* dm, const md_gto_basis_t* basis, const float* atom_xyz, size_t atom_xyz_stride,
+                        const uint32_t* words, size_t num_words, struct md_allocator_i* alloc);
+
 // D(i, j) in the basis' AO order: 0 for a pair that is not kept (or before a build).
 double md_gto_dmat_at(const md_gto_dmat_t* dm, uint32_t i, uint32_t j);
 

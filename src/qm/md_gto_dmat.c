@@ -4,6 +4,7 @@
 #include <core/md_common.h>
 #include <core/md_executor.h>
 #include <core/md_log.h>
+#include <core/md_pack.h>
 
 #include <math.h>
 #include <stdlib.h>
@@ -496,6 +497,110 @@ int64_t md_gto_dmat_find(const md_gto_dmat_t* dm, uint32_t I, uint32_t J) {
         if (dm->cols[mid] < J) lo = mid + 1; else hi = mid;
     }
     return (lo < dm->row_ptr[I + 1] && dm->cols[lo] == J) ? (int64_t)lo : -1;
+}
+
+// ---------------------------------------------------------------------------------------------------- as words
+
+// The head, then in turn: the atoms [3 num_atoms] and the shells' radii [num_shells] in float, tao [num_ao], row_ptr [nt + 1],
+// cols [num_tiles], and the tiles (md_pack.h, blocks of 256)
+typedef struct dmat_head_t {
+    uint32_t magic;
+    uint32_t num_ao, num_atoms, num_shells, nt, num_tiles;
+    double   cutoff, margin, step;
+} dmat_head_t;
+#define DMAT_MAGIC 0x31544D44u      // "DMT1"
+#define DMAT_HEAD  (sizeof(dmat_head_t) / sizeof(uint32_t))
+MD_STATIC_ASSERT(sizeof(dmat_head_t) == 48, "no padding in a file");
+
+static size_t dmat_pattern_words(const dmat_head_t* h) {
+    return DMAT_HEAD + 3 * (size_t)h->num_atoms + h->num_shells + h->num_ao + (size_t)h->nt + 1 + h->num_tiles;
+}
+
+static dmat_head_t dmat_head(const md_gto_dmat_t* dm, double step) {
+    return (dmat_head_t){ DMAT_MAGIC, dm->num_ao, dm->num_atoms, dm->num_shells, dm->nt, (uint32_t)dm->num_tiles, dm->cutoff, dm->margin, step };
+}
+
+size_t md_gto_dmat_pack_size(const md_gto_dmat_t* dm, double step) {
+    if (!dm || !dm->tiles || dm->num_tiles == 0 || dm->num_tiles > UINT32_MAX) return 0;
+    const size_t tiles = md_pack_size(dm->tiles, 256 * dm->num_tiles, 256, step);
+    const dmat_head_t h = dmat_head(dm, step);
+    return tiles ? dmat_pattern_words(&h) + tiles : 0;
+}
+
+void md_gto_dmat_pack(uint32_t* out, const md_gto_dmat_t* dm, double step) {
+    const dmat_head_t h = dmat_head(dm, step);
+    md_memcpy(out, &h, sizeof(h));
+    uint32_t* to = out + DMAT_HEAD;
+    md_memcpy(to, dm->xyz, sizeof(float) * 3 * dm->num_atoms);      to += 3 * (size_t)dm->num_atoms;
+    md_memcpy(to, dm->shell_r, sizeof(float) * dm->num_shells);     to += dm->num_shells;
+    md_memcpy(to, dm->tao, sizeof(uint32_t) * dm->num_ao);          to += dm->num_ao;
+    for (size_t i = 0; i <= dm->nt; ++i) *to++ = (uint32_t)dm->row_ptr[i];
+    md_memcpy(to, dm->cols, sizeof(uint32_t) * dm->num_tiles);      to += dm->num_tiles;
+    md_pack(to, dm->tiles, 256 * dm->num_tiles, 256, step);
+}
+
+// NULL, or what is wrong with them
+static const char* dmat_unpack(md_gto_dmat_t* dm, const uint32_t* words, size_t num_words, const dmat_head_t* h) {
+    const float* xyz = (const float*)(words + DMAT_HEAD);
+    const float* r   = xyz + 3 * (size_t)h->num_atoms;
+    const uint32_t* tao = (const uint32_t*)(r + h->num_shells);
+    const uint32_t* row = tao + h->num_ao;
+    const uint32_t* col = row + h->nt + 1;
+    for (uint32_t a = 0; a < dm->num_atoms; ++a) {
+        double d2 = 0.0;
+        for (int k = 0; k < 3; ++k) d2 += ((double)xyz[3 * a + k] - dm->xyz[3 * a + k]) * ((double)xyz[3 * a + k] - dm->xyz[3 * a + k]);
+        if (!(d2 < 1.0e-6)) return "the atoms are at other places";
+    }
+    for (uint32_t s = 0; s < dm->num_shells; ++s) if (!(fabsf(r[s] - dm->shell_r[s]) <= 1.0e-3f * dm->shell_r[s])) return "they are of another basis";
+    if (md_memcmp(tao, dm->tao, sizeof(uint32_t) * dm->num_ao) != 0) return "their AOs are in another order";
+    bool valid = row[0] == 0 && row[h->nt] == h->num_tiles;
+    for (uint32_t i = 0; i < h->nt && valid; ++i) {
+        valid = row[i] <= row[i + 1] && row[i + 1] <= h->num_tiles;
+        for (uint32_t e = row[i]; e < row[i + 1] && valid; ++e) valid = col[e] < h->nt && col[e] >= i && (e == row[i] || col[e] > col[e - 1]);
+    }
+    if (!valid) return "they are damaged";
+    if (!md_gto_dmat_clear(dm)) return "out of memory";
+
+    const size_t count = 256 * (size_t)h->num_tiles, at = dmat_pattern_words(h);
+    bool same = dm->num_tiles == h->num_tiles && md_memcmp(col, dm->cols, sizeof(uint32_t) * h->num_tiles) == 0;
+    for (size_t i = 0; i <= h->nt && same; ++i) same = row[i] == dm->row_ptr[i];
+    if (same) return md_unpack(dm->tiles, count, 256, h->step, words + at, num_words - at) ? NULL : "they are damaged";
+
+    // At the same places but for how they were rounded, some tiles may be kept that were not, which are nothing, or not any more
+    double* tiles = dmat_alloc(dm->alloc, sizeof(double) * count);
+    const bool ok = tiles && md_unpack(tiles, count, 256, h->step, words + at, num_words - at);
+    for (uint32_t i = 0; i < dm->nt && ok; ++i) {
+        uint32_t e = row[i];
+        for (uint64_t k = dm->row_ptr[i]; k < dm->row_ptr[i + 1]; ++k) {
+            while (e < row[i + 1] && col[e] < dm->cols[k]) ++e;
+            if (e < row[i + 1] && col[e] == dm->cols[k]) md_memcpy(dm->tiles + 256 * k, tiles + 256 * (size_t)e, sizeof(double) * 256);
+        }
+    }
+    dmat_free_array(dm->alloc, tiles, sizeof(double) * count);
+    return ok ? NULL : tiles ? "they are damaged" : "out of memory";
+}
+
+bool md_gto_dmat_unpack(md_gto_dmat_t* dm, const md_gto_basis_t* basis, const float* atom_xyz, size_t atom_xyz_stride,
+                        const uint32_t* words, size_t num_words, md_allocator_i* alloc) {
+    if (!dm) return false;
+    md_memset(dm, 0, sizeof(*dm));
+    dmat_head_t h = {0};
+    if (words && num_words > DMAT_HEAD) md_memcpy(&h, words, sizeof(h));
+    const char* wrong = NULL;
+    if (h.magic != DMAT_MAGIC || dmat_pattern_words(&h) >= num_words || !(h.step > 0.0)) {
+        wrong = "they are not tiles, or not all of them";
+    } else if (!basis || h.num_ao != md_gto_basis_num_ao(basis) || h.num_shells != basis->num_shells || h.num_atoms != md_gto_basis_num_atoms(basis) || h.nt != MD_DIV_UP(h.num_ao, DMAT_T)) {
+        wrong = "they are of another basis, or of other atoms";
+    } else {
+        const md_gto_dmat_desc_t desc = { .basis = basis, .atom_xyz = atom_xyz, .atom_xyz_stride = atom_xyz_stride, .cutoff = h.cutoff, .margin = h.margin };
+        if (!md_gto_dmat_init(dm, &desc, alloc)) return false;      // logged
+        wrong = dmat_unpack(dm, words, num_words, &h);
+    }
+    if (wrong) {
+        MD_LOG_ERROR("md_gto_dmat_unpack: %s", wrong);
+        md_gto_dmat_free(dm);
+    }
+    return !wrong;
 }
 
 double md_gto_dmat_at(const md_gto_dmat_t* dm, uint32_t i, uint32_t j) {
