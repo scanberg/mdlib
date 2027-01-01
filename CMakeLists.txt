@@ -870,11 +870,9 @@ target_include_directories(mdlib
   PRIVATE
   ${GEN_DIR}
   gen/
-  ext/dcd/
   ext/xtc/
   ext/svd3/
   ext/pffft/
-  ext/stb/
   ext/hy36/
 )
 

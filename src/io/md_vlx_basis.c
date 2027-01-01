@@ -14,7 +14,7 @@
 #include <math.h>
 
 // The normalization is that of VeloxChem's source code (https://github.com/VeloxChem/VeloxChem), which is released under the
-// LGPL-3.0 license
+// BSD-3-Clause license (ext/veloxchem/LICENSE)
 
 #define MAX_L 6
 static const char l_letter[MAX_L + 2] = "SPDFGHI";

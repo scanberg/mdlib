@@ -125,7 +125,7 @@ COMMENTS (Robin):
 
 This file is meant to cover the VeloxChem file format.
 Alot of the functionality for constructing and extracting basis functions and gaussian type orbitals is extracted from the VeloxChem source code.
-https://github.com/VeloxChem/VeloxChem which is released under the LGPL-3.0 license.
+https://github.com/VeloxChem/VeloxChem which is released under the BSD-3-Clause license (ext/veloxchem/LICENSE), and was under the LGPL-3.0 until April 2025.
 
 */
 
