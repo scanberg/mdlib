@@ -340,11 +340,11 @@ static void argsort_radix_u64(uint32_t* out_indices, const uint64_t* keys, size_
 }
 
 /*
-This is blatantly stolen and modified from 'Arseny Kapoulkines' goldnugget 'Mesh optimizer'
+Modified from meshoptimizer by Arseny Kapoulkine
 https://github.com/zeux/meshoptimizer/
 
 MIT License
-Copyright (c) 2016-2022 Arseny Kapoulkine
+Copyright (c) 2016-2022 Arseny Kapoulkine, see THIRD_PARTY_NOTICES.md
 */
 
 // "Insert" two 0 bits after each of the 10 low bits of x

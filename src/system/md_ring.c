@@ -193,7 +193,7 @@ static void remove_envelope_rings(md_ring_data_t* rings, const md_bond_data_t* b
 
 // Inspired by molstars implementation
 // https://github.com/molstar/molstar/blob/master/src/mol-model/structure/structure/unit/rings/compute.ts#L249
-// Copyright (c) 2018 mol* contributors, licensed under MIT, See LICENSE file for more info.
+// Copyright (c) 2018 mol* contributors, licensed under MIT, see THIRD_PARTY_NOTICES.md.
 // @author David Sehnal <david.sehnal@gmail.com>
 
 // The rings of the bond graph (bond, with its connectivity), pushed to out: see md_ring_infer. The atoms

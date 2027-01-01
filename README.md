@@ -114,8 +114,10 @@ are beside it or in its sources.
 
 Some procedures are derived from [FastLZ](https://github.com/ariya/FastLZ) (MIT), [fast_float](https://github.com/fastfloat/fast_float) (MIT),
 [meshoptimizer](https://github.com/zeux/meshoptimizer) (MIT), [Mol*](https://github.com/molstar/molstar) (MIT),
-[libdivide](https://libdivide.com) (zlib), xdrfile of GROMACS (BSD-2-Clause) and NVIDIA's `gl_ssao` sample (BSD-like), and color maps are those of
-[ImPlot](https://github.com/epezent/implot) (MIT). It says so where they are.
+Playdead's [temporal antialiasing](https://github.com/playdeadgames/temporal) (MIT), [libdivide](https://libdivide.com) (zlib), xdrfile of GROMACS
+(BSD-2-Clause), and NVIDIA's FXAA and `gl_ssao` sample (their own, as permissive), and color maps are those of
+[ImPlot](https://github.com/epezent/implot) (MIT). Their notices, which come with what is built with mdlib, are in
+[THIRD_PARTY_NOTICES.md](THIRD_PARTY_NOTICES.md).
 
 The tests use [utest.h](https://github.com/sheredom/utest.h) (public domain), and compare the reader of xtc files with
 [xdrfile](https://github.com/wesbarnett/libxdrfile) (BSD-2-Clause), which is in `ext/xtc` and not in the library.
@@ -162,4 +164,4 @@ The documentation of a procedure is in its header.
 
 ## License
 
-MIT, see [LICENSE](LICENSE).
+MIT, see [LICENSE](LICENSE), and [THIRD_PARTY_NOTICES.md](THIRD_PARTY_NOTICES.md) for what is derived from others.

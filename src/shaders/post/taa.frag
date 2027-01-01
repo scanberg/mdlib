@@ -1,6 +1,7 @@
 #pragma optionNV(unroll all)
 
-// This is ported straight from the implementation given by playdeadgames (MIT License)
+// This is ported straight from the implementation given by playdeadgames (MIT License,
+// Copyright (c) 2015 Playdead, see THIRD_PARTY_NOTICES.md)
 // https://github.com/playdeadgames/temporal/blob/master/Assets/Shaders/TemporalReprojection.shader
 
 #ifndef USE_TONEMAP

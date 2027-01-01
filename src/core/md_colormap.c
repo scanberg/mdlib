@@ -12,7 +12,8 @@ typedef struct colormap_t {
     uint32_t    colors[12];     // 0xRRGGBB
 } colormap_t;
 
-// The colors are those of ImPlot (https://github.com/epezent/implot, MIT License, Copyright (c) 2020 Evan Pezent), as they are there:
+// The colors are those of ImPlot (https://github.com/epezent/implot, MIT License, Copyright (c) 2020 Evan Pezent,
+// see THIRD_PARTY_NOTICES.md), as they are there:
 // the first of Paired is not that of ColorBrewer (0xA6CEE3), where it is from.
 static const colormap_t colormaps[MD_COLORMAP_COUNT] = {
     [MD_COLORMAP_DEEP]     = {"Deep",     true,  10, {0x4C72B0, 0xDD8452, 0x55A868, 0xC44E52, 0x8172B3, 0x937860, 0xDA8BC3, 0x8C8C8C, 0xCCB974, 0x64B5CD}},

@@ -95,8 +95,8 @@ static double slow_value(const char* mant_beg, const char* mant_end, int64_t exp
 // for q >= 0 and rounded up for q < 0.
 //
 // eisel_lemire is a port of fast_float's compute_float (https://github.com/fastfloat/fast_float),
-// Copyright (c) 2021 The fast_float authors, used under its MIT license (also offered as Apache-2.0
-// and BSL-1.0). The C99 port of the whole library, ffc.h, is the same code with the same table.
+// Copyright (c) 2021 The fast_float authors, used under its MIT license (THIRD_PARTY_NOTICES.md; also
+// offered as Apache-2.0 and BSL-1.0). The C99 port of the whole library, ffc.h, is the same code with the same table.
 // ---------------------------------------------------------------------------
 
 enum {

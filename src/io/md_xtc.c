@@ -89,7 +89,7 @@ typedef md_128i v4i_t;
 // integers using multiplication" (PLDI 1994), here in the round-down form with an incremented dividend
 // of A. D. Robison, "N-bit unsigned division via N-bit multiply-add" (ARITH 2005), which takes a divisor
 // of 1 as well. The decoder had it from libdivide (https://libdivide.com, by ridiculousfish, zlib
-// license) before it was cut down to the one case it needs.
+// license, see THIRD_PARTY_NOTICES.md) before it was cut down to the one case it needs.
 //
 // For d >= 1 and 2^sh <= d: m = ceil(2^(64+sh) / d) - 1 < 2^64, m*d = 2^(64+sh) - f with 0 < f <= d, and
 //     floor(v / d) == mulhi(v + 1, m) >> sh    for every v with (v + 1) * f <= 2^(64+sh),

@@ -230,7 +230,7 @@ bool md_parse_fixed_f32_wide(float* out, md_str_t field, size_t decimals);
 #endif
 
 // The value of eight ASCII digits loaded little endian, the first the most significant. From
-// fast_float (parse_eight_digits_unrolled), MIT licensed.
+// fast_float (parse_eight_digits_unrolled), MIT licensed, see THIRD_PARTY_NOTICES.md.
 static inline uint32_t md_parse_eight_digits(uint64_t val) {
     const uint64_t mask = 0x000000FF000000FFull;
     const uint64_t mul1 = 0x000F424000000064ull;   // 100 + (1000000 << 32)

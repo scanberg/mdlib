@@ -227,7 +227,7 @@ md_monomer_t md_monomer_from_residue_name(md_str_t res_name, md_residue_kind_t k
 // ### RESIDUE NAMES ###
 
 // Some from here https://daylight.com/meetings/mug01/Sayle/m4xbondage.html
-// Some from molstar (github.com/molstar)
+// Some from Mol* (github.com/molstar/molstar, MIT, see THIRD_PARTY_NOTICES.md)
 static const char* amino_acids[] = {
     "ACE", "ALA", "ARG", "ASC", "ASN", "ASP", "ASX",
     "CYS", "CYX",
