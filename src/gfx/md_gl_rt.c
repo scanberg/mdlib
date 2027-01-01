@@ -515,7 +515,7 @@ typedef struct frame_t {
     md_float3_t   light_dir;
 } frame_t;
 
-#define LAYERS_ROUGHNESS 0.3f
+#define LAYERS_ROUGHNESS 0.3f       // If it is not said
 #define LAYERS_F0 0.04f
 // The samples a pixel is to have while the view moves, else it gets some whichever part it is in. More of the translucent, whose light is
 // not carried far (CARRY_LAYERS). That costs about a millisecond in a fast turn, so not where the parts are as many as this already, for
@@ -523,6 +523,11 @@ typedef struct frame_t {
 #define NEEDED 0.5f
 #define LAYERS_NEEDED 1.0f
 #define PARTS_HURRIED 8
+
+// As surface_shade.glsl has it
+static float layers_roughness(const md_gl_rt_desc_t* desc) {
+    return desc->layers_roughness > 0.0f ? MD_CLAMP(desc->layers_roughness, 0.04f, 1.0f) : LAYERS_ROUGHNESS;
+}
 
 static bool is_perspective(const md_float4x4_t* P) { return P->elem[2][3] != 0.0f; }
 
@@ -607,7 +612,7 @@ static void add_samples(md_gl_rt_t* rt, const frame_t* f, trace_t what) {
         const md_gl_basic_shading_t* basic = &desc->shading.basic;
         md_float3_t box[2];
         layers_box(box, rt);
-        set_float(&p, "u_roughness", LAYERS_ROUGHNESS);
+        set_float(&p, "u_roughness", layers_roughness(desc));
         set_float(&p, "u_F0", LAYERS_F0);
         set_float(&p, "u_basic", desc->shading.mode == MD_GL_SHADING_BASIC ? 1.0f : 0.0f);
         set_float(&p, "u_basic_ambient",  MD_CLAMP(basic->ambient, 0.0f, 1.0f));
@@ -965,6 +970,7 @@ static md_gl_rt_light_t trace(md_gl_rt_t* rt, const frame_t* f) {
         f->key.irradiance.x, f->key.irradiance.y, f->key.irradiance.z, f->key.radius, (float)desc->bounces, desc->bounce_light,
         surroundings->sky_radiance.x, surroundings->sky_radiance.y, surroundings->sky_radiance.z, surroundings->ground_radiance.x, surroundings->ground_radiance.y, surroundings->ground_radiance.z,
         (float)desc->shading.mode, (float)desc->shading.colors, basic->light, basic->ambient, basic->specular, desc->shadows ? 1.0f : 0.0f,
+        layers_roughness(desc),
     };
     const uint64_t lit_key = md_hash64(lit, sizeof(lit), desc->scene_key);
     // Where the lights are is not part of that: they turn with the view, and what was found is worth less by how far (turned)

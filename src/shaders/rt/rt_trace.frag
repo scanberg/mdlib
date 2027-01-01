@@ -46,7 +46,7 @@
 #define BASIC 1         // 0: the layers are only ever shaded physically (u_basic is 0)
 #endif
 #ifndef PACKED
-#define PACKED 0        // 1: a tile of the image, in one output (out_sample), which does not have what the filter goes by
+#define PACKED 0        // 1: a tile of the image, in one output (out_sample)
 #endif
 
 uniform sampler2D      u_depth;
@@ -126,11 +126,28 @@ layout(location = 1) out vec4 out_visibility;   // Of the surroundings, of the k
 #endif
 
 #if PACKED
-// By way of Direct3D a program with more than one output is compiled again when it is first drawn with, and a page waits for that. So the first
-// two of them are in one, as half floats: the light (RGB), then what is visible of the surroundings and of the key light, or for LAYERS the
-// reference (RGB). The last is how many samples these are of
+// By way of Direct3D a program with more than one output is compiled again when it is first drawn with, and a page waits for that. So they are in
+// one, as half floats but for what is said here. The light (RGB), what is visible of the surroundings and of the key light, nothing, and how many
+// samples these are of: a whole number. For LAYERS the light, what they hide, which is more than nothing where there are any, the reference (RGB) as
+// 9 bits each and the 5 of their exponent, the mean normal (XY) as 8 bits each, and how far away they are. The features are those of one sample.
+// What the filter goes by besides is the square of the luminance, or for LAYERS of that of the difference: whoever adds these up has it from
+// them, if u_samples is 1
 uniform ivec2 u_origin;                         // Of the tile
 layout(location = 0) out uvec4 out_sample;
+
+#if PACKED && MEDIA && LAYERS
+#error "What a medium makes of a pixel is not in the features of a tile"
+#endif
+
+// As GL_RGB9_E5
+uint pack_shared(vec3 c) {
+    c = clamp(c, 0.0, 65408.0);
+    float most = max(max(c.r, c.g), c.b);
+    int   e = most < 1.52587890625e-5 ? 0 : int(floatBitsToUint(most) >> 23u) - 111;       // 2 ^ (e - 16) is above it
+    if (floor(most * exp2(float(24 - e)) + 0.5) > 511.0) e += 1;
+    uvec3 m = uvec3(c * exp2(float(24 - e)) + 0.5);
+    return m.r | m.g << 9u | m.b << 18u | uint(e) << 27u;
+}
 #endif
 
 const float PI       = 3.14159265;
@@ -1136,7 +1153,9 @@ void main() {
                 layers = crossings;     // The paths have others
                 float before = 0.0, density = 0.0;
                 int   outer = -1, inner = -1;
-#if !PACKED
+#if PACKED
+                float most = 0.0;       // At once, as no medium makes anything of a pixel (MEDIA): compilers take seconds for another array
+#else
                 vec3  normals[CROSSINGS];
 #endif
                 for (int i = 0; i < layers; ++i) {
@@ -1159,6 +1178,13 @@ void main() {
                     float opacity = alpha == 0.0 ? 0.0 : u_basic > 0.5 ? alpha : 1.0 - (1.0 - alpha) * (1.0 - specular_albedo(dot(normal, V)));
                     of_face[i]   = passes * opacity;
                     passes -= of_face[i];
+#if PACKED
+                    features.xy += of_face[i] * (normal * u_view_to_world).xy;
+                    if (of_face[i] > most) {
+                        most = of_face[i];
+                        features.z = layer_t[i];
+                    }
+#endif
 #if VOLUMES > 0
                     after[i] = passes;
 #endif
@@ -1308,7 +1334,9 @@ void main() {
 
 #if PACKED && !LOOK
 #if LAYERS
-    out_sample = uvec4(packHalf2x16(light.rg), packHalf2x16(vec2(light.b, reference.r)), packHalf2x16(reference.gb), u_samples);
+    uvec2 turned = uvec2(clamp(weights > 0.0 ? features.xy / weights : vec2(0.0), -1.0, 1.0) * 127.0 + 128.5);
+    out_sample = uvec4(packHalf2x16(light.rg), packHalf2x16(vec2(light.b, max(1.0 - passes, 1.0e-6))), pack_shared(reference),
+                       turned.x | turned.y << 8u | packHalf2x16(vec2(0.0, features.z)));
 #else
     out_sample = uvec4(packHalf2x16(light.rg), packHalf2x16(vec2(light.b, visible.x)), packHalf2x16(vec2(visible.y, 0.0)), paths ? u_samples : 0);
 #endif

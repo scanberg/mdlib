@@ -258,7 +258,8 @@ void main() {
         vec4 l = texelFetch(u_light, q, 0);
         if (l.w < 0.0) continue;
         vec4 g = u_guided != 0 ? texelFetch(u_guide, q, 0) : vec4(0.0);
-        Surface s = u_guided != 0 ? surface_of(q, g.w) : surface_at(q);
+        Surface s;
+        if (u_guided != 0) s = surface_of(q, g.w); else s = surface_at(q);      // WebGL has no ?: of structures
         if (!s.there) continue;
         vec4 v = texelFetch(u_visibility, q, 0);
 

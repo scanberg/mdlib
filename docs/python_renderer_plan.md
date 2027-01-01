@@ -191,7 +191,9 @@ After the translucent surfaces, and optional: a page looks right without it.
 
 *Done*, with one tracer for VIAMD, the page and `png()`: `md_gl_rt` and `rt_trace.frag`. It has one loop for all rays of a sample instead of a function that
 is copied to where it is called from, which `fxc` takes 4 s for with all layers of translucent surfaces, against more than 50 s before. What a
-program never uses is left out by defines at the top of the shader.
+program never uses is left out by defines at the top of the shader. The filter is one as well, `rt_filter.frag`: in the page 64 samples of an orbital are
+with it as near to 2048 as 256 were without, and the one of the first moment is lit as it will be. It took 0.9 s more to compile, and nothing in the
+shader but a `?:` of two structures, which WebGL does not have.
 What came up on the way, and is of use to whoever draws with these shaders in a browser:
 
 - **`GL_TEXTURE_BASE_LEVEL` is not to be trusted there.** With the levels of the linear depth made as `md_gl_post.c` does it, the source being the
@@ -414,7 +416,7 @@ It stays in viamd: the handles that planes are moved with, plots (`density_map.c
 | A fixed CPU baseline | `FindAVX.cmake` probes the build machine: a wheel could crash on an older CPU |
 | Generated shaders | Written to `gen/` in the source tree: two builds from one checkout collide |
 | Tests that draw | `test_gl_*.c` make batches without a context. The comparisons made for the shaders, surfaces and volumes are not in the repository |
-| The solvent excluded surface | py3Dmol has it, VeloxChem does not ask for it. On the branch `claude/ses`, not merged: `md_ses.h` finds its spheres, saddles and probes, and `md_gl` draws them as batches, opaque. Not in a page, nor among the translucent surfaces |
+| The solvent excluded surface | py3Dmol has it, VeloxChem does not ask for it. *Done*: `md_ses.h` finds its parts, `md_gl` draws them in batches, and `md_gl_surface` as a surface that light passes, by its spheres, probes and saddles. The ray tracer has the same spheres, and the saddles as triangles. In the page and its images it is a style of a surface. Of what is drawn by batches the ray tracer is without the saddles and the probes still |
 
 There already: sticks that are dashed, double or colored, orders of bonds, arrows (`md_gl_list_arrow`), selections, cartoons, spheres and
 sticks by the thousands, normal modes and steps of an optimization as read by `md_vlx.c`.
@@ -487,9 +489,12 @@ the process, for everything that takes one. OpenSpace gives none to `md_system_i
 - The look, scenes and steps, the camera under the mouse, the wording of labels, what a page asks Python for.
 - The mesh of a grid (`pymd_grid.c`): only pymdlib draws one, VIAMD draws grids from their texture.
 
-**What is written twice and cannot be moved so:** `player.js` (1 960 lines) does in JavaScript what `md_gl.c`, `md_gl_post.c` and
-`md_gl_surface.c` do in C about the same shaders. Two faults of it were of that kind: the jitter and the levels of the depths. Only mdlib itself in
-the page, as WebAssembly, would end that. It needs Emscripten and makes every page larger, so it is a question for later.
+**What is written twice and cannot be moved so:** `player.js` (2 360 lines) does in JavaScript what `md_gl.c`, `md_gl_post.c`,
+`md_gl_surface.c`, `md_gl_rt.c` and `md_gl_rt_scene.c` do in C about the same shaders. Two faults of it were of that kind: the jitter and the levels of
+the depths. Of the ray tracing VIAMD, the images and the page now have the tracer, the filter and the rule for when to filter in common. What only
+`md_gl_rt.c` has is the light that is carried from view to view, so that there is some while it turns: in the page it is that of the screen until the
+view rests. Writing that a second time is the larger part of what is left, and only mdlib itself in the page, as WebAssembly, would end it. It needs
+Emscripten and makes every page larger, so it is a question for later.
 
 ## Shape
 

@@ -115,6 +115,8 @@ typedef struct md_gl_rt_desc_t {
     const float*    proj_still;     // Its projection without the jitter, by which it is told whether the view is the same. NULL: that of the camera
     const float*    proj_layers;    // That the translucent were drawn with, NULL: that of the camera
     md_gl_shading_t shading;        // As the post-processing has it. The radius of the key light is how soft its shadows are
+    float layers_roughness;         // That the translucent are drawn with (md_gl_surfaces_desc_t): what is drawn is scaled by how much more or less
+                                    // light than it has the rays find. 0: 0.3
     bool  shadows;                  // Those of the key light at the surfaces seen, else they are lit as if there were none
     uint64_t scene_key;             // Of the scene: another starts it over, as does another view or light
     int   bounces;                  // Surfaces a path may meet, 0: shadows and ambient occlusion alone
