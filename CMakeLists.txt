@@ -218,6 +218,8 @@ set(MD_ANALYSIS_FILES
   src/analysis/md_point_cloud.h
   src/analysis/md_pucker.c
   src/analysis/md_pucker.h
+  src/analysis/md_ses.c
+  src/analysis/md_ses.h
 )
 
 set(MD_QM_FILES
@@ -402,6 +404,11 @@ set(GL_SHADER_FILES
   src/shaders/gl/circle.frag
   src/shaders/gl/slab.vert
   src/shaders/gl/slab.frag
+  src/shaders/gl/ses.glsl
+  src/shaders/gl/saddle.vert
+  src/shaders/gl/saddle.frag
+  src/shaders/gl/probe.vert
+  src/shaders/gl/probe.frag
   src/shaders/gl/spline.vert
   src/shaders/gl/line.vert
   src/shaders/gl/triangle.vert

@@ -42,6 +42,7 @@
 #include <core/md_vec.h>
 
 struct md_allocator_i;
+struct md_ses_t;
 
 #ifdef __cplusplus
 extern "C" {
@@ -247,6 +248,36 @@ typedef struct md_gl_secondary_structure_t {
 void md_gl_spline_set_cartoon(md_gl_spline_t* spline, const md_gl_secondary_structure_t* ss);
 void md_gl_spline_set_tube   (md_gl_spline_t* spline, const float* radius, const float* flat);
 
+// ### SURFACES ###
+//
+// The solvent excluded surface of the spheres of the points, as it was extracted (md_ses.h). It is of three batches: the points
+// with a patch of their own as spheres (exposed), the saddles between two of them and the probes between three.
+//
+//   md_gl_ses_t surface = {0};
+//   md_gl_ses_set(&surface, &ses, atoms.count, alloc);
+//
+//   const md_gl_batch_t batches[] = {
+//       { .kind = MD_GL_SPHERES, .count = atoms.count,          .points = atoms, .subset = &surface.exposed, .spheres = { .scale = 1.0f } },
+//       { .kind = MD_GL_SADDLES, .count = surface.saddle_count, .points = atoms, .ses = { .surface = &surface } },
+//       { .kind = MD_GL_PROBES,  .count = surface.probe_count,  .points = atoms, .ses = { .surface = &surface } },
+//   };
+//
+// The points are where they were when it was extracted, and have the radii it was extracted with: when they move it is
+// extracted and set anew.
+typedef struct md_gl_ses_t {
+    float          probe_radius;
+    uint32_t       saddle_count;
+    uint32_t       probe_count;
+    md_gl_subset_t exposed;         // The points with a patch on their sphere
+    md_gl_index_t  saddles;         // U32X4: the two points, the probes at either end
+    md_gl_index_t  probes;          // Two U32X4: position and the first of its near probes, the three points and how many near probes
+    md_gl_buffer_t near_probe;      // U32
+} md_gl_ses_t;
+
+// point_count: of all points, those the surface refers to. Without a primitive it is of none
+void md_gl_ses_set (md_gl_ses_t* surface, const struct md_ses_t* ses, size_t point_count, struct md_allocator_i* alloc);
+void md_gl_ses_free(md_gl_ses_t* surface);
+
 // ### BATCHES ###
 
 // How a primitive between points takes their colors
@@ -308,6 +339,8 @@ typedef enum md_gl_prim_t {
     MD_GL_SPLINES,
     MD_GL_LINES,                // Flat, of a width in pixels
     MD_GL_TRIANGLES,
+    MD_GL_SADDLES,              // Of a solvent excluded surface: where a probe rolls between two points,
+    MD_GL_PROBES,               // and where it rests against three
 } md_gl_prim_t;
 
 typedef enum md_gl_profile_t {
@@ -331,7 +364,7 @@ typedef struct md_gl_batch_t {
     md_gl_copies_t  copies;
 
     // Point i picks as pick_points + i (or what it is given, points.pick), primitive i as pick_prims + i (its id, where it has
-    // one): a sphere as its point, a stick as its points at either end and as itself in the middle, the rest as the primitive.
+    // one): a sphere as its point, a saddle and a probe as the nearest of theirs, a stick as its points at either end and as itself in the middle, the rest as the primitive.
     // pick_prims of UINT32_MAX: a stick picks as its points all over, a line and a triangle as the first of theirs, a spline as
     // the point of each control point, a polygon as nothing. pick_points of UINT32_MAX: the points pick as nothing. What is
     // counted from is the buffers, not first.
@@ -369,6 +402,10 @@ typedef struct md_gl_batch_t {
         struct {                        // Of the points 3i, 3i + 1 and 3i + 2
             md_gl_buffer_t   normal;    // F32X3 Of the points.              {0}, or one of 0: that of the triangle
         } triangles;
+        struct {                        // SADDLES and PROBES
+            const md_gl_ses_t* surface;
+            md_gl_coloring_t   coloring;    // Goes on across the edges between them
+        } ses;
     };
 } md_gl_batch_t;
 
@@ -426,7 +463,7 @@ typedef struct md_gl_capture_info_t {
 } md_gl_capture_info_t;
 
 // Between the two md_gl_draw draws nothing and gives what it would draw to fn, in all copies, wherever its camera looks. Lines have
-// no volume and are left out. It waits for the GPU, once for each draw: for every frame only later.
+// no volume and are left out, and so are, for now, the saddles and the probes of a surface. It waits for the GPU, once for each draw: for every frame only later.
 void md_gl_capture_begin(const md_gl_capture_desc_t* desc);
 md_gl_capture_info_t md_gl_capture_end(void);
 void md_gl_capture_read(void);

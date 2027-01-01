@@ -906,6 +906,25 @@ static size_t emit_rep(md_gl_batch_t* out, size_t cap, md_gl_mol_t* mol, const m
     case MD_GL_REP_BONDS:
         break;
 
+    case MD_GL_REP_SES: {
+        if (!rep->ses) return 0;
+        // Whole spheres: what is not of the surface is behind the rest of it. Those of a subset are all of its atoms, exposed or not
+        if (!rep->subset) e.base.subset = &rep->ses->exposed;
+        emit_spheres(&e, 0, mol->atoms.count, 1.0f);
+        e.base.subset = rep->subset;
+        const uint32_t counts[2] = {rep->ses->saddle_count, rep->ses->probe_count};
+        for (int i = 0; i < 2; ++i) {
+            if (counts[i] == 0) continue;
+            md_gl_batch_t batch = e.base;
+            batch.kind         = i == 0 ? MD_GL_SADDLES : MD_GL_PROBES;
+            batch.count        = counts[i];
+            batch.ses.surface  = rep->ses;
+            batch.ses.coloring = rep->coloring;
+            emit(&e, &batch);
+        }
+        return e.count;
+    }
+
     default:
         MD_LOG_ERROR("Unexpected type of representation (%d), not drawn", (int)rep->type);
         return 0;
