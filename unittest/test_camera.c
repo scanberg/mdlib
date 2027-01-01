@@ -123,6 +123,34 @@ UTEST(camera, view_of_a_planar_molecule_is_face_on) {
     EXPECT_GT(fabsf(md_float3_dot(backward(c), n)), 0.99f);
 }
 
+// A flat molecule shows the same from either side, and the one that faces the world view is taken, whichever way its axes point
+UTEST(camera, view_of_a_planar_molecule_is_from_the_side_of_the_world_view) {
+    static atoms_t s;
+    const md_unitcell_t none = {0};
+    const float azimuth = 25.0f * 3.14159265f / 180.0f, elevation = 20.0f * 3.14159265f / 180.0f;
+    const md_float3_t world = {cosf(elevation) * cosf(azimuth), cosf(elevation) * sinf(azimuth), sinf(elevation)};
+    uint32_t seed = 3;
+    for (int k = 0; k < 256; ++k) {
+        const md_float3_t n = k == 0 ? md_float3_set(0, 0, 1) : md_float3_normalize(md_float3_set(rnd(&seed) - 0.5f, rnd(&seed) - 0.5f, rnd(&seed) - 0.5f));
+        const md_float3_t a = md_float3_normalize(md_float3_cross(n, fabsf(n.x) < 0.5f ? md_float3_set(1, 0, 0) : md_float3_set(0, 1, 0)));
+        const md_float3_t b = md_float3_cross(n, a);
+        if (fabsf(md_float3_dot(n, world)) < 0.05f) continue;   // Edge on, where it is as much the one as the other
+        s.n = 0;
+        for (int i = 0; i < 5; ++i) {
+            // A ring that is not regular, and what is at two of its atoms
+            const float t = 1.2566f * (float)i, r = 1.2f + 0.3f * rnd(&seed);
+            const md_float3_t d = md_float3_add(md_float3_mul1(a, cosf(t)), md_float3_mul1(b, sinf(t)));
+            for (int j = 0; j < (i < 2 ? 3 : 1); ++j) {
+                const md_float3_t p = md_float3_mul1(d, r + 1.4f * (float)j);
+                add(&s, p.x, p.y, p.z);
+            }
+        }
+        const md_float3_t from = backward(md_camera_default_view(s.xyz, s.n, NULL, s.n, &none, FOV, 1.0f));
+        EXPECT_GT(fabsf(md_float3_dot(from, n)), 0.9f);
+        EXPECT_GT(md_float3_dot(from, world), 0.0f);
+    }
+}
+
 UTEST(camera, view_is_not_down_a_bond) {
     // Staggered ethane, where one carbon would hide the other
     static atoms_t s;

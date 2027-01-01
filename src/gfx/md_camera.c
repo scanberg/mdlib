@@ -228,10 +228,12 @@ static md_float3_t dv_best_direction(const md_float3_t* p, size_t n, const md_fl
     // direction a few degrees off it that scores the same
     md_float3_t best = pref_b;
     float  best_score = -1.0f;
+    float  best_seen  = 0.0f;   // The same without the bonus
     for (int k = 0; k < 6; ++k) {
         const md_float3_t d = md_float3_mul1(axis[k / 2], (k & 1) ? -1.0f : 1.0f);
-        const float  score = dv_visibility(&r, p, n, d) * 1.01f;
-        if (score > best_score) { best_score = score; best = d; }
+        const float  seen  = dv_visibility(&r, p, n, d);
+        const float  score = seen * 1.01f;
+        if (score > best_score) { best_score = score; best_seen = seen; best = d; }
     }
     // Then the sphere, evenly (Fibonacci)
     const float golden_angle = 2.39996323f;
@@ -240,12 +242,12 @@ static md_float3_t dv_best_direction(const md_float3_t* p, size_t n, const md_fl
         const float sr = sqrtf(MD_MAX(0.0f, 1.0f - cz * cz));
         const md_float3_t d = md_float3_set(sr * cosf(golden_angle * k), sr * sinf(golden_angle * k), cz);
         const float  score = dv_visibility(&r, p, n, d);
-        if (score > best_score) { best_score = score; best = d; }
+        if (score > best_score) { best_score = best_seen = score; best = d; }
     }
     // Symmetric molecules score the same from both sides: then take the side facing the world view
     if (md_float3_dot(best, pref_b) < 0.0f) {
         const md_float3_t flip = md_float3_mul1(best, -1.0f);
-        if (dv_visibility(&r, p, n, flip) >= best_score * 0.995f) best = flip;
+        if (dv_visibility(&r, p, n, flip) >= best_seen * 0.995f) best = flip;
     }
 
     md_temp_end(temp);
