@@ -168,7 +168,9 @@ function(compile_gpu_shaders OUT_HEADER)
         message(FATAL_ERROR "compile_gpu_shaders: at least one of ENTRIES, VERTEX, FRAGMENT is required")
     endif()
     set(MATH_ARGS "")               # build script: precise_math descriptors, debug information
-    set(METAL_FLAGS "-Wno-unused-variable")             # offline Metal compiler
+    # Offline Metal compiler. For the oldest system that the backend runs on (md_mtl_os_supported): without it, it is
+    # for the one of the SDK, and an older one refuses to load what was built on a newer Mac.
+    set(METAL_FLAGS -Wno-unused-variable -mmacosx-version-min=15.0)
     if (G2_PRECISE_MATH)
         set(MATH_ARGS --precise-math)
         list(APPEND METAL_FLAGS -fno-fast-math)
