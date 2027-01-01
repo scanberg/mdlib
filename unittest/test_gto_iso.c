@@ -1668,6 +1668,107 @@ static md_gto_iso_field_t* iso_dens_field(const iso_dens_src_t* s, const iso_den
     return md_gto_iso_field_create_products(&s->basis, s->xyz, 0, p->left, p->right, p->w, p->count, md_get_heap_allocator());
 }
 
+// What a page is given to find a density's surfaces with (md_gto_iso_gpu_density_create) is the density: evaluated from that alone,
+// without what the kernels leave out beyond a shell's radius. And the surfaces are in its root box
+UTEST(gto_iso_api, density_for_kernels_elsewhere) {
+    typedef struct { float c[4]; uint32_t info[4], info2[4]; } shell_t;             // IsoShell
+    enum { N = 1500 };
+    const double least = 0.0004, h = 0.2;
+    md_allocator_i* alloc = md_get_heap_allocator();
+    iso_dens_src_t s;
+    ASSERT_TRUE(iso_dens_src_load(&s, "amide.h5"));
+    float*  p   = malloc(sizeof(float) * 3 * N);
+    double* ref = malloc(sizeof(double) * N);
+    double* phi = malloc(sizeof(double) * s.num_ao);
+    md_gto_iso_gpu_density_t first = {0};
+    for (int kind = 0; kind < ISO_D_COUNT; ++kind) {
+        iso_dens_prod_t pr;
+        iso_dens_products(&pr, &s, kind);
+        md_gto_iso_field_t* field = iso_dens_field(&s, &pr);
+        ASSERT_TRUE(field != NULL);
+        md_gto_iso_gpu_density_t o;
+        ASSERT_TRUE(md_gto_iso_gpu_density_create(&o, &s.basis, s.xyz, 0, field, least, h, alloc));
+        const shell_t* sh = o.shells;
+        const float (*box)[4] = o.shell_box, (*prims)[2] = o.prims;
+        EXPECT_EQ(o.num_shells, s.basis.num_shells);
+        EXPECT_EQ(o.num_ao, (uint32_t)s.num_ao);
+        EXPECT_EQ(o.num_boxes, (o.num_shells + 63) / 64);
+        EXPECT_EQ(o.num_functions, (uint32_t)(pr.count * (pr.right ? 2 : 1)));
+        EXPECT_EQ(o.cutoff, 1.0e-6f);
+        bool negative = false;
+        for (uint32_t i = 0; i < o.num_functions; ++i) negative |= o.weight[i] < 0.0f;
+        EXPECT_EQ(negative, kind == ISO_D_DIFF || kind == ISO_D_TRANS);
+        for (uint32_t i = 0; i < o.num_shells; ++i) {
+            ASSERT_LE(sh[i].info2[0] + sh[i].info[1], o.num_ao);
+            ASSERT_LE(sh[i].info[3] + sh[i].info[2], o.num_prims);
+            ASSERT_LE(sh[i].info2[1] + sh[i].info2[2], o.num_crit);
+            const float r = sqrtf(sh[i].c[3]);
+            for (int a = 0; a < 3; ++a) {
+                EXPECT_LE(box[i / 64 * 2][a], sh[i].c[a] - r + 1.0e-4f);
+                EXPECT_GE(box[i / 64 * 2 + 1][a], sh[i].c[a] + r - 1.0e-4f);
+            }
+        }
+        // the same for all but what is of the density
+        if (kind == 0) {
+            ASSERT_TRUE(md_gto_iso_gpu_density_create(&first, &s.basis, s.xyz, 0, field, 10.0 * least, h, alloc));
+            EXPECT_LE(first.brick_level, o.brick_level);
+        }
+        EXPECT_EQ(0, memcmp(first.shells, o.shells, sizeof(shell_t) * o.num_shells));
+        EXPECT_EQ(0, memcmp(first.shell_box, o.shell_box, 32 * (size_t)o.num_boxes));
+        EXPECT_EQ(0, memcmp(first.crit, o.crit, 16 * (size_t)o.num_crit));
+        EXPECT_EQ(0, memcmp(first.ao_ijk, o.ao_ijk, sizeof(uint32_t) * o.num_ao));
+
+        const double edge = 4.0 * h * (double)(1u << o.brick_level);
+        srand(1);
+        for (int i = 0; i < 3 * N; ++i) p[i] = o.origin[i % 3] + (float)(edge * rand() / RAND_MAX);
+        md_gto_iso_field_evaluate(field, p, N, 0, ref, NULL);
+        double worst = 0.0, most = 0.0, face = 0.0;
+        for (int i = 0; i < N; ++i) {
+            memset(phi, 0, sizeof(double) * s.num_ao);
+            for (uint32_t k = 0; k < o.num_shells; ++k) {
+                const double d[3] = { (double)p[3 * i] - sh[k].c[0], (double)p[3 * i + 1] - sh[k].c[1], (double)p[3 * i + 2] - sh[k].c[2] };
+                const double r2 = d[0] * d[0] + d[1] * d[1] + d[2] * d[2];
+                if (r2 > sh[k].c[3]) continue;
+                double R = 0.0;
+                for (uint32_t q = 0; q < sh[k].info[2]; ++q) R += prims[sh[k].info[3] + q][1] * exp(-prims[sh[k].info[3] + q][0] * r2);
+                for (uint32_t n = 0, ao = sh[k].info2[0]; n < sh[k].info[1]; ++n, ++ao) {
+                    const uint32_t e = o.ao_ijk[ao];
+                    phi[ao] = R * o.ao_nrm[ao] * pow(d[0], e & 15u) * pow(d[1], e >> 4 & 15u) * pow(d[2], e >> 8 & 15u);
+                }
+            }
+            double f = 0.0;
+            for (uint32_t k = 0; k < o.num_functions; ++k) {
+                double v = 0.0;
+                for (uint32_t ao = 0; ao < o.num_ao; ++ao) v += o.functions[(size_t)k * o.num_ao + ao] * phi[ao];
+                f += o.weight[k] * v * v;
+            }
+            worst = MD_MAX(worst, fabs(f - ref[i]));
+            most  = MD_MAX(most, fabs(ref[i]));
+        }
+        for (int i = 0; i < 3 * N; ++i) p[i] = o.origin[i % 3] + (float)(i % 3 == (i / 3) % 3 ? (i / 9 & 1) * edge : edge * rand() / RAND_MAX);
+        md_gto_iso_field_evaluate(field, p, N, 0, ref, NULL);
+        for (int i = 0; i < N; ++i) face = MD_MAX(face, fabs(ref[i]));
+        printf("  %-7s %u functions, level %u: %.1e off at most, of up to %.3f; %.1e at the faces of the box\n", iso_d_name[kind], o.num_functions, o.brick_level, worst, most, face);
+        EXPECT_GT(most, least);
+        EXPECT_LT(worst, 1.0e-5);
+        EXPECT_LT(face, least);
+        md_gto_iso_gpu_density_free(&o);
+        EXPECT_TRUE(o.shells == NULL && o.num_shells == 0);
+        EXPECT_FALSE(md_gto_iso_gpu_density_create(&o, &s.basis, s.xyz, 0, field, 0.0, h, alloc));
+        EXPECT_FALSE(md_gto_iso_gpu_density_create(&o, &s.basis, s.xyz, 0, field, least, 1.0e-4, alloc));      // too many cells
+        md_gto_iso_gpu_orbital_t orbital;
+        EXPECT_FALSE(md_gto_iso_gpu_orbital_create(&orbital, &s.basis, s.xyz, 0, field, least, h, alloc));      // each only its own
+        md_gto_iso_field_destroy(field);
+        iso_dens_prod_free(&pr);
+    }
+    md_gto_iso_field_t* orbital = md_gto_iso_field_create(&s.basis, s.xyz, 0, s.C, alloc);
+    EXPECT_FALSE(md_gto_iso_gpu_density_create(&first, &s.basis, s.xyz, 0, orbital, least, h, alloc));
+    md_gto_iso_field_destroy(orbital);
+    md_gto_iso_gpu_density_free(&first);
+    free(p); free(ref); free(phi);
+    iso_dens_src_free(&s);
+}
+
 // Random points around the molecule, a third of them near atoms where densities are steep.
 static void iso_dens_points(double* pts, int n, const iso_dens_src_t* s, iso_rng_t* rng) {
     double lo[3] = {DBL_MAX, DBL_MAX, DBL_MAX}, hi[3] = {-DBL_MAX, -DBL_MAX, -DBL_MAX};

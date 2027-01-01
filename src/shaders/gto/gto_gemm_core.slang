@@ -66,6 +66,13 @@
 #define GK     16               // k per chunk
 #define GC_END 0xFFFFFFFFu      // IGemmStager.stage: no more chunks
 
+// The staged chunks' multiply-adds: unrolled, but where a browser has to compile them while its user waits
+#ifndef MD_GPU_WGSL
+#define GC_UNROLL [ForceUnroll]
+#else
+#define GC_UNROLL
+#endif
+
 // The groupshared memory of a kernel's chunks: [0, GK GP) the A chunk [kk][r], [GK GP, GK (GP + GM)) the B chunk
 // [kk][mm]; after the core, the kernel's (the epilogues' reductions). Two kinds, a kernel's choice (measured per kernel,
 // RTX 3080):
@@ -159,9 +166,11 @@ interface IGemmTriEpilogue : IGemmEpilogue {
 };
 
 // A fence for groupshared memory without an execution barrier (for code that not every thread runs): on Vulkan
-// OpMemoryBarrier; on Metal simdgroup_barrier, as threadgroup_barrier would also wait for the other SIMD-groups
+// OpMemoryBarrier; on Metal simdgroup_barrier, as threadgroup_barrier would also wait for the other SIMD-groups; WGSL has
+// none, and a thread sees there what it wrote itself, and what the others wrote before the last barrier
 void gc_fence() {
     __target_switch {
+    case wgsl: return;
     case metal: __intrinsic_asm "simdgroup_barrier(mem_flags::mem_threadgroup)";
     default: GroupMemoryBarrier();
     }
@@ -274,11 +283,11 @@ void gemm_core_staged<let CP : int, let CM : int, let CTX : int, let CTY : int, 
         st.begin(m0, tid);
         for (;;) {
             GroupMemoryBarrierWithGroupSync();   // the previous chunk consumed (and the epilogue's staging)
-            const uint kn = st.stage(m0, tid);   // uniform
+            const uint kn = MD_SAME(st.stage(m0, tid), tid);   // uniform
             if (kn == GC_END) break;
             GroupMemoryBarrierWithGroupSync();   // the chunk staged
             if (S::kFull != 0) {
-                [ForceUnroll] for (int kk = 0; kk < GK; ++kk) gc_mac<CP, CM, R, M, Mem>(X, uint(kk), tx, ty);
+                GC_UNROLL for (int kk = 0; kk < GK; ++kk) gc_mac<CP, CM, R, M, Mem>(X, uint(kk), tx, ty);
             } else {
                 for (uint kk = 0u; kk < kn; ++kk) gc_mac<CP, CM, R, M, Mem>(X, kk, tx, ty);
             }
@@ -302,11 +311,11 @@ void gemm_core_tri<let CP : int, let CM : int, let CTX : int, let CTY : int, Mem
         st.begin(m0, tid);
         for (uint k0 = k_first;; k0 += uint(GK)) {
             GroupMemoryBarrierWithGroupSync();             // the previous chunk consumed
-            const uint kn = st.stage(m0, tid);             // uniform
+            const uint kn = MD_SAME(st.stage(m0, tid), tid);   // uniform
             if (kn == GC_END) break;
             GroupMemoryBarrierWithGroupSync();             // the chunk staged
             if (c0 < ncols && k0 <= c0) {                  // the chunks after the thread's own are zero in B
-                [ForceUnroll]
+                GC_UNROLL
                 for (int kk = 0; kk < GK; ++kk) gc_mac<CP, CM, R, M, Mem>(X, uint(kk), tx, ty);
                 if (k0 == c0) {
                     gc_fence();

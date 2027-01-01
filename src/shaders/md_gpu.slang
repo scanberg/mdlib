@@ -179,7 +179,9 @@ export T getDescriptorFromHandle<T>(DescriptorHandle<T> handle) where T : IOpaqu
 //                     goes. WGSL has no addresses: there it is an offset in
 //                     bytes into one buffer that has everything, md_heap.
 //   MD_IS_SET(p)      p != nullptr
-//   MD_PTR(T, a)      (T*)a, of an address that is kept as a number.
+//   MD_ADDRESS        uint64_t, an address that is kept as a number in memory.
+//                     WGSL has no such number, and its offset fits a uint.
+//   MD_PTR(T, a)      (T*)a, of such an address.
 //   MdAtomicPtr       uint*, of numbers that are counted on by atomics. WGSL
 //                     cannot bind a buffer both for these and for others, so
 //                     it is an offset in words into a second one. p[i] reads
@@ -201,6 +203,7 @@ export T getDescriptorFromHandle<T>(DescriptorHandle<T> handle) where T : IOpaqu
 typealias MdPtr<T> = T*;
 typealias MdAtomicPtr = uint*;
 #define MD_IS_SET(p)                       ((p) != nullptr)
+#define MD_ADDRESS                         uint64_t
 #define MD_PTR(T, a)                       (T*)(a)
 #define MD_AT(p, i)                        (p)[i]
 #define MD_ATOMIC_UINT                     uint
@@ -208,6 +211,7 @@ typealias MdAtomicPtr = uint*;
 #define MD_STORE(x, v)                     (x) = (v)
 #define MD_ATOMIC_ADD(x, v)                InterlockedAdd(x, v)
 #define MD_ATOMIC_OR(x, v)                 InterlockedOr(x, v)
+#define MD_ATOMIC_MIN(x, v)                InterlockedMin(x, v)
 #define MD_ATOMIC_MAX(x, v)                InterlockedMax(x, v)
 #define MD_ATOMIC_ADD_WAS(x, v, was)       InterlockedAdd(x, v, was)
 #define MD_ATOMIC_OR_WAS(x, v, was)        InterlockedOr(x, v, was)
@@ -240,13 +244,15 @@ struct MdAtomicPtr {
 };
 
 #define MD_IS_SET(p)                       ((p).at != 0u)
-#define MD_PTR(T, a)                       MdPtr<T>(uint(a))
+#define MD_ADDRESS                         uint
+#define MD_PTR(T, a)                       MdPtr<T>(a)
 #define MD_AT(p, i)                        md_heap_atomic[(p).at + uint(i)]
 #define MD_ATOMIC_UINT                     Atomic<uint>
 #define MD_LOAD(x)                         (x).load()
 #define MD_STORE(x, v)                     (x).store(v)
 #define MD_ATOMIC_ADD(x, v)                (x).add(v)
 #define MD_ATOMIC_OR(x, v)                 (x).or(v)
+#define MD_ATOMIC_MIN(x, v)                (x).min(v)
 #define MD_ATOMIC_MAX(x, v)                (x).max(v)
 #define MD_ATOMIC_ADD_WAS(x, v, was)       was = (x).add(v)
 #define MD_ATOMIC_OR_WAS(x, v, was)        was = (x).or(v)

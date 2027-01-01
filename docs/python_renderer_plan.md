@@ -270,12 +270,12 @@ viamd still draws its labels with ImGui. It could take the hiding from here.
 | | Python running | Saved page |
 |---|---|---|
 | Turn, zoom, pick | In the page | In the page |
-| Another orbital or isovalue, with WebGPU | In the page, as a mesh: 13 to 72 ms | The same |
-| Without WebGPU, and densities | Kernel, then the new mesh: 4 to 50 ms and up to 0.8 MB | Only those stored in it |
+| Another orbital, density or isovalue, with WebGPU | In the page, as a mesh: 13 to 72 ms, a density up to 0.2 s | The same |
+| Without WebGPU | Kernel, then the new mesh: 4 to 50 ms and up to 0.8 MB | Only those stored in it |
 
 So one player, fed in two ways: from the page itself, or by messages from Python (an anywidget).
 
-**Orbitals in the page.** For pages that are kept, and for a kernel on another computer, which the page can not ask. It ends in a mesh, not in
+**Orbitals and densities in the page.** For pages that are kept, and for a kernel on another computer, which the page can not ask. It ends in a mesh, not in
 rays through a volume: the ray tracing, translucent layers and coloring by a field all need triangles. The kernels that there are do it, by
 WebGPU. *Done*, in Chrome:
 
@@ -284,6 +284,9 @@ WebGPU. *Done*, in Chrome:
 - The meshes are as those of Vulkan: for orbitals of 105, 229 and 552 functions, at a tenth of the isovalue to ten times as much, all vertices are
   within 0.002 bohr of the surface, which is closed, and has the same number of parts and the same area.
 - Any isovalue of an orbital takes 13 to 72 ms on a GTX 1060, with the mesh read back for WebGL2.
+- Densities share 15 of the kernels and have 4 of their own, which are 49 kB together and take 2 s to compile. They go by the matrix (the D form),
+  whatever they are of, and not by the squares of their functions, which are more kernels for what is faster only when there are few of them. The
+  meshes are held against the same: 17 to 75 ms for 105 and 229 functions, 0.1 to 0.2 s for 552.
 
 **What it takes in the kernels.** One source is enough for all: compiled for Vulkan they are the same as before, to the byte but for the order of two
 stores. What differs is behind words of `md_gpu.slang`, which has them in its section "WebGPU".
@@ -293,17 +296,21 @@ stores. What differs is behind words of `md_gpu.slang`, which has them in its se
   (`MD_SAME`, by `workgroupUniformLoad`).
 - *Subgroups* are not needed, and Firefox and Safari do not have them: with each thread as one of its own the mesh is the same, as fast.
 - *Groups of 256* at most is what every device has. Two kernels have 512 elsewhere, which is one number in them.
+- *Memory of a group* is 16 kB in any browser, and a density's kernels take 32. Most devices have it, and a page asks for it.
+- *Loops* are not unrolled for a browser where that made the kernels of a density compile for 25 s instead of 2. The surface of the density of
+  5-helicene takes 0.16 s that way, and took 0.4 before.
+- *Tables of addresses* hold offsets there: 4 bytes each, and not 8 (`MD_ADDRESS`).
 
 **What it takes in the page.** For one orbital the part of the host is small: three times it reads a few numbers back, which say how large the next
-buffers are. It is a file of JavaScript in pymdlib (`orbital.js`), so neither a WebGPU backend of md_gpu nor mdlib as WebAssembly is needed for it. The
+buffers are. It is a file of JavaScript in pymdlib (`isosurface.js`), so neither a WebGPU backend of md_gpu nor mdlib as WebAssembly is needed for it. The
 page gets what `md_gto_iso` makes of the basis and an orbital (`md_gto_iso_gpu_orbital_create`), 2 to 7 kB for each of all orbitals, instead of a mesh of
-0.1 to 0.8 MB. Its player gets a mesh as before.
+0.1 to 0.8 MB. Its player gets a mesh as before. Of a density it gets the functions that it is the weighted squares of
+(`md_gto_iso_gpu_density_create`), 5 to 170 kB for 5-helicene, and makes the matrix of them itself, which is 700.
 
 **Where it works.** Only in secure pages: a file, `localhost` and https, also in the sandboxed frame of a notebook. Not in a notebook of another
 computer by http. There, and in a browser without WebGPU, a page shows the meshes that are stored in it, as now.
 
-*Not tried:* densities, which go through other and larger kernels with 64 bit addresses in their buffers; Firefox, Safari, phones and GPUs of
-others than NVIDIA. For the Intel HD 530 Chrome has no WebGPU.
+*Not tried:* Firefox, Safari, phones and GPUs of others than NVIDIA. For the Intel HD 530 Chrome has no WebGPU.
 
 The other two ways would work in every browser, and are for when that is asked for: values by a fragment shader of WebGL2 and triangles by
 JavaScript, which is a second way to a mesh to write and to hold against the first, and mdlib as WebAssembly, by one thread, where the HOMO of
@@ -496,7 +503,7 @@ error. HDF5 linked statically. The basis sets as package data.
 within 0.3 of 255 of the page in the mean. Surfaces colored by the ESP, ELF and LOL. Volumes in the
 page: their shaders compile as GLSL ES 300, but have not been run there.
 
-**Later.** Densities calculated in the page too. md_gl on md_gpu's raster side, before Apple removes OpenGL.
+**Later.** md_gl on md_gpu's raster side, before Apple removes OpenGL.
 
 ## Risks
 

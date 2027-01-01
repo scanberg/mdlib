@@ -137,7 +137,7 @@ struct IsoArgs {
     MdPtr<float>     fn_tail;     // per function: bound of what the shells dropped from a box can add
     MdPtr<uint>      plist;       // corners: the lattice points to evaluate, brick << 7 | point
     MdPtr<float>     wts;         // canon: per field 3 x fn_stride weights: w a, w a^2, w a b (a even, b = a + 1)
-    MdPtr<uint64_t>  dmat_at;     // dform: per matrix the address of its tiles (256 floats per entry of dm_map): dmat_of
+    MdPtr<MD_ADDRESS> dmat_at;    // dform: per matrix the address of its tiles (256 floats per entry of dm_map): dmat_of
     MdPtr<uint>      fdmat;       // dform: per field, its matrix
     MdPtr<float>     drs;         // dform: per matrix and AO mu, sum over nu of |D_mu nu| / |nrm_nu| (the octree's tails)
     MdPtr<float4>    dprop;       // dform: per matrix: (2 eps)^2 sum |D raw|, 4 eps, positive semidefinite (1), -
@@ -2437,9 +2437,9 @@ groupshared uint  d_nsh;                 // shells listed
 groupshared uint  d_atot;                // A, the local AOs
 groupshared uint  d_ovf;                 // the list overflowed
 groupshared uint  d_any;
-groupshared uint   d_first;               // the D form's passes: the first row still to do
+groupshared MD_ATOMIC_UINT d_first;       // the D form's passes: the first row still to do
 groupshared float3 d_ref;                 // where it is
-groupshared uint   d_in[4];               // the rows of the pass, a bit each
+groupshared MD_ATOMIC_UINT d_in[4];       // the rows of the pass, a bit each
 
 uint d_sh(uint i)  { return d_ent[i] & ((1u << D_SHB) - 1u); }
 uint d_loc(uint i) { return d_ent[i] >> D_SHB; }
@@ -2472,7 +2472,7 @@ void d_list_gs(float3 lo, float3 hi, uint tid, float reach, uint gs) {
             bool in = b + tid < min(b0 + uint(D_BL), nblk) && all(a.shell_box[2u * bi].xyz <= hi) && all(a.shell_box[2u * bi + 1u].xyz >= lo);
             uint at = iso_group_prefix_sum(in ? 1u : 0u, tid, gs, tot);
             if (in) d_ent[uint(D_LS) + found + at] = bi;
-            found += tot;
+            found += MD_SAME(tot, tid);
         }
         GroupMemoryBarrierWithGroupSync();
         for (uint k = 0u; k < found; k += gs / SHELL_BLOCK) {
@@ -2527,7 +2527,7 @@ void d_list_gs(float3 lo, float3 hi, uint tid, float reach, uint gs) {
 #define DQ_PMAX 8                        // primitives per staged shell in groupshared memory (more: global memory)
 #define DQ_CAP  512                      // chunks in the table: at most 8192 local AOs (more: as for D_LS)
 
-groupshared uint   dq_tab[DQ_CAP / 2];   // per chunk q, 16 bits: the local shell holding local AO 16 q
+groupshared MD_ATOMIC_UINT dq_tab[DQ_CAP / 2];   // per chunk q, 16 bits: the local shell holding local AO 16 q
 groupshared float4 dq_cs[2 * D_CH];      // [buffer][staged shell]: centre, r^2 cutoff
 groupshared uint   dq_ci[2 * D_CH];      // l | ncart << 4 | nprim << 8 | 1 << 31 when its primitives are read globally
 groupshared int    dq_rb[2 * D_CH];      // chunk row of its first AO (negative: it began in the chunk before)
@@ -2538,7 +2538,7 @@ groupshared uint   dq_jao[2 * 128];      // [tile parity][column]: global AO (IN
 groupshared uint   dq_rtao[2 * D_CH];    // [buffer][chunk row]: its place in the tiles' AO order (dm_tao)
 groupshared float  dq_rnrm[2 * D_CH];    //                      and its normalization
 
-uint dq_first(uint q) { return (dq_tab[q >> 1] >> ((q & 1u) * 16u)) & 0xFFFFu; }
+uint dq_first(uint q) { return (MD_LOAD(dq_tab[q >> 1]) >> ((q & 1u) * 16u)) & 0xFFFFu; }
 
 // Chunk q's shells: the first local shell and how many (at most 16)
 uint2 dq_span(uint q, uint nq) {
@@ -2553,12 +2553,12 @@ uint2 dq_span(uint q, uint nq) {
 
 // The chunk table from the local list (all gs threads; barriers inside)
 void dq_table(uint tid, uint gs, uint nq) {
-    for (uint k = tid; k < (nq + 1u) / 2u; k += gs) dq_tab[k] = 0u;
+    for (uint k = tid; k < (nq + 1u) / 2u; k += gs) MD_STORE(dq_tab[k], 0u);
     GroupMemoryBarrierWithGroupSync();
     for (uint i = tid; i < d_nsh; i += gs) {
         uint off = d_loc(i), end = d_off(i + 1u);
         uint q = (off + uint(D_CH) - 1u) / uint(D_CH);    // a shell holds at most 15 AOs: one multiple of 16 at most
-        if (q * uint(D_CH) < end) InterlockedOr(dq_tab[q >> 1], i << ((q & 1u) * 16u));
+        if (q * uint(D_CH) < end) MD_ATOMIC_OR(dq_tab[q >> 1], i << ((q & 1u) * 16u));
     }
     GroupMemoryBarrierWithGroupSync();
 }
@@ -2799,7 +2799,7 @@ struct IsoDvertEpilogue<Mem : IGcMem> : IGemmEpilogue {
         IsoArgs a = MD_ARGS;
         uint c = m0 / uint(D_CH) + tx - pad;               // the wave's chunk of columns (in the padding: wraps, past the end)
         uint2 sp = c < nq ? dq_span(c, nq) : uint2(0u, 0u);
-        [ForceUnroll] for (int v = 0; v < R; ++v) {
+        GC_UNROLL for (int v = 0; v < R; ++v) {
             GroupMemoryBarrierWithGroupSync();
             [ForceUnroll] for (int k = 0; k < M; ++k) Mem::st(uint(k) * 32u * uint(NW) + tid, X[v][k]);
             gc_fence();
@@ -2908,7 +2908,7 @@ void gemm_dform<let VERT : int>(uint3 gid, uint tid) {
     bool todo, out_active;
     float3 p, at;                                          // the row's point, and where the row counts as being
     if (VERT == 0) {
-        uint total = a.count_in[0];
+        uint total = MD_SAME(a.count_in[0], tid);
         uint e0 = node_index(gid) * uint(G_GROUP);
         if (e0 >= total) return;                           // uniform per group
         todo = e0 + 4u * pg + ce < total;
@@ -2963,16 +2963,17 @@ void gemm_dform<let VERT : int>(uint3 gid, uint tid) {
     const uint unit = VERT <= 1 ? 4u * pg + ce : pg;       // the row this thread makes AO values for (the parts: a point's 4)
     float reach = a.pass_reach;
     for (;;) {
-        if (tid == 0u) { d_first = INVALID; [ForceUnroll] for (int k = 0; k < 4; ++k) d_in[k] = 0u; }
+        if (tid == 0u) { MD_STORE(d_first, INVALID); [ForceUnroll] for (int k = 0; k < 4; ++k) MD_STORE(d_in[k], 0u); }
         GroupMemoryBarrierWithGroupSync();
-        if (todo) InterlockedMin(d_first, unit);
+        if (todo) MD_ATOMIC_MIN(d_first, unit);
         GroupMemoryBarrierWithGroupSync();
-        uint first = d_first;                              // uniform
+        uint first = MD_SAME(MD_LOAD(d_first), tid);       // uniform
         if (first == INVALID) break;
         if (unit == first) d_ref = at;
         GroupMemoryBarrierWithGroupSync();
         const bool in = todo && (unit == first || all(abs(at - d_ref) <= reach));     // the first whatever it is: every pass ends a row
-        if (in) InterlockedOr(d_in[unit >> 5], 1u << (unit & 31u));
+        if (in) MD_ATOMIC_OR(d_in[unit >> 5], 1u << (unit & 31u));
+#ifndef MD_GPU_WGSL
         {
             uint lanes = WaveGetLaneCount();
             uint w = min(iso_wave_index(tid, lanes), 31u);
@@ -2990,12 +2991,28 @@ void gemm_dform<let VERT : int>(uint3 gid, uint tid) {
             GroupMemoryBarrierWithGroupSync();
         }
         float3 glo = g_lohi[0].xyz, ghi = g_lohi[1].xyz;
-        const bool out_in = out_active && ((d_in[(tid >> 5) & 3u] >> (tid & 31u)) & 1u) != 0u;
+#else
+        // by the threads themselves, in the core's memory, which is free here
+        [ForceUnroll] for (int k = 0; k < 3; ++k) {
+            IsoGd::st(6u * tid + uint(k), in ? p[k] : 3.0e38);
+            IsoGd::st(6u * tid + 3u + uint(k), in ? p[k] : -3.0e38);
+        }
+        GroupMemoryBarrierWithGroupSync();
+        if (tid < 6u) {
+            float x = IsoGd::ld(tid);
+            for (uint k = 1u; k < GS; ++k) x = tid < 3u ? min(x, IsoGd::ld(6u * k + tid)) : max(x, IsoGd::ld(6u * k + tid));
+            IsoGd::st(6u * GS + tid, x);
+        }
+        GroupMemoryBarrierWithGroupSync();
+        float3 glo = float3(IsoGd::ld(6u * GS), IsoGd::ld(6u * GS + 1u), IsoGd::ld(6u * GS + 2u));
+        float3 ghi = float3(IsoGd::ld(6u * GS + 3u), IsoGd::ld(6u * GS + 4u), IsoGd::ld(6u * GS + 5u));
+#endif
+        const bool out_in = out_active && ((MD_LOAD(d_in[(tid >> 5) & 3u]) >> (tid & 31u)) & 1u) != 0u;
         d_list_gs(glo, ghi, tid, 1.0, GS);
-        uint A = d_atot;
+        uint A = MD_SAME(d_atot, tid);
         uint nq = (A + uint(D_CH) - 1u) / uint(D_CH);
-        if (d_ovf != 0u || nq > uint(DQ_CAP)) {            // uniform: too many shells reach the pass's box
-            if (any(ghi > glo) && reach > 1.0e-3) { reach *= 0.5; continue; }      // fewer rows (one point: no fewer)
+        if (MD_SAME_IF(d_ovf != 0u || nq > uint(DQ_CAP), tid)) {     // uniform: too many shells reach the pass's box
+            if (MD_SAME_IF(any(ghi > glo), tid) && reach > 1.0e-3) { reach *= 0.5; continue; }      // fewer rows (one point: no fewer)
             if (tid == 0u) {
                 MD_ATOMIC_ADD(MD_AT(a.counters, 7), 1u);         // one point that many shells reach: the values would be wrong
                 // for the report: the largest such box's extent (a float's bits order as the float for
@@ -3047,7 +3064,7 @@ void gemm_dform<let VERT : int>(uint3 gid, uint tid) {
             GroupMemoryBarrierWithGroupSync();
             if (need) d_any = 1u;
             GroupMemoryBarrierWithGroupSync();
-            if (d_any == 0u) continue;
+            if (MD_SAME(d_any, tid) == 0u) continue;
             float part[4] = {0.0, 0.0, 0.0, 0.0};          // rows 4 pg + v: Phi . T over this wave's column chunks
 
             IsoDformStager<VERT, IsoGd> st;
@@ -3119,6 +3136,11 @@ void gemm_dform<let VERT : int>(uint3 gid, uint tid) {
 #define OD_ROWS 2                        // rows per thread
 #define OD_FAM  8                        // the nodes of a group
 #define OD_SUMS 6                        // a child's sums
+#ifndef MD_GPU_WGSL
+#define OD_UNROLL [ForceUnroll]
+#else
+#define OD_UNROLL                        // a browser has to compile it while the user waits: unrolled, 20 s
+#endif
 groupshared float  od_q[OD_BLK * 3 * OD_FAM];   // a block of local AOs, per child: p, e, m, with the AO's normalization
 groupshared uint   od_t[OD_BLK];                // where its row of D is
 groupshared float  od_sum[32 * OD_SUMS * OD_FAM];   // per wave
@@ -3130,11 +3152,28 @@ void od_box(uint3 n0, uint c, out float3 lo, out float3 hi, out float3 cen) {
     octree_box(uint4(n0 + uint3(c & 1u, (c >> 1) & 1u, (c >> 2) & 1u), 0u), lo, hi, cen);
 }
 
+#ifdef MD_GPU_WGSL
+// The threads' sums into od_sum, through the block's memory: half of them at a time, which is what it has room for (barriers inside)
+void od_gather(float own[OD_FAM * OD_SUMS], uint tid) {
+    static const int HALF = OD_FAM * OD_SUMS / 2;         // OD_BLK of each fit od_q
+    OD_UNROLL for (int h = 0; h < 2; ++h) {
+        GroupMemoryBarrierWithGroupSync();
+        OD_UNROLL for (int i = 0; i < HALF; ++i) od_q[uint(i * OD_BLK) + tid] = own[h * HALF + i];
+        GroupMemoryBarrierWithGroupSync();
+        if (tid < uint(HALF)) {
+            float s = 0.0;
+            for (uint k = 0u; k < uint(OD_BLK); ++k) s += od_q[tid * uint(OD_BLK) + k];
+            od_sum[uint(h * HALF) + tid] = s;
+        }
+    }
+}
+#endif
+
 [shader("compute")]
 [numthreads(G_GROUP, 1, 1)]
 void iso_octree_dform(uint3 gid : SV_GroupID, uint tid : SV_GroupIndex) {
     IsoArgs a = MD_ARGS;
-    const uint n0 = (node_index(gid) * a.grid_mul + a.grid_max) * uint(OD_FAM), nn = min(a.count_in[0], a.cap);
+    const uint n0 = (node_index(gid) * a.grid_mul + a.grid_max) * uint(OD_FAM), nn = MD_SAME(min(a.count_in[0], a.cap), tid);
     if (n0 >= nn) return;                                 // uniform per group
     const uint4 node = a.nodes_in[n0];                    // the first of them; all have their parent's sheet bits
     const uint fam = min(nn - n0, uint(OD_FAM));          // 1: the root alone
@@ -3143,40 +3182,47 @@ void iso_octree_dform(uint3 gid : SV_GroupID, uint tid : SV_GroupIndex) {
     od_box(node.xyz, fam - 1u, lo, fhi, cen);
     if (tid < uint(OD_FAM)) od_keep[tid] = 0u;
     d_list(flo, fhi, tid, 1.0 + 16.0 * U);
-    const bool ovf = d_ovf != 0u;
-    const uint A = d_atot;
+    const bool ovf = MD_SAME_IF(d_ovf != 0u, tid);
+    const uint A = MD_SAME(d_atot, tid);
     const uint n = a.num_ao, nt16 = a.dm_nt * 16u;
+#ifndef MD_GPU_WGSL
     const uint lanes = WaveGetLaneCount();
     const uint w = min(iso_wave_index(tid, lanes), 31u);
     const uint nw = min(iso_num_waves(G_GROUP, lanes), 32u);
+#else
+    const uint nw = 1u;                                   // the threads' sums go into the first wave's: od_gather
+#endif
 
     // a composite set (LOL, ELF): matrix u the density of spin u, bounded for field 0 (node bit 0)
     const bool comp = a.comp_kind != 0u;
     for (uint u = 0u; u < a.num_dmat; ++u) {
         bool any = comp && (node.w & 1u) != 0u;
         for (uint f = 0u; f < a.num_fields && !comp; ++f) any = any || (((node.w >> (2u * f)) & 3u) != 0u && a.fdmat[f] == u);
-        if (!any) {                                        // uniform
+        if (MD_SAME_IF(!any, tid)) {                       // uniform
             if (comp && tid < uint(OD_FAM)) od_rho[min(u, 1u) * uint(OD_FAM) + tid] = float2(0.0, 0.0);
             continue;
         }
         MdPtr<float> D = dmat_of(u);
         if (tid == 0u) for (uint i = 0u; i < nw * uint(OD_SUMS * OD_FAM); ++i) od_sum[i] = 0.0;
+#ifdef MD_GPU_WGSL
+        float own[OD_FAM * OD_SUMS] = {};
+#endif
         for (uint pb = 0u; pb < A && !ovf; pb += uint(OD_BLK * OD_ROWS)) {
             uint tr[OD_ROWS];
-            [ForceUnroll] for (int r = 0; r < OD_ROWS; ++r) {
+            OD_UNROLL for (int r = 0; r < OD_ROWS; ++r) {
                 const uint la = pb + uint(r * OD_BLK) + tid;
                 const uint ls = d_find(min(la, A - 1u));
                 tr[r] = a.dm_tao[a.shells[d_sh(ls)].info2.x + min(la, A - 1u) - d_off(ls)];
             }
             float g[OD_ROWS][OD_FAM], h[OD_ROWS][OD_FAM], k[OD_ROWS][OD_FAM];      // D p, |D| e, |D| m
-            [ForceUnroll] for (int r = 0; r < OD_ROWS; ++r) [ForceUnroll] for (int c = 0; c < OD_FAM; ++c) { g[r][c] = 0.0; h[r][c] = 0.0; k[r][c] = 0.0; }
+            OD_UNROLL for (int r = 0; r < OD_ROWS; ++r) OD_UNROLL for (int c = 0; c < OD_FAM; ++c) { g[r][c] = 0.0; h[r][c] = 0.0; k[r][c] = 0.0; }
             for (uint qb = 0u; qb < A; qb += uint(OD_BLK)) {
                 GroupMemoryBarrierWithGroupSync();
                 {
                     const uint la = qb + tid;
                     const uint ls = d_find(min(la, A - 1u)), ln = min(la, A - 1u) - d_off(ls);
                     uint ao = 0u;
-                    [ForceUnroll] for (int c = 0; c < OD_FAM; ++c) {
+                    OD_UNROLL for (int c = 0; c < OD_FAM; ++c) {
                         float mid = 0.0, rad = 0.0, pc = 0.0, dev = 0.0;
                         if (la < A) {
                             od_box(node.xyz, uint(c), lo, hi, cen);
@@ -3195,19 +3241,19 @@ void iso_octree_dform(uint3 gid : SV_GroupID, uint tid : SV_GroupIndex) {
                 const uint qn = min(uint(OD_BLK), A - qb);
                 for (uint v = 0u; v < qn; v += 4u) {
                     float d[4][OD_ROWS];
-                    [ForceUnroll] for (int j = 0; j < 4; ++j) {
+                    OD_UNROLL for (int j = 0; j < 4; ++j) {
                         const uint ti = min(od_t[v + uint(j)], nt16 - 1u);
-                        [ForceUnroll] for (int r = 0; r < OD_ROWS; ++r) {
+                        OD_UNROLL for (int r = 0; r < OD_ROWS; ++r) {
                             const uint tl = min(ti, tr[r]), th = max(ti, tr[r]);
                             const uint e = gto_dmat_entry(a.dm_map, a.dm_nt, a.dm_fmt, tl >> 4, th >> 4);
                             d[j][r] = e == GTO_DMAT_NONE ? 0.0 : D[e * 256u + (tl & 15u) * 16u + (th & 15u)];
                         }
                     }
-                    [ForceUnroll] for (int j = 0; j < 4; ++j) {
-                        [ForceUnroll] for (int c = 0; c < OD_FAM; ++c) {
+                    OD_UNROLL for (int j = 0; j < 4; ++j) {
+                        OD_UNROLL for (int c = 0; c < OD_FAM; ++c) {
                             const uint o = (v + uint(j)) * uint(3 * OD_FAM) + uint(3 * c);
                             const float pc = od_q[o], dev = od_q[o + 1u], mag = od_q[o + 2u];
-                            [ForceUnroll] for (int r = 0; r < OD_ROWS; ++r) {
+                            OD_UNROLL for (int r = 0; r < OD_ROWS; ++r) {
                                 g[r][c] += d[j][r] * pc; h[r][c] += abs(d[j][r]) * dev; k[r][c] += abs(d[j][r]) * mag;
                             }
                         }
@@ -3215,10 +3261,10 @@ void iso_octree_dform(uint3 gid : SV_GroupID, uint tid : SV_GroupIndex) {
                 }
             }
             // the rows' part of the children's sums (in any order: the allowances below cover it)
-            [ForceUnroll] for (int c = 0; c < OD_FAM; ++c) {
+            OD_UNROLL for (int c = 0; c < OD_FAM; ++c) {
                 float sm[OD_SUMS] = {0.0, 0.0, 0.0, 0.0, 0.0, 0.0};   // p D p, sum |g| e, sum e k, sum e h, m |D| m, sum m rs
                 od_box(node.xyz, uint(c), lo, hi, cen);
-                [ForceUnroll] for (int r = 0; r < OD_ROWS; ++r) {
+                OD_UNROLL for (int r = 0; r < OD_ROWS; ++r) {
                     const uint la = pb + uint(r * OD_BLK) + tid;
                     if (la >= A) continue;
                     const uint ls = d_find(la);
@@ -3230,18 +3276,25 @@ void iso_octree_dform(uint3 gid : SV_GroupID, uint tid : SV_GroupIndex) {
                     sm[0] += pc * gn; sm[1] += abs(gn) * dev; sm[2] += dev * kn; sm[3] += dev * hn; sm[4] += mag * kn;
                     sm[5] += mag * a.drs[u * n + ao];
                 }
-                [ForceUnroll] for (int x = 0; x < OD_SUMS; ++x) {
+                OD_UNROLL for (int x = 0; x < OD_SUMS; ++x) {
+#ifndef MD_GPU_WGSL
                     const float t = WaveActiveSum(sm[x]);
                     if (WaveIsFirstLane()) od_sum[(w * uint(OD_FAM) + uint(c)) * uint(OD_SUMS) + uint(x)] += t;
+#else
+                    own[c * OD_SUMS + x] += sm[x];
+#endif
                 }
             }
         }
+#ifdef MD_GPU_WGSL
+        od_gather(own, tid);
+#endif
         GroupMemoryBarrierWithGroupSync();
         if (tid < uint(OD_FAM)) {                          // a thread per child
             float2 rho = float2(-3.0e38, 3.0e38);
             if (!ovf) {
                 float t[OD_SUMS] = {0.0, 0.0, 0.0, 0.0, 0.0, 0.0};
-                for (uint i = 0u; i < nw; ++i) [ForceUnroll] for (int x = 0; x < OD_SUMS; ++x) t[x] += od_sum[(i * uint(OD_FAM) + tid) * uint(OD_SUMS) + uint(x)];
+                for (uint i = 0u; i < nw; ++i) OD_UNROLL for (int x = 0; x < OD_SUMS; ++x) t[x] += od_sum[(i * uint(OD_FAM) + tid) * uint(OD_SUMS) + uint(x)];
                 const float4 pr = a.dprop[u];
                 const float gam = float(A + 8u) * 2.0 * U;
                 const float tail = pr.x + pr.y * t[5] * (1.0 + gam);
