@@ -107,7 +107,6 @@ are beside it or in its sources.
 
 | | For | License |
 |---|---|---|
-| [hybrid-36](http://cci.lbl.gov/hybrid_36/) | Numbers of atoms past 99999 in pdb files | Unrestricted |
 | [SIMDe](https://github.com/simd-everywhere/simde) | The vector instructions, on any processor | MIT |
 | [xxHash](https://github.com/Cyan4973/xxHash) | Hashing | BSD-2-Clause |
 | [DejaVu](https://dejavu-fonts.github.io) | The small font of labels | Bitstream Vera |

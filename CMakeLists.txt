@@ -883,7 +883,6 @@ target_include_directories(mdlib
   PRIVATE
   ${GEN_DIR}
   gen/
-  ext/hy36/
 )
 
 if (MD_ENABLE_GPU)

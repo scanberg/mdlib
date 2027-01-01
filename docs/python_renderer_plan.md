@@ -575,7 +575,6 @@ page: their shaders compile as GLSL ES 300, but have not been run there.
   no GPU. The kernels run there too, by Vulkan on the processor (lavapipe): an orbital and densities came out as exact as on a GPU.
 - **Two copies of the draw code**, C and JavaScript. The shaders are shared, and the comparison in CI holds the rest together.
 - **Kernel compile times** of seconds, the first time on each machine. Say so while it happens; consider a pipeline cache.
-- **Licenses.** mdlib is MIT, but `ext/hy36` and the basis sets carry no license file here. Settle that before stage 4.
 
 ## Open
 

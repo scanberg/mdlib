@@ -24,8 +24,6 @@
 #include <core/md_executor.h>
 #include <core/md_reader.h>
 
-#include <hybrid_36_c.h>
-
 #include <stdio.h>
 
 #ifdef __cplusplus
@@ -64,27 +62,87 @@ static inline char extract_char(md_str_t line, size_t idx) {
     return line.ptr[idx - 1];
 }
 
-// An atom serial or a residue sequence number: a decimal number, past the width of its field hybrid-36 (A0000, then
-// a0000: a letter first). 0 where the field holds neither, counted in num_bad: "*****" past the width, which many
-// writers put there, or the hexadecimal VMD writes past 99999 ("186a0" for 100000), which is not hybrid-36 (a number
-// which begins with a digit is decimal) and cannot be told from decimal where it has no letter (18700, 100096). Such a
-// file is read by the order of its atoms; only CONECT records refer to atoms by their serials.
+// Atom serials and residue sequence numbers are in fields of 5 and 4 characters. What is past 99999 and 9999 there is in
+// hybrid-36 (Grosse-Kunstleve, http://cci.lbl.gov/hybrid_36): in base 36 and with a letter first, which no decimal number
+// has. A0000 is 100000, and after ZZZZZ comes a0000, in small letters throughout.
+typedef struct pdb_id_range_t {
+    int32_t decimals;   // 10^width, the first that is not decimal
+    int32_t place;      // 36^(width - 1), of which there are 26 in capital letters and then 26 in small ones
+} pdb_id_range_t;
+
+static inline pdb_id_range_t pdb_id_range(int width) {
+    pdb_id_range_t r = {10, 1};
+    for (int i = 1; i < width; ++i) {
+        r.decimals *= 10;
+        r.place    *= 36;
+    }
+    return r;
+}
+
+static bool pdb_id_from_hybrid36(int32_t* out, const char* str, int width) {
+    const char a = str[0] >= 'a' ? 'a' : 'A';
+    int32_t value = 0;
+    for (int i = 0; i < width; ++i) {
+        const char c = str[i];
+        if (md_ascii_is_digit(c))      value = value * 36 + (c - '0');
+        else if (c >= a && c < a + 26) value = value * 36 + (c - a) + 10;
+        else return false;
+    }
+    const pdb_id_range_t r = pdb_id_range(width);
+    *out = value - 10 * r.place + r.decimals + (a == 'a' ? 26 * r.place : 0);
+    return true;
+}
+
+// The field of a number, width characters and a zero, flush right. '*' throughout and false where it has no place in it
+static bool pdb_id_to_str(char* out, int width, int32_t value) {
+    const pdb_id_range_t r = pdb_id_range(width);
+    const bool fits = -r.decimals / 10 < value && value - r.decimals < 52 * r.place;
+    md_memset(out, fits ? ' ' : '*', (size_t)width);
+    out[width] = '\0';
+    if (!fits) return false;
+
+    int32_t rest = value < 0 ? -value : value, base = 10;
+    char a = 'A';
+    if (value >= r.decimals) {
+        rest -= r.decimals;
+        if (rest >= 26 * r.place) {
+            rest -= 26 * r.place;
+            a = 'a';
+        }
+        rest += 10 * r.place;
+        base  = 36;
+    }
+    int i = width;
+    do {
+        const int digit = rest % base;
+        out[--i] = (char)(digit < 10 ? '0' + digit : a + digit - 10);
+        rest /= base;
+    } while (rest);
+    if (value < 0) out[--i] = '-';
+    return true;
+}
+
+// An atom serial or a residue sequence number, with blanks on either side: 0 where there is nothing else. 0 too where the
+// field holds no number, counted in num_bad: "*****" past the width, which many writers put there, or the hexadecimal VMD
+// writes past 99999 ("186a0" for 100000), which is not hybrid-36 (a number which begins with a digit is decimal) and cannot
+// be told from decimal where it has no letter (18700, 100096). Such a file is read by the order of its atoms; only CONECT
+// records refer to atoms by their serials.
 static inline int32_t parse_id(md_str_t line, size_t beg, size_t end, uint32_t* num_bad) {
     const uint32_t len = (uint32_t)(end - beg) + 1;
     const char* c = line.ptr + beg - 1;
-    // Most are blanks and then digits (or blanks alone, 0), which hybrid-36 reads as decimal too
     uint32_t i = 0;
     while (i < len && c[i] == ' ') ++i;
+    if (i == len) return 0;
+
+    const bool negative = c[i] == '-';
+    const uint32_t first = i + negative;
     int32_t value = 0;
-    uint32_t j = i;
-    while (j < len && md_ascii_is_digit(c[j])) value = value * 10 + (c[j++] - '0');
-    if (j == len) return value;
-    // hy36decode reads hybrid-36 where the field begins with a letter and decimal otherwise, where only a '-' or a blank
-    // (after digits, which it takes as a 0) is something more: anything else ('*****', VMD's hexadecimal) it rejects
-    int32_t res = 0;
-    if ((md_ascii_is_alpha(c[0]) || c[j] == '-' || c[j] == ' ') && !hy36decode(len, c, len, &res)) {
-        return res;
-    }
+    for (i = first; i < len && md_ascii_is_digit(c[i]); ++i) value = value * 10 + (c[i] - '0');
+    const bool any = i > first;
+    while (i < len && c[i] == ' ') ++i;
+    if (any && i == len) return negative ? -value : value;
+
+    if (md_ascii_is_alpha(c[0]) && pdb_id_from_hybrid36(&value, c, (int)len)) return value;
     if (num_bad) *num_bad += 1;
     return 0;
 }
@@ -1532,13 +1590,6 @@ static bool pdb_load(md_system_t* sys, md_system_state_t* state, md_reader_i* sr
     // Add default unknown particle type at index 0
     md_particle_type_find_or_add(&sys->atom.type, MD_STR_LIT("Unk"), 0, 0.0f, 0.0f, 0, 0, sys->alloc);
 
-    // hy36decode fills its tables of digits on its first call, unguarded (a second thread would read them half filled):
-    // once here, before the tasks call it
-    {
-        int unused;
-        hy36decode(5, "    1", 5, &unused);
-    }
-
     bool result = false;
     bool tail = false;      // gone to the end of the file, for its CONECT records
     for (;;) {
@@ -1862,11 +1913,8 @@ bool md_pdb_system_write_state_to_file(md_file_t file, const struct md_system_t*
         int idx = atom_indices ? atom_indices[i] : (int)i;
 
         char atom_id[6] = "";
-        {
-            const char* errmsg = hy36encode(5, idx + 1, atom_id);
-            if (errmsg) {
-                MD_LOG_DEBUG("Failed to encode atom index '%d', error: %s. This atom will be written with a default atom id of 1", idx + 1, errmsg);
-            }
+        if (!pdb_id_to_str(atom_id, 5, idx + 1)) {
+            MD_LOG_DEBUG("The serial %d of an atom does not fit in its field, and is written as '%s'", idx + 1, atom_id);
         }
         
         // Get element symbol
@@ -1893,11 +1941,8 @@ bool md_pdb_system_write_state_to_file(md_file_t file, const struct md_system_t*
         const md_part_idx_t part_idx = md_system_part_find_by_atom_idx(sys, idx);
 
         char res_seq_str[5] = "";
-        {
-            const char* errmsg = hy36encode(4, res_seq, res_seq_str);
-            if (errmsg) {
-                MD_LOG_DEBUG("Failed to encode residue sequence id '%d' for atom index %d, error: %s.", res_seq, idx, errmsg);
-            }
+        if (!pdb_id_to_str(res_seq_str, 4, res_seq)) {
+            MD_LOG_DEBUG("The sequence number %d of the residue of atom %d does not fit in its field, and is written as '%s'", res_seq, idx + 1, res_seq_str);
         }
 
         // A TER ends each part (a strand, a ligand, a water) before the next one begins

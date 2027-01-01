@@ -1175,6 +1175,82 @@ UTEST(pdb, residue_numbers_which_are_not_numbers) {
     md_vm_arena_destroy(alloc);
 }
 
+// Past 9999 a residue number is hybrid-36, and blanks around a number are no digits of it. What has no meaning is one more
+// than the number before. Written again they are the same, flush right
+UTEST(pdb, residue_numbers_of_every_kind) {
+    static const struct { const char* field; int32_t number; const char* written; } ref[] = {
+        {"   1", 1, "   1"}, {"12  ", 12, "  12"}, {" 7  ", 7, "   7"}, {"  -3", -3, "  -3"}, {"-999", -999, "-999"}, {"-5  ", -5, "  -5"}, {"9999", 9999, "9999"},
+        {"A000", 10000, "A000"}, {"A00Z", 10035, "A00Z"}, {"A010", 10036, "A010"}, {"ZZZZ", 1223055, "ZZZZ"}, {"a000", 1223056, "a000"}, {"zzzz", 2436111, "zzzz"},
+        {"   5", 5, "   5"}, {"A00a", 6, "   6"}, {"a00A", 7, "   7"}, {"1 2 ", 8, "   8"}, {"A0  ", 9, "   9"}, {"186a", 10, "  10"}, {"   -", 11, "  11"},
+    };
+    md_allocator_i* alloc = md_vm_arena_create(MD_GIGABYTES(1));
+    md_array(char) text = 0;
+    char line[128];
+    for (size_t i = 0; i < MD_COUNTOF(ref); ++i) {
+        const int n = snprintf(line, sizeof(line), "ATOM  %5d  OW  SOL X%s    %8.3f   0.000   0.000  1.00  0.00           O\n", (int)i + 1, ref[i].field, (float)i * 3.0f);
+        md_array_push_array(text, line, (size_t)n, alloc);
+    }
+    md_system_t sys = {.alloc = alloc};
+    md_system_state_t st = {.alloc = alloc};
+    ASSERT_TRUE(md_pdb_system_init_from_str(&sys, &st, (md_str_t){text, md_array_size(text)}, NULL));
+    ASSERT_EQ(MD_COUNTOF(ref), sys.residue.count);
+    for (size_t i = 0; i < MD_COUNTOF(ref); ++i) EXPECT_EQ(ref[i].number, sys.residue.seq_id[i]);
+
+    const md_str_t path = MD_STR_LIT("md_unittest_residue_numbers.pdb");
+    md_file_t f = {0};
+    ASSERT_TRUE(md_file_open(&f, path, MD_FILE_WRITE | MD_FILE_CREATE | MD_FILE_TRUNCATE));
+    ASSERT_TRUE(md_pdb_system_write_state_to_file(f, &sys, &st, NULL, sys.atom.count, 0));
+    md_file_close(&f);
+    md_str_t back = md_load_textfile(path, alloc);
+    remove(path.ptr);
+    size_t num = 0;
+    for (md_str_t ln; md_parse_next_line(&ln, &back);) {
+        if (!md_str_begins_with(ln, MD_STR_LIT("ATOM"))) continue;
+        ASSERT_LT(num, MD_COUNTOF(ref));
+        EXPECT_TRUE(md_str_eq(md_str_substr(ln, 22, 4), md_str_from_cstr(ref[num].written)));
+        ++num;
+    }
+    EXPECT_EQ(MD_COUNTOF(ref), num);
+    md_vm_arena_destroy(alloc);
+}
+
+// The serials of more than 99999 atoms, as they are written. What is read of them is in conect_continued_and_hybrid36
+UTEST(pdb, serials_past_99999) {
+    enum { NUM = 100040 };
+    md_allocator_i* alloc = md_vm_arena_create(MD_GIGABYTES(4));
+    md_array(char) text = 0;
+    char line[128];
+    for (int i = 0; i < NUM; ++i) {
+        // Their own serials are not numbers, as of many writers
+        const int n = snprintf(line, sizeof(line), "ATOM  *****  AR  ARG X   1    %8.3f%8.3f%8.3f  1.00  0.00          AR\n",
+            (float)(i % 100) * 4.0f, (float)(i / 100 % 100) * 4.0f, (float)(i / 10000) * 4.0f);
+        md_array_push_array(text, line, (size_t)n, alloc);
+    }
+    md_system_t sys = {.alloc = alloc};
+    md_system_state_t st = {.alloc = alloc};
+    ASSERT_TRUE(md_pdb_system_init_from_str(&sys, &st, (md_str_t){text, md_array_size(text)}, NULL));
+    ASSERT_EQ((size_t)NUM, sys.atom.count);
+
+    const int32_t atoms[] = {0, 9998, 99998, 99999, 100000, 100035};
+    static const char* const serial[] = {"    1", " 9999", "99999", "A0000", "A0001", "A0010"};
+    const md_str_t path = MD_STR_LIT("md_unittest_serials.pdb");
+    md_file_t f = {0};
+    ASSERT_TRUE(md_file_open(&f, path, MD_FILE_WRITE | MD_FILE_CREATE | MD_FILE_TRUNCATE));
+    ASSERT_TRUE(md_pdb_system_write_state_to_file(f, &sys, &st, atoms, MD_COUNTOF(atoms), 0));
+    md_file_close(&f);
+    md_str_t back = md_load_textfile(path, alloc);
+    remove(path.ptr);
+    size_t num = 0;
+    for (md_str_t ln; md_parse_next_line(&ln, &back);) {
+        if (!md_str_begins_with(ln, MD_STR_LIT("ATOM"))) continue;
+        ASSERT_LT(num, MD_COUNTOF(serial));
+        EXPECT_TRUE(md_str_eq(md_str_substr(ln, 6, 5), md_str_from_cstr(serial[num])));
+        ++num;
+    }
+    EXPECT_EQ(MD_COUNTOF(serial), num);
+    md_vm_arena_destroy(alloc);
+}
+
 // A file of many models is read to the end of the first, and then from the last MODEL or ENDMDL record on, for the
 // CONECT records which follow the models: of a file larger than what is looked through at the end at first, and of one
 // whose models have no ENDMDL. And the same where the rest is a single model's CONECT records, which are read through.
