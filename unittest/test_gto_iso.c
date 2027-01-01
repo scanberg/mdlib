@@ -1423,6 +1423,88 @@ UTEST(gto_iso_api, display_meshes_are_closed_and_on_the_surface) {
     }
 }
 
+#if MD_ENABLE_GPU
+// One orbital as the kernels of a page read it, evaluated here as they do: the field, wherever a surface may be
+UTEST(gto_iso_api, orbital_for_kernels_elsewhere) {
+    typedef struct { float c[4]; uint32_t info[4], info2[4]; } shell_t;             // IsoShell
+    typedef struct { float k[4]; uint32_t info, rest; float pr[2]; } orb_t;         // IsoOrbShell
+    enum { N = 4000 };
+    static const int pick[3] = {1, 2, 5};
+    const double least = 0.005, h = 0.2;
+    float*  p   = malloc(sizeof(float) * 3 * N);
+    double* ref = malloc(sizeof(double) * N);
+    for (int ci = 0; ci < 3; ++ci) {
+        iso_api_case_t c;
+        ASSERT_TRUE(iso_api_load(&c, &iso_cases[pick[ci]]));
+        md_gto_iso_gpu_orbital_t o;
+        ASSERT_TRUE(md_gto_iso_gpu_orbital_create(&o, &c.basis, c.xyz, 0, c.field, least, h, md_get_heap_allocator()));
+        const shell_t* sh  = o.shells;
+        const orb_t*   orb = o.orb;
+        const float (*box)[4] = o.shell_box, (*prims)[2] = o.prims, (*rest)[4] = o.orb_c;
+        EXPECT_GT(o.num_shells, 0u);
+        EXPECT_LE(o.num_shells, c.basis.num_shells);
+        EXPECT_EQ(o.cell_size, (float)h);
+        EXPECT_EQ(o.num_boxes, (o.num_shells + 63) / 64);
+        EXPECT_GE(o.fn_tail, 0.0f);
+
+        // each shell known by its AO in the basis, and where its atom is; its ball in the box of its 64
+        for (uint32_t s = 0; s < o.num_shells; ++s) {
+            uint32_t ao = 0, k = 0;
+            for (; k < c.basis.num_shells && ao != o.shell_ao[s]; ++k) ao += (uint32_t)((c.basis.shells[k].l + 1) * (c.basis.shells[k].l + 2) / 2);
+            ASSERT_LT(k, c.basis.num_shells);
+            EXPECT_EQ(c.basis.shells[k].l, sh[s].info[0]);
+            const float r = sqrtf(MD_MAX(sh[s].c[3], 0.0f));
+            for (int a = 0; a < 3; ++a) {
+                EXPECT_EQ(c.xyz[3 * c.basis.shells[k].atom_idx + a], sh[s].c[a]);
+                if (sh[s].c[3] < 0.0f) continue;
+                EXPECT_LE(box[s / 64 * 2][a], sh[s].c[a] - r + 1.0e-4f);
+                EXPECT_GE(box[s / 64 * 2 + 1][a], sh[s].c[a] + r - 1.0e-4f);
+            }
+        }
+
+        const double edge = 4.0 * h * (double)(1u << o.brick_level);
+        srand(1);
+        for (int i = 0; i < 3 * N; ++i) p[i] = o.origin[i % 3] + (float)(edge * rand() / RAND_MAX);
+        md_gto_iso_field_evaluate(c.field, p, N, 0, ref, NULL);
+        double worst = 0.0, most = 0.0;
+        for (int i = 0; i < N; ++i) {
+            double f = 0.0;
+            for (uint32_t s = 0; s < o.num_shells; ++s) {
+                const double d[3] = { (double)p[3 * i] - sh[s].c[0], (double)p[3 * i + 1] - sh[s].c[1], (double)p[3 * i + 2] - sh[s].c[2] };
+                const double r2 = d[0] * d[0] + d[1] * d[1] + d[2] * d[2];
+                if (r2 > sh[s].c[3]) continue;
+                const int l = (int)(orb[s].info & 15u), nprim = (int)(orb[s].info >> 4 & 255u);
+                double P = l == 0 ? orb[s].k[0] : 0.0, R = 0.0;
+                if (l == 1) for (int a = 0; a < 3; ++a) P += orb[s].k[1 + a] * d[a];
+                int n = 0;
+                if (l > 1) for (int x = l; x >= 0; --x) for (int y = l - x; y >= 0; --y, ++n) {
+                    P += (n < 4 ? orb[s].k[n] : rest[orb[s].rest + n / 4 - 1][n % 4]) * pow(d[0], x) * pow(d[1], y) * pow(d[2], l - x - y);
+                }
+                for (int q = 0; q < nprim; ++q) {
+                    const float* pr = q ? prims[(orb[s].info >> 12) + q] : orb[s].pr;
+                    ASSERT_TRUE(q == 0 || (orb[s].info >> 12) + q < o.num_prims);
+                    R += pr[1] * exp(-pr[0] * r2);
+                }
+                f += P * R;
+            }
+            worst = MD_MAX(worst, fabs(f - ref[i]));
+            most  = MD_MAX(most, fabs(ref[i]));
+        }
+        printf("  %-13s %u of %u shells, %u + %u coefficients and primitives in fours and twos, level %u: %.1e off at most, of up to %.3f\n", iso_cases[pick[ci]].name,
+            o.num_shells, c.basis.num_shells, o.num_orb_c, o.num_prims, o.brick_level, worst, most);
+        EXPECT_GT(most, least);
+        EXPECT_LT(worst, 1.0e-5);
+        md_gto_iso_gpu_orbital_free(&o);
+        EXPECT_TRUE(o.shells == NULL && o.num_shells == 0);
+        EXPECT_FALSE(md_gto_iso_gpu_orbital_create(&o, &c.basis, c.xyz, 0, c.field, 0.0, h, md_get_heap_allocator()));
+        EXPECT_FALSE(md_gto_iso_gpu_orbital_create(&o, &c.basis, c.xyz, 0, c.field, least, 1.0e-4, md_get_heap_allocator()));     // too many cells
+        iso_api_free(&c);
+    }
+    free(p);
+    free(ref);
+}
+#endif
+
 // =============================================================================================
 // Density fields: rho = sum_t w_t a_t b_t
 // =============================================================================================

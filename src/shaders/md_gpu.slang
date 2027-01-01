@@ -142,12 +142,10 @@ export T getDescriptorFromHandle<T>(DescriptorHandle<T> handle) where T : IOpaqu
 // Place once at file scope, after defining the struct. Every entry point in
 // the file -- kernel, vertex or fragment -- reads the same root, which is how
 // a draw's vertex and fragment stages share one argument struct.
+#ifndef MD_GPU_WGSL
 #define MD_SHADER_ARGS(T)                                    \
     struct MdGpuRoot { T* args; };                           \
     [[vk::push_constant]] ConstantBuffer<MdGpuRoot> md_root
-
-// The previous name, kept until callers have moved.
-#define MD_KERNEL_ARGS(T) MD_SHADER_ARGS(T)
 
 // The argument struct, by value. Load it once into a local.
 #define MD_ARGS (*md_root.args)
@@ -159,6 +157,120 @@ export T getDescriptorFromHandle<T>(DescriptorHandle<T> handle) where T : IOpaqu
 // address (md_gpu_launch_at, md_gpu_draw_*_at) that points at a table: one
 // record per indirect draw, chosen by SV_StartInstanceLocation.
 #define MD_ARGS_AT(i) (md_root.args[i])
+#else
+#define MD_SHADER_ARGS(T) ConstantBuffer<T> md_root
+#define MD_ARGS md_root
+#endif
+
+// The previous name, kept until callers have moved.
+#define MD_KERNEL_ARGS(T) MD_SHADER_ARGS(T)
+
+// ---------------------------------------------------------------------------
+// WebGPU
+// ---------------------------------------------------------------------------
+//
+// A web page can run a kernel too, where it is compiled with -target wgsl and
+// MD_GPU_WGSL defined, and written with the words below. Everywhere else they
+// are the plain thing they stand for, and the compiled kernel is the same as
+// without them. There is no backend of md_gpu for it: the page binds what is
+// declared here itself, and the arguments are a uniform buffer.
+//
+//   MdPtr<T>          T*, in the argument struct and wherever such a pointer
+//                     goes. WGSL has no addresses: there it is an offset in
+//                     bytes into one buffer that has everything, md_heap.
+//   MD_IS_SET(p)      p != nullptr
+//   MD_PTR(T, a)      (T*)a, of an address that is kept as a number.
+//   MdAtomicPtr       uint*, of numbers that are counted on by atomics. WGSL
+//                     cannot bind a buffer both for these and for others, so
+//                     it is an offset in words into a second one. p[i] reads
+//                     and writes, MD_AT(p, i) is what the atomics take.
+//   MD_ATOMIC_UINT    uint, groupshared and counted on. WGSL has a type for it,
+//                     which is read and written by MD_LOAD(x), MD_STORE(x, v).
+//   MD_ATOMIC_ADD(x, v), _OR, _MIN, _MAX; with _WAS: what it was goes to 'was'.
+//   MD_SAME(x, tid)   x, a uint, where it decides whether a barrier is reached:
+//                     WGSL has that only by what all threads of a group are known
+//                     to agree on. There it is the first thread's, and a barrier
+//                     itself, so every thread of the group has to get to it.
+//                     MD_SAME_IF for a bool.
+//
+// Not every browser has subgroups, so there each thread is one of its own. A
+// kernel keeps what it has per subgroup in arrays that are large enough then,
+// and a group is of at most 256 threads.
+#ifndef MD_GPU_WGSL
+
+typealias MdPtr<T> = T*;
+typealias MdAtomicPtr = uint*;
+#define MD_IS_SET(p)                       ((p) != nullptr)
+#define MD_PTR(T, a)                       (T*)(a)
+#define MD_AT(p, i)                        (p)[i]
+#define MD_ATOMIC_UINT                     uint
+#define MD_LOAD(x)                         (x)
+#define MD_STORE(x, v)                     (x) = (v)
+#define MD_ATOMIC_ADD(x, v)                InterlockedAdd(x, v)
+#define MD_ATOMIC_OR(x, v)                 InterlockedOr(x, v)
+#define MD_ATOMIC_MAX(x, v)                InterlockedMax(x, v)
+#define MD_ATOMIC_ADD_WAS(x, v, was)       InterlockedAdd(x, v, was)
+#define MD_ATOMIC_OR_WAS(x, v, was)        InterlockedOr(x, v, was)
+#define MD_ATOMIC_MIN_WAS(x, v, was)       InterlockedMin(x, v, was)
+#define MD_ATOMIC_CAS_WAS(x, old, v, was)  InterlockedCompareExchange(x, old, v, was)
+#define MD_SAME(x, tid)                    (x)
+#define MD_SAME_IF(x, tid)                 (x)
+
+#else
+
+RWByteAddressBuffer              md_heap;
+RWStructuredBuffer<Atomic<uint>> md_heap_atomic;
+
+struct MdPtr<T> {
+    uint at;
+    __init(uint a) { at = a; }
+    __subscript(uint i) -> T {
+        get { return md_heap.Load<T>(at + i * uint(sizeof(T))); }
+        [nonmutating] set { md_heap.Store<T>(at + i * uint(sizeof(T)), newValue); }
+    }
+};
+MdPtr<T> operator+<T>(MdPtr<T> p, uint i) { return MdPtr<T>(p.at + i * uint(sizeof(T))); }
+
+struct MdAtomicPtr {
+    uint at;
+    __subscript(uint i) -> uint {
+        get { return md_heap_atomic[at + i].load(); }
+        [nonmutating] set { md_heap_atomic[at + i].store(newValue); }
+    }
+};
+
+#define MD_IS_SET(p)                       ((p).at != 0u)
+#define MD_PTR(T, a)                       MdPtr<T>(uint(a))
+#define MD_AT(p, i)                        md_heap_atomic[(p).at + uint(i)]
+#define MD_ATOMIC_UINT                     Atomic<uint>
+#define MD_LOAD(x)                         (x).load()
+#define MD_STORE(x, v)                     (x).store(v)
+#define MD_ATOMIC_ADD(x, v)                (x).add(v)
+#define MD_ATOMIC_OR(x, v)                 (x).or(v)
+#define MD_ATOMIC_MAX(x, v)                (x).max(v)
+#define MD_ATOMIC_ADD_WAS(x, v, was)       was = (x).add(v)
+#define MD_ATOMIC_OR_WAS(x, v, was)        was = (x).or(v)
+#define MD_ATOMIC_MIN_WAS(x, v, was)       was = (x).min(v)
+#define MD_ATOMIC_CAS_WAS(x, old, v, was)  was = (x).compareExchange(old, v)
+#define MD_SAME(x, tid)                    md_same(x, tid)
+#define MD_SAME_IF(x, tid)                 (md_same((x) ? 1u : 0u, tid) != 0u)
+
+groupshared uint md_same_of;
+uint md_load_same(__ref groupshared uint x) { __intrinsic_asm "workgroupUniformLoad(&($0))"; }
+uint md_same(uint x, uint tid) {
+    if (tid == 0u) md_same_of = x;
+    return md_load_same(md_same_of);
+}
+
+#define WaveGetLaneCount()   1u
+#define WaveIsFirstLane()    true
+#define WaveReadLaneFirst(x) (x)
+#define WaveActiveSum(x)     (x)
+#define WaveActiveMin(x)     (x)
+#define WaveActiveMax(x)     (x)
+#define WavePrefixSum(x)     0u
+
+#endif
 
 // ---------------------------------------------------------------------------
 // Draw-relative vertex and instance ids

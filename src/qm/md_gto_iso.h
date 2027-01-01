@@ -480,6 +480,36 @@ void md_gto_iso_gpu_desc_init(md_gto_iso_gpu_desc_t* out, const md_gto_iso_surfa
 bool md_gto_iso_surfaces_add_gpu_mesh(md_gto_iso_surfaces_t* out, const md_gto_iso_gpu_mesh_t* mesh, struct md_allocator_i* alloc);
 
 // ---------------------------------------------------------------------------
+// GPU: one orbital for kernels that run without md_gpu
+// ---------------------------------------------------------------------------
+// The kernels of a set of one orbital can also be compiled for WebGPU (MD_GPU_WGSL in shaders/md_gpu.slang), and be run by a
+// page that has them and this: what they read of the orbital, by the names it has in IsoArgs (gto_iso_gpu.slang), as a set of it
+// has it on the device. It is made without a device. The page launches them as md_gto_iso_gpu.inl does for such a set.
+typedef struct md_gto_iso_gpu_orbital_t {
+    float    origin[3];         // Of the lattice, in bohr: the first corner of the root node of the octree,
+    float    cell_size;
+    uint32_t brick_level;       // whose bricks are at this level. It holds the surfaces of all isovalues from the least one up
+    float    fn_tail;           // Its one number
+    uint32_t num_shells;        // Those that reach the evaluation cutoff anywhere
+    uint32_t num_boxes, num_prims, num_orb_c;
+    const void* shells;         // IsoShell: 48 bytes
+    const void* shell_box;      // float4: 2 for each box, of 64 shells after each other
+    const void* prims;          // float2
+    const void* orb;            // IsoOrbShell: 32 bytes for each shell
+    const void* orb_c;          // float4
+    const uint32_t* shell_ao;   // For each shell the first of its AOs in the basis, by which one is known in another orbital
+    void*  mem;
+    size_t mem_size;
+    struct md_allocator_i* alloc;
+} md_gto_iso_gpu_orbital_t;
+
+// orbital: made by md_gto_iso_field_create of the same basis and atoms. least_iso: no surface of a lower isovalue is asked for.
+// False, logged: a field that is not an orbital, or a surface of more than 4096 cells
+bool md_gto_iso_gpu_orbital_create(md_gto_iso_gpu_orbital_t* out, const md_gto_basis_t* basis, const float* atom_xyz, size_t atom_xyz_stride,
+                                   const md_gto_iso_field_t* orbital, double least_iso, double cell_size, struct md_allocator_i* alloc);
+void md_gto_iso_gpu_orbital_free(md_gto_iso_gpu_orbital_t* orbital);
+
+// ---------------------------------------------------------------------------
 // GPU: the fields of a set at arbitrary points
 // ---------------------------------------------------------------------------
 // The value and gradient of any field of a set wherever they are wanted - the vertices of a mesh (of

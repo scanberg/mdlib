@@ -19,14 +19,14 @@
 #define GTO_DMAT_LEVELS 1u
 
 // The entry of tile pair (I, J), I <= J, or GTO_DMAT_NONE (fmt uniform: the branch costs nothing)
-uint gto_dmat_entry(uint* map, uint nt, uint fmt, uint I, uint J) {
+uint gto_dmat_entry(MdPtr<uint> map, uint nt, uint fmt, uint I, uint J) {
     if (fmt == GTO_DMAT_TABLE) return map[I * nt + J];
     uint t = map[(I >> 4) * ((nt + 15u) >> 4) + (J >> 4)];
     return t == GTO_DMAT_NONE ? GTO_DMAT_NONE : map[t + (I & 15u) * 16u + (J & 15u)];
 }
 
 // Element (i, j)
-float gto_dmat_at(uint* tao, uint* map, float* tiles, uint nt, uint fmt, uint i, uint j) {
+float gto_dmat_at(MdPtr<uint> tao, MdPtr<uint> map, MdPtr<float> tiles, uint nt, uint fmt, uint i, uint j) {
     uint ti = tao[i], tj = tao[j];
     uint lo = min(ti, tj), hi = max(ti, tj);
     uint e = gto_dmat_entry(map, nt, fmt, lo >> 4, hi >> 4);
