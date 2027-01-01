@@ -478,8 +478,8 @@ the process, for everything that takes one. OpenSpace gives none to `md_system_i
 
 **Larger, and worth it after those:**
 
-- **Whole molecules in the cell.** `applyPeriodicBoundary` (OpenSpace) puts each where its center is in the cell, VIAMD unwraps it from its first atom.
-  Which of them it should be has to be said first.
+- **Whole molecules in the cell.** *Done*: `md_system_pbc`, which puts each where its center is in the cell, as OpenSpace did. VIAMD still unwraps
+  them from their first atom.
 - **Ray tracing.** *Done*: `md_gl_rt_scene` (what rays meet, on the CPU) and `md_gl_rt` (the light). VIAMD keeps when to trace and how much, its settings, and
   what it does while a view moves. OpenSpace could have it.
 

@@ -9,10 +9,12 @@
 #include <string.h>
 #include <stdio.h>
 #include <math.h>
+#include <stdlib.h>
 #include <float.h>
 
 #include "rmsd.h"
 #include "system_util.h"
+#include "test_executor.h"
 
 // md_geom_com over planar inputs: packed first. With indices the source is as long as the
 // largest index reaches.
@@ -309,6 +311,81 @@ UTEST(geom, unwrap_molecule_triclinic) {
     }
 
     md_system_free(&sys);
+}
+
+// Molecules split over the cells of a lattice come out whole, moved by a vector of the lattice, with their centers in the cell
+UTEST(geom, system_pbc) {
+    enum { NUM = 200, LEN = 9, N = NUM * LEN };
+    md_allocator_i* alloc = md_vm_arena_create(MD_GIGABYTES(1));
+    md_system_t sys = {0};
+    make_chain_system(&sys, alloc, NUM, LEN);
+    ASSERT_TRUE(test_infer_molecules(&sys));
+    ASSERT_EQ((size_t)NUM, sys.molecule.count);
+
+    const md_unitcell_t cells[] = {
+        md_unitcell_from_extent(20, 20, 20),
+        md_unitcell_from_basis_parameters(20, 20, 20, 8, -5, 9),
+        md_unitcell_from_extent(20, 20, 0),     // A slab
+        md_unitcell_from_extent(9, 9, 9),       // Smaller than a molecule
+        md_unitcell_none(),
+    };
+    md_float3_t* whole = md_alloc(alloc, N * sizeof(md_float3_t));
+    md_float3_t* given = md_alloc(alloc, N * sizeof(md_float3_t));
+    md_float3_t* xyz[2] = { md_alloc(alloc, N * sizeof(md_float3_t)), md_alloc(alloc, N * sizeof(md_float3_t)) };
+    for (size_t c = 0; c < MD_COUNTOF(cells); ++c) {
+        float A[3][3] = {0}, I[3][3] = {0};
+        md_unitcell_A_extract_float(A, &cells[c]);
+        const bool periodic = cells[c].flags & MD_UNITCELL_PBC_ALL;
+        if (periodic) md_unitcell_I_extract_float(I, &cells[c]);
+        srand(7);
+        for (int i = 0; i < N; ++i) {
+            const int m = i / LEN, k = i % LEN;
+            whole[i] = (md_float3_t){ 0.37f * m + 1.5f * k, -0.61f * m + 0.5f * k, 0.13f * m + 0.25f * k };
+            given[i] = whole[i];
+            for (int a = 0; a < 3; ++a) {
+                const float n = (float)(rand() % 5 - 2);
+                for (int d = 0; d < 3; ++d) given[i].elem[d] += n * A[a][d];
+            }
+        }
+        for (int t = 0; t < 2; ++t) {
+            memcpy(xyz[t], given, N * sizeof(md_float3_t));
+            md_system_state_t state = { .num_atoms = N, .xyz = xyz[t], .unitcell = cells[c] };
+            md_system_pbc(&state, &sys, t ? test_executor_of_threads(4) : NULL);
+        }
+        EXPECT_EQ(0, memcmp(xyz[0], xyz[1], N * sizeof(md_float3_t)));
+        if (!periodic) {
+            EXPECT_EQ(0, memcmp(xyz[0], given, N * sizeof(md_float3_t)));
+            continue;
+        }
+        for (int m = 0; m < NUM; ++m) {
+            const md_float3_t* p = xyz[0] + m * LEN;
+            const md_float3_t* w = whole  + m * LEN;
+            double center[3] = {0};
+            float err = 0.0f;
+            for (int k = 0; k < LEN; ++k) {
+                for (int d = 0; d < 3; ++d) {
+                    err = MD_MAX(err, fabsf((p[k].elem[d] - p[0].elem[d]) - (w[k].elem[d] - w[0].elem[d])));
+                    center[d] += p[k].elem[d] / (double)LEN;
+                }
+            }
+            EXPECT_LT(err, 1.0e-3f);
+            for (int a = 0; a < 3; ++a) {
+                if (!(cells[c].flags & (MD_UNITCELL_PBC_X << a))) {
+                    EXPECT_EQ(w[0].elem[a], p[0].elem[a]);
+                    continue;
+                }
+                double f = 0, moved = 0;
+                for (int d = 0; d < 3; ++d) {
+                    f     += I[d][a] * center[d];
+                    moved += I[d][a] * (p[0].elem[d] - w[0].elem[d]);
+                }
+                EXPECT_GT(f, -1.0e-4);
+                EXPECT_LT(f, 1.0 + 1.0e-4);
+                EXPECT_NEAR(moved, nearbyint(moved), 1.0e-3);
+            }
+        }
+    }
+    md_vm_arena_destroy(alloc);
 }
 
 // md_geom_min_image, packed and of md_float4_t, reduces a separation vector to its shortest periodic image, so no
