@@ -2,7 +2,9 @@
 
 #include "qm_test_util.h"
 #include "test_executor.h"
+#ifdef MD_HDF5
 #include "vlx_test_util.h"
+#endif
 
 #include <md_molden.h>
 #include <md_topo.h>
@@ -348,6 +350,7 @@ UTEST(topo_gto, screening_by_region) {
 
 // ------------------------------------------------------------------------------------------ the grid search
 
+#ifdef MD_HDF5
 // A VeloxChem result's total density as the search takes it
 typedef struct topo_gto_vlx_t {
     vlx_test_t     t;
@@ -451,6 +454,7 @@ UTEST(topo_gto, grid_deterministic_across_executors) {
     for (int i = 0; i < 3; ++i) md_topo_extremum_graph_free(&g[i]);
     qm_test_free(&in.t);
 }
+#endif  // MD_HDF5
 
 // An executor that stops handing out work at any of the search's loops, from the setup's on: no result, and it says so
 typedef struct { int left; } topo_gto_stop_t;
@@ -612,6 +616,7 @@ UTEST(topo_gto, gpu_density_tiles) {
     md_gpu_device_destroy(dev);
 }
 
+#ifdef MD_HDF5
 // The grid search with its lattice evaluated on the GPU: the CPU's graph
 UTEST(topo_gto, grid_gpu_matches_cpu) {
     md_gpu_device_t dev = md_gpu_device_create(&(md_gpu_device_desc_t){ .label = "topo_gto unittest" });
@@ -642,4 +647,5 @@ UTEST(topo_gto, grid_gpu_matches_cpu) {
     md_gto_gpu_shutdown();
     md_gpu_device_destroy(dev);
 }
+#endif  // MD_HDF5
 #endif

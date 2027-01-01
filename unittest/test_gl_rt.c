@@ -123,9 +123,9 @@ static bool traced(test_t* t, md_float4_t floor_color) {
     return true;
 }
 
-typedef struct error_t { float mean, most; size_t count; } error_t;
+typedef struct apart_t { float mean, most; size_t count; } apart_t;
 
-static void error_add(error_t* e, float a, float b) {
+static void error_add(apart_t* e, float a, float b) {
     const float d = fabsf(a - b);
     e->mean += d;
     e->most  = d <= e->most ? e->most : d;     // And of what is not a number
@@ -145,7 +145,7 @@ UTEST(gl_rt, sky) {
     ASSERT_TRUE(traced(t, md_float4_set(1, 1, 1, 1)));
     EXPECT_EQ(1u, md_gl_rt_info(t->rt)->scene.spheres);
     EXPECT_EQ(2u, md_gl_rt_info(t->rt)->scene.copies);
-    error_t seen = {0}, light = {0};
+    apart_t seen = {0}, light = {0};
     for (int y = 0; y < SIZE; ++y) for (int x = 0; x < SIZE; ++x) {
         float v = 1.0f;
         for (int i = 0; i < 2; ++i) {
@@ -189,7 +189,7 @@ UTEST(gl_rt, shadow) {
         const md_gl_solid_t one = solid_of(s, 0xFF000000u);
         md_gl_rt_scene_add(t->scene, &one, 1, NULL);
         ASSERT_TRUE(traced(t, md_float4_set(1, 1, 1, 1)));
-        error_t lit = {0};
+        apart_t lit = {0};
         size_t dark = 0;
         for (int y = 0; y < SIZE; ++y) for (int x = 0; x < SIZE; ++x) {
             const float v = disc_past(s, at(x, y), t->key.direction, radius[k]);
@@ -218,7 +218,7 @@ UTEST(gl_rt, translucent) {
     EXPECT_EQ(4u, md_gl_rt_info(t->rt)->scene.triangles);
     EXPECT_EQ(2u, md_gl_rt_info(t->rt)->scene.translucent);
     const float left = 1.0f - 64.0f / 255.0f;
-    error_t sky = {0}, key = {0};
+    apart_t sky = {0}, key = {0};
     for (int i = 0; i < SIZE * SIZE; ++i) {
         error_add(&sky, left, t->visibility[i][0]);
         error_add(&key, left, t->visibility[i][1]);
@@ -261,7 +261,7 @@ UTEST(gl_rt, spheres) {
         md_gl_rt_scene_add_spheres(t->scene, &spheres);
         ASSERT_TRUE(traced(t, md_float4_set(1, 1, 1, 1)));
         EXPECT_EQ(5u, md_gl_rt_info(t->rt)->scene.translucent);
-        error_t key = {0};
+        apart_t key = {0};
         size_t most = 0, edge = 0;
         for (int y = 0; y < SIZE; ++y) for (int x = 0; x < SIZE; ++x) {
             float inside, beside;
@@ -352,7 +352,7 @@ UTEST(gl_rt, volume) {
     ASSERT_TRUE(traced(t, md_float4_set(1, 1, 1, 1)));
     EXPECT_EQ(1u, md_gl_rt_info(t->rt)->volumes);
     const float left = powf(1.0f - transfer[0][3], 150.0f);
-    error_t in = {0}, out = {0};
+    apart_t in = {0}, out = {0};
     for (int y = 0; y < SIZE; ++y) for (int x = 0; x < SIZE; ++x) {
         if (abs(x - SIZE / 2) < 4) continue;
         error_add(x > SIZE / 2 ? &in : &out, x > SIZE / 2 ? left : 1.0f, t->visibility[y * SIZE + x][1]);

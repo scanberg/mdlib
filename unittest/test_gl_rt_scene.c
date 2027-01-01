@@ -21,7 +21,11 @@ static float number(float lo, float hi) {
     uint32_t w = ((seed >> ((seed >> 28u) + 4u)) ^ seed) * 277803737u;
     return lo + (hi - lo) * (float)((w ^ (w >> 22u)) >> 8u) / 16777216.0f;
 }
-static md_float3_t point(float r) { return md_float3_set(number(-r, r), number(-r, r), number(-r, r)); }
+// One after the other: in which order arguments are evaluated is up to the compiler
+static md_float3_t point(float r) {
+    const float x = number(-r, r), y = number(-r, r), z = number(-r, r);
+    return md_float3_set(x, y, z);
+}
 static md_float3_t direction(void) {
     md_float3_t d;
     do { d = point(1.0f); } while (md_float3_dot(d, d) > 1.0f || md_float3_dot(d, d) < 1.0e-3f);
@@ -147,6 +151,61 @@ static float trace_all(const md_gl_solid_t* solids, size_t count, const md_float
         const md_gl_solid_t* s = &solids[i];
         const float f[12] = { s->p0[0], s->p0[1], s->p0[2], s->radius, s->p1[0], s->p1[1], s->p1[2], 0, s->p2[0], s->p2[1], s->p2[2], 0 };
         t = MD_MIN(t, hit(f, o, d));
+    }
+    return t;
+}
+
+// The same in doubles, of solids that are larger (side 1) or smaller (-1) by what floats do not resolve from where the ray starts: what a ray
+// meets is between the two, and where it passes closer to an edge than that, either is right. Where a ray enters one, which is behind its
+// start (< 0) if that is inside
+static double dot3(const double a[3], const double b[3]) { return a[0] * b[0] + a[1] * b[1] + a[2] * b[2]; }
+
+static double bound_sphere(const double oc[3], const double d[3], double r2) {
+    const double dd = dot3(d, d), b = dot3(oc, d), h = b * b - dd * (dot3(oc, oc) - r2);
+    if (r2 < 0.0 || h < 0.0) return DBL_MAX;
+    return (-b - sqrt(h)) / dd;
+}
+
+static double bound(const md_gl_solid_t* s, const double o[3], const double d[3], int side) {
+    const double FLOATS = 2.0e-6;
+    double oa[3], ob[3], ba[3], ca[3];
+    for (int k = 0; k < 3; ++k) {
+        oa[k] = o[k] - s->p0[k];
+        ob[k] = o[k] - s->p1[k];
+        ba[k] = (double)s->p1[k] - s->p0[k];
+        ca[k] = (double)s->p2[k] - s->p0[k];
+    }
+    const double oaoa = dot3(oa, oa), r2 = (double)s->radius * s->radius + side * FLOATS * oaoa;
+    if (s->radius > 0.0f) return bound_sphere(oa, d, r2);
+    if (s->radius < 0.0f) {
+        // The sides, and the spheres at the ends
+        const double dd = dot3(d, d), baba = dot3(ba, ba), bard = dot3(ba, d), baoa = dot3(ba, oa);
+        const double A = baba * dd - bard * bard, B = baba * dot3(d, oa) - baoa * bard, C = baba * (oaoa - r2) - baoa * baoa, h = B * B - A * C;
+        const double t = MD_MIN(bound_sphere(oa, d, r2), bound_sphere(ob, d, r2));
+        if (r2 < 0.0 || h < 0.0 || A <= 0.0) return t;
+        const double ts = (-B - sqrt(h)) / A, y = baoa + ts * bard;
+        return y > 0.0 && y < baba ? MD_MIN(t, ts) : t;
+    }
+    const double p[3] = { d[1] * ca[2] - d[2] * ca[1], d[2] * ca[0] - d[0] * ca[2], d[0] * ca[1] - d[1] * ca[0] };
+    const double x[3] = { oa[1] * ba[2] - oa[2] * ba[1], oa[2] * ba[0] - oa[0] * ba[2], oa[0] * ba[1] - oa[1] * ba[0] };
+    const double det = dot3(ba, p), u = dot3(oa, p) / det, v = dot3(d, x) / det, t = dot3(ca, x) / det;
+    const double off = side * FLOATS * sqrt(oaoa) * (sqrt(dot3(p, p)) + sqrt(dot3(ba, ba) * dot3(d, d))) / fabs(det);
+    return fabs(det) > 1.0e-12 && u >= -off && v >= -off && u + v <= 1.0 + off ? t : DBL_MAX;
+}
+
+static double bound_all(const md_gl_solid_t* solids, size_t count, const md_float4x4_t* to_solids, md_float3_t o, md_float3_t d, int side) {
+    double p[3], q[3], t = DBL_MAX;
+    for (int k = 0; k < 3; ++k) {
+        p[k] = o.elem[k];
+        q[k] = d.elem[k];
+        if (!to_solids) continue;
+        const float (*m)[4] = to_solids->elem;
+        p[k] = (double)m[0][k] * o.x + (double)m[1][k] * o.y + (double)m[2][k] * o.z + m[3][k];
+        q[k] = (double)m[0][k] * d.x + (double)m[1][k] * d.y + (double)m[2][k] * d.z;
+    }
+    for (size_t i = 0; i < count; ++i) {
+        const double ti = bound(&solids[i], p, q, side);
+        if (ti > 0.0) t = MD_MIN(t, ti);
     }
     return t;
 }
@@ -302,25 +361,32 @@ UTEST(gl_rt_scene, copies) {
         EXPECT_EQ((size_t)(ALONE + SOME + OTHER), tree.info.spheres + tree.info.capsules + tree.info.triangles);
         EXPECT_EQ((size_t)(COPIES + OTHERS), tree.info.copies);
         flat_t f = flat(&tree);
-        int wrong = 0, met = 0, outside = 0;
+        int wrong = 0, met = 0, sure = 0, outside = 0;
         for (int i = 0; i < 4000; ++i) {
             // Toward one of the copies
             const md_float4x4_t* T = i % 5 ? &at[i % COPIES] : &others[i % OTHERS];
             const md_float3_t o = point(80.0f), d = md_float3_normalize(md_float3_sub(md_float3_add(md_float3_load(T->elem[3]), point(8.0f)), o));
             int which;
-            float should = trace_all(alone, ALONE, NULL, o, d);
-            const float alone_at = should;
-            for (int k = 0; k < COPIES; ++k) should = MD_MIN(should, trace_all(some, SOME, &back[k], o, d));
-            for (int k = 0; k < OTHERS; ++k) should = MD_MIN(should, trace_all(other, OTHER, &others_back[k], o, d));
-            const float t = trace(&f, o, d, &which);
-            wrong += !(t == should || fabsf(t - should) < 2.0e-3f * should);
-            met   += should < alone_at;
-            if (should < FLT_MAX) {
-                const md_float3_t p = md_float3_add(o, md_float3_mul1(d, should));
+            double lo = 0.0, hi = 0.0, alone_hi = 0.0;
+            for (int side = 1; side >= -1; side -= 2) {
+                const double alone_at = bound_all(alone, ALONE, NULL, o, d, side);
+                double at_most = alone_at;
+                for (int k = 0; k < COPIES; ++k) at_most = MD_MIN(at_most, bound_all(some, SOME, &back[k], o, d, side));
+                for (int k = 0; k < OTHERS; ++k) at_most = MD_MIN(at_most, bound_all(other, OTHER, &others_back[k], o, d, side));
+                if (side > 0) lo = at_most; else { hi = at_most; alone_hi = alone_at; }
+            }
+            const float  found = trace(&f, o, d, &which);
+            const double t     = found == FLT_MAX ? DBL_MAX : found;
+            wrong += t + 1.0e-4 < lo * (1.0 - 1.0e-5) || t * (1.0 - 1.0e-5) - 1.0e-4 > hi;     // The first is what floats resolve at 100
+            sure  += lo > hi * 0.995;
+            met   += hi < alone_hi;
+            if (hi < DBL_MAX) {
+                const md_float3_t p = md_float3_add(o, md_float3_mul1(d, (float)hi));
                 for (int k = 0; k < 3; ++k) outside += p.elem[k] < tree.info.box[0].elem[k] - 1.0e-3f || p.elem[k] > tree.info.box[1].elem[k] + 1.0e-3f;
             }
         }
-        EXPECT_LE(wrong, 4);            // Some only just touch
+        EXPECT_EQ(0, wrong);
+        EXPECT_GT(sure, 3000);
         EXPECT_GT(met, 500);
         EXPECT_EQ(0, outside);
         flat_free(&f);
