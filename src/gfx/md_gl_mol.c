@@ -645,12 +645,10 @@ static void cartoon_free(md_gl_mol_cartoon_t* c, md_allocator_i* alloc) {
 
 static void cartoon_place(md_gl_mol_cartoon_t* c) {
     if (c->placed) return;
-    float pbc_ext[3];
-    md_unitcell_diag_extract_float(pbc_ext, &c->cell);
     md_temp_scope_t temp = md_temp_begin();
     md_float3_t* xyz = md_temp_alloc_array(temp, md_float3_t, c->parts.point.count);
     md_gl_cartoon_place(xyz, &c->parts, c->xyz, &c->cell);
-    md_gl_points_set_xyz(&c->points, xyz, c->parts.point.count, c->moved ? pbc_ext : NULL);
+    md_gl_points_set_xyz(&c->points, xyz, c->parts.point.count, &c->cell, c->moved);
     md_gl_spline_touch(&c->tails, xyz);
     md_gl_spline_touch(&c->bands, xyz);
     md_temp_end(temp);
@@ -695,9 +693,7 @@ void md_gl_mol_free(md_gl_mol_t* mol) {
 
 void md_gl_mol_set_xyz(md_gl_mol_t* mol, const md_float3_t* xyz, const md_unitcell_t* cell, bool moved) {
     MD_ASSERT(mol);
-    float pbc_ext[3] = {0};
-    if (cell) md_unitcell_diag_extract_float(pbc_ext, cell);
-    md_gl_points_set_xyz(&mol->atoms, xyz, mol->atoms.count, moved ? pbc_ext : NULL);
+    md_gl_points_set_xyz(&mol->atoms, xyz, mol->atoms.count, cell, moved);
     md_gl_spline_touch(&mol->backbone, xyz);
 
     md_gl_mol_cartoon_t* c = mol->cartoon;

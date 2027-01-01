@@ -11,6 +11,7 @@
 #include <core/md_geom.h>
 #include <core/md_hash.h>
 #include <core/md_os.h>
+#include <core/md_unitcell.h>
 #include <core/md_vec_math.h>
 
 #include <md_ses.h>
@@ -950,11 +951,11 @@ void md_gl_subset_set_box(md_gl_subset_t* subset, const md_float3_t* xyz) {
 
 // ### POINTS ###
 
-void md_gl_points_set_xyz(md_gl_points_t* points, const md_float3_t* xyz, size_t count, const float pbc_ext[3]) {
+void md_gl_points_set_xyz(md_gl_points_t* points, const md_float3_t* xyz, size_t count, const md_unitcell_t* cell, bool moved) {
     MD_ASSERT(points);
     MD_ASSERT(xyz || count == 0);
 
-    const bool moved = pbc_ext && points->xyz.id && points->count == count;
+    moved = moved && points->xyz.id && points->count == count;
 
     // Where they are becomes where they were, and what holds where they were before that is written anew
     const md_gl_buffer_t tmp = points->xyz_prev;
@@ -976,12 +977,19 @@ void md_gl_points_set_xyz(md_gl_points_t* points, const md_float3_t* xyz, size_t
     if (points->velocity.count != count) {
         md_gl_buffer_set(&points->velocity, MD_GL_F32X3, count, NULL);
     }
+    float axes[3][3] = {0};
+    float inv_ext[3] = {0};
+    md_unitcell_A_extract_float(axes, cell);
+    for (int i = 0; i < 3; ++i) {
+        if (md_unitcell_flags(cell) & (MD_UNITCELL_PBC_X << i)) inv_ext[i] = 1.0f / axes[i][i];
+    }
     const GLuint program = ctx.velocity;
     capture_begin();
     glUseProgram(program);
     capture_source(program, "u_xyz",      0, points->xyz);
     capture_source(program, "u_xyz_prev", 1, points->xyz_prev);
-    glUniform3fv(glGetUniformLocation(program, "u_pbc_ext"), 1, pbc_ext);
+    glUniformMatrix3fv(glGetUniformLocation(program, "u_cell"), 1, GL_FALSE, &axes[0][0]);
+    glUniform3fv(glGetUniformLocation(program, "u_inv_ext"), 1, inv_ext);
     capture_draw(points->velocity, (uint32_t)count, 1);
     capture_end(2);
 }

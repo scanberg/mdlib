@@ -20,7 +20,7 @@
 // what is drawn into an image.
 //
 //   md_gl_points_t atoms = {0};
-//   md_gl_points_set_xyz(&atoms, xyz, count, NULL);
+//   md_gl_points_set_xyz(&atoms, xyz, count, NULL, false);
 //   md_gl_points_set_radius(&atoms, radius, count);
 //   md_gl_buffer_set(&atoms.color, MD_GL_RGBA8, count, color);
 //
@@ -43,6 +43,7 @@
 
 struct md_allocator_i;
 struct md_ses_t;
+struct md_unitcell_t;
 
 #ifdef __cplusplus
 extern "C" {
@@ -156,10 +157,9 @@ enum {
     MD_GL_FLAG_GROUP_MASK  = 7 << 5,
 };
 
-// Moves the points to xyz. They were where they are now: with pbc_ext (the lengths of the periodic box, 0 along what is not
-// periodic) the velocities are from there, to the nearest periodic image. With NULL, or another number of points than there
-// were, they are at rest.
-void md_gl_points_set_xyz   (md_gl_points_t* points, const md_float3_t* xyz, size_t count, const float pbc_ext[3]);
+// The points are at xyz, in a cell (NULL: not periodic). They moved there from where they were, which their velocities are from,
+// to the nearest periodic image, or are at rest. They are when there is another number of them than there was
+void md_gl_points_set_xyz   (md_gl_points_t* points, const md_float3_t* xyz, size_t count, const struct md_unitcell_t* cell, bool moved);
 void md_gl_points_set_radius(md_gl_points_t* points, const float* radius, size_t count);
 // Also finds which are marked
 void md_gl_points_set_flags (md_gl_points_t* points, const uint8_t* flags, size_t count, struct md_allocator_i* alloc);

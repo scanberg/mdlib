@@ -9,7 +9,7 @@
 // as spheres, a gradient as arrows, the pieces of a surface as discs along their normals. For shapes given one at a time see md_gl_list.h.
 //
 //   md_gl_glyphs_t forces = { .alloc = alloc };
-//   md_gl_glyphs_set(&forces, &(md_gl_glyph_desc_t){ .shape = MD_GL_GLYPH_ARROW, .count = n, .xyz = xyz, .vector = gradient, .radius_all = 0.1f });
+//   md_gl_glyphs_set(&forces, &(md_gl_glyph_desc_t){ .shape = MD_GL_GLYPH_ARROW, .count = n, .xyz = xyz, .vector = gradient, .radius_all = 0.1f }, NULL, false);
 //   md_gl_glyphs_set_color(&forces, color);
 //   ...
 //   batch_count += md_gl_glyphs_batch(&batches[batch_count], &forces, pick);
@@ -25,6 +25,7 @@
 #include <core/md_vec.h>
 
 struct md_allocator_i;
+struct md_unitcell_t;
 
 #ifdef __cplusplus
 extern "C" {
@@ -62,9 +63,9 @@ typedef struct md_gl_glyphs_t {
     md_gl_points_t     points;      // md_gl_glyph_points(shape) for each
 } md_gl_glyphs_t;
 
-// Their shapes, and where. pbc_ext: as in md_gl_points_set_xyz, for those which move. When the shape or the number is another one than it
+// Their shapes, and where. cell, moved: as in md_gl_points_set_xyz. When the shape or the number is another one than it
 // was, they have no colors or flags until they are given
-void md_gl_glyphs_set      (md_gl_glyphs_t* glyphs, const md_gl_glyph_desc_t* desc, const float pbc_ext[3]);
+void md_gl_glyphs_set      (md_gl_glyphs_t* glyphs, const md_gl_glyph_desc_t* desc, const struct md_unitcell_t* cell, bool moved);
 // One for each. Without: white, and none
 void md_gl_glyphs_set_color(md_gl_glyphs_t* glyphs, const uint32_t* color);     // RGBA8, as in md_gl_points_t
 void md_gl_glyphs_set_flags(md_gl_glyphs_t* glyphs, const uint8_t* flags);      // MD_GL_FLAG_*
