@@ -749,9 +749,13 @@ int meet(int met, vec3 o, vec3 d, inout float t, inout int solid, inout vec4 med
 }
 
 // The first directions follow a sequence even over all of their numbers (R4, Roberts 2018), from another start in each pixel: their
-// error falls faster than that of random ones. What comes after the first surface is random
+// error falls faster than that of random ones. The starts are of a lattice over the pixels that is even too (R2, turned for each of the numbers), and
+// so are the directions of pixels next to each other, which the filter (rt_filter.frag) makes one light of. What comes after the first surface is random
+const uvec2 LATTICE = uvec2(3242174889u, 2447445413u);
+
 uvec4 first_start(ivec2 pixel) {
-    return uvec4(hash(uvec2(pixel)), hash(uvec2(pixel) + 7919u), hash(uvec2(pixel) + 104729u), hash(uvec2(pixel) + 1299709u));
+    uvec2 x = uint(pixel.x) * LATTICE, y = uint(pixel.y) * LATTICE;
+    return uvec4(x.x + y.y, x.y - y.x, y.x - x.y, x.x - y.y) + uvec4(0u, 2654435769u, 1013904242u, 3668340011u);
 }
 
 #if !LAYERS
@@ -761,7 +765,7 @@ vec4 first_numbers(ivec2 pixel, uint k) {
 #else
 // Two more for a layer (R6): which of them it is, and by which of the two ways it is lit
 vec4 first_numbers(ivec2 pixel, uint k, out vec2 choices) {
-    uvec2 start = uvec2(hash(uvec2(pixel) + 15485863u), hash(uvec2(pixel) + 32452843u));
+    uvec2 x = uint(pixel.x) * LATTICE, y = uint(pixel.y) * LATTICE, start = uvec2(x.y + y.x, y.y - x.x) + uvec2(2027808484u, 387276957u);
     choices = vec2((start + k * uvec2(3859688306u, 3468523226u)) >> 8u) / 16777216.0;
     return vec4((first_start(pixel) + k * uvec4(3117001274u, 2801104767u, 2517223199u, 2262111973u)) >> 8u) / 16777216.0;
 }

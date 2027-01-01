@@ -28,6 +28,9 @@
 // As the samples add up the uncertainty goes to zero, and with it both what is taken from other pixels and what is left of screen
 // space: it converges to the traced light itself.
 
+// No loop here has && in what it goes on by: what a browser makes of that for Direct3D (ANGLE) goes on with it at each continue of the loops
+// inside of it too, which skips some of it, or never ends.
+
 // As md_gl_rt.c
 #define PASS_MEAN    0
 #define PASS_FIT     1
@@ -132,14 +135,15 @@ float last_view(sampler2D light_of, sampler2D seen_of, vec2 at, vec3 P, vec3 N, 
 uniform float u_expected;       // The variance screen space has: how far off it is, squared
 uniform float u_shadows;        // 0: the key light is left as it is
 uniform int   u_output;         // What is written: 0, for a guide, the luminance of the light, the visibilities and the depth along
-                                // the view axis, then the variances of the three; 1, how much of it to use
+                                // the view axis, then the variances of the three; 1, how much of it to use; 2, to be filtered
+                                // once more, as it came: with the variances of what it is now
 
 void write(vec4 light, vec4 seen, float z) {
     if (u_output == 0) {
         vec4 values = vec4(luminance(light.rgb), seen.xy, z);
         seen  = vec4(light.w, seen.zw, 0.0);
         light = values;
-    } else {
+    } else if (u_output == 1) {
         vec3  share = light.w < 0.0 ? vec3(0.0) : u_expected / (u_expected + vec3(light.w, seen.zw));
         light = vec4(light.rgb, share.x);
         seen  = vec4(seen.xy, share.y, share.z * u_shadows);
@@ -406,6 +410,22 @@ void beside(Surface here) {
 
 #endif
 
+vec4  enlarged_light = vec4(0.0), enlarged_seen = vec4(0.0);
+float enlarged = 0.0;
+
+// Of the pixel o from the one that is at the corner of at
+void enlarge_from(Surface here, vec2 at, ivec2 o, bool between, float reach) {
+    ivec2 q = ivec2(at) + o;
+    if (any(lessThan(q, ivec2(0))) || any(greaterThanEqual(q, textureSize(u_light, 0)))) return;
+    Surface s = coarse_surface_at(q);
+    if (!s.there) return;
+    vec2  d = abs(vec2(q) - at);
+    float w = (between ? (1.0 - d.x) * (1.0 - d.y) + 1.0e-3 : exp(-dot(d, d))) * same_surface(here, s, reach, 8.0);
+    enlarged_light += w * texelFetch(u_light, q, 0);
+    enlarged_seen  += w * texelFetch(u_visibility, q, 0);
+    enlarged       += w;
+}
+
 void main() {
     ivec2 pixel = ivec2(gl_FragCoord.xy);
     out_light = vec4(0.0);          // None of it: what screen space has
@@ -413,26 +433,15 @@ void main() {
     Surface here = surface_at(pixel);
     if (!here.there) return;
 
-    vec2  at = vec2(pixel) / float(u_scale);
-    ivec2 corner = ivec2(at), last = textureSize(u_light, 0) - 1;
-    vec2  f = at - vec2(corner);
-    float reach = float(u_scale) * pixel_size(here.P.z), sum = 0.0;
-    vec4  light = vec4(0.0), seen = vec4(0.0);
     // Between the four about it; where none of them is of this surface, any of the sixteen
-    for (int ring = 0; ring < 2 && sum < 0.02; ++ring) {
-        for (int y = -ring; y <= 1 + ring; ++y) for (int x = -ring; x <= 1 + ring; ++x) {
-            ivec2 q = corner + ivec2(x, y);
-            if (any(lessThan(q, ivec2(0))) || any(greaterThan(q, last))) continue;
-            Surface s = coarse_surface_at(q);
-            if (!s.there) continue;
-            vec2  d = abs(vec2(x, y) - f);
-            float w = ring == 0 ? (1.0 - d.x) * (1.0 - d.y) + 1.0e-3 : exp(-dot(d, d));
-            w *= same_surface(here, s, reach, 8.0);
-            light += w * texelFetch(u_light, q, 0);
-            seen  += w * texelFetch(u_visibility, q, 0);
-            sum   += w;
-        }
+    vec2  at = vec2(pixel) / float(u_scale);
+    float reach = float(u_scale) * pixel_size(here.P.z);
+    for (int i = 0; i < 4; ++i) enlarge_from(here, at, ivec2(i & 1, i >> 1), true, reach);
+    if (enlarged < 0.02) {
+        for (int i = 0; i < 16; ++i) enlarge_from(here, at, ivec2(i & 3, i >> 2) - 1, false, reach);
     }
+    vec4  light = enlarged_light, seen = enlarged_seen;
+    float sum = enlarged;
     if (sum >= 1.0e-4) {
         float sure = min(sum / 0.02, 1.0);
         out_light      = light / sum * vec4(1.0, 1.0, 1.0, sure);
@@ -506,8 +515,9 @@ void main() {
 #elif PASS == PASS_LAYERS_FIT
 
 // u_output 0, for a guide: the luminance of the one over the other and its variance. 1: the one over the other less 1, by how
-// much of it to use, and how opaque they are
+// much of it to use, and how opaque they are. 2: as PASS_LAYERS_MEAN has it, to be filtered once more
 layout(location = 0) out vec4 out_ratio;
+layout(location = 1) out vec4 out_reference;
 
 uniform sampler2D u_guide;
 uniform int   u_guided;
@@ -527,6 +537,11 @@ void write(vec3 light, vec3 reference, float variance) {
         vec3  ratio = max(light, 0.0) / max(reference, vec3(DARK));
         out_ratio = vec4((min(ratio, 8.0) - 1.0) * share * smoothstep(vec3(0.0), vec3(4.0 * DARK), reference), 0.0);
     }
+}
+
+void write_again(vec3 light, vec4 reference, float variance) {
+    out_ratio     = vec4(max(light, 0.0), variance);
+    out_reference = vec4(max(reference.rgb, 0.0), reference.w);
 }
 
 // As PASS_FIT has it: a + b x + c y, x and y the change of the mean normal
@@ -567,11 +582,16 @@ void main() {
     ivec2 pixel = ivec2(gl_FragCoord.xy);
     vec4  light = texelFetch(u_light, pixel, 0), reference = texelFetch(u_reference, pixel, 0);
     ivec2 last = textureSize(u_light, 0) - 1;
+    out_reference = vec4(0.0);
+    if (light.w < 0.0 && u_output == 2) {
+        out_ratio = light;
+        return;
+    }
     if (light.w < 0.0) {
         // Nothing was met, but something may be drawn: the edge of a surface, curved as it is drawn (surface_mesh.tese) and flat between
         // its vertices for the rays. As beside it then
         vec4 sum = vec4(0.0, 0.0, 0.0, -1.0);
-        for (int y = -2; y <= 2 && u_output != 0; ++y) for (int x = -2; x <= 2; ++x) {
+        if (u_output != 0) for (int y = -2; y <= 2; ++y) for (int x = -2; x <= 2; ++x) {
             ivec2 q = clamp(pixel + ivec2(x, y), ivec2(0), last);
             vec4  l = texelFetch(u_light, q, 0);
             if (l.w < 0.0) continue;
@@ -631,6 +651,10 @@ void main() {
         vec3  most = close.l1 / max(close.r1, vec3(DARK * close.s1)) * (own / max(both, DARK)) * fit_reference;
         fit_light  = mix(fit_light, min(fit_light, most), beside);
     }
+    if (u_output == 2) {
+        write_again(fit_light, vec4(fit_reference, reference.w), variance);
+        return;
+    }
     write(fit_light, fit_reference, variance);
     if (u_output != 0) out_ratio.a = here.w;
 }
@@ -659,7 +683,8 @@ void main() {
     vec2  f = vec2(pixel - corner * u_scale) / float(u_scale);
     float sum = 0.0;
     // Between the four about it, as PASS_ENLARGE; where none of them is of this, any of the sixteen
-    for (int ring = 0; ring < 2 && sum < 0.01; ++ring) {
+    for (int ring = 0; ring < 2; ++ring) {
+        if (sum >= 0.01) break;
         out_ratio = vec4(0.0);
         sum = 0.0;
         for (int y = -ring; y <= 1 + ring; ++y) for (int x = -ring; x <= 1 + ring; ++x) {

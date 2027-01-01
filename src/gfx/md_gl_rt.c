@@ -51,6 +51,7 @@ typedef struct grid_t {
     pair_t means;           // (RGBA16F, as the rest)
     pair_t guide;           // The first RGBA32F, as it has a depth
     pair_t result;
+    pair_t again;           // As the means, while there are few samples (few_samples)
     layers_t layers;
     GLuint surface;         // Of the view the sums are of, for the next one (RG32UI): written with their beginning
     GLuint fbo_begin;       // The sums and it
@@ -113,6 +114,7 @@ struct md_gl_rt_t {
     int  beside;            // Samples that the views beside had, which have others
     bool lit;               // There is a result, of this view
     int  samples;           // Of each pixel, those carried over from other views not among them
+    bool carried;           // There are some of those
     int  part;              // Those of parts [0, part) have more, which are not counted until all have
     int  parts;
     int  part_samples;
@@ -378,6 +380,7 @@ static void grid_free(grid_t* g) {
     pair_free(&g->means);
     pair_free(&g->guide);
     pair_free(&g->result);
+    pair_free(&g->again);
     layers_free(&g->layers);
     const GLuint textures[] = {g->surface, g->depth, g->normal}, fbos[] = {g->fbo_begin, g->fbo_surfaces};
     glDeleteTextures(MD_COUNTOF(textures), textures);
@@ -758,17 +761,21 @@ static void begin_layers(md_gl_rt_t* rt, const frame_t* f, const grid_t* from) {
     md_gl_section_pop();
 }
 
-static void fit(const md_gl_rt_t* rt, const frame_t* f, const pair_t* guide, int radius, GLuint fbo) {
+// What is written by a fit (u_output of rt_filter.frag)
+typedef enum { FIT_GUIDE, FIT_RESULT, FIT_AGAIN } fit_t;
+
+// Without a guide: from all pixels around that are of the same surface
+static void fit(const md_gl_rt_t* rt, const frame_t* f, const pair_t* from, const pair_t* guide, int radius, fit_t what, GLuint fbo) {
     // Screen space is off by about a tenth, more where things are thin
     const float SCREEN_SPACE_ERROR = 0.12f;
     const grid_t* g = rt->grid;
     program_t p = use(rt->filter[FILTER_FIT]);
-    set_input(&p, rt, f, g, &g->means);
-    // The first has none yet, but something has to be bound
-    set_texture(&p, "u_guide",          GL_TEXTURE_2D, guide ? guide->light : g->means.light);
-    set_texture(&p, "u_guide_variance", GL_TEXTURE_2D, guide ? guide->visibility : g->means.visibility);
+    set_input(&p, rt, f, g, from);
+    // Something has to be bound
+    set_texture(&p, "u_guide",          GL_TEXTURE_2D, guide ? guide->light : from->light);
+    set_texture(&p, "u_guide_variance", GL_TEXTURE_2D, guide ? guide->visibility : from->visibility);
     set_int  (&p, "u_guided", guide ? 1 : 0);
-    set_int  (&p, "u_output", guide ? 1 : 0);
+    set_int  (&p, "u_output", what);
     set_float(&p, "u_expected", SCREEN_SPACE_ERROR * SCREEN_SPACE_ERROR);
     set_float(&p, "u_shadows", f->desc.shadows ? 1.0f : 0.0f);
     set_int  (&p, "u_radius", radius);
@@ -777,16 +784,30 @@ static void fit(const md_gl_rt_t* rt, const frame_t* f, const pair_t* guide, int
     draw_into(rt, fbo);
 }
 
+// What is left after the wide filter is filtered once more, by a small one: that takes a fifth of it at one sample and a tenth at eight, and
+// from there on more of what is to be seen than of the noise
+static bool few_samples(const md_gl_rt_t* rt) {
+    const int FEW = 8;
+    return !rt->carried && !rt->rehearsing && rt->samples <= FEW;
+}
+
 // What the samples come to: their means, the noise taken out, and how much of them to use
-static void resolve(const md_gl_rt_t* rt, const frame_t* f) {
-    const grid_t* g = rt->grid;
+static void resolve(md_gl_rt_t* rt, const frame_t* f) {
+    grid_t* g = rt->grid;
     program_t p = use(rt->filter[FILTER_MEAN]);
     set_input(&p, rt, f, g, &g->sum);
     set_float(&p, "u_even", 0.2f);
     draw_into(rt, g->means.fbo);
     md_gl_section_push("Denoise");
-    fit(rt, f, NULL, 2, g->guide.fbo);
-    fit(rt, f, &g->guide, 6, g->result.fbo);
+    fit(rt, f, &g->means, NULL, 2, FIT_GUIDE, g->guide.fbo);
+    if (few_samples(rt)) {
+        if (!g->again.fbo) pair_create(&g->again, GL_RGBA16F, GL_RGBA16F, g->width, g->height);
+        fit(rt, f, &g->means, &g->guide, 6, FIT_AGAIN, g->again.fbo);
+        fit(rt, f, &g->again, NULL, 2, FIT_RESULT, g->result.fbo);
+    } else {
+        pair_free(&g->again);
+        fit(rt, f, &g->means, &g->guide, 6, FIT_RESULT, g->result.fbo);
+    }
     md_gl_section_pop();
 }
 
@@ -823,19 +844,19 @@ static void enlarge(const md_gl_rt_t* rt, const frame_t* f) {
     md_gl_section_pop();
 }
 
-static void fit_layers(const md_gl_rt_t* rt, const frame_t* f, GLuint guide, int radius, GLuint fbo) {
+static void fit_layers(const md_gl_rt_t* rt, const frame_t* f, const pair_t* from, GLuint guide, int radius, fit_t what, GLuint fbo) {
     // The image has no shadows at all of its own
     const float UNLIT_ERROR = 0.25f;
     const grid_t* g = rt->grid;
     program_t p = use(rt->filter[FILTER_LAYERS_FIT]);
-    set_texture(&p, "u_light",     GL_TEXTURE_2D, g->means.light);
-    set_texture(&p, "u_reference", GL_TEXTURE_2D, g->means.visibility);
+    set_texture(&p, "u_light",     GL_TEXTURE_2D, from->light);
+    set_texture(&p, "u_reference", GL_TEXTURE_2D, from->visibility);
     set_texture(&p, "u_features",  GL_TEXTURE_2D, g->layers.features);
-    set_texture(&p, "u_guide",     GL_TEXTURE_2D, guide ? guide : g->means.light);
+    set_texture(&p, "u_guide",     GL_TEXTURE_2D, guide ? guide : from->light);
     set_int  (&p, "u_guided", guide ? 1 : 0);
     set_int  (&p, "u_radius", radius);
     set_int  (&p, "u_sparse", f->desc.moving ? 1 : 0);
-    set_int  (&p, "u_output", guide ? 1 : 0);
+    set_int  (&p, "u_output", what);
     set_float(&p, "u_expected", UNLIT_ERROR * UNLIT_ERROR);
     draw_into(rt, fbo);
 }
@@ -850,8 +871,13 @@ static void resolve_layers(const md_gl_rt_t* rt, const frame_t* f) {
     set_texture(&p, "u_features",  GL_TEXTURE_2D, g->layers.features);
     set_float(&p, "u_even", 0.2f);
     draw_into(rt, g->means.fbo);
-    fit_layers(rt, f, 0, 2, g->guide.fbo);
-    fit_layers(rt, f, g->guide.light, 6, g->layers.fbo_result);
+    fit_layers(rt, f, &g->means, 0, 2, FIT_GUIDE, g->guide.fbo);
+    if (few_samples(rt)) {          // The surfaces come first, and have made the textures for it
+        fit_layers(rt, f, &g->means, g->guide.light, 6, FIT_AGAIN, g->again.fbo);
+        fit_layers(rt, f, &g->again, 0, 2, FIT_RESULT, g->layers.fbo_result);
+    } else {
+        fit_layers(rt, f, &g->means, g->guide.light, 6, FIT_RESULT, g->layers.fbo_result);
+    }
     md_gl_section_pop();
 }
 
@@ -883,6 +909,7 @@ static md_gl_rt_light_t trace_beside(md_gl_rt_t* rt, const frame_t* f) {
     const int FIRST = 1 << 20;
     grid_t* const still = rt->grid;
     const int parts = rt->parts, part = rt->part, part_samples = rt->part_samples, samples = rt->samples, first = rt->first;
+    const bool carried = rt->carried;
     if (!rt->of_beside.fbo) pair_create(&rt->of_beside, GL_RGBA16F, GL_RGBA16F, rt->width, rt->height);
     grid_t* g = ensure_grid(rt, MD_CLAMP(f->desc.moving_scale, 2, MD_GL_RT_SCALE_MAX));
     const bool layers = has_layers(rt);
@@ -891,6 +918,7 @@ static md_gl_rt_light_t trace_beside(md_gl_rt_t* rt, const frame_t* f) {
     rt->first   = FIRST + rt->beside;   // Those of the view that stands still go on without a gap
     rt->beside += MD_MAX(f->desc.samples, 1);
     rt->samples = 0;
+    rt->carried = true;
     rt->parts   = PARTS;
     rt->part    = 0;
     rt->part_samples = MD_MAX(f->desc.samples, 1);
@@ -913,6 +941,7 @@ static md_gl_rt_light_t trace_beside(md_gl_rt_t* rt, const frame_t* f) {
     rt->first   = first;
     rt->grid    = still;
     rt->samples = samples;
+    rt->carried = carried;
     rt->parts   = parts;
     rt->part    = part;
     rt->part_samples = part_samples;
@@ -1006,6 +1035,7 @@ static md_gl_rt_light_t trace(md_gl_rt_t* rt, const frame_t* f) {
         rt->first += rt->samples + (rt->part > 0 ? rt->part_samples : 0);
         rt->samples = rt->part = rt->resolved_samples = 0;
         rt->lit = stopped;
+        rt->carried = from != NULL;
         begin_surfaces(rt, f, from);
     }
 

@@ -208,12 +208,23 @@ filter it is off by 2.8, 1.65, 0.84 and 0.54 % of the radiance after 1, 4, 16 an
 NumPy, where the one there is comes to 2.8, 1.6, 0.77 and 0.49, as it is without the limit that the shader has beside a nearer surface:
 
 - *The places in the pixels.* At the outlines most of what is off after 4 samples is not noise: without rays 4 frames are 8.4 of 255 off there, and with
-  them 10.4. There is one frame for each sample. More frames than samples, which are cheap, would be seen the most, and no filter can do it.
+  them 10.4, from one frame for each sample. More frames than samples, which are cheap, are seen the most, and no filter can do it. *Done* in the page.
 - *Samples that are even among neighbours.* The sequence of a pixel starts at random. From a lattice over the pixels (R2) it is 14 % less after 1 and after 4
-  samples, 24 % inside of the surfaces, and the same from 16 on. By the order of Morton it is less than that. It costs nothing (`first_start`).
+  samples, 24 % inside of the surfaces, and the same from 16 on. By the order of Morton it is less than that. It costs nothing. *Done* (`first_start`).
 - *A second pass* of a small radius: 18 and 10 % less after 1 and 4 samples, and more from 16 on, so only while there are few. With the lattice 31 and 23 %.
+  *Done* for up to 8 samples that are all of this view (`few_samples`), where a guide for it was found to change little.
 - *The place on the surface* as a feature beside the normal: 6 and 3 % more after 1 and 4 samples, 2 and 4 % less after 16 and 64. Hardly worth it.
 - *A network* (Open Image Denoise) has weights of 0.6 to 7.7 MB, and needs compute shaders or each of its layers as passes.
+
+With the three that are done the finished picture in the page is off by this much, of 255, against 2048 samples. At the outlines, and inside of them:
+
+| Samples | 1 | 2 | 4 | 8 | 16 |
+|---|---|---|---|---|---|
+| before | 13.5, 5.7 | 12.1, 4.6 | 10.4, 3.5 | 7.9, 2.5 | 4.9, 1.9 |
+| now | 7.9, 3.7 | 6.7, 3.2 | 5.6, 2.7 | 3.9, 2.2 | 3.2, 1.8 |
+
+The pass that gives the light of a coarse grid to all pixels (`PASS_ENLARGE`) had a loop that Direct3D never left, as browsers translate it. VIAMD
+draws with OpenGL and was never touched by that, and no page drew with it. None of the loops of the filter is like that any more.
 
 ## Translucent surfaces
 
