@@ -43,6 +43,10 @@ transfer and graphics families whenever those differ, so a buffer or image
 written on one and read on another needs no queue-family ownership transfer.
 */
 
+#if defined(__linux__) && !defined(_GNU_SOURCE)
+#define _GNU_SOURCE     /* dl_iterate_phdr */
+#endif
+
 #include "md_gpu.h"
 #include "md_gpu_heap.h"
 #include "md_gpu_error.h"
@@ -1319,8 +1323,55 @@ static uint32_t md_vk_collect_adapters(VkInstance instance, struct md_allocator_
     return n;
 }
 
+/* A driver is loaded with an instance and unloaded with the last one. Some
+   leave destructors behind for the objects of a thread, which are called when
+   it ends, or the program. glibc keeps a library loaded that has any. The C++
+   library of conda does not, as it is built for an older glibc than has this,
+   and so every Python from there crashed at its exit once a GPU had been looked
+   for. Hence what was loaded with an instance stays loaded.
+
+   before: md_vk_loaded_objects, as it was before anything of Vulkan was called.
+   New objects are at the end of the list. */
+#if defined(__linux__)
+#include <dlfcn.h>
+#include <link.h>
+
+typedef struct md_vk_objects_t {
+    uint32_t count, before, num_names;
+    const char* names[256];
+} md_vk_objects_t;
+
+static int md_vk_object_cb(struct dl_phdr_info* info, size_t size, void* user) {
+    (void)size;
+    md_vk_objects_t* o = (md_vk_objects_t*)user;
+    if (o->count++ >= o->before && info->dlpi_name && info->dlpi_name[0] && o->num_names < MD_COUNTOF(o->names)) {
+        o->names[o->num_names++] = info->dlpi_name;
+    }
+    return 0;
+}
+
+static uint32_t md_vk_loaded_objects(void) {
+    md_vk_objects_t o = {.before = UINT32_MAX};
+    dl_iterate_phdr(md_vk_object_cb, &o);
+    return o.count;
+}
+
+static void md_vk_keep_loaded(uint32_t before) {
+    md_vk_objects_t o = {.before = before};
+    dl_iterate_phdr(md_vk_object_cb, &o);
+    for (uint32_t i = 0; i < o.num_names; ++i) {
+        void* lib = dlopen(o.names[i], RTLD_LAZY | RTLD_NOLOAD | RTLD_NODELETE);
+        if (lib) dlclose(lib);      /* it stays */
+    }
+}
+#else
+static uint32_t md_vk_loaded_objects(void) { return 0; }
+static void md_vk_keep_loaded(uint32_t before) { (void)before; }
+#endif
+
 uint32_t md_gpu_enumerate_adapters(md_gpu_adapter_info_t* out, uint32_t max) {
     md_gpu_clear_error();
+    const uint32_t loaded = md_vk_loaded_objects();
     if (volkInitialize() != VK_SUCCESS) {
         md_gpu_fail("volkInitialize failed — no Vulkan loader present");
         return 0;
@@ -1344,6 +1395,7 @@ uint32_t md_gpu_enumerate_adapters(md_gpu_adapter_info_t* out, uint32_t max) {
     for (uint32_t i = 0; i < n && i < max; ++i) out[i] = ad[i].info;
     if (ad) md_free(alloc, ad, n * sizeof(md_vk_adapter_t));
 
+    md_vk_keep_loaded(loaded);
     vkDestroyInstance(instance, NULL);
     if (prev) volkLoadInstanceOnly(prev);
     return n;
@@ -1354,6 +1406,7 @@ md_gpu_device_t md_gpu_device_create(const md_gpu_device_desc_t* desc) {
 
     struct md_allocator_i* alloc = (desc && desc->alloc) ? desc->alloc : md_get_heap_allocator();
 
+    const uint32_t loaded = md_vk_loaded_objects();
     if (volkInitialize() != VK_SUCCESS) {
         md_gpu_fail("volkInitialize failed — no Vulkan loader present");
         return NULL;
@@ -1437,6 +1490,7 @@ md_gpu_device_t md_gpu_device_create(const md_gpu_device_desc_t* desc) {
     }
     dev->debug_utils = has_debug_utils && ici.enabledExtensionCount == base_ext_count;
     volkLoadInstance(dev->instance);
+    md_vk_keep_loaded(loaded);
     MD_LOG_DEBUG("md_gpu: VK_EXT_debug_utils %s", dev->debug_utils ? "enabled: kernels and dispatches are named for GPU tools" : "unavailable");
     md_vk_live_instance = dev->instance;
 
