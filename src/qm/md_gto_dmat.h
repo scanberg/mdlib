@@ -64,7 +64,7 @@ void md_gto_dmat_free(md_gto_dmat_t* dm);
 bool md_gto_dmat_init_like(md_gto_dmat_t* dm, const md_gto_dmat_t* src, struct md_allocator_i* alloc);
 
 // Whether the pattern holds for these positions: the same number of atoms, none further than margin / 2 from where
-// the pattern was made.
+// the pattern was made, or than 0.001 bohr where that is more: the same place, but for how it was rounded.
 bool md_gto_dmat_pattern_valid(const md_gto_dmat_t* dm, const float* atom_xyz, size_t atom_xyz_stride);
 
 // Whether two are in one pattern: the same AOs in the same tiles, the same tile pairs kept (wherever each was made)
@@ -105,8 +105,8 @@ size_t md_gto_dmat_pack_size(const md_gto_dmat_t* dm, double step);
 // out: [md_gto_dmat_pack_size], which has to have been more than 0
 void md_gto_dmat_pack(uint32_t* out, const md_gto_dmat_t* dm, double step);
 
-// And back: dm is made for the basis and the atoms as by md_gto_dmat_init, with the cutoff and the margin it had. False (logged),
-// dm then empty: the words are of something else or not whole, the basis is another one, or an atom is 0.001 bohr or more from
+// And back: dm is made for the basis and the atoms as by md_gto_dmat_init, with the cutoff and the margin it had. False (the log says why),
+// dm then empty: the words are of something else or not whole, the basis is another one, or an atom is more than 0.001 bohr from
 // where it was. Words from a file need not be trusted.
 bool md_gto_dmat_unpack(md_gto_dmat_t* dm, const md_gto_basis_t* basis, const float* atom_xyz, size_t atom_xyz_stride,
                         const uint32_t* words, size_t num_words, struct md_allocator_i* alloc);

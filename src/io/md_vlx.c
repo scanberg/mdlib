@@ -4673,6 +4673,195 @@ static md_attribute_id_t vlx_coeff_publish(vlx_t* vlx, hid_t handle, const char*
 }
 
 // ---------------------------------------------------------------------------
+// THE TILES OF THE SCF DENSITIES, WHERE THEY ARE KEPT
+//
+// A density matrix over 10k AOs is two gigabytes in the file, and its tiles (md_gto_dmat_t) a second's work. A program
+// which has made them may keep them (md_gto_dmat_pack): in the results, or in '<results>.mdlib' beside them where those
+// are not to be written to, as the datasets
+//
+//   mdlib/tiles/scf.D_alpha+scf.D_beta      the total density. int32, one axis
+//   mdlib/tiles/scf.D_alpha-scf.D_beta      the density of spin. Empty where the two spins are the same
+//
+// named for the matrices they are made from (without "scf." where those are at the root). Each has the attribute 'of',
+// a 64 bit integer which says what was in those matrices (vlx_density_mark), so that the tiles of another calculation
+// are not taken for them. They are published virtual, and read when asked for. Nothing here writes any.
+// ---------------------------------------------------------------------------
+
+// The provider's state, owned by the attribute
+typedef struct vlx_tiles_source_t {
+	uint64_t mark;
+	uint32_t results_len;
+	uint32_t kept_len;
+	char     group[8];       // of the matrices in the results: "scf", or none
+	char     dataset[64];    // of the tiles in 'kept'
+	// char results[results_len + 1], then char kept[kept_len + 1]: paths
+} vlx_tiles_source_t;
+
+static inline char* vlx_tiles_source_results(vlx_tiles_source_t* src) {
+	return (char*)(src + 1);
+}
+static inline char* vlx_tiles_source_kept(vlx_tiles_source_t* src) {
+	return vlx_tiles_source_results(src) + src->results_len + 1;
+}
+
+// What D_alpha and D_beta (D_alpha again where there is none) hold, by rows k (n - 1) / 15, k = 0 .. 15, of each: the
+// hash (XXH64) of a row in double, seeded with that of the row before, 0 for the first. Called holding the HDF5 lock.
+static bool vlx_density_mark(uint64_t* out, hid_t group) {
+	const char* const names[2] = { "D_alpha", h5_link_exists(group, "D_beta") ? "D_beta" : "D_alpha" };
+	uint64_t mark = 0;
+	bool ok = true;
+	md_temp_scope_t temp = md_temp_begin();
+	for (int i = 0; i < 2 && ok; ++i) {
+		size_t dims[2] = {0};
+		ok = h5_read_dataset_dims(dims, 2, group, names[i]) == 2 && dims[0] > 0 && dims[1] > 0;
+		if (!ok) break;
+		double* row = md_temp_alloc_array(temp, double, dims[1]);
+		const hsize_t count[2] = { 1, dims[1] };
+		hid_t dset  = H5Dopen(group, names[i], H5P_DEFAULT);
+		hid_t space = dset != H5I_INVALID_HID ? H5Dget_space(dset) : H5I_INVALID_HID;
+		hid_t mem   = H5Screate_simple(2, count, NULL);
+		ok = row && space != H5I_INVALID_HID && mem != H5I_INVALID_HID;
+		hsize_t last = dims[0];
+		for (size_t k = 0; k < 16 && ok; ++k) {
+			const hsize_t start[2] = { k * (dims[0] - 1) / 15, 0 };
+			if (start[0] == last) continue;     // a matrix of fewer rows
+			last = start[0];
+			ok = H5Sselect_hyperslab(space, H5S_SELECT_SET, start, NULL, count, NULL) >= 0 &&
+				H5Dread(dset, H5T_NATIVE_DOUBLE, mem, space, H5P_DEFAULT, row) >= 0;
+			mark = ok ? md_hash64(row, sizeof(double) * dims[1], mark) : 0;
+		}
+		if (mem != H5I_INVALID_HID)   H5Sclose(mem);
+		if (space != H5I_INVALID_HID) H5Sclose(space);
+		if (dset != H5I_INVALID_HID)  H5Dclose(dset);
+	}
+	md_temp_end(temp);
+	*out = mark;
+	return ok;
+}
+
+// How many words the tiles are that are kept in 'file' as 'dataset', and what they are of. 0: there are none. Called holding the HDF5 lock.
+static size_t vlx_kept_tiles(uint64_t* out_mark, hid_t file, const char* dataset) {
+	size_t count = 0;
+	if (h5_read_dataset_dims(&count, 1, file, dataset) != 1 || count == 0 || count > UINT32_MAX) {
+		return 0;
+	}
+	bool ok = false;
+	hid_t dset = H5Dopen(file, dataset, H5P_DEFAULT);
+	hid_t attr = dset != H5I_INVALID_HID && H5Aexists(dset, "of") > 0 ? H5Aopen(dset, "of", H5P_DEFAULT) : H5I_INVALID_HID;
+	hid_t type = attr != H5I_INVALID_HID ? H5Aget_type(attr) : H5I_INVALID_HID;
+	hid_t space = attr != H5I_INVALID_HID ? H5Aget_space(attr) : H5I_INVALID_HID;
+	if (type != H5I_INVALID_HID && space != H5I_INVALID_HID) {
+		ok = H5Tget_class(type) == H5T_INTEGER && H5Sget_simple_extent_npoints(space) == 1 && H5Aread(attr, H5T_NATIVE_UINT64, out_mark) >= 0;
+	}
+	if (space != H5I_INVALID_HID) H5Sclose(space);
+	if (type != H5I_INVALID_HID)  H5Tclose(type);
+	if (attr != H5I_INVALID_HID)  H5Aclose(attr);
+	if (dset != H5I_INVALID_HID)  H5Dclose(dset);
+	return ok ? count : 0;
+}
+
+static size_t vlx_tiles_provide(void* dst, size_t cap, const md_attributes_t* table, const md_attribute_t* attr, const md_attribute_slice_t* slice, void* user_data, md_attribute_io_t* io) {
+	(void)table; (void)io;
+	vlx_tiles_source_t* src = (vlx_tiles_source_t*)user_data;
+	const size_t  total = md_attribute_value_count(&attr->format);
+	const hsize_t start = slice && slice->num_idx ? slice->idx[0] : 0;
+	const hsize_t count = slice && slice->num_idx ? md_attribute_slice_run(*slice) : total;
+	if (!src || !dst || cap != count || start + count > total) {
+		return 0;
+	}
+	bool ok = false;
+	uint64_t mark = 0;
+	md_hdf5_lock_t lock = md_hdf5_lock();
+	// both files may be other ones by now
+	hid_t results = H5Fopen(vlx_tiles_source_results(src), H5F_ACC_RDONLY, H5P_DEFAULT);
+	hid_t group   = results != H5I_INVALID_HID && (!src->group[0] || h5_link_exists(results, src->group)) ? H5Gopen(results, src->group[0] ? src->group : "/", H5P_DEFAULT) : H5I_INVALID_HID;
+	if (group != H5I_INVALID_HID) {
+		ok = vlx_density_mark(&mark, group) && mark == src->mark;
+		H5Gclose(group);
+	}
+	if (results != H5I_INVALID_HID) H5Fclose(results);
+
+	hid_t file = ok ? H5Fopen(vlx_tiles_source_kept(src), H5F_ACC_RDONLY, H5P_DEFAULT) : H5I_INVALID_HID;
+	ok = file != H5I_INVALID_HID && vlx_kept_tiles(&mark, file, src->dataset) == total && mark == src->mark;
+	if (ok) {
+		hid_t dset  = H5Dopen(file, src->dataset, H5P_DEFAULT);
+		hid_t space = H5Dget_space(dset);
+		hid_t mem   = H5Screate_simple(1, &count, NULL);
+		// int32, as the words are kept, is read as it is: a conversion to unsigned would clamp what has its first bit set
+		ok = H5Sselect_hyperslab(space, H5S_SELECT_SET, &start, NULL, &count, NULL) >= 0 && H5Dread(dset, H5T_NATIVE_INT32, mem, space, H5P_DEFAULT, dst) >= 0;
+		H5Sclose(mem);
+		H5Sclose(space);
+		H5Dclose(dset);
+	}
+	if (file != H5I_INVALID_HID) H5Fclose(file);
+	md_hdf5_unlock(lock);
+	if (!ok) {
+		MD_LOG_INFO("VeloxChem: the tiles of a density that were kept in '%s' are not there any more, or '%s' is of another calculation now", vlx_tiles_source_kept(src), vlx_tiles_source_results(src));
+	}
+	return ok ? cap : 0;
+}
+
+// Publishes those there are, once the file has been read. The last of all, after the orbitals and their occupations: what is older than
+// those is not taken for theirs (md_qm_density_dmat_read).
+static void vlx_publish_kept_tiles(const vlx_t* vlx) {
+	char results[2048];
+	if (md_str_empty(vlx->filename) || vlx->filename.len >= sizeof(results)) {
+		return;
+	}
+	md_str_copy_to_char_buf(results, sizeof(results), vlx->filename);
+	static const struct { md_str_t path, label; char sign; } densities[2] = {
+		{ MD_STR_INIT("orbital/total/density/tiles"),      MD_STR_INIT("Total Density (Tiles)"), '+' },
+		{ MD_STR_INIT("orbital/difference/density/tiles"), MD_STR_INIT("Spin Density (Tiles)"),  '-' },
+	};
+	char beside[2048];
+	const int len = md_snprintf(beside, sizeof(beside), MD_STR_FMT ".mdlib", MD_STR_ARG(vlx->filename));
+	md_hdf5_lock_t lock = md_hdf5_lock();
+	hid_t other = len > 0 && len < (int)sizeof(beside) && md_path_is_valid(md_str_from_cstr(beside)) ? H5Fopen(beside, H5F_ACC_RDONLY, H5P_DEFAULT) : H5I_INVALID_HID;
+	hid_t file  = H5Fopen(results, H5F_ACC_RDONLY, H5P_DEFAULT);
+	const char* group = file != H5I_INVALID_HID && h5_link_exists(file, "scf") ? "scf" : "";
+
+	uint64_t mark = 0;
+	bool marked = false, found[2] = {false, false};
+	for (int place = 0; place < 2 && file != H5I_INVALID_HID; ++place) {
+		const hid_t at = place ? other : file;
+		for (int i = 0; i < 2; ++i) {
+			vlx_tiles_source_t s = {0};
+			const char* dot = group[0] ? "." : "";
+			md_snprintf(s.group, sizeof(s.group), "%s", group);
+			md_snprintf(s.dataset, sizeof(s.dataset), "mdlib/tiles/%s%sD_alpha%c%s%sD_beta", group, dot, densities[i].sign, group, dot);
+			const size_t count = at != H5I_INVALID_HID && !found[i] ? vlx_kept_tiles(&s.mark, at, s.dataset) : 0;
+			if (count == 0) continue;
+			if (!marked) {
+				hid_t of = H5Gopen(file, group[0] ? group : "/", H5P_DEFAULT);
+				marked = of != H5I_INVALID_HID && vlx_density_mark(&mark, of);
+				if (of != H5I_INVALID_HID) H5Gclose(of);
+				if (!marked) goto done;     // nothing to compare with
+			}
+			if (s.mark != mark) {
+				MD_LOG_INFO("VeloxChem: '%s' in '" MD_STR_FMT "%s' is of another calculation than these results, and is not used", s.dataset, MD_STR_ARG(vlx->filename), place ? ".mdlib" : "");
+				continue;
+			}
+			s.results_len = (uint32_t)vlx->filename.len;
+			s.kept_len    = place ? (uint32_t)len : s.results_len;
+			const size_t bytes = sizeof(s) + s.results_len + 1 + s.kept_len + 1;
+			vlx_tiles_source_t* src = (vlx_tiles_source_t*)md_attributes_alloc_user_data(&vlx->sys->attributes, bytes);
+			if (!src) goto done;
+			*src = s;
+			md_str_copy_to_char_buf(vlx_tiles_source_results(src), s.results_len + 1, vlx->filename);
+			md_str_copy_to_char_buf(vlx_tiles_source_kept(src), s.kept_len + 1, place ? md_str_from_cstr(beside) : vlx->filename);
+			const md_attribute_format_t format = { .type = MD_ATTRIBUTE_TYPE_U32, .components = 1, .rank = 1, .shape = { (uint32_t)count } };
+			const md_attribute_virtual_t virt  = { .provider = vlx_tiles_provide, .user_data = src, .user_data_size = bytes, .runs = true };
+			found[i] = md_qm_publish_virtual(vlx->sys, densities[i].path, densities[i].label, md_unit_none(), format, &virt) != MD_ATTRIBUTE_INVALID;
+			if (!found[i]) md_free(vlx->sys->attributes.alloc, src, bytes);   // only a published attribute releases its user_data
+		}
+	}
+done:
+	if (other != H5I_INVALID_HID) H5Fclose(other);
+	if (file != H5I_INVALID_HID)  H5Fclose(file);
+	md_hdf5_unlock(lock);
+}
+
+// ---------------------------------------------------------------------------
 // RESPONSE EIGENVECTORS AND NATURAL TRANSITION ORBITALS, ON DEMAND
 //
 // The response eigenvectors are states x occupied x virtual (x 2 with the de-excitation part) doubles,
@@ -5706,6 +5895,7 @@ bool md_vlx_system_init_from_file(md_system_t* sys, struct md_system_state_t* st
 		vlx_publish_whole_file_attributes(sys, vlx);
 		// Standalone: the QM atoms are the system's first atoms, so the map is cleared rather than written.
 		vlx_publish_atom_system_index(sys, vlx, false);
+		vlx_publish_kept_tiles(vlx);
 	}
 
 	vlx_destroy(vlx);
@@ -5737,6 +5927,7 @@ bool md_vlx_system_supplement_from_file(md_system_t* sys, md_str_t filename, con
 		vlx_publish_whole_file_attributes(sys, vlx);
 		vlx_publish_atom_system_index(sys, vlx, true);
 		vlx_flag_supplemental_qm_region(sys, vlx);
+		vlx_publish_kept_tiles(vlx);
 	}
 
 	vlx_destroy(vlx);

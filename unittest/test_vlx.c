@@ -8,6 +8,7 @@
 #include <core/md_grid.h>
 #include <md_gto_iso.h>
 #include <md_qm.h>
+#include <md_gto_dmat.h>
 #include <string.h>
 #include <stdio.h>
 #include <stdlib.h>
@@ -1634,6 +1635,139 @@ UTEST(vlx, orbitals_follow_a_rewritten_file) {
 	free(before);
 	free(after);
 	qm_test_free(&t);
+}
+
+// Tiles as another program keeps them (md_vlx.c): a dataset of int32 with the attribute 'of'. beside: in a file of its own
+static bool vlx_test_keep_tiles(const char* path, const char* name, const uint32_t* words, size_t count, uint64_t of, bool beside) {
+	hid_t file = beside ? H5Fcreate(path, H5F_ACC_TRUNC, H5P_DEFAULT, H5P_DEFAULT) : H5Fopen(path, H5F_ACC_RDWR, H5P_DEFAULT);
+	if (file < 0) return false;
+	hid_t lcpl = H5Pcreate(H5P_LINK_CREATE);
+	H5Pset_create_intermediate_group(lcpl, 1);
+	if (!beside && H5Lexists(file, "mdlib", H5P_DEFAULT) > 0 && H5Lexists(file, "mdlib/tiles", H5P_DEFAULT) > 0 && H5Lexists(file, name, H5P_DEFAULT) > 0) H5Ldelete(file, name, H5P_DEFAULT);
+	const hsize_t n = count;
+	hid_t space = H5Screate_simple(1, &n, NULL), one = H5Screate(H5S_SCALAR);
+	hid_t dset  = H5Dcreate2(file, name, H5T_STD_I32LE, space, lcpl, H5P_DEFAULT, H5P_DEFAULT);
+	hid_t attr  = dset >= 0 ? H5Acreate2(dset, "of", H5T_STD_U64LE, one, H5P_DEFAULT, H5P_DEFAULT) : -1;
+	const bool ok = attr >= 0 && (count == 0 || H5Dwrite(dset, H5T_NATIVE_INT32, H5S_ALL, H5S_ALL, H5P_DEFAULT, words) >= 0) && H5Awrite(attr, H5T_NATIVE_UINT64, &of) >= 0;
+	if (attr >= 0) H5Aclose(attr);
+	if (dset >= 0) H5Dclose(dset);
+	H5Sclose(one);
+	H5Sclose(space);
+	H5Pclose(lcpl);
+	H5Fclose(file);
+	return ok;
+}
+
+// The tiles of the density of a calculation that were kept in its file or beside it are read, and are what its orbitals
+// give. Those of another calculation, of other places of the atoms, or older than the orbitals are not
+UTEST(vlx, kept_tiles_are_read) {
+	// what pymdlib writes for the matrices of this file (its test/files.py has the same number)
+	const uint64_t of = 0xEB3F563202890F0Aull;
+	const char* const total = "mdlib/tiles/scf.D_alpha+scf.D_beta";
+	const char* const spin  = "mdlib/tiles/scf.D_alpha-scf.D_beta";
+	const md_str_t path    = MD_STR_LIT("orbital/total/density");
+	const md_str_t h2o     = MD_STR_LIT(VLX_PE_DIR "h2o.h5");
+	const md_str_t copy    = MD_STR_LIT(VLX_PE_DIR "unittest_kept_tiles.h5");
+	const md_str_t beside  = MD_STR_LIT(VLX_PE_DIR "unittest_kept_tiles.h5.mdlib");
+	md_allocator_i* alloc  = md_get_heap_allocator();
+
+	vlx_test_t t = {0};
+	ASSERT_TRUE(vlx_test_load(&t, h2o, MD_MEGABYTES(16)));
+	EXPECT_FALSE(qm_test_has(&t, MD_STR_LIT("orbital/total/density/tiles")));
+	md_gto_basis_t basis = {0};
+	ASSERT_TRUE(md_gto_basis_extract_attributes(&basis, &t.sys.attributes, alloc));
+	float xyz[9];
+	ASSERT_EQ(3u, vlx_test_atom_xyz_bohr(xyz, 9, &t));
+	md_gto_dmat_desc_t desc = { .basis = &basis, .atom_xyz = xyz, .cutoff = 1.0e-6, .margin = 0.0 };
+	md_gto_dmat_t a = {0}, b = {0};
+	ASSERT_TRUE(md_gto_dmat_init(&a, &desc, alloc));
+	ASSERT_TRUE(md_qm_density_dmat_build(&a, &t.sys, path, NULL, 0, NULL) > 0);
+	EXPECT_FALSE(md_qm_density_dmat_read(&b, &desc, &t.sys, path, alloc));
+	const double step = 1.0 / (1 << 24);
+	const size_t count = md_gto_dmat_pack_size(&a, step);
+	ASSERT_TRUE(count > 0);
+	uint32_t* words = (uint32_t*)malloc(sizeof(uint32_t) * count);
+	md_gto_dmat_pack(words, &a, step);
+	qm_test_free(&t);
+
+	// 0: in the file. 1: beside it. 2: in it, of another calculation. 3: in it of another, beside it of this
+	for (int k = 0; k < 4; ++k) {
+		ASSERT_TRUE(vlx_test_write_chunked_h5(h2o, copy, "scf/S"));
+		const char* file = k == 1 ? beside.ptr : copy.ptr;
+		ASSERT_TRUE(vlx_test_keep_tiles(file, total, words, count, k < 2 ? of : of + 1, k == 1));
+		if (k == 0) ASSERT_TRUE(vlx_test_keep_tiles(file, spin, words, 0, of, false));      // the spins are the same
+		if (k == 3) ASSERT_TRUE(vlx_test_keep_tiles(beside.ptr, total, words, count, of, true));
+		ASSERT_TRUE(vlx_test_load(&t, copy, MD_MEGABYTES(16)));
+		EXPECT_EQ(k != 2, qm_test_has(&t, MD_STR_LIT("orbital/total/density/tiles")));
+		EXPECT_FALSE(qm_test_has(&t, MD_STR_LIT("orbital/difference/density/tiles")));
+		ASSERT_EQ(k != 2, md_qm_density_dmat_read(&b, &desc, &t.sys, path, alloc));
+		if (k != 2) {
+			ASSERT_EQ(a.num_tiles, b.num_tiles);
+			double worst = 0.0;
+			for (size_t i = 0; i < 256 * (size_t)a.num_tiles; ++i) worst = MD_MAX(worst, fabs(a.tiles[i] - b.tiles[i]));
+			EXPECT_TRUE(worst <= 0.5 * step && worst > 0.0);
+			EXPECT_TRUE(md_gto_dmat_pattern_valid(&b, xyz, 0));
+			md_gto_dmat_free(&b);
+
+			// a part of the words is a slice as any other
+			const md_attribute_t* attr = qm_test_attr(&t, MD_STR_LIT("orbital/total/density/tiles"));
+			double few[3] = {0};
+			ASSERT_EQ(3u, md_attribute_extract_f64(few, 3, &t.sys.attributes, attr, md_attribute_slice_rows(1, 3), md_unit_none()));
+			for (int i = 0; i < 3; ++i) EXPECT_EQ((double)words[1 + i], few[i]);
+
+			// a little rounding is the same place, more is not, and then there is no reason to call it an error
+			xyz[4] += 5.0e-4f;
+			EXPECT_TRUE(md_qm_density_dmat_read(&b, &desc, &t.sys, path, alloc));
+			xyz[4] += 1.0e-2f;
+			EXPECT_FALSE(md_gto_dmat_pattern_valid(&b, xyz, 0));
+			md_gto_dmat_free(&b);
+			EXPECT_FALSE(md_qm_density_dmat_read(&b, &desc, &t.sys, path, alloc));
+			xyz[4] = a.xyz[4];
+			desc.cutoff = 1.0e-8;
+			EXPECT_FALSE(md_qm_density_dmat_read(&b, &desc, &t.sys, path, alloc));
+			desc.cutoff = 1.0e-5;
+			EXPECT_TRUE(md_qm_density_dmat_read(&b, &desc, &t.sys, path, alloc));
+			EXPECT_EQ(1.0e-6, b.cutoff);
+			md_gto_dmat_free(&b);
+			desc.cutoff = 1.0e-6;
+
+			// the orbitals are others since
+			if (k == 1) {
+				ASSERT_TRUE(md_attributes_touch(&t.sys.attributes, qm_test_attr(&t, MD_STR_LIT("orbital/alpha/coefficient"))->id) != 0);
+				EXPECT_FALSE(md_qm_density_dmat_read(&b, &desc, &t.sys, path, alloc));
+			}
+			// or the file is: it has another matrix, or the tiles are not in it any more
+			if (k == 0) {
+				ASSERT_TRUE(vlx_test_keep_tiles(copy.ptr, total, words, count, of + 1, false));
+				EXPECT_FALSE(md_qm_density_dmat_read(&b, &desc, &t.sys, path, alloc));
+				ASSERT_TRUE(vlx_test_keep_tiles(copy.ptr, total, words, count, of, false));
+				EXPECT_TRUE(md_qm_density_dmat_read(&b, &desc, &t.sys, path, alloc));
+				md_gto_dmat_free(&b);
+				hid_t h = H5Fopen(copy.ptr, H5F_ACC_RDWR, H5P_DEFAULT);
+				hid_t d = H5Dopen2(h, "scf/D_alpha", H5P_DEFAULT);
+				double first[24 * 24] = {0};
+				hid_t space = H5Dget_space(d);
+				ASSERT_TRUE(H5Sget_simple_extent_npoints(space) <= 24 * 24);
+				EXPECT_TRUE(H5Dwrite(d, H5T_NATIVE_DOUBLE, H5S_ALL, H5S_ALL, H5P_DEFAULT, first) >= 0);
+				H5Sclose(space);
+				H5Dclose(d);
+				H5Fclose(h);
+				EXPECT_FALSE(md_qm_density_dmat_read(&b, &desc, &t.sys, path, alloc));
+			}
+			// beside it, and that is gone
+			if (k == 3) {
+				EXPECT_EQ(0, remove(beside.ptr));
+				EXPECT_FALSE(md_qm_density_dmat_read(&b, &desc, &t.sys, path, alloc));
+			}
+		}
+		EXPECT_TRUE(b.tiles == NULL);
+		qm_test_free(&t);
+		remove(copy.ptr);
+		remove(beside.ptr);
+	}
+	free(words);
+	md_gto_dmat_free(&a);
+	md_gto_basis_free(&basis, alloc);
 }
 
 // The NTOs are the singular value decomposition of the transition X = Z - Y, so with every pair kept

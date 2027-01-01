@@ -352,7 +352,14 @@ block of rows at a time and never in memory as a whole, and they are stored in t
 protein that is 20 MB, in steps of 2^-24, in place of 660 for each spin. The first reading takes 2.5 s with the file in the system's memory, and each later one 0.07. What is
 stored says for which basis and atoms it is, and is checked when it is read, as what is in a file may be anything.
 
-Not done: VIAMD makes its tiles from the orbitals, in a second for the protein, and could read these where a file has them.
+They are in the group `mdlib` of the results, or in `<results>.mdlib` beside them, each with a mark of 16 rows of the matrices it is of
+(`md_vlx.c` has the names and the mark). mdlib's reader of VeloxChem files publishes them as `orbital/{total,difference}/density/tiles`, and
+`md_qm_density_dmat_read` gives them for a basis and positions, unless the orbitals are newer. *So VIAMD takes them too*, which makes its tiles from the
+orbitals otherwise, in a second for the protein on 8 threads: read they are there in 62 ms. At 60000 points around that protein the two are 1e-8 apart
+where the density is below 0.1, 3e-6 near the nuclei, and ELF 1e-6, which the cutoff alone changes by 1e-4. VIAMD writes none.
+
+**Orbitals of a file** are read only as far as a page has them, 468 of the protein's 9072 in half a second and 50 MB of memory, and kept in blocks of 16 in
+the same steps and the same group: 9 MB (`pymd_pack`). Only pymdlib uses these. VIAMD reads the orbitals it shows from the file already.
 
 Also open: the tiles kept on the GPU between two questions of a page to Python, larger cells for proteins (0.4 bohr is a quarter of the triangles, which are
 curved where they are drawn), and diffuse functions, which meet more of each other.

@@ -216,10 +216,13 @@ bool md_gto_dmat_init_like(md_gto_dmat_t* dm, const md_gto_dmat_t* src, md_alloc
     return true;
 }
 
+// bohr: as far as the place of an atom may be off for how it was rounded, or came from Angstrom
+#define DMAT_SAME_PLACE 1.0e-3
+
 bool md_gto_dmat_pattern_valid(const md_gto_dmat_t* dm, const float* atom_xyz, size_t atom_xyz_stride) {
     if (!dm || !dm->xyz || !atom_xyz) return false;
     const size_t stride = atom_xyz_stride ? atom_xyz_stride : sizeof(float) * 3;
-    const double lim = 0.25 * dm->margin * dm->margin;
+    const double lim = MD_MAX(0.25 * dm->margin * dm->margin, DMAT_SAME_PLACE * DMAT_SAME_PLACE);
     for (uint32_t a = 0; a < dm->num_atoms; ++a) {
         const float* p = (const float*)((const uint8_t*)atom_xyz + a * stride);
         const double dx = p[0] - dm->xyz[3 * a + 0], dy = p[1] - dm->xyz[3 * a + 1], dz = p[2] - dm->xyz[3 * a + 2];
@@ -549,7 +552,7 @@ static const char* dmat_unpack(md_gto_dmat_t* dm, const uint32_t* words, size_t 
     for (uint32_t a = 0; a < dm->num_atoms; ++a) {
         double d2 = 0.0;
         for (int k = 0; k < 3; ++k) d2 += ((double)xyz[3 * a + k] - dm->xyz[3 * a + k]) * ((double)xyz[3 * a + k] - dm->xyz[3 * a + k]);
-        if (!(d2 < 1.0e-6)) return "the atoms are at other places";
+        if (!(d2 <= DMAT_SAME_PLACE * DMAT_SAME_PLACE)) return "the atoms are at other places";
     }
     for (uint32_t s = 0; s < dm->num_shells; ++s) if (!(fabsf(r[s] - dm->shell_r[s]) <= 1.0e-3f * dm->shell_r[s])) return "they are of another basis";
     if (md_memcmp(tao, dm->tao, sizeof(uint32_t) * dm->num_ao) != 0) return "their AOs are in another order";
@@ -597,7 +600,7 @@ bool md_gto_dmat_unpack(md_gto_dmat_t* dm, const md_gto_basis_t* basis, const fl
         wrong = dmat_unpack(dm, words, num_words, &h);
     }
     if (wrong) {
-        MD_LOG_ERROR("md_gto_dmat_unpack: %s", wrong);
+        MD_LOG_INFO("Tiles of a density that were kept are not used: %s", wrong);
         md_gto_dmat_free(dm);
     }
     return !wrong;

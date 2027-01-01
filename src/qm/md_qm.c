@@ -971,6 +971,43 @@ size_t md_qm_density_dmat_build(struct md_gto_dmat_t* dm, const md_system_t* sys
     return count;
 }
 
+bool md_qm_density_dmat_read(struct md_gto_dmat_t* dm, const struct md_gto_dmat_desc_t* desc, const md_system_t* sys, md_str_t density_path, md_allocator_i* alloc) {
+    if (!dm) return false;
+    md_memset(dm, 0, sizeof(*dm));
+    char path[256];
+    if (!desc || !desc->basis || !sys || md_snprintf(path, sizeof(path), MD_STR_FMT "/tiles", MD_STR_ARG(density_path)) >= (int)sizeof(path)) return false;
+    const md_attribute_t* attr = md_attributes_find(&sys->attributes, md_str_from_cstr(path));
+    if (!attr || attr->format.components != 1 || attr->format.rank != 1 || !md_attribute_type_is_numeric(attr->format.type)) return false;
+    double sa = 0.0, sb = 0.0;
+    if (qm_scf_density_spins(&sa, &sb, density_path)) {
+        static const md_str_t sources[4] = { MD_STR_INIT("orbital/alpha/coefficient"), MD_STR_INIT("orbital/alpha/occupation"),
+                                             MD_STR_INIT("orbital/beta/coefficient"),  MD_STR_INIT("orbital/beta/occupation") };
+        const uint64_t version = md_attributes_version(&sys->attributes, attr->id);
+        for (size_t i = 0; i < MD_COUNTOF(sources); ++i) {
+            const md_attribute_t* of = md_attributes_find(&sys->attributes, sources[i]);
+            if (of && md_attributes_version(&sys->attributes, of->id) > version) return false;
+        }
+    }
+
+    md_allocator_i* heap = md_get_heap_allocator();
+    size_t count = 0;
+    double* values = md_attribute_extract_alloc_f64(&count, &sys->attributes, attr, md_attribute_slice_all(), md_unit_none(), heap);
+    uint32_t* words = values ? (uint32_t*)md_alloc(heap, sizeof(uint32_t) * count) : NULL;
+    bool ok = false;
+    if (words) {
+        for (size_t i = 0; i < count; ++i) words[i] = (uint32_t)values[i];
+        ok = md_gto_dmat_unpack(dm, desc->basis, desc->atom_xyz, desc->atom_xyz_stride, words, count, alloc);
+        if (ok && dm->cutoff > desc->cutoff) {
+            MD_LOG_INFO("The tiles that were kept of '" MD_STR_FMT "' have a cutoff of %g, and not %g", MD_STR_ARG(density_path), dm->cutoff, desc->cutoff);
+            md_gto_dmat_free(dm);
+            ok = false;
+        }
+        md_free(heap, words, sizeof(uint32_t) * count);
+    }
+    if (values) md_free(heap, values, sizeof(double) * count);
+    return ok;
+}
+
 size_t md_qm_alie_dmat_build(struct md_gto_dmat_t* dm, double* out_floor, const md_system_t* sys, size_t max_rows,
                              const struct md_executor_t* executor) {
     if (out_floor) *out_floor = 0.0;

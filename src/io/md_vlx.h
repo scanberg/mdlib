@@ -140,6 +140,13 @@ struct md_executor_t;
 //                                                            for are read from the file (a run of
 //                                                            them at once: md_attribute_slice_rows),
 //                                                            so the file has to stay where it was
+//   orbital/{total,difference}/density/tiles                 {W} u32, the SCF density as tiles that were made before
+//                                                            and kept in the file, or beside it in
+//                                                            '<file>.mdlib', and are of this calculation
+//                                                            (md_vlx.c says how they are kept; this reader
+//                                                            never writes any). Read with
+//                                                            md_qm_density_dmat_read. Virtual: the file
+//                                                            has to stay where it was
 //   basis/shell/*, basis/primitive/*                         the GTO basis, in the format neutral
 //                                                            layout md_gto_basis_extract_attributes
 //                                                            reads

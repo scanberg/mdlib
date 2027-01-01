@@ -34,6 +34,7 @@
 struct md_gto_basis_t;
 struct md_allocator_i;
 struct md_gto_dmat_t;
+struct md_gto_dmat_desc_t;
 
 #ifdef __cplusplus
 extern "C" {
@@ -234,6 +235,14 @@ size_t md_qm_density_factors(double** out_rows, double** out_weights, size_t* ou
 // through executor.
 size_t md_qm_density_dmat_build(struct md_gto_dmat_t* dm, const struct md_system_t* sys, md_str_t density_path,
                                 const struct md_attribute_slice_t* slice, size_t max_rows, const struct md_executor_t* executor);
+
+// The same tiles where they were made before and kept: <density_path>/tiles, {W} words of md_gto_dmat_pack, which a reader publishes
+// that has found them in a file (md_vlx.h). A hundred megabytes of a second's work are read in less than a tenth of one. dm is made,
+// for desc's basis and atoms, and freed with md_gto_dmat_free; its margin is the one they were kept with, whatever desc asks for.
+// False, dm empty: there are none; they are older than the orbitals, so of others; or of another basis, other places of the atoms, or
+// a greater cutoff than desc's. Then build them.
+bool md_qm_density_dmat_read(struct md_gto_dmat_t* dm, const struct md_gto_dmat_desc_t* desc, const struct md_system_t* sys, md_str_t density_path,
+                             struct md_allocator_i* alloc);
 
 // Whether md_qm_density_factors has the density at density_path: an SCF density's orbitals (orbital/alpha/density: the
 // alpha orbitals and occupations; beta: the beta ones, which a restricted calculation publishes as a second name for
