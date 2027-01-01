@@ -1381,11 +1381,16 @@ MD_VEC_INLINE double md_double4_length(md_double4_t v) {
 
 // Math misc
 
+// The eigenvectors of a symmetric matrix, such as a covariance, and its eigenvalues. The vectors are the columns of a rotation,
+// that of the largest eigenvalue first. The first two point to the positive side of the axis that they are the most along. The
+// values are relative to the largest magnitude among them, and all zero for a matrix that is.
 typedef struct md_float3x3_eigen_t {
     md_float3x3_t vectors;
     md_float3_t values;
 } md_float3x3_eigen_t;
 
+// M = U diag(s) V^T of any matrix. U and V are rotations, and the values are in descending order of their magnitude. The last
+// is negative for a matrix that mirrors (its determinant is negative), which no product of two rotations does.
 typedef struct md_float3x3_svd_t {
     md_float3x3_t U;
     md_float3x3_t V;

@@ -1,43 +1,180 @@
 ﻿#include <core/md_vec_math.h>
 
-#include <svd3.h>
+// ### DECOMPOSITIONS OF SMALL MATRICES ###
+//
+// By Jacobi rotations, in double precision: slow for large matrices, and the most accurate there is for small ones. What an
+// elongated molecule's covariance has are eigenvalues of very different magnitude, and each comes out to its own precision.
 
-#define SWAP_INT(x, y) {int t = x; x = y; y = t;}
+// The turn that takes the off diagonal element apq of a symmetric matrix to zero, by at most 45 degrees
+static inline void jacobi_rotation(double* c, double* s, double app, double aqq, double apq) {
+    const double theta = (aqq - app) / (2.0 * apq);
+    const double t = (theta >= 0.0 ? 1.0 : -1.0) / (fabs(theta) + sqrt(theta * theta + 1.0));
+    *c = 1.0 / sqrt(t * t + 1.0);
+    *s = t * *c;
+}
 
-md_float3x3_svd_t md_float3x3_svd(const md_float3x3_t M) {
-    md_float3x3_t Mt = md_float3x3_transpose(M);
-    // the external svd library uses row major matrix convention...
-    md_float3x3_t U,S,V;
-    svd((const float(*)[3])Mt.elem, U.elem, S.elem, V.elem);
-    
-    md_float3x3_svd_t res = {
-        .U = md_float3x3_transpose(U),
-        .V = md_float3x3_transpose(V),
-        .s = {S.elem[0][0], S.elem[1][1], S.elem[2][2]},
+// The eigenvalues of a symmetric n x n matrix a, which are left on its diagonal, and its eigenvectors, the columns of v, which
+// is a rotation. n is at most 4.
+static void jacobi_symmetric(double a[4][4], double v[4][4], int n) {
+    for (int i = 0; i < n; ++i) {
+        for (int j = 0; j < n; ++j) v[i][j] = (i == j) ? 1.0 : 0.0;
+    }
+    for (int sweep = 0; sweep < 32; ++sweep) {
+        double off = 0.0, diag = 0.0;
+        for (int i = 0; i < n; ++i) {
+            diag += a[i][i] * a[i][i];
+            for (int j = i + 1; j < n; ++j) off += a[i][j] * a[i][j];
+        }
+        if (off <= 1.0e-30 * diag || off == 0.0) break;
+        for (int p = 0; p < n - 1; ++p) {
+            for (int q = p + 1; q < n; ++q) {
+                if (a[p][q] == 0.0) continue;
+                double c, s;
+                jacobi_rotation(&c, &s, a[p][p], a[q][q], a[p][q]);
+                for (int k = 0; k < n; ++k) {       // columns p and q
+                    const double akp = a[k][p], akq = a[k][q];
+                    a[k][p] = c * akp - s * akq;
+                    a[k][q] = s * akp + c * akq;
+                }
+                for (int k = 0; k < n; ++k) {       // rows p and q
+                    const double apk = a[p][k], aqk = a[q][k];
+                    a[p][k] = c * apk - s * aqk;
+                    a[q][k] = s * apk + c * aqk;
+                }
+                for (int k = 0; k < n; ++k) {
+                    const double vkp = v[k][p], vkq = v[k][q];
+                    v[k][p] = c * vkp - s * vkq;
+                    v[k][q] = s * vkp + c * vkq;
+                }
+            }
+        }
+    }
+}
+
+static inline double dot3(const double a[3], const double b[3]) {
+    return a[0] * b[0] + a[1] * b[1] + a[2] * b[2];
+}
+
+// Column i changes place with column j of a matrix held by columns, one of them negated: a rotation is still one
+static inline void swap_columns(double m[3][3], int i, int j) {
+    for (int k = 0; k < 3; ++k) {
+        const double t = m[i][k];
+        m[i][k] = m[j][k];
+        m[j][k] = -t;
+    }
+}
+
+// A unit vector perpendicular to the unit vector u
+static inline void perpendicular3(double out[3], const double u[3]) {
+    int k = 0;      // The axis that u is the least along
+    for (int i = 1; i < 3; ++i) if (fabs(u[i]) < fabs(u[k])) k = i;
+    for (int i = 0; i < 3; ++i) out[i] = (i == k ? 1.0 : 0.0) - u[k] * u[i];
+    const double len = sqrt(dot3(out, out));
+    for (int i = 0; i < 3; ++i) out[i] /= len;
+}
+
+static inline md_float3x3_t float3x3_from_columns(const double m[3][3]) {
+    md_float3x3_t out;
+    for (int c = 0; c < 3; ++c) {
+        for (int r = 0; r < 3; ++r) out.elem[c][r] = (float)m[c][r];
+    }
+    return out;
+}
+
+// One sided Jacobi: V is turned until the columns of M V are perpendicular to each other, which are then those of U times the
+// singular values. M^T M, whose eigenvectors V has, is not formed: that would square the values, and lose the small ones.
+md_float3x3_svd_t md_float3x3_svd(md_float3x3_t M) {
+    double b[3][3], v[3][3] = {{1, 0, 0}, {0, 1, 0}, {0, 0, 1}};    // By columns
+    for (int c = 0; c < 3; ++c) {
+        for (int r = 0; r < 3; ++r) b[c][r] = (double)M.elem[c][r];
+    }
+    bool turned = true;
+    for (int sweep = 0; sweep < 32 && turned; ++sweep) {
+        turned = false;
+        for (int p = 0; p < 2; ++p) {
+            for (int q = p + 1; q < 3; ++q) {
+                const double pp = dot3(b[p], b[p]), qq = dot3(b[q], b[q]), pq = dot3(b[p], b[q]);
+                if (fabs(pq) <= 1.0e-15 * sqrt(pp * qq)) continue;
+                double c, s;
+                jacobi_rotation(&c, &s, pp, qq, pq);
+                for (int k = 0; k < 3; ++k) {
+                    const double bp = b[p][k], bq = b[q][k], vp = v[p][k], vq = v[q][k];
+                    b[p][k] = c * bp - s * bq;
+                    b[q][k] = s * bp + c * bq;
+                    v[p][k] = c * vp - s * vq;
+                    v[q][k] = s * vp + c * vq;
+                }
+                turned = true;
+            }
+        }
+    }
+    static const int pairs[3][2] = {{0, 1}, {0, 2}, {1, 2}};
+    for (int i = 0; i < 3; ++i) {
+        const int p = pairs[i][0], q = pairs[i][1];
+        if (dot3(b[p], b[p]) < dot3(b[q], b[q])) {
+            swap_columns(b, p, q);
+            swap_columns(v, p, q);
+        }
+    }
+
+    // What a matrix of a lower rank leaves open is completed to a rotation
+    double u[3][3] = {{1, 0, 0}, {0, 1, 0}, {0, 0, 1}};
+    const double s0 = sqrt(dot3(b[0], b[0])), s1 = sqrt(dot3(b[1], b[1]));
+    if (s0 > 0.0) {
+        for (int k = 0; k < 3; ++k) u[0][k] = b[0][k] / s0;
+        if (s1 > 0.0) {
+            for (int k = 0; k < 3; ++k) u[1][k] = b[1][k] / s1;
+        } else {
+            perpendicular3(u[1], u[0]);
+        }
+        u[2][0] = u[0][1] * u[1][2] - u[0][2] * u[1][1];
+        u[2][1] = u[0][2] * u[1][0] - u[0][0] * u[1][2];
+        u[2][2] = u[0][0] * u[1][1] - u[0][1] * u[1][0];
+    }
+    return (md_float3x3_svd_t) {
+        .U = float3x3_from_columns(u),
+        .V = float3x3_from_columns(v),
+        .s = {(float)s0, (float)s1, (float)dot3(b[2], u[2])},
     };
-    
-    return res;
 }
 
 md_float3x3_eigen_t md_float3x3_eigen(md_float3x3_t M) {
-    md_float3x3_svd_t svd = md_float3x3_svd(M);
+    double a[4][4] = {{0}}, v[4][4];
+    for (int i = 0; i < 3; ++i) {
+        for (int j = 0; j < 3; ++j) a[i][j] = 0.5 * ((double)M.elem[i][j] + (double)M.elem[j][i]);
+    }
+    jacobi_symmetric(a, v, 3);
 
-    const float max_val = MD_MAX(svd.s.elem[0], MD_MAX(svd.s.elem[1], svd.s.elem[2]));
-    const float  e_val[] = {svd.s.elem[0] / max_val, svd.s.elem[1] / max_val, svd.s.elem[2] / max_val};
-    const md_float3_t e_vec[] = {svd.U.col[0], svd.U.col[1], svd.U.col[2]};
+    double val[3], vec[3][3], largest = 0.0;    // By columns
+    for (int i = 0; i < 3; ++i) {
+        val[i] = a[i][i];
+        largest = MD_MAX(largest, fabs(val[i]));
+        for (int k = 0; k < 3; ++k) vec[i][k] = v[k][i];
+    }
+    static const int pairs[3][2] = {{0, 1}, {0, 2}, {1, 2}};
+    for (int i = 0; i < 3; ++i) {
+        const int p = pairs[i][0], q = pairs[i][1];
+        if (val[p] < val[q]) {
+            const double t = val[p];
+            val[p] = val[q];
+            val[q] = t;
+            swap_columns(vec, p, q);
+        }
+    }
+    // Which way they point: along the axis that they are the most along, the first such where that is nearly as much along another
+    for (int i = 0; i < 2; ++i) {
+        int k = 0;
+        for (int j = 1; j < 3; ++j) if (fabs(vec[i][j]) > fabs(vec[i][k]) + 1.0e-3) k = j;
+        if (vec[i][k] < 0.0) {
+            for (int j = 0; j < 3; ++j) {
+                vec[i][j] = -vec[i][j];
+                vec[2][j] = -vec[2][j];
+            }
+        }
+    }
 
-    int l[3] = {0, 1, 2};
-
-    if (e_val[l[0]] < e_val[l[1]]) SWAP_INT(l[0], l[1]);
-    if (e_val[l[1]] < e_val[l[2]]) SWAP_INT(l[1], l[2]);
-    if (e_val[l[0]] < e_val[l[1]]) SWAP_INT(l[0], l[1]);
-
-    md_float3x3_eigen_t res;
-    res.values = (md_float3_t){e_val[l[0]], e_val[l[1]], e_val[l[2]]},
-    res.vectors.col[0] = e_vec[l[0]];
-    res.vectors.col[1] = e_vec[l[1]];
-    res.vectors.col[2] = e_vec[l[2]];
-    
+    md_float3x3_eigen_t res = { .vectors = float3x3_from_columns(vec) };
+    for (int i = 0; i < 3; ++i) res.values.elem[i] = largest > 0.0 ? (float)(val[i] / largest) : 0.0f;
     return res;
 }
 
@@ -359,56 +496,13 @@ md_float3x3_t md_float3x3_cross_covariance_matrix_float4(const md_float4_t* cons
     };
 }
 
-// The eigenvector of the largest eigenvalue of a symmetric 4 x 4 matrix, by cyclic Jacobi rotations in double precision.
-// Jacobi is slow for large matrices and the most accurate there is for a small one: it converges to the eigenvectors of
-// a matrix whose eigenvalues differ by many orders of magnitude, which is what an elongated molecule's covariance is.
-static void sym4_largest_eigenvector(double a[4][4], double out[4]) {
-    double v[4][4] = {{1, 0, 0, 0}, {0, 1, 0, 0}, {0, 0, 1, 0}, {0, 0, 0, 1}};
-    for (int sweep = 0; sweep < 32; ++sweep) {
-        double off = 0.0, diag = 0.0;
-        for (int i = 0; i < 4; ++i) {
-            diag += a[i][i] * a[i][i];
-            for (int j = i + 1; j < 4; ++j) off += a[i][j] * a[i][j];
-        }
-        if (off <= 1.0e-30 * diag || off == 0.0) break;
-        for (int p = 0; p < 3; ++p) {
-            for (int q = p + 1; q < 4; ++q) {
-                if (a[p][q] == 0.0) continue;
-                const double theta = (a[q][q] - a[p][p]) / (2.0 * a[p][q]);
-                const double t = (theta >= 0.0 ? 1.0 : -1.0) / (fabs(theta) + sqrt(theta * theta + 1.0));
-                const double c = 1.0 / sqrt(t * t + 1.0);
-                const double s = t * c;
-                for (int k = 0; k < 4; ++k) {       // columns p and q
-                    const double akp = a[k][p], akq = a[k][q];
-                    a[k][p] = c * akp - s * akq;
-                    a[k][q] = s * akp + c * akq;
-                }
-                for (int k = 0; k < 4; ++k) {       // rows p and q
-                    const double apk = a[p][k], aqk = a[q][k];
-                    a[p][k] = c * apk - s * aqk;
-                    a[q][k] = s * apk + c * aqk;
-                }
-                for (int k = 0; k < 4; ++k) {
-                    const double vkp = v[k][p], vkq = v[k][q];
-                    v[k][p] = c * vkp - s * vkq;
-                    v[k][q] = s * vkp + c * vkq;
-                }
-            }
-        }
-    }
-    int best = 0;
-    for (int i = 1; i < 4; ++i) if (a[i][i] > a[best][best]) best = i;
-    for (int k = 0; k < 4; ++k) out[k] = v[k][best];
-}
-
 // The rotation R that maximizes tr(R M): for M the cross covariance of two sets of points, sum of q p^T, the one that
 // takes the points q onto the points p with the least squared deviation, and for any M the rotation of its polar
 // decomposition, V D U^T of its singular value decomposition U S V^T, with D keeping it a proper rotation.
 //
 // Found as Horn's quaternion (Closed-form solution of absolute orientation using unit quaternions, 1987): the
-// eigenvector of the largest eigenvalue of a symmetric 4 x 4 matrix built from M, computed in double precision. It was
-// once taken from a singular value decomposition in single precision (svd3), which is fast and good to three or four
-// digits: a set of points superposed on itself came back up to 0.15 A off where its covariance was far from isotropic,
+// eigenvector of the largest eigenvalue of a symmetric 4 x 4 matrix built from M, computed in double precision. In single
+// precision a set of points superposed on itself came back up to 0.15 A off where its covariance was far from isotropic,
 // as a stretched peptide's is.
 md_float3x3_t md_float3x3_extract_rotation(md_float3x3_t M) {
     // S[a][b] = sum of q_a p_b, the element of M in row a and column b
@@ -422,8 +516,11 @@ md_float3x3_t md_float3x3_extract_rotation(md_float3x3_t M) {
         {S[2][0] - S[0][2],           S[0][1] + S[1][0],          -S[0][0] + S[1][1] - S[2][2], S[1][2] + S[2][1]},
         {S[0][1] - S[1][0],           S[2][0] + S[0][2],           S[1][2] + S[2][1],          -S[0][0] - S[1][1] + S[2][2]},
     };
-    double q[4];
-    sym4_largest_eigenvector(N, q);
+    double V[4][4], q[4];
+    jacobi_symmetric(N, V, 4);
+    int best = 0;
+    for (int i = 1; i < 4; ++i) if (N[i][i] > N[best][best]) best = i;
+    for (int k = 0; k < 4; ++k) q[k] = V[k][best];
     const double len = sqrt(q[0] * q[0] + q[1] * q[1] + q[2] * q[2] + q[3] * q[3]);
     if (!(len > 0.0) || !isfinite(len)) return md_float3x3_ident();
     const double w = q[0] / len, x = q[1] / len, y = q[2] / len, z = q[3] / len;
