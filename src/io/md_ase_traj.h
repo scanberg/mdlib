@@ -43,7 +43,7 @@ bool md_ase_traj_system_init_from_file(struct md_system_t* sys, struct md_system
 // flags has nothing to change. The provider reads through the io it is handed. Its
 // user_data is sys, borrowed: the run goes before the system does. The atom count must match the
 // system's.
-bool md_ase_traj_system_publish_run(struct md_system_t* sys, md_str_t filename, md_str_t run, uint32_t flags);
+bool md_ase_traj_system_publish_run(struct md_system_t* sys, md_str_t filename, md_str_t run, const struct md_load_desc_t* desc);
 
 #ifdef __cplusplus
 }

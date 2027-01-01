@@ -14,7 +14,7 @@
 //   md_<fmt>_system_init_from_str (sys, state, str,  desc)    the same of text in memory
 //   md_<fmt>_system_supplement_from_file(sys, path, desc)     added to a loaded system: its topology, groups, or a
 //                                                              series along a run (desc->run)
-//   md_<fmt>_system_publish_run(sys, path, run, flags)        frames streamed from the file as a run (md_run.h)
+//   md_<fmt>_system_publish_run(sys, path, run, desc)         frames streamed from the file as a run (md_run.h)
 //
 // The table below says which of them a format has, what it is called, what it is told by (its extension, and where that
 // is not enough its contents) and what it holds, for an application to dispatch on, rather than every application
@@ -100,7 +100,7 @@ typedef struct md_io_format_info_t {
     // TREXIO and H5MD without HDF5)
     bool   (*system_init)(struct md_system_t* sys, struct md_system_state_t* state, md_str_t path, const md_load_desc_t* desc);
     bool   (*supplement) (struct md_system_t* sys, md_str_t path, const md_load_desc_t* desc);
-    bool   (*publish_run)(struct md_system_t* sys, md_str_t path, md_str_t run, uint32_t flags);
+    bool   (*publish_run)(struct md_system_t* sys, md_str_t path, md_str_t run, const md_load_desc_t* desc);
     // The coordinates of a file of coordinates (MD_IO_FLAG_COORDINATES, or the first frame of a trajectory) for a
     // system of num_atoms atoms
     bool   (*state_init) (struct md_system_state_t* state, md_str_t path, size_t num_atoms);

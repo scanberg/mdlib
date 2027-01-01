@@ -1,6 +1,7 @@
 #include "utest.h"
 
 #include <md_ase_traj.h>
+#include <md_io.h>
 #include <md_system.h>
 #include <md_run.h>
 #include <core/md_allocator.h>
@@ -24,7 +25,7 @@ UTEST(ase_traj, fixed_atoms_and_time) {
     EXPECT_NEAR(0.9, initial.xyz[1].x, 1.0e-6);
     EXPECT_NEAR(10.0, initial.unitcell.x, 1.0e-6);
 
-    ASSERT_TRUE(md_ase_traj_system_publish_run(&sys, path, ASE_RUN, MD_RUN_FLAG_DISABLE_CACHE_WRITE));
+    ASSERT_TRUE(md_ase_traj_system_publish_run(&sys, path, ASE_RUN, &(md_load_desc_t){ .flags = MD_LOAD_FLAG_DISABLE_CACHE_WRITE }));
     ASSERT_EQ(3u, run_num_frames(&sys, ASE_RUN));
     ASSERT_EQ(3u, run_num_atoms(&sys, ASE_RUN));
 
@@ -72,7 +73,7 @@ UTEST(ase_traj, float32_positions) {
     EXPECT_NEAR(4.0, initial.xyz[1].x, 1.0e-6);
     EXPECT_EQ(0, initial.unitcell.flags & MD_UNITCELL_PBC_ALL);
 
-    ASSERT_TRUE(md_ase_traj_system_publish_run(&sys, path, ASE_RUN, MD_RUN_FLAG_DISABLE_CACHE_WRITE));
+    ASSERT_TRUE(md_ase_traj_system_publish_run(&sys, path, ASE_RUN, &(md_load_desc_t){ .flags = MD_LOAD_FLAG_DISABLE_CACHE_WRITE }));
     EXPECT_EQ(2u, run_num_frames(&sys, ASE_RUN));
     const md_attribute_t* time = md_attributes_find(&sys.attributes, MD_STR_LIT("run/ase/time"));
     ASSERT_TRUE(time != NULL);
@@ -106,7 +107,7 @@ UTEST(ase_traj, single_frame_is_a_structure) {
     // As a PDB of one model: the system, and no run
     ASSERT_TRUE(md_ase_traj_system_init_from_file(&sys, &initial, path, NULL));
     EXPECT_EQ(3u, sys.atom.count);
-    EXPECT_FALSE(md_ase_traj_system_publish_run(&sys, path, ASE_RUN, MD_RUN_FLAG_DISABLE_CACHE_WRITE));
+    EXPECT_FALSE(md_ase_traj_system_publish_run(&sys, path, ASE_RUN, &(md_load_desc_t){ .flags = MD_LOAD_FLAG_DISABLE_CACHE_WRITE }));
     EXPECT_EQ(0u, run_num_frames(&sys, ASE_RUN));
 
     md_system_state_free(&initial);
@@ -166,7 +167,7 @@ UTEST(ase_traj, changing_atoms_rejected_when_published) {
     const md_str_t path = ASE_FILE("ase_changing_atoms.traj");
     // Initialization reads only frame 0; run publication validates every frame.
     ASSERT_TRUE(md_ase_traj_system_init_from_file(&sys, &state, path, NULL));
-    EXPECT_FALSE(md_ase_traj_system_publish_run(&sys, path, ASE_RUN, MD_RUN_FLAG_DISABLE_CACHE_WRITE));
+    EXPECT_FALSE(md_ase_traj_system_publish_run(&sys, path, ASE_RUN, &(md_load_desc_t){ .flags = MD_LOAD_FLAG_DISABLE_CACHE_WRITE }));
     EXPECT_EQ(0u, run_num_frames(&sys, ASE_RUN));
     md_system_state_free(&state);
     md_system_free(&sys);
@@ -184,7 +185,7 @@ UTEST(ase_traj, cell_without_periodicity_is_dropped) {
     EXPECT_EQ(MD_UNITCELL_NONE, initial.unitcell.flags);
     EXPECT_NEAR(4.0, initial.xyz[0].z, 1.0e-6);
 
-    ASSERT_TRUE(md_ase_traj_system_publish_run(&sys, path, ASE_RUN, MD_RUN_FLAG_DISABLE_CACHE_WRITE));
+    ASSERT_TRUE(md_ase_traj_system_publish_run(&sys, path, ASE_RUN, &(md_load_desc_t){ .flags = MD_LOAD_FLAG_DISABLE_CACHE_WRITE }));
     ASSERT_EQ(2u, run_num_frames(&sys, ASE_RUN));
 
     md_system_state_t frame = {.alloc = alloc};
@@ -207,7 +208,7 @@ UTEST(ase_traj, header_written_again_for_the_same_atoms) {
     // ASE writes the header again for a new constraint and for new pbc: the atoms are the same, so it
     // is one run, and the frames after pbc is turned off have no cell
     ASSERT_TRUE(md_ase_traj_system_init_from_file(&sys, &initial, path, NULL));
-    ASSERT_TRUE(md_ase_traj_system_publish_run(&sys, path, ASE_RUN, MD_RUN_FLAG_DISABLE_CACHE_WRITE));
+    ASSERT_TRUE(md_ase_traj_system_publish_run(&sys, path, ASE_RUN, &(md_load_desc_t){ .flags = MD_LOAD_FLAG_DISABLE_CACHE_WRITE }));
     ASSERT_EQ(3u, run_num_frames(&sys, ASE_RUN));
 
     md_system_state_t frame = {.alloc = alloc};

@@ -256,7 +256,7 @@ UTEST(amber_netcdf, trajectory_with_records) {
         EXPECT_EQ((size_t)NATOMS, md_amber_netcdf_file_atom_count(path));
 
         md_system_t sys = { .alloc = arena };
-        ASSERT_TRUE(md_amber_netcdf_system_publish_run(&sys, path, MD_STR_LIT("run/a"), 0));
+        ASSERT_TRUE(md_amber_netcdf_system_publish_run(&sys, path, MD_STR_LIT("run/a"), NULL));
         const md_attribute_t* time = md_attributes_find(&sys.attributes, MD_STR_LIT("run/a/time"));
         ASSERT_TRUE(time != NULL);
         ASSERT_EQ(4u, time->format.shape[0]);
@@ -309,7 +309,7 @@ UTEST(amber_netcdf, trajectory_cut_short) {
         if (streaming) w.numrecs = 0xFFFFFFFFu;
         ASSERT_TRUE(ncw_write(&w, path, 20));
         md_system_t sys = { .alloc = arena };
-        ASSERT_TRUE(md_amber_netcdf_system_publish_run(&sys, path, MD_STR_LIT("run/a"), 0));
+        ASSERT_TRUE(md_amber_netcdf_system_publish_run(&sys, path, MD_STR_LIT("run/a"), NULL));
         const md_attribute_t* time = md_attributes_find(&sys.attributes, MD_STR_LIT("run/a/time"));
         ASSERT_TRUE(time != NULL);
         EXPECT_EQ(4u, time->format.shape[0]);
@@ -333,7 +333,7 @@ UTEST(amber_netcdf, trajectory_fixed_frames) {
     ASSERT_TRUE(ncw_write(&w, path, 0));
 
     md_system_t sys = { .alloc = arena };
-    ASSERT_TRUE(md_amber_netcdf_system_publish_run(&sys, path, MD_STR_LIT("run/a"), 0));
+    ASSERT_TRUE(md_amber_netcdf_system_publish_run(&sys, path, MD_STR_LIT("run/a"), NULL));
     const md_attribute_t* time = md_attributes_find(&sys.attributes, MD_STR_LIT("run/a/time"));
     ASSERT_TRUE(time != NULL);
     EXPECT_EQ(3u, time->format.shape[0]);
@@ -381,7 +381,7 @@ UTEST(amber_netcdf, restart_and_what_is_not_amber) {
     EXPECT_TRUE(md_system_state_has_unitcell(&s));
     // A restart is not a run
     md_system_t sys = { .alloc = arena };
-    EXPECT_FALSE(md_amber_netcdf_system_publish_run(&sys, path, MD_STR_LIT("run/a"), 0));
+    EXPECT_FALSE(md_amber_netcdf_system_publish_run(&sys, path, MD_STR_LIT("run/a"), NULL));
 
     // NetCDF without the convention, NetCDF-4 and something else altogether
     w.gatt[0].text = "CF-1.6";
@@ -399,7 +399,7 @@ UTEST(amber_netcdf, restart_and_what_is_not_amber) {
 #else
     EXPECT_EQ(MD_AMBER_NETCDF_HDF5, md_amber_netcdf_file_kind(path));
 #endif
-    EXPECT_FALSE(md_amber_netcdf_system_publish_run(&sys, path, MD_STR_LIT("run/a"), 0));
+    EXPECT_FALSE(md_amber_netcdf_system_publish_run(&sys, path, MD_STR_LIT("run/a"), NULL));
 
     md_system_free(&sys);
     remove(path.ptr);
@@ -634,7 +634,7 @@ UTEST(amber_energy, mdout_and_mden_along_the_run) {
     EXPECT_FALSE(md_amber_energy_file_is_mden(out));
 
     md_system_t sys = { .alloc = arena };
-    ASSERT_TRUE(md_amber_netcdf_system_publish_run(&sys, nc, MD_STR_LIT("run/a"), 0));
+    ASSERT_TRUE(md_amber_netcdf_system_publish_run(&sys, nc, MD_STR_LIT("run/a"), NULL));
     ASSERT_TRUE(md_amber_energy_system_supplement_from_file(&sys, out, &(md_load_desc_t){ .run = MD_STR_LIT("run/a") }));
     const md_attribute_t* ep = md_attributes_find(&sys.attributes, MD_STR_LIT("run/a/amber_energy/eptot"));
     const md_attribute_t* nb = md_attributes_find(&sys.attributes, MD_STR_LIT("run/a/amber_energy/1_4_nb"));
@@ -668,7 +668,7 @@ UTEST(amber_energy, mdout_and_mden_along_the_run) {
     md_system_t other = { .alloc = arena };
     ncw_t w3 = amber_trajectory(2, 3);
     ASSERT_TRUE(ncw_write(&w3, nc, 0));
-    ASSERT_TRUE(md_amber_netcdf_system_publish_run(&other, nc, MD_STR_LIT("run/b"), 0));
+    ASSERT_TRUE(md_amber_netcdf_system_publish_run(&other, nc, MD_STR_LIT("run/b"), NULL));
     EXPECT_FALSE(md_amber_energy_system_supplement_from_file(&other, out, &(md_load_desc_t){ .run = MD_STR_LIT("run/b") }));
     EXPECT_TRUE(md_attributes_find(&other.attributes, MD_STR_LIT("run/b/amber_energy/time")) == NULL);
 

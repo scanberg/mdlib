@@ -1650,6 +1650,21 @@ md_str_t md_run_path(char* buf, size_t cap, md_str_t run, md_str_t leaf) {
     return extract_run_path(buf, cap, run, leaf);
 }
 
+bool md_run_info(md_run_info_t* out, const md_system_t* sys, md_str_t run) {
+    MD_ASSERT(out);
+    MD_ASSERT(sys);
+    md_memset(out, 0, sizeof(*out));
+    const md_attribute_t* time = md_attributes_find_in(&sys->attributes, run, MD_STR_LIT("time"));
+    const double* values = (const double*)md_attribute_view(time, MD_ATTRIBUTE_TYPE_F64, 1, 1);
+    if (!values) return false;
+    const md_attribute_t* xyz = md_attributes_find_in(&sys->attributes, run, MD_STR_LIT("atom/position"));
+    out->num_frames = time->format.shape[0];
+    out->num_atoms  = xyz && xyz->format.rank == 2 ? xyz->format.shape[1] : 0;
+    out->time       = values;
+    out->time_unit  = time->unit;
+    return true;
+}
+
 bool md_run_publish(md_system_t* sys, md_str_t run, const md_run_desc_t* d) {
     MD_ASSERT(sys);
     MD_ASSERT(d);

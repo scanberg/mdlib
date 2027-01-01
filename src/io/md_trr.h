@@ -2,6 +2,7 @@
 
 #include <core/md_str.h>
 
+struct md_load_desc_t;
 struct md_system_t;
 struct md_allocator_i;
 
@@ -27,14 +28,14 @@ extern "C" {
 //     <run>/trr/force/...                         likewise
 //
 // Everything but the per atom data comes from the index kept beside the file ('<file>.cache',
-// written unless flags carries MD_RUN_FLAG_DISABLE_CACHE_WRITE). The providers read only
+// written unless desc has MD_LOAD_FLAG_DISABLE_CACHE_WRITE). The providers read only
 // the section asked for, through the io they are handed: inside an extraction context the file
 // stays open across frames. Their user_data is sys, borrowed: the run goes before the system does.
 // The file's atom count must match the system's.
 // The atom count of the first frame, 0 when the file is not TRR
 size_t md_trr_file_atom_count(md_str_t filename);
 
-bool md_trr_system_publish_run(struct md_system_t* sys, md_str_t filename, md_str_t run, uint32_t flags);
+bool md_trr_system_publish_run(struct md_system_t* sys, md_str_t filename, md_str_t run, const struct md_load_desc_t* desc);
 
 #ifdef __cplusplus
 }

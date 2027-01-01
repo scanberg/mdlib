@@ -1,3 +1,4 @@
+#include <md_io.h>
 #include <md_trr.h>
 #include <md_xdr.h>
 #include <md_system.h>
@@ -339,7 +340,7 @@ static bool trr_index_load(trr_cache_t* cache, md_str_t path, uint32_t flags, md
     cache->frame_sections = sections;
     cache->frame_boxes    = boxes;
 
-    if (!(flags & MD_RUN_FLAG_DISABLE_CACHE_WRITE)) {
+    if (!(flags & MD_LOAD_FLAG_DISABLE_CACHE_WRITE)) {
         if (write_cache(cache, path, &scanned)) {
             MD_LOG_INFO("TRR: Successfully created cache file for '" MD_STR_FMT "'", MD_STR_ARG(path));
         }
@@ -515,7 +516,7 @@ static bool trr_publish_sparse_section(md_system_t* sys, md_str_t run, md_str_t 
     return ok;
 }
 
-bool md_trr_system_publish_run(md_system_t* sys, md_str_t filename, md_str_t run, uint32_t flags) {
+bool md_trr_system_publish_run(md_system_t* sys, md_str_t filename, md_str_t run, const struct md_load_desc_t* desc) {
     MD_ASSERT(sys);
     char path_buf[4096];
     const size_t path_len = md_path_write_canonical(path_buf, sizeof(path_buf), filename);
@@ -525,7 +526,7 @@ bool md_trr_system_publish_run(md_system_t* sys, md_str_t filename, md_str_t run
     bool result = false;
 
     trr_cache_t index;
-    if (path_len == 0 || !trr_index_load(&index, path, flags, arena)) {
+    if (path_len == 0 || !trr_index_load(&index, path, desc ? desc->flags : 0, arena)) {
         goto done;
     }
 
@@ -556,7 +557,7 @@ bool md_trr_system_publish_run(md_system_t* sys, md_str_t filename, md_str_t run
     }
 
     const md_attribute_virtual_t virt = { .provider = trr_section_provider };
-    const md_run_desc_t desc = {
+    const md_run_desc_t run_desc = {
         .num_frames    = R,
         .num_atoms     = N,
         .time          = times,
@@ -568,7 +569,7 @@ bool md_trr_system_publish_run(md_system_t* sys, md_str_t filename, md_str_t run
         .source_size   = sizes,
         .position_virt = &virt,
     };
-    if (!md_run_publish(sys, run, &desc)) {
+    if (!md_run_publish(sys, run, &run_desc)) {
         goto done;
     }
 

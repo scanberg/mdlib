@@ -1522,9 +1522,9 @@ static bool h5md_publish_observables(md_system_t* sys, hid_t file, const char* d
     return true;
 }
 
-bool md_h5md_system_publish_run(md_system_t* sys, md_str_t filename, md_str_t run, uint32_t flags) {
+bool md_h5md_system_publish_run(md_system_t* sys, md_str_t filename, md_str_t run, const struct md_load_desc_t* desc) {
     MD_ASSERT(sys);
-    (void)flags;
+    (void)desc;
     if (md_str_empty(run)) {
         MD_LOG_ERROR("H5MD: no run to publish into");
         return false;
@@ -1609,7 +1609,7 @@ bool md_h5md_system_publish_run(md_system_t* sys, md_str_t filename, md_str_t ru
         MD_LOG_INFO("H5MD: the positions of '" MD_STR_FMT "' are stored in a way read through HDF5, one frame at a time", MD_STR_ARG(path));
     }
     const md_attribute_virtual_t virt = { .provider = h5md_provider, .user_data = state, .user_data_size = state_size };
-    const md_run_desc_t desc = {
+    const md_run_desc_t run_desc = {
         .num_frames    = F,
         .num_atoms     = N,
         .time          = time,
@@ -1621,7 +1621,7 @@ bool md_h5md_system_publish_run(md_system_t* sys, md_str_t filename, md_str_t ru
         .source_size   = sizes,
         .position_virt = &virt,
     };
-    if (!md_run_publish(sys, run, &desc)) {
+    if (!md_run_publish(sys, run, &run_desc)) {
         // The position is the last thing published, so its state was never taken
         md_free(attributes->alloc, state, state_size);
         goto done;

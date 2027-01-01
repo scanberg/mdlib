@@ -2,6 +2,7 @@
 #include <string.h>
 #include <stdio.h>
 
+#include <md_io.h>
 #include <md_trr.h>
 #include <md_gro.h>
 #include <md_system.h>
@@ -34,7 +35,7 @@ static bool trr_load(md_system_t* sys, md_allocator_i* arena) {
     sys->alloc = arena;
     md_system_state_t sys_state = {.alloc = arena};
     return md_gro_system_init_from_file(sys, &sys_state, MD_STR_LIT(MD_UNITTEST_DATA_DIR "/tryptophan-md.gro"), NULL) &&
-        md_trr_system_publish_run(sys, TRR_FILE, TRR_RUN, MD_RUN_FLAG_DISABLE_CACHE_WRITE);
+        md_trr_system_publish_run(sys, TRR_FILE, TRR_RUN, &(md_load_desc_t){ .flags = MD_LOAD_FLAG_DISABLE_CACHE_WRITE });
 }
 
 UTEST(trr, run_matches_reference) {
@@ -91,7 +92,7 @@ UTEST(trr, run_matches_reference) {
 UTEST(trr, nonexistent_file) {
     md_allocator_i* arena = md_vm_arena_create(MD_GIGABYTES(1));
     md_system_t sys = {.alloc = arena};
-    EXPECT_FALSE(md_trr_system_publish_run(&sys, MD_STR_LIT(MD_UNITTEST_DATA_DIR "/nonexistent.trr"), TRR_RUN, MD_RUN_FLAG_DISABLE_CACHE_WRITE));
+    EXPECT_FALSE(md_trr_system_publish_run(&sys, MD_STR_LIT(MD_UNITTEST_DATA_DIR "/nonexistent.trr"), TRR_RUN, &(md_load_desc_t){ .flags = MD_LOAD_FLAG_DISABLE_CACHE_WRITE }));
     EXPECT_EQ(0u, run_num_frames(&sys, TRR_RUN));
     md_vm_arena_destroy(arena);
 }
@@ -118,7 +119,7 @@ UTEST(trr, run_refuses_a_different_system) {
     md_system_t sys = {.alloc = arena};
     md_system_state_t sys_state = {.alloc = arena};
     ASSERT_TRUE(md_gro_system_init_from_file(&sys, &sys_state, MD_STR_LIT(MD_UNITTEST_DATA_DIR "/water.gro"), NULL));
-    EXPECT_FALSE(md_trr_system_publish_run(&sys, TRR_FILE, TRR_RUN, MD_RUN_FLAG_DISABLE_CACHE_WRITE));
+    EXPECT_FALSE(md_trr_system_publish_run(&sys, TRR_FILE, TRR_RUN, &(md_load_desc_t){ .flags = MD_LOAD_FLAG_DISABLE_CACHE_WRITE }));
     EXPECT_EQ(0u, run_num_frames(&sys, TRR_RUN));
     md_system_free(&sys);
     md_vm_arena_destroy(arena);
@@ -191,7 +192,7 @@ UTEST(trr, run_publishes_sections_at_their_own_times) {
     }
 
     md_system_t sys = {.alloc = arena};
-    ASSERT_TRUE(md_trr_system_publish_run(&sys, path, TRR_RUN, MD_RUN_FLAG_DISABLE_CACHE_WRITE));
+    ASSERT_TRUE(md_trr_system_publish_run(&sys, path, TRR_RUN, &(md_load_desc_t){ .flags = MD_LOAD_FLAG_DISABLE_CACHE_WRITE }));
     const md_attributes_t* t = &sys.attributes;
 
     const md_attribute_t* time = md_attributes_find(t, MD_STR_LIT("run/tryptophan/time"));
@@ -290,7 +291,7 @@ UTEST(trr, no_atoms_with_coordinates_is_refused) {
     md_file_close(&file);
 
     md_system_t sys = {.alloc = arena};
-    EXPECT_FALSE(md_trr_system_publish_run(&sys, path, TRR_RUN, MD_RUN_FLAG_DISABLE_CACHE_WRITE));
+    EXPECT_FALSE(md_trr_system_publish_run(&sys, path, TRR_RUN, &(md_load_desc_t){ .flags = MD_LOAD_FLAG_DISABLE_CACHE_WRITE }));
     remove(path.ptr);
     md_vm_arena_destroy(arena);
 }

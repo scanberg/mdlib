@@ -445,9 +445,9 @@ bool md_ase_traj_system_init_from_file(md_system_t* sys, md_system_state_t* stat
     return result;
 }
 
-bool md_ase_traj_system_publish_run(md_system_t* sys, md_str_t filename, md_str_t run, uint32_t flags) {
+bool md_ase_traj_system_publish_run(md_system_t* sys, md_str_t filename, md_str_t run, const struct md_load_desc_t* desc) {
     MD_ASSERT(sys);
-    (void)flags;    // no index cache to write: the file has a table of its frames
+    (void)desc;    // no index cache to write: the file has a table of its frames
     char path_buf[4096];
     const size_t path_len = md_path_write_canonical(path_buf, sizeof(path_buf), filename);
     if (path_len == 0) {
@@ -467,7 +467,7 @@ bool md_ase_traj_system_publish_run(md_system_t* sys, md_str_t filename, md_str_
     }
     if (result) {
         const md_attribute_virtual_t virt = { .provider = ase_position_provider };
-        const md_run_desc_t desc = {
+        const md_run_desc_t run_desc = {
             .num_frames    = idx.num_frames,
             .num_atoms     = idx.num_atoms,
             .time          = idx.time,
@@ -478,7 +478,7 @@ bool md_ase_traj_system_publish_run(md_system_t* sys, md_str_t filename, md_str_
             .source_size   = idx.size,
             .position_virt = &virt,
         };
-        result = md_run_publish(sys, run, &desc);
+        result = md_run_publish(sys, run, &run_desc);
         if (result && idx.rotated) {
             char buf[512];
             result = md_attributes_replace(&sys->attributes, &(md_attribute_desc_t){

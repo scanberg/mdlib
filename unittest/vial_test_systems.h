@@ -6,6 +6,7 @@
 //   P  test_data/1ALA-560ns.pdb     an alanine peptide with no chain ids
 
 #include <core/md_arena_allocator.h>
+#include <md_io.h>
 #include <md_system.h>
 #include <md_run.h>
 #include <md_pdb.h>
@@ -56,7 +57,7 @@ static inline int64_t vial_test_run(char which) {
         frames[i] = 0;
         md_system_t* sys = (md_system_t*)vial_test_system(which);
         const char* path = i == 0 ? MD_UNITTEST_DATA_DIR "/tubulin-A-B.pdb" : MD_UNITTEST_DATA_DIR "/1ALA-560ns.pdb";
-        if (sys && md_pdb_system_publish_run(sys, md_str_from_cstr(path), MD_STR_LIT("run"), MD_RUN_FLAG_DISABLE_CACHE_WRITE)) {
+        if (sys && md_pdb_system_publish_run(sys, md_str_from_cstr(path), MD_STR_LIT("run"), &(md_load_desc_t){ .flags = MD_LOAD_FLAG_DISABLE_CACHE_WRITE })) {
             const md_attribute_t* t = md_attributes_find(&sys->attributes, MD_STR_LIT("run/time"));
             frames[i] = t ? (int64_t)t->format.shape[0] : 0;
         }

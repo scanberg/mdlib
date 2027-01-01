@@ -60,8 +60,8 @@ bool md_xyz_system_init_from_file(struct md_system_t* sys, md_system_state_t* st
 // md_system.h): time as frame ordinals without a unit, each frame's own cell (extended XYZ Lattice,
 // the ARC cell line; zero without one) and atom/position read from the frame's text when asked for.
 // Plain, Tinker, ARC and extended XYZ alike. The index is kept beside the file ('<file>.cache',
-// written unless flags carries MD_RUN_FLAG_DISABLE_CACHE_WRITE). False for a single frame.
-bool md_xyz_system_publish_run(struct md_system_t* sys, md_str_t filename, md_str_t run, uint32_t flags);
+// written unless desc has MD_LOAD_FLAG_DISABLE_CACHE_WRITE). False for a single frame.
+bool md_xyz_system_publish_run(struct md_system_t* sys, md_str_t filename, md_str_t run, const struct md_load_desc_t* desc);
 bool md_xyz_system_init_from_str (struct md_system_t* sys, md_system_state_t* state, md_str_t str, const struct md_load_desc_t* desc);
 
 #ifdef __cplusplus

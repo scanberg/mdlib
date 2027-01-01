@@ -5,6 +5,7 @@
 #include <core/md_unitcell.h>
 
 #include <md_dcd.h>
+#include <md_io.h>
 #include <md_system.h>
 #include <md_run.h>
 #include <core/md_common.h>
@@ -207,7 +208,7 @@ UTEST(dcd, run_matches_the_trajectory) {
     ASSERT_TRUE(dcd_write(path, &spec));
 
     md_system_t sys = {.alloc = arena};
-    ASSERT_TRUE(md_dcd_system_publish_run(&sys, path, DCD_RUN, 0));
+    ASSERT_TRUE(md_dcd_system_publish_run(&sys, path, DCD_RUN, NULL));
 
     const md_attributes_t* t = &sys.attributes;
     const md_attribute_t* time = md_attributes_find(t, MD_STR_LIT("run/dcd/time"));
@@ -253,7 +254,7 @@ UTEST(dcd, run_without_cell_or_timestep) {
 
     md_system_t sys = {.alloc = arena};
     sys.reference.unitcell = md_unitcell_from_extent(40.0, 30.0, 20.0);
-    ASSERT_TRUE(md_dcd_system_publish_run(&sys, path, DCD_RUN, 0));
+    ASSERT_TRUE(md_dcd_system_publish_run(&sys, path, DCD_RUN, NULL));
 
     const md_attribute_t* time = md_attributes_find(&sys.attributes, MD_STR_LIT("run/dcd/time"));
     ASSERT_TRUE(time != NULL);
@@ -286,7 +287,7 @@ UTEST(dcd, run_refuses_a_different_system) {
 
     md_system_t sys = {.alloc = arena};
     sys.atom.count = 5;
-    EXPECT_FALSE(md_dcd_system_publish_run(&sys, path, DCD_RUN, 0));
+    EXPECT_FALSE(md_dcd_system_publish_run(&sys, path, DCD_RUN, NULL));
 
     md_vm_arena_destroy(arena);
     remove(path.ptr);
@@ -308,7 +309,7 @@ UTEST(dcd, cell_in_every_convention) {
         const dcd_spec_t spec = { .charmm = true, .cell_block = true, .cell_style = style, .natoms = 4, .nframes = 2, .istart = 0, .nsavc = 1, .delta = 1.0 };
         ASSERT_TRUE(dcd_write(path, &spec));
         md_system_t sys = {.alloc = arena};
-        ASSERT_TRUE(md_dcd_system_publish_run(&sys, path, DCD_RUN, MD_RUN_FLAG_DISABLE_CACHE_WRITE));
+        ASSERT_TRUE(md_dcd_system_publish_run(&sys, path, DCD_RUN, &(md_load_desc_t){ .flags = MD_LOAD_FLAG_DISABLE_CACHE_WRITE }));
         const md_attribute_t* cell = md_attributes_find(&sys.attributes, MD_STR_LIT("run/dcd/unitcell"));
         ASSERT_TRUE(cell != NULL);
         float A[9];
@@ -349,7 +350,7 @@ UTEST(dcd, record_markers_of_8_bytes) {
         ASSERT_TRUE(dcd_write(path, &spec));
         EXPECT_EQ(7u, md_dcd_file_atom_count(path));
         md_system_t sys = {.alloc = arena};
-        ASSERT_TRUE(md_dcd_system_publish_run(&sys, path, DCD_RUN, MD_RUN_FLAG_DISABLE_CACHE_WRITE));
+        ASSERT_TRUE(md_dcd_system_publish_run(&sys, path, DCD_RUN, &(md_load_desc_t){ .flags = MD_LOAD_FLAG_DISABLE_CACHE_WRITE }));
         const md_attribute_t* time = md_attributes_find(&sys.attributes, MD_STR_LIT("run/dcd/time"));
         ASSERT_TRUE(time != NULL);
         EXPECT_EQ(4u, time->format.shape[0]);
@@ -372,7 +373,7 @@ UTEST(dcd, charmm_box_matrix_turns_the_positions) {
         const dcd_spec_t spec = { .charmm = true, .cell_block = true, .cell_style = style, .version = 36, .natoms = 5, .nframes = 2, .istart = 0, .nsavc = 1, .delta = 1.0 };
         ASSERT_TRUE(dcd_write(path, &spec));
         md_system_t sys = {.alloc = arena};
-        ASSERT_TRUE(md_dcd_system_publish_run(&sys, path, DCD_RUN, MD_RUN_FLAG_DISABLE_CACHE_WRITE));
+        ASSERT_TRUE(md_dcd_system_publish_run(&sys, path, DCD_RUN, &(md_load_desc_t){ .flags = MD_LOAD_FLAG_DISABLE_CACHE_WRITE }));
         md_system_state_t got = {.alloc = arena};
         md_system_state_init(&got, spec.natoms);
         md_system_extract_t* ex = md_system_extract_begin(&sys, DCD_RUN, dcd_paths, MD_COUNTOF(dcd_paths), md_get_heap_allocator());

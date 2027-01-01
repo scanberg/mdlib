@@ -12,6 +12,17 @@
 extern "C" {
 #endif
 
+// What there is to know of a run before any of its frames is read
+typedef struct md_run_info_t {
+    size_t        num_frames;
+    size_t        num_atoms;    // 0 for one without positions
+    const double* time;         // [num_frames] The attribute's own (<run>/time)
+    md_unit_t     time_unit;    // None when the file does not know time
+} md_run_info_t;
+
+// False, and nothing of it, when there is no such run
+bool md_run_info(md_run_info_t* out, const md_system_t* sys, md_str_t run);
+
 // EXTRACTION
 //
 // A state IS a snapshot of a run's temporal attributes at one frame, and these take it. What to take
@@ -71,13 +82,6 @@ void                 md_system_extract_end(md_system_extract_t* ex);
 // md_run_publish puts all of it in place from one description, or none of it: a publish that fails
 // part way removes the run's prefix. What a format adds beyond this (velocities, how its frames are
 // laid out) it publishes itself afterwards, under the same run, removing the prefix on failure too.
-// Flags for a format's run publisher
-typedef enum md_run_flag_t {
-    MD_RUN_FLAG_NONE                = 0,
-    MD_RUN_FLAG_DISABLE_CACHE_WRITE = 1,    // leave no '<file>.cache' index beside the file
-} md_run_flag_t;
-
-typedef uint32_t md_run_flags_t;
 
 // INDEX CACHE. A format that has to scan its file to know where the frames are keeps what the scan
 // learned beside it, as '<file>.cache', so the scan is paid once per file. The cache starts with

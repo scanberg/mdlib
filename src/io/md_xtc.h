@@ -6,6 +6,7 @@
 #include <core/md_file.h>
 
 struct md_allocator_i;
+struct md_load_desc_t;
 struct md_system_t;
 
 #ifdef __cplusplus
@@ -48,7 +49,7 @@ bool md_xtc_decode_frame_data(const uint8_t* frame_ptr, size_t frame_bytes, md_x
 //     <run>/source/size     I64 {F}        byte size of each frame
 //
 // Everything but the coordinates comes from the index the trajectory keeps beside itself
-// ('<file>.cache', written unless flags carries MD_RUN_FLAG_DISABLE_CACHE_WRITE), so this
+// ('<file>.cache', written unless desc has MD_LOAD_FLAG_DISABLE_CACHE_WRITE), so this
 // costs a scan of the headers at most and a cache read usually.
 //
 // The position provider reads the file through the source attributes, which is all the state it
@@ -60,7 +61,7 @@ bool md_xtc_decode_frame_data(const uint8_t* frame_ptr, size_t frame_bytes, md_x
 // The atom count of the first frame, 0 when the file is not XTC
 size_t md_xtc_file_atom_count(md_str_t filename);
 
-bool md_xtc_system_publish_run(struct md_system_t* sys, md_str_t filename, md_str_t run, uint32_t flags);
+bool md_xtc_system_publish_run(struct md_system_t* sys, md_str_t filename, md_str_t run, const struct md_load_desc_t* desc);
 
 #ifdef __cplusplus
 }

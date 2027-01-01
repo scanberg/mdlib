@@ -899,9 +899,9 @@ static size_t dcd_cell_provider(void* dst, size_t cap, const md_attributes_t* ta
     return cap;
 }
 
-bool md_dcd_system_publish_run(md_system_t* sys, md_str_t filename, md_str_t run, uint32_t flags) {
+bool md_dcd_system_publish_run(md_system_t* sys, md_str_t filename, md_str_t run, const struct md_load_desc_t* desc) {
     MD_ASSERT(sys);
-    (void)flags;
+    (void)desc;
     char path_buf[4096];
     const size_t path_len = md_path_write_canonical(path_buf, sizeof(path_buf), filename);
     const md_str_t path = {path_buf, path_len};
@@ -939,7 +939,7 @@ bool md_dcd_system_publish_run(md_system_t* sys, md_str_t filename, md_str_t run
     }
 
     const md_attribute_virtual_t pos_virt = { .provider = dcd_position_provider };
-    const md_run_desc_t desc = {
+    const md_run_desc_t run_desc = {
         .num_frames    = F,
         .num_atoms     = N,
         .time          = dcd.frame_times,
@@ -952,7 +952,7 @@ bool md_dcd_system_publish_run(md_system_t* sys, md_str_t filename, md_str_t run
         .source_size   = sizes,
         .position_virt = &pos_virt,
     };
-    if (!md_run_publish(sys, run, &desc)) {
+    if (!md_run_publish(sys, run, &run_desc)) {
         goto done;
     }
 

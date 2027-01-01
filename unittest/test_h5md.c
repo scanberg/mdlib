@@ -3,6 +3,7 @@
 #include <math.h>
 
 #include <md_h5md.h>
+#include <md_io.h>
 #include <md_tpr.h>
 #include <md_system.h>
 #include <md_run.h>
@@ -193,7 +194,7 @@ static void check_gromacs_run(int* utest_result, const char* path, const run_ref
     h5md_test_t t = {0};
     ASSERT_TRUE(h5md_test_load(&t, path));
     const md_str_t run = MD_STR_LIT("run/gmx");
-    ASSERT_TRUE(md_h5md_system_publish_run(&t.sys, md_str_from_cstr(path), run, MD_RUN_FLAG_NONE));
+    ASSERT_TRUE(md_h5md_system_publish_run(&t.sys, md_str_from_cstr(path), run, NULL));
     run_check_refs(utest_result, &t.sys, run, 5, num_atoms, refs, num_refs);
 
     const md_attribute_t* time = attr(&t.sys, "run/gmx/time");
@@ -319,7 +320,7 @@ UTEST(h5md, spec_run) {
     h5md_test_t t = {0};
     ASSERT_TRUE(h5md_test_load(&t, H5MD_DIR "spec_fixed.h5md"));
     const md_str_t run = MD_STR_LIT("run/spec");
-    ASSERT_TRUE(md_h5md_system_publish_run(&t.sys, MD_STR_LIT(H5MD_DIR "spec_fixed.h5md"), run, MD_RUN_FLAG_NONE));
+    ASSERT_TRUE(md_h5md_system_publish_run(&t.sys, MD_STR_LIT(H5MD_DIR "spec_fixed.h5md"), run, NULL));
 
     // A fixed step and time: an increment and an offset
     const md_attribute_t* time = attr(&t.sys, "run/spec/time");
@@ -418,7 +419,7 @@ UTEST(h5md, spec_bare) {
     EXPECT_NEAR(5.0, t.state.unitcell.xy, 1.0e-6);
 
     const md_str_t run = MD_STR_LIT("run/bare");
-    ASSERT_TRUE(md_h5md_system_publish_run(&t.sys, MD_STR_LIT(H5MD_DIR "spec_bare.h5md"), run, MD_RUN_FLAG_NONE));
+    ASSERT_TRUE(md_h5md_system_publish_run(&t.sys, MD_STR_LIT(H5MD_DIR "spec_bare.h5md"), run, NULL));
     const md_attribute_t* time = attr(&t.sys, "run/bare/time");
     ASSERT_TRUE(time != NULL);
     EXPECT_TRUE(md_unit_is_none(time->unit));
@@ -462,7 +463,7 @@ UTEST(h5md, declines) {
 
     // A run for another system leaves nothing behind
     ASSERT_TRUE(h5md_test_load(&t, H5MD_DIR "spec_fixed.h5md"));
-    EXPECT_FALSE(md_h5md_system_publish_run(&t.sys, MD_STR_LIT(H5MD_DIR "peptide_tip3p.h5md"), MD_STR_LIT("run/x"), MD_RUN_FLAG_NONE));
+    EXPECT_FALSE(md_h5md_system_publish_run(&t.sys, MD_STR_LIT(H5MD_DIR "peptide_tip3p.h5md"), MD_STR_LIT("run/x"), NULL));
     EXPECT_EQ(0u, md_attributes_query(NULL, 0, &t.sys.attributes, MD_STR_LIT("run/x")));
     h5md_test_free(&t);
 }
@@ -506,7 +507,7 @@ static void check_threads(int* utest_result, const char* path) {
     h5md_test_t t = {0};
     ASSERT_TRUE(h5md_test_load(&t, path));
     const md_str_t run = MD_STR_LIT("run/threads");
-    ASSERT_TRUE(md_h5md_system_publish_run(&t.sys, md_str_from_cstr(path), run, MD_RUN_FLAG_NONE));
+    ASSERT_TRUE(md_h5md_system_publish_run(&t.sys, md_str_from_cstr(path), run, NULL));
 
     h5md_thread_job_t one = { .sys = &t.sys, .run = run, .num_atoms = t.sys.atom.count, .num_frames = run_num_frames(&t.sys, run), .rounds = 1 };
     h5md_thread_extract(&one);
@@ -643,7 +644,7 @@ UTEST(h5md, box_per_frame_with_steps_all_zero) {
     h5md_test_t t = {0};
     ASSERT_TRUE(h5md_test_load(&t, path));
     const md_str_t run = MD_STR_LIT("run/zero");
-    ASSERT_TRUE(md_h5md_system_publish_run(&t.sys, md_str_from_cstr(path), run, MD_RUN_FLAG_DISABLE_CACHE_WRITE));
+    ASSERT_TRUE(md_h5md_system_publish_run(&t.sys, md_str_from_cstr(path), run, &(md_load_desc_t){ .flags = MD_LOAD_FLAG_DISABLE_CACHE_WRITE }));
     md_system_state_t st = {.alloc = t.arena};
     md_system_state_init(&st, N);
     for (int f = 0; f < F; ++f) {
@@ -689,7 +690,7 @@ UTEST(h5md, box_in_any_orientation) {
     h5md_test_t t = {0};
     ASSERT_TRUE(h5md_test_load(&t, path));
     const md_str_t run = MD_STR_LIT("run/turned");
-    ASSERT_TRUE(md_h5md_system_publish_run(&t.sys, md_str_from_cstr(path), run, MD_RUN_FLAG_DISABLE_CACHE_WRITE));
+    ASSERT_TRUE(md_h5md_system_publish_run(&t.sys, md_str_from_cstr(path), run, &(md_load_desc_t){ .flags = MD_LOAD_FLAG_DISABLE_CACHE_WRITE }));
     md_system_state_t st = {.alloc = t.arena};
     md_system_state_init(&st, N);
     for (int f = 0; f < F; ++f) {

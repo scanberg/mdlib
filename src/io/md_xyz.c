@@ -954,7 +954,7 @@ static bool write_cache(const xyz_cache_t* cache, md_str_t path, const md_file_i
 // when that is current, from a scan of the file otherwise (writing the cache unless told not to). The scan reads the
 // header of each model and skips its atom lines.
 // From alloc; the scan's scratch keeps clear of avoid, which is what alloc was made from.
-static bool xyz_index_load(xyz_cache_t* cache, uint32_t* out_xyz_flags, md_str_t filename, md_run_flags_t run_flags, md_allocator_i* alloc, md_allocator_i* avoid) {
+static bool xyz_index_load(xyz_cache_t* cache, uint32_t* out_xyz_flags, md_str_t filename, uint32_t run_flags, md_allocator_i* alloc, md_allocator_i* avoid) {
     md_memset(cache, 0, sizeof(*cache));
 
     md_file_t file = {0};
@@ -1033,7 +1033,7 @@ static bool xyz_index_load(xyz_cache_t* cache, uint32_t* out_xyz_flags, md_str_t
     // The last frame ends with its last atom line
     cache->offsets[num_frames] = MD_MIN(filesize, frames_end);
 
-    if (!(run_flags & MD_RUN_FLAG_DISABLE_CACHE_WRITE)) {
+    if (!(run_flags & MD_LOAD_FLAG_DISABLE_CACHE_WRITE)) {
         // A cache that cannot be written only costs the next load a parse
         write_cache(cache, filename, &scanned);
     }
@@ -1124,7 +1124,7 @@ static size_t xyz_position_provider(void* dst, size_t cap, const md_attributes_t
     return written;
 }
 
-bool md_xyz_system_publish_run(md_system_t* sys, md_str_t filename, md_str_t run, uint32_t flags) {
+bool md_xyz_system_publish_run(md_system_t* sys, md_str_t filename, md_str_t run, const struct md_load_desc_t* desc) {
     MD_ASSERT(sys);
     char path_buf[4096];
     const size_t path_len = md_path_write_canonical(path_buf, sizeof(path_buf), filename);
@@ -1135,7 +1135,7 @@ bool md_xyz_system_publish_run(md_system_t* sys, md_str_t filename, md_str_t run
 
     xyz_cache_t index;
     uint32_t xyz_flags = 0;
-    if (path_len == 0 || !xyz_index_load(&index, &xyz_flags, path, flags, arena, md_get_heap_allocator())) {
+    if (path_len == 0 || !xyz_index_load(&index, &xyz_flags, path, desc ? desc->flags : 0, arena, md_get_heap_allocator())) {
         goto done;
     }
 
@@ -1148,7 +1148,7 @@ bool md_xyz_system_publish_run(md_system_t* sys, md_str_t filename, md_str_t run
     }
 
     const md_attribute_virtual_t virt = { .provider = xyz_position_provider };
-    const md_run_desc_t desc = {
+    const md_run_desc_t run_desc = {
         .num_frames    = F,
         .num_atoms     = index.header.num_atoms,
         .time          = times,
@@ -1159,7 +1159,7 @@ bool md_xyz_system_publish_run(md_system_t* sys, md_str_t filename, md_str_t run
         .source_size   = sizes,
         .position_virt = &virt,
     };
-    if (!md_run_publish(sys, run, &desc)) {
+    if (!md_run_publish(sys, run, &run_desc)) {
         goto done;
     }
 

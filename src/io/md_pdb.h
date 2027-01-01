@@ -42,9 +42,9 @@ bool md_pdb_system_write_state_to_file(md_file_t file, const struct md_system_t*
 // model, time as model ordinals without a unit, the file's CRYST1 cell at every frame (zero without one) and
 // atom/position read from the model's records when a frame is asked for: the atoms the system has of it (its first
 // alternate locations). The index of where each model starts is found by a scan of the record names, and kept beside
-// the file ('<file>.cache', written unless flags carries MD_RUN_FLAG_DISABLE_CACHE_WRITE). False for a file of one
+// the file ('<file>.cache', written unless desc has MD_LOAD_FLAG_DISABLE_CACHE_WRITE). False for a file of one
 // model.
-bool md_pdb_system_publish_run(struct md_system_t* sys, md_str_t filename, md_str_t run, uint32_t flags);
+bool md_pdb_system_publish_run(struct md_system_t* sys, md_str_t filename, md_str_t run, const struct md_load_desc_t* desc);
 
 #ifdef __cplusplus
 }

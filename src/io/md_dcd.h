@@ -2,6 +2,7 @@
 
 #include <core/md_str.h>
 
+struct md_load_desc_t;
 struct md_system_t;
 
 #ifdef __cplusplus
@@ -35,7 +36,7 @@ extern "C" {
 // The atom count the header of the file says, 0 when it is not a DCD file
 size_t md_dcd_file_atom_count(md_str_t filename);
 
-bool md_dcd_system_publish_run(struct md_system_t* sys, md_str_t filename, md_str_t run, uint32_t flags);
+bool md_dcd_system_publish_run(struct md_system_t* sys, md_str_t filename, md_str_t run, const struct md_load_desc_t* desc);
 
 #ifdef __cplusplus
 }

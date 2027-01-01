@@ -159,8 +159,8 @@ bool md_lammps_system_init_from_str (struct md_system_t* sys, md_system_state_t*
 // ordinals without a unit (a dump records TIMESTEP, never dt), step as each frame's TIMESTEP, each
 // frame's own box and atom/position read from the frame's text in id order when asked for. The index
 // is kept beside the file ('<file>.cache', written unless flags carries
-// MD_RUN_FLAG_DISABLE_CACHE_WRITE).
-bool md_lammps_system_publish_run(struct md_system_t* sys, md_str_t filename, md_str_t run, uint32_t flags);
+// MD_LOAD_FLAG_DISABLE_CACHE_WRITE).
+bool md_lammps_system_publish_run(struct md_system_t* sys, md_str_t filename, md_str_t run, const struct md_load_desc_t* desc);
 
 #ifdef __cplusplus
 }

@@ -1,6 +1,7 @@
 ﻿#include "utest.h"
 
 #include <md_contact.h>
+#include <md_io.h>
 #include <md_system.h>
 #include <md_run.h>
 #include <md_pdb.h>
@@ -189,7 +190,7 @@ UTEST_F(contact, overlapping_groups) {
 UTEST_F(contact, query_over_trajectory) {
     md_system_t* sys = &utest_fixture->ala;
     const md_str_t run = MD_STR_INIT("run/ala");
-    ASSERT_TRUE(md_pdb_system_publish_run(sys, MD_STR_LIT(MD_UNITTEST_DATA_DIR "/1ALA-560ns.pdb"), run, MD_RUN_FLAG_DISABLE_CACHE_WRITE));
+    ASSERT_TRUE(md_pdb_system_publish_run(sys, MD_STR_LIT(MD_UNITTEST_DATA_DIR "/1ALA-560ns.pdb"), run, &(md_load_desc_t){ .flags = MD_LOAD_FLAG_DISABLE_CACHE_WRITE }));
     const size_t num_frames = run_num_frames(sys, run);
     ASSERT_GT(num_frames, (size_t)1);
 
