@@ -34,7 +34,7 @@
 #include <core/md_allocator.h>
 #include <core/md_vec_math.h>
 
-#include <GL/gl3w.h>
+#include <md_gl_api.h>
 
 #include <math.h>
 #include <string.h>

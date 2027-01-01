@@ -10,7 +10,7 @@
 #include <core/md_point_field.h>
 #include <core/md_sphere_union.h>
 
-#include <GL/gl3w.h>
+#include <md_gl_api.h>
 
 #include <float.h>
 #include <math.h>

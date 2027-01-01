@@ -297,6 +297,8 @@ set(MD_GFX_FILES
   src/gfx/md_camera.c
   src/gfx/md_camera.h
   src/gfx/md_gl.c
+  src/gfx/md_gl_api.c
+  src/gfx/md_gl_api.h
   src/gfx/md_gl.h
   src/gfx/md_gl_cartoon.c
   src/gfx/md_gl_cartoon_internal.h
@@ -863,7 +865,6 @@ endforeach()
 
 target_include_directories(mdlib
   PUBLIC
-  $<BUILD_INTERFACE:${CMAKE_CURRENT_SOURCE_DIR}/ext/gl3w>
   $<BUILD_INTERFACE:${CMAKE_CURRENT_SOURCE_DIR}/ext/simde>
   $<BUILD_INTERFACE:${CMAKE_CURRENT_SOURCE_DIR}/ext/xxhash>
 
@@ -871,7 +872,6 @@ target_include_directories(mdlib
   ${GEN_DIR}
   gen/
   ext/xtc/
-  ext/svd3/
   ext/pffft/
   ext/hy36/
 )

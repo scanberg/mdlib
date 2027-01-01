@@ -4,7 +4,7 @@
 #include <core/md_common.h>
 #include <core/md_allocator.h>
 
-#include <GL/gl3w.h>
+#include <md_gl_api.h>
 
 #include <gl_label_shaders.inl>
 

@@ -1,7 +1,7 @@
 #include "utest.h"
 #include "gl_context.h"
 
-#include <GL/gl3w.h>
+#include <md_gl_api.h>
 
 #include <md_gl.h>
 #include <md_gl_rt.h>

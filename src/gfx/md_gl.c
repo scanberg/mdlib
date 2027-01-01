@@ -19,7 +19,7 @@
 #include <stdio.h>      // snprintf
 #include <string.h>     // strcmp
 
-#include <GL/gl3w.h>
+#include <md_gl_api.h>
 
 // Baked shaders
 #include <gl_shaders.inl>
@@ -1391,26 +1391,17 @@ static void spline_mesh_create(spline_mesh_t* mesh, md_gl_profile_t profile, uin
 
 // ### INITIALIZE ###
 
-static bool has_extension(const char* name) {
-    GLint count = 0;
-    glGetIntegerv(GL_NUM_EXTENSIONS, &count);
-    for (GLint i = 0; i < count; ++i) {
-        if (strcmp((const char*)glGetStringi(GL_EXTENSIONS, (GLuint)i), name) == 0) return true;
-    }
-    return false;
-}
-
 bool md_gl_initialize(void) {
     if (ctx.vao) return true;
 
-    // It fails too where libOpenGL is not installed and EGL alone gives the functions, which whoever made the context has loaded then (gl3wInit2)
-    gl3wInit();
-    if (!gl3wIsSupported(4, 1)) {
+    // It fails too where libOpenGL is not installed and EGL alone gives the functions, which whoever made the context has loaded then
+    md_gl_load(NULL);
+    if (!md_gl_has_version(4, 1)) {
         MD_LOG_ERROR("MD GL needs OpenGL 4.1");
         return false;
     }
 
-    ctx.clip_control = glClipControl && (gl3wIsSupported(4, 5) || has_extension("GL_ARB_clip_control"));
+    ctx.clip_control = glClipControl && (md_gl_has_version(4, 5) || md_gl_has_extension("GL_ARB_clip_control"));
     glGetIntegerv(GL_UNIFORM_BUFFER_OFFSET_ALIGNMENT, &ctx.uniform_align);
     glGenVertexArrays(1, &ctx.vao);
     glGenBuffers(1, &ctx.uniform_buffer);

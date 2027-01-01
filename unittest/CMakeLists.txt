@@ -56,6 +56,7 @@ set (SRC_FILES
     test_point_field.c
     test_ring.c
     test_lipid.c
+    test_gl_api.c
     test_gl_cartoon.c
     test_gl_glyph.c
     test_gl_mol.c
