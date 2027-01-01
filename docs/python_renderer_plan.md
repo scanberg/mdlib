@@ -412,7 +412,7 @@ It stays in viamd: the handles that planes are moved with, plots (`density_map.c
 | Where the basis sets are | `md_vlx.c` looks beside the executable, which is then `python.exe` |
 | An offscreen GL context, for images | WGL and EGL are in pymdlib (`pymd_gl.c`); CGL to do |
 | A fixed CPU baseline | `FindAVX.cmake` probes the build machine: a wheel could crash on an older CPU |
-| Generated shaders | Written to `gen/` in the source tree: two builds from one checkout collide |
+| Generated shaders | *Done*: in the build folder, where two builds from one checkout do not collide |
 | Tests that draw | `test_gl_*.c` make batches without a context. The comparisons made for the shaders, surfaces and volumes are not in the repository |
 | The solvent excluded surface | py3Dmol has it, VeloxChem does not ask for it. On the branch `claude/ses`, not merged: `md_ses.h` finds its spheres, saddles and probes, and `md_gl` draws them as batches, opaque. Not in a page, nor among the translucent surfaces |
 

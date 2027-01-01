@@ -19,7 +19,7 @@ include(cmake/Common.cmake)
 # Options
 option(MD_UNITTEST "Enable unittests" ON)
 option(MD_BENCHMARK "Enable benchmarks" ON)
-option(MD_LINK_STDLIB_STATIC "Link against static stdlibs" ON)
+option(MD_LINK_STDLIB_STATIC "Link against static stdlibs (with MSVC unless CMAKE_MSVC_RUNTIME_LIBRARY says which)" ON)
 
 if (APPLE)
   set(MD_ENABLE_GPU ON CACHE INTERNAL "GPU acceleration is required on Apple")
@@ -608,16 +608,16 @@ if (MD_ENABLE_HDF5)
   list(APPEND MD_DEFINES MD_HDF5 MD_VLX_BASIS_FOLDER="${MD_VLX_BASIS_FOLDER}")
 endif()
 
-create_resources("${GL_PRELUDE_SHADER_FILES}" "gen/gl_prelude.inl")
-create_resources("${GL_SHADER_FILES}"         "gen/gl_shaders.inl")
-create_resources("${GL_GBUFFER_SHADER_FILES}" "gen/gl_gbuffer_shaders.inl")
-create_resources("${GL_POST_SHADER_FILES}"    "gen/gl_post_shaders.inl")
-create_resources("${GL_SURFACE_SHADER_FILES}" "gen/gl_surface_shaders.inl")
-create_resources("${GL_VOLUME_SHADER_FILES}"  "gen/gl_volume_shaders.inl")
-create_resources("${GL_RT_SHADER_FILES}"      "gen/gl_rt_shaders.inl")
-create_resources("${GL_LABEL_SHADER_FILES}"   "gen/gl_label_shaders.inl")
-create_resources("src/gfx/md_label_font.r8"   "gen/label_font.inl")
-create_resources("${CMAKE_CURRENT_SOURCE_DIR}/src/vial/prelude.vial" "gen/vial_prelude.inl")
+create_resources("${GL_PRELUDE_SHADER_FILES}" "${GEN_DIR}/gl_prelude.inl")
+create_resources("${GL_SHADER_FILES}"         "${GEN_DIR}/gl_shaders.inl")
+create_resources("${GL_GBUFFER_SHADER_FILES}" "${GEN_DIR}/gl_gbuffer_shaders.inl")
+create_resources("${GL_POST_SHADER_FILES}"    "${GEN_DIR}/gl_post_shaders.inl")
+create_resources("${GL_SURFACE_SHADER_FILES}" "${GEN_DIR}/gl_surface_shaders.inl")
+create_resources("${GL_VOLUME_SHADER_FILES}"  "${GEN_DIR}/gl_volume_shaders.inl")
+create_resources("${GL_RT_SHADER_FILES}"      "${GEN_DIR}/gl_rt_shaders.inl")
+create_resources("${GL_LABEL_SHADER_FILES}"   "${GEN_DIR}/gl_label_shaders.inl")
+create_resources("src/gfx/md_label_font.r8"   "${GEN_DIR}/label_font.inl")
+create_resources("${CMAKE_CURRENT_SOURCE_DIR}/src/vial/prelude.vial" "${GEN_DIR}/vial_prelude.inl")
 
 # Detect AppleClang vs other Clang
 if (CMAKE_C_COMPILER_ID STREQUAL "Clang")
@@ -774,10 +774,13 @@ elseif ((COMPILER_TYPE STREQUAL "MSVC"))
     list(APPEND MD_LINK_FLAGS_DEB "/INCREMENTAL")
     list(APPEND PROJ_FILES "mdlib.natvis")
 
-    if (MD_LINK_STDLIB_STATIC)
-        list(APPEND MD_PROPERTIES MSVC_RUNTIME_LIBRARY "MultiThreaded$<$<CONFIG:Debug>:Debug>")
-    else()
-        list(APPEND MD_PROPERTIES MSVC_RUNTIME_LIBRARY "MultiThreaded$<$<CONFIG:Debug>:Debug>DLL")
+    # The library and what links it have to agree on the runtime: where the application has chosen one, it is that
+    if (NOT DEFINED CMAKE_MSVC_RUNTIME_LIBRARY)
+        if (MD_LINK_STDLIB_STATIC)
+            list(APPEND MD_PROPERTIES MSVC_RUNTIME_LIBRARY "MultiThreaded$<$<CONFIG:Debug>:Debug>")
+        else()
+            list(APPEND MD_PROPERTIES MSVC_RUNTIME_LIBRARY "MultiThreaded$<$<CONFIG:Debug>:Debug>DLL")
+        endif()
     endif()
 endif()
 
@@ -889,7 +892,6 @@ target_include_directories(mdlib
 
   PRIVATE
   ${GEN_DIR}
-  gen/
 )
 
 if (MD_ENABLE_GPU)
