@@ -159,6 +159,7 @@ void shade_surface(vec3 color, float alpha, vec3 N, vec3 V, out vec3 L, out floa
 #define ISOLINES_MAX 8
 uniform int   u_isoline_count;
 uniform float u_isoline_values[ISOLINES_MAX];
+uniform vec4  u_isoline_colors[ISOLINES_MAX];     // Of alpha 0: dark
 uniform int   u_isoline_hover;
 uniform float u_isoline_hover_value;
 uniform float u_isoline_width;
@@ -180,7 +181,7 @@ float isoline_coverage(float d, float w) {
 // The isolines painted onto the color of a surface: f the field here, g its change per pixel along the
 // surface, so |f - v| / g is the distance in pixels to the line of value v. The persistent lines are dark with a
 // light rim and the transient one light with a dark rim, which reads on any color of a map and tells the two
-// apart. A line is opaque paint, whatever the coverage of the surface under it.
+// apart. One with a color of its own has the rim that it stands out from. A line is opaque paint, whatever the coverage of the surface under it.
 vec4 apply_isolines(vec4 c, float f, float g) {
     const vec3  DARK  = vec3(0.02);
     const vec3  LIGHT = vec3(0.95);
@@ -188,16 +189,19 @@ vec4 apply_isolines(vec4 c, float f, float g) {
     float inv_g = 1.0 / max(g, 1.0e-30);
     float w = u_isoline_width;
 
-    float core = 0.0;
-    float rim  = 0.0;
+    float nearest = 1.0e30;
+    vec4  own = vec4(0.0);
     for (int i = 0; i < u_isoline_count; ++i) {
         float d = abs(f - u_isoline_values[i]) * inv_g;
-        core = max(core, isoline_coverage(d, w));
-        rim  = max(rim,  isoline_coverage(d, w + RIM));
+        if (d < nearest) {
+            nearest = d;
+            own = u_isoline_colors[i];
+        }
     }
-    c.rgb = mix(c.rgb, LIGHT, rim);
-    c.rgb = mix(c.rgb, DARK, core);
-    float cover = rim;
+    vec3  line  = own.a > 0.0 ? own.rgb : DARK;
+    float cover = isoline_coverage(nearest, w + RIM);
+    c.rgb = mix(c.rgb, dot(line, vec3(0.2126, 0.7152, 0.0722)) < 0.35 ? LIGHT : DARK, cover);
+    c.rgb = mix(c.rgb, line, isoline_coverage(nearest, w));
 
     if (u_isoline_hover != 0) {
         float d  = abs(f - u_isoline_hover_value) * inv_g;

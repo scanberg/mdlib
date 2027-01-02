@@ -238,3 +238,79 @@ UTEST(gl_surface, light_through_ses) {
     }
     test_free(t);
 }
+
+// A square with a field along x from -1 to 1, which lines are drawn on. lines: NULL for none
+static void draw_lines(test_t* t, const md_gl_isolines_t* lines, image_t* out) {
+    enum { N = 9 };
+    float xyz[N * N * 3], normal[N * N * 3], values[N * N], gradient[N * N * 3];
+    uint32_t index[(N - 1) * (N - 1) * 6], count = 0;
+    for (int j = 0; j < N; ++j) for (int i = 0; i < N; ++i) {
+        const int k = j * N + i;
+        const float p[3] = {2.0f * i / (N - 1) - 1.0f, 2.0f * j / (N - 1) - 1.0f, 0.0f}, n[3] = {0, 0, 1}, g[3] = {1, 0, 0};
+        memcpy(xyz + 3 * k, p, sizeof(p));
+        memcpy(normal + 3 * k, n, sizeof(n));
+        memcpy(gradient + 3 * k, g, sizeof(g));
+        values[k] = p[0];
+        if (i == N - 1 || j == N - 1) continue;
+        const uint32_t a = (uint32_t)k, six[6] = {a, a + 1, a + N, a + 1, a + N + 1, a + N};
+        memcpy(index + count, six, sizeof(six));
+        count += 6;
+    }
+    md_gl_surface_mesh_t mesh = {0};
+    md_gl_surface_mesh_set(&mesh, xyz, normal, 3, N * N, index, count);
+    md_gl_surface_mesh_set_values(&mesh, values, gradient, N * N);
+
+    const uint32_t gray[2] = {0xFF808080u, 0xFF808080u};
+    uint32_t map;
+    glGenTextures(1, &map);
+    glBindTexture(GL_TEXTURE_2D, map);
+    glTexImage2D(GL_TEXTURE_2D, 0, GL_RGBA8, 2, 1, 0, GL_RGBA, GL_UNSIGNED_BYTE, gray);
+    glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_MIN_FILTER, GL_LINEAR);
+    glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_MAG_FILTER, GL_LINEAR);
+
+    t->view = md_float4x4_translate(0, 0, -2);
+    t->proj = md_float4x4_persp(1.0f, 1.0f, 0.1f, 100.0f);
+    const md_gl_camera_t camera = {.view = &t->view.elem[0][0], .proj = &t->proj.elem[0][0]};
+    md_gl_surface_t s = {.mesh = &mesh, .index_count = count, .model = md_float4x4_ident(), .world_to_volume = md_float4x4_ident(), .color = {1, 1, 1, 1},
+                         .coloring = MD_GL_SURFACE_VERTEX_FIELD, .field_colormap = map, .field_range_beg = -1, .field_range_end = 1};
+    if (lines) s.isolines = *lines;
+    md_gl_gbuffer_begin(&t->gbuffer);
+    md_gl_surfaces_draw_opaque(t->surfaces, &s, 1, &camera, &t->gbuffer);
+    image_read(out, &t->gbuffer);
+    glDeleteTextures(1, &map);
+    md_gl_surface_mesh_free(&mesh);
+}
+
+static bool color_near(const uint8_t* c, int r, int g, int b) { return abs(c[0] - r) < 12 && abs(c[1] - g) < 12 && abs(c[2] - b) < 12; }
+
+// Each is where its value is, in its own color, or dark, with the rim that it is seen by
+UTEST(gl_surface, isolines_have_their_colors) {
+    test_t* t = test_init();
+    if (!t->there) { test_free(t); UTEST_SKIP("there is no OpenGL"); }
+    draw_lines(t, NULL, &t->a);
+    for (int x = 64; x < 192; ++x) EXPECT_TRUE(color_near(t->a.color[128 * SIZE + x], 128, 128, 128));
+
+    const md_gl_isolines_t lines = {.count = 3, .values = {-0.5f, 0.0f, 0.5f}, .colors = {0, 0xFF0000FFu, 0xFF00FFFFu}, .width = 6.0f};
+    draw_lines(t, &lines, &t->a);
+    const int at = 128 * SIZE, k = (int)(0.5f * SIZE / (2.0f * 2.0f * tanf(0.5f)) + 0.5f);      // Pixels for 0.5 at a distance of 2
+    EXPECT_TRUE(color_near(t->a.color[at + 128 - k], 5, 5, 5));
+    EXPECT_TRUE(color_near(t->a.color[at + 128],     255, 0, 0));
+    EXPECT_TRUE(color_near(t->a.color[at + 128 + k], 255, 255, 0));
+    // The rims, of a pixel or so beside what is gray: a light one of the dark and of the red, and a dark one of the yellow
+    int light[3] = {0}, dark[3] = {0};
+    for (int i = 0; i < 3; ++i) for (int x = -8; x <= 8; ++x) {
+        const uint8_t* c = t->a.color[at + 128 + (i - 1) * k + x];
+        light[i] += c[0] > 170 && c[1] > 170 && c[2] > 170;
+        dark[i]  += c[0] < 90 && c[1] < 90 && c[2] < 90;
+    }
+    EXPECT_TRUE(light[0] > 0 && light[1] > 0 && light[2] == 0);
+    EXPECT_TRUE(dark[1] == 0 && dark[2] > 0);
+
+    // Without a color they are as with the dark one given
+    md_gl_isolines_t plain = lines, given = lines;
+    for (int i = 0; i < 3; ++i) { plain.colors[i] = 0; given.colors[i] = 0xFF050505u; }
+    draw_lines(t, &plain, &t->a);
+    draw_lines(t, &given, &t->b);
+    for (int i = 0; i < SIZE * SIZE; ++i) for (int c = 0; c < 3; ++c) EXPECT_LE(abs(t->a.color[i][c] - t->b.color[i][c]), 1);
+    test_free(t);
+}

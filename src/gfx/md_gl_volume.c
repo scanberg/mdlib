@@ -76,13 +76,14 @@ static const char* const proxy_uniforms[PROXY_UNIFORM_COUNT] = {
 
 enum {
     U_ISO_VALUES, U_ISO_COLORS, U_ISO_TAU, U_ISO_COUNT,
-    U_ISO_LINE_COUNT, U_ISO_LINE_VALUES, U_ISO_LINE_HOVER, U_ISO_LINE_HOVER_VALUE, U_ISO_LINE_WIDTH, U_ISO_FIELD_GRAD_SCALE,
+    U_ISO_LINE_COUNT, U_ISO_LINE_VALUES, U_ISO_LINE_COLORS, U_ISO_LINE_HOVER, U_ISO_LINE_HOVER_VALUE, U_ISO_LINE_WIDTH, U_ISO_FIELD_GRAD_SCALE,
     ISO_UNIFORM_COUNT,
 };
 
 static const char* const iso_uniforms[ISO_UNIFORM_COUNT] = {
     [U_ISO_VALUES] = "u_iso_values", [U_ISO_COLORS] = "u_iso_colors", [U_ISO_TAU] = "u_iso_tau", [U_ISO_COUNT] = "u_iso_count",
-    [U_ISO_LINE_COUNT] = "u_isoline_count", [U_ISO_LINE_VALUES] = "u_isoline_values", [U_ISO_LINE_HOVER] = "u_isoline_hover",
+    [U_ISO_LINE_COUNT] = "u_isoline_count", [U_ISO_LINE_VALUES] = "u_isoline_values", [U_ISO_LINE_COLORS] = "u_isoline_colors",
+    [U_ISO_LINE_HOVER] = "u_isoline_hover",
     [U_ISO_LINE_HOVER_VALUE] = "u_isoline_hover_value", [U_ISO_LINE_WIDTH] = "u_isoline_width",
     [U_ISO_FIELD_GRAD_SCALE] = "u_field_grad_scale",
 };
@@ -958,7 +959,12 @@ static bool isosurfaces_draw(md_gl_volumes_t* ctx, const md_gl_volume_isosurface
             const bool  lines = md_gl_isolines_active(&desc->isolines);
             const GLint line_count = lines ? (GLint)MD_MIN(desc->isolines.count, MD_GL_ISOLINES_MAX) : 0;
             glUniform1i(p->loc[U_ISO_LINE_COUNT], line_count);
-            if (line_count > 0) glUniform1fv(p->loc[U_ISO_LINE_VALUES], line_count, desc->isolines.values);
+            if (line_count > 0) {
+                md_float4_t line_colors[MD_GL_ISOLINES_MAX];
+                md_gl_isolines_colors(line_colors, &desc->isolines);
+                glUniform1fv(p->loc[U_ISO_LINE_VALUES], line_count, desc->isolines.values);
+                glUniform4fv(p->loc[U_ISO_LINE_COLORS], line_count, line_colors[0].elem);
+            }
             glUniform1i(p->loc[U_ISO_LINE_HOVER], lines && desc->isolines.hover ? 1 : 0);
             glUniform1f(p->loc[U_ISO_LINE_HOVER_VALUE], desc->isolines.hover_value);
             glUniform1f(p->loc[U_ISO_LINE_WIDTH], MD_MAX(desc->isolines.width, 0.0f));

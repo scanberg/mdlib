@@ -145,13 +145,14 @@ void md_gl_surface_points_free(md_gl_surface_points_t* points);
 // the field or of the surface.
 //
 // Two kinds: the lasting ones, dark with a light rim, and one that comes and goes (the value under a cursor), light with a dark
-// rim. Either reads on any color, and they are told apart.
+// rim. Either reads on any color, and they are told apart. A lasting one may have a color of its own, with the rim that it is seen by.
 
 #define MD_GL_ISOLINES_MAX 8
 
 typedef struct md_gl_isolines_t {
     uint32_t count;
     float    values[MD_GL_ISOLINES_MAX];        // In the unit of the field
+    uint32_t colors[MD_GL_ISOLINES_MAX];        // RGBA8 as the other colors are, opaque. 0: dark
     bool     hover;                 // Whether there is the other one
     float    hover_value;
     float    width;                 // Of a line, in pixels of the target
@@ -159,6 +160,13 @@ typedef struct md_gl_isolines_t {
 
 static inline bool md_gl_isolines_active(const md_gl_isolines_t* isolines) {
     return isolines->count > 0 || isolines->hover;
+}
+
+// The colors as u_isoline_colors has them
+static inline void md_gl_isolines_colors(md_float4_t out[MD_GL_ISOLINES_MAX], const md_gl_isolines_t* isolines) {
+    for (int i = 0; i < MD_GL_ISOLINES_MAX; ++i) {
+        for (int k = 0; k < 4; ++k) out[i].elem[k] = (float)(isolines->colors[i] >> (8 * k) & 255) / 255.0f;
+    }
 }
 
 // ### SURFACES ###

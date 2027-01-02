@@ -68,7 +68,7 @@ enum {
     U_TAU, U_MEDIUM_ID, U_MEDIUM_COUNT, U_BOUNDS_MIN, U_BOUNDS_MAX,
     U_LIGHT_DIR, U_DIR_RADIANCE, U_SKY_RADIANCE, U_GROUND_RADIANCE, U_ROUGHNESS, U_F0,
     U_BASIC, U_BASIC_AMBIENT, U_BASIC_SPECULAR, U_BASIC_LIGHT, U_LINEAR_COLORS,
-    U_ISOLINE_COUNT, U_ISOLINE_VALUES, U_ISOLINE_HOVER, U_ISOLINE_HOVER_VALUE, U_ISOLINE_WIDTH,
+    U_ISOLINE_COUNT, U_ISOLINE_VALUES, U_ISOLINE_COLORS, U_ISOLINE_HOVER, U_ISOLINE_HOVER_VALUE, U_ISOLINE_WIDTH,
     U_POINT_ORIGIN, U_POINT_CELL_SIZE, U_POINT_DIM, U_SIDES, U_PICK, U_PROBE_RADIUS,
     MESH_UNIFORM_COUNT,
 };
@@ -85,7 +85,8 @@ static const char* const mesh_uniforms[MESH_UNIFORM_COUNT] = {
     [U_GROUND_RADIANCE] = "u_ground_radiance", [U_ROUGHNESS] = "u_roughness", [U_F0] = "u_F0",
     [U_BASIC] = "u_basic", [U_BASIC_AMBIENT] = "u_basic_ambient", [U_BASIC_SPECULAR] = "u_basic_specular", [U_BASIC_LIGHT] = "u_basic_light",
     [U_LINEAR_COLORS] = "u_linear_colors",
-    [U_ISOLINE_COUNT] = "u_isoline_count", [U_ISOLINE_VALUES] = "u_isoline_values", [U_ISOLINE_HOVER] = "u_isoline_hover",
+    [U_ISOLINE_COUNT] = "u_isoline_count", [U_ISOLINE_VALUES] = "u_isoline_values", [U_ISOLINE_COLORS] = "u_isoline_colors",
+    [U_ISOLINE_HOVER] = "u_isoline_hover",
     [U_ISOLINE_HOVER_VALUE] = "u_isoline_hover_value", [U_ISOLINE_WIDTH] = "u_isoline_width",
     [U_POINT_ORIGIN] = "u_point_origin", [U_POINT_CELL_SIZE] = "u_point_cell_size", [U_POINT_DIM] = "u_point_dim", [U_SIDES] = "u_sides", [U_PICK] = "u_pick",
     [U_PROBE_RADIUS] = "u_probe_radius",
@@ -777,6 +778,7 @@ static uint64_t desc_key(const md_gl_surfaces_desc_t* desc, const md_float4x4_t*
         if (md_gl_isolines_active(&s->isolines)) {
             HASH(s->isolines.count);
             h = md_hash64(s->isolines.values, sizeof(float) * MD_MIN(s->isolines.count, MD_GL_ISOLINES_MAX), h);
+            h = md_hash64(s->isolines.colors, sizeof(uint32_t) * MD_MIN(s->isolines.count, MD_GL_ISOLINES_MAX), h);
             HASH(s->isolines.hover);
             if (s->isolines.hover) HASH(s->isolines.hover_value);
             HASH(s->isolines.width);
@@ -839,7 +841,12 @@ static void surfaces_draw(const md_gl_surfaces_t* ctx, const mesh_program_t* p, 
         const bool  lines = (coloring == 3 || coloring == 4) && md_gl_isolines_active(&s->isolines);
         const GLint line_count = lines ? (GLint)MD_MIN(s->isolines.count, MD_GL_ISOLINES_MAX) : 0;
         glUniform1i(p->loc[U_ISOLINE_COUNT], line_count);
-        if (line_count > 0) glUniform1fv(p->loc[U_ISOLINE_VALUES], line_count, s->isolines.values);
+        if (line_count > 0) {
+            md_float4_t colors[MD_GL_ISOLINES_MAX];
+            md_gl_isolines_colors(colors, &s->isolines);
+            glUniform1fv(p->loc[U_ISOLINE_VALUES], line_count, s->isolines.values);
+            glUniform4fv(p->loc[U_ISOLINE_COLORS], line_count, colors[0].elem);
+        }
         glUniform1i(p->loc[U_ISOLINE_HOVER], lines && s->isolines.hover ? 1 : 0);
         glUniform1f(p->loc[U_ISOLINE_HOVER_VALUE], s->isolines.hover_value);
         glUniform1f(p->loc[U_ISOLINE_WIDTH], MD_MAX(s->isolines.width, 0.0f));
