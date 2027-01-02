@@ -22,6 +22,34 @@ float patch_bend(Corner a, Corner b) {
     return off;
 }
 
+// Near an isoline (md_gl_surface.h) the same goes for the line: the field is curved along the edge as well, and where it is taken as
+// even over a piece the line is off to the side. That is so as well where a line goes along the edge beside it, through a triangle that has the
+// edge, which is as far away as the edge is long at most.
+#define ISOLINES_MAX 8
+uniform int   u_isoline_count;
+uniform float u_isoline_values[ISOLINES_MAX];
+uniform int   u_isoline_hover;
+uniform float u_isoline_hover_value;
+
+// Whether the field takes the value of a line between lo and hi
+bool isoline_between(float lo, float hi) {
+    bool hit = u_isoline_hover != 0 && u_isoline_hover_value >= lo && u_isoline_hover_value <= hi;
+    for (int i = 0; i < u_isoline_count; ++i) hit = hit || (u_isoline_values[i] >= lo && u_isoline_values[i] <= hi);
+    return hit;
+}
+
+// patch_bend, and of a line that is near the edge how far it is off: by no more than the edge is long
+float patch_bend_lines(Corner a, Corner b) {
+    precise float off = patch_bend(a, b);
+    if (!patch_straight(a, b)) {
+        precise vec3  e    = b.pos.xyz - a.pos.xyz;
+        precise float df   = abs(dot(e, b.grad - a.grad)) / 8.0, size = length(e), sa = length(a.grad), sb = length(b.grad);
+        precise float near = df + size * max(sa, sb);
+        if (isoline_between(min(a.pos.w, b.pos.w) - near, max(a.pos.w, b.pos.w) + near)) off = max(off, min(df / max(min(sa, sb), 1.0e-30), size));
+    }
+    return off;
+}
+
 // Into how many pieces an edge that is off by so much is divided. w: the depth of its nearer end, 1 in an orthographic view
 float patch_pieces(float off, float w, mat4 proj, float inv_height, float most) {
     precise float pixels = off * 0.5 * proj[1][1] / (inv_height * max(w, 1.0e-3));

@@ -1,13 +1,12 @@
 // The triangles of surfaces as curved patches (surface_patch.glsl) where there is no tessellation, as in WebGL2: in place of surface_mesh.vert,
-// .tesc and .tese, and the same to the pixel but for isolines, which divide no triangles here. A draw is instances of a grid. An instance has
-// u_patches of the triangles, those from u_patches * a_group on, each of them a grid of u_pieces along its edges, that is vertices with the
-// numbers (u_pieces + 1) * row + column + (u_pieces + 1)^2 * patch, with the corners at the rows and columns (0, 0), (u_pieces, 0) and
-// (0, u_pieces).
+// .tesc and .tese, and the same to the pixel. A draw is instances of a grid. An instance has u_patches of the triangles, those from
+// u_patches * a_group on, each of them a grid of u_pieces along its edges, that is vertices with the numbers
+// (u_pieces + 1) * row + column + (u_pieces + 1)^2 * patch, with the corners at the rows and columns (0, 0), (u_pieces, 0) and (0, u_pieces).
 //
-// The host gives each group enough pieces for all of its edges (patch_pieces, u_most the limit of them as of u_pieces), and an edge that takes
-// fewer has several of the vertices in one place. So the triangles on both sides of it agree, whatever groups they are of. What is on an edge is
-// worked out from its two ends alone, the one with the lower number first: that is the same from both sides to the last bit, which ES 3.00 has no
-// 'precise' for.
+// The host gives each group enough pieces for all of its edges (patch_bend_lines and patch_pieces, u_most the limit of them as of u_pieces),
+// and an edge that takes fewer has several of the vertices in one place. So the triangles on both sides of it agree, whatever groups they are
+// of. What is on an edge is worked out from its two ends alone, the one with the lower number first: that is the same from both sides to the
+// last bit, which ES 3.00 has no 'precise' for.
 
 layout(location = 0) in uint a_group;
 
@@ -51,7 +50,7 @@ Corner corner_of(int v) {
 }
 
 int pieces(Corner a, Corner b, vec4 pa, vec4 pb) {
-    return min(int(patch_pieces(patch_bend(a, b), min(pa.w, pb.w), u_proj, u_inv_res.y, u_most)), u_pieces);
+    return min(int(patch_pieces(patch_bend_lines(a, b), min(pa.w, pb.w), u_proj, u_inv_res.y, u_most)), u_pieces);
 }
 
 void main() {
