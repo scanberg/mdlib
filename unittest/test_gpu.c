@@ -1,3 +1,7 @@
+#if defined(__linux__) && !defined(_GNU_SOURCE)
+#define _GNU_SOURCE     /* dl_iterate_phdr */
+#endif
+
 #include "utest.h"
 
 #include <core/md_gpu.h>
@@ -14,6 +18,14 @@
 #include <math.h>
 
 #if MD_ENABLE_GPU
+
+#if defined(_WIN32)
+#define WIN32_LEAN_AND_MEAN
+#include <windows.h>
+#include <psapi.h>
+#elif defined(__linux__)
+#include <link.h>
+#endif
 
 #include "gpu_test_shaders.inl"
 
@@ -222,6 +234,40 @@ UTEST(gpu, device_create_destroy) {
     ASSERT_TRUE(info.name[0] != '\0');
     ASSERT_GT(info.max_threads_per_group, 0u);
     md_gpu_device_destroy(dev);
+}
+
+/* How many libraries this program has loaded, 0 where that is not asked for */
+#if defined(__linux__)
+static int gpu_library_cb(struct dl_phdr_info* info, size_t size, void* count) {
+    (void)info; (void)size;
+    ++*(uint32_t*)count;
+    return 0;
+}
+#endif
+static uint32_t gpu_libraries_loaded(void) {
+#if defined(_WIN32)
+    HMODULE list[1024];
+    DWORD bytes = 0;
+    return K32EnumProcessModules(GetCurrentProcess(), list, sizeof(list), &bytes) ? (uint32_t)(bytes / sizeof(HMODULE)) : 0;
+#elif defined(__linux__)
+    uint32_t count = 0;
+    dl_iterate_phdr(gpu_library_cb, &count);
+    return count;
+#else
+    return 0;
+#endif
+}
+
+/* A driver that is unloaded with the last device can end the program: its threads may still run, or what it left to be
+   called at the exit is gone. Whether it does is chance, so what is looked at is that none is unloaded. */
+UTEST(gpu, drivers_stay_loaded) {
+    md_gpu_device_t dev = md_gpu_device_create(NULL);
+    if (!dev) UTEST_SKIP(gpu_no_device_reason());
+    const uint32_t with_device = gpu_libraries_loaded();
+    md_gpu_device_destroy(dev);
+    EXPECT_GE(gpu_libraries_loaded(), with_device);
+    EXPECT_GT(md_gpu_enumerate_adapters(NULL, 0), 0u);
+    EXPECT_GE(gpu_libraries_loaded(), with_device);
 }
 
 UTEST(gpu, adapter_selection) {

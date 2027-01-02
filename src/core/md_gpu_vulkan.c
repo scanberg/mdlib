@@ -43,10 +43,6 @@ transfer and graphics families whenever those differ, so a buffer or image
 written on one and read on another needs no queue-family ownership transfer.
 */
 
-#if defined(__linux__) && !defined(_GNU_SOURCE)
-#define _GNU_SOURCE     /* dl_iterate_phdr */
-#endif
-
 #include "md_gpu.h"
 #include "md_gpu_heap.h"
 #include "md_gpu_error.h"
@@ -114,10 +110,6 @@ written on one and read on another needs no queue-family ownership transfer.
 #define MD_VK_DEBUG_GUARD        (64ull << 10)     /* each side of a debug memory allocation */
 
 
-
-/* The instance whose entry points volk holds while a device using it is alive
-   (VK_NULL_HANDLE otherwise), so md_gpu_enumerate_adapters can put them back. */
-static VkInstance md_vk_live_instance = VK_NULL_HANDLE;
 
 static const char* md_vk_result_str(VkResult r) {
     switch (r) {
@@ -464,10 +456,9 @@ typedef struct md_vk_dev_caps_t {
 
 typedef struct md_gpu_device {
     struct md_allocator_i* alloc;
-    VkInstance             instance;
+    VkInstance             instance;        /* md_vk_instance's, which others may use too */
     VkPhysicalDevice       phys;
     VkDevice               device;
-    VkDebugUtilsMessengerEXT messenger;
     VkPhysicalDeviceMemoryProperties mem_props;
     VkPhysicalDeviceProperties       props;
     uint32_t                         subgroup_size;
@@ -545,7 +536,6 @@ typedef struct md_gpu_device {
     bool            is_discrete;
     uint32_t        adapter_index;
     uint64_t        warned_storage_read;   /* md_gpu_format_t bits already warned about */
-    bool            validation;
     bool            debug_utils;        /* VK_EXT_debug_utils enabled: object names and labels for GPU tools */
     bool            supports_graphics;
     bool            supports_present;   /* surface + swapchain extensions enabled */
@@ -1323,81 +1313,126 @@ static uint32_t md_vk_collect_adapters(VkInstance instance, struct md_allocator_
     return n;
 }
 
-/* A driver is loaded with an instance and unloaded with the last one. Some
-   leave destructors behind for the objects of a thread, which are called when
-   it ends, or the program. glibc keeps a library loaded that has any. The C++
-   library of conda does not, as it is built for an older glibc than has this,
-   and so every Python from there crashed at its exit once a GPU had been looked
-   for. Hence what was loaded with an instance stays loaded.
+/* An instance is made when it is first needed, and stays until the program ends,
+   and with it the drivers that it loaded. Not all of them survive that the last
+   one goes:
 
-   before: md_vk_loaded_objects, as it was before anything of Vulkan was called.
-   New objects are at the end of the list. */
-#if defined(__linux__)
-#include <dlfcn.h>
-#include <link.h>
+   - NVIDIA's on Windows (582.66): a device may be destroyed before all threads
+     that the driver began for it have run, if the processors are busy. Once the
+     instance is destroyed too, what such a thread begins with is gone, and it
+     calls address 0. With every processor busy this was one device in five.
+   - On Linux some leave destructors behind for the objects of a thread, which
+     are called when it ends, or the program. glibc keeps a library loaded that
+     has any. The C++ library of conda does not, as it is built for an older
+     glibc than has this, and so every Python from there crashed at its exit once
+     a GPU had been looked for.
 
-typedef struct md_vk_objects_t {
-    uint32_t count, before, num_names;
-    const char* names[256];
-} md_vk_objects_t;
+   One without validation and one with it, as a device asks for. */
+typedef struct md_vk_instance_t {
+    VkInstance               instance;
+    VkDebugUtilsMessengerEXT messenger;
+    bool debug_utils;
+    bool has_surface, has_win32_surface, has_xlib_surface, has_wayland_surface, has_headless_surface;
+} md_vk_instance_t;
 
-static int md_vk_object_cb(struct dl_phdr_info* info, size_t size, void* user) {
-    (void)size;
-    md_vk_objects_t* o = (md_vk_objects_t*)user;
-    if (o->count++ >= o->before && info->dlpi_name && info->dlpi_name[0] && o->num_names < MD_COUNTOF(o->names)) {
-        o->names[o->num_names++] = info->dlpi_name;
+static md_vk_instance_t  md_vk_instances[2];
+static md_vk_instance_t* md_vk_loaded;      /* whose entry points volk holds */
+
+static md_vk_instance_t* md_vk_instance(bool validation, const char* label) {
+    md_vk_instance_t* inst = &md_vk_instances[validation];
+    if (inst->instance) {
+        if (md_vk_loaded != inst) volkLoadInstanceOnly(inst->instance);
+        md_vk_loaded = inst;
+        return inst;
     }
-    return 0;
-}
-
-static uint32_t md_vk_loaded_objects(void) {
-    md_vk_objects_t o = {.before = UINT32_MAX};
-    dl_iterate_phdr(md_vk_object_cb, &o);
-    return o.count;
-}
-
-static void md_vk_keep_loaded(uint32_t before) {
-    md_vk_objects_t o = {.before = before};
-    dl_iterate_phdr(md_vk_object_cb, &o);
-    for (uint32_t i = 0; i < o.num_names; ++i) {
-        void* lib = dlopen(o.names[i], RTLD_LAZY | RTLD_NOLOAD | RTLD_NODELETE);
-        if (lib) dlclose(lib);      /* it stays */
+    if (volkInitialize() != VK_SUCCESS) {
+        md_gpu_fail("volkInitialize failed — no Vulkan loader present");
+        return NULL;
     }
+
+    md_vk_instance_t made = {0};
+    VkApplicationInfo ai = {VK_STRUCTURE_TYPE_APPLICATION_INFO};
+    ai.pApplicationName = label ? label : "mdlib";
+    ai.apiVersion       = VK_API_VERSION_1_3;
+
+    const char* layers[1];     uint32_t layer_count = 0;
+    const char* exts[8];       uint32_t ext_count   = 0;
+
+    /* Presentation: the surface extensions that exist. None of them is
+       required; without VK_KHR_surface md_gpu simply cannot present. */
+    if (md_vk_ext_available(VK_KHR_SURFACE_EXTENSION_NAME)) {
+        exts[ext_count++] = VK_KHR_SURFACE_EXTENSION_NAME;
+        made.has_surface = true;
+        if (md_vk_ext_available("VK_KHR_win32_surface"))   { exts[ext_count++] = "VK_KHR_win32_surface";   made.has_win32_surface   = true; }
+        if (md_vk_ext_available("VK_KHR_xlib_surface"))    { exts[ext_count++] = "VK_KHR_xlib_surface";    made.has_xlib_surface    = true; }
+        if (md_vk_ext_available("VK_KHR_wayland_surface")) { exts[ext_count++] = "VK_KHR_wayland_surface"; made.has_wayland_surface = true; }
+        if (md_vk_ext_available(VK_EXT_HEADLESS_SURFACE_EXTENSION_NAME)) {
+            exts[ext_count++] = VK_EXT_HEADLESS_SURFACE_EXTENSION_NAME;
+            made.has_headless_surface = true;
+        }
+    }
+    const uint32_t surface_ext_count = ext_count;
+
+    /* VK_EXT_debug_utils whenever the loader offers it, validation or not: kernels and pipelines get
+       their labels as object names and every dispatch a command-buffer label, which is what profilers
+       and capture tools (Nsight Systems / Graphics, RenderDoc) show. Nothing listens otherwise. */
+    const bool has_debug_utils = md_vk_ext_available(VK_EXT_DEBUG_UTILS_EXTENSION_NAME);
+    if (has_debug_utils) exts[ext_count++] = VK_EXT_DEBUG_UTILS_EXTENSION_NAME;
+    const uint32_t base_ext_count = ext_count;
+
+    bool want_debug = validation
+        && md_vk_layer_available("VK_LAYER_KHRONOS_validation")
+        && has_debug_utils;
+    if (want_debug) {
+        layers[layer_count++] = "VK_LAYER_KHRONOS_validation";
+    } else if (validation) {
+        MD_LOG_DEBUG("md_gpu: validation requested but unavailable");
+    }
+
+    VkInstanceCreateInfo ici = {VK_STRUCTURE_TYPE_INSTANCE_CREATE_INFO};
+    ici.pApplicationInfo        = &ai;
+    ici.enabledLayerCount       = layer_count;
+    ici.ppEnabledLayerNames     = layers;
+    ici.enabledExtensionCount   = ext_count;
+    ici.ppEnabledExtensionNames = exts;
+
+    if (vkCreateInstance(&ici, NULL, &made.instance) != VK_SUCCESS) {
+        /* Retry without validation, then without debug utils too. */
+        ici.enabledLayerCount = 0;
+        want_debug = false;
+        if (vkCreateInstance(&ici, NULL, &made.instance) != VK_SUCCESS) {
+            ici.enabledExtensionCount = surface_ext_count;
+            if (!md_vk_check(vkCreateInstance(&ici, NULL, &made.instance), "vkCreateInstance")) return NULL;
+        }
+    }
+    made.debug_utils = has_debug_utils && ici.enabledExtensionCount == base_ext_count;
+    volkLoadInstanceOnly(made.instance);
+    MD_LOG_DEBUG("md_gpu: VK_EXT_debug_utils %s", made.debug_utils ? "enabled: kernels and dispatches are named for GPU tools" : "unavailable");
+
+    if (want_debug && vkCreateDebugUtilsMessengerEXT) {
+        VkDebugUtilsMessengerCreateInfoEXT dci = {VK_STRUCTURE_TYPE_DEBUG_UTILS_MESSENGER_CREATE_INFO_EXT};
+        dci.messageSeverity = VK_DEBUG_UTILS_MESSAGE_SEVERITY_ERROR_BIT_EXT | VK_DEBUG_UTILS_MESSAGE_SEVERITY_WARNING_BIT_EXT;
+        dci.messageType     = VK_DEBUG_UTILS_MESSAGE_TYPE_GENERAL_BIT_EXT
+                            | VK_DEBUG_UTILS_MESSAGE_TYPE_VALIDATION_BIT_EXT
+                            | VK_DEBUG_UTILS_MESSAGE_TYPE_PERFORMANCE_BIT_EXT;
+        dci.pfnUserCallback = md_vk_debug_cb;
+        vkCreateDebugUtilsMessengerEXT(made.instance, &dci, NULL, &made.messenger);
+    }
+    *inst = made;
+    md_vk_loaded = inst;
+    return inst;
 }
-#else
-static uint32_t md_vk_loaded_objects(void) { return 0; }
-static void md_vk_keep_loaded(uint32_t before) { (void)before; }
-#endif
 
 uint32_t md_gpu_enumerate_adapters(md_gpu_adapter_info_t* out, uint32_t max) {
     md_gpu_clear_error();
-    const uint32_t loaded = md_vk_loaded_objects();
-    if (volkInitialize() != VK_SUCCESS) {
-        md_gpu_fail("volkInitialize failed — no Vulkan loader present");
-        return 0;
-    }
-    VkApplicationInfo ai = {VK_STRUCTURE_TYPE_APPLICATION_INFO};
-    ai.pApplicationName = "mdlib";
-    ai.apiVersion       = VK_API_VERSION_1_3;
-    VkInstanceCreateInfo ici = {VK_STRUCTURE_TYPE_INSTANCE_CREATE_INFO};
-    ici.pApplicationInfo = &ai;
-    VkInstance instance = VK_NULL_HANDLE;
-    if (!md_vk_check(vkCreateInstance(&ici, NULL, &instance), "vkCreateInstance")) return 0;
-
-    /* volk keeps one set of instance-level entry points; put back those of a
-       live device once done. */
-    const VkInstance prev = md_vk_live_instance;
-    volkLoadInstanceOnly(instance);
+    const md_vk_instance_t* inst = md_vk_loaded ? md_vk_loaded : md_vk_instance(false, NULL);
+    if (!inst) return 0;
 
     struct md_allocator_i* alloc = md_get_heap_allocator();
     md_vk_adapter_t* ad = NULL;
-    const uint32_t n = md_vk_collect_adapters(instance, alloc, &ad);
+    const uint32_t n = md_vk_collect_adapters(inst->instance, alloc, &ad);
     for (uint32_t i = 0; i < n && i < max; ++i) out[i] = ad[i].info;
     if (ad) md_free(alloc, ad, n * sizeof(md_vk_adapter_t));
-
-    md_vk_keep_loaded(loaded);
-    vkDestroyInstance(instance, NULL);
-    if (prev) volkLoadInstanceOnly(prev);
     return n;
 }
 
@@ -1406,17 +1441,19 @@ md_gpu_device_t md_gpu_device_create(const md_gpu_device_desc_t* desc) {
 
     struct md_allocator_i* alloc = (desc && desc->alloc) ? desc->alloc : md_get_heap_allocator();
 
-    const uint32_t loaded = md_vk_loaded_objects();
-    if (volkInitialize() != VK_SUCCESS) {
-        md_gpu_fail("volkInitialize failed — no Vulkan loader present");
-        return NULL;
-    }
+    const md_vk_instance_t* inst = md_vk_instance(desc && desc->enable_validation, desc ? desc->label : NULL);
+    if (!inst) return NULL;
 
     md_gpu_device_t dev = (md_gpu_device_t)md_alloc(alloc, sizeof(md_gpu_device));
     if (!dev) { md_gpu_fail("out of memory"); return NULL; }
     md_memset(dev, 0, sizeof(*dev));
     dev->alloc = alloc;
-    dev->validation = desc && desc->enable_validation;
+    dev->instance = inst->instance;
+    dev->debug_utils = inst->debug_utils;
+    dev->has_win32_surface = inst->has_win32_surface;
+    dev->has_xlib_surface = inst->has_xlib_surface;
+    dev->has_wayland_surface = inst->has_wayland_surface;
+    dev->has_headless_surface = inst->has_headless_surface;
     {
         const md_str_t env = md_str_from_cstr(md_os_env_get("MD_GPU_DEBUG_MEMORY"));
         const bool debug_memory = (desc && desc->debug_memory) || (!md_str_empty(env) && !md_str_eq_cstr(env, "0"));
@@ -1431,85 +1468,12 @@ md_gpu_device_t md_gpu_device_create(const md_gpu_device_desc_t* desc) {
     MD_ARRAY_INIT(dev->hostfns, alloc);
     MD_ARRAY_INIT(dev->retires, alloc);
 
-    /* ---- instance ---- */
-    VkApplicationInfo ai = {VK_STRUCTURE_TYPE_APPLICATION_INFO};
-    ai.pApplicationName = (desc && desc->label) ? desc->label : "mdlib";
-    ai.apiVersion       = VK_API_VERSION_1_3;
-
-    const char* layers[4];     uint32_t layer_count = 0;
-    const char* exts[8];       uint32_t ext_count   = 0;
-
-    /* Presentation: the surface extensions that exist. None of them is
-       required; without VK_KHR_surface md_gpu simply cannot present. */
-    if (md_vk_ext_available(VK_KHR_SURFACE_EXTENSION_NAME)) {
-        exts[ext_count++] = VK_KHR_SURFACE_EXTENSION_NAME;
-        if (md_vk_ext_available("VK_KHR_win32_surface"))   { exts[ext_count++] = "VK_KHR_win32_surface";   dev->has_win32_surface   = true; }
-        if (md_vk_ext_available("VK_KHR_xlib_surface"))    { exts[ext_count++] = "VK_KHR_xlib_surface";    dev->has_xlib_surface    = true; }
-        if (md_vk_ext_available("VK_KHR_wayland_surface")) { exts[ext_count++] = "VK_KHR_wayland_surface"; dev->has_wayland_surface = true; }
-        if (md_vk_ext_available(VK_EXT_HEADLESS_SURFACE_EXTENSION_NAME)) {
-            exts[ext_count++] = VK_EXT_HEADLESS_SURFACE_EXTENSION_NAME;
-            dev->has_headless_surface = true;
-        }
-    }
-    const uint32_t surface_ext_count = ext_count;
-
-    /* VK_EXT_debug_utils whenever the loader offers it, validation or not: kernels and pipelines get
-       their labels as object names and every dispatch a command-buffer label, which is what profilers
-       and capture tools (Nsight Systems / Graphics, RenderDoc) show. Nothing listens otherwise. */
-    const bool has_debug_utils = md_vk_ext_available(VK_EXT_DEBUG_UTILS_EXTENSION_NAME);
-    if (has_debug_utils) exts[ext_count++] = VK_EXT_DEBUG_UTILS_EXTENSION_NAME;
-    const uint32_t base_ext_count = ext_count;
-
-    bool want_debug = dev->validation
-        && md_vk_layer_available("VK_LAYER_KHRONOS_validation")
-        && has_debug_utils;
-    if (want_debug) {
-        layers[layer_count++] = "VK_LAYER_KHRONOS_validation";
-    } else if (dev->validation) {
-        MD_LOG_DEBUG("md_gpu: validation requested but unavailable");
-    }
-
-    VkInstanceCreateInfo ici = {VK_STRUCTURE_TYPE_INSTANCE_CREATE_INFO};
-    ici.pApplicationInfo        = &ai;
-    ici.enabledLayerCount       = layer_count;
-    ici.ppEnabledLayerNames     = layers;
-    ici.enabledExtensionCount   = ext_count;
-    ici.ppEnabledExtensionNames = exts;
-
-    if (vkCreateInstance(&ici, NULL, &dev->instance) != VK_SUCCESS) {
-        /* Retry without validation, then without debug utils too. */
-        ici.enabledLayerCount = 0;
-        want_debug = false;
-        if (vkCreateInstance(&ici, NULL, &dev->instance) != VK_SUCCESS) {
-            ici.enabledExtensionCount = surface_ext_count;
-            if (!md_vk_check(vkCreateInstance(&ici, NULL, &dev->instance), "vkCreateInstance")) {
-                md_free(alloc, dev, sizeof(*dev));
-                return NULL;
-            }
-        }
-    }
-    dev->debug_utils = has_debug_utils && ici.enabledExtensionCount == base_ext_count;
-    volkLoadInstance(dev->instance);
-    md_vk_keep_loaded(loaded);
-    MD_LOG_DEBUG("md_gpu: VK_EXT_debug_utils %s", dev->debug_utils ? "enabled: kernels and dispatches are named for GPU tools" : "unavailable");
-    md_vk_live_instance = dev->instance;
-
-    if (want_debug && vkCreateDebugUtilsMessengerEXT) {
-        VkDebugUtilsMessengerCreateInfoEXT dci = {VK_STRUCTURE_TYPE_DEBUG_UTILS_MESSENGER_CREATE_INFO_EXT};
-        dci.messageSeverity = VK_DEBUG_UTILS_MESSAGE_SEVERITY_ERROR_BIT_EXT | VK_DEBUG_UTILS_MESSAGE_SEVERITY_WARNING_BIT_EXT;
-        dci.messageType     = VK_DEBUG_UTILS_MESSAGE_TYPE_GENERAL_BIT_EXT
-                            | VK_DEBUG_UTILS_MESSAGE_TYPE_VALIDATION_BIT_EXT
-                            | VK_DEBUG_UTILS_MESSAGE_TYPE_PERFORMANCE_BIT_EXT;
-        dci.pfnUserCallback = md_vk_debug_cb;
-        vkCreateDebugUtilsMessengerEXT(dev->instance, &dci, NULL, &dev->messenger);
-    }
-
     /* ---- physical device ---- */
     md_vk_adapter_t* adapters = NULL;
     const uint32_t adapter_count = md_vk_collect_adapters(dev->instance, alloc, &adapters);
     if (adapter_count == 0) {
         md_gpu_fail("no Vulkan physical devices");
-        goto fail_instance;
+        goto fail;
     }
     md_gpu_adapter_info_t* infos = (md_gpu_adapter_info_t*)md_alloc(alloc, adapter_count * sizeof(md_gpu_adapter_info_t));
     for (uint32_t i = 0; i < adapter_count; ++i) {
@@ -1531,7 +1495,7 @@ md_gpu_device_t md_gpu_device_create(const md_gpu_device_desc_t* desc) {
     md_free(alloc, adapters, adapter_count * sizeof(md_vk_adapter_t));
     if (!chosen) {
         md_gpu_fail("md_gpu_device_create: %s", why);
-        goto fail_instance;
+        goto fail;
     }
     dev->phys = chosen;
     vkGetPhysicalDeviceProperties(dev->phys, &dev->props);
@@ -1600,7 +1564,7 @@ md_gpu_device_t md_gpu_device_create(const md_gpu_device_desc_t* desc) {
     if (dev->compute_family == UINT32_MAX) {
         md_free(alloc, qfs, qf_count * sizeof(VkQueueFamilyProperties));
         md_gpu_fail("no compute-capable queue family");
-        goto fail_instance;
+        goto fail;
     }
     /* What each family's timestamps hold: the GPU time of a submission
        (md_gpu_sync_gpu_seconds), where the family and the device can time */
@@ -1697,7 +1661,7 @@ md_gpu_device_t md_gpu_device_create(const md_gpu_device_desc_t* desc) {
         caps.atomic_float2.pNext = f13.pNext;
         f13.pNext = &caps.atomic_float2;
     }
-    if (caps.graphics && surface_ext_count > 0 && md_vk_device_ext_available(dev->phys, VK_KHR_SWAPCHAIN_EXTENSION_NAME)) {
+    if (caps.graphics && inst->has_surface && md_vk_device_ext_available(dev->phys, VK_KHR_SWAPCHAIN_EXTENSION_NAME)) {
         dev_exts[dev_ext_count++] = VK_KHR_SWAPCHAIN_EXTENSION_NAME;
         dev->supports_present = true;
     }
@@ -1723,7 +1687,7 @@ md_gpu_device_t md_gpu_device_create(const md_gpu_device_desc_t* desc) {
     dci.enabledExtensionCount    = dev_ext_count;
     dci.ppEnabledExtensionNames  = dev_exts;
 
-    if (!md_vk_check(vkCreateDevice(dev->phys, &dci, NULL, &dev->device), "vkCreateDevice")) goto fail_instance;
+    if (!md_vk_check(vkCreateDevice(dev->phys, &dci, NULL, &dev->device), "vkCreateDevice")) goto fail;
     caps.atomic_float.pNext  = NULL;
     caps.atomic_float2.pNext = NULL;
     dev->caps = caps;
@@ -1826,10 +1790,7 @@ fail_device:
     md_gpu_device_destroy(dev);
     return NULL;
 
-fail_instance:
-    if (dev->messenger && vkDestroyDebugUtilsMessengerEXT) vkDestroyDebugUtilsMessengerEXT(dev->instance, dev->messenger, NULL);
-    if (dev->instance && dev->instance == md_vk_live_instance) md_vk_live_instance = VK_NULL_HANDLE;
-    if (dev->instance) vkDestroyInstance(dev->instance, NULL);
+fail:
     md_free(alloc, dev, sizeof(*dev));
     return NULL;
 }
@@ -5454,10 +5415,6 @@ void md_gpu_device_destroy(md_gpu_device_t dev) {
         md_mutex_destroy(&dev->device_mutex);
         vkDestroyDevice(dev->device, NULL);
     }
-    if (dev->messenger && vkDestroyDebugUtilsMessengerEXT) {
-        vkDestroyDebugUtilsMessengerEXT(dev->instance, dev->messenger, NULL);
-    }
-    if (dev->instance && dev->instance == md_vk_live_instance) md_vk_live_instance = VK_NULL_HANDLE;
-    if (dev->instance) vkDestroyInstance(dev->instance, NULL);
+    /* the instance stays: md_vk_instance */
     md_free(alloc, dev, sizeof(*dev));
 }
